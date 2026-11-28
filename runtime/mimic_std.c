@@ -222,10 +222,20 @@ mim_val *mim_std_trim(mim_val *s) { return trim_impl(s, 1, 1); }
 mim_val *mim_std_trim_start(mim_val *s) { return trim_impl(s, 1, 0); }
 mim_val *mim_std_trim_end(mim_val *s) { return trim_impl(s, 0, 1); }
 
+/* The first place of b (m bytes) in a (n bytes) from `from`, or -1: memchr
+ * to the next place the first byte matches (vectorised by the C library),
+ * then the rest compared there (a memcmp at every position measured 23% of
+ * `url`, which splits short texts at short separators) */
 static int64_t find_bytes(const char *a, int64_t n, const char *b, int64_t m, int64_t from) {
     if (m == 0) return from <= n ? from : -1;
-    for (int64_t i = from; i + m <= n; i++)
-        if (memcmp(a + i, b, (size_t)m) == 0) return i;
+    if (from < 0 || m > n - from) return -1;
+    const char *p = a + from, *last = a + n - m;
+    while (p <= last) {
+        const char *q = (const char *)memchr(p, (unsigned char)b[0], (size_t)(last - p + 1));
+        if (!q) return -1;
+        if (m == 1 || memcmp(q + 1, b + 1, (size_t)(m - 1)) == 0) return (int64_t)(q - a);
+        p = q + 1;
+    }
     return -1;
 }
 
