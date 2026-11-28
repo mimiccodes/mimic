@@ -425,6 +425,23 @@ fn deep_recursion_on_a_big_stack() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `mimic check --copies` gives the same answer with the build cached: its
+/// notes come from compiling, and a reused build said "none left"
+/// (reported by a user)
+#[test]
+fn copies_report_does_not_depend_on_the_cache() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let f = root.join("bench/bwt/main.mim");
+    let count = || {
+        let out = mimic().args(["check", "--copies", "--emit-json"]).arg(&f).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        v["count"].as_u64().unwrap()
+    };
+    let (first, second) = (count(), count());
+    assert!(first >= 1, "bwt keeps one copy to report");
+    assert_eq!(first, second, "the second run (the build cached) reported differently");
+}
+
 #[test]
 fn doc_tests() {
     let dir = std::env::temp_dir().join(format!("mimic-golden-doctest-{}", std::process::id()));
