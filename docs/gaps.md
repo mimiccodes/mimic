@@ -135,6 +135,35 @@ Reported from a real project (tensors as a flat `[f64]` plus their dimensions, a
 | `_` was an ordinary name, bound once per function: `_ ← fs::remove(a)` then `_ ← fs::remove(b)` was E0302 | ✅ `_` binds nothing, any number of times | 0.4.3 |
 | A function's name where a record was meant (`if k == 0 { run } else { now }` in a function returning `R`) passed `mimic check` and stopped the program when it ran, under `mimic test` with only `index: got unit value ()` | ✅ E0401 at the name: a function where the declared result is a value, as a branch, a `match` arm or a `return` | 0.4.3 |
 
+## Found by a user's game (0.4.3)
+
+Reported while building a game whose players are neural networks trained by neuroevolution (NEAT), on an Apple M1, with `mimic 0.4.3`: each item checked with a small program.
+
+| Gap | Workaround now | Version |
+|---|---|---|
+| A GPU kernel can read only its own element: a map that reads another array (`⍳ n ¨ (i => w[i])`, a weight, a rock to cast a ray against) never becomes a kernel; nor does one on `f64` or on records. A neural network's step is exactly such a map | run on the CPU cores (`¨` spreads it with no annotation) | 0.5.0 (gathers from other buffers in kernels; `f64` where the device has it) |
+| `mimic why` says what goes to the GPU but never why a map does not, where the other labels give "what would change it" | none | 0.4.4 (the reason for each map that stays on the CPU) |
+| Each GPU kernel costs about a millisecond however small: a light elementwise map was slower on the GPU at every size from 10,000 to 4,000,000 elements | leave `MIMIC_GPU` unset | 0.5.0 (launch cost measured per device and in the cost model; kernels batched) |
+| The GPU policy is process-wide and fixed at the first kernel: `MIMIC_GPU` changed after that does nothing, and there is no way to say "this map on the GPU, that one not" | start a fresh process after `setenv` (through C) | 0.5.3 (the `--gpu` choice; a policy per call site) |
+| Any `MIMIC_GPU` value but `0` means "always": `auto`, `2`, `default` and the empty string all force every kernel onto the GPU, though only `0` and `1` are documented; and the standard library can set an environment variable but not unset one | `unsetenv` through C | 0.4.4 (`0`, `1`, `auto` accepted, anything else stops with a message; `os::unset_env`) |
+| `MIMIC_GPU=1` has no minimum size: 70-element maps went to the GPU at 0.3–0.6 ms each, inside a parallel `¨` too | leave it unset | 0.4.4 (a floor below which "always" still stays on the CPU, documented) |
+| `--strict-math` (CPU results equal to the GPU's) is a command-line flag only: no `build.mim` profile field for it | pass the flag | 0.4.4 (`strict_math` in a profile) |
+| No constants: module-level values are zero-argument functions (`fn width() -> f64 { 80.0 }`) | zero-argument functions (compiled to the constant) | needs the owner's approval (a syntax change: `const`, with its glyph) |
+| ✅ No `for`/`while`: every loop with state was a tail-recursive function, every step a new name | `settle`, tail recursion | 0.4.4: `for`, `while`, `break`, and `+=` |
+| Primitive words are reserved names: `len`, `keep`, `sum`, `take`, `range`, `max` (E0214), and `keep` and `len` are hard to avoid | other names | needs the owner's approval (a word as a name where it cannot be read as the primitive) |
+| ✅ The `random` module is an ordered effect, so a function that draws a number no longer runs in parallel | a hand-written pure SplitMix64 | 0.4.4: `random::at(seed, i)` and `random::at_float`, pure, in parallel |
+| No way to read a key without waiting: `term::read_key` blocks, with no poll or timeout, so a real-time game cannot use it | C `poll` and `read` | 0.4.4 (`term::poll_key(ms)`: `Some(key)` or `None` after the time) |
+| `mimic check --copies` forgets its findings: after an edit it listed 4 copies, run again with nothing changed it said "none left" (its answer depends on whether the build was cached) | `mimic clean` before it | 0.4.4 |
+| `--copies` blames a pure function for changing its arguments: "`pilot` changes argument 1 in place, so it copies it" for a `pilot(net, s)` that changes neither | none | 0.4.4 |
+| Most of the program is "compiled by the old code generator", so `--copies` cannot look at it: every function returning a tuple, an `Option` or a `Result`, or taking a list of records | none | 0.4.10 (the old code generator retired) |
+| `mimic test file.mim` refuses a file that belongs to a project (E0903), the first thing one tries | `mimic test` in the project | 0.4.4 (that file's tests, in its project) |
+| `mimic audit` warns about a trusted `include "poll.h"` (S06), but a C struct passed by pointer becomes a record only through a trusted header import: the safer hand-written block cannot declare `struct pollfd` | keep the trusted import (the warning stays) | 0.4.4 (a hand-written extern block declares a C struct) |
+| Ctrl-C did not restore the terminal: raw mode, the alternate screen and the hidden cursor stayed, though the manual says they are undone when the program ends | restore them in `os::on_interrupt` | 0.4.4 (on SIGINT and SIGTERM too) |
+| Output printed just before replacing the process (`execl`) is lost unless flushed: standard output is buffered when it is not a terminal | `io::flush()` first | 0.4.4 (flushed before every call into C that can end or replace the process; documented) |
+| `build.mim` accepts any field: `zzz_not_a_field = 42` builds without a word, so a misspelt or guessed setting is silently ignored | none | 0.4.4 (an unknown field is an error, with the nearest known one) |
+
+What worked well, as reported: C interop (`poll.h` imported with `struct pollfd` as a record, varargs `execl`, `ptr[u8]` buffers, no binding code); `¨` over a pure function using every core with no annotation; floats reading back exactly from text; the manual, `mimic explain` and the error messages answering almost every question.
+
 ## Found by a user's image program (0.4.3-preview.1)
 
 Reported while processing the pixels of a photograph (1086×1448 RGB): each one changed how the program had to be written.
