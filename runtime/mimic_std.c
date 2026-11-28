@@ -51,12 +51,27 @@ static mim_val *list_take(int64_t n, mim_val **xs) {
 
 static mim_val *ascii1(unsigned char c); /* (mimic_own.c) */
 
+static int64_t find_bytes(const char *a, int64_t n, const char *b, int64_t m, int64_t from);
+
 mim_val *mim_std_split(mim_val *s, mim_val *sep) {
     const char *a = str_arg(s, "split"), *d = str_arg(sep, "split");
     int64_t n = s->len, m = sep->len;
     int64_t cap = 8, k = 0;
     mim_val **parts = (mim_val **)malloc(sizeof(mim_val *) * (size_t)cap);
     int64_t start = 0;
+    /* a separator: from one place of it to the next (find_bytes) */
+    if (m > 0) {
+        for (;;) {
+            int64_t j = find_bytes(a, n, d, m, start);
+            if (k == cap) parts = (mim_val **)realloc(parts, sizeof(mim_val *) * (size_t)(cap *= 2));
+            parts[k++] = mim_str(a + start, (j < 0 ? n : j) - start);
+            if (j < 0) break;
+            start = j + m;
+        }
+        mim_val *r = list_take(k, parts);
+        free(parts);
+        return r;
+    }
     for (int64_t i = 0; i <= n; i++) {
         int at_sep = m > 0 && i + m <= n && memcmp(a + i, d, (size_t)m) == 0;
         int one_char = m == 0 && i < n; /* split(s, "") → characters (bytes of UTF-8 kept together) */
