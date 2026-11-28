@@ -505,6 +505,7 @@ pub module os {
 
     pub extern \"mimic\" sync {
         fn set_env(name: str, value: str) -> Result[bool, str]
+        fn unset_env(name: str) -> Result[bool, str]
         fn run(program: str, arguments: [str]) -> Result[Output, str]
         // the same, in the working directory `dir` (a relative program
         // path, like ./tool, is found from there)
