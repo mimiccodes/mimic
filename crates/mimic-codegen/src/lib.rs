@@ -2561,8 +2561,37 @@ impl<'ctx> Cg<'ctx, '_> {
         if !self.tail_calls.is_empty() {
             self.tail_fns.insert(fv.get_name().to_string_lossy().into_owned());
         }
+        // a constant whose value lives on the heap (a list, text, a record):
+        // computed the first time, then that immortal value every time after
+        let cache_slot = if decl.is_const
+            && !matches!(spec.ret, Ty::I64 | Ty::F64 | Ty::Bool | Ty::F32 | Ty::I32 | Ty::Unit | Ty::Never)
+            && fixed(spec.ret).is_none()
+            && self.flat(spec.ret).is_none()
+        {
+            let g = self.module.add_global(self.ptr, None, "const");
+            g.set_linkage(Linkage::Internal);
+            g.set_initializer(&self.ptr.const_null());
+            let slot = self.gaddr(g);
+            let cached = self.b.build_load(self.ptr, slot, "cached").s()?;
+            inkwell::values::BasicValue::as_instruction_value(&cached)
+                .unwrap()
+                .set_atomic_ordering(inkwell::AtomicOrdering::Acquire)
+                .map_err(|e| e.to_string())?;
+            let cached = cached.into_pointer_value();
+            let hit = self.ctx.append_basic_block(fv, "const_hit");
+            let compute = self.ctx.append_basic_block(fv, "const_compute");
+            let have = self.b.build_is_not_null(cached, "").s()?;
+            self.b.build_conditional_branch(have, hit, compute).s()?;
+            self.b.position_at_end(hit);
+            self.ret(V::P(cached, true))?;
+            self.b.position_at_end(compute);
+            Some(slot)
+        } else {
+            None
+        };
         // through the Mimic IR, when it covers the function (MIMIC_IR, ir.rs)
         let (use_ir, print_ir) = ir::wanted();
+        let use_ir = use_ir && cache_slot.is_none();
         // (MIMIC_IR_ONLY=text: only functions whose path holds it, to find
         // which function an IR difference comes from)
         let only = std::env::var("MIMIC_IR_ONLY").ok();
@@ -2590,6 +2619,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.tail_ctx = self.parts_mode;
                 self.block(&decl.body)?
             }
+        };
+        let v = match cache_slot {
+            Some(slot) if !self.terminated() => {
+                let b = self.own(self.boxed(v)?)?;
+                self.call_rt_ptr("mim_lit_list", &[slot.into(), self.basic(b).into()])?
+            }
+            _ => v,
         };
         self.body_exit = None;
         if !self.terminated() {

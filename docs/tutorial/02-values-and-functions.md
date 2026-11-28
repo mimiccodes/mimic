@@ -64,6 +64,28 @@ Mimic has no shadowing: you cannot declare the same name twice in one function. 
 
 `area += 1` is a shorter `area = area + 1`; `-=`, `×=` and `÷=` work the same way.
 
+A value the whole module shares is a constant, written at the top level with `const` (glyph `≝`). It is worked out once and its name can be used anywhere an expression can:
+
+```mimic run
+module main
+
+const width: f64 = 80.0
+const height = 24
+const area: f64 = width * height
+
+fn main() {
+    print(area)
+    print(width / 2.0)
+}
+```
+
+```output
+1920.0
+40.0
+```
+
+A constant's value can use other constants and pure functions, but nothing with effects (no printing, files or random numbers): that is a function's job.
+
 ## Functions
 
 ```mimic run

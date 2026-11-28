@@ -786,6 +786,22 @@ pub struct Options {
 
 pub fn check(p: &Program, opts: &Options) -> Vec<FileDiag> {
     let mut diags = data_function_errors(p);
+    // E0606: a constant's value is pure
+    {
+        let pu = Purity::analyze(p);
+        for (fid, f) in p.fns.iter().enumerate() {
+            if let FnKind::User(d) = &f.kind
+                && d.is_const
+                && !pu.fns[fid]
+            {
+                diags.push(FileDiag {
+                    file: f.file,
+                    diag: Diag::new(&C::IMPURE_CONST, format!("the constant `{}` has effects in its value (printing, files, random numbers, C calls)", d.name), d.span)
+                        .note("a constant is one value: write a function for work with effects"),
+                });
+            }
+        }
+    }
     if opts.require_main {
         match p.entry() {
             None => {
@@ -1926,10 +1942,22 @@ impl Norm<'_> {
     }
 
     fn expr(&mut self, e: &mut Expr) {
+        // a constant's name (`width`, `geo::width`): a call of it
+        if let ExprKind::Path(path) = &e.kind
+            && let Ok(Resolved::Fn(f)) = self.p.resolve(self.module, path)
+            && matches!(&self.p.fns[f].kind, FnKind::User(d) if d.is_const)
+        {
+            let callee = Expr { kind: e.kind.clone(), span: e.span };
+            e.kind = ExprKind::Call { callee: Box::new(callee), args: Vec::new() };
+            return;
+        }
         match &mut e.kind {
             ExprKind::Array(xs) | ExprKind::Tuple(xs) => xs.iter_mut().for_each(|x| self.expr(x)),
             ExprKind::Call { callee, args } => {
-                self.expr(callee);
+                // (a name called is not rewritten: `width()` stays a call)
+                if !matches!(callee.kind, ExprKind::Path(_)) {
+                    self.expr(callee);
+                }
                 args.iter_mut().for_each(|x| self.expr(x));
             }
             ExprKind::Index { base, index } => {

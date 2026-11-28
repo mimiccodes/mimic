@@ -1,0 +1,10 @@
+// expect-error: E0606 the constant `seed` has effects in its value
+module main
+
+// a constant is one value: drawing a random number is a function's job
+
+const seed: f64 = random::float()
+
+fn main() {
+    print(seed)
+}

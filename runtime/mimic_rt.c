@@ -1882,6 +1882,13 @@ mim_val *mim_bool(int64_t x) {
 
 /* Literals: created once, immortal, cached in a compiler-emitted slot. */
 static mim_val *publish(mim_val **slot, mim_val *v) {
+    /* (a value already immortal, as a constant that is a literal list:
+     * stored as it is, counted once) */
+    if (__atomic_load_n(&v->rc, __ATOMIC_ACQUIRE) >= MIM_IMMORTAL) {
+        mim_val *expected = NULL;
+        if (!__atomic_compare_exchange_n(slot, &expected, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return expected;
+        return v;
+    }
     v = immortal(v);
     mim_val *expected = NULL;
     if (!__atomic_compare_exchange_n(slot, &expected, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {

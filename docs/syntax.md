@@ -80,6 +80,7 @@ fn isqrt(n: i64) -> i64
 | `for x in a ‥ b { … }`, `for x in xs { … }` | `∀ x in … { … }` | a loop over a range (`b` left out) or a list's elements |
 | `while cond { … }` | `⟳ cond { … }` | a loop while `cond` holds |
 | `break` | `↯` | leaves the innermost loop (E0216 outside one, or inside a lambda) |
+| `const name: T = e` | `≝ name: T = e` | a module-level constant (`pub` too): one value, worked out once, its name usable wherever an expression is; its value must have no effects (E0606) |
 
 A loop's body may reassign only its function's `let mut` variables; loops are sequential (parallel work is `¨` and the array primitives). `for` is a `while` over a hidden counter: the range's bounds, or the list and its length, are taken once, before the loop. Each bound is a whole expression: `for j in 1 ‥ n + 1` counts up to `n + 1` (as an expression, `1 ‥ n + 1` is `(1 ‥ n) + 1`, the range binding tighter; in a `for`, parentheses keep that meaning).
 
@@ -253,6 +254,7 @@ Every keyword has a glyph, and every glyph a digraph (`\U` types `⇑`). Words a
 | `●` | `true` | `\1` | `⊢` | `test` | `\H` |
 | `○` | `false` | `\0` | `∀` | `for` (loops, property tests) | `\F` |
 | `⟳` | `while` | `\O` | `↯` | `break` | `\B` |
+| `≝` | `const` | `\c` | | | |
 | `▷` | `\|>` | `\>` | `→` | `->` | |
 | `⇒` | `=>` | | `⍝` | `//` comment | |
 
