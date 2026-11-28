@@ -323,10 +323,18 @@ pub(crate) fn why_not(root: &Node, out: El) -> String {
             }
             Node::LeafObj(_) => Some("it reads records (kernels work on lists of numbers)".into()),
             Node::Scalar(_, t) if !matches!(t, Ty::I64 | Ty::Bool | Ty::F64) => Some(format!("it uses a value of type {t} computed before the loop")),
-            Node::Apply { f, msl: None, .. } => Some(format!(
-                "it calls `{}`, which has no GPU version: a function a kernel runs may work only on its own numbers (f32, i32, i64, truth values), not read lists, records, text or f64",
-                f.rsplit("::").next().unwrap_or(f)
-            )),
+            Node::Apply { f, pt, rt, msl: None, .. } => {
+                // (a lambda has an internal name: "its function")
+                let name = f.rsplit("::").next().unwrap_or(f);
+                let who = if name.starts_with("_mimic") { "its function".to_string() } else { format!("`{name}`") };
+                Some(if matches!(pt, Ty::F64) || matches!(rt, Ty::F64) {
+                    format!("{who} computes in f64, which GPU kernels do not: they compute in f32, i32, i64 and truth values")
+                } else {
+                    format!(
+                        "{who} reads another list, a record, text or a value a kernel cannot (a kernel reads only its own element: `w[i]` on another list stays on the CPU until stage 0.5)"
+                    )
+                })
+            }
             Node::Apply { arg, .. } | Node::Un(_, arg) | Node::Narrow(_, arg) | Node::Rev(_, arg) | Node::Shift(_, arg) => walk(arg),
             Node::Bin(_, a, b) => walk(a).or_else(|| walk(b)),
             Node::Sel(c, a, b) => walk(c).or_else(|| walk(a)).or_else(|| walk(b)),

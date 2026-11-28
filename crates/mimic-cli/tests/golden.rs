@@ -859,6 +859,17 @@ fn where_code_runs() {
     let out = mimic().args(["why", "main", "--in"]).arg(&f).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("∥ parallel") && text.contains("→ ordered") && text.contains("would run on all cores"), "{text}");
+    // why a map stays off the GPU, not only which go there (reported by a
+    // user; GPU kernels are made on macOS)
+    if cfg!(target_os = "macos") {
+        let g = dir.join("g.mim");
+        std::fs::write(&g, "module main\n\nfn main() {\n    let n = parse_int(\"100000\") else { 0 }\n    let w: [f32] = ⍳ n ¨ (i => i × 0.5)\n    let a = ⍳ n ¨ (i => i × 0.25)\n    let c: [f32] = w ¨ (x => x × x)\n    print(+/ a + +/ c)\n}\n").unwrap();
+        let out = mimic().args(["why", "--json", "--in"]).arg(&g).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let has = |kind: &str, code: &str, why: &str| v.as_array().unwrap().iter().any(|d| d["kind"] == kind && d["code"].as_str().unwrap().contains(code) && d["why"].as_str().unwrap().contains(why));
+        assert!(has("cpu", "i × 0.25", "computes in f64"), "the reason a map stays on the CPU: {v}");
+        assert!(has("gpu", "x × x", "GPU"), "an f32 map goes to the GPU: {v}");
+    }
     // every run fixture's decisions are explained
     let mut failed = Vec::new();
     for fx in fixtures("run") {

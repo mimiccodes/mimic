@@ -6,6 +6,7 @@ Every user-visible change, by version. The plan for the versions ahead is in [do
 
 ### Added
 
+- **`mimic why` says why a map stays off the GPU**: on macOS, a fused map with no GPU kernel gets a note with the reason (it computes in f64, reads another list, or calls a function with no GPU version), where only the maps that went there were shown. Reported by a user.
 - **Constants**: `const width: f64 = 80.0` at module level (glyph `≝`, digraph `\c`; `pub const` too), usable wherever an expression is. A list, text or record constant is worked out the first time it is used, then shared; a constant's value cannot have effects (E0606). Reported by a user's game, approved by the owner.
 - **Typed maps** `[K: V]`: a map's key and value types, declared (`let m: [str: i64]`, parameters, record fields) or worked out from a literal. A lookup has the value's type (a plain number in `m[k] + 1`), `get` gives a typed `Option`, `keys` and `values` typed lists; a key or value of another type is refused when checking (E0401), an integer next to floats promoted as in a list.
 - **Sized lists** `[T × n]` (also `[T * n]`): `[f64 × 3]`, `[i64 × 9]`, a list with its length in its type, for parameters, `let`s, results and record fields. Up to 16 numbers are kept in registers. A written-out list of another length, or a constant index outside it, is refused when checking (E0217; a call with a list of another known length, E0401); a list of unknown length is checked where it is bound; `[f64 × n]` turns integers into floats.
