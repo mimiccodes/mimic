@@ -1850,6 +1850,15 @@ static int tm_have_saved;
 static void tm_restore(void) {
     if (tm_have_saved) SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), tm_saved);
 }
+/* Ctrl-C or the console closed: the console mode restored first (the
+ * default action ends the process without running atexit) */
+static BOOL WINAPI tm_on_ctrl(DWORD kind) {
+    (void)kind;
+    tm_restore();
+    fputs("\x1b[?25h\x1b[?1049l", stdout);
+    fflush(stdout);
+    return FALSE;
+}
 #elif !defined(__wasi__)
 #include <termios.h>
 #include <sys/ioctl.h>
@@ -1858,6 +1867,33 @@ static struct termios tm_saved;
 static int tm_have_saved;
 static void tm_restore(void) {
     if (tm_have_saved) tcsetattr(0, TCSANOW, &tm_saved);
+}
+/* Ctrl-C (SIGINT), SIGTERM or the terminal closed while in raw mode: the
+ * default action ends the program without running atexit, which left the
+ * terminal raw, the cursor hidden and the alternate screen up (reported by
+ * a user). The terminal restored, the cursor shown, the normal screen back,
+ * then the signal's own action (the program ends as interrupted). */
+static void tm_on_signal(int sig) {
+    tm_restore();
+    static const char reset[] = "\x1b[?25h\x1b[?1049l";
+    ssize_t w = write(1, reset, sizeof reset - 1);
+    (void)w;
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+/* (only where the program has not set its own: os::on_interrupt wins) */
+static void tm_catch_signals(void) {
+    static const int sigs[] = {SIGINT, SIGTERM, SIGHUP};
+    for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) {
+        struct sigaction old;
+        if (sigaction(sigs[i], NULL, &old) == 0 && old.sa_handler == SIG_DFL) {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof sa);
+            sa.sa_handler = tm_on_signal;
+            sigemptyset(&sa.sa_mask);
+            sigaction(sigs[i], &sa, NULL);
+        }
+    }
 }
 #endif
 
@@ -1871,6 +1907,7 @@ mim_val *mim_std_term_raw(mim_val *on) {
         tm_saved = m;
         tm_have_saved = 1;
         atexit(tm_restore);
+        SetConsoleCtrlHandler(tm_on_ctrl, TRUE);
     }
     m = want ? (tm_saved & ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)) | ENABLE_VIRTUAL_TERMINAL_INPUT : tm_saved;
     if (!SetConsoleMode(h, m)) return err_of("term::raw: cannot change the console mode");
@@ -1881,6 +1918,7 @@ mim_val *mim_std_term_raw(mim_val *on) {
         if (tcgetattr(0, &tm_saved) != 0) return err_errno_io("term::raw");
         tm_have_saved = 1;
         atexit(tm_restore);
+        tm_catch_signals();
     }
     struct termios t = tm_saved;
     if (want) {
@@ -1957,9 +1995,21 @@ static int key_byte(int ms) {
 /* term::read_key(): one key as a word ("up", "enter", "ctrl-c", …) or the
  * character typed; None at the end of input. Meant for raw mode. Reads the
  * keyboard directly (not through io::read_line's buffer). */
-mim_val *mim_std_term_read_key(void) {
+static mim_val *read_key_ms(int ms);
+
+mim_val *mim_std_term_read_key(void) { return read_key_ms(-1); }
+
+/* term::poll_key(ms): a key as read_key gives it, or None when none was
+ * typed within `ms` milliseconds (0: only one already waiting), so a
+ * real-time program (a game's loop) reads keys without stopping */
+mim_val *mim_std_term_poll_key(mim_val *ms) {
+    int64_t t = geti(ms, 0);
+    return read_key_ms(t < 0 ? 0 : t > 2000000000 ? 2000000000 : (int)t);
+}
+
+static mim_val *read_key_ms(int ms) {
     fflush(stdout);
-    int c = key_byte(-1);
+    int c = key_byte(ms);
     if (c < 0) return none_val();
     const char *name = NULL;
     if (c == 27) {
