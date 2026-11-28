@@ -885,6 +885,17 @@ impl Infer<'_> {
                 scopes: vec![HashMap::new()],
                 ret: Ty::Never,
                 fn_vals: HashMap::new(),
+                fn_rets: d
+                    .params
+                    .iter()
+                    .filter_map(|prm| match &prm.ty {
+                        Some(Type::Fn(_, Some(rt), _)) => match ann_in(p, module, rt) {
+                            Some(t @ (Ty::I64 | Ty::F64 | Ty::Bool)) => Some((prm.name.clone(), t)),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect(),
             };
             // type parameters: bound from the argument types of this specialisation
             let mut env: Vec<(String, Ty)> = Vec::new();
@@ -979,6 +990,9 @@ struct Walk<'a, 'p> {
     /// expressions that name a function as a value (`run`, not `run(x)`):
     /// expression id → the function
     fn_vals: HashMap<usize, FnId>,
+    /// parameters declared as functions with a number or truth value as
+    /// their result (`more: fn(i64) -> bool`): a call of one has that type
+    fn_rets: HashMap<String, Ty>,
 }
 
 impl Walk<'_, '_> {
@@ -1442,7 +1456,8 @@ impl Walk<'_, '_> {
                 match &callee.kind {
                     ExprKind::Lambda { .. } => self.lambda(callee, argt.clone()),
                     // a function value in a variable: its result is dynamic
-                    ExprKind::Path(path) if path.len() == 1 && self.lookup(&path[0]).is_some() => Ty::Dyn,
+                    // (a parameter declared `fn(…) -> bool`: its result's type)
+                    ExprKind::Path(path) if path.len() == 1 && self.lookup(&path[0]).is_some() => self.fn_rets.get(&path[0]).copied().unwrap_or(Ty::Dyn),
                     ExprKind::Path(path) => match self.inf.p.resolve(self.module, path) {
                         Ok(Resolved::Fn(f)) => {
                             // an intrinsic with type parameters: `json::decode[User](…)`
@@ -1486,6 +1501,33 @@ impl Walk<'_, '_> {
                                 };
                             }
                             self.check_args_at_call(e, path, f, args, &mut argt);
+                            // a lambda passed where the callee declares the
+                            // function's parameter types (`more: fn(i64) -> bool`):
+                            // typed with them, so its body works on numbers
+                            // (it was typed with unknown ones, its arithmetic
+                            // the runtime's generic operators: tokenize)
+                            if let FnKind::User(d) = &self.inf.p.fns[f].kind {
+                                let m = self.inf.p.fns[f].module;
+                                for (i, prm) in d.params.iter().enumerate() {
+                                    if let (Some(Type::Fn(want, ..)), Some(a)) = (&prm.ty, args.get(i))
+                                        && let ExprKind::Lambda { params, .. } = &a.kind
+                                        && params.len() == want.len()
+                                    {
+                                        let ts: Vec<Ty> = want
+                                            .iter()
+                                            .map(|t| match ann_in(self.inf.p, m, t) {
+                                                Some(t @ (Ty::I64 | Ty::F64 | Ty::Bool)) => t,
+                                                _ => Ty::Dyn,
+                                            })
+                                            .collect();
+                                        if ts.iter().any(|t| *t != Ty::Dyn) {
+                                            self.lambda(a, ts);
+                                            // (the lambda itself is a function value)
+                                            self.out.exprs.insert(id(a), Ty::Dyn);
+                                        }
+                                    }
+                                }
+                            }
                             // the prelude's `push(xs, x)`: a number onto a list of
                             // that kind of number gives such a list (the runtime
                             // keeps it typed), so a list grown in a loop stays typed

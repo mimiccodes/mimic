@@ -1,0 +1,26 @@
+module main
+
+// a parameter declared as a function type (`more: fn(i64) -> bool`) types
+// the lambdas passed to it and the results of calling it
+
+fn digit(c: i64) -> bool { c >= 48 and c <= 57 }
+
+fn run(b: [u8], p: i64, more: fn(i64) -> bool) -> i64 {
+    p ▷ settle(q => q + 1, q => q == ≢ b or not more(b[q]))
+}
+
+fn apply(xs: [i64], f: fn(i64) -> i64) -> i64 { +/ (xs ¨ (x => f(x) + 1)) }
+
+fn scale(xs: [f64], f: fn(f64) -> f64) -> f64 { +/ (xs ¨ (x => f(x) × 2.0)) }
+
+pub fn main() {
+    let b = bytes::of_text("abc123 x9")
+    print(run(b, 3, digit))
+    print(run(b, 0, c => c >= 97 and c <= 122))
+    print(run(b, 0, c => c != 32))
+    print(apply([1 2 3], x => x × x))
+    print(apply([1 2 3], x => x - 10))
+    print(scale([0.5 1.5], x => x + 0.25))
+    let k = 4
+    print(apply([1 2], x => x + k))     // a lambda with a captured value
+}
