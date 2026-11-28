@@ -98,6 +98,8 @@ targets = ["x86_64-linux-musl", "aarch64-linux", "x86_64-apple-macosx"]   // mim
 
 * **`opt`** is the LLVM optimisation level, 0 to 3.
 * **`leak_check`** makes the program verify at exit that every array was freed.
+* **`strict_math`** (`true` or `false`) computes floating point exactly as written, with no fused multiply-add: the same results on every CPU and on the GPU, as `--strict-math` does (`--fast-math` overrides it).
+* Any other setting is an error, with the nearest known name: a misspelt one is never silently ignored.
 * **`targets`** are LLVM target triples (vendor optional). Every architecture with an LLVM backend can be used; see [targets.md](targets.md).
 
 ## mod.mim (generated)
