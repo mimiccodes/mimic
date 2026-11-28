@@ -440,6 +440,36 @@ fn copies_report_does_not_depend_on_the_cache() {
     let (first, second) = (count(), count());
     assert!(first >= 1, "bwt keeps one copy to report");
     assert_eq!(first, second, "the second run (the build cached) reported differently");
+/// `term::poll_key(ms)`: a key when one is there, None when none comes in
+/// time, so a real-time program reads keys without stopping (reported by a
+/// user's game); read here from a pipe
+#[cfg(unix)]
+#[test]
+fn poll_key_waits_at_most_its_time() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("mimic-pollkey-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("pollkey.mim");
+    std::fs::write(&f, "module main\n\npub fn main() {\n    print(term::poll_key(100))\n    print(term::read_key())\n    print(term::poll_key(0))\n}\n").unwrap();
+    let out = mimic().args(["build", "--release", "--emit-json"]).arg(&f).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let exe = v["artifacts"][0]["path"].as_str().unwrap().to_string();
+    // nothing typed: None after 100 ms (read_key, waiting next, writes it
+    // out first); then a key, then none left
+    use std::io::{BufRead, Read};
+    let mut child = Command::new(&exe).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    output.read_line(&mut first).unwrap();
+    assert_eq!(first, "None\n");
+    input.write_all(b"k").unwrap();
+    drop(input);
+    let mut rest = String::new();
+    output.read_to_string(&mut rest).unwrap();
+    child.wait().unwrap();
+    assert_eq!(rest, "Some(\"k\")\nNone\n");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
