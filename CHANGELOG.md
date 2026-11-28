@@ -16,6 +16,7 @@ Every user-visible change, by version. The plan for the versions ahead is in [do
 
 ### Changed
 
+- **`build.mim` settings are checked**: an unknown setting, or a value of the wrong kind (`opt = 7`, `leak_check = 1`), is an error naming the nearest known setting, where a misspelt one was silently ignored. New: `strict_math = true` in a profile, as `--strict-math` (`--fast-math` overrides it). Reported by a user.
 - **Functions passed to a parameter of a declared function type are typed**: with `more: fn(i64) -> bool`, a lambda passed as `more` works on integers (it was typed with unknown arguments, its arithmetic the runtime's generic operators), and a call `more(x)` gives a `bool`. `tokenize` twice as fast (0.87 s → 0.43 s on one core).
 - **Searching text jumps to its first byte**: `find`, `contains`, `replace` and `split` compared the part at every position; they look for its first byte with the C library's vectorised `memchr` now, then compare the rest. `url` 35% faster on one core (3.27 s → 2.11 s), `http_parse` 44% (1.21 s → 0.68 s), `ini` 8%.
 - **A loop's tuple state changes its list in place**: in `settle` and `evolve`, a step such as `(s.0 + 1, put(s.1, k, v))` copied the list each step, as the state still held it. The step owns its state now, and a field it reads once as the list `put`, `push` or `concat` changes is taken out of it and changed in place (a start state still held elsewhere is copied as before). `huffman`'s decoding table: no values made in the loop's steps, 0.12 s → 0.10 s.

@@ -108,7 +108,8 @@ fn profile_of(input: &Input, args: ProfileArgs, default_release: bool) -> Profil
     let mut p = Profile::for_input(input, release);
     p.net = !args.no_net;
     p.cpu = args.cpu;
-    p.strict_math = args.strict_math;
+    // (the profile's `strict_math`; --strict-math adds it, --fast-math overrides it)
+    p.strict_math = (p.strict_math || args.strict_math) && !args.fast_math;
     p.fast_math = args.fast_math;
     p
 }
