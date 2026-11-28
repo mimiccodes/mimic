@@ -478,6 +478,8 @@ pub module term {
         fn is_terminal(stream: i64) -> bool
         // \"up\", \"enter\", \"ctrl-c\", … or the character typed
         fn read_key() -> Option[str]
+        // the same, or None when no key comes within `ms` milliseconds
+        fn poll_key(ms: i64) -> Option[str]
         fn clear()
         // from 0, the top left
         fn move_to(column: i64, row: i64)
