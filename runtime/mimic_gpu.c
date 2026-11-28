@@ -5,8 +5,9 @@
  * code drives AppKit): no link-time dependency, and programs run the same
  * without a GPU. Included at the end of mimic_rt.c.
  *
- *   MIMIC_GPU=0   never use the GPU;   MIMIC_GPU=1   always (when it can);
- *   otherwise     the GPU takes kernels of enough work (mim_gpu_wants). */
+ *   MIMIC_GPU=0   never use the GPU;   MIMIC_GPU=1   kernels of GPU_FLOOR
+ *   elements or more;   MIMIC_GPU=always   every kernel (the tests);
+ *   unset or auto   the GPU takes kernels of enough work (mim_gpu_wants). */
 
 #if defined(__APPLE__) && MIM_THREADS && !defined(__wasi__) && TARGET_OS_OSX
 #include <dlfcn.h>
@@ -44,13 +45,29 @@ static void gpu_lock(void) {
 }
 static void gpu_unlock(void) { __atomic_store_n(&g_gpu.lock, 0, __ATOMIC_RELEASE); }
 
+/* MIMIC_GPU: -1 unset or `auto` (the runtime decides), 0 `0`/`off` (never),
+ * 1 `1`/`on` (maps of GPU_FLOOR elements or more), 2 `always` (every map
+ * the GPU can compute: the golden tests). Anything else stops the program:
+ * a guessed value (`2`, `default`, the empty text) once meant "always". */
+#define GPU_FLOOR (1 << 16)
+static int32_t gpu_env_mode(void) {
+    const char *e = getenv("MIMIC_GPU");
+    if (!e || !strcmp(e, "auto")) return -1;
+    if (!strcmp(e, "0") || !strcmp(e, "off")) return 0;
+    if (!strcmp(e, "1") || !strcmp(e, "on")) return 1;
+    if (!strcmp(e, "always")) return 2;
+    char buf[200];
+    snprintf(buf, sizeof buf, "MIMIC_GPU is `%.60s`: use 0 (never), auto (the runtime decides; also unset), 1 (maps of %d elements or more) or always", e, GPU_FLOOR);
+    mim_panic(buf);
+    return -1;
+}
+
 static int gpu_ready(void) {
     int st = __atomic_load_n(&g_gpu.state, __ATOMIC_ACQUIRE);
     if (st) return st > 0;
     gpu_lock();
     if (!g_gpu.state) {
-        const char *e = getenv("MIMIC_GPU");
-        g_gpu.mode = e ? (e[0] == '0' ? 0 : 1) : -1;
+        g_gpu.mode = gpu_env_mode();
         void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY | RTLD_GLOBAL);
         void *metal = g_gpu.mode == 0 ? NULL : dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY | RTLD_GLOBAL);
         void *(*create)(void) = metal ? (void *(*)(void))dlsym(metal, "MTLCreateSystemDefaultDevice") : NULL;
@@ -78,13 +95,12 @@ static int gpu_ready(void) {
  * GPU takes only much work (about a second of one core), then, once it is
  * running, a quarter of that. */
 static int32_t g_gpu_used = 0;
-/* MIMIC_GPU, read once: -1 unset, 0 never, 1 always */
+/* MIMIC_GPU, read once (gpu_env_mode) */
 static int32_t gpu_mode(void) {
     static int32_t mode = -2;
     int32_t m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
     if (m == -2) {
-        const char *e = getenv("MIMIC_GPU");
-        m = e ? (e[0] == '0' ? 0 : 1) : -1;
+        m = gpu_env_mode();
         __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
     }
     return m;
@@ -95,12 +111,16 @@ int32_t mim_gpu_wants(int64_t n, int64_t cost) {
     if (n >= ((int64_t)1 << 32)) return 0; /* (thread indices are 32-bit) */
     int32_t mode = gpu_mode();
     if (mode == 0) return 0;
-    if (mode != 1) {
+    /* `1`: not a map this small, where starting a kernel (about a
+     * millisecond) costs more than the work (reported: 70-element maps at
+     * 0.3-0.6 ms each) */
+    if (mode == 1 && n < GPU_FLOOR) return 0;
+    if (mode == -1) {
         double work = (double)n * (double)cost;
         if (n < (1 << 20) || work < (__atomic_load_n(&g_gpu_used, __ATOMIC_RELAXED) ? 1e9 : 4e9)) return 0;
     }
     if (!gpu_ready()) return 0;
-    if (mode == 1) return n > 0;
+    if (mode >= 1) return n > 0;
     __atomic_store_n(&g_gpu_used, 1, __ATOMIC_RELAXED);
     return 1;
 }
