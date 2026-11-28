@@ -381,6 +381,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         loops: Vec::new(),
         loop_lists: Vec::new(),
         take_var: None,
+        take_fields: Vec::new(),
         took_var: false,
         move_at: Default::default(),
         fj: Default::default(),
@@ -837,6 +838,9 @@ struct Cg<'ctx, 'p> {
     /// a loop nothing moves, and a retained record looks shared and is
     /// copied, its lists with it); `took_var` once it has
     take_var: Option<String>,
+    /// tuple field reads (`s.1`, by expression id) that take the field out
+    /// of a loop step's owned state (tuple_takes)
+    take_fields: Vec<usize>,
     took_var: bool,
     /// The variable uses (expression ids) where a value moves (owned.rs).
     move_at: std::collections::HashSet<usize>,
@@ -1046,6 +1050,42 @@ fn set_chain<'a>(name: &str, first: &'a Expr, value: &'a Expr) -> Option<(Vec<&'
         cur = &args[2];
     }
     (idxs.len() >= 2 && idxs.iter().all(|e| matches!(e.kind, ExprKind::Path(_) | ExprKind::Int(_)))).then_some((idxs, cur))
+}
+
+/// The fields of a loop step's tuple state `name` that the step can take out
+/// instead of sharing (by expression id): `s.k` read once in the whole step,
+/// as the list `put`, `push` or `concat` changes, where `s` is used only
+/// through its fields (never whole, never in a lambda). The state is the
+/// step's own, so with nothing else holding it the list is changed in place.
+fn tuple_takes(name: &str, body: &Expr) -> Vec<usize> {
+    let is_s = |e: &Expr| matches!(&e.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name);
+    let (mut paths, mut fields) = (0usize, Vec::new());
+    let mut in_lambda = false;
+    body.walk(&mut |e| match &e.kind {
+        ExprKind::Path(_) if is_s(e) => paths += 1,
+        ExprKind::Field { base, name: f } if is_s(base) => fields.push((f.clone(), id(e))),
+        ExprKind::Lambda { body: lb, .. } => lb.walk(&mut |y| {
+            if is_s(y) {
+                in_lambda = true;
+            }
+        }),
+        _ => {}
+    });
+    if in_lambda || paths != fields.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    body.walk(&mut |e| {
+        if let ExprKind::Call { callee, args } = &e.kind
+            && matches!(&callee.kind, ExprKind::Path(p) if p.len() == 1 && matches!(p[0].as_str(), "put" | "push" | "concat"))
+            && let Some(ExprKind::Field { base, name: f }) = args.first().map(|a| &a.kind)
+            && is_s(base)
+            && fields.iter().filter(|(g, _)| g == f).count() == 1
+        {
+            out.push(id(&args[0]));
+        }
+    });
+    out
 }
 
 fn fixed(t: Ty) -> Option<(El, u32)> {
@@ -1997,6 +2037,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_obj" => ptr.fn_type(&[p, i64t, p], false),
             "mim_obj_tag" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_obj_get" => ptr.fn_type(&[p, i64t], false),
+            "mim_obj_take" => ptr.fn_type(&[p, i64t], false),
             "mim_obj_get_named" => ptr.fn_type(&[p, p], false),
             "mim_obj_with" => ptr.fn_type(&[p, i64t, p], false),
             "mim_lit_list" => ptr.fn_type(&[p, p], false),
@@ -2718,6 +2759,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let saved_what = std::mem::take(&mut self.ret_what);
         let saved_futures = std::mem::take(&mut self.futures);
         let saved_kind = std::mem::replace(&mut self.cur_kind, Kind::Plain);
+        let saved_takes = std::mem::take(&mut self.take_fields);
         // (a function made inside one returning parts returns its own way)
         let saved_parts = (std::mem::replace(&mut self.parts_mode, false), std::mem::replace(&mut self.tail_ctx, false), self.want_parts_site.take());
         let saved_dbg = self.dbg_save();
@@ -2740,6 +2782,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.ret_what = saved_what;
         self.futures = saved_futures;
         self.cur_kind = saved_kind;
+        self.take_fields = saved_takes;
         if let Some(bb) = saved_bb {
             self.b.position_at_end(bb);
         }
@@ -3746,6 +3789,9 @@ impl<'ctx> Cg<'ctx, '_> {
                 if owned {
                     let sites = owned::move_site(name, &[body.as_ref()]).map(|s| vec![s]).or_else(|| owned::tail_with_sites_expr(name, body)).unwrap_or_default();
                     cg.move_at.extend(sites);
+                    if matches!(pt, Ty::Tup(_)) {
+                        cg.take_fields = tuple_takes(name, body);
+                    }
                 }
                 locals.push(Local { name: name.clone(), slot, ty: *pt, owned, mutable: false, moves: owned });
             }
@@ -3812,7 +3858,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         // a record on the heap is handed to the step, which may change it
         // in place (it holds the only reference); anything else is lent
-        let own_state = matches!(st, Ty::Obj(_)) && self.flat(st).is_none() && self.in_place_ok();
+        let own_state = matches!(st, Ty::Obj(_) | Ty::Tup(_)) && self.flat(st).is_none() && self.in_place_ok();
         let (f, _, _) = self.lambda_fn_owning(step, &caps, own_state)?;
         let fun = self.cur_fn.unwrap();
         let pre = self.b.get_insert_block().unwrap();
@@ -3893,7 +3939,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let dcaps = self.captures(dp, db);
         let sv = load_caps(self, &scaps)?;
         let dv = load_caps(self, &dcaps)?;
-        let own_state = matches!(st, Ty::Obj(_)) && self.flat(st).is_none() && self.in_place_ok();
+        let own_state = matches!(st, Ty::Obj(_) | Ty::Tup(_)) && self.flat(st).is_none() && self.in_place_ok();
         let (sf, _, _) = self.lambda_fn_owning(step, &scaps, own_state)?;
         let (df, _, _) = self.lambda_fn_with(done, &dcaps)?;
         let fun = self.cur_fn.unwrap();
@@ -6790,6 +6836,8 @@ impl<'ctx> Cg<'ctx, '_> {
                         && matches!(decl.name.as_str(), "push" | "put" | "concat")
                         && matches!(vals.first(), Some(V::P(_, true)))
                         && (matches!(args.first().map(|a| &a.kind), Some(ExprKind::Path(_)))
+                            // (or a field taken out of a loop step's state)
+                            || args.first().is_some_and(|a| self.take_fields.contains(&id(a)))
                             // (or a list another `push` just gave back:
                             // `push(push(pieces, word), sep)` held nowhere else;
                             // copied, a text built by such a recursion took
@@ -7468,7 +7516,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 let r = match self.ty_of(base) {
                     Ty::Tup(_) => {
                         let i: u64 = name.parse().map_err(|_| "bad tuple index")?;
-                        self.call_rt_ptr("mim_obj_get", &[self.basic(b).into(), i64t.const_int(i, false).into()])?
+                        let f = if self.take_fields.contains(&id(e)) { "mim_obj_take" } else { "mim_obj_get" };
+                        self.call_rt_ptr(f, &[self.basic(b).into(), i64t.const_int(i, false).into()])?
                     }
                     Ty::Obj(t) => {
                         let tid = types::obj_tid(t);

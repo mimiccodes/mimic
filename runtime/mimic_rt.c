@@ -2655,6 +2655,21 @@ mim_val *mim_obj_get(mim_val *o, int64_t i) {
     return slot_get(o, i);
 }
 
+/* Field i taken out of a record or tuple held nowhere else (owned): its
+ * slot left empty, so the value is not shared with it and can be changed in
+ * place (a loop step's `put(s.1, …)` on its tuple state, the state's last
+ * use of that field; the compiler sees to it that the slot is not read
+ * again). Held elsewhere too: a reference, as mim_obj_get. */
+mim_val *mim_obj_take(mim_val *o, int64_t i) {
+    obj_check(o, "field access");
+    if (i < 0 || i >= o->len) mim_panic("field index out of range");
+    if (slot_raw(o, i) || __atomic_load_n(&o->rc, __ATOMIC_ACQUIRE) != 1) return slot_get(o, i);
+    mim_val **h = (mim_val **)o->data;
+    mim_val *v = h[i];
+    h[i] = NULL;
+    return v;
+}
+
 /* Field by name, when the record type is only known at run time (owned). */
 mim_val *mim_obj_get_named(mim_val *o, const char *name) {
     obj_check(o, "field access");
