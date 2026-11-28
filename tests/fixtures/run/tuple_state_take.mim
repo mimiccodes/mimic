@@ -1,0 +1,23 @@
+module main
+
+// a loop step's tuple state: a list in it changed by `put`, `push` or
+// `concat` is taken out of the state (the step owns it), so it is changed in
+// place; a start state still held elsewhere is copied, never changed
+
+pub fn main() {
+    let start = (0, ⍳ 8 ¨ (_ => 0))
+    let filled = start ▷ settle(s => (s.0 + 1, put(s.1, s.0, s.0 × s.0)), s => s.0 == 8)
+    print(filled.1)
+    print(start.1)                      // unchanged
+    // push and concat, and the field read in the done test
+    let grown = (0, []) ▷ settle(s => (s.0 + 1, push(s.1, s.0)), s => ≢ s.1 == 5)
+    print(grown)
+    let joined = (3, [9]) ▷ evolve(3, s => (s.0 - 1, concat(s.1, [s.0])))
+    print(joined)
+    // the list read twice in the step: shared, not taken
+    let twice = (0, [1 2 3]) ▷ settle(s => (s.0 + 1, put(s.1, 0, ≢ s.1 + s.0)), s => s.0 == 2)
+    print(twice)
+    // the whole state used: not taken
+    let whole = (0, [5 6]) ▷ settle(s => (s.0 + 1, put(s.1, 1, +/ s.1 + ≢ [s])), s => s.0 == 2)
+    print(whole)
+}
