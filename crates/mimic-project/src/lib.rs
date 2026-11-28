@@ -56,6 +56,9 @@ pub struct Profile {
     pub opt: u8,
     pub debug: bool,
     pub leak_check: bool,
+    /// floating point exactly as written (no fused multiply-add): the same
+    /// results on every CPU and the GPU (`--strict-math`)
+    pub strict_math: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -69,8 +72,8 @@ pub struct BuildConfig {
 impl Default for BuildConfig {
     fn default() -> Self {
         BuildConfig {
-            debug: Profile { opt: 0, debug: true, leak_check: true },
-            release: Profile { opt: 3, debug: false, leak_check: false },
+            debug: Profile { opt: 0, debug: true, leak_check: true, strict_math: false },
+            release: Profile { opt: 3, debug: false, leak_check: false, strict_math: false },
             targets: Vec::new(),
         }
     }
@@ -212,19 +215,54 @@ pub fn parse_build(path: &Path) -> Result<BuildConfig, String> {
                 "release" => &mut b.release,
                 other => return Err(format!("{}: unknown profile `{other}` (debug or release)", path.display())),
             };
-            if let Some(Value::Int(o)) = t.get("opt") {
-                p.opt = (*o).clamp(0, 3) as u8;
+            // every field known and of its kind: a misspelt or guessed one
+            // was silently ignored (reported by a user)
+            for (key, val, _) in &t.entries {
+                match (key.as_str(), val) {
+                    ("opt", Value::Int(o)) if (0..=3).contains(o) => p.opt = *o as u8,
+                    ("debug", Value::Bool(d)) => p.debug = *d,
+                    ("leak_check", Value::Bool(l)) => p.leak_check = *l,
+                    ("strict_math", Value::Bool(m)) => p.strict_math = *m,
+                    ("opt", _) => return Err(format!("{}: profile {name}: `opt` is a whole number from 0 to 3", path.display())),
+                    (k @ ("debug" | "leak_check" | "strict_math"), _) => return Err(format!("{}: profile {name}: `{k}` is `true` or `false`", path.display())),
+                    (other, _) => return Err(unknown_field(path, &format!("profile {name}"), other, PROFILE_FIELDS)),
+                }
             }
-            if let Some(Value::Bool(d)) = t.get("debug") {
-                p.debug = *d;
-            }
-            if let Some(Value::Bool(l)) = t.get("leak_check") {
-                p.leak_check = *l;
-            }
+        }
+    }
+    for (key, _, _) in &cfg.root.entries {
+        if !matches!(key.as_str(), "profile" | "targets") {
+            return Err(unknown_field(path, "build.mim", key, &["profile", "targets"]));
         }
     }
     b.targets = strings(cfg.root.get("targets"));
     Ok(b)
+}
+
+const PROFILE_FIELDS: &[&str] = &["opt", "debug", "leak_check", "strict_math"];
+
+/// An unknown setting, with the nearest known one when it is close.
+fn unknown_field(path: &Path, place: &str, got: &str, known: &[&str]) -> String {
+    let dist = |a: &str, b: &str| {
+        let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for i in 1..=a.len() {
+            let mut prev = row[0];
+            row[0] = i;
+            for j in 1..=b.len() {
+                let cur = row[j];
+                row[j] = (row[j] + 1).min(row[j - 1] + 1).min(prev + usize::from(a[i - 1] != b[j - 1]));
+                prev = cur;
+            }
+        }
+        row[b.len()]
+    };
+    let near = known.iter().map(|k| (dist(got, k), *k)).min().filter(|(d, _)| *d <= 3);
+    let hint = match near {
+        Some((_, k)) => format!(" (did you mean `{k}`?)"),
+        None => String::new(),
+    };
+    format!("{}: {place}: unknown setting `{got}`{hint}; the settings are {}", path.display(), known.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", "))
 }
 
 pub fn valid_ident(s: &str) -> bool {
@@ -437,6 +475,28 @@ pub fn scaffold(dir: &Path, name: &str, bin: bool, lib: bool) -> Result<Vec<Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// build.mim: every setting known and of its kind (a misspelt one was
+    /// silently ignored); `strict_math` read
+    #[test]
+    fn build_settings_are_checked() {
+        let dir = std::env::temp_dir().join(format!("mimic-build-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("build.mim");
+        let parse = |src: &str| {
+            std::fs::write(&path, format!("module build\n\n{src}\n")).unwrap();
+            parse_build(&path)
+        };
+        let b = parse("profile release { opt = 2, strict_math = true }").unwrap();
+        assert_eq!((b.release.opt, b.release.strict_math, b.debug.strict_math), (2, true, false));
+        let e = parse("profile release { strict_mth = true }").unwrap_err();
+        assert!(e.contains("unknown setting `strict_mth` (did you mean `strict_math`?)"), "{e}");
+        assert!(parse("profile release { zzz_not_a_field = 42 }").unwrap_err().contains("unknown setting `zzz_not_a_field`"));
+        assert!(parse("profile release { opt = 7 }").unwrap_err().contains("whole number from 0 to 3"));
+        assert!(parse("profile debug { leak_check = 1 }").unwrap_err().contains("`true` or `false`"));
+        assert!(parse("colour = 3").unwrap_err().contains("unknown setting `colour`"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn templates_parse() {
