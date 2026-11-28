@@ -9,6 +9,11 @@ const height = 24
 pub const squares: [i64] = ⍳ 10 ¨ (i => i × i)
 const area: f64 = width × height
 
+module geo {
+    pub const side: f64 = 3.0
+    pub const sides: [i64] = [1 2 3]
+}
+
 fn scaled(k: f64) -> f64 { width × k }
 
 pub fn main() {
@@ -19,4 +24,6 @@ pub fn main() {
     print(area)
     print(scaled(0.5))
     print(⍳ 3 ¨ (i => i + height))
+    print(geo::side × 2.0)
+    print(+/ geo::sides)
 }
