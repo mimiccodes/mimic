@@ -2004,6 +2004,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_each_fn_memo" => ptr.fn_type(&[p, p, p], false),
             "mim_set_index" => void.fn_type(&[p, p, p], false),
             "mim_set_index_v" => ptr.fn_type(&[p, p, p], false),
+            "mim_std_io_flush" => ptr.fn_type(&[], false),
             "mim_set_in_v" => ptr.fn_type(&[p, i64t, p, p], false),
             "mim_shrink_own" => ptr.fn_type(&[p, i64t, i32t], false),
             "mim_truthy" | "mim_as_i64" => self.ctx.i64_type().fn_type(&[p], false),
@@ -6910,6 +6911,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind {
                     let decl = decl.clone();
                     let f = self.extern_fn(&decl);
+                    // a C call that can replace or end the process (execl,
+                    // fork, _exit, …): what the program printed goes out
+                    // first. Output not to a terminal is buffered, and was
+                    // lost before an exec (reported by a user)
+                    let symbol = decl.link_name.as_deref().unwrap_or(&decl.name);
+                    if symbol.starts_with("exec") || symbol.starts_with("posix_spawn") || matches!(symbol, "fork" | "vfork" | "_exit" | "_Exit" | "abort" | "system" | "popen") {
+                        self.call_rt("mim_std_io_flush", &[])?;
+                    }
                     // C reads lists through a pointer: lists in registers go
                     // to the heap first (released below with the others).
                     // C may fill such a buffer: a local list passed this way

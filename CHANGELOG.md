@@ -16,6 +16,7 @@ Every user-visible change, by version. The plan for the versions ahead is in [do
 
 ### Changed
 
+- **Output is written before a C call that replaces the process**: what a program printed just before `execl` (or `fork`, `_exit`, `system`, …) was lost when its output went to a pipe or a file (buffered); it is flushed first now. Reported by a user.
 - **`MIMIC_GPU` values are checked, and `1` has a floor**: `0`/`off` never uses the GPU, unset or `auto` lets the runtime decide, `1`/`on` sends maps of 65,536 elements or more (a smaller one costs more to start than it saves), `always` every map (what the tests use); any other value stops the program with a message, where `2`, `default` or the empty text meant "always". New `os::unset_env(name)`. Reported by a user's game.
 - **Functions passed to a parameter of a declared function type are typed**: with `more: fn(i64) -> bool`, a lambda passed as `more` works on integers (it was typed with unknown arguments, its arithmetic the runtime's generic operators), and a call `more(x)` gives a `bool`. `tokenize` twice as fast (0.87 s → 0.43 s on one core).
 - **Searching text jumps to its first byte**: `find`, `contains`, `replace` and `split` compared the part at every position; they look for its first byte with the C library's vectorised `memchr` now, then compare the rest. `url` 35% faster on one core (3.27 s → 2.11 s), `http_parse` 44% (1.21 s → 0.68 s), `ini` 8%.

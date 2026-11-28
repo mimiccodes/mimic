@@ -425,6 +425,24 @@ fn deep_recursion_on_a_big_stack() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Output printed before a C call that replaces the process (`execl`) is
+/// written first: buffered when not to a terminal, it was lost (reported by
+/// a user)
+#[cfg(unix)]
+#[test]
+fn output_flushed_before_exec() {
+    let dir = std::env::temp_dir().join(format!("mimic-exec-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("ex.mim");
+    std::fs::write(&f, "module main\n\nextern \"C\" {\n    fn execl(path: cstr, arg0: cstr, ...) -> i32\n}\n\npub fn main() {\n    print(\"before exec\")\n    let r = unsafe { c::execl(\"/bin/echo\", \"echo\", \"from echo\", 0) }\n    print(r)\n}\n").unwrap();
+    let out = mimic().args(["build", "--release", "--emit-json"]).arg(&f).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+    let exe = v["artifacts"][0]["path"].as_str().unwrap().to_string();
+    let run = Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "before exec\nfrom echo\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn doc_tests() {
     let dir = std::env::temp_dir().join(format!("mimic-golden-doctest-{}", std::process::id()));
