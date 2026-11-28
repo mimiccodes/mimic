@@ -51,12 +51,27 @@ static mim_val *list_take(int64_t n, mim_val **xs) {
 
 static mim_val *ascii1(unsigned char c); /* (mimic_own.c) */
 
+static int64_t find_bytes(const char *a, int64_t n, const char *b, int64_t m, int64_t from);
+
 mim_val *mim_std_split(mim_val *s, mim_val *sep) {
     const char *a = str_arg(s, "split"), *d = str_arg(sep, "split");
     int64_t n = s->len, m = sep->len;
     int64_t cap = 8, k = 0;
     mim_val **parts = (mim_val **)malloc(sizeof(mim_val *) * (size_t)cap);
     int64_t start = 0;
+    /* a separator: from one place of it to the next (find_bytes) */
+    if (m > 0) {
+        for (;;) {
+            int64_t j = find_bytes(a, n, d, m, start);
+            if (k == cap) parts = (mim_val **)realloc(parts, sizeof(mim_val *) * (size_t)(cap *= 2));
+            parts[k++] = mim_str(a + start, (j < 0 ? n : j) - start);
+            if (j < 0) break;
+            start = j + m;
+        }
+        mim_val *r = list_take(k, parts);
+        free(parts);
+        return r;
+    }
     for (int64_t i = 0; i <= n; i++) {
         int at_sep = m > 0 && i + m <= n && memcmp(a + i, d, (size_t)m) == 0;
         int one_char = m == 0 && i < n; /* split(s, "") → characters (bytes of UTF-8 kept together) */
@@ -222,10 +237,20 @@ mim_val *mim_std_trim(mim_val *s) { return trim_impl(s, 1, 1); }
 mim_val *mim_std_trim_start(mim_val *s) { return trim_impl(s, 1, 0); }
 mim_val *mim_std_trim_end(mim_val *s) { return trim_impl(s, 0, 1); }
 
+/* The first place of b (m bytes) in a (n bytes) from `from`, or -1: memchr
+ * to the next place the first byte matches (vectorised by the C library),
+ * then the rest compared there (a memcmp at every position measured 23% of
+ * `url`, which splits short texts at short separators) */
 static int64_t find_bytes(const char *a, int64_t n, const char *b, int64_t m, int64_t from) {
     if (m == 0) return from <= n ? from : -1;
-    for (int64_t i = from; i + m <= n; i++)
-        if (memcmp(a + i, b, (size_t)m) == 0) return i;
+    if (from < 0 || m > n - from) return -1;
+    const char *p = a + from, *last = a + n - m;
+    while (p <= last) {
+        const char *q = (const char *)memchr(p, (unsigned char)b[0], (size_t)(last - p + 1));
+        if (!q) return -1;
+        if (m == 1 || memcmp(q + 1, b + 1, (size_t)(m - 1)) == 0) return (int64_t)(q - a);
+        p = q + 1;
+    }
     return -1;
 }
 
