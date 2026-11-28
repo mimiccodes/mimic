@@ -440,6 +440,9 @@ fn output_flushed_before_exec() {
     let exe = v["artifacts"][0]["path"].as_str().unwrap().to_string();
     let run = Command::new(&exe).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&run.stdout), "before exec\nfrom echo\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `term::poll_key(ms)`: a key when one is there, None when none comes in
 /// time, so a real-time program reads keys without stopping (reported by a
 /// user's game); read here from a pipe
