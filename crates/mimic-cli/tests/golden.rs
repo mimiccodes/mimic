@@ -440,6 +440,8 @@ fn copies_report_does_not_depend_on_the_cache() {
     let (first, second) = (count(), count());
     assert!(first >= 1, "bwt keeps one copy to report");
     assert_eq!(first, second, "the second run (the build cached) reported differently");
+}
+
 /// `term::poll_key(ms)`: a key when one is there, None when none comes in
 /// time, so a real-time program reads keys without stopping (reported by a
 /// user's game); read here from a pipe
