@@ -60,7 +60,7 @@ fn run_fixtures() {
             (&["--release"], &[]),
             (&["--debug"], &[("MIMIC_THREADS", "8"), ("MIMIC_PAR_GRAIN", "1")]),
             // (and every map the GPU can do on the GPU, where there is one)
-            (&["--release"], &[("MIMIC_THREADS", "1"), ("MIMIC_GPU", "1")]),
+            (&["--release"], &[("MIMIC_THREADS", "1"), ("MIMIC_GPU", "always")]),
             (&["--debug", "--no-net"], &[]),
         ];
         for (k, (profile, env)) in runs.into_iter().enumerate() {

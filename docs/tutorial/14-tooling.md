@@ -455,7 +455,11 @@ fn main() {
 
 Set
 `MIMIC_GPU=0` to keep everything on the CPU, `MIMIC_GPU=1` to send every
-map the GPU can do there, and `MIMIC_GPU_DEBUG=1` to see which kernels ran:
+map of 65,536 elements or more that the GPU can do there (a smaller one
+costs more to start than it saves), `MIMIC_GPU=always` for every such map
+whatever its size (for testing), and `MIMIC_GPU_DEBUG=1` to see which
+kernels ran. Unset, or `auto`, the runtime decides. Any other value stops
+the program with a message:
 
 ```sh
 MIMIC_GPU=1 MIMIC_GPU_DEBUG=1 ./target/release/app

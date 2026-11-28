@@ -19,7 +19,7 @@ limit=""
 command -v timeout >/dev/null && limit="timeout 120"
 for want in "$dir"/*.out; do
     name=$(basename "$want" .out)
-    for run in "debug|" "release|" "debug|MIMIC_THREADS=8 MIMIC_PAR_GRAIN=1" "release|MIMIC_THREADS=1 MIMIC_GPU=1"; do
+    for run in "debug|" "release|" "debug|MIMIC_THREADS=8 MIMIC_PAR_GRAIN=1" "release|MIMIC_THREADS=1 MIMIC_GPU=always"; do
         profile=${run%%|*}
         envs=${run#*|}
         exe=""

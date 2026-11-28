@@ -102,6 +102,16 @@ static mim_val *impl_io_set_env(mim_val *name, mim_val *value) {
     return mim_bool(!io_failed);
 }
 
+static mim_val *impl_io_unset_env(mim_val *name) {
+    io_clear();
+#ifdef _WIN32
+    if (_putenv_s(io_path(name, "unset_env"), "") != 0) io_fail("unset_env", io_path(name, "unset_env"));
+#else
+    if (unsetenv(io_path(name, "unset_env")) != 0) io_fail("unset_env", io_path(name, "unset_env"));
+#endif
+    return mim_bool(!io_failed);
+}
+
 /* print to standard error (a newline follows) */
 static mim_val *impl_eprint(mim_val *v) {
     fflush(stdout);
@@ -1243,6 +1253,7 @@ mim_val *mim_std_os_env(mim_val *name) {
 }
 
 mim_val *mim_std_os_set_env(mim_val *name, mim_val *value) { return io_result(impl_io_set_env(name, value)); }
+mim_val *mim_std_os_unset_env(mim_val *name) { return io_result(impl_io_unset_env(name)); }
 mim_val *mim_std_os_exit(mim_val *code) { return impl_exit(code); }
 mim_val *mim_std_os_pid(void) { return impl_pid(); }
 
