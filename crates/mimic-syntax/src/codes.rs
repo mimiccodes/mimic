@@ -398,6 +398,12 @@ run in parallel, so their effects could happen at any time and in any order.
 
 Do the effect in the code that handles the message instead.";
 
+    IMPURE_CONST = "E0606" "effectful-constant" "a constant whose value has effects"
+"A constant (`const width: f64 = 80.0`, `≝`) stands for one value, worked
+out from other constants and pure functions. Printing, reading files,
+drawing random numbers or calling C in its value would happen once or at
+every use, depending on its type: write a function for that instead.";
+
     // ---- E07xx calls and arguments ----------------------------------------------
     ARG_COUNT = "E0701" "argument-count" "a call with the wrong number of arguments"
 "The function, variant or primitive takes a different number of arguments.

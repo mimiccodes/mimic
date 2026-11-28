@@ -1,0 +1,22 @@
+module main
+
+// constants: `const` (`≝`) at module level, usable wherever an expression
+// is; a list or text is worked out once, then shared
+
+const width: f64 = 80.0
+const height = 24
+≝ names: [str] = ["ada" "alan"]
+pub const squares: [i64] = ⍳ 10 ¨ (i => i × i)
+const area: f64 = width × height
+
+fn scaled(k: f64) -> f64 { width × k }
+
+pub fn main() {
+    print(width)
+    print(height + 1)
+    print(names[1])
+    print(+/ squares)
+    print(area)
+    print(scaled(0.5))
+    print(⍳ 3 ¨ (i => i + height))
+}

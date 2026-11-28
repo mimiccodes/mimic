@@ -493,6 +493,31 @@ impl Parser {
         match self.peek().clone() {
             Tok::Type => Ok(Item::Type(self.type_decl(is_pub, start)?)),
             Tok::Fn => Ok(Item::Fn(self.fn_decl(is_pub, start)?)),
+            // `const width: f64 = 80.0` (`≝`): a function of no arguments,
+            // its name standing for its result wherever it is used
+            Tok::Ident(w) if w == "const" && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Ident(_))) => {
+                self.next();
+                let (name, _) = self.ident()?;
+                let ret = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
+                if !self.eat(&Tok::Assign) && !self.eat(&Tok::Bind) {
+                    return Err(Diag::new(&C::UNEXPECTED_TOKEN, "a constant is written `const name: type = value`", self.span()));
+                }
+                let value = self.expr()?;
+                let span = start.to(self.prev_span());
+                Ok(Item::Fn(FnDecl {
+                    is_const: true,
+                    name,
+                    type_params: Vec::new(),
+                    is_pub,
+                    params: Vec::new(),
+                    ret,
+                    body: Block { stmts: Vec::new(), tail: Some(Box::new(value)), span },
+                    export_c: false,
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                    span,
+                }))
+            }
             // `test "name" { … }`: a test (run by `mimic test`, never part of
             // a build). `test` is a word only here: a variable may be called
             // `test`. It becomes a function named `test name`, which no code
@@ -522,7 +547,7 @@ impl Parser {
                     }
                 }
                 let body = self.block()?;
-                Ok(Item::Fn(FnDecl { name: format!("test {name}"), type_params: vec![], is_pub: false, params, ret: None, body, export_c: false, requires: vec![], ensures: vec![], span: start }))
+                Ok(Item::Fn(FnDecl { is_const: false, name: format!("test {name}"), type_params: vec![], is_pub: false, params, ret: None, body, export_c: false, requires: vec![], ensures: vec![], span: start }))
             }
             Tok::Module => {
                 self.next();
@@ -800,7 +825,7 @@ impl Parser {
             }
         }
         let body = self.block()?;
-        Ok(FnDecl { name, type_params, is_pub, params, ret, body, export_c: false, requires, ensures, span: start })
+        Ok(FnDecl { name, type_params, is_pub, params, ret, body, export_c: false, requires, ensures, is_const: false, span: start })
     }
 
     /// `[T, U]` after a type or function name: type parameters (uppercase names).

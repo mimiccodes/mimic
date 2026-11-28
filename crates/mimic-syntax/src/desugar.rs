@@ -691,7 +691,7 @@ fn lift_in_block(b: &mut Block, owner: &str, type_params: &[String], locals: &[S
         b.tail = tail;
         let mut fparams: Vec<Param> = params.iter().map(|n| Param { name: n.clone(), ty: None, default: None, span }).collect();
         fparams.extend(caps.iter().map(|c| Param { name: c.clone(), ty: None, default: None, span }));
-        out.push(FnDecl { name: hidden, type_params: type_params.to_vec(), is_pub: false, params: fparams, ret: None, body: body_block, export_c: false, requires: vec![], ensures: vec![], span });
+        out.push(FnDecl { is_const: false, name: hidden, type_params: type_params.to_vec(), is_pub: false, params: fparams, ret: None, body: body_block, export_c: false, requires: vec![], ensures: vec![], span });
     }
 }
 
@@ -751,7 +751,7 @@ fn lift_fn(f: &mut FnDecl, counter: &mut usize, out: &mut Vec<FnDecl>) -> Result
         let span = e.span;
         let mut fparams: Vec<Param> = pnames.iter().map(|n| Param { name: n.clone(), ty: None, default: None, span }).collect();
         fparams.extend(caps.iter().map(|c| Param { name: c.clone(), ty: None, default: None, span }));
-        out.push(FnDecl { name: name.clone(), type_params: f.type_params.clone(), is_pub: false, params: fparams, ret: None, body, export_c: false, requires: vec![], ensures: vec![], span });
+        out.push(FnDecl { is_const: false, name: name.clone(), type_params: f.type_params.clone(), is_pub: false, params: fparams, ret: None, body, export_c: false, requires: vec![], ensures: vec![], span });
         // the `arms` expression itself: the first call
         let mut args: Vec<Expr> = params.iter().map(|(_, x)| x.clone()).collect();
         args.extend(caps.iter().map(|c| path(c, span)));
@@ -826,6 +826,7 @@ fn checked(f: &mut FnDecl, requires: Vec<Expr>, ensures: Vec<Expr>, src: &str) -
     let body = Block { stmts, tail: Some(Box::new(p("result"))), span: f.body.span };
     let original = std::mem::replace(&mut f.body, body);
     FnDecl {
+        is_const: false,
         name: inner,
         type_params: f.type_params.clone(),
         is_pub: false,
@@ -942,6 +943,7 @@ fn {run_fn}() {{\n    random::seed({seed})\n    expect_quiet(true)\n    let star
     let generated = crate::parser::parse_file(&text).map_err(|d| Diag::new(&C::UNSUPPORTED_SYNTAX, format!("internal: the property test could not be generated: {}", d.msg), f.span))?;
     // the body becomes a function of the parameters; the test runs the search
     let body = FnDecl {
+        is_const: false,
         name: body_fn,
         type_params: vec![],
         is_pub: false,

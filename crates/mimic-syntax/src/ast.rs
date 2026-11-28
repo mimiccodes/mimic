@@ -45,6 +45,9 @@ pub struct FnDecl {
     pub requires: Vec<Expr>,
     /// `ensures result >= 0`: checked when it returns, `result` its value
     pub ensures: Vec<Expr>,
+    /// `const width: f64 = 80.0` (`≝`): a module-level value, written as a
+    /// function of no arguments whose name stands for its result
+    pub is_const: bool,
     pub span: Span,
 }
 

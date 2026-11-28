@@ -484,6 +484,7 @@ impl<'a> Lexer<'a> {
             '∀' => Tok::Ident("for".into()),
             // loops (`⟳ i < n { … }`, `↯`)
             '⟳' => Tok::Ident("while".into()),
+            '≝' => Tok::Ident("const".into()),
             '↯' => Tok::Ident("break".into()),
             '⎘' => Tok::Ident("include".into()),
             '⌈' | '⌊' => {
@@ -833,7 +834,7 @@ mod tests {
         }
         assert!(toks("a += b").contains(&Tok::AddAssign));
         assert!(!toks("a + == b").contains(&Tok::AddAssign));
-        let keywords = ["module", "fn", "pub", "mut", "if", "else", "return", "use", "as", "extern", "unsafe", "trusted", "type", "match", "with", "true", "false", "and", "or", "not", "div", "arms", "test", "for", "include", "while", "break"];
+        let keywords = ["module", "fn", "pub", "mut", "if", "else", "return", "use", "as", "extern", "unsafe", "trusted", "type", "match", "with", "true", "false", "and", "or", "not", "div", "arms", "test", "for", "include", "while", "break", "const"];
         for w in keywords {
             let g = crate::glyphs::SYNTAX_GLYPHS.iter().find(|g| g.word == w).unwrap_or_else(|| panic!("`{w}` has no glyph"));
             assert_eq!(toks(g.glyph), toks(w), "{} for {w}", g.glyph);
