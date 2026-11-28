@@ -115,8 +115,6 @@ check tuple_type      '    let v: V = (1, 2)
 check inflate         '    print(compress::inflate(compress::deflate(bytes::from([1 2 3]))))'
 check bytes_try_from  '    print(bytes::try_from([1 256]))'
 check bytes_clamped   '    print(bytes::clamped([¯5 300 7]))'
-check poll_key 'let k = term::poll_key(0)
-    print(k)'
 
 echo
 echo "$missing of $total checks missing (docs/gaps.md)"

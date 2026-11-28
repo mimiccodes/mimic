@@ -312,8 +312,9 @@ The 32-bit results are from 0 to 2^32 - 1; the 64-bit ones use every bit, so as 
 
 | Function | Result |
 |---|---|
-| `term::raw(on)` | `Result[bool, str]`. Raw mode: keys arrive one at a time, without echo or line editing. `\n` still starts a new line, and Ctrl-C still stops the program (or calls `os::on_interrupt`). The terminal is restored when the program ends. |
+| `term::raw(on)` | `Result[bool, str]`. Raw mode: keys arrive one at a time, without echo or line editing. `\n` still starts a new line, and Ctrl-C still stops the program (or calls `os::on_interrupt`). The terminal is restored when the program ends, and on Ctrl-C or `SIGTERM` too (the cursor shown and the normal screen back), unless the program set `os::on_interrupt`. |
 | `term::read_key()` | `Option[str]`: one key, as a word (`"up"`, `"down"`, `"left"`, `"right"`, `"enter"`, `"tab"`, `"backspace"`, `"escape"`, `"delete"`, `"home"`, `"end"`, `"page_up"`, `"page_down"`, `"insert"`, `"f1"`… `"f12"`, `"ctrl-a"`… `"ctrl-z"`) or the character typed. It reads the keyboard directly, so do not mix it with `io::read_line` on the same input. |
+| `term::poll_key(ms)` | `Option[str]`: a key as `read_key` gives it, or `None` when none comes within `ms` milliseconds (`0`: only a key already waiting); for a loop that must not stop, as a game's. |
 | `term::size()` | `Option[term::Size]`: `{ columns, rows }`, or `None` without a terminal |
 | `term::is_terminal(stream)` | `bool`: 0 standard input, 1 standard output, 2 standard error |
 | `term::clear()`, `term::move_to(column, row)` | Clear the screen; move the cursor (from 0, top left) |
