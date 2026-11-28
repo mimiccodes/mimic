@@ -312,6 +312,41 @@ impl Tr {
 
 /// The kernel for a fused map of `root` producing `out` elements, if the
 /// GPU computes it exactly. `nslots`: the plan's slots.
+/// Why a map has no GPU kernel (when map_kernel gives none): the first
+/// part of it a kernel cannot compute, for `mimic why` (a user saw which
+/// maps went to the GPU but never why one did not).
+pub(crate) fn why_not(root: &Node, out: El) -> String {
+    fn walk(n: &Node) -> Option<String> {
+        match n {
+            Node::Leaf(_, el) if !matches!(el, El::F32 | El::I32 | El::I64 | El::Bool) => {
+                Some(format!("it reads a list of {} (kernels read lists of f32, i32, i64 and truth values; f64 is not on every GPU)", el_name(*el)))
+            }
+            Node::LeafObj(_) => Some("it reads records (kernels work on lists of numbers)".into()),
+            Node::Scalar(_, t) if !matches!(t, Ty::I64 | Ty::Bool | Ty::F64) => Some(format!("it uses a value of type {t} computed before the loop")),
+            Node::Apply { f, msl: None, .. } => Some(format!(
+                "it calls `{}`, which has no GPU version: a function a kernel runs may work only on its own numbers (f32, i32, i64, truth values), not read lists, records, text or f64",
+                f.rsplit("::").next().unwrap_or(f)
+            )),
+            Node::Apply { arg, .. } | Node::Un(_, arg) | Node::Narrow(_, arg) | Node::Rev(_, arg) | Node::Shift(_, arg) => walk(arg),
+            Node::Bin(_, a, b) => walk(a).or_else(|| walk(b)),
+            Node::Sel(c, a, b) => walk(c).or_else(|| walk(a)).or_else(|| walk(b)),
+            _ => None,
+        }
+    }
+    fn el_name(el: El) -> &'static str {
+        match el {
+            El::F64 => "f64",
+            El::U8 => "bytes",
+            El::Char | El::Str => "text",
+            _ => "values of another kind",
+        }
+    }
+    walk(root).unwrap_or_else(|| match out {
+        El::F32 | El::I32 | El::I64 | El::Bool => "an operation in it has no GPU form (or the kernel would need more than 30 lists)".into(),
+        el => format!("it makes a list of {} (kernels make lists of f32, i32, i64 and truth values)", el_name(el)),
+    })
+}
+
 pub(crate) fn map_kernel(root: &Node, out: El, nslots: usize) -> Option<Kernel> {
     let mut tr = Tr { long_math: false, defs: String::new(), guards: Vec::new(), bufs: Vec::new(), args: vec![Arg::None; nslots], cost: 0 };
     let (x, t) = tr.node(root, "i")?;
