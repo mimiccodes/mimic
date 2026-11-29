@@ -1625,6 +1625,18 @@ impl Walk<'_, '_> {
                 if matches!(index.kind, ExprKind::Tuple(_)) {
                     return if b == Ty::Never { Ty::Never } else { Ty::Dyn }; // m[i, j]
                 }
+                // a number has no elements: `px[0]` where `m ¨ (px => …)`
+                // hands each number of a matrix, not its rows, stopped the
+                // program when it ran
+                if matches!(b, Ty::I64 | Ty::F64 | Ty::Bool | Ty::I32 | Ty::F32) {
+                    let p = self.inf.p;
+                    self.err(
+                        Diag::new(&C::TYPE_MISMATCH, format!("cannot index a number: this is `{}`, not a list", show(p, b)), base.span)
+                            .note("`xs ¨ f` hands `f` each element: each number of a list of numbers, and of a matrix too, not its rows")
+                            .help("for a matrix's rows, index it by row (`⍳ (⍴ m)[0] ¨ (r => m[r, 0])`), or `⍉` it and work on each column whole"),
+                    );
+                    return Ty::Dyn;
+                }
                 if let Ty::Map(id) = b {
                     let (mk, _) = map_kv(id);
                     if !self.compatible_with(mk, kt) {
