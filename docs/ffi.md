@@ -161,6 +161,8 @@ c::count_up(3, (i, ud) => print("visit {i}"), 0)
 * Callbacks must be called while the C function runs, on its thread: comparators, integrators, iterators, `sqlite3_exec`. Nested callbacks are supported.
 * A C library that keeps a callback for later (`pthread_create`, `signal`, `atexit`) needs the function value kept alive. That is not supported yet.
 
+Output printed by Mimic is buffered when it does not go to a terminal. Before a C call that can replace or end the process (`exec…`, `fork`, `vfork`, `_exit`, `abort`, `system`, `popen`, `posix_spawn…`), the compiler writes it out first, so nothing printed before it is lost. For any other C function that writes to the same file descriptor, call `io::flush()` first.
+
 ### Varargs
 
 Variadic C functions (`printf`, `snprintf`, `open`) are imported, and can be declared by hand with `...`:
