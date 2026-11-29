@@ -314,8 +314,12 @@ pub enum Op {
     Record { tid: usize, fields: Vec<Val>, moves: Vec<bool> },
     /// Field `k` of a record on the heap: borrowed from a borrowed record,
     /// its own reference from an owned one, unless `borrow` (set by
-    /// [`own`]: the record is kept until the field's last use).
-    Field { base: Val, tid: usize, k: u32, borrow: bool },
+    /// [`own`]: the record is kept until the field's last use). `take` (set
+    /// by [`own`]): the last read of the field from an owned record that a
+    /// `with` writes it again in: taken out of the record (its slot left
+    /// empty) when the record is held once, so the list it gives is held
+    /// once too and changes in place.
+    Field { base: Val, tid: usize, k: u32, borrow: bool, take: bool },
     /// `{ base with … }` of a record on the heap: fields `k` replaced
     /// (owned). It changes the record in place when it is held once:
     /// `moved` (set by [`own`]) hands it the base, an owned value at its
@@ -589,8 +593,8 @@ fn region(out: &mut String, r: &Region, depth: usize) {
                 let a: Vec<String> = fields.iter().map(|v| v.to_string()).collect();
                 let _ = writeln!(out, "record #{tid}({}): {}", a.join(", "), i.ty.name());
             }
-            Op::Field { base, k, borrow, .. } => {
-                let _ = writeln!(out, "{}{base}.field {k}: {}", if *borrow { "borrow " } else { "" }, i.ty.name());
+            Op::Field { base, k, borrow, take, .. } => {
+                let _ = writeln!(out, "{}{base}.field {k}: {}", if *borrow { "borrow " } else if *take { "take " } else { "" }, i.ty.name());
             }
             Op::Put { list, index, value, moved } => {
                 let _ = writeln!(out, "put {}{list}[{index}] = {value}: {}", if *moved { "move " } else { "" }, i.ty.name());

@@ -23,6 +23,7 @@ use crate::{Function, Inst, Op, Region, Ty, Val, owns};
 /// Places the drops and moves of the whole function.
 pub fn function(f: &mut Function) {
     SELF.with(|n| *n.borrow_mut() = f.name.rsplit("::").next().unwrap_or("").to_string());
+    field_takes(&mut f.body);
     let mut next = f.values;
     region(&mut f.body, &mut next, &[], &[]);
     f.values = next;
@@ -41,7 +42,8 @@ fn region(r: &mut Region, next: &mut u32, given: &[Val], outer: &[Val]) {
     let fields: Vec<(usize, Val, Val)> = r.insts.iter().enumerate().filter_map(|(k, i)| if let Op::Field { base, .. } = i.op { Some((k, i.dst, base)) } else { None }).collect();
     for (k, dst, base) in fields {
         let root = alias.iter().find(|a| a.0 == base).map_or(base, |a| a.1);
-        if matches!(r.insts[k].ty, Ty::List(_) | Ty::Rec(_)) && roots.contains(&root) && r.result != Some(dst) && !in_regions(r, dst) {
+        let taken = matches!(r.insts[k].op, Op::Field { take: true, .. });
+        if !taken && matches!(r.insts[k].ty, Ty::List(_) | Ty::Rec(_)) && roots.contains(&root) && r.result != Some(dst) && !in_regions(r, dst) {
             if let Op::Field { borrow, .. } = &mut r.insts[k].op {
                 *borrow = true;
             }
@@ -133,6 +135,128 @@ fn region(r: &mut Region, next: &mut u32, given: &[Val], outer: &[Val]) {
         *next += 1;
         r.insts.insert(j, Inst { dst, ty: Ty::Unit, op: Op::Drop(v), span });
     }
+}
+
+/// Where a value is used: the path of (instruction, region) from the
+/// function's body down to the instruction that reads it (its region
+/// `usize::MAX`: the instruction itself; an index past the last
+/// instruction: the region's result), each level marked when it is a loop.
+type Place = Vec<(usize, usize, bool)>;
+
+/// What a use of a record does with it.
+#[derive(Clone, PartialEq)]
+enum Use {
+    /// reads field `k`
+    Field(u32),
+    /// is the base of a `with` writing these fields with new values (not
+    /// changing them from the old ones)
+    With(Vec<u32>, Vec<u32>),
+    /// anything else (handed to a call, yielded, embedded, …)
+    Whole,
+}
+
+/// Marks the field reads that can take their field out of the record
+/// ([`Op::Field`]'s `take`): a list or record field of a record the function
+/// owns, read once on its path, where everything that can run after the read
+/// only reads other fields of the record or is a `with` on it writing that
+/// field anew. (`let o = if c { push(s.out, x) } else { s.out }` then
+/// `{ s with out: o }`: the list goes through a `let` and an `if` on its way
+/// back into the record, and changes in place there instead of being copied
+/// on every step.) Reads inside a loop of the record's region stay as they are
+/// (the loop runs them again).
+fn field_takes(body: &mut Region) {
+    fn scan(r: &Region, at: &mut Place, owned: &mut Vec<(Val, Place)>, uses: &mut Vec<(Val, Place, Use, Val)>) {
+        for (j, i) in r.insts.iter().enumerate() {
+            let mut here = at.clone();
+            here.push((j, usize::MAX, false));
+            if owns(i) && matches!(i.ty, Ty::Rec(_)) {
+                owned.push((i.dst, at.clone()));
+            }
+            let ops = i.op.operands();
+            for v in ops.iter().copied().collect::<std::collections::BTreeSet<_>>() {
+                let u = match &i.op {
+                    Op::Field { base, k, .. } if *base == v => Use::Field(*k),
+                    Op::With { base, fields, changes, .. } if *base == v && ops.iter().filter(|o| **o == v).count() == 1 => {
+                        Use::With(fields.iter().map(|f| f.0).collect(), changes.iter().map(|c| c.0).collect())
+                    }
+                    _ => Use::Whole,
+                };
+                uses.push((v, here.clone(), u, i.dst));
+            }
+            let is_loop = matches!(i.op, Op::Loop { .. });
+            for (g, reg) in i.op.regions().into_iter().enumerate() {
+                at.push((j, g, is_loop));
+                scan(reg, at, owned, uses);
+                at.pop();
+            }
+        }
+        if let Some(v) = r.result {
+            let mut here = at.clone();
+            here.push((r.insts.len(), usize::MAX, false));
+            uses.push((v, here, Use::Whole, Val(u32::MAX)));
+        }
+    }
+    let (mut owned, mut uses) = (Vec::new(), Vec::new());
+    scan(body, &mut Vec::new(), &mut owned, &mut uses);
+    // how a use `b` stands to the read `a`: in another branch of an `if`
+    // (None), or before (Some(false)) or after (Some(true)) it
+    let order = |a: &Place, b: &Place| -> Option<bool> {
+        let d = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        let (x, y) = (a[d], b[d]);
+        if x.0 == y.0 {
+            // the same instruction: two of its regions (an `if`'s branches;
+            // a loop's run again and again: after), or the instruction
+            // itself and a region of it (an `if`'s condition runs first)
+            if x.1 != usize::MAX && y.1 != usize::MAX {
+                return if x.2 { Some(true) } else { None };
+            }
+            return Some(y.1 != usize::MAX);
+        }
+        Some(y.0 > x.0)
+    };
+    let mut takes = Vec::new();
+    for (f, at, u, dst) in &uses {
+        let Use::Field(k) = u else { continue };
+        let Some((_, home)) = owned.iter().find(|(v, _)| v == f) else { continue };
+        // (not inside a loop of the record's region)
+        if !at.starts_with(home) || at[home.len()..].iter().any(|l| l.2) {
+            continue;
+        }
+        let ok = uses.iter().filter(|(v, p, _, d)| v == f && !(p == at && d == dst)).all(|(_, p, w, _)| match (order(at, p), w) {
+            (None, _) => true,
+            (_, Use::Field(j)) => j != k,
+            (Some(false), _) => true,
+            (Some(true), Use::With(writes, changes)) => writes.contains(k) && !changes.contains(k),
+            (Some(true), _) => false,
+        });
+        if ok {
+            takes.push(*dst);
+        }
+    }
+    fn mark(r: &mut Region, takes: &[Val]) {
+        for i in &mut r.insts {
+            if takes.contains(&i.dst)
+                && matches!(i.ty, Ty::List(_) | Ty::Rec(_))
+                && let Op::Field { take, .. } = &mut i.op
+            {
+                *take = true;
+            }
+            match &mut i.op {
+                Op::If { then, els, .. } => {
+                    mark(then, takes);
+                    mark(els, takes);
+                }
+                Op::Loop { done, step, .. } => {
+                    if let Some(d) = done {
+                        mark(d, takes);
+                    }
+                    mark(step, takes);
+                }
+                _ => {}
+            }
+        }
+    }
+    mark(body, &takes);
 }
 
 thread_local! {
@@ -331,7 +455,7 @@ mod tests {
         let mut body = Region {
             insts: vec![
                 inst(1, rec, Op::Take(0)),
-                inst(2, list(), Op::Field { base: Val(1), tid: 0, k: 0, borrow: false }),
+                inst(2, list(), Op::Field { base: Val(1), tid: 0, k: 0, borrow: false, take: false }),
                 inst(3, Ty::I64, Op::Len(Val(2))),
                 call(4, Ty::I64, vec![Val(1)], vec![true]),
                 inst(5, Ty::I64, Op::Len(Val(2))),

@@ -46,7 +46,13 @@ nothing else holds it. No annotation: the language does not change.
 * **Taking a field.** `{ s with f: put(s.f, i, x) }`, `s` consumed: the
   field's list is taken out of `s` first (its slot cleared), so the list
   is held once and changed in place, then stored back. This generalises
-  the code generator's "steal" of a field.
+  the code generator's "steal" of a field. And where the list goes
+  through other values on its way back: `let o = if c { push(s.out, x) }
+  else { s.out }` then `{ s with out: o }`. The read of `s.out` is the
+  field's last on its path, and everything after it reads other fields
+  or is a `with` writing `out` anew, so the read takes the list out
+  (when `s` is held once; else it takes a reference of its own) and the
+  pushes change it in place (`field_takes` in own.rs).
 * **Reads before a change.** `let x = s.v[i]` then `{ s with v: put(s.v,
   j, x) }`: a borrowed read ends where its value is last used, so the
   change still finds the list held once (`diff`).

@@ -1,0 +1,34 @@
+module main
+
+// a record's list read through a `let` and an `if` on its way back into
+// the record: taken out (held once), so each push is in place
+type St = { i: i64, run: i64, out: [i64], seen: [i64] }
+
+fn step(s: St, n: i64) -> St {
+    if s.i % 7 == 0 {
+        { s with i: s.i + 1, run: s.run + 1 }
+    } else {
+        let o = if s.run > 0 { push(s.out, 1000 + s.run) } else { s.out }
+        let o2 = push(push(o, s.i), s.i * 2)
+        let h = s.i % 8
+        { s with i: s.i + 1, run: 0, out: o2, seen: put(s.seen, h, s.seen[h] + 1) }
+    }
+}
+
+// the field read again after it is taken: shared, not taken
+fn both(s: St) -> (St, i64) {
+    let o = push(s.out, 5)
+    ({ s with out: o }, ≢ s.out)
+}
+
+fn main() {
+    let start = St { i: 0, run: 0, out: [], seen: 0 ⥊ [8] }
+    let end = start ▷ settle(s => step(s, 0), s => s.i == 20000)
+    print(≢ end.out)
+    print(end.out ▷ +/)
+    print(end.seen)
+    let (b, n) = both(end)
+    print(≢ b.out)
+    print(n)
+    print(≢ end.out)
+}

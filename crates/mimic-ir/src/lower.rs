@@ -1056,7 +1056,7 @@ impl Lower<'_> {
                     return None;
                 }
                 let b = self.expr(r, base)?;
-                Some(self.emit(r, ty, Op::Field { base: b, tid: id as usize, k: k as u32, borrow: false }, e.span))
+                Some(self.emit(r, ty, Op::Field { base: b, tid: id as usize, k: k as u32, borrow: false, take: false }, e.span))
             }
             // `{ r with f: x, … }` of a record on the heap, each new value of
             // the type its field declares. A list of i64 changed from its own

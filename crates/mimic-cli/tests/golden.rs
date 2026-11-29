@@ -2499,6 +2499,18 @@ fn test_coverage() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `mimic check --copies`: a record's list read through a `let` and an
+/// `if` on its way back into the record is taken out of it, not copied
+#[test]
+fn field_take_copies_nothing() {
+    let f = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run/field_take.mim");
+    let out = mimic().args(["check", "--copies", "--emit-json"]).arg(&f).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("{e}: {text}"));
+    assert_eq!(v["count"], 0, "{v}");
+}
+
 /// `mimic check --copies`: a change that cannot be made in place is listed
 /// with its reason; one handed its value is not.
 #[test]
