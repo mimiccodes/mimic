@@ -567,6 +567,77 @@ pub fn list_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Reg
     cur != var && step.result == Some(cur)
 }
 
+/// Whether a loop over a record (`var`) may keep the record's fields as
+/// loop variables of their own: its regions only read its fields (a list
+/// field only measured and read, `len` and an element), and the step makes
+/// the next state from it by `with`s handed it at its last use (a list
+/// field replaced, or changed by `push`, `put`, `concat`), through `if`s
+/// whose branches each do so, the last the state it yields. Nothing else
+/// sees the record (no call, no embedding, no other reference), so the
+/// code generator can take it apart before the loop and put it back after.
+pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Region) -> bool {
+    if !matches!(var_ty, Ty::Rec(_)) {
+        return false;
+    }
+    let list = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0));
+    // the lists read off the record: used only by `len`, an element, a
+    // drop (the record keeps them)
+    fn reads_only(r: &Region, l: Val) -> bool {
+        r.result != Some(l)
+            && r.insts.iter().all(|i| match &i.op {
+                Op::Len(_) | Op::Drop(_) => true,
+                Op::Index(_, k, _) => *k != l,
+                op => !op.operands().contains(&l) && op.regions().iter().all(|r| reads_only(r, l)),
+            })
+    }
+    // `r` given the record as `cur`: what it yields, the record made from
+    // it (None: not of this shape). `whole`: the region the field reads
+    // are checked in (the step's own, or the done region).
+    fn walk(r: &Region, mut cur: Val, list: Ty, whole: &Region, may_change: bool) -> Option<Val> {
+        for i in &r.insts {
+            match &i.op {
+                Op::Field { base, borrow, .. } if *base == cur => {
+                    if i.ty == list {
+                        // (in the step, borrowed: read before the record
+                        // is changed, which may change the list in place)
+                        if (may_change && !*borrow) || !reads_only(whole, i.dst) {
+                            return None;
+                        }
+                    } else if !matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool) {
+                        return None;
+                    }
+                }
+                Op::With { base, moved: true, fields, .. } if *base == cur && may_change => {
+                    if fields.iter().any(|(_, v)| *v == cur) {
+                        return None;
+                    }
+                    cur = i.dst;
+                }
+                Op::If { cond, then, els } if *cond != cur && (then.mentions(cur) || els.mentions(cur)) && may_change => {
+                    let a = walk(then, cur, list, whole, true)?;
+                    let b = walk(els, cur, list, whole, true)?;
+                    if then.result != Some(a) || els.result != Some(b) || a == cur || b == cur {
+                        return None;
+                    }
+                    cur = i.dst;
+                }
+                op => {
+                    if op.operands().contains(&cur) || op.regions().iter().any(|r| r.mentions(cur)) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(cur)
+    }
+    if let Some(d) = done
+        && (walk(d, var, list, d, false) != Some(var) || d.result == Some(var))
+    {
+        return false;
+    }
+    walk(step, var, list, step, true).is_some_and(|c| c != var && step.result == Some(c))
+}
+
 /// Whether the instruction gives a value on the heap it owns (a list or a
 /// record): a call's, an `if`'s (both branches then yield owned values), a
 /// record made or changed, a parameter taken over, …

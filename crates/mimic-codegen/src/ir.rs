@@ -90,6 +90,32 @@ pub(crate) fn checker_ty(t: mimic_ir::Ty) -> Ty {
     }
 }
 
+/// A record a loop keeps as loop variables (see
+/// mimic_ir::record_in_registers): the record itself, held once by the
+/// loop, its slots for lists emptied (it is only put back together when the
+/// loop ends), and each field's value.
+#[derive(Clone)]
+pub(crate) struct RegRec<'ctx> {
+    shell: PointerValue<'ctx>,
+    tid: usize,
+    fields: Vec<RegField<'ctx>>,
+}
+
+/// A field of a [`RegRec`]: a number (stored raw in the record), or a list
+/// of i64 kept in registers as [`Cg::reg_lists`]'s are.
+#[derive(Clone, Copy)]
+pub(crate) enum RegField<'ctx> {
+    Num(BasicValueEnum<'ctx>, Ty),
+    List(PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>),
+}
+
+/// What a field of a record kept in registers is (see [`Cg::reg_fields`]).
+#[derive(Clone, Copy)]
+pub(crate) enum RegKind {
+    Num(El, Ty),
+    List,
+}
+
 /// One change of a list of i64, its numbers computed.
 #[derive(Clone)]
 enum Ch<'ctx> {
@@ -233,7 +259,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let part = self.val_of(x, es[*k as usize], true);
                     self.as_ty(part, ty, "part of the result")?
                 }
-                Op::If { cond, then, els } => self.ir_if(f, ty, get(vals, *cond)?, then, els, vals)?,
+                Op::If { cond, then, els } => self.ir_if(f, ty, i.dst, get(vals, *cond)?, then, els, vals)?,
                 Op::Loop { init, var, count, done, step, moved } => {
                     let (init, count) = (get(vals, *init)?, count.map(|c| get(vals, c)).transpose()?);
                     // a state on the heap: the loop holds a reference of its
@@ -243,7 +269,14 @@ impl<'ctx> Cg<'ctx, '_> {
                         V::P(p, false) => self.own(V::P(p, false))?,
                         x => x,
                     };
-                    if mimic_ir::list_in_registers(*var, i.ty, done.as_ref(), step) {
+                    let rec = match i.ty {
+                        mimic_ir::Ty::Rec(Ty::Obj(t)) if self.in_place_ok() && mimic_ir::record_in_registers(*var, i.ty, done.as_ref(), step) => self.reg_fields(t as usize),
+                        _ => None,
+                    };
+                    if let Some(kinds) = rec {
+                        let mimic_ir::Ty::Rec(Ty::Obj(t)) = i.ty else { unreachable!() };
+                        self.ir_loop_rec(f, t as usize, kinds, init, *var, count, done.as_ref(), step, vals)?
+                    } else if self.in_place_ok() && mimic_ir::list_in_registers(*var, i.ty, done.as_ref(), step) {
                         self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals)?
                     } else {
                         self.ir_loop(f, ty, init, *var, count, done.as_ref(), step, vals)?
@@ -370,6 +403,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 // a field read in place: a number stored raw loaded, else
                 // borrowed from a borrowed record, its own reference from an
                 // owned one (released after its last use, as any)
+                Op::Field { base: b, k, .. } if self.reg_recs.contains_key(&b.0) => match self.reg_recs[&b.0].fields[*k as usize] {
+                    RegField::Num(x, t) => self.val_of(x, t, false),
+                    RegField::List(p, n, room) => {
+                        self.reg_lists.insert(i.dst.0, (p, n, room));
+                        V::P(p, false)
+                    }
+                },
                 Op::Field { base: b, tid, k, borrow, take } => {
                     let base = get(vals, *b)?;
                     let tid = *tid;
@@ -416,6 +456,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 // on a copy): the base handed over when the IR moves it there,
                 // else a reference of its own; each new value moved in or lent,
                 // as a record's
+                Op::With { base, fields, moved: true, changes, .. } if self.reg_recs.contains_key(&base.0) => {
+                    let r = self.reg_with(self.reg_recs[&base.0].clone(), fields, changes, vals)?;
+                    let shell = r.shell;
+                    self.reg_recs.insert(i.dst.0, r);
+                    V::P(shell, true)
+                }
                 Op::With { base, tid, fields, moved, moves, changes } => {
                     let b = get(vals, *base)?;
                     let b = match b {
@@ -511,6 +557,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                 }
                 // an owned list's last use is past: released now
+                // a list read off a record kept in registers: the record keeps it
+                Op::Drop(v) if self.reg_lists.contains_key(&v.0) => self.null(),
                 Op::Drop(v) => {
                     let x = get(vals, *v)?;
                     self.drop_tmp(x)?;
@@ -1121,7 +1169,262 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(V::P(p, true))
     }
 
-    fn ir_if(&mut self, f: &Function, ty: Ty, cond: V<'ctx>, then: &Region, els: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+    /// The fields of record `tid` when each can be a loop variable of its
+    /// own: a number the record stores raw, or a list of i64.
+    fn reg_fields(&self, tid: usize) -> Option<Vec<RegKind>> {
+        let td = &self.p.types[tid];
+        let mimic_syntax::ast::TypeKind::Record(fs) = &td.decl.kind else { return None };
+        let tys: Vec<Ty> = fs.iter().map(|f| mimic_check::types::ann_in(self.p, td.module, &f.1).unwrap_or(Ty::Dyn)).collect();
+        let mut out = Vec::new();
+        for (k, t) in tys.iter().enumerate() {
+            out.push(match self.raw_field(tid, None, k) {
+                Some(el) => RegKind::Num(el, *t),
+                None if *t == Ty::Arr(El::I64, 0) => RegKind::List,
+                None => return None,
+            });
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// A loop over a record kept in registers (see
+    /// mimic_ir::record_in_registers): the record made held once before
+    /// it and taken apart (its lists taken out, each made held once and of
+    /// i64), each field a phi of its own (a list's pointer, length and
+    /// room), and the record put back together when the loop ends.
+    #[allow(clippy::too_many_arguments)]
+    fn ir_loop_rec(&mut self, f: &Function, tid: usize, kinds: Vec<RegKind>, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let V::P(x0, _) = self.boxed(init)? else { return Err("internal compiler error: a record loop's state not on the heap".into()) };
+        let V::P(shell, _) = self.call_rt_ptr("mim_obj_unique", &[x0.into()])? else { return Err("internal compiler error: a record not on the heap".into()) };
+        let mut start = Vec::new();
+        for (k, kind) in kinds.iter().enumerate() {
+            let fp = self.slot_ptr(shell, k)?;
+            start.push(match *kind {
+                RegKind::Num(el, t) => {
+                    let x = self.load_raw(fp, el)?;
+                    let x = self.as_ty(x, t, "field")?;
+                    RegField::Num(self.basic(x), t)
+                }
+                RegKind::List => {
+                    let l = self.b.build_load(self.ptr, fp, "field").s()?.into_pointer_value();
+                    self.b.build_store(fp, self.ptr.const_null()).s()?;
+                    let l = self.rt_list_fn("mim_own_i64", &[l.into()])?;
+                    let (n, room) = self.reg_header(l)?;
+                    RegField::List(l, n, room)
+                }
+            });
+        }
+        let count_flag = self.count_loop()?;
+        let n = match count {
+            Some(c) => {
+                let n = self.to_i64(c)?;
+                let neg = self.b.build_int_compare(inkwell::IntPredicate::SLT, n, i64t.const_zero(), "").s()?;
+                self.panic_if(neg, "evolve: the number of steps cannot be negative")?;
+                Some(n)
+            }
+            None => None,
+        };
+        let fun = self.cur_fn.ok_or("internal compiler error: a loop outside a function")?;
+        let pre = self.b.get_insert_block().unwrap();
+        let head = self.ctx.append_basic_block(fun, "loop");
+        let body = self.ctx.append_basic_block(fun, "loop_step");
+        let out = self.ctx.append_basic_block(fun, "loop_done");
+        self.b.build_unconditional_branch(head).s()?;
+        self.b.position_at_end(head);
+        let mut phis = Vec::new();
+        let mut cur = Vec::new();
+        for fl in &start {
+            match *fl {
+                RegField::Num(x, t) => {
+                    let p = self.b.build_phi(x.get_type(), "field").s()?;
+                    cur.push(RegField::Num(p.as_basic_value(), t));
+                    phis.push(vec![p]);
+                }
+                RegField::List(..) => {
+                    let (pp, lp, rp) = (self.b.build_phi(self.ptr, "list").s()?, self.b.build_phi(i64t, "len").s()?, self.b.build_phi(i64t, "room").s()?);
+                    cur.push(RegField::List(pp.as_basic_value().into_pointer_value(), lp.as_basic_value().into_int_value(), rp.as_basic_value().into_int_value()));
+                    phis.push(vec![pp, lp, rp]);
+                }
+            }
+        }
+        let ip = match n {
+            Some(_) => Some(self.b.build_phi(i64t, "i").s()?),
+            None => None,
+        };
+        // (the values kept in registers are this loop's alone: forgotten
+        // after it, as IR values are numbered afresh in each function)
+        let before: std::collections::HashSet<u32> = self.reg_recs.keys().copied().collect();
+        let before_lists: std::collections::HashSet<u32> = self.reg_lists.keys().copied().collect();
+        self.reg_recs.insert(var.0, RegRec { shell, tid, fields: cur.clone() });
+        vals[var.0 as usize] = Some(V::P(shell, false));
+        let stop = match (n, done) {
+            (Some(n), _) => {
+                let i = ip.unwrap().as_basic_value().into_int_value();
+                self.b.build_int_compare(inkwell::IntPredicate::SGE, i, n, "").s()?
+            }
+            (None, Some(d)) => {
+                let v = self.ir_region(f, d, vals)?;
+                self.truth(v)?
+            }
+            (None, None) => return Err("internal compiler error: a loop with no end".into()),
+        };
+        self.b.build_conditional_branch(stop, out, body).s()?;
+        self.b.position_at_end(body);
+        vals[var.0 as usize] = Some(V::P(shell, true));
+        let counted = self.count_step(count_flag)?;
+        self.ir_region(f, step, vals)?;
+        let next = step.result.and_then(|r| self.reg_recs.get(&r.0).cloned()).ok_or("internal compiler error: a record loop's step gives no record")?;
+        self.count_step_end(counted)?;
+        let latch = self.b.get_insert_block().unwrap();
+        if let Some(ip) = ip {
+            let i = ip.as_basic_value().into_int_value();
+            let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+            ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
+        }
+        self.b.build_unconditional_branch(head).s()?;
+        for ((ps, a), b) in phis.iter().zip(&start).zip(&next.fields) {
+            match (a, b) {
+                (RegField::Num(x0, _), RegField::Num(x1, _)) => ps[0].add_incoming(&[(x0, pre), (x1, latch)]),
+                (RegField::List(p0, n0, r0), RegField::List(p1, n1, r1)) => {
+                    ps[0].add_incoming(&[(p0, pre), (p1, latch)]);
+                    ps[1].add_incoming(&[(n0, pre), (n1, latch)]);
+                    ps[2].add_incoming(&[(r0, pre), (r1, latch)]);
+                }
+                _ => return Err("internal compiler error: a record loop's field changed kind".into()),
+            }
+        }
+        if let Some(last) = fun.get_last_basic_block()
+            && last != out
+        {
+            out.move_after(last).map_err(|_| "internal compiler error: loop exit")?;
+        }
+        self.b.position_at_end(out);
+        // put back together
+        let kinds_el: Vec<Option<El>> = kinds.iter().map(|k| if let RegKind::Num(el, _) = k { Some(*el) } else { None }).collect();
+        for (k, fl) in cur.iter().enumerate() {
+            let fp = self.slot_ptr(shell, k)?;
+            match *fl {
+                RegField::Num(x, t) => {
+                    let v = self.val_of(x, t, false);
+                    self.store_raw(fp, v, kinds_el[k].unwrap())?;
+                }
+                RegField::List(p, n, _) => {
+                    self.reg_sync(p, n)?;
+                    self.b.build_store(fp, p).s()?;
+                }
+            }
+        }
+        self.reg_recs.retain(|k, _| before.contains(k));
+        self.reg_lists.retain(|k, _| before_lists.contains(k));
+        Ok(V::P(shell, true))
+    }
+
+    /// `{ r with … }` of a record kept in registers (handed over): numbers
+    /// replaced, a list replaced (the old one released, the new one made
+    /// held once and of i64) or changed in registers.
+    fn reg_with(&mut self, mut r: RegRec<'ctx>, fields: &[(u32, mimic_ir::Val)], changes: &[(u32, Vec<mimic_ir::Change>)], vals: &[Option<V<'ctx>>]) -> R<RegRec<'ctx>> {
+        let get = |v: mimic_ir::Val| vals[v.0 as usize].ok_or_else(|| format!("internal compiler error: IR value {v} has no LLVM value"));
+        for (k, x) in fields {
+            let k = *k as usize;
+            let x = get(*x)?;
+            r.fields[k] = match r.fields[k] {
+                RegField::Num(_, t) => {
+                    let v = self.as_ty(x, t, "field")?;
+                    RegField::Num(self.basic(v), t)
+                }
+                RegField::List(old, ..) => {
+                    // (the new list: its own reference, so the old one,
+                    // released here, may be it)
+                    let V::P(l, _) = self.own(self.boxed(x)?)? else { return Err("internal compiler error: a list field given a value not on the heap".into()) };
+                    self.call_rt("mim_release", &[old.into()])?;
+                    let l = self.rt_list_fn("mim_own_i64", &[l.into()])?;
+                    let (n, room) = self.reg_header(l)?;
+                    RegField::List(l, n, room)
+                }
+            };
+        }
+        let i64t = self.ctx.i64_type();
+        for (k, cs) in changes {
+            let k = *k as usize;
+            let RegField::List(mut p, mut n, mut room) = r.fields[k] else { return Err("internal compiler error: a change of a field not a list".into()) };
+            for c in cs {
+                (p, n, room) = match c {
+                    mimic_ir::Change::Put(i, x) => {
+                        let (i, x) = (self.to_i64(get(*i)?)?, self.to_i64(get(*x)?)?);
+                        self.reg_put((p, n, room), i, x)?
+                    }
+                    mimic_ir::Change::Push(x) => {
+                        let x = self.to_i64(get(*x)?)?;
+                        self.reg_push((p, n, room), x)?
+                    }
+                    mimic_ir::Change::Concat(ys) => match get(*ys)? {
+                        V::A(a, El::I64) => {
+                            let mut t = (p, n, room);
+                            for j in 0..a.get_type().len() {
+                                let x = self.to_i64(self.elem_at(a, El::I64, j)?)?;
+                                t = self.reg_push(t, x)?;
+                            }
+                            t
+                        }
+                        v => {
+                            let b = self.boxed(v)?;
+                            self.reg_sync(p, n)?;
+                            let f = self.module.get_function("mim_std_concat_own").unwrap_or_else(|| self.module.add_function("mim_std_concat_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false), Some(inkwell::module::Linkage::External)));
+                            let l = self.b.build_call(f, &[p.into(), self.basic(b).into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                            if !matches!(v, V::P(..)) {
+                                self.drop_tmp(b)?;
+                            }
+                            let (n2, r2) = self.reg_header(l)?;
+                            (l, n2, r2)
+                        }
+                    },
+                    mimic_ir::Change::Fill(x, cnt) => {
+                        let (x, cnt) = (self.to_i64(get(*x)?)?, self.to_i64(get(*cnt)?)?);
+                        self.reg_sync(p, n)?;
+                        let f = self.module.get_function("mim_fill_i64_own").unwrap_or_else(|| self.module.add_function("mim_fill_i64_own", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+                        let l = self.b.build_call(f, &[p.into(), x.into(), cnt.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                        let (n2, r2) = self.reg_header(l)?;
+                        (l, n2, r2)
+                    }
+                };
+            }
+            r.fields[k] = RegField::List(p, n, room);
+        }
+        Ok(r)
+    }
+
+    /// The records kept in registers an `if`'s branches give, merged: a
+    /// phi per field (per list: its pointer, length and room).
+    fn reg_merge(&mut self, recs: &[(RegRec<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)]) -> R<RegRec<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let first = &recs[0].0;
+        let mut fields = Vec::new();
+        for (k, fl) in first.fields.iter().enumerate() {
+            fields.push(match *fl {
+                RegField::Num(x, t) => {
+                    let p = self.b.build_phi(x.get_type(), "field").s()?;
+                    for (r, bb) in recs {
+                        let RegField::Num(y, _) = r.fields[k] else { return Err("internal compiler error: branches give fields of other kinds".into()) };
+                        p.add_incoming(&[(&y, *bb)]);
+                    }
+                    RegField::Num(p.as_basic_value(), t)
+                }
+                RegField::List(..) => {
+                    let (pp, lp, rp) = (self.b.build_phi(self.ptr, "list").s()?, self.b.build_phi(i64t, "len").s()?, self.b.build_phi(i64t, "room").s()?);
+                    for (r, bb) in recs {
+                        let RegField::List(a, b, c) = r.fields[k] else { return Err("internal compiler error: branches give fields of other kinds".into()) };
+                        pp.add_incoming(&[(&a, *bb)]);
+                        lp.add_incoming(&[(&b, *bb)]);
+                        rp.add_incoming(&[(&c, *bb)]);
+                    }
+                    RegField::List(pp.as_basic_value().into_pointer_value(), lp.as_basic_value().into_int_value(), rp.as_basic_value().into_int_value())
+                }
+            });
+        }
+        Ok(RegRec { shell: first.shell, tid: first.tid, fields })
+    }
+
+    fn ir_if(&mut self, f: &Function, ty: Ty, dst: mimic_ir::Val, cond: V<'ctx>, then: &Region, els: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
         // `a and b` / `a or b` (one branch the truth value the left side
         // decides): as the old path makes it, a branch past the right side
         // and a phi, not two arms; LLVM then keeps the branch and sinks
@@ -1161,9 +1464,18 @@ impl<'ctx> Cg<'ctx, '_> {
         let merge_bb = self.ctx.append_basic_block(fun, "merge");
         self.b.build_conditional_branch(bit, then_bb, else_bb).s()?;
         let mut incoming: Vec<(BasicValueEnum<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> = Vec::new();
+        // (records kept in registers each branch gives: merged field by field)
+        let mut recs: Vec<(RegRec<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> = Vec::new();
         for (bb, region) in [(then_bb, then), (else_bb, els)] {
             self.b.position_at_end(bb);
             let v = self.ir_region(f, region, vals)?;
+            if let Some(rr) = region.result.and_then(|x| self.reg_recs.get(&x.0)).cloned() {
+                if !self.terminated() {
+                    recs.push((rr, self.b.get_insert_block().unwrap()));
+                    self.b.build_unconditional_branch(merge_bb).s()?;
+                }
+                continue;
+            }
             if !self.terminated() {
                 if ty != Ty::Unit {
                     let v = self.as_ty(v, ty, "branch value")?;
@@ -1176,6 +1488,15 @@ impl<'ctx> Cg<'ctx, '_> {
             }
         }
         self.b.position_at_end(merge_bb);
+        if !recs.is_empty() {
+            if !incoming.is_empty() {
+                return Err("internal compiler error: an `if` giving a record in registers from one branch only".into());
+            }
+            let r = self.reg_merge(&recs)?;
+            let shell = r.shell;
+            self.reg_recs.insert(dst.0, r);
+            return Ok(V::P(shell, true));
+        }
         if ty == Ty::Unit {
             return Ok(self.null());
         }

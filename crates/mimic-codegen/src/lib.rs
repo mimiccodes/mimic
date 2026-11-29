@@ -367,6 +367,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         tail_fns: std::collections::HashSet::new(),
         ir_exit_top: 0,
         reg_lists: std::collections::HashMap::new(),
+        reg_recs: std::collections::HashMap::new(),
         lazy_deep: None,
         cur_kind: Kind::Plain,
         borrow_binds: false,
@@ -800,6 +801,9 @@ struct Cg<'ctx, 'p> {
     /// its length (the header's is behind until the loop ends or the
     /// runtime is called) and its room in bytes
     reg_lists: std::collections::HashMap<u32, (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)>,
+    /// IR values of records a loop keeps as loop variables, field by field
+    /// (see mimic_ir::record_in_registers)
+    reg_recs: std::collections::HashMap<u32, ir::RegRec<'ctx>>,
     /// In a native function of plain numbers: its key (the depth is checked
     /// before each call it makes; see `scalars_only`).
     lazy_deep: Option<Key>,
