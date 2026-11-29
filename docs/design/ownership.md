@@ -53,6 +53,12 @@ nothing else holds it. No annotation: the language does not change.
   or is a `with` writing `out` anew, so the read takes the list out
   (when `s` is held once; else it takes a reference of its own) and the
   pushes change it in place (`field_takes` in own.rs).
+* **Taking a tuple apart.** `let (i, out) = s` with `s` a parameter on the
+  heap, at its last use, and `out` then changed (`push(out, x)`): the
+  function takes `s` over (`tuple_taken` in the code generator's
+  owned.rs), so the tuple is released as soon as its parts are read, and
+  `out`, held once, moves into the push and grows in place. A `settle`
+  whose state is `(i64, [i64])` copied the list every step before.
 * **Reads before a change.** `let x = s.v[i]` then `{ s with v: put(s.v,
   j, x) }`: a borrowed read ends where its value is last used, so the
   change still finds the list held once (`diff`).

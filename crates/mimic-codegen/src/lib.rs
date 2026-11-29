@@ -2460,7 +2460,7 @@ impl<'ctx> Cg<'ctx, '_> {
             // a list (or a value of unknown type) taken over: it moves on at
             // its last use in each branch (into the `push` that grows it in
             // place, into the call that takes it)
-            if c && !m && matches!(t, Ty::Arr(_, 0) | Ty::Dyn | Ty::Map(_)) {
+            if c && !m && matches!(t, Ty::Arr(_, 0) | Ty::Dyn | Ty::Map(_) | Ty::Tup(_)) {
                 let at = owned::last_use_sites(&prm.name, &decl.body);
                 if !at.is_empty() {
                     self.move_at.extend(at);
@@ -3294,9 +3294,14 @@ impl<'ctx> Cg<'ctx, '_> {
             // (only a function's result, which nothing else holds: a tuple
             // a variable still holds, `let (i, open, jump) = s`, keeps its
             // parts, and moving those of a `settle`'s state gained nothing
-            // but code)
+            // but code; one taken over at this, its last use, owned.rs
+            // tuple_taken, is released once its parts are read: they move)
+            let taken_here = |cg: &Self, value: &Expr| match &value.kind {
+                ExprKind::Path(p) if p.len() == 1 => cg.lookup(&p[0]).is_some_and(|l| l.owned && l.moves && matches!(l.ty, Ty::Tup(_))) && cg.move_at.contains(&id(value)),
+                _ => false,
+            };
             if let Stmt::LetTuple { names, value, .. } = s
-                && matches!(value.kind, ExprKind::Call { .. })
+                && (matches!(value.kind, ExprKind::Call { .. }) || taken_here(self, value))
             {
                 for n in names.iter().filter(|n| *n != "_") {
                     if let Some(site) = self.let_move_site(n, &b.stmts[i + 1..], b.tail.as_deref()) {
