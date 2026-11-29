@@ -222,7 +222,11 @@ fn field_takes(body: &mut Region) {
         if !at.starts_with(home) || at[home.len()..].iter().any(|l| l.2) {
             continue;
         }
-        let ok = uses.iter().filter(|(v, p, _, d)| v == f && !(p == at && d == dst)).all(|(_, p, w, _)| match (order(at, p), w) {
+        let others = || uses.iter().filter(|(v, p, _, d)| v == f && !(p == at && d == dst));
+        // only worth it when the record is rebuilt with this field replaced:
+        // a plain read keeps its borrow, with no rc check
+        let rebuilt = others().any(|(_, p, w, _)| order(at, p) == Some(true) && matches!(w, Use::With(writes, _) if writes.contains(k)));
+        let ok = rebuilt && others().all(|(_, p, w, _)| match (order(at, p), w) {
             (None, _) => true,
             (_, Use::Field(j)) => j != k,
             (Some(false), _) => true,
