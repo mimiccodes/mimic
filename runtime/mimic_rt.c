@@ -3156,6 +3156,29 @@ static dgemm_fn blas_dgemm(void) {
     __atomic_store_n(&tried, 1, __ATOMIC_RELEASE);
     return fn;
 }
+
+/* cblas_sgemm, from the same library */
+typedef void (*sgemm_fn)(int, int, int, int, int, int, float, const float *, int, const float *, int, float, float *, int);
+static sgemm_fn blas_sgemm(void) {
+    static sgemm_fn fn;
+    static int tried;
+    if (__atomic_load_n(&tried, __ATOMIC_ACQUIRE)) return fn;
+    if (!getenv("MIMIC_NO_BLAS")) {
+        const char *libs[] = {
+#ifdef __APPLE__
+            "/System/Library/Frameworks/Accelerate.framework/Accelerate",
+#else
+            "libopenblas.so.0", "libopenblas.so", "libblis.so.4",
+#endif
+            NULL};
+        for (int i = 0; libs[i] && !fn; i++) {
+            void *h = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
+            if (h) fn = (sgemm_fn)dlsym(h, "cblas_sgemm");
+        }
+    }
+    __atomic_store_n(&tried, 1, __ATOMIC_RELEASE);
+    return fn;
+}
 #endif
 
 /* the elements of v as a dense f64 or i64 buffer (borrowed when already so) */
@@ -3184,14 +3207,28 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
         snprintf(buf, sizeof buf, "⊠ (matmul): shapes %s and %s do not fit (%lld columns vs %lld rows)", sa, sb, (long long)k, (long long)k2);
         mim_panic(buf);
     }
-    int f = a->dtype == MIM_F64 || b->dtype == MIM_F64;
-    int oa, ob;
-    void *x = dense(a, f, &oa), *y = dense(b, f, &ob);
-    /* result shape: [n m], dropping the axes that came from vectors */
+    /* floats when either side is f64 or f32 (an f32 matrix was taken for
+     * integers and its fractions dropped); f32 times f32 gives f32 */
+    int f = IS_FLOAT(a->dtype) || IS_FLOAT(b->dtype);
+    int f32 = a->dtype == MIM_F32 && b->dtype == MIM_F32;
     int64_t dims[2];
     int R = 0;
     if (a->rank == 2) dims[R++] = n;
     if (b->rank == 2) dims[R++] = m;
+#ifdef MIM_DLBLAS
+    /* large f32 products: the platform BLAS in f32 (on Apple: the matrix units) */
+    if (f32 && n * k * m >= 32768 && n < INT32_MAX && k < INT32_MAX && m < INT32_MAX) {
+        sgemm_fn g = blas_sgemm();
+        if (g) {
+            mim_val *r = R == 0 ? alloc(MIM_F32, 0, 1) : alloc_shaped(MIM_F32, R, dims);
+            g(101, 111, 111, (int)n, (int)m, (int)k, 1.0f, (const float *)a->data, (int)k, (const float *)b->data, (int)m, 0.0f, (float *)r->data, (int)m);
+            return r;
+        }
+    }
+#endif
+    int oa, ob;
+    void *x = dense(a, f, &oa), *y = dense(b, f, &ob);
+    /* result shape: [n m], dropping the axes that came from vectors */
     mim_val *r = R == 0 ? alloc(f ? MIM_F64 : MIM_I64, 0, 1) : alloc_shaped(f ? MIM_F64 : MIM_I64, R, dims);
     int done = 0;
 #ifdef MIM_DLBLAS
@@ -3220,6 +3257,13 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
     }
     if (oa) free(x);
     if (ob) free(y);
+    if (f32) {
+        /* computed in f64, rounded once to f32 */
+        mim_val *r32 = R == 0 ? alloc(MIM_F32, 0, 1) : alloc_shaped(MIM_F32, R, dims);
+        for (int64_t i = 0; i < r->len; i++) ((float *)r32->data)[i] = (float)((double *)r->data)[i];
+        mim_release(r);
+        return r32;
+    }
     return r;
 }
 
