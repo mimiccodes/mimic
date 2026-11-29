@@ -366,6 +366,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         tail_calls: HashMap::new(),
         tail_fns: std::collections::HashSet::new(),
         ir_exit_top: 0,
+        reg_lists: std::collections::HashMap::new(),
         lazy_deep: None,
         cur_kind: Kind::Plain,
         borrow_binds: false,
@@ -794,6 +795,11 @@ struct Cg<'ctx, 'p> {
     /// what an expression there is handed is not released after it either,
     /// as main's own values are not (the process exits next)
     ir_exit_top: usize,
+    /// IR values of lists of i64 a loop keeps held once with their length
+    /// and room in registers (see mimic_ir::list_in_registers): the list,
+    /// its length (the header's is behind until the loop ends or the
+    /// runtime is called) and its room in bytes
+    reg_lists: std::collections::HashMap<u32, (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)>,
     /// In a native function of plain numbers: its key (the depth is checked
     /// before each call it makes; see `scalars_only`).
     lazy_deep: Option<Key>,
