@@ -108,7 +108,8 @@ fn profile_of(input: &Input, args: ProfileArgs, default_release: bool) -> Profil
     let mut p = Profile::for_input(input, release);
     p.net = !args.no_net;
     p.cpu = args.cpu;
-    p.strict_math = args.strict_math;
+    // (the profile's `strict_math`; --strict-math adds it, --fast-math overrides it)
+    p.strict_math = (p.strict_math || args.strict_math) && !args.fast_math;
     p.fast_math = args.fast_math;
     p
 }
@@ -1322,7 +1323,16 @@ fn test_cmd(args: Vec<String>, profile: ProfileArgs, coverage: bool) -> Result<E
     if files.len() > 1 {
         return Err("give at most one .mim file".into());
     }
-    let input = driver::input_from(files.first().map(std::path::Path::new)).map_err(|e| e.to_string())?;
+    // a file of a project (src/…): the project's tests, only those of that
+    // file's module (it refused such a file before, E0903, the first thing
+    // a user tried)
+    let input = driver::input_for_check(files.first().map(std::path::Path::new)).map_err(|e| e.to_string())?;
+    let scope: Option<String> = match (&input, files.first()) {
+        (Input::Project(_), Some(f)) => std::fs::read_to_string(f).ok().and_then(|src| {
+            src.lines().map(str::trim).find_map(|l| l.strip_prefix("module ").or_else(|| l.strip_prefix("§ ")).map(|m| m.split_whitespace().next().unwrap_or("").to_string()))
+        }),
+        _ => None,
+    };
     let mut prof = profile_of(&input, profile, false);
     prof.tests = true;
     if coverage {
@@ -1350,7 +1360,13 @@ fn test_cmd(args: Vec<String>, profile: ProfileArgs, coverage: bool) -> Result<E
     };
     let compiled = names.len();
     names.extend(examples.iter().map(|(n, ..)| n.clone()));
-    let chosen: Vec<(usize, String)> = names.into_iter().enumerate().filter(|(_, n)| filters.is_empty() || filters.iter().any(|f| n.contains(f.as_str()))).collect();
+    // (one file of the project: its module's tests, written `util › …`;
+    // those of `main` have no prefix; not the guides' examples)
+    let in_scope = |i: usize, n: &str| match scope.as_deref() {
+        None => true,
+        Some(m) => i < compiled && if m == "main" { !n.contains(" › ") } else { n.starts_with(&format!("{m} › ")) },
+    };
+    let chosen: Vec<(usize, String)> = names.into_iter().enumerate().filter(|(i, n)| in_scope(*i, n) && (filters.is_empty() || filters.iter().any(|f| n.contains(f.as_str())))).collect();
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let scratch = std::env::temp_dir().join(format!("mimic-doc-examples-{}", std::process::id()));
     if chosen.is_empty() {

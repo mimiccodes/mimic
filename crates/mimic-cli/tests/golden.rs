@@ -443,6 +443,23 @@ fn output_flushed_before_exec() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `mimic check --copies` gives the same answer with the build cached: its
+/// notes come from compiling, and a reused build said "none left"
+/// (reported by a user)
+#[test]
+fn copies_report_does_not_depend_on_the_cache() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let f = root.join("bench/bwt/main.mim");
+    let count = || {
+        let out = mimic().args(["check", "--copies", "--emit-json"]).arg(&f).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        v["count"].as_u64().unwrap()
+    };
+    let (first, second) = (count(), count());
+    assert!(first >= 1, "bwt keeps one copy to report");
+    assert_eq!(first, second, "the second run (the build cached) reported differently");
+}
+
 /// `term::poll_key(ms)`: a key when one is there, None when none comes in
 /// time, so a real-time program reads keys without stopping (reported by a
 /// user's game); read here from a pipe
@@ -2205,6 +2222,11 @@ fn test_command() {
     }
     let only = mimic().current_dir(&proj).args(["test", "square"]).output().unwrap();
     assert!(only.status.success() && String::from_utf8_lossy(&only.stdout).contains("1 passed, 0 failed"), "{}", String::from_utf8_lossy(&only.stdout));
+    // one file of the project: its tests only (it was refused, E0903), from
+    // anywhere
+    let one = mimic().arg("test").arg(proj.join("src/test.mim")).output().unwrap();
+    let t = String::from_utf8_lossy(&one.stdout);
+    assert!(one.status.success() && t.contains("✓ test › from test.mim") && t.contains("1 passed, 0 failed") && !t.contains("square"), "{t}{}", String::from_utf8_lossy(&one.stderr));
     let run = mimic().current_dir(&proj).arg("run").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&run.stdout), "9\n");
     std::fs::remove_dir_all(&dir).unwrap();

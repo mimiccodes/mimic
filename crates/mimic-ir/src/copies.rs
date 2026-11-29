@@ -44,6 +44,12 @@ pub(crate) fn on() -> bool {
 
 /// The report, sorted by place; a function is listed as left to the old
 /// path only when none of its versions goes through the IR.
+/// Whether a report is being collected (a build must then compile, not
+/// reuse what it built before: the notes come from compiling).
+pub fn active() -> bool {
+    REPORT.lock().map(|r| r.is_some()).unwrap_or(false)
+}
+
 pub fn finish() -> Vec<Note> {
     let Some(r) = REPORT.lock().unwrap().take() else { return Vec::new() };
     let mut out: BTreeSet<Note> = r.copies;
