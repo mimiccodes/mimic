@@ -801,7 +801,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Cmd::Targets { cpus, features, check, json } => targets_cmd(cpus.as_deref(), features.as_deref(), check.as_deref(), json),
         Cmd::Run { file, profile, emit_json, web, port, terminal, window, args } => {
             let built = (|| -> Result<driver::Artifact, Report> {
-                let input = driver::input_from(file.as_deref())?;
+                let input = driver::input_for_run(file.as_deref())?;
                 if !input.is_bin() {
                     return Err(Report::plain(
                         &mimic_syntax::codes::ENTRY_MODULE,
@@ -1328,9 +1328,7 @@ fn test_cmd(args: Vec<String>, profile: ProfileArgs, coverage: bool) -> Result<E
     // a user tried)
     let input = driver::input_for_check(files.first().map(std::path::Path::new)).map_err(|e| e.to_string())?;
     let scope: Option<String> = match (&input, files.first()) {
-        (Input::Project(_), Some(f)) => std::fs::read_to_string(f).ok().and_then(|src| {
-            src.lines().map(str::trim).find_map(|l| l.strip_prefix("module ").or_else(|| l.strip_prefix("§ ")).map(|m| m.split_whitespace().next().unwrap_or("").to_string()))
-        }),
+        (Input::Project(_), Some(f)) => std::fs::read_to_string(f).ok().and_then(|src| driver::module_of(&src)),
         _ => None,
     };
     let mut prof = profile_of(&input, profile, false);

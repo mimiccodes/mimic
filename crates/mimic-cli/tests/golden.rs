@@ -2240,6 +2240,14 @@ fn test_command() {
     assert!(one.status.success() && t.contains("✓ test › from test.mim") && t.contains("1 passed, 0 failed") && !t.contains("square"), "{t}{}", String::from_utf8_lossy(&one.stderr));
     let run = mimic().current_dir(&proj).arg("run").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&run.stdout), "9\n");
+    // a module of the project with its own `fn main`, run by itself from
+    // anywhere (E0903 before): it reaches the project's other modules
+    std::fs::write(proj.join("src/util.mim"), "module util\n\npub fn inc(x: i64) -> i64 { x + 1 }\n").unwrap();
+    std::fs::write(proj.join("src/probe.mim"), "module probe\n\nfn main() { print(util::inc(49)) }\n").unwrap();
+    let probe = mimic().arg("run").arg(proj.join("src/probe.mim")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&probe.stdout), "50\n", "{}", String::from_utf8_lossy(&probe.stderr));
+    let again = mimic().current_dir(&proj).arg("run").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&again.stdout), "9\n", "the project's own main is unchanged");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
