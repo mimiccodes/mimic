@@ -167,7 +167,49 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 _ => None,
             };
+            // an embedding reading a record kept in registers: the record
+            // put together for it, its lists made held once again after
+            // (the expression may have kept one)
+            // (one that reads only number fields, `s.run`: those written, no
+            // more; the lists stay the loop's alone)
+            let mut recs: Vec<u32> = Vec::new();
+            if let Op::Embed { expr, uses, .. } = &i.op {
+                for (name, v, _) in uses {
+                    let Some(rr) = self.reg_recs.get(&v.0).cloned() else { continue };
+                    // SAFETY: the syntax tree outlives the compile
+                    let e: &mimic_syntax::ast::Expr = unsafe { &**expr };
+                    match self.number_fields_read(&rr, name, e) {
+                        Some(ks) => {
+                            for k in ks {
+                                let RegField::Num(x, t) = rr.fields[k] else { continue };
+                                let el = self.raw_field(rr.tid, None, k).ok_or("internal compiler error: a field kept in registers not stored raw")?;
+                                let fp = self.slot_ptr(rr.shell, k)?;
+                                let xv = self.val_of(x, t, false);
+                                self.store_raw(fp, xv, el)?;
+                            }
+                        }
+                        None => {
+                            self.reg_store(&rr)?;
+                            recs.push(v.0);
+                        }
+                    }
+                }
+            }
             let v = self.ir_inst(f, r, i, ty, vals);
+            for v in &recs {
+                let mut rr = self.reg_recs[v].clone();
+                for fl in rr.fields.iter_mut() {
+                    if let RegField::List(p, n, room) = *fl {
+                        *fl = self.reg_reown(p, n, room)?;
+                    }
+                }
+                let fp: Vec<(usize, PointerValue<'ctx>)> = rr.fields.iter().enumerate().filter_map(|(k, fl)| if let RegField::List(p, ..) = fl { Some((k, *p)) } else { None }).collect();
+                for (k, p) in fp {
+                    let sp = self.slot_ptr(rr.shell, k)?;
+                    self.b.build_store(sp, p).s()?;
+                }
+                self.reg_recs.insert(*v, rr);
+            }
             if let Some((spec, m, fid)) = ctx {
                 (self.cur_spec, self.cur_mod, self.cur_fid) = (spec, m, fid);
             }
@@ -270,13 +312,13 @@ impl<'ctx> Cg<'ctx, '_> {
                         x => x,
                     };
                     let rec = match i.ty {
-                        mimic_ir::Ty::Rec(Ty::Obj(t)) if self.in_place_ok() && mimic_ir::record_in_registers(*var, i.ty, done.as_ref(), step) => self.reg_fields(t as usize),
+                        mimic_ir::Ty::Rec(Ty::Obj(t)) if self.in_place_ok() && mimic_ir::reg_loops().1 && mimic_ir::record_in_registers(*var, i.ty, done.as_ref(), step) => self.reg_fields(t as usize),
                         _ => None,
                     };
                     if let Some(kinds) = rec {
                         let mimic_ir::Ty::Rec(Ty::Obj(t)) = i.ty else { unreachable!() };
                         self.ir_loop_rec(f, t as usize, kinds, init, *var, count, done.as_ref(), step, vals)?
-                    } else if self.in_place_ok() && mimic_ir::list_in_registers(*var, i.ty, done.as_ref(), step) {
+                    } else if self.in_place_ok() && mimic_ir::reg_loops().0 && mimic_ir::list_in_registers(*var, i.ty, done.as_ref(), step) {
                         self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals)?
                     } else {
                         self.ir_loop(f, ty, init, *var, count, done.as_ref(), step, vals)?
@@ -387,6 +429,23 @@ impl<'ctx> Cg<'ctx, '_> {
                 // a record on the heap, built as the code generator builds one:
                 // a value the IR moves in becomes the record's, any other is
                 // lent (the record takes a reference of its own)
+                // a tuple the function returns, in its version giving its
+                // parts: the parts themselves, each owned (no tuple made)
+                Op::Record { tid: usize::MAX, fields, moves } if self.parts_mode && std::ptr::eq(r, &f.body) && f.body.result == Some(i.dst) => {
+                    let Ty::Tup(tt) = ty else { return Err("internal compiler error: a tuple of another type".into()) };
+                    let es = mimic_check::types::tuple_elems(tt);
+                    let mut out = self.parts_struct(&es).get_undef();
+                    for (k, ((v, m), et)) in fields.iter().zip(moves).zip(&es).enumerate() {
+                        let x = match get(vals, *v)? {
+                            V::P(p, true) if !m => V::P(p, false),
+                            x => x,
+                        };
+                        let x = self.as_ty(x, *et, "part of the result")?;
+                        let x = self.own(x)?;
+                        out = self.b.build_insert_value(out, self.basic(x), k as u32, "").s()?.into_struct_value();
+                    }
+                    V::R(out, ty)
+                }
                 Op::Record { tid, fields, moves } => {
                     let vs = fields
                         .iter()
@@ -993,6 +1052,59 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok((pp.as_basic_value().into_pointer_value(), np.as_basic_value().into_int_value(), rp.as_basic_value().into_int_value()))
     }
 
+    /// `concat(xs, ys)` on a list kept in registers, `ys` a list of i64 on
+    /// the heap (lent): its numbers copied in place while there is room
+    /// (none at all for an empty one, `qoi`'s `flush` when no run ends),
+    /// else the runtime's, the header written first and read back after.
+    fn reg_concat(&mut self, (p, n, room): (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>), ys: PointerValue<'ctx>) -> R<(PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)> {
+        let i64t = self.ctx.i64_type();
+        let i32t = self.ctx.i32_type();
+        let i8t = self.ctx.i8_type();
+        let hdr = self.val_ty();
+        // (one 64-bit load checks the kind: i64, one dimension)
+        let kind = self.b.build_load(i64t, self.b.build_struct_gep(hdr, ys, 1, "").s()?, "").s()?;
+        self.tbaa(kind, "header")?;
+        let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+        let want = if little { 1u64 << 32 } else { 1 };
+        let ok_k = self.b.build_int_compare(inkwell::IntPredicate::EQ, kind.into_int_value(), i64t.const_int(want, false), "").s()?;
+        let m = self.b.build_load(i64t, self.b.build_struct_gep(hdr, ys, 3, "").s()?, "len").s()?;
+        self.tbaa(m, "header")?;
+        let m = m.into_int_value();
+        let total = self.b.build_int_add(n, m, "").s()?;
+        let need = self.b.build_int_mul(total, i64t.const_int(8, false), "").s()?;
+        let fits = self.b.build_int_compare(inkwell::IntPredicate::ULE, need, room, "").s()?;
+        let go = self.b.build_and(ok_k, fits, "").s()?;
+        let f = self.cur_fn.ok_or("internal compiler error: concat outside a function")?;
+        let here = self.ctx.append_basic_block(f, "concat_here");
+        let slow = self.ctx.append_basic_block(f, "concat_grow");
+        let done = self.ctx.append_basic_block(f, "concat_done");
+        self.b.build_conditional_branch(go, here, slow).s()?;
+        self.b.position_at_end(here);
+        let data = unsafe { self.b.build_in_bounds_gep(hdr, p, &[i32t.const_int(1, false)], "data").s()? };
+        let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[n], "").s()? };
+        let src = unsafe { self.b.build_in_bounds_gep(hdr, ys, &[i32t.const_int(1, false)], "data").s()? };
+        let bytes = self.b.build_int_mul(m, i64t.const_int(8, false), "").s()?;
+        self.b.build_memcpy(at, 8, src, 8, bytes).map_err(|e| e.to_string())?;
+        let _ = i8t;
+        let here_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(slow);
+        self.reg_sync(p, n)?;
+        let cf = self.module.get_function("mim_std_concat_own").unwrap_or_else(|| self.module.add_function("mim_std_concat_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false), Some(inkwell::module::Linkage::External)));
+        let l = self.b.build_call(cf, &[p.into(), ys.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        let (n2, r2) = self.reg_header(l)?;
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let pp = self.b.build_phi(self.ptr, "list").s()?;
+        pp.add_incoming(&[(&p, here_end), (&l, slow_end)]);
+        let np = self.b.build_phi(i64t, "len").s()?;
+        np.add_incoming(&[(&total, here_end), (&n2, slow_end)]);
+        let rp = self.b.build_phi(i64t, "room").s()?;
+        rp.add_incoming(&[(&room, here_end), (&r2, slow_end)]);
+        Ok((pp.as_basic_value().into_pointer_value(), np.as_basic_value().into_int_value(), rp.as_basic_value().into_int_value()))
+    }
+
     /// `put(xs, i, x)` on a list kept in registers: stored in place when `i`
     /// is in range, else the runtime's (which stops the program).
     fn reg_put(&mut self, (p, len, room): (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>), i: IntValue<'ctx>, x: IntValue<'ctx>) -> R<(PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)> {
@@ -1300,13 +1412,74 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         self.b.position_at_end(out);
         // put back together
-        let kinds_el: Vec<Option<El>> = kinds.iter().map(|k| if let RegKind::Num(el, _) = k { Some(*el) } else { None }).collect();
-        for (k, fl) in cur.iter().enumerate() {
-            let fp = self.slot_ptr(shell, k)?;
+        self.reg_store(&RegRec { shell, tid, fields: cur.clone() })?;
+        self.reg_recs.retain(|k, _| before.contains(k));
+        self.reg_lists.retain(|k, _| before_lists.contains(k));
+        Ok(V::P(shell, true))
+    }
+
+    /// A list kept in registers that other code has seen: as it is while
+    /// still held once (one load), else a copy held once.
+    fn reg_reown(&mut self, p: PointerValue<'ctx>, n: IntValue<'ctx>, room: IntValue<'ctx>) -> R<RegField<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let rc = self.b.build_load(i64t, p, "rc").s()?;
+        inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+        let once = self.b.build_int_compare(inkwell::IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+        let f = self.cur_fn.ok_or("internal compiler error: outside a function")?;
+        let before = self.b.get_insert_block().unwrap();
+        let copy = self.ctx.append_basic_block(f, "reown_copy");
+        let done = self.ctx.append_basic_block(f, "reown_done");
+        self.b.build_conditional_branch(once, done, copy).s()?;
+        self.b.position_at_end(copy);
+        let l = self.rt_list_fn("mim_own_i64", &[p.into()])?;
+        let (n2, r2) = self.reg_header(l)?;
+        let copy_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let pp = self.b.build_phi(self.ptr, "list").s()?;
+        pp.add_incoming(&[(&p, before), (&l, copy_end)]);
+        let np = self.b.build_phi(i64t, "len").s()?;
+        np.add_incoming(&[(&n, before), (&n2, copy_end)]);
+        let rp = self.b.build_phi(i64t, "room").s()?;
+        rp.add_incoming(&[(&room, before), (&r2, copy_end)]);
+        Ok(RegField::List(pp.as_basic_value().into_pointer_value(), np.as_basic_value().into_int_value(), rp.as_basic_value().into_int_value()))
+    }
+
+    /// The number fields of the record kept in registers `r`, named `name`
+    /// in `e`, when `e` reads nothing else of it (every use `name.field`).
+    fn number_fields_read(&self, r: &RegRec<'ctx>, name: &str, e: &mimic_syntax::ast::Expr) -> Option<Vec<usize>> {
+        use mimic_syntax::ast::ExprKind;
+        let mimic_syntax::ast::TypeKind::Record(fs) = &self.p.types[r.tid].decl.kind else { return None };
+        let (mut uses, mut ok) = (0usize, true);
+        let mut ks = Vec::new();
+        e.walk(&mut |x| match &x.kind {
+            ExprKind::Path(p) if p.len() == 1 && p[0] == name => uses += 1,
+            ExprKind::Field { base, name: field } if matches!(&base.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name) => {
+                match fs.iter().position(|f| f.0 == *field) {
+                    Some(k) if matches!(r.fields[k], RegField::Num(..)) => {
+                        if !ks.contains(&k) {
+                            ks.push(k);
+                        }
+                        uses = uses.wrapping_sub(1);
+                    }
+                    _ => ok = false,
+                }
+            }
+            _ => {}
+        });
+        (ok && uses == 0).then_some(ks)
+    }
+
+    /// A record kept in registers written into its record: numbers stored
+    /// raw, each list's length into its header and the list into its slot.
+    fn reg_store(&mut self, r: &RegRec<'ctx>) -> R<()> {
+        for (k, fl) in r.fields.iter().enumerate() {
+            let fp = self.slot_ptr(r.shell, k)?;
             match *fl {
                 RegField::Num(x, t) => {
                     let v = self.val_of(x, t, false);
-                    self.store_raw(fp, v, kinds_el[k].unwrap())?;
+                    let el = self.raw_field(r.tid, None, k).ok_or("internal compiler error: a field kept in registers not stored raw")?;
+                    self.store_raw(fp, v, el)?;
                 }
                 RegField::List(p, n, _) => {
                     self.reg_sync(p, n)?;
@@ -1314,9 +1487,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
             }
         }
-        self.reg_recs.retain(|k, _| before.contains(k));
-        self.reg_lists.retain(|k, _| before_lists.contains(k));
-        Ok(V::P(shell, true))
+        Ok(())
     }
 
     /// `{ r with … }` of a record kept in registers (handed over): numbers
@@ -1368,14 +1539,11 @@ impl<'ctx> Cg<'ctx, '_> {
                         }
                         v => {
                             let b = self.boxed(v)?;
-                            self.reg_sync(p, n)?;
-                            let f = self.module.get_function("mim_std_concat_own").unwrap_or_else(|| self.module.add_function("mim_std_concat_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false), Some(inkwell::module::Linkage::External)));
-                            let l = self.b.build_call(f, &[p.into(), self.basic(b).into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                            let t = self.reg_concat((p, n, room), self.basic(b).into_pointer_value())?;
                             if !matches!(v, V::P(..)) {
                                 self.drop_tmp(b)?;
                             }
-                            let (n2, r2) = self.reg_header(l)?;
-                            (l, n2, r2)
+                            t
                         }
                     },
                     mimic_ir::Change::Fill(x, cnt) => {

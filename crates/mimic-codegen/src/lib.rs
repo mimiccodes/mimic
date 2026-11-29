@@ -2611,7 +2611,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // which function an IR difference comes from)
         let only = std::env::var("MIMIC_IR_ONLY").ok();
         // (not in coverage builds: the IR counts no lines)
-        let lowered = if use_ir && !self.parts_mode && self.cov.is_none() && matches!(kind, Kind::Plain | Kind::Seq | Kind::Native | Kind::NativeSeq) && self.fj.quiet() && only.as_ref().is_none_or(|o| path.contains(o.as_str())) {
+        let lowered = if use_ir && self.cov.is_none() && matches!(kind, Kind::Plain | Kind::Seq | Kind::Native | Kind::NativeSeq) && self.fj.quiet() && only.as_ref().is_none_or(|o| path.contains(o.as_str())) {
             let takes = self.consumed(k);
             mimic_ir::lower::function(self.p, k.0, spec.clone(), &takes, self).filter(|f| match mimic_ir::verify(f) {
                 Ok(()) => true,
@@ -2663,6 +2663,12 @@ impl<'ctx> Cg<'ctx, '_> {
     /// Convert to the return type, release every owned local, and return.
     fn ret(&mut self, v: V<'ctx>) -> R<()> {
         if self.parts_mode {
+            // (the IR gives the parts themselves: see ir.rs, Op::Record)
+            if let V::R(sv, Ty::Tup(_)) = v
+                && self.flat(self.cur_ret).is_none()
+            {
+                return self.ret_parts(sv);
+            }
             let es = self.parts_tys(self.cur_ret).ok_or("internal compiler error: not a tuple of parts")?;
             let sv = self.unpack_parts(v, &es)?;
             return self.ret_parts(sv);

@@ -29,6 +29,17 @@ pub fn inline_steps() -> bool {
     *ON.get_or_init(|| std::env::var("MIMIC_INLINE_STEPS").as_deref() != Ok("0"))
 }
 
+/// Whether loops may keep a record's fields or a list's length in
+/// registers (`MIMIC_REG_LOOPS=0`: not, to compare; `rec=0`: lists only).
+pub fn reg_loops() -> (bool, bool) {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("MIMIC_REG_LOOPS").as_deref() {
+        Ok("0") => (false, false),
+        Ok("rec=0") => (true, false),
+        _ => (true, true),
+    })
+}
+
 /// What lowering asks the code generator.
 pub trait Hints {
     /// Whether `let name = value` (followed by `rest` and `tail`) is a list
@@ -612,6 +623,14 @@ pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &R
                         return None;
                     }
                     cur = i.dst;
+                }
+                // an expression left to the old path that reads the record
+                // and gives a number or a list of i64: the record is put
+                // together for it (and its lists checked after)
+                Op::Embed { uses, moves, .. } if uses.iter().any(|u| u.1 == cur) && (matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool) || i.ty == list) => {
+                    if uses.iter().zip(moves).any(|(u, m)| u.1 == cur && *m) {
+                        return None;
+                    }
                 }
                 Op::If { cond, then, els } if *cond != cur && (then.mentions(cur) || els.mentions(cur)) && may_change => {
                     let a = walk(then, cur, list, whole, true)?;
