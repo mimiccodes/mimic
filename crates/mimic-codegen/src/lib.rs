@@ -6714,6 +6714,17 @@ impl<'ctx> Cg<'ctx, '_> {
                 {
                     return self.as_ty(v, ty, "result of `join`");
                 }
+                // join(⍳ n ¨ (k => …text…), sep): the texts appended as they
+                // are made, no list of them (translit's input: 8 million)
+                if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
+                    && decl.intrinsic
+                    && decl.name == "join"
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && args.len() == 2
+                    && let Some(v) = self.iota_map_join(&args[0], &args[1])?
+                {
+                    return self.as_ty(v, ty, "result of `join`");
+                }
                 // char_of of a number: the runtime's with it as it is (a
                 // boxed number made and checked per character otherwise)
                 if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
@@ -8212,6 +8223,85 @@ impl<'ctx> Cg<'ctx, '_> {
             self.b.build_call(rel, &[tab.into(), i64t.const_int(128, false).into()], "").s()?;
         }
         self.drop_tmp(t)?;
+        self.drop_tmp(s)?;
+        Ok(Some(V::P(acc, true)))
+    }
+
+    /// `join(⍳ n ¨ (k => …), sep)` with a function from an integer to text:
+    /// a loop over 0 … n-1, each text appended to the result as it is made
+    /// and released, instead of a list of n texts joined after.
+    fn iota_map_join(&mut self, xs: &Expr, sep: &Expr) -> R<Option<V<'ctx>>> {
+        let text = Ty::Arr(El::Char, 0);
+        let ExprKind::Prim { prim: Prim::Each, args } = &xs.kind else { return Ok(None) };
+        if args.len() != 2 || self.ty_of(sep) != text || self.ty_of(xs) != Ty::Arr(El::Str, 0) {
+            return Ok(None);
+        }
+        let ExprKind::Prim { prim: Prim::Iota, args: ia } = &args[0].kind else { return Ok(None) };
+        if ia.len() != 1 || self.ty_of(&ia[0]) != Ty::I64 {
+            return Ok(None);
+        }
+        let Some(fun) = self.cur_fn else { return Ok(None) };
+        let ExprKind::Lambda { params, body } = &args[1].kind else { return Ok(None) };
+        if params.len() != 1 {
+            return Ok(None);
+        }
+        let caps = self.captures(params, body);
+        let (f, pts, rt) = self.lambda_fn_with(&args[1], &caps)?;
+        if pts.first() != Some(&Ty::I64) || rt != text {
+            return Ok(None);
+        }
+        let nv = self.expr(&ia[0])?;
+        let n = self.to_i64(nv)?;
+        // (as ⍳ itself: a negative count stops the program)
+        let neg = self.b.build_int_compare(IntPredicate::SLT, n, self.ctx.i64_type().const_zero(), "").s()?;
+        let bad_bb = self.ctx.append_basic_block(fun, "iota_join_negative");
+        let ok_bb = self.ctx.append_basic_block(fun, "iota_join_count");
+        self.b.build_conditional_branch(neg, bad_bb, ok_bb).s()?;
+        self.b.position_at_end(bad_bb);
+        let m = self.global_cstr("⍳ (iota) of a negative number");
+        self.call_rt("mim_panic", &[m.into()])?;
+        self.b.build_unreachable().s()?;
+        self.b.position_at_end(ok_bb);
+        let s = self.expr(sep)?;
+        let s = self.boxed(s)?;
+        let mut capv: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
+        for (name, _) in &caps {
+            let l = self.lookup(name).ok_or("internal compiler error: captured variable")?;
+            let (slot, lt) = (l.slot, l.ty);
+            capv.push(self.b.build_load(self.repr(lt), slot, name).s()?.into());
+        }
+        let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let decl = |cg: &Self, name: &str, ft: inkwell::types::FunctionType<'ctx>| cg.module.get_function(name).unwrap_or_else(|| cg.module.add_function(name, ft, Some(Linkage::External)));
+        let add = decl(self, "mim_text_join_add", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), self.ptr.into(), i32t.into()], false));
+        let mk = decl(self, "mim_str", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false));
+        let empty = self.global_cstr("");
+        let acc0 = self.b.build_call(mk, &[empty.into(), i64t.const_zero().into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        let pre = self.b.get_insert_block().unwrap();
+        let head = self.ctx.append_basic_block(fun, "iota_join");
+        let body_bb = self.ctx.append_basic_block(fun, "iota_join_step");
+        let done = self.ctx.append_basic_block(fun, "iota_join_done");
+        self.b.build_unconditional_branch(head).s()?;
+        self.b.position_at_end(head);
+        let ip = self.b.build_phi(i64t, "i").s()?;
+        let accp = self.b.build_phi(self.ptr, "acc").s()?;
+        let i = ip.as_basic_value().into_int_value();
+        let acc = accp.as_basic_value().into_pointer_value();
+        let more = self.b.build_int_compare(IntPredicate::SLT, i, n, "").s()?;
+        self.b.build_conditional_branch(more, body_bb, done).s()?;
+        self.b.position_at_end(body_bb);
+        let first = self.b.build_int_compare(IntPredicate::EQ, i, i64t.const_zero(), "").s()?;
+        let first = self.b.build_int_z_extend(first, i32t, "").s()?;
+        let mut fargs: Vec<BasicMetadataValueEnum<'ctx>> = vec![i.into()];
+        fargs.extend(capv.iter().copied());
+        let r = self.b.build_call(f, &fargs, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the function gave nothing")?.into_pointer_value();
+        let a1 = self.b.build_call(add, &[acc.into(), r.into(), self.basic(s).into(), first.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        self.release(r)?;
+        let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+        let latch = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(head).s()?;
+        ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
+        accp.add_incoming(&[(&acc0, pre), (&a1, latch)]);
+        self.b.position_at_end(done);
         self.drop_tmp(s)?;
         Ok(Some(V::P(acc, true)))
     }
