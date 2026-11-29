@@ -1,0 +1,7 @@
+// expect-error: E0401 cannot index a number: this is `i64`, not a list
+module main
+
+fn main() {
+    let x = ⍳ 4 ▷ +/
+    print(x[0])
+}

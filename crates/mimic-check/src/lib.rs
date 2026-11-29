@@ -8,7 +8,7 @@ use mimic_syntax::ast::*;
 use mimic_syntax::glyphs::Prim;
 use mimic_syntax::codes as C;
 use mimic_syntax::{Applicability, Diag, Edit, Span};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 pub mod types;
@@ -858,6 +858,7 @@ pub fn check(p: &Program, opts: &Options) -> Vec<FileDiag> {
                     lambda_floor: 0,
                     loops: 0,
                     sized: HashMap::new(),
+                    matrices: HashSet::new(),
                     unsafe_depth: 0,
                     type_params: d.type_params.clone(),
                     diags: &mut diags,
@@ -889,6 +890,7 @@ pub fn check(p: &Program, opts: &Options) -> Vec<FileDiag> {
             lambda_floor: 0,
             loops: 0,
             sized: HashMap::new(),
+            matrices: HashSet::new(),
             unsafe_depth: 0,
             type_params: td.decl.params.clone(),
             diags: &mut diags,
@@ -973,6 +975,9 @@ struct Checker<'a> {
     /// the function's names declared with a sized list type (`[f64 × 3]`)
     /// and their lengths: a constant index outside one is refused (E0217)
     sized: HashMap<String, u64>,
+    /// the function's names bound to a matrix (`xs ▷ reshape([n 3])`,
+    /// `⍉`, `⊠`): `m ¨ (px => px[0])` indexes a number (E0401)
+    matrices: HashSet<String>,
     unsafe_depth: usize,
     /// type parameters in scope (`fn first[T]`, `type Pair[A, B]`)
     type_params: Vec<String>,
@@ -1225,6 +1230,11 @@ impl Checker<'_> {
                         }
                         self.sized.insert(name.clone(), *n);
                     }
+                    if self.is_matrix(value) {
+                        self.matrices.insert(name.clone());
+                    } else {
+                        self.matrices.remove(name);
+                    }
                     self.declare(name, *mutable, *span);
                 }
                 Stmt::Assign { name, index, value, span } => {
@@ -1299,6 +1309,17 @@ impl Checker<'_> {
         }
         if new_scope {
             self.scopes.pop();
+        }
+    }
+
+    /// A matrix the checker can see: a name bound to one in this function,
+    /// `xs ▷ reshape([r c])` (two dimensions or more), `⍉`, `⊠`.
+    fn is_matrix(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Path(p) => p.len() == 1 && self.matrices.contains(&p[0]),
+            ExprKind::Prim { prim: Prim::Reshape, args } => matches!(args.get(1).map(|a| &a.kind), Some(ExprKind::Array(d)) if d.len() >= 2),
+            ExprKind::Prim { prim: Prim::Transpose | Prim::MatMul, .. } => true,
+            _ => false,
         }
     }
 
@@ -1494,6 +1515,30 @@ impl Checker<'_> {
                     Prim::Each => {
                         self.expr(&args[0]);
                         self.fn_operand(&args[1], 1);
+                        // `m ¨ (px => px[0])` on a matrix: `¨` hands each
+                        // number, not each row (stopped the program when run)
+                        if self.is_matrix(&args[0])
+                            && let ExprKind::Lambda { params, body } = &args[1].kind
+                            && let [px] = params.as_slice()
+                        {
+                            let mut at = None;
+                            body.walk(&mut |x| {
+                                if at.is_none()
+                                    && let ExprKind::Index { base, index } = &x.kind
+                                    && !matches!(index.kind, ExprKind::Tuple(_))
+                                    && matches!(&base.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == *px)
+                                {
+                                    at = Some(base.span);
+                                }
+                            });
+                            if let Some(sp) = at {
+                                self.err(
+                                    Diag::new(&C::TYPE_MISMATCH, format!("cannot index a number: `{px}` is each number of the matrix, not a row"), sp)
+                                        .note("`¨` over a matrix visits its elements one by one, as over a flat list")
+                                        .help("index the matrix by row instead (`⍳ (⍴ m)[0] ¨ (r => m[r, 0])`), or `⍉` it and work on each column whole"),
+                                );
+                            }
+                        }
                     }
                     // xs ▷ gather(f), xs ▷ trail(f): f combines two values
                     Prim::Gather | Prim::Trail => {
