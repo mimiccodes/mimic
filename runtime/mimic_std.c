@@ -519,6 +519,18 @@ mim_val *mim_push_i64_own(mim_val *xs, int64_t v) {
     return r;
 }
 
+/* xs (owned) as a list of i64 held once, of one dimension: as it is when
+ * it already is, else a copy (released): what a loop keeping the list's
+ * length in registers starts from (codegen's ir_loop) */
+mim_val *mim_own_i64(mim_val *xs) {
+    if (own_plain(xs) && xs->dtype == MIM_I64) return xs;
+    int64_t n = xs ? xs->len : 0;
+    mim_val *r = mim_alloc_vec(MIM_I64, n);
+    for (int64_t k = 0; k < n; k++) ((int64_t *)r->data)[k] = geti(xs, k);
+    mim_release(xs);
+    return r;
+}
+
 /* push(xs, v) on a list of bytes held once, with a raw number: no boxing;
  * anything else (shared, not a byte) goes the general way */
 mim_val *mim_push_u8_own(mim_val *xs, int64_t v) {

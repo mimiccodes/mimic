@@ -218,7 +218,11 @@ impl<'ctx> Cg<'ctx, '_> {
                         V::P(p, false) => self.own(V::P(p, false))?,
                         x => x,
                     };
-                    self.ir_loop(f, ty, init, *var, count, done.as_ref(), step, vals)?
+                    if mimic_ir::list_in_registers(*var, i.ty, done.as_ref(), step) {
+                        self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals)?
+                    } else {
+                        self.ir_loop(f, ty, init, *var, count, done.as_ref(), step, vals)?
+                    }
                 }
                 // a value kept in registers: a short list, or a tuple or
                 // record as a struct of its parts
@@ -305,6 +309,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 // a list's length, from its header (a list passed in: never
                 // owned here, so nothing to release)
+                Op::Len(v) if self.reg_lists.contains_key(&v.0) => V::I(self.reg_lists[&v.0].1),
                 Op::Len(v) => {
                     let b = self.boxed(get(vals, *v)?)?;
                     let p = self.basic(b).into_pointer_value();
@@ -447,6 +452,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 // put/push of a list of i64: the list handed over when the IR
                 // moves it there (in place when held once), else a reference
                 // of its own (so a copy)
+                Op::Put { list, index, value, moved: true } if self.reg_lists.contains_key(&list.0) => {
+                    let (ix, x) = (self.to_i64(get(vals, *index)?)?, self.to_i64(get(vals, *value)?)?);
+                    let r = self.reg_put(self.reg_lists[&list.0], ix, x)?;
+                    self.reg_lists.insert(i.dst.0, r);
+                    V::P(r.0, true)
+                }
                 Op::Put { list, index, value, moved } => {
                     let (i, x) = (self.to_i64(get(vals, *index)?)?, self.to_i64(get(vals, *value)?)?);
                     if *moved {
@@ -457,6 +468,12 @@ impl<'ctx> Cg<'ctx, '_> {
                         let l = self.borrowed_list(get(vals, *list)?)?;
                         V::P(self.rt_list_fn("mim_put_i64", &[l.into(), i.into(), x.into()])?, true)
                     }
+                }
+                Op::Push { list, value, moved: true } if self.reg_lists.contains_key(&list.0) => {
+                    let x = self.to_i64(get(vals, *value)?)?;
+                    let r = self.reg_push(self.reg_lists[&list.0], x)?;
+                    self.reg_lists.insert(i.dst.0, r);
+                    V::P(r.0, true)
                 }
                 Op::Push { list, value, moved } => {
                     let x = self.to_i64(get(vals, *value)?)?;
@@ -482,6 +499,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 // an element, as the code generator reads a typed list (its
                 // kind checked, one bounds check)
+                Op::Index(v, k, _) if self.reg_lists.contains_key(&v.0) => {
+                    let i = self.to_i64(get(vals, *k)?)?;
+                    let (p, n, _) = self.reg_lists[&v.0];
+                    V::I(self.reg_index(p, n, i)?)
+                }
                 Op::Index(v, k, el) => {
                     let b = self.boxed(get(vals, *v)?)?;
                     let i = self.to_i64(get(vals, *k)?)?;
@@ -767,21 +789,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let once = self.b.build_int_compare(inkwell::IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
         let ints = self.b.build_int_compare(inkwell::IntPredicate::EQ, dtype, i32t.const_zero(), "").s()?;
         let flat = self.b.build_int_compare(inkwell::IntPredicate::EQ, rank, i32t.const_int(1, false), "").s()?;
-        // (room 0: a list in one of the runtime's pools, whose block holds
-        // the bytes of its length's class: 16, 64 or 256 (size_class in
-        // mimic_rt.c); past them, not known, and the runtime asks the
-        // allocator. A row grown by `push` to 45 numbers called the runtime
-        // for its first 32: levenshtein)
-        let old = self.b.build_int_mul(len, i64t.const_int(8, false), "").s()?;
-        let class = |cg: &Self, limit: u64, then: IntValue<'ctx>| -> R<IntValue<'ctx>> {
-            let within = cg.b.build_int_compare(inkwell::IntPredicate::ULE, old, i64t.const_int(limit, false), "").s()?;
-            Ok(cg.b.build_select(within, i64t.const_int(limit, false), then, "").s()?.into_int_value())
-        };
-        let pooled = class(self, 256, i64t.const_zero())?;
-        let pooled = class(self, 64, pooled)?;
-        let pooled = class(self, 16, pooled)?;
-        let known = self.b.build_int_compare(inkwell::IntPredicate::NE, room, i64t.const_zero(), "").s()?;
-        let room = self.b.build_select(known, room, pooled, "room").s()?.into_int_value();
+        let room = self.room_of(room, len)?;
         let fits = self.b.build_int_compare(inkwell::IntPredicate::ULE, need, room, "").s()?;
         let ok = self.b.build_and(self.b.build_and(once, ints, "").s()?, self.b.build_and(flat, fits, "").s()?, "").s()?;
         let f = self.cur_fn.ok_or("internal compiler error: push outside a function")?;
@@ -809,6 +817,126 @@ impl<'ctx> Cg<'ctx, '_> {
         let phi = self.b.build_phi(self.ptr, "list").s()?;
         phi.add_incoming(&[(&list, here_end), (&r, slow_end)]);
         Ok(phi.as_basic_value().into_pointer_value())
+    }
+
+    /// The room in bytes of a list of i64 of length `len` whose header's
+    /// `desc` is `desc` (as a number).
+    fn room_of(&mut self, desc: IntValue<'ctx>, len: IntValue<'ctx>) -> R<IntValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        // (desc 0: a list in one of the runtime's pools, whose block holds
+        // the bytes of its length's class: 16, 64 or 256 (size_class in
+        // mimic_rt.c); past them, not known, and the runtime asks the
+        // allocator. A row grown by `push` to 45 numbers called the runtime
+        // for its first 32: levenshtein)
+        let old = self.b.build_int_mul(len, i64t.const_int(8, false), "").s()?;
+        let class = |cg: &Self, limit: u64, then: IntValue<'ctx>| -> R<IntValue<'ctx>> {
+            let within = cg.b.build_int_compare(inkwell::IntPredicate::ULE, old, i64t.const_int(limit, false), "").s()?;
+            Ok(cg.b.build_select(within, i64t.const_int(limit, false), then, "").s()?.into_int_value())
+        };
+        let pooled = class(self, 256, i64t.const_zero())?;
+        let pooled = class(self, 64, pooled)?;
+        let pooled = class(self, 16, pooled)?;
+        let known = self.b.build_int_compare(inkwell::IntPredicate::NE, desc, i64t.const_zero(), "").s()?;
+        Ok(self.b.build_select(known, desc, pooled, "room").s()?.into_int_value())
+    }
+
+    /// The header of the list of i64 `p`: its length and room, loaded.
+    fn reg_header(&mut self, p: PointerValue<'ctx>) -> R<(IntValue<'ctx>, IntValue<'ctx>)> {
+        let i64t = self.ctx.i64_type();
+        let hdr = self.val_ty();
+        let len = self.b.build_load(i64t, self.b.build_struct_gep(hdr, p, 3, "").s()?, "len").s()?;
+        self.tbaa(len, "header")?;
+        let len = len.into_int_value();
+        let desc = self.b.build_load(self.ptr, self.b.build_struct_gep(hdr, p, 4, "").s()?, "room").s()?.into_pointer_value();
+        let desc = self.b.build_ptr_to_int(desc, i64t, "").s()?;
+        Ok((len, self.room_of(desc, len)?))
+    }
+
+    /// The length `len` (in registers) written into the list's header.
+    fn reg_sync(&mut self, p: PointerValue<'ctx>, len: IntValue<'ctx>) -> R<()> {
+        let st = self.b.build_store(self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, len).s()?;
+        self.tbaa(st, "header")
+    }
+
+    /// Element `i` of a list kept in registers (held once, of i64): one
+    /// bounds check against the length in registers.
+    fn reg_index(&mut self, p: PointerValue<'ctx>, len: IntValue<'ctx>, i: IntValue<'ctx>) -> R<IntValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let i32t = self.ctx.i32_type();
+        let ok = self.b.build_int_compare(inkwell::IntPredicate::ULT, i, len, "").s()?;
+        let f = self.cur_fn.ok_or("internal compiler error: index outside a function")?;
+        let fast = self.ctx.append_basic_block(f, "idx_fast");
+        let bad = self.ctx.append_basic_block(f, "idx_bad");
+        self.b.build_conditional_branch(ok, fast, bad).s()?;
+        self.b.position_at_end(bad);
+        self.reg_sync(p, len)?;
+        self.call_rt("mim_index_fail", &[p.into(), i.into()])?;
+        self.b.build_unreachable().s()?;
+        self.b.position_at_end(fast);
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+        let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[i], "").s()? };
+        let x = self.b.build_load(i64t, at, "").s()?;
+        self.tbaa(x, "elem")?;
+        Ok(x.into_int_value())
+    }
+
+    /// `push(xs, x)` on a list kept in registers: stored in place while it
+    /// has room, else the runtime grows it (its header brought up to date
+    /// first, its new length and room read back after).
+    fn reg_push(&mut self, (p, len, room): (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>), x: IntValue<'ctx>) -> R<(PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)> {
+        let i64t = self.ctx.i64_type();
+        let i32t = self.ctx.i32_type();
+        let n = self.b.build_int_add(len, i64t.const_int(1, false), "").s()?;
+        let need = self.b.build_int_mul(n, i64t.const_int(8, false), "").s()?;
+        let fits = self.b.build_int_compare(inkwell::IntPredicate::ULE, need, room, "").s()?;
+        let f = self.cur_fn.ok_or("internal compiler error: push outside a function")?;
+        let here = self.ctx.append_basic_block(f, "push_here");
+        let slow = self.ctx.append_basic_block(f, "push_grow");
+        let done = self.ctx.append_basic_block(f, "push_done");
+        self.b.build_conditional_branch(fits, here, slow).s()?;
+        self.b.position_at_end(here);
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+        let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[len], "").s()? };
+        let st = self.b.build_store(at, x).s()?;
+        self.tbaa(st, "elem")?;
+        let here_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(slow);
+        self.reg_sync(p, len)?;
+        let r = self.rt_list_fn("mim_push_i64_own", &[p.into(), x.into()])?;
+        let (rn, rroom) = self.reg_header(r)?;
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let pp = self.b.build_phi(self.ptr, "list").s()?;
+        pp.add_incoming(&[(&p, here_end), (&r, slow_end)]);
+        let np = self.b.build_phi(i64t, "len").s()?;
+        np.add_incoming(&[(&n, here_end), (&rn, slow_end)]);
+        let rp = self.b.build_phi(i64t, "room").s()?;
+        rp.add_incoming(&[(&room, here_end), (&rroom, slow_end)]);
+        Ok((pp.as_basic_value().into_pointer_value(), np.as_basic_value().into_int_value(), rp.as_basic_value().into_int_value()))
+    }
+
+    /// `put(xs, i, x)` on a list kept in registers: stored in place when `i`
+    /// is in range, else the runtime's (which stops the program).
+    fn reg_put(&mut self, (p, len, room): (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>), i: IntValue<'ctx>, x: IntValue<'ctx>) -> R<(PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)> {
+        let i64t = self.ctx.i64_type();
+        let i32t = self.ctx.i32_type();
+        let ok = self.b.build_int_compare(inkwell::IntPredicate::ULT, i, len, "").s()?;
+        let f = self.cur_fn.ok_or("internal compiler error: put outside a function")?;
+        let here = self.ctx.append_basic_block(f, "put_here");
+        let bad = self.ctx.append_basic_block(f, "put_bad");
+        self.b.build_conditional_branch(ok, here, bad).s()?;
+        self.b.position_at_end(bad);
+        self.reg_sync(p, len)?;
+        self.rt_list_fn("mim_put_i64_own", &[p.into(), i.into(), x.into()])?;
+        self.b.build_unreachable().s()?;
+        self.b.position_at_end(here);
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+        let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[i], "").s()? };
+        let st = self.b.build_store(at, x).s()?;
+        self.tbaa(st, "elem")?;
+        Ok((p, len, room))
     }
 
     /// A loop over a state (evolve, settle): the state a phi of its type;
@@ -883,6 +1011,86 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         self.b.position_at_end(out);
         Ok(cur)
+    }
+
+    /// A loop over a list of i64 kept in registers (see
+    /// mimic_ir::list_in_registers): the list made held once and of i64
+    /// before it, then its pointer, length and room phis of their own, so a
+    /// step reads no header and checks no count; the length written back
+    /// into the header when the loop ends.
+    #[allow(clippy::too_many_arguments)]
+    fn ir_loop_regs(&mut self, f: &Function, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let V::P(x0, _) = self.boxed(init)? else { return Err("internal compiler error: a list loop's state not on the heap".into()) };
+        let x0 = self.rt_list_fn("mim_own_i64", &[x0.into()])?;
+        let (len0, room0) = self.reg_header(x0)?;
+        let count_flag = self.count_loop()?;
+        let n = match count {
+            Some(c) => {
+                let n = self.to_i64(c)?;
+                let neg = self.b.build_int_compare(inkwell::IntPredicate::SLT, n, i64t.const_zero(), "").s()?;
+                self.panic_if(neg, "evolve: the number of steps cannot be negative")?;
+                Some(n)
+            }
+            None => None,
+        };
+        let fun = self.cur_fn.ok_or("internal compiler error: a loop outside a function")?;
+        let pre = self.b.get_insert_block().unwrap();
+        let head = self.ctx.append_basic_block(fun, "loop");
+        let body = self.ctx.append_basic_block(fun, "loop_step");
+        let out = self.ctx.append_basic_block(fun, "loop_done");
+        self.b.build_unconditional_branch(head).s()?;
+        self.b.position_at_end(head);
+        let pp = self.b.build_phi(self.ptr, "state").s()?;
+        let lp = self.b.build_phi(i64t, "len").s()?;
+        let rp = self.b.build_phi(i64t, "room").s()?;
+        let ip = match n {
+            Some(_) => Some(self.b.build_phi(i64t, "i").s()?),
+            None => None,
+        };
+        let (p, len) = (pp.as_basic_value().into_pointer_value(), lp.as_basic_value().into_int_value());
+        // (the values kept in registers are this loop's alone: forgotten
+        // after it, as IR values are numbered afresh in each function)
+        let before: std::collections::HashSet<u32> = self.reg_lists.keys().copied().collect();
+        self.reg_lists.insert(var.0, (p, len, rp.as_basic_value().into_int_value()));
+        vals[var.0 as usize] = Some(V::P(p, false));
+        let stop = match (n, done) {
+            (Some(n), _) => {
+                let i = ip.unwrap().as_basic_value().into_int_value();
+                self.b.build_int_compare(inkwell::IntPredicate::SGE, i, n, "").s()?
+            }
+            (None, Some(d)) => {
+                let v = self.ir_region(f, d, vals)?;
+                self.truth(v)?
+            }
+            (None, None) => return Err("internal compiler error: a loop with no end".into()),
+        };
+        self.b.build_conditional_branch(stop, out, body).s()?;
+        self.b.position_at_end(body);
+        vals[var.0 as usize] = Some(V::P(p, true));
+        let counted = self.count_step(count_flag)?;
+        self.ir_region(f, step, vals)?;
+        let next = step.result.and_then(|r| self.reg_lists.get(&r.0).copied()).ok_or("internal compiler error: a list loop's step gives no list")?;
+        self.count_step_end(counted)?;
+        let latch = self.b.get_insert_block().unwrap();
+        if let Some(ip) = ip {
+            let i = ip.as_basic_value().into_int_value();
+            let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+            ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
+        }
+        self.b.build_unconditional_branch(head).s()?;
+        pp.add_incoming(&[(&x0, pre), (&next.0, latch)]);
+        lp.add_incoming(&[(&len0, pre), (&next.1, latch)]);
+        rp.add_incoming(&[(&room0, pre), (&next.2, latch)]);
+        if let Some(last) = fun.get_last_basic_block()
+            && last != out
+        {
+            out.move_after(last).map_err(|_| "internal compiler error: loop exit")?;
+        }
+        self.b.position_at_end(out);
+        self.reg_sync(p, len)?;
+        self.reg_lists.retain(|k, _| before.contains(k));
+        Ok(V::P(p, true))
     }
 
     fn ir_if(&mut self, f: &Function, ty: Ty, cond: V<'ctx>, then: &Region, els: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {

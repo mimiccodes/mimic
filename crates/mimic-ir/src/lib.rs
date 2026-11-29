@@ -511,6 +511,47 @@ impl Region {
     }
 }
 
+/// Whether a loop over a list of i64 (`var`) may keep the list's length
+/// and room in registers from step to step: the list is only measured and
+/// read (`len`, an element) and changed by `push`/`put` handed it at its
+/// last use, each change's list the next one's, the last the state the step
+/// yields; nothing else sees it (no call, no branch, no record), so nothing
+/// takes another reference to it and it stays held once by the loop.
+pub fn list_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Region) -> bool {
+    if !matches!(var_ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0))) {
+        return false;
+    }
+    // a region in which `cur` (the list) is only read
+    let reads_only = |r: &Region, cur: Val| {
+        r.result != Some(cur)
+            && r.insts.iter().all(|i| match &i.op {
+                Op::Len(_) => true,
+                Op::Index(_, k, _) => *k != cur,
+                op => !op.operands().contains(&cur) && op.regions().iter().all(|r| !r.mentions(cur)),
+            })
+    };
+    if let Some(d) = done
+        && !reads_only(d, var)
+    {
+        return false;
+    }
+    let mut cur = var;
+    for i in &step.insts {
+        match &i.op {
+            Op::Len(_) => {}
+            Op::Index(_, k, _) if *k != cur => {}
+            Op::Push { list, value, moved: true } if *list == cur && *value != cur => cur = i.dst,
+            Op::Put { list, index, value, moved: true } if *list == cur && *index != cur && *value != cur => cur = i.dst,
+            op => {
+                if op.operands().contains(&cur) || op.regions().iter().any(|r| r.mentions(cur)) {
+                    return false;
+                }
+            }
+        }
+    }
+    cur != var && step.result == Some(cur)
+}
+
 /// Whether the instruction gives a value on the heap it owns (a list or a
 /// record): a call's, an `if`'s (both branches then yield owned values), a
 /// record made or changed, a parameter taken over, …
