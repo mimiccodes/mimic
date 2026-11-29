@@ -17,6 +17,7 @@ Every user-visible change, by version. The plan for the versions ahead is in [do
 
 ### Changed
 
+- **`mimic test file.mim` works on a file of a project**: it was refused (E0903, a library module used on its own); it builds the project and runs that file's tests only, from anywhere. Reported by a user.
 - **`build.mim` settings are checked**: an unknown setting, or a value of the wrong kind (`opt = 7`, `leak_check = 1`), is an error naming the nearest known setting, where a misspelt one was silently ignored. New: `strict_math = true` in a profile, as `--strict-math` (`--fast-math` overrides it). Reported by a user.
 - **`MIMIC_GPU` values are checked, and `1` has a floor**: `0`/`off` never uses the GPU, unset or `auto` lets the runtime decide, `1`/`on` sends maps of 65,536 elements or more (a smaller one costs more to start than it saves), `always` every map (what the tests use); any other value stops the program with a message, where `2`, `default` or the empty text meant "always". New `os::unset_env(name)`. Reported by a user's game.
 - **Functions passed to a parameter of a declared function type are typed**: with `more: fn(i64) -> bool`, a lambda passed as `more` works on integers (it was typed with unknown arguments, its arithmetic the runtime's generic operators), and a call `more(x)` gives a `bool`. `tokenize` twice as fast (0.87 s → 0.43 s on one core).
