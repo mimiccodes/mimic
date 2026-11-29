@@ -14,6 +14,17 @@ Mimic follows [Semantic Versioning](https://semver.org): `MAJOR.MINOR.PATCH`.
   * **Self-hosted:** the compiler is written in Mimic and builds itself.
   * **Every target LLVM can generate code for:** every operating system, CPU architecture, SIMD extension and GPU, each at the [tier](#targets-at-10) it can be tested at.
 
+## Keeping every door open
+
+Mimic is meant to be able to build any program, from an application to code that runs with no operating system under it. The plan adds capabilities, not particular programs, and every version keeps every kind of program possible. Each step of the plan is checked against these rules (approved by the owner, 2026-11-29):
+
+* **The runtime can be left out.** Everything the runtime gives (the allocator, reference counting, threads, the event loop, the GPU) stays a layer a program can do without or replace, so code can run with no operating system underneath.
+* **Every cost can be made visible and forbidden.** What allocates, frees, copies, locks or waits is known to the compiler and reported (`mimic why`, `--copies`); a later step lets a function require none of them, proven.
+* **The layout of data can be chosen.** Records and lists keep a layout the compiler can give exactly (C layout, packed, aligned, one array per field), so data can match hardware, files and other languages bit for bit.
+* **No feature needs a garbage collector, a JIT or a particular operating system.** What a program needs at run time is what it uses.
+* **The safe default has an exact way out.** `let mut`, `unsafe`, `extern` and (later) inline assembly reach the machine directly where safety must give way, marked so the audit can find them.
+* **Parallel by default stays the default.** Whatever is added for exact, ordered code never makes the array code around it sequential.
+
 ## How a version is made
 
 1. **One source for the number:** `version` in the workspace `Cargo.toml`. `mimic --version` prints it with the commit and the LLVM version, for example `mimic 0.1.0 (4478a0c25, LLVM 23.1.4)`.
@@ -260,6 +271,21 @@ The compiler rewritten in Mimic.
 * **Self-hosted:** the self-hosted compiler is the only one shipped.
 * **Every target at its tier:** every LLVM target meets its [tier](#targets-at-10).
 * **The compatibility promise starts.**
+
+## After 1.0 — Down to the metal
+
+What it takes to write anything in Mimic, down to code with no operating system under it: capabilities, not programs (approved by the owner, 2026-11-29). Each step is a minor version of 1.x: added under the compatibility promise, with nothing existing changing meaning. New syntax among them (an `asm` block, a function's required costs) is approved by the owner when its step starts, with its glyph.
+
+| Step | Contents | Done when |
+|---|---|---|
+| **Freestanding builds** | `mimic build --freestanding`: no operating system, no C library. The runtime splits into layers a program takes or leaves: an allocator it can supply, reference counting, the work-stealing scheduler on cores it starts itself, no event loop. Boot code and linker scripts for bare-metal and UEFI targets. | A program boots on a virtual machine with nothing else and prints over a serial port |
+| **Inline assembly** | `asm` blocks with inputs, outputs and clobbers (LLVM's inline assembly), for every architecture LLVM supports; `naked` functions; the audit lists every block. | Context switching and an interrupt entry written in Mimic and tested on two architectures |
+| **Hardware memory** | `volatile` reads and writes; memory ordering on atomics (relaxed, acquire, release, sequentially consistent); fences; memory-mapped device registers as records with exact layout (bit fields from 0.4.7). | A device driver for a virtual network card in Mimic |
+| **Proven costs** | A function can require that it never allocates, never frees, never blocks and never waits (`nogc`-like, as properties the compiler proves, not hopes), so it can run in an interrupt or a real-time loop; a large release deferred instead of cascading. | The interrupt path of the driver above, proven free of allocation and blocking |
+| **Layout and placement** | Exact layouts on demand (C, packed, aligned, one array per field), chosen per type; which core's or device's memory a value lives in; huge pages; pinned memory. | A record matches a hardware or file format bit for bit, checked on every target |
+| **Loading code and data at run time** | Libraries and plugins opened while running (`lib::open`, with its functions' types checked when loaded); files mapped into memory (`fs::map`), read lazily as lists; code built while running for a program that wants to (an embedded compiler, through the self-hosted one). | A program loads a plugin built separately and maps a file larger than memory |
+| **Many cores, many machines** | Per-core sharding and message passing as a library, with lock-free queues between cores; work spread over machines with the same `¨` (moved from 0.8's streaming). | A sharded hash map scales with cores on a 64-core machine |
+| **Verification** | Contracts and properties proven, not only tested, for the code that must not fail: memory safety of `unsafe` blocks, the rules of the proven-costs step, ordering of atomics. | The driver and the scheduler examples proven |
 
 ---
 
