@@ -43,9 +43,17 @@ impl Input {
             }
         }
     }
+    /// The executable's name: the package's, or `<package>-<module>` when
+    /// another module's `main` is the entry point.
+    pub fn exe_name(&self) -> String {
+        match self {
+            Input::Project(p) if let Some(m) = &p.entry => format!("{}-{m}", p.manifest.name),
+            _ => self.name(),
+        }
+    }
     pub fn is_bin(&self) -> bool {
         match self {
-            Input::Project(p) => p.manifest.bin,
+            Input::Project(p) => p.manifest.bin || p.entry.is_some(),
             Input::File(_) => true,
         }
     }
@@ -1036,6 +1044,11 @@ pub fn load_with(input: &Input, target: &Target, tests: bool) -> Result<Program,
     files.push(prelude_file());
     clock.mark("prelude");
     let (mut program, diags) = Program::build(files, &pkg);
+    if let Input::Project(p) = input
+        && let Some(m) = &p.entry
+    {
+        program.entry_module = m.clone();
+    }
     clock.mark("resolve");
     if !wrappers.is_empty() {
         // one C file with every struct wrapper, named by its content
@@ -1760,7 +1773,7 @@ fn codegen_and_link(
     let dir = out_dir(input, profile, target);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     // a test build is a program of its own (also for a library)
-    let name = if profile.tests { format!("{}-tests", input.name()) } else { input.name() };
+    let name = if profile.tests { format!("{}-tests", input.name()) } else { input.exe_name() };
     let obj = dir.join(format!("{name}.o"));
     let ir = dir.join(format!("{name}.ll"));
     let net = dir.join(format!("{name}.mnet"));
@@ -2140,6 +2153,29 @@ pub fn input_for_check(file: Option<&Path>) -> Result<Input, String> {
         return Ok(Input::Project(Box::new(Project::load(&root)?)));
     }
     input_from(file)
+}
+
+/// `mimic run <file>`: a file of a project's `src/` whose module is not
+/// `main` runs with its project, from that module's `fn main` (a probe or
+/// a tool kept beside the program); any other file as [`input_from`] has it.
+pub fn input_for_run(file: Option<&Path>) -> Result<Input, String> {
+    if let Some(f) = file
+        && let Ok(Input::Project(mut p)) = input_for_check(Some(f))
+        && let Some(m) = fs::read_to_string(f).ok().and_then(|src| module_of(&src))
+        && m != "main"
+    {
+        p.entry = Some(m);
+        return Ok(Input::Project(p));
+    }
+    input_from(file)
+}
+
+/// The module a source file declares (`module m` or `§ m`), from its text.
+pub fn module_of(src: &str) -> Option<String> {
+    src.lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix("module ").or_else(|| l.strip_prefix("§ ")).map(|m| m.split_whitespace().next().unwrap_or("").to_string()))
+        .filter(|m| !m.is_empty())
 }
 
 /// Compile a raw `.mnet` interaction-net file into an executable that reduces `@main`.

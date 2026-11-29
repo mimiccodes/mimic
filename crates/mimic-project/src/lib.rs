@@ -85,6 +85,9 @@ pub struct Project {
     pub build: BuildConfig,
     /// The workspace this project is a member of: its root folder.
     pub workspace: Option<PathBuf>,
+    /// `mimic run src/probe.mim`: the module whose `fn main` the program
+    /// starts at, instead of `main`'s (the executable named after it too).
+    pub entry: Option<String>,
 }
 
 /// The members of a workspace manifest (`workspace { members = [...] }`), as
@@ -292,7 +295,7 @@ impl Project {
             let members = workspace_members(&ws).ok().flatten()?;
             members.iter().any(|m| m.canonicalize().is_ok_and(|m| m == real)).then(|| dir.to_path_buf())
         });
-        Ok(Project { root: root.to_path_buf(), manifest, build, workspace })
+        Ok(Project { root: root.to_path_buf(), manifest, build, workspace, entry: None })
     }
 
     /// Where builds go: the workspace's `target/` for its members, else the project's.
