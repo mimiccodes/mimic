@@ -340,7 +340,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 // a field read in place: a number stored raw loaded, else
                 // borrowed from a borrowed record, its own reference from an
                 // owned one (released after its last use, as any)
-                Op::Field { base: b, tid, k, borrow } => {
+                Op::Field { base: b, tid, k, borrow, take } => {
                     let base = get(vals, *b)?;
                     let tid = *tid;
                     let p = self.basic(base).into_pointer_value();
@@ -352,7 +352,28 @@ impl<'ctx> Cg<'ctx, '_> {
                         let x = self.b.build_load(self.ptr, fp, "field").s()?;
                         self.tbaa(x, "slot")?;
                         let x = x.into_pointer_value();
-                        let v = if let (V::P(_, true), false) = (base, *borrow) {
+                        let v = if let (V::P(_, true), true) = (base, *take) {
+                            // the field's last read (own.rs field_takes): taken
+                            // out when the record is held once, else a
+                            // reference of its own as usual
+                            let i64t = self.ctx.i64_type();
+                            let rc = self.b.build_load(i64t, p, "rc").s()?;
+                            inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+                            let one = self.b.build_int_compare(inkwell::IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+                            let fun = self.cur_fn.unwrap();
+                            let take_bb = self.ctx.append_basic_block(fun, "field_take");
+                            let share_bb = self.ctx.append_basic_block(fun, "field_share");
+                            let got_bb = self.ctx.append_basic_block(fun, "field_got");
+                            self.b.build_conditional_branch(one, take_bb, share_bb).s()?;
+                            self.b.position_at_end(take_bb);
+                            self.b.build_store(fp, self.ptr.const_null()).s()?;
+                            self.b.build_unconditional_branch(got_bb).s()?;
+                            self.b.position_at_end(share_bb);
+                            self.call_rt("mim_retain", &[x.into()])?;
+                            self.b.build_unconditional_branch(got_bb).s()?;
+                            self.b.position_at_end(got_bb);
+                            V::P(x, true)
+                        } else if let (V::P(_, true), false) = (base, *borrow) {
                             self.call_rt("mim_retain", &[x.into()])?;
                             V::P(x, true)
                         } else {
