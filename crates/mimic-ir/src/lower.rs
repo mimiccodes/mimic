@@ -46,6 +46,12 @@ struct Lower<'a> {
     /// The first expression neither the IR nor an embed could take (for
     /// `MIMIC_IR=why`).
     miss: Option<String>,
+    /// The bodies lowered in place so far (see [`Function::inlined`]), and
+    /// the one being lowered now (0: the function's own; else 1 + its
+    /// entry), with the functions it is inside (none inlined twice).
+    inlined: Vec<(FnId, std::rc::Rc<Spec>)>,
+    ctx: u32,
+    inside: Vec<FnId>,
 }
 
 /// The IR of `fid` specialised as `spec`, if the IR covers all of it.
@@ -72,7 +78,7 @@ pub fn function(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool],
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new() };
     let mut body = Region::default();
     for (i, (name, t)) in params.iter().enumerate() {
         let op = if takes.get(i).copied().unwrap_or(false) {
@@ -100,7 +106,7 @@ pub fn function(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool],
         return miss("its body gives another type than it returns");
     }
     body.result = Some(r);
-    let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next };
+    let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined };
     crate::fuse::function(&mut f);
     crate::sink::function(&mut f);
     crate::fold::function(&mut f);
@@ -364,6 +370,122 @@ impl Lower<'_> {
         reg.result = Some(out?);
         Some(reg)
     }
+
+    /// A loop's step lambda as a region, as [`Self::lambda_region`], but a
+    /// body that is a call of a user function (`s => step(s, px)`) has
+    /// that function's body lowered in place: its state is then the loop's
+    /// own value in the step, which later passes can keep in registers
+    /// (a record's fields, a list's length) across steps.
+    fn step_region(&mut self, e: &Expr, v: Val, t: Ty) -> Option<Region> {
+        let ExprKind::Lambda { params, body } = &e.kind else { return None };
+        if crate::inline_steps() {
+            let mut reg = Region::default();
+            self.env.push((params[0].clone(), v, t));
+            let out = self.inline_call(&mut reg, body);
+            self.env.pop();
+            if let Some(out) = out {
+                reg.result = Some(out);
+                return Some(reg);
+            }
+        }
+        self.lambda_region(e, v, t)
+    }
+
+    /// The body of the user function `e` calls, lowered here, its
+    /// parameters the arguments (each evaluated once, as the call would):
+    /// its calls and embeddings compiled with its own types (an entry of
+    /// [`Function::inlined`]). Nothing is emitted when it is not covered.
+    fn inline_call(&mut self, r: &mut Region, e: &Expr) -> Option<Val> {
+        let ExprKind::Call { callee, args } = &e.kind else { return None };
+        let ExprKind::Path(path) = &callee.kind else { return None };
+        if path.len() == 1 && self.env.iter().any(|(n, ..)| *n == path[0]) {
+            return None;
+        }
+        let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return None };
+        let FnKind::User(d) = &self.p.fns[f].kind else { return None };
+        if f == self.fid || self.inside.contains(&f) || d.params.len() != args.len() || self.inline_depth > 0 {
+            return None;
+        }
+        let key = self.spec.calls.get(&id(e))?.clone();
+        let cs = self.hints.spec(&key)?;
+        if runs_apart(self.hints, &d.body) {
+            return None;
+        }
+        let ret = Ty::of(self.p, cs.ret)?;
+        let (mark, env_mark, n_inl) = (r.insts.len(), self.env.len(), self.inlined.len());
+        let undo = |l: &mut Self, r: &mut Region| {
+            r.insts.truncate(mark);
+            l.env.truncate(env_mark);
+            l.inlined.truncate(n_inl);
+        };
+        let mut binds = Vec::new();
+        for (k, (prm, a)) in d.params.iter().zip(args).enumerate() {
+            let t = self.ty(a)?;
+            // the callee specialised on exactly these types
+            if Ty::of(self.p, *cs.params.get(k)?) != Some(t) {
+                undo(self, r);
+                return None;
+            }
+            let Some(x) = self.expr(r, a) else {
+                undo(self, r);
+                return None;
+            };
+            binds.push((prm.name.clone(), x, t));
+        }
+        let mut names: Vec<String> = d.params.iter().map(|q| q.name.clone()).collect();
+        d.body.bound_names(&mut names);
+        self.inlined.push((f, cs.clone()));
+        let ctx = self.inlined.len() as u32;
+        let saved = (
+            std::mem::replace(&mut self.spec, cs),
+            std::mem::replace(&mut self.module, self.p.fns[f].module),
+            std::mem::replace(&mut self.env, binds),
+            std::mem::replace(&mut self.local_names, names),
+            std::mem::take(&mut self.lazies),
+            std::mem::replace(&mut self.bail, false),
+            std::mem::replace(&mut self.ctx, ctx),
+            self.miss.take(),
+        );
+        self.inside.push(f);
+        let body_mark = r.insts.len();
+        let out = self.block(r, &d.body);
+        self.inside.pop();
+        let bailed = self.bail;
+        let (spec, module, env, names, lazies, bail, ctx, miss) = saved;
+        (self.spec, self.module, self.local_names, self.lazies, self.bail, self.ctx, self.miss) = (spec, module, names, lazies, bail, ctx, miss);
+        self.env = env;
+        let out = match out {
+            Some(v) if !bailed && self.types[v.0 as usize] == ret => v,
+            _ => {
+                undo(self, r);
+                return None;
+            }
+        };
+        // (debug information: what the body computes is at the call, the
+        // callee's places being in its own file)
+        fn at(r: &mut Region, span: mimic_syntax::Span) {
+            for i in &mut r.insts {
+                i.span = span;
+                match &mut i.op {
+                    Op::If { then, els, .. } => {
+                        at(then, span);
+                        at(els, span);
+                    }
+                    Op::Loop { done, step, .. } => {
+                        if let Some(d) = done {
+                            at(d, span);
+                        }
+                        at(step, span);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut body = Region { insts: r.insts.split_off(body_mark), result: None };
+        at(&mut body, e.span);
+        r.insts.append(&mut body.insts);
+        Some(out)
+    }
 }
 
 /// A single number or truth value (not a value with parts).
@@ -540,7 +662,8 @@ impl Lower<'_> {
         let mut takes = self.hints.takes(&key);
         takes.resize(vals.len(), false);
         let moves = vec![false; vals.len()];
-        Some(self.emit(r, ty, Op::Call { site: id(e), callee: f, args: vals, takes, moves }, e.span))
+        let ctx = self.ctx;
+        Some(self.emit(r, ty, Op::Call { site: id(e), callee: f, args: vals, takes, moves, ctx }, e.span))
     }
 
     /// One change of a list field, its values computed in `r`:
@@ -787,7 +910,8 @@ impl Lower<'_> {
         }
         let (uses, lazies) = self.reads(e)?;
         let moves = vec![false; uses.len()];
-        Some(self.emit(r, ty, Op::Embed { expr: e as *const Expr, uses, lazies, moves }, e.span))
+        let ctx = self.ctx;
+        Some(self.emit(r, ty, Op::Embed { expr: e as *const Expr, uses, lazies, moves, ctx }, e.span))
     }
 
     /// `put(xs, i, x)` or `push(xs, x)` (the prelude's) of a list of i64
@@ -1281,7 +1405,7 @@ impl Lower<'_> {
                     Some(d) => Some(self.lambda_region(d, var, ty)?),
                     None => None,
                 };
-                let step = self.lambda_region(step, var, ty)?;
+                let step = self.step_region(step, var, ty)?;
                 Some(self.emit(r, ty, Op::Loop { init, var, count, done, step, moved: false }, e.span))
             }
             // match on a number, a truth value or a value kept in registers:

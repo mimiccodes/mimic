@@ -126,10 +126,35 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn ir_region(&mut self, f: &Function, r: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
-        let get = |vals: &Vec<Option<V<'ctx>>>, v: mimic_ir::Val| vals[v.0 as usize].ok_or_else(|| format!("internal compiler error: IR value {v} has no LLVM value"));
         for i in &r.insts {
             self.dbg_at(i.span);
             let ty = checker_ty(i.ty);
+            // a call or an embedding in a body inlined here: compiled with
+            // that function's types, module and name (see Function::inlined)
+            let ctx = match &i.op {
+                Op::Call { ctx, .. } | Op::Embed { ctx, .. } if *ctx > 0 => {
+                    let (fid, spec) = f.inlined[*ctx as usize - 1].clone();
+                    let saved = (self.cur_spec.replace(spec), self.cur_mod, self.cur_fid);
+                    self.cur_mod = self.p.fns[fid].module;
+                    self.cur_fid = Some(fid);
+                    Some(saved)
+                }
+                _ => None,
+            };
+            let v = self.ir_inst(f, r, i, ty, vals);
+            if let Some((spec, m, fid)) = ctx {
+                (self.cur_spec, self.cur_mod, self.cur_fid) = (spec, m, fid);
+            }
+            let v = v?;
+            vals[i.dst.0 as usize] = Some(v);
+        }
+        self.ir_region_end(r, vals)
+    }
+
+    /// One instruction's value.
+    fn ir_inst(&mut self, f: &Function, r: &Region, i: &mimic_ir::Inst, ty: Ty, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+        let get = |vals: &Vec<Option<V<'ctx>>>, v: mimic_ir::Val| vals[v.0 as usize].ok_or_else(|| format!("internal compiler error: IR value {v} has no LLVM value"));
+        {
             let v = match &i.op {
                 Op::Int(n) => V::I(self.ctx.i64_type().const_int(*n as u64, true)),
                 Op::Float(x) => V::F(self.ctx.f64_type().const_float(*x)),
@@ -246,7 +271,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 // an expression the IR does not cover yet: the old path
                 // compiles it here, its variables the IR's values (lent: in
                 // slots of their own, never released from there)
-                Op::Embed { expr, uses, lazies, moves } => {
+                Op::Embed { expr, uses, lazies, moves, .. } => {
                     // SAFETY: the syntax tree outlives the compile
                     let e: &mimic_syntax::ast::Expr = unsafe { &**expr };
                     let mut locals = Vec::new();
@@ -545,12 +570,15 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                 }
             };
-            vals[i.dst.0 as usize] = Some(v);
+            Ok(v)
         }
-        // (every value the region owns ends where the ownership pass says:
-        // dropped, moved on, or yielded)
+    }
+
+    /// What a region yields. (Every value the region owns ends where the
+    /// ownership pass says: dropped, moved on, or yielded.)
+    fn ir_region_end(&self, r: &Region, vals: &[Option<V<'ctx>>]) -> R<V<'ctx>> {
         match r.result {
-            Some(v) => get(vals, v),
+            Some(v) => vals[v.0 as usize].ok_or_else(|| format!("internal compiler error: IR value {v} has no LLVM value")),
             None => Ok(self.null()),
         }
     }

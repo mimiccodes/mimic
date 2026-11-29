@@ -386,6 +386,7 @@ mod tests {
                 result: Some(Val(3)),
             },
             values: 4,
+            inlined: Vec::new(),
         };
         super::function(&mut f);
         assert_eq!(drops(&f.body), vec![(3, Val(1))]);
@@ -417,7 +418,7 @@ mod tests {
 
     fn call(dst: u32, ty: Ty, args: Vec<Val>, takes: Vec<bool>) -> Inst {
         let moves = vec![false; args.len()];
-        inst(dst, ty, Op::Call { site: 0, callee: 0, args, takes, moves })
+        inst(dst, ty, Op::Call { site: 0, callee: 0, args, takes, moves, ctx: 0 })
     }
 
     #[test]

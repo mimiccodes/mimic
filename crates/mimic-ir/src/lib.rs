@@ -22,6 +22,13 @@ pub fn why() -> bool {
     *WHY.get_or_init(|| std::env::var("MIMIC_IR").as_deref() == Ok("why"))
 }
 
+/// Whether a loop's step that calls a user function has its body lowered
+/// in place (`MIMIC_INLINE_STEPS=0`: not, to compare).
+pub fn inline_steps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_INLINE_STEPS").as_deref() != Ok("0"))
+}
+
 /// What lowering asks the code generator.
 pub trait Hints {
     /// Whether `let name = value` (followed by `rest` and `tail`) is a list
@@ -268,7 +275,10 @@ pub enum Op {
     /// arguments are handed over as they are (an owned value at its last
     /// use, set by [`own`]), the others lent (a callee that takes one gets a
     /// reference of its own).
-    Call { site: usize, callee: mimic_check::FnId, args: Vec<Val>, takes: Vec<bool>, moves: Vec<bool> },
+    /// `ctx`: 0 for a call in the function's own body, else 1 + the
+    /// [`Function::inlined`] entry of the inlined body it is in (whose
+    /// types the site is looked up in).
+    Call { site: usize, callee: mimic_check::FnId, args: Vec<Val>, takes: Vec<bool>, moves: Vec<bool>, ctx: u32 },
     /// `if cond { then } else { els }`: the value the branch taken yields.
     If { cond: Val, then: Region, els: Region },
     /// A value kept in registers made of its parts (a tuple's elements, a
@@ -346,7 +356,8 @@ pub enum Op {
     /// use of `uses[k]`, a record or a list (not text), which the old path
     /// may move on there (into a loop that changes it in place, a `push`
     /// that grows it in place) or release after it.
-    Embed { expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, lazies: Vec<(String, *const mimic_syntax::ast::Expr)>, moves: Vec<bool> },
+    /// `ctx`: the body it is in, as [`Op::Call`]'s.
+    Embed { expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, lazies: Vec<(String, *const mimic_syntax::ast::Expr)>, moves: Vec<bool>, ctx: u32 },
     /// A loop over a state (`x ▷ evolve(n, s => …)`, `x ▷ settle(s => …,
     /// s => …)`): `var` is the state, defined by the loop and seen by its
     /// regions; it starts as `init`; `step` yields the next state. With
@@ -467,6 +478,10 @@ pub struct Function {
     pub body: Region,
     /// How many values the function defines (parameters included).
     pub values: u32,
+    /// The functions whose bodies are lowered in place in this one (a
+    /// loop's step), each as specialised there: the types a call or an
+    /// embedding inside such a body is compiled with (see [`Op::Call`]).
+    pub inlined: Vec<(mimic_check::FnId, std::rc::Rc<mimic_check::types::Spec>)>,
 }
 
 impl Op {
@@ -977,7 +992,7 @@ mod tests {
     }
 
     fn func(insts: Vec<Inst>, result: u32, values: u32) -> Function {
-        Function { name: "f".into(), params: vec![("a".into(), Ty::I64)], ret: Ty::I64, body: Region { insts, result: Some(Val(result)) }, values }
+        Function { name: "f".into(), params: vec![("a".into(), Ty::I64)], ret: Ty::I64, body: Region { insts, result: Some(Val(result)) }, values, inlined: Vec::new() }
     }
 
     #[test]
