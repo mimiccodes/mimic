@@ -1,0 +1,18 @@
+module main
+
+// a C struct declared in a hand-written extern block: a record, and the
+// functions that pass it take and give that record (without trusting a
+// whole header)
+
+extern "C" pure {
+    struct divres { quot: i32, rem: i32 }
+    fn div(a: i32, b: i32) -> divres
+}
+
+pub fn main() {
+    let r = c::div(17, 5)
+    print(r.quot)
+    print(r.rem)
+    let q = c::div(-9, 4)
+    print("{q.quot} {q.rem}")
+}
