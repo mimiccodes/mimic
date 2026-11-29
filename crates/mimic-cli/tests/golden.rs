@@ -448,16 +448,24 @@ fn output_flushed_before_exec() {
 /// (reported by a user)
 #[test]
 fn copies_report_does_not_depend_on_the_cache() {
+    // (field_take's `both` keeps one copy on purpose: bwt's `double`, which
+    // kept one, is now inlined into its loop and copies nothing)
+    // (a copy of its own: field_take_copies_nothing checks the same file,
+    // and the two would share its cached build)
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let f = root.join("bench/bwt/main.mim");
+    let dir = std::env::temp_dir().join(format!("mimic-copies-cache-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("copies_cache.mim");
+    std::fs::copy(root.join("tests/fixtures/run/field_take.mim"), &f).unwrap();
     let count = || {
         let out = mimic().args(["check", "--copies", "--emit-json"]).arg(&f).output().unwrap();
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
         v["count"].as_u64().unwrap()
     };
     let (first, second) = (count(), count());
-    assert!(first >= 1, "bwt keeps one copy to report");
+    assert!(first >= 1, "field_take keeps one copy to report");
     assert_eq!(first, second, "the second run (the build cached) reported differently");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// `term::poll_key(ms)`: a key when one is there, None when none comes in
@@ -2500,7 +2508,9 @@ fn test_coverage() {
 }
 
 /// `mimic check --copies`: a record's list read through a `let` and an
-/// `if` on its way back into the record is taken out of it, not copied
+/// `if` on its way back into the record is taken out of it, not copied;
+/// the one copy left is `both`'s, which reads the field again after
+/// changing the record (line 21, on purpose)
 #[test]
 fn field_take_copies_nothing() {
     let f = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run/field_take.mim");
@@ -2508,7 +2518,8 @@ fn field_take_copies_nothing() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
     let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("{e}: {text}"));
-    assert_eq!(v["count"], 0, "{v}");
+    assert_eq!(v["count"], 1, "{v}");
+    assert_eq!(v["copies"][0]["line"], 21, "{v}");
 }
 
 /// A loop's state a tuple holding a list, `let (i, out) = s` then a push:
