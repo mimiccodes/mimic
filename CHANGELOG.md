@@ -19,7 +19,7 @@ Every user-visible change, by version. The plan for the versions ahead is in [do
 
 ### Changed
 
-- **`join(⍳ n ¨ (k => …text…), sep)` makes no list of texts**: each text is appended to the result as it is made and released, where a list of n texts was built and joined after. `translit` (8 million texts) 0.80 s → 0.29 s on one core, 0.37 s → 0.27 s on all cores.
+- **`join(⍳ n ¨ (k => …text…), sep)` makes no list of texts**: each text is appended to the result as it is made and released, where a list of n texts was built and joined after; a pure function that calls the program's own functions keeps the parallel map when the program has several workers (chosen when running). `translit` (8 million texts) 0.83 s → 0.30 s on one core, 0.40 s → 0.28 s on all cores; `aho` 0.58 s → 0.38 s on one core, the same on all.
 - **Output is written before a C call that replaces the process**: what a program printed just before `execl` (or `fork`, `_exit`, `system`, …) was lost when its output went to a pipe or a file (buffered); it is flushed first now. Reported by a user.
 - **`mimic test file.mim` works on a file of a project**: it was refused (E0903, a library module used on its own); it builds the project and runs that file's tests only, from anywhere. Reported by a user.
 - **`build.mim` settings are checked**: an unknown setting, or a value of the wrong kind (`opt = 7`, `leak_check = 1`), is an error naming the nearest known setting, where a misspelt one was silently ignored. New: `strict_math = true` in a profile, as `--strict-math` (`--fast-math` overrides it). Reported by a user.
