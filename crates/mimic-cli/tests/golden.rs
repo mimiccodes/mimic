@@ -2545,6 +2545,32 @@ fn tuple_state_push_in_place() {
     assert!(bytes < 64e6, "allocated {bytes} bytes: {v}");
 }
 
+/// `mimic check --copies`: an argument copied because the callee builds its
+/// result from it says so, with the line that reuses it (two calls deep),
+/// not that the callee "changes" it (values never change; reported by a
+/// user whose pure function was blamed)
+#[test]
+fn copies_names_where_the_callee_reuses_its_argument() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-copies-reuse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("reuse.mim");
+    std::fs::write(
+        &f,
+        "module main\n\nfn add(xs: [i64], n: i64) -> [i64] {\n    if n == 0 { xs } else { add(push(xs, n), n - 1) }\n}\n\nfn pilot(xs: [i64]) -> [i64] {\n    add(xs, 3)\n}\n\n\
+         fn twice(k: i64) -> i64 {\n    let xs = ⍳ 1000 ¨ (i => i * k)\n    let ys = pilot(xs)\n    ≢ ys + xs[0]\n}\n\nfn main() {\n    print(twice(2) + twice(3))\n}\n",
+    )
+    .unwrap();
+    let out = mimic().args(["check", "--copies", "--emit-json"]).arg(&f).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("{e}: {text}"));
+    let c = v["copies"].as_array().unwrap().iter().find(|c| c["line"] == 13).unwrap_or_else(|| panic!("{v}"));
+    let m = c["message"].as_str().unwrap();
+    assert!(m.contains("`pilot` builds its result from argument 1 (`push(xs, n)` in `add`, line 4)") && m.contains("used again after this (line 14)"), "{m}");
+    assert!(!m.contains("changes"), "{m}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `mimic check --copies`: a change that cannot be made in place is listed
 /// with its reason; one handed its value is not.
 #[test]
