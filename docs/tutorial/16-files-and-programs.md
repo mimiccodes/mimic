@@ -15,7 +15,7 @@ They live in a few standard **modules**, used by path from any file, with no imp
 | Module | For | Examples |
 |---|---|---|
 | `fs` | files and directories | `fs::read`, `fs::write`, `fs::list_dir`, `fs::remove` |
-| `bytes` | binary data | `bytes::from`, `bytes::hex`, `bytes::base64`, `bytes::to_text` |
+| `bytes` | binary data | `bytes::from`, `bytes::clamped`, `bytes::hex`, `bytes::base64`, `bytes::to_text` |
 | `hash` | checksums and hashes of bytes | `hash::crc32`, `hash::xxhash64`, `hash::sha256` |
 | `compress` | compression and compact encodings | `compress::rle`, `compress::lzw`, `compress::varints` |
 | `path` | paths as text | `path::join`, `path::file_name`, `path::extension` |
@@ -112,6 +112,8 @@ fn main() {
     print(bytes::base64(bytes::of_text("Mimic")))
     print(bytes::to_text(bytes::from([72 105])))
     print(fs::remove(file))
+    print(bytes::clamped([-20 128 300]))                // each limited to 0 … 255
+    print(bytes::try_from([1 256]))                     // an Err, where from stops
 }
 ```
 
@@ -123,7 +125,11 @@ Ok(4)
 TWltaWM=
 Ok("Hi")
 Ok(true)
+[0 128 255]
+Err("256 at index 1 is not a byte (0 … 255)")
 ```
+
+`bytes::from` stops the program on a value that is not a byte (one written out in the code is an error when checking); `bytes::try_from` returns a `Result` instead, and `bytes::clamped` limits each value to 0 … 255, rounding floats to the nearest.
 
 ### Hashes
 
