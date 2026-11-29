@@ -1,0 +1,6 @@
+// expect-error: E0401 `256` is not a byte: `bytes::from` takes 0 … 255
+module main
+
+fn main() {
+    print(bytes::from([255 256 0]))
+}

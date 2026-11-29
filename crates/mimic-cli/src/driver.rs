@@ -429,6 +429,10 @@ pub module fs {
 pub module bytes {
     pub extern \"mimic\" pure {
         fn from(values: [i64]) -> [u8]
+        // Err naming the first value outside 0 … 255, instead of stopping
+        fn try_from(values: [i64]) -> Result[[u8], str]
+        // each value limited to 0 … 255 (a float rounded to the nearest)
+        fn clamped(values: any) -> [u8]
         fn of_text(text: str) -> [u8]
         fn to_text(data: [u8]) -> Result[str, str]
         fn hex(data: [u8]) -> str

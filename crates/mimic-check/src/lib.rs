@@ -1433,6 +1433,30 @@ impl Checker<'_> {
                                         e.span,
                                     ));
                                 }
+                                // `bytes::from([256 0])`: a literal that cannot be a byte
+                                // is refused here, not when the program runs
+                                if func.name == "from"
+                                    && self.p.mods[func.module].name == "bytes"
+                                    && self.p.mods[func.module].package == "std"
+                                    && let Some(ExprKind::Array(xs)) = args.first().map(|a| &a.kind)
+                                {
+                                    for x in xs {
+                                        let v = match &x.kind {
+                                            ExprKind::Int(k) => Some(*k),
+                                            ExprKind::Unary { op: UnOp::Neg, expr } => match expr.kind {
+                                                ExprKind::Int(k) => Some(-k),
+                                                _ => None,
+                                            },
+                                            _ => None,
+                                        };
+                                        if let Some(v) = v
+                                            && !(0..=255).contains(&v)
+                                        {
+                                            self.err(Diag::new(&C::TYPE_MISMATCH, format!("`{v}` is not a byte: `bytes::from` takes 0 … 255"), x.span)
+                                                .help("`bytes::clamped` limits each value to 0 … 255; `bytes::try_from` gives an `Err` instead of stopping"));
+                                        }
+                                    }
+                                }
                                 if let FnKind::Extern { trusted: false, .. } = func.kind
                                     && self.unsafe_depth == 0 {
                                         let end = mimic_syntax::span_at(&self.p.files[self.file].src, e.span.end, e.span.end);

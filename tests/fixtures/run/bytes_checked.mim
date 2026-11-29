@@ -1,0 +1,18 @@
+module main
+
+// bytes::try_from gives an Err instead of stopping; bytes::clamped limits
+// each value to 0 … 255 (floats rounded to the nearest)
+fn main() {
+    match bytes::try_from([72 105]) {
+        Ok(b) => print(bytes::to_text(b) else { "?" }),
+        Err(e) => print(e),
+    }
+    match bytes::try_from([1 256 3]) {
+        Ok(_) => print("unexpected"),
+        Err(e) => print(e),
+    }
+    let xs = ⍳ 6 ¨ (i => i * 100 - 150)
+    print(bytes::clamped(xs))
+    print(bytes::clamped([-0.5 0.4 0.5 127.49 254.6 300.0]))
+    print(bytes::clamped(bytes::of_text("ok")))
+}

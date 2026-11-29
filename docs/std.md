@@ -212,7 +212,9 @@ How channels behave:
 
 | Function | Result |
 |---|---|
-| `bytes::from(xs)` | `[u8]` from a list of integers 0 … 255 |
+| `bytes::from(xs)` | `[u8]` from a list of integers 0 … 255; another value stops the program (written out in the code: E0401 when checking) |
+| `bytes::try_from(xs)` | as `from`, a `Result`: `Err` names the first value that is not a byte |
+| `bytes::clamped(xs)` | `[u8]` with each value limited to 0 … 255, integers or floats (rounded to the nearest; NaN is 0) |
 | `bytes::of_text(s)` | the UTF-8 bytes of a string |
 | `bytes::to_text(b)` | `Result[str, str]`: `Err` unless the bytes are valid UTF-8 |
 | `bytes::hex(b)`, `bytes::from_hex(s)` | `"486921"` ↔ bytes; `from_hex` returns a `Result` |

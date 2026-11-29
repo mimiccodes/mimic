@@ -1372,6 +1372,46 @@ mim_val *mim_std_bytes_from(mim_val *xs) {
     return r;
 }
 
+/* bytes::try_from: as bytes::from, an Err naming the first value that is
+ * not a byte instead of stopping the program */
+mim_val *mim_std_bytes_try_from(mim_val *xs) {
+    need(xs, "bytes::try_from");
+    if (xs->rank != 1 || IS_HANDLES(xs) || IS_FLOAT(xs->dtype)) mim_panic("bytes::try_from: expected a list of integers");
+    mim_val *r = alloc(MIM_U8, 1, xs->len);
+    for (int64_t i = 0; i < xs->len; i++) {
+        int64_t v = geti(xs, i);
+        if (v < 0 || v > 255) {
+            mim_release(r);
+            char buf[128];
+            snprintf(buf, sizeof buf, "%lld at index %lld is not a byte (0 … 255)", (long long)v, (long long)i);
+            return err_of(buf);
+        }
+        ((uint8_t *)r->data)[i] = (uint8_t)v;
+    }
+    return ok_of(r);
+}
+
+/* bytes::clamped: each value limited to 0 … 255; a float rounded to the
+ * nearest whole number first (NaN is 0) */
+mim_val *mim_std_bytes_clamped(mim_val *xs) {
+    need(xs, "bytes::clamped");
+    if (xs->rank != 1 || IS_HANDLES(xs)) mim_panic("bytes::clamped: expected a list of numbers");
+    mim_val *r = alloc(MIM_U8, 1, xs->len);
+    uint8_t *d = (uint8_t *)r->data;
+    if (IS_FLOAT(xs->dtype)) {
+        for (int64_t i = 0; i < xs->len; i++) {
+            double v = getf(xs, i);
+            d[i] = !(v > 0) ? 0 : v >= 255 ? 255 : (uint8_t)(v + 0.5);
+        }
+    } else {
+        for (int64_t i = 0; i < xs->len; i++) {
+            int64_t v = geti(xs, i);
+            d[i] = v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v;
+        }
+    }
+    return r;
+}
+
 /* bytes::from over a fused loop (written straight into bytes by compiled
  * code): an element that is not a byte stops the program, as above */
 void mim_byte_fail(int64_t v, int64_t i) {
