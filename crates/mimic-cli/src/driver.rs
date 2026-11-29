@@ -1720,7 +1720,9 @@ fn codegen_and_link(
     let stamp = dir.join(format!("{name}.stamp"));
     let key = build_key(input, program, profile, target, &cpu, &features, &abi);
     let header_ok = !profile.emit_header || dir.join(format!("{name}.h")).exists();
-    if !emit_ir && !emit_net && header_ok && out.exists() && obj.exists() && fs::read_to_string(&stamp).is_ok_and(|k| k == key) {
+    // (not while `mimic check --copies` collects its notes: they come from
+    // compiling, and a build reused said "none left", reported by a user)
+    if !emit_ir && !emit_net && !mimic_ir::copies::active() && header_ok && out.exists() && obj.exists() && fs::read_to_string(&stamp).is_ok_and(|k| k == key) {
         let kind = if is_exe { ArtifactKind::Executable } else if profile.shared { ArtifactKind::SharedLibrary } else { ArtifactKind::StaticLibrary };
         return Ok(Artifact { path: out, kind, note: None });
     }
