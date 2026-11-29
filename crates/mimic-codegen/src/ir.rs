@@ -1424,6 +1424,7 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(RegRec { shell: first.shell, tid: first.tid, fields })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ir_if(&mut self, f: &Function, ty: Ty, dst: mimic_ir::Val, cond: V<'ctx>, then: &Region, els: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
         // `a and b` / `a or b` (one branch the truth value the left side
         // decides): as the old path makes it, a branch past the right side
