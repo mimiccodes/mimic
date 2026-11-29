@@ -30,7 +30,12 @@ pub fn demo() {
     ys[0] = 100
     ys ↩ ys ¨ double                  // ↩ reassigns a mut binding
     print(ys)
-    print(snapshot)                   // unchanged: the write copied
+    print(snapshot)   
+    print(laser)                // unchanged: the write copied
 }
 
 fn double(x: i64) -> i64 { x × 2 }
+
+fn laser(x: i64) -> i64 {
+    return 33
+}

@@ -10,6 +10,7 @@ modules {
     "showcase::bench" = { file = "src/bench.mim", line = 1, pub = true }
     "showcase::compute" = { file = "src/compute.mim", line = 1, pub = false }
     "showcase::ffi" = { file = "src/ffi.mim", line = 1, pub = false }
+    "showcase::ffi::c" = { file = "src/ffi.mim", line = 6, pub = false }
     "showcase::lib" = { file = "src/lib.mim", line = 1, pub = true }
     "showcase::main" = { file = "src/main.mim", line = 1, pub = false }
     "showcase::shapes" = { file = "src/shapes.mim", line = 1, pub = false }
@@ -20,7 +21,8 @@ modules {
 
 functions {
     "showcase::arrays::demo" = { kind = fn, pub = true, file = "src/arrays.mim", line = 5, sig = "pub fn demo()", hash = "73898d7cba3ec5cc" }
-    "showcase::arrays::double" = { kind = fn, pub = false, file = "src/arrays.mim", line = 36, sig = "fn double(x: i64) -> i64", hash = "a32abf91af407392" }
+    "showcase::arrays::double" = { kind = fn, pub = false, file = "src/arrays.mim", line = 37, sig = "fn double(x: i64) -> i64", hash = "a32abf91af407392" }
+    "showcase::arrays::laser" = { kind = fn, pub = false, file = "src/arrays.mim", line = 39, sig = "fn laser(x: i64) -> i64", hash = "9b2043666b1e07fa" }
     "showcase::bench::demo" = { kind = fn, pub = true, file = "src/bench.mim", line = 11, sig = "pub fn demo()", hash = "73898d7cba3ec5cc" }
     "showcase::bench::escape" = { kind = fn, pub = true, file = "src/bench.mim", line = 24, sig = "pub fn escape(cx: f64, cy: f64, limit: i64) -> i64", hash = "06309112998c36fb" }
     "showcase::bench::step" = { kind = fn, pub = false, file = "src/bench.mim", line = 28, sig = "fn step(cx: f64, cy: f64, x: f64, y: f64, i: i64, limit: i64) -> i64", hash = "d8de2e00467ce026" }
@@ -39,9 +41,9 @@ functions {
     "showcase::bench::longest_collatz" = { kind = fn, pub = true, file = "src/bench.mim", line = 110, sig = "pub fn longest_collatz(n: i64) -> i64", hash = "2ba92cd0569d2980" }
     "showcase::bench::best" = { kind = fn, pub = false, file = "src/bench.mim", line = 114, sig = "fn best(lo: i64, hi: i64) -> i64", hash = "0f54ba4607fbb36e" }
     "showcase::bench::best_run" = { kind = fn, pub = false, file = "src/bench.mim", line = 123, sig = "fn best_run(lo: i64, hi: i64) -> i64", hash = "87e5e688fe7bf778" }
-    "showcase::bench::chain" = { kind = fn, pub = false, file = "src/bench.mim", line = 127, sig = "fn chain(n: i64) -> i64", hash = "74ffdd6bfe038dd6" }
-    "showcase::bench::monte_carlo_pi" = { kind = fn, pub = true, file = "src/bench.mim", line = 134, sig = "pub fn monte_carlo_pi(n: i64) -> f64", hash = "0859c8cba398afcc" }
-    "showcase::bench::integrate_pi" = { kind = fn, pub = true, file = "src/bench.mim", line = 143, sig = "pub fn integrate_pi(n: i64) -> f64", hash = "61daaca1bbb62d72" }
+    "showcase::bench::chain" = { kind = fn, pub = false, file = "src/bench.mim", line = 130, sig = "fn chain(n: i64) -> i64", hash = "74ffdd6bfe038dd6" }
+    "showcase::bench::monte_carlo_pi" = { kind = fn, pub = true, file = "src/bench.mim", line = 137, sig = "pub fn monte_carlo_pi(n: i64) -> f64", hash = "0859c8cba398afcc" }
+    "showcase::bench::integrate_pi" = { kind = fn, pub = true, file = "src/bench.mim", line = 146, sig = "pub fn integrate_pi(n: i64) -> f64", hash = "61daaca1bbb62d72" }
     "showcase::compute::demo" = { kind = fn, pub = true, file = "src/compute.mim", line = 5, sig = "pub fn demo()", hash = "73898d7cba3ec5cc" }
     "showcase::compute::fib" = { kind = fn, pub = true, file = "src/compute.mim", line = 18, sig = "pub fn fib(n: i64) -> i64", hash = "b6e4e36ed517df09" }
     "showcase::compute::tri" = { kind = fn, pub = false, file = "src/compute.mim", line = 25, sig = "fn tri(n: i64) -> i64", hash = "0f0867ca8e43ad82" }
@@ -49,10 +51,10 @@ functions {
     "showcase::compute::gcd" = { kind = fn, pub = false, file = "src/compute.mim", line = 39, sig = "fn gcd(a: i64, b: i64) -> i64", hash = "34cfb6ef1fbac735" }
     "showcase::compute::collatz" = { kind = fn, pub = false, file = "src/compute.mim", line = 44, sig = "fn collatz(n: i64) -> i64", hash = "5c7c38e5f403f7dc" }
     "showcase::compute::shout" = { kind = fn, pub = false, file = "src/compute.mim", line = 48, sig = "fn shout(x: i64) -> i64", hash = "d23ad6b0e4647674" }
-    "showcase::ffi::sqrt" = { kind = extern, pub = false, file = "src/ffi.mim", line = 6, sig = "fn sqrt(x: f64) -> f64", hash = "69e3c9ee71810ce3" }
-    "showcase::ffi::strlen" = { kind = extern, pub = false, file = "src/ffi.mim", line = 10, sig = "fn strlen(s: cstr) -> usize", hash = "bd48be85a6ef117e" }
-    "showcase::ffi::demo" = { kind = fn, pub = true, file = "src/ffi.mim", line = 13, sig = "pub fn demo()", hash = "73898d7cba3ec5cc" }
-    "showcase::ffi::hypot" = { kind = fn, pub = false, file = "src/ffi.mim", line = 20, sig = "fn hypot(a: f64, b: f64) -> f64", hash = "2911501bc990f1bc" }
+    "showcase::ffi::demo" = { kind = fn, pub = true, file = "src/ffi.mim", line = 14, sig = "pub fn demo()", hash = "73898d7cba3ec5cc" }
+    "showcase::ffi::hypot" = { kind = fn, pub = false, file = "src/ffi.mim", line = 21, sig = "fn hypot(a: f64, b: f64) -> f64", hash = "2911501bc990f1bc" }
+    "showcase::ffi::c::sqrt" = { kind = extern, pub = true, file = "src/ffi.mim", line = 7, sig = "pub fn sqrt(x: f64) -> f64", hash = "ac889be2ea200e0a" }
+    "showcase::ffi::c::strlen" = { kind = extern, pub = true, file = "src/ffi.mim", line = 11, sig = "pub fn strlen(s: cstr) -> usize", hash = "25327a43a5d54ec5" }
     "showcase::lib::banner" = { kind = fn, pub = true, file = "src/lib.mim", line = 6, sig = "pub fn banner(title: str) -> str", hash = "6f0376db121e3aa4" }
     "showcase::lib::version" = { kind = fn, pub = true, file = "src/lib.mim", line = 10, sig = "pub fn version() -> str", hash = "85a08fc46e2abb11" }
     "showcase::main::main" = { kind = fn, pub = true, file = "src/main.mim", line = 6, sig = "pub fn main()", hash = "7b78311c14d912b2" }
@@ -73,6 +75,358 @@ functions {
     "showcase::web::age_of" = { kind = fn, pub = false, file = "src/web.mim", line = 60, sig = "fn age_of(s: str) -> str", hash = "139bf9aaf1d20a71" }
     "showcase::web::update" = { kind = fn, pub = false, file = "src/web.mim", line = 66, sig = "fn update(s: State, msg: Msg) -> State", hash = "a9831196050059dd" }
     "showcase::web::view" = { kind = fn, pub = false, file = "src/web.mim", line = 75, sig = "fn view(s: State) -> str", hash = "f290eeed8b6bcd87" }
+    "std::prelude::expect_true" = { kind = extern, pub = true, file = "<prelude>", line = 12, sig = "pub fn expect_true(ok: bool, text: str, line: i64)", hash = "04b1a6ff483c01de" }
+    "std::prelude::expect_cmp" = { kind = extern, pub = true, file = "<prelude>", line = 13, sig = "pub fn expect_cmp(op: i64, a: any, b: any, text: str, line: i64)", hash = "83f3e958660c9069" }
+    "std::prelude::expect_quiet" = { kind = extern, pub = true, file = "<prelude>", line = 16, sig = "pub fn expect_quiet(on: bool)", hash = "5153c821fa1a06b8" }
+    "std::prelude::expect_failures" = { kind = extern, pub = true, file = "<prelude>", line = 17, sig = "pub fn expect_failures() -> i64", hash = "bdc3f6ebe89ea484" }
+    "std::prelude::expect_forgive" = { kind = extern, pub = true, file = "<prelude>", line = 18, sig = "pub fn expect_forgive(count: i64)", hash = "26ba8a2911cf157d" }
+    "std::prelude::prop_failed" = { kind = extern, pub = true, file = "<prelude>", line = 19, sig = "pub fn prop_failed(case: str, line: i64)", hash = "fce3eeb9ff4cc23e" }
+    "std::prelude::prop_int" = { kind = fn, pub = true, file = "<prelude>", line = 24, sig = "pub fn prop_int(k: i64) -> i64", hash = "46b882789d50b776" }
+    "std::prelude::prop_float" = { kind = fn, pub = true, file = "<prelude>", line = 28, sig = "pub fn prop_float(k: i64) -> f64", hash = "694571bf02a25252" }
+    "std::prelude::prop_bool" = { kind = fn, pub = true, file = "<prelude>", line = 31, sig = "pub fn prop_bool(k: i64) -> bool", hash = "16b625d4e53d45a4" }
+    "std::prelude::prop_str" = { kind = fn, pub = true, file = "<prelude>", line = 32, sig = "pub fn prop_str(k: i64) -> str", hash = "3bdbc1fec9a75c3e" }
+    "std::prelude::prop_list" = { kind = fn, pub = true, file = "<prelude>", line = 36, sig = "pub fn prop_list(k: i64, gen)", hash = "80bf08cd80c5ee87" }
+    "std::prelude::prop_ints" = { kind = fn, pub = true, file = "<prelude>", line = 38, sig = "pub fn prop_ints(k: i64) -> [i64]", hash = "5f9dd705433582af" }
+    "std::prelude::prop_floats" = { kind = fn, pub = true, file = "<prelude>", line = 42, sig = "pub fn prop_floats(k: i64) -> [f64]", hash = "bd328116a06849ef" }
+    "std::prelude::prop_bools" = { kind = fn, pub = true, file = "<prelude>", line = 46, sig = "pub fn prop_bools(k: i64) -> [bool]", hash = "b3de7c103c73a40d" }
+    "std::prelude::prop_strs" = { kind = fn, pub = true, file = "<prelude>", line = 50, sig = "pub fn prop_strs(k: i64) -> [str]", hash = "2eac5b25518e93e3" }
+    "std::prelude::prop_shrink_int" = { kind = fn, pub = true, file = "<prelude>", line = 55, sig = "pub fn prop_shrink_int(x: i64) -> [i64]", hash = "52232f4aa4dac5e3" }
+    "std::prelude::prop_shrink_float" = { kind = fn, pub = true, file = "<prelude>", line = 59, sig = "pub fn prop_shrink_float(x: f64) -> [f64]", hash = "90f2b5b1c128b10c" }
+    "std::prelude::prop_shrink_bool" = { kind = fn, pub = true, file = "<prelude>", line = 64, sig = "pub fn prop_shrink_bool(x: bool) -> [bool]", hash = "75c5d982940e9438" }
+    "std::prelude::prop_shrink_str" = { kind = fn, pub = true, file = "<prelude>", line = 65, sig = "pub fn prop_shrink_str(s: str) -> [str]", hash = "6697e71779ea010e" }
+    "std::prelude::prop_shrink_list_int" = { kind = fn, pub = true, file = "<prelude>", line = 69, sig = "pub fn prop_shrink_list_int(xs: [i64]) -> [[i64]]", hash = "a06772f0f755bf61" }
+    "std::prelude::prop_shrink_list_float" = { kind = fn, pub = true, file = "<prelude>", line = 73, sig = "pub fn prop_shrink_list_float(xs: [f64]) -> [[f64]]", hash = "59e42a385ff3dcfc" }
+    "std::prelude::prop_shrink_list" = { kind = fn, pub = true, file = "<prelude>", line = 77, sig = "pub fn prop_shrink_list(xs)", hash = "804b22fd08afdd44" }
+    "std::prelude::split" = { kind = extern, pub = true, file = "<prelude>", line = 84, sig = "pub fn split(s: str, sep: str) -> [str]", hash = "840e461cedb8774a" }
+    "std::prelude::join" = { kind = extern, pub = true, file = "<prelude>", line = 85, sig = "pub fn join(parts: any, sep: str) -> str", hash = "18447c70b21cfade" }
+    "std::prelude::lines" = { kind = extern, pub = true, file = "<prelude>", line = 86, sig = "pub fn lines(s: str) -> [str]", hash = "d75ac8bf9c51062e" }
+    "std::prelude::chars" = { kind = extern, pub = true, file = "<prelude>", line = 87, sig = "pub fn chars(s: str) -> [str]", hash = "fd5a340c271812ec" }
+    "std::prelude::trim" = { kind = extern, pub = true, file = "<prelude>", line = 88, sig = "pub fn trim(s: str) -> str", hash = "8f250d23fa2b04ff" }
+    "std::prelude::trim_start" = { kind = extern, pub = true, file = "<prelude>", line = 89, sig = "pub fn trim_start(s: str) -> str", hash = "15570a6237b1db4a" }
+    "std::prelude::trim_end" = { kind = extern, pub = true, file = "<prelude>", line = 90, sig = "pub fn trim_end(s: str) -> str", hash = "ac81c71b5b35bba1" }
+    "std::prelude::contains" = { kind = extern, pub = true, file = "<prelude>", line = 91, sig = "pub fn contains(within: any, part: any) -> bool", hash = "1b97bde65785e7d3" }
+    "std::prelude::starts_with" = { kind = extern, pub = true, file = "<prelude>", line = 92, sig = "pub fn starts_with(s: str, prefix: str) -> bool", hash = "94461c50a06f1a3d" }
+    "std::prelude::ends_with" = { kind = extern, pub = true, file = "<prelude>", line = 93, sig = "pub fn ends_with(s: str, suffix: str) -> bool", hash = "7591bfea063dbe6f" }
+    "std::prelude::find_index" = { kind = extern, pub = true, file = "<prelude>", line = 94, sig = "pub fn find_index(s: str, part: str) -> i64", hash = "7b68bec9c7d0a27b" }
+    "std::prelude::replace" = { kind = extern, pub = true, file = "<prelude>", line = 95, sig = "pub fn replace(s: str, from: str, to: str) -> str", hash = "0233055468d70122" }
+    "std::prelude::upper" = { kind = extern, pub = true, file = "<prelude>", line = 96, sig = "pub fn upper(s: str) -> str", hash = "fec016ee4f1ea3ff" }
+    "std::prelude::lower" = { kind = extern, pub = true, file = "<prelude>", line = 97, sig = "pub fn lower(s: str) -> str", hash = "86d6be37020932fc" }
+    "std::prelude::repeat" = { kind = extern, pub = true, file = "<prelude>", line = 98, sig = "pub fn repeat(s: str, n: i64) -> str", hash = "f37cb6e978beccff" }
+    "std::prelude::string" = { kind = extern, pub = true, file = "<prelude>", line = 99, sig = "pub fn string(v: any) -> str", hash = "95968d1db1ae6830" }
+    "std::prelude::is_int" = { kind = extern, pub = true, file = "<prelude>", line = 100, sig = "pub fn is_int(s: str) -> bool", hash = "a02c0106e071b352" }
+    "std::prelude::to_int" = { kind = extern, pub = true, file = "<prelude>", line = 101, sig = "pub fn to_int(s: str) -> i64", hash = "c303a8b0d1b0bd14" }
+    "std::prelude::is_float" = { kind = extern, pub = true, file = "<prelude>", line = 102, sig = "pub fn is_float(s: str) -> bool", hash = "b6c60106aa2eeb31" }
+    "std::prelude::to_float" = { kind = extern, pub = true, file = "<prelude>", line = 103, sig = "pub fn to_float(s: str) -> f64", hash = "d1caf20c6e577e54" }
+    "std::prelude::push" = { kind = extern, pub = true, file = "<prelude>", line = 104, sig = "pub fn push(xs: any, x: any) -> any", hash = "14550af2275d1943" }
+    "std::prelude::concat" = { kind = extern, pub = true, file = "<prelude>", line = 105, sig = "pub fn concat(xs: any, ys: any) -> any", hash = "f67aae2b4af22681" }
+    "std::prelude::sort" = { kind = extern, pub = true, file = "<prelude>", line = 106, sig = "pub fn sort(xs: any) -> any", hash = "681b3249372cebd7" }
+    "std::prelude::has" = { kind = extern, pub = true, file = "<prelude>", line = 107, sig = "pub fn has(m: any, key: any) -> bool", hash = "a5819da94815ac62" }
+    "std::prelude::put" = { kind = extern, pub = true, file = "<prelude>", line = 108, sig = "pub fn put(m: any, key: any, value: any) -> any", hash = "49fc0804fdee5b70" }
+    "std::prelude::map_of" = { kind = extern, pub = true, file = "<prelude>", line = 109, sig = "pub fn map_of(keys: any, values: any) -> any", hash = "48a8f26e31931cc8" }
+    "std::prelude::remove" = { kind = extern, pub = true, file = "<prelude>", line = 110, sig = "pub fn remove(m: any, key: any) -> any", hash = "8c999a51dea8e8e0" }
+    "std::prelude::keys" = { kind = extern, pub = true, file = "<prelude>", line = 111, sig = "pub fn keys(m: any) -> any", hash = "c318f443c38463e1" }
+    "std::prelude::values" = { kind = extern, pub = true, file = "<prelude>", line = 112, sig = "pub fn values(m: any) -> any", hash = "9a1f892944f9603f" }
+    "std::prelude::char_code" = { kind = extern, pub = true, file = "<prelude>", line = 113, sig = "pub fn char_code(s: str) -> i64", hash = "d2c7acebe67789cd" }
+    "std::prelude::char_of" = { kind = extern, pub = true, file = "<prelude>", line = 114, sig = "pub fn char_of(code: i64) -> str", hash = "4de10611d0afcf51" }
+    "std::prelude::words" = { kind = extern, pub = true, file = "<prelude>", line = 115, sig = "pub fn words(s: str) -> [str]", hash = "ed2a8ca8423115a8" }
+    "std::prelude::slice" = { kind = extern, pub = true, file = "<prelude>", line = 116, sig = "pub fn slice(s: str, from: i64, to: i64) -> str", hash = "2cbdcfbdc63484b0" }
+    "std::prelude::format" = { kind = extern, pub = true, file = "<prelude>", line = 117, sig = "pub fn format(value: any, spec: str) -> str", hash = "0981e086ac6d7e07" }
+    "std::prelude::text_pad_start" = { kind = extern, pub = true, file = "<prelude>", line = 118, sig = "pub fn text_pad_start(s: str, width: i64, fill: str) -> str", hash = "0e7bc1440fb32ca6" }
+    "std::prelude::text_pad_end" = { kind = extern, pub = true, file = "<prelude>", line = 119, sig = "pub fn text_pad_end(s: str, width: i64, fill: str) -> str", hash = "b636e777ce5876d3" }
+    "std::prelude::is_int_base" = { kind = extern, pub = true, file = "<prelude>", line = 120, sig = "pub fn is_int_base(s: str, base: i64) -> bool", hash = "66bf4cd3ff313fb6" }
+    "std::prelude::to_int_base" = { kind = extern, pub = true, file = "<prelude>", line = 121, sig = "pub fn to_int_base(s: str, base: i64) -> i64", hash = "ffb7e59084e177a8" }
+    "std::prelude::sort_index" = { kind = extern, pub = true, file = "<prelude>", line = 122, sig = "pub fn sort_index(keys: any) -> [i64]", hash = "993a2a24a90231b8" }
+    "std::prelude::group" = { kind = extern, pub = true, file = "<prelude>", line = 123, sig = "pub fn group(keys: any, xs: any) -> any", hash = "be036f35d640fbc6" }
+    "std::prelude::contract_failed" = { kind = extern, pub = true, file = "<prelude>", line = 130, sig = "pub fn contract_failed(message: str)", hash = "881c017839b2b3ed" }
+    "std::prelude::panic" = { kind = extern, pub = true, file = "<prelude>", line = 135, sig = "pub fn panic(message: str)", hash = "54109c188751b86c" }
+    "std::prelude::assert" = { kind = fn, pub = true, file = "<prelude>", line = 139, sig = "pub fn assert(ok: bool, message: str)", hash = "4eea20705539ce11" }
+    "std::prelude::unique" = { kind = fn, pub = true, file = "<prelude>", line = 146, sig = "pub fn unique(xs)", hash = "69469553c92a2ab7" }
+    "std::prelude::sort_by" = { kind = fn, pub = true, file = "<prelude>", line = 150, sig = "pub fn sort_by(xs, key, descending: bool)", hash = "58326da23caa35ab" }
+    "std::prelude::zip" = { kind = fn, pub = true, file = "<prelude>", line = 156, sig = "pub fn zip(a, b)", hash = "c55810032f672fad" }
+    "std::prelude::enumerate" = { kind = fn, pub = true, file = "<prelude>", line = 162, sig = "pub fn enumerate(xs)", hash = "db312532b68b7516" }
+    "std::prelude::any" = { kind = fn, pub = true, file = "<prelude>", line = 165, sig = "pub fn any(mask)", hash = "9c3559dfc09e2c0d" }
+    "std::prelude::all" = { kind = fn, pub = true, file = "<prelude>", line = 166, sig = "pub fn all(mask)", hash = "46af314e338ed26c" }
+    "std::prelude::count" = { kind = fn, pub = true, file = "<prelude>", line = 169, sig = "pub fn count(xs, f)", hash = "c6920c254909c901" }
+    "std::prelude::group_by" = { kind = fn, pub = true, file = "<prelude>", line = 172, sig = "pub fn group_by(xs, f)", hash = "241ab585fa1c3abf" }
+    "std::prelude::flatten" = { kind = fn, pub = true, file = "<prelude>", line = 175, sig = "pub fn flatten(xss)", hash = "0227f3369f332547" }
+    "std::prelude::min_by" = { kind = fn, pub = true, file = "<prelude>", line = 180, sig = "pub fn min_by(xs, f)", hash = "fcc5cd7b773d1cb0" }
+    "std::prelude::max_by" = { kind = fn, pub = true, file = "<prelude>", line = 183, sig = "pub fn max_by(xs, f)", hash = "c4d7cb46b993c7b2" }
+    "std::prelude::clamp" = { kind = fn, pub = true, file = "<prelude>", line = 191, sig = "pub fn clamp(x, lo, hi)", hash = "9392d8c3ea5f688c" }
+    "std::prelude::to_map" = { kind = fn, pub = true, file = "<prelude>", line = 194, sig = "pub fn to_map(pairs)", hash = "ec1c981260e2aed0" }
+    "std::prelude::set::of" = { kind = fn, pub = true, file = "<prelude>", line = 198, sig = "pub fn of(xs)", hash = "3f3beaec7bd59bd5" }
+    "std::prelude::set::has" = { kind = fn, pub = true, file = "<prelude>", line = 199, sig = "pub fn has(s, x)", hash = "6a52f835f7b95872" }
+    "std::prelude::set::add" = { kind = fn, pub = true, file = "<prelude>", line = 200, sig = "pub fn add(s, x)", hash = "5ed14b5bc87ed7ed" }
+    "std::prelude::set::remove" = { kind = fn, pub = true, file = "<prelude>", line = 201, sig = "pub fn remove(s, x)", hash = "1653240ef6529582" }
+    "std::prelude::set::items" = { kind = fn, pub = true, file = "<prelude>", line = 202, sig = "pub fn items(s)", hash = "14c23ac6383d6434" }
+    "std::prelude::set::size" = { kind = fn, pub = true, file = "<prelude>", line = 203, sig = "pub fn size(s)", hash = "dc5588162310cbf3" }
+    "std::prelude::set::union" = { kind = fn, pub = true, file = "<prelude>", line = 204, sig = "pub fn union(a, b)", hash = "7c56dc7abbc87195" }
+    "std::prelude::set::intersection" = { kind = fn, pub = true, file = "<prelude>", line = 205, sig = "pub fn intersection(a, b)", hash = "53b8853c04f47d37" }
+    "std::prelude::set::difference" = { kind = fn, pub = true, file = "<prelude>", line = 209, sig = "pub fn difference(a, b)", hash = "dec8625c479e9749" }
+    "std::prelude::pad_start" = { kind = fn, pub = true, file = "<prelude>", line = 216, sig = "pub fn pad_start(s: str, width: i64, fill: str) -> str", hash = "c94f0169cd4c02fe" }
+    "std::prelude::pad_end" = { kind = fn, pub = true, file = "<prelude>", line = 217, sig = "pub fn pad_end(s: str, width: i64, fill: str) -> str", hash = "32ca7af7a2b67f9b" }
+    "std::prelude::find" = { kind = fn, pub = true, file = "<prelude>", line = 220, sig = "pub fn find(s: str, part: str)", hash = "ddc75fccc46847e2" }
+    "std::prelude::parse_int" = { kind = fn, pub = true, file = "<prelude>", line = 226, sig = "pub fn parse_int(s: str, base: i64)", hash = "dd132dbe820c4002" }
+    "std::prelude::parse_float" = { kind = fn, pub = true, file = "<prelude>", line = 235, sig = "pub fn parse_float(s: str)", hash = "d15fd7e89a34a1d3" }
+    "std::prelude::get" = { kind = fn, pub = true, file = "<prelude>", line = 240, sig = "pub fn get(m, key)", hash = "a2bfe9690840f725" }
+    "std::prelude::fs::read" = { kind = extern, pub = true, file = "<prelude>", line = 257, sig = "pub fn read(path: str) -> Result[str, str]", hash = "d4821ed7f16bbc19" }
+    "std::prelude::fs::size" = { kind = extern, pub = true, file = "<prelude>", line = 258, sig = "pub fn size(path: str) -> Result[i64, str]", hash = "a4f837b9fef3f92c" }
+    "std::prelude::fs::list_dir" = { kind = extern, pub = true, file = "<prelude>", line = 259, sig = "pub fn list_dir(path: str) -> Result[[str], str]", hash = "b72964033a4c36ed" }
+    "std::prelude::fs::exists" = { kind = extern, pub = true, file = "<prelude>", line = 260, sig = "pub fn exists(path: str) -> bool", hash = "8d73011aefcbf8ce" }
+    "std::prelude::fs::is_file" = { kind = extern, pub = true, file = "<prelude>", line = 261, sig = "pub fn is_file(path: str) -> bool", hash = "03e6e135789131b3" }
+    "std::prelude::fs::is_dir" = { kind = extern, pub = true, file = "<prelude>", line = 262, sig = "pub fn is_dir(path: str) -> bool", hash = "c6b1c0591bf544b2" }
+    "std::prelude::fs::current_dir" = { kind = extern, pub = true, file = "<prelude>", line = 263, sig = "pub fn current_dir() -> str", hash = "c6af9d2795439876" }
+    "std::prelude::fs::temp_dir" = { kind = extern, pub = true, file = "<prelude>", line = 264, sig = "pub fn temp_dir() -> str", hash = "7804a968d74bf65f" }
+    "std::prelude::fs::read_bytes" = { kind = extern, pub = true, file = "<prelude>", line = 268, sig = "pub fn read_bytes(path: str) -> Result[[u8], str]", hash = "8b42ded31259f191" }
+    "std::prelude::fs::walk" = { kind = extern, pub = true, file = "<prelude>", line = 270, sig = "pub fn walk(path: str) -> Result[[str], str]", hash = "aee404b4ba49be5e" }
+    "std::prelude::fs::modified" = { kind = extern, pub = true, file = "<prelude>", line = 272, sig = "pub fn modified(path: str) -> Result[i64, str]", hash = "defea8dbd136fd86" }
+    "std::prelude::fs::write_bytes" = { kind = extern, pub = true, file = "<prelude>", line = 276, sig = "pub fn write_bytes(path: str, data: [u8]) -> Result[i64, str]", hash = "5832759b530282f1" }
+    "std::prelude::fs::write" = { kind = extern, pub = true, file = "<prelude>", line = 277, sig = "pub fn write(path: str, text: str) -> Result[i64, str]", hash = "9f2c57a47808c358" }
+    "std::prelude::fs::append" = { kind = extern, pub = true, file = "<prelude>", line = 278, sig = "pub fn append(path: str, text: str) -> Result[i64, str]", hash = "c138a68d92f15bcb" }
+    "std::prelude::fs::copy" = { kind = extern, pub = true, file = "<prelude>", line = 279, sig = "pub fn copy(from: str, to: str) -> Result[i64, str]", hash = "dfd7eb515681f269" }
+    "std::prelude::fs::rename" = { kind = extern, pub = true, file = "<prelude>", line = 280, sig = "pub fn rename(from: str, to: str) -> Result[bool, str]", hash = "be401a8e799ecc0d" }
+    "std::prelude::fs::remove" = { kind = extern, pub = true, file = "<prelude>", line = 281, sig = "pub fn remove(path: str) -> Result[bool, str]", hash = "d4ed8b4cab92fe3a" }
+    "std::prelude::fs::make_dir" = { kind = extern, pub = true, file = "<prelude>", line = 282, sig = "pub fn make_dir(path: str) -> Result[bool, str]", hash = "9aea1214d56f8e40" }
+    "std::prelude::bytes::from" = { kind = extern, pub = true, file = "<prelude>", line = 289, sig = "pub fn from(values: [i64]) -> [u8]", hash = "c8125ab6fd26d672" }
+    "std::prelude::bytes::of_text" = { kind = extern, pub = true, file = "<prelude>", line = 290, sig = "pub fn of_text(text: str) -> [u8]", hash = "d01e0d5cdb605fd2" }
+    "std::prelude::bytes::to_text" = { kind = extern, pub = true, file = "<prelude>", line = 291, sig = "pub fn to_text(data: [u8]) -> Result[str, str]", hash = "1a03a03c7735a49b" }
+    "std::prelude::bytes::hex" = { kind = extern, pub = true, file = "<prelude>", line = 292, sig = "pub fn hex(data: [u8]) -> str", hash = "29cb914d7ad72e7f" }
+    "std::prelude::bytes::from_hex" = { kind = extern, pub = true, file = "<prelude>", line = 293, sig = "pub fn from_hex(text: str) -> Result[[u8], str]", hash = "cd74abfb04946973" }
+    "std::prelude::bytes::base64" = { kind = extern, pub = true, file = "<prelude>", line = 294, sig = "pub fn base64(data: [u8]) -> str", hash = "571f030dea134311" }
+    "std::prelude::bytes::from_base64" = { kind = extern, pub = true, file = "<prelude>", line = 295, sig = "pub fn from_base64(text: str) -> Result[[u8], str]", hash = "0b317d425a7ea973" }
+    "std::prelude::path::join" = { kind = extern, pub = true, file = "<prelude>", line = 302, sig = "pub fn join(a: str, b: str) -> str", hash = "d04a928f033827ba" }
+    "std::prelude::path::file_name" = { kind = extern, pub = true, file = "<prelude>", line = 303, sig = "pub fn file_name(path: str) -> str", hash = "ca09d677db60d255" }
+    "std::prelude::path::parent" = { kind = extern, pub = true, file = "<prelude>", line = 304, sig = "pub fn parent(path: str) -> str", hash = "1046c4c732c5b985" }
+    "std::prelude::path::extension" = { kind = extern, pub = true, file = "<prelude>", line = 305, sig = "pub fn extension(path: str) -> str", hash = "98a1e387bb668d40" }
+    "std::prelude::path::stem" = { kind = extern, pub = true, file = "<prelude>", line = 306, sig = "pub fn stem(path: str) -> str", hash = "9766d4c0bcf1743c" }
+    "std::prelude::io::read_line" = { kind = extern, pub = true, file = "<prelude>", line = 313, sig = "pub fn read_line() -> Option[str]", hash = "b84a52c655d38e33" }
+    "std::prelude::io::read_input" = { kind = extern, pub = true, file = "<prelude>", line = 314, sig = "pub fn read_input() -> str", hash = "1b7f8f3887829878" }
+    "std::prelude::io::eprint" = { kind = extern, pub = true, file = "<prelude>", line = 315, sig = "pub fn eprint(value: any)", hash = "0c4b34f0edd056c0" }
+    "std::prelude::io::write" = { kind = extern, pub = true, file = "<prelude>", line = 317, sig = "pub fn write(value: any)", hash = "9ac4eb2b9bf5e029" }
+    "std::prelude::io::flush" = { kind = extern, pub = true, file = "<prelude>", line = 318, sig = "pub fn flush()", hash = "319e3491303a7229" }
+    "std::prelude::io::read_char" = { kind = extern, pub = true, file = "<prelude>", line = 319, sig = "pub fn read_char() -> Option[str]", hash = "d3ac3f382663e541" }
+    "std::prelude::io::read_bytes" = { kind = extern, pub = true, file = "<prelude>", line = 320, sig = "pub fn read_bytes(n: i64) -> [u8]", hash = "5e89ef094996c742" }
+    "std::prelude::term::raw" = { kind = extern, pub = true, file = "<prelude>", line = 330, sig = "pub fn raw(on: bool) -> Result[bool, str]", hash = "660f108190c94d2f" }
+    "std::prelude::term::size" = { kind = extern, pub = true, file = "<prelude>", line = 331, sig = "pub fn size() -> Option[Size]", hash = "ddf412fde41003b9" }
+    "std::prelude::term::is_terminal" = { kind = extern, pub = true, file = "<prelude>", line = 333, sig = "pub fn is_terminal(stream: i64) -> bool", hash = "96e64e4bde1974e4" }
+    "std::prelude::term::read_key" = { kind = extern, pub = true, file = "<prelude>", line = 335, sig = "pub fn read_key() -> Option[str]", hash = "cb76a74f15968692" }
+    "std::prelude::term::clear" = { kind = extern, pub = true, file = "<prelude>", line = 336, sig = "pub fn clear()", hash = "28fe81baaa89ef32" }
+    "std::prelude::term::move_to" = { kind = extern, pub = true, file = "<prelude>", line = 338, sig = "pub fn move_to(column: i64, row: i64)", hash = "fd59ac2c177d9f90" }
+    "std::prelude::term::show_cursor" = { kind = extern, pub = true, file = "<prelude>", line = 339, sig = "pub fn show_cursor(on: bool)", hash = "66c72e7d63c45f8a" }
+    "std::prelude::term::alternate_screen" = { kind = extern, pub = true, file = "<prelude>", line = 340, sig = "pub fn alternate_screen(on: bool)", hash = "ec72b412a8d59ec5" }
+    "std::prelude::os::args" = { kind = extern, pub = true, file = "<prelude>", line = 350, sig = "pub fn args() -> [str]", hash = "2f94a302fcbb69ba" }
+    "std::prelude::os::env" = { kind = extern, pub = true, file = "<prelude>", line = 351, sig = "pub fn env(name: str) -> Option[str]", hash = "888ee9b68880ae79" }
+    "std::prelude::os::env_all" = { kind = extern, pub = true, file = "<prelude>", line = 353, sig = "pub fn env_all() -> any", hash = "05c6946651df3d41" }
+    "std::prelude::os::pid" = { kind = extern, pub = true, file = "<prelude>", line = 354, sig = "pub fn pid() -> i64", hash = "fac8cb1827ee8ed0" }
+    "std::prelude::os::exit" = { kind = extern, pub = true, file = "<prelude>", line = 358, sig = "pub fn exit(code: i64)", hash = "a792541f2290fda3" }
+    "std::prelude::os::set_env" = { kind = extern, pub = true, file = "<prelude>", line = 362, sig = "pub fn set_env(name: str, value: str) -> Result[bool, str]", hash = "f6df75e0e5f44cd4" }
+    "std::prelude::os::run" = { kind = extern, pub = true, file = "<prelude>", line = 363, sig = "pub fn run(program: str, arguments: [str]) -> Result[Output, str]", hash = "ce477df3cfbed784" }
+    "std::prelude::os::run_in" = { kind = extern, pub = true, file = "<prelude>", line = 366, sig = "pub fn run_in(dir: str, program: str, arguments: [str]) -> Result[Output, str]", hash = "35822146d39cc410" }
+    "std::prelude::os::shell" = { kind = extern, pub = true, file = "<prelude>", line = 369, sig = "pub fn shell(command: str) -> Result[Output, str]", hash = "6e181c618d067fdb" }
+    "std::prelude::os::on_interrupt" = { kind = extern, pub = true, file = "<prelude>", line = 371, sig = "pub fn on_interrupt(handler: fn())", hash = "51520b4d85ab3ca3" }
+    "std::prelude::time::now" = { kind = extern, pub = true, file = "<prelude>", line = 385, sig = "pub fn now() -> i64", hash = "44f0c794f3852bbb" }
+    "std::prelude::time::clock" = { kind = extern, pub = true, file = "<prelude>", line = 386, sig = "pub fn clock() -> i64", hash = "b9c4551e14e0c77d" }
+    "std::prelude::time::sleep" = { kind = extern, pub = true, file = "<prelude>", line = 387, sig = "pub fn sleep(duration: i64)", hash = "e92371fdc9d938a7" }
+    "std::prelude::time::local" = { kind = extern, pub = true, file = "<prelude>", line = 388, sig = "pub fn local(t: i64) -> DateTime", hash = "4965b6363b495465" }
+    "std::prelude::time::utc" = { kind = extern, pub = true, file = "<prelude>", line = 392, sig = "pub fn utc(t: i64) -> DateTime", hash = "1acf63a121a14c3c" }
+    "std::prelude::time::format_iso" = { kind = extern, pub = true, file = "<prelude>", line = 393, sig = "pub fn format_iso(t: i64) -> str", hash = "d40d9f25d9b98fed" }
+    "std::prelude::time::format_pattern" = { kind = extern, pub = true, file = "<prelude>", line = 394, sig = "pub fn format_pattern(t: i64, pattern: str) -> str", hash = "5a7e493cdc79cadb" }
+    "std::prelude::time::timestamp" = { kind = extern, pub = true, file = "<prelude>", line = 395, sig = "pub fn timestamp(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64", hash = "5c99d5f97cbf3d4c" }
+    "std::prelude::time::format" = { kind = fn, pub = true, file = "<prelude>", line = 399, sig = "pub fn format(t: i64, pattern: str) -> str", hash = "dbd2ac61d6f08220" }
+    "std::prelude::random::float" = { kind = extern, pub = true, file = "<prelude>", line = 407, sig = "pub fn float() -> f64", hash = "8f3c9288cad71868" }
+    "std::prelude::random::int" = { kind = extern, pub = true, file = "<prelude>", line = 408, sig = "pub fn int(lo: i64, hi: i64) -> i64", hash = "876685b22014593e" }
+    "std::prelude::random::seed" = { kind = extern, pub = true, file = "<prelude>", line = 409, sig = "pub fn seed(n: i64)", hash = "b91f2987adf39a71" }
+    "std::prelude::random::permutation" = { kind = extern, pub = true, file = "<prelude>", line = 410, sig = "pub fn permutation(n: i64) -> [i64]", hash = "52dab293f793fa12" }
+    "std::prelude::random::choice" = { kind = fn, pub = true, file = "<prelude>", line = 414, sig = "pub fn choice(xs)", hash = "2366a6aed38785cb" }
+    "std::prelude::random::shuffle" = { kind = fn, pub = true, file = "<prelude>", line = 419, sig = "pub fn shuffle(xs)", hash = "bf02c65f9838909d" }
+    "std::prelude::json::encode" = { kind = extern, pub = true, file = "<prelude>", line = 435, sig = "pub fn encode(value: any) -> str", hash = "2c8c08108f714c18" }
+    "std::prelude::json::encode_pretty" = { kind = extern, pub = true, file = "<prelude>", line = 436, sig = "pub fn encode_pretty(value: any) -> str", hash = "19a44f7edd40d0df" }
+    "std::prelude::json::parse" = { kind = extern, pub = true, file = "<prelude>", line = 437, sig = "pub fn parse(text: str) -> Result[Value, str]", hash = "a947d6694b597982" }
+    "std::prelude::json::decode" = { kind = extern, pub = true, file = "<prelude>", line = 438, sig = "pub fn decode(text: str) -> Result[T, str]", hash = "8267349a03626760" }
+    "std::prelude::chan::new" = { kind = extern, pub = true, file = "<prelude>", line = 451, sig = "pub fn new() -> (Sender[T], Receiver[T])", hash = "3fed2af54feb5d71" }
+    "std::prelude::chan::bounded" = { kind = extern, pub = true, file = "<prelude>", line = 452, sig = "pub fn bounded(capacity: i64) -> (Sender[T], Receiver[T])", hash = "8e0bd02f31e4e595" }
+    "std::prelude::chan::send" = { kind = extern, pub = true, file = "<prelude>", line = 453, sig = "pub fn send(tx: Sender[T], value: T) -> bool", hash = "ce7fcf590e8bec9e" }
+    "std::prelude::chan::receive" = { kind = extern, pub = true, file = "<prelude>", line = 454, sig = "pub fn receive(rx: Receiver[T]) -> Option[T]", hash = "ae97c1e3174c5dcf" }
+    "std::prelude::chan::try_receive" = { kind = extern, pub = true, file = "<prelude>", line = 455, sig = "pub fn try_receive(rx: Receiver[T]) -> Option[T]", hash = "10064816e4db20c9" }
+    "std::prelude::chan::close" = { kind = extern, pub = true, file = "<prelude>", line = 456, sig = "pub fn close(tx: Sender[T])", hash = "aa5e222c7aa86baa" }
+    "std::prelude::ws::connect" = { kind = extern, pub = true, file = "<prelude>", line = 469, sig = "pub fn connect(url: str) -> Result[Socket, str]", hash = "7910e59cc5aa1403" }
+    "std::prelude::ws::send" = { kind = extern, pub = true, file = "<prelude>", line = 470, sig = "pub fn send(socket: Socket, text: str) -> Result[i64, str]", hash = "9b034ae44d020c03" }
+    "std::prelude::ws::send_bytes" = { kind = extern, pub = true, file = "<prelude>", line = 471, sig = "pub fn send_bytes(socket: Socket, data: [u8]) -> Result[i64, str]", hash = "dda4d147215a7a20" }
+    "std::prelude::ws::receive" = { kind = extern, pub = true, file = "<prelude>", line = 472, sig = "pub fn receive(socket: Socket) -> Result[Message, str]", hash = "49265c25b4aee64e" }
+    "std::prelude::ws::close" = { kind = extern, pub = true, file = "<prelude>", line = 473, sig = "pub fn close(socket: Socket)", hash = "a941b7d14156c4e5" }
+    "std::prelude::ws::serve" = { kind = extern, pub = true, file = "<prelude>", line = 476, sig = "pub fn serve(port: i64, handler: fn(Socket)) -> Result[i64, str]", hash = "87521d07a7963714" }
+    "std::prelude::ws::serve_connections" = { kind = extern, pub = true, file = "<prelude>", line = 477, sig = "pub fn serve_connections(port: i64, handler: fn(Socket), count: i64) -> Result[i64, str]", hash = "39b769bcd225a930" }
+    "std::prelude::ws::serve_tls" = { kind = extern, pub = true, file = "<prelude>", line = 478, sig = "pub fn serve_tls(port: i64, handler: fn(Socket), identity: tls::Identity) -> Result[i64, str]", hash = "a7360b364f06fd25" }
+    "std::prelude::ws::serve_tls_connections" = { kind = extern, pub = true, file = "<prelude>", line = 479, sig = "pub fn serve_tls_connections(port: i64, handler: fn(Socket), identity: tls::Identity, count: i64) -> Result[i64, str]", hash = "1392d94dbacc7df9" }
+    "std::prelude::tcp::connect" = { kind = extern, pub = true, file = "<prelude>", line = 491, sig = "pub fn connect(host: str, port: i64) -> Result[Socket, str]", hash = "af783fb9c5498716" }
+    "std::prelude::tcp::listen" = { kind = extern, pub = true, file = "<prelude>", line = 492, sig = "pub fn listen(port: i64) -> Result[Listener, str]", hash = "16151028eb41a703" }
+    "std::prelude::tcp::accept" = { kind = extern, pub = true, file = "<prelude>", line = 493, sig = "pub fn accept(listener: Listener) -> Result[Socket, str]", hash = "8b27cd46eeabdced" }
+    "std::prelude::tcp::send" = { kind = extern, pub = true, file = "<prelude>", line = 494, sig = "pub fn send(socket: Socket, text: str) -> Result[i64, str]", hash = "9b034ae44d020c03" }
+    "std::prelude::tcp::receive" = { kind = extern, pub = true, file = "<prelude>", line = 495, sig = "pub fn receive(socket: Socket, limit: i64) -> Result[str, str]", hash = "2574b9dafc5cc1dc" }
+    "std::prelude::tcp::send_bytes" = { kind = extern, pub = true, file = "<prelude>", line = 496, sig = "pub fn send_bytes(socket: Socket, data: [u8]) -> Result[i64, str]", hash = "dda4d147215a7a20" }
+    "std::prelude::tcp::receive_bytes" = { kind = extern, pub = true, file = "<prelude>", line = 497, sig = "pub fn receive_bytes(socket: Socket, limit: i64) -> Result[[u8], str]", hash = "41cb94261249dda2" }
+    "std::prelude::tcp::close" = { kind = extern, pub = true, file = "<prelude>", line = 498, sig = "pub fn close(socket: any)", hash = "84e4d792cb48994a" }
+    "std::prelude::tls::self_signed" = { kind = extern, pub = true, file = "<prelude>", line = 512, sig = "pub fn self_signed(host: str) -> Result[(str, str), str]", hash = "9aa8c6f7e8f937c3" }
+    "std::prelude::tls::identity" = { kind = extern, pub = true, file = "<prelude>", line = 513, sig = "pub fn identity(cert: str, key: str) -> Result[Identity, str]", hash = "311585ba8b9570d9" }
+    "std::prelude::tls::connect" = { kind = extern, pub = true, file = "<prelude>", line = 514, sig = "pub fn connect(host: str, port: i64) -> Result[Stream, str]", hash = "98fd5315ec958e83" }
+    "std::prelude::tls::connect_trusting" = { kind = extern, pub = true, file = "<prelude>", line = 515, sig = "pub fn connect_trusting(host: str, port: i64, cert: str) -> Result[Stream, str]", hash = "96441f70c02ee8d1" }
+    "std::prelude::tls::accept" = { kind = extern, pub = true, file = "<prelude>", line = 516, sig = "pub fn accept(listener: tcp::Listener, identity: Identity) -> Result[Stream, str]", hash = "f8d1239eee57a2a9" }
+    "std::prelude::tls::send" = { kind = extern, pub = true, file = "<prelude>", line = 517, sig = "pub fn send(stream: Stream, text: str) -> Result[i64, str]", hash = "dea40afcb428b81b" }
+    "std::prelude::tls::send_bytes" = { kind = extern, pub = true, file = "<prelude>", line = 518, sig = "pub fn send_bytes(stream: Stream, data: [u8]) -> Result[i64, str]", hash = "7a72b313a752f328" }
+    "std::prelude::tls::receive" = { kind = extern, pub = true, file = "<prelude>", line = 519, sig = "pub fn receive(stream: Stream, limit: i64) -> Result[str, str]", hash = "754d1b83cb44ff7c" }
+    "std::prelude::tls::receive_bytes" = { kind = extern, pub = true, file = "<prelude>", line = 520, sig = "pub fn receive_bytes(stream: Stream, limit: i64) -> Result[[u8], str]", hash = "ff77c3f5ac900582" }
+    "std::prelude::tls::close" = { kind = extern, pub = true, file = "<prelude>", line = 521, sig = "pub fn close(stream: Stream)", hash = "6868f2f7091e75ad" }
+    "std::prelude::udp::bind" = { kind = extern, pub = true, file = "<prelude>", line = 533, sig = "pub fn bind(port: i64) -> Result[Socket, str]", hash = "96c3ca48029ad61e" }
+    "std::prelude::udp::send" = { kind = extern, pub = true, file = "<prelude>", line = 534, sig = "pub fn send(socket: Socket, host: str, port: i64, text: str) -> Result[i64, str]", hash = "9e620f225dba2c00" }
+    "std::prelude::udp::send_bytes" = { kind = extern, pub = true, file = "<prelude>", line = 535, sig = "pub fn send_bytes(socket: Socket, host: str, port: i64, data: [u8]) -> Result[i64, str]", hash = "51253b23bd93e83d" }
+    "std::prelude::udp::receive" = { kind = extern, pub = true, file = "<prelude>", line = 536, sig = "pub fn receive(socket: Socket) -> Result[Packet, str]", hash = "42637c231a25e6d7" }
+    "std::prelude::udp::receive_within" = { kind = extern, pub = true, file = "<prelude>", line = 537, sig = "pub fn receive_within(socket: Socket, timeout: i64) -> Result[Packet, str]", hash = "9b3d9403b87f33f9" }
+    "std::prelude::udp::close" = { kind = extern, pub = true, file = "<prelude>", line = 538, sig = "pub fn close(socket: Socket)", hash = "a941b7d14156c4e5" }
+    "std::prelude::http::fetch" = { kind = extern, pub = true, file = "<prelude>", line = 554, sig = "pub fn fetch(url: str) -> Result[Response, str]", hash = "5af0b3d6f1a0e24b" }
+    "std::prelude::http::request" = { kind = extern, pub = true, file = "<prelude>", line = 555, sig = "pub fn request(method: str, url: str, headers: [str: str], body: str) -> Result[Response, str]", hash = "3648bef036378681" }
+    "std::prelude::http::serve" = { kind = extern, pub = true, file = "<prelude>", line = 556, sig = "pub fn serve(port: i64, handler: fn(Request) -> Response) -> Result[i64, str]", hash = "7bd188671c184784" }
+    "std::prelude::http::serve_requests" = { kind = extern, pub = true, file = "<prelude>", line = 557, sig = "pub fn serve_requests(port: i64, handler: fn(Request) -> Response, count: i64) -> Result[i64, str]", hash = "a939715024683c09" }
+    "std::prelude::http::serve_tls" = { kind = extern, pub = true, file = "<prelude>", line = 558, sig = "pub fn serve_tls(port: i64, handler: fn(Request) -> Response, identity: tls::Identity) -> Result[i64, str]", hash = "e3c8249314894719" }
+    "std::prelude::http::serve_tls_requests" = { kind = extern, pub = true, file = "<prelude>", line = 559, sig = "pub fn serve_tls_requests(port: i64, handler: fn(Request) -> Response, identity: tls::Identity, count: i64) -> Result[i64, str]", hash = "80fbcca9055a9a8a" }
+    "std::prelude::http::respond" = { kind = fn, pub = true, file = "<prelude>", line = 562, sig = "pub fn respond(status: i64, body: str) -> Response", hash = "09579f17b192fcf2" }
+    "std::prelude::http::ok" = { kind = fn, pub = true, file = "<prelude>", line = 566, sig = "pub fn ok(body: str) -> Response", hash = "8e6dadfa95f1644c" }
+    "std::prelude::http::not_found" = { kind = fn, pub = true, file = "<prelude>", line = 568, sig = "pub fn not_found() -> Response", hash = "47b851c005d6f72b" }
+    "std::prelude::http::json" = { kind = fn, pub = true, file = "<prelude>", line = 571, sig = "pub fn json(value: any) -> Response", hash = "5294f3534a86814e" }
+    "std::prelude::math::sqrt" = { kind = extern, pub = true, file = "<prelude>", line = 582, sig = "pub fn sqrt(x: f64) -> f64", hash = "ac889be2ea200e0a" }
+    "std::prelude::math::sin" = { kind = extern, pub = true, file = "<prelude>", line = 583, sig = "pub fn sin(x: f64) -> f64", hash = "5e529a283e6b52fe" }
+    "std::prelude::math::cos" = { kind = extern, pub = true, file = "<prelude>", line = 584, sig = "pub fn cos(x: f64) -> f64", hash = "f9579c20895c4c71" }
+    "std::prelude::math::tan" = { kind = extern, pub = true, file = "<prelude>", line = 585, sig = "pub fn tan(x: f64) -> f64", hash = "9ade1acf28605ee9" }
+    "std::prelude::math::asin" = { kind = extern, pub = true, file = "<prelude>", line = 586, sig = "pub fn asin(x: f64) -> f64", hash = "52aca4928ebae5e5" }
+    "std::prelude::math::acos" = { kind = extern, pub = true, file = "<prelude>", line = 587, sig = "pub fn acos(x: f64) -> f64", hash = "5a3063ffdd390bce" }
+    "std::prelude::math::atan" = { kind = extern, pub = true, file = "<prelude>", line = 588, sig = "pub fn atan(x: f64) -> f64", hash = "3745ff11985d3352" }
+    "std::prelude::math::atan2" = { kind = extern, pub = true, file = "<prelude>", line = 589, sig = "pub fn atan2(y: f64, x: f64) -> f64", hash = "607e4734ffa90a67" }
+    "std::prelude::math::hypot" = { kind = extern, pub = true, file = "<prelude>", line = 590, sig = "pub fn hypot(x: f64, y: f64) -> f64", hash = "004028dda6e4c26d" }
+    "std::prelude::math::exp" = { kind = extern, pub = true, file = "<prelude>", line = 591, sig = "pub fn exp(x: f64) -> f64", hash = "fc183e279a3aa055" }
+    "std::prelude::math::ln" = { kind = extern, pub = true, file = "<prelude>", line = 592, sig = "pub fn ln(x: f64) -> f64", hash = "9b533f4465800f5a" }
+    "std::prelude::math::log2" = { kind = extern, pub = true, file = "<prelude>", line = 593, sig = "pub fn log2(x: f64) -> f64", hash = "33254c7ee3a0cbe8" }
+    "std::prelude::math::log10" = { kind = extern, pub = true, file = "<prelude>", line = 594, sig = "pub fn log10(x: f64) -> f64", hash = "bc546c087fa7bc79" }
+    "std::prelude::math::pow" = { kind = extern, pub = true, file = "<prelude>", line = 595, sig = "pub fn pow(x: f64, y: f64) -> f64", hash = "3967bab73e6d8ec1" }
+    "std::prelude::math::floor" = { kind = extern, pub = true, file = "<prelude>", line = 596, sig = "pub fn floor(x: f64) -> f64", hash = "3e159709e8e040e2" }
+    "std::prelude::math::ceil" = { kind = extern, pub = true, file = "<prelude>", line = 597, sig = "pub fn ceil(x: f64) -> f64", hash = "00eae65e5fb4767b" }
+    "std::prelude::math::round" = { kind = extern, pub = true, file = "<prelude>", line = 598, sig = "pub fn round(x: f64) -> f64", hash = "ffc57f27260a4080" }
+    "std::prelude::math::to_int" = { kind = extern, pub = true, file = "<prelude>", line = 601, sig = "pub fn to_int(x: f64) -> i64", hash = "31fdea9aebf53a38" }
+    "std::prelude::math::pi" = { kind = fn, pub = true, file = "<prelude>", line = 605, sig = "pub fn pi() -> f64", hash = "d5b1f85b48fe94c7" }
+    "std::prelude::math::e" = { kind = fn, pub = true, file = "<prelude>", line = 608, sig = "pub fn e() -> f64", hash = "8ff5f46e7f6dfb5b" }
+    "std::prelude::ui::serve_app" = { kind = extern, pub = false, file = "<prelude>", line = 641, sig = "fn serve_app(port: i64, page: fn(super::http::Request) -> super::http::Response, session: fn(super::ws::Socket), count: i64) -> Result[i64, str]", hash = "24d474da3b9e3b79" }
+    "std::prelude::ui::client_script" = { kind = extern, pub = false, file = "<prelude>", line = 645, sig = "fn client_script() -> str", hash = "351a14b7214ea797" }
+    "std::prelude::ui::detach" = { kind = extern, pub = false, file = "<prelude>", line = 650, sig = "fn detach(f: fn())", hash = "ca73f576b63f69ea" }
+    "std::prelude::ui::hand_to_browser" = { kind = extern, pub = false, file = "<prelude>", line = 652, sig = "fn hand_to_browser(app: fn(str) -> str)", hash = "5653e5d9ef5ed8b5" }
+    "std::prelude::ui::identical" = { kind = extern, pub = false, file = "<prelude>", line = 658, sig = "fn identical(a: any, b: any) -> bool", hash = "88e396e57ea57b85" }
+    "std::prelude::ui::in_browser" = { kind = extern, pub = false, file = "<prelude>", line = 659, sig = "fn in_browser() -> bool", hash = "7c0e854e0f76b661" }
+    "std::prelude::ui::host" = { kind = extern, pub = false, file = "<prelude>", line = 660, sig = "fn host() -> str", hash = "256100f6ccd38bba" }
+    "std::prelude::ui::esc" = { kind = extern, pub = false, file = "<prelude>", line = 661, sig = "fn esc() -> str", hash = "341f536fe6a25d71" }
+    "std::prelude::ui::term_start" = { kind = extern, pub = false, file = "<prelude>", line = 668, sig = "fn term_start() -> Result[bool, str]", hash = "b7f1456dc3a5fee8" }
+    "std::prelude::ui::term_stop" = { kind = extern, pub = false, file = "<prelude>", line = 669, sig = "fn term_stop()", hash = "d689375dd3bb7909" }
+    "std::prelude::ui::term_draw" = { kind = extern, pub = false, file = "<prelude>", line = 670, sig = "fn term_draw(text: str)", hash = "65bc1e4c617591eb" }
+    "std::prelude::ui::term_size" = { kind = extern, pub = false, file = "<prelude>", line = 671, sig = "fn term_size() -> (i64, i64)", hash = "2170dec2802e66fc" }
+    "std::prelude::ui::term_key" = { kind = extern, pub = false, file = "<prelude>", line = 672, sig = "fn term_key() -> str", hash = "526a39915ae6e4c6" }
+    "std::prelude::ui::window_run" = { kind = extern, pub = false, file = "<prelude>", line = 674, sig = "fn window_run(html: str, title: str, post: fn(str) -> bool) -> Result[i64, str]", hash = "c4f95ec13bf048ba" }
+    "std::prelude::ui::window_apply" = { kind = extern, pub = false, file = "<prelude>", line = 675, sig = "fn window_apply(patches: str)", hash = "492253057c5c655a" }
+    "std::prelude::ui::then" = { kind = extern, pub = true, file = "<prelude>", line = 684, sig = "pub fn then(state: S, job: fn() -> M) -> Step[S, M]", hash = "b7c822b4b536e2fd" }
+    "std::prelude::ui::also" = { kind = extern, pub = true, file = "<prelude>", line = 685, sig = "pub fn also(step: Step[S, M], job: fn() -> M) -> Step[S, M]", hash = "39252d03f3ada91b" }
+    "std::prelude::ui::stay" = { kind = fn, pub = true, file = "<prelude>", line = 689, sig = "pub fn stay(state: S) -> Step[S, M]", hash = "017ccc0fecce26b1" }
+    "std::prelude::ui::every" = { kind = fn, pub = true, file = "<prelude>", line = 692, sig = "pub fn every(interval: i64, message: M) -> Sub[M]", hash = "feea01ac91f9a22e" }
+    "std::prelude::ui::listen" = { kind = fn, pub = true, file = "<prelude>", line = 695, sig = "pub fn listen(receiver: super::chan::Receiver[M]) -> Sub[M]", hash = "396702546cc0ddc6" }
+    "std::prelude::ui::column" = { kind = fn, pub = true, file = "<prelude>", line = 700, sig = "pub fn column(children: [Node[M]], gap: i64, padding: i64, align: str, background: str, grow: bool) -> Node[M]", hash = "c56c364520250f94" }
+    "std::prelude::ui::row" = { kind = fn, pub = true, file = "<prelude>", line = 705, sig = "pub fn row(children: [Node[M]], gap: i64, padding: i64, align: str, background: str, grow: bool) -> Node[M]", hash = "a22c2dbcdc2e5252" }
+    "std::prelude::ui::grid" = { kind = fn, pub = true, file = "<prelude>", line = 710, sig = "pub fn grid(children: [Node[M]], columns: i64, gap: i64) -> Node[M]", hash = "fc267f30e90b7804" }
+    "std::prelude::ui::spacer" = { kind = fn, pub = true, file = "<prelude>", line = 715, sig = "pub fn spacer() -> Node[M]", hash = "02ac5f1fafb73555" }
+    "std::prelude::ui::keyed" = { kind = fn, pub = true, file = "<prelude>", line = 719, sig = "pub fn keyed(key: str, node: Node[M]) -> Node[M]", hash = "937bc6674491ed52" }
+    "std::prelude::ui::divider" = { kind = fn, pub = true, file = "<prelude>", line = 727, sig = "pub fn divider() -> Node[M]", hash = "696a9d51c938f85e" }
+    "std::prelude::ui::box_of" = { kind = fn, pub = false, file = "<prelude>", line = 729, sig = "fn box_of(children: [Node[M]], direction: str, gap: i64, padding: i64, align: str, background: str, grow: bool) -> Node[M]", hash = "d496f47c71eb7cc8" }
+    "std::prelude::ui::text" = { kind = fn, pub = true, file = "<prelude>", line = 745, sig = "pub fn text(content: str, size: i64, weight: str, color: str, strike: bool) -> Node[M]", hash = "742c189aa026b89b" }
+    "std::prelude::ui::link" = { kind = fn, pub = true, file = "<prelude>", line = 756, sig = "pub fn link(label: str, url: str) -> Node[M]", hash = "3fb3e77fd5507b10" }
+    "std::prelude::ui::image" = { kind = fn, pub = true, file = "<prelude>", line = 759, sig = "pub fn image(url: str, width: i64, height: i64, alt: str) -> Node[M]", hash = "a601a6d452236871" }
+    "std::prelude::ui::button" = { kind = fn, pub = true, file = "<prelude>", line = 766, sig = "pub fn button(label: str, on_click: M) -> Node[M]", hash = "dfb10214d5e83a47" }
+    "std::prelude::ui::input" = { kind = fn, pub = true, file = "<prelude>", line = 769, sig = "pub fn input(value: str, on_input: fn(str) -> M, placeholder: str) -> Node[M]", hash = "5cc800e230171feb" }
+    "std::prelude::ui::checkbox" = { kind = fn, pub = true, file = "<prelude>", line = 774, sig = "pub fn checkbox(checked: bool, on_change: fn(bool) -> M) -> Node[M]", hash = "c88007f6c6d8b222" }
+    "std::prelude::ui::form" = { kind = fn, pub = true, file = "<prelude>", line = 781, sig = "pub fn form(children: [Node[M]], on_submit: M, gap: i64) -> Node[M]", hash = "48a86ee8f7b22a3b" }
+    "std::prelude::ui::submit" = { kind = fn, pub = true, file = "<prelude>", line = 786, sig = "pub fn submit(label: str) -> Node[M]", hash = "5a709e54ef708086" }
+    "std::prelude::ui::run" = { kind = fn, pub = true, file = "<prelude>", line = 797, sig = "pub fn run(init: S, view: fn(S) -> Node[M], update: fn(S, M) -> S, port: i64, title: str, connections: i64, show: str) -> Result[i64, str]", hash = "2b5bd193ac13abdd" }
+    "std::prelude::ui::run_live" = { kind = fn, pub = true, file = "<prelude>", line = 802, sig = "pub fn run_live(init: S, view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M], subscriptions: [Sub[M]], port: i64, title: str, connections: i64, show: str) -> Result[i64, str]", hash = "80414e7c3a7473ec" }
+    "std::prelude::ui::serve_live" = { kind = fn, pub = false, file = "<prelude>", line = 815, sig = "fn serve_live(init: S, view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M], subscriptions: [Sub[M]], port: i64, title: str, connections: i64) -> Result[i64, str]", hash = "61b5f8da2be99bbb" }
+    "std::prelude::ui::in_page" = { kind = fn, pub = false, file = "<prelude>", line = 824, sig = "fn in_page(init: S, view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M], subs: [Sub[M]], title: str) -> Result[i64, str]", hash = "c02e51ef87d806ad" }
+    "std::prelude::ui::page_step" = { kind = fn, pub = false, file = "<prelude>", line = 831, sig = "fn page_step(input: str, tx: super::chan::Sender[(S, Node[M])], rx: super::chan::Receiver[(S, Node[M])], view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M], subs: [Sub[M]], title: str) -> str", hash = "68c21bc36b251458" }
+    "std::prelude::ui::sub_message" = { kind = fn, pub = false, file = "<prelude>", line = 853, sig = "fn sub_message(subs: [Sub[M]], i: Option[i64]) -> Option[M]", hash = "f302072b25039e20" }
+    "std::prelude::ui::apply_in_page" = { kind = fn, pub = false, file = "<prelude>", line = 863, sig = "fn apply_in_page(state: S, tree: Node[M], view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M], m: M) -> (S, Node[M], [Patch])", hash = "c43a0b39f28a87ed" }
+    "std::prelude::ui::jobs_in_page" = { kind = fn, pub = false, file = "<prelude>", line = 869, sig = "fn jobs_in_page(state: S, tree: Node[M], patches: [Patch], jobs: [fn() -> M], view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M]) -> (S, Node[M], [Patch])", hash = "d1622ebaed19284c" }
+    "std::prelude::ui::in_window" = { kind = fn, pub = false, file = "<prelude>", line = 883, sig = "fn in_window(init: S, view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M], subs: [Sub[M]], title: str) -> Result[i64, str]", hash = "aca1df4cb68070b4" }
+    "std::prelude::ui::window_end" = { kind = fn, pub = false, file = "<prelude>", line = 892, sig = "fn window_end(r: Result[i64, str], tx: super::chan::Sender[Incoming[M]]) -> Result[i64, str]", hash = "84ffb161658656fe" }
+    "std::prelude::ui::window_loop" = { kind = fn, pub = false, file = "<prelude>", line = 897, sig = "fn window_loop(rx: super::chan::Receiver[Incoming[M]], tx: super::chan::Sender[Incoming[M]], state: S, tree: Node[M], view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M])", hash = "72782666dca34328" }
+    "std::prelude::ui::window_react" = { kind = fn, pub = false, file = "<prelude>", line = 910, sig = "fn window_react(rx: super::chan::Receiver[Incoming[M]], tx: super::chan::Sender[Incoming[M]], state: S, tree: Node[M], view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M], m: M)", hash = "fd693673f92beeaf" }
+    "std::prelude::ui::in_terminal" = { kind = fn, pub = false, file = "<prelude>", line = 923, sig = "fn in_terminal(init: S, view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M], subs: [Sub[M]], title: str) -> Result[i64, str]", hash = "41d87eec99464028" }
+    "std::prelude::ui::term_end" = { kind = fn, pub = false, file = "<prelude>", line = 936, sig = "fn term_end(handled: i64, tx: super::chan::Sender[Incoming[M]]) -> i64", hash = "0eefb74067dd5958" }
+    "std::prelude::ui::read_keys" = { kind = fn, pub = false, file = "<prelude>", line = 942, sig = "fn read_keys(tx: super::chan::Sender[Incoming[M]])", hash = "110058bcd9bbc1b2" }
+    "std::prelude::ui::term_loop" = { kind = fn, pub = false, file = "<prelude>", line = 950, sig = "fn term_loop(rx: super::chan::Receiver[Incoming[M]], tx: super::chan::Sender[Incoming[M]], state: S, tree: Node[M], focus: i64, view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M], title: str, handled: i64) -> i64", hash = "a8e290bdf639a6d1" }
+    "std::prelude::ui::term_apply" = { kind = fn, pub = false, file = "<prelude>", line = 975, sig = "fn term_apply(rx: super::chan::Receiver[Incoming[M]], tx: super::chan::Sender[Incoming[M]], state: S, tree: Node[M], f: i64, view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M], title: str, handled: i64, m: M) -> i64", hash = "90c81f18262a020d" }
+    "std::prelude::ui::focusables" = { kind = fn, pub = true, file = "<prelude>", line = 982, sig = "pub fn focusables(n: Node[M], path: str) -> [str]", hash = "757767511d7e8259" }
+    "std::prelude::ui::has_event" = { kind = fn, pub = false, file = "<prelude>", line = 993, sig = "fn has_event(attrs: [Attr[M]], e: str) -> bool", hash = "4557bf1e322341a6" }
+    "std::prelude::ui::prop" = { kind = fn, pub = false, file = "<prelude>", line = 997, sig = "fn prop(attrs: [Attr[M]], name: str) -> Option[str]", hash = "a4be45711c41ce76" }
+    "std::prelude::ui::prop_or" = { kind = fn, pub = false, file = "<prelude>", line = 1008, sig = "fn prop_or(attrs: [Attr[M]], name: str) -> str", hash = "15089fd8e679905d" }
+    "std::prelude::ui::key_message" = { kind = fn, pub = true, file = "<prelude>", line = 1016, sig = "pub fn key_message(tree: Node[M], here: str, k: str) -> Option[M]", hash = "fe1d35f1be2c9851" }
+    "std::prelude::ui::has_attr" = { kind = fn, pub = false, file = "<prelude>", line = 1047, sig = "fn has_attr(attrs: [Attr[M]], name: str) -> bool", hash = "b50571a4bb9983bf" }
+    "std::prelude::ui::submit_above" = { kind = fn, pub = false, file = "<prelude>", line = 1055, sig = "fn submit_above(tree: Node[M], path: str) -> Option[M]", hash = "a19e8fef5b31eb2e" }
+    "std::prelude::ui::terminal_text" = { kind = fn, pub = true, file = "<prelude>", line = 1075, sig = "pub fn terminal_text(tree: Node[M], focus: str, title: str) -> str", hash = "d6ef33484b05f9d8" }
+    "std::prelude::ui::screen" = { kind = fn, pub = false, file = "<prelude>", line = 1077, sig = "fn screen(tree: Node[M], focus: str, title: str) -> str", hash = "b69d005a96ef9d6d" }
+    "std::prelude::ui::plain" = { kind = fn, pub = true, file = "<prelude>", line = 1085, sig = "pub fn plain(t: str) -> str", hash = "d8b64c2372bd2058" }
+    "std::prelude::ui::style" = { kind = fn, pub = false, file = "<prelude>", line = 1090, sig = "fn style(codes: str, t: str) -> str", hash = "099e5cd751463d2f" }
+    "std::prelude::ui::text_block" = { kind = fn, pub = false, file = "<prelude>", line = 1092, sig = "fn text_block(t: str, codes: str) -> Block", hash = "ba50812021c8e0e7" }
+    "std::prelude::ui::draw" = { kind = fn, pub = false, file = "<prelude>", line = 1094, sig = "fn draw(n: Node[M], path: str, focus: str) -> Block", hash = "50513437d1bcc4b6" }
+    "std::prelude::ui::inner_text" = { kind = fn, pub = false, file = "<prelude>", line = 1135, sig = "fn inner_text(kids: [Node[M]]) -> str", hash = "4d274989bd5da39a" }
+    "std::prelude::ui::text_codes" = { kind = fn, pub = false, file = "<prelude>", line = 1139, sig = "fn text_codes(css: str) -> str", hash = "57cab91f1c9d883e" }
+    "std::prelude::ui::px_of" = { kind = fn, pub = false, file = "<prelude>", line = 1149, sig = "fn px_of(css: str, key: str) -> i64", hash = "9e7e272b48cb169c" }
+    "std::prelude::ui::columns_of" = { kind = fn, pub = false, file = "<prelude>", line = 1162, sig = "fn columns_of(css: str) -> i64", hash = "44270bfe6a383579" }
+    "std::prelude::ui::block_width" = { kind = fn, pub = false, file = "<prelude>", line = 1175, sig = "fn block_width(b: Block) -> i64", hash = "5a58f3305c379dcb" }
+    "std::prelude::ui::pad_line" = { kind = fn, pub = false, file = "<prelude>", line = 1177, sig = "fn pad_line(line: str, w: i64, to: i64) -> str", hash = "a8880c7fc445f929" }
+    "std::prelude::ui::stack" = { kind = fn, pub = false, file = "<prelude>", line = 1180, sig = "fn stack(bs: [Block], gap: i64) -> Block", hash = "4b2106ea29168233" }
+    "std::prelude::ui::repeat_lines" = { kind = fn, pub = false, file = "<prelude>", line = 1189, sig = "fn repeat_lines(n: i64) -> [str]", hash = "2b5d88418e341728" }
+    "std::prelude::ui::side_by_side" = { kind = fn, pub = false, file = "<prelude>", line = 1192, sig = "fn side_by_side(bs: [Block], gap: i64) -> Block", hash = "878f03efde813090" }
+    "std::prelude::ui::cell" = { kind = fn, pub = false, file = "<prelude>", line = 1204, sig = "fn cell(b: Block, r: i64, w: i64) -> str", hash = "b60656eb0de27264" }
+    "std::prelude::ui::grid_block" = { kind = fn, pub = false, file = "<prelude>", line = 1206, sig = "fn grid_block(bs: [Block], columns: i64) -> Block", hash = "1202b638d1e70bfa" }
+    "std::prelude::ui::indent" = { kind = fn, pub = false, file = "<prelude>", line = 1211, sig = "fn indent(b: Block, n: i64) -> Block", hash = "487b971f8e00688c" }
+    "std::prelude::ui::page_for" = { kind = fn, pub = false, file = "<prelude>", line = 1215, sig = "fn page_for(req: super::http::Request, tree: Node[M], title: str) -> super::http::Response", hash = "51701b045acf5b96" }
+    "std::prelude::ui::page" = { kind = fn, pub = true, file = "<prelude>", line = 1220, sig = "pub fn page(tree: Node[M], title: str) -> super::http::Response", hash = "ee7a4f4a4bad989f" }
+    "std::prelude::ui::session" = { kind = fn, pub = false, file = "<prelude>", line = 1229, sig = "fn session(sock: super::ws::Socket, init: S, view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M], subs: [Sub[M]])", hash = "d55cc596f76a2de9" }
+    "std::prelude::ui::forward" = { kind = fn, pub = false, file = "<prelude>", line = 1237, sig = "fn forward(sock: super::ws::Socket, tx: super::chan::Sender[Incoming[M]])", hash = "c6ad3e22f649502c" }
+    "std::prelude::ui::start" = { kind = fn, pub = false, file = "<prelude>", line = 1247, sig = "fn start(sb: Sub[M], tx: super::chan::Sender[Incoming[M]])", hash = "cf176bd2a2899ab9" }
+    "std::prelude::ui::tick" = { kind = fn, pub = false, file = "<prelude>", line = 1255, sig = "fn tick(interval: i64, m: M, tx: super::chan::Sender[Incoming[M]])", hash = "d6eb847beea5959c" }
+    "std::prelude::ui::relay" = { kind = fn, pub = false, file = "<prelude>", line = 1260, sig = "fn relay(r: super::chan::Receiver[M], tx: super::chan::Sender[Incoming[M]])", hash = "b9f2be1988b69241" }
+    "std::prelude::ui::run_job" = { kind = fn, pub = false, file = "<prelude>", line = 1267, sig = "fn run_job(job: fn() -> M, tx: super::chan::Sender[Incoming[M]])", hash = "78c2d3b8e99a777c" }
+    "std::prelude::ui::serve_tab" = { kind = fn, pub = false, file = "<prelude>", line = 1269, sig = "fn serve_tab(sock: super::ws::Socket, rx: super::chan::Receiver[Incoming[M]], tx: super::chan::Sender[Incoming[M]], state: S, tree: Node[M], view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M])", hash = "47215c15ada279f2" }
+    "std::prelude::ui::react" = { kind = fn, pub = false, file = "<prelude>", line = 1283, sig = "fn react(sock: super::ws::Socket, rx: super::chan::Receiver[Incoming[M]], tx: super::chan::Sender[Incoming[M]], state: S, tree: Node[M], view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M], m: M)", hash = "ae22295795ef56da" }
+    "std::prelude::ui::html" = { kind = fn, pub = true, file = "<prelude>", line = 1294, sig = "pub fn html(n: Node[M]) -> str", hash = "fd6ba138060fa101" }
+    "std::prelude::ui::render" = { kind = fn, pub = false, file = "<prelude>", line = 1296, sig = "fn render(n: Node[M], path: str) -> str", hash = "d7159356683d383f" }
+    "std::prelude::ui::kids_html" = { kind = fn, pub = false, file = "<prelude>", line = 1306, sig = "fn kids_html(kids: [Node[M]], path: str) -> str", hash = "1d7642e845d92c1d" }
+    "std::prelude::ui::attrs_html" = { kind = fn, pub = false, file = "<prelude>", line = 1308, sig = "fn attrs_html(attrs: [Attr[M]]) -> str", hash = "b9a00a543e7e924e" }
+    "std::prelude::ui::flat_attrs" = { kind = fn, pub = false, file = "<prelude>", line = 1315, sig = "fn flat_attrs(attrs: [Attr[M]]) -> [str]", hash = "38f45949f73e7826" }
+    "std::prelude::ui::flatten" = { kind = fn, pub = false, file = "<prelude>", line = 1324, sig = "fn flatten(xss: [[T]]) -> [T]", hash = "ac2196a9a15878ad" }
+    "std::prelude::ui::event_name" = { kind = fn, pub = false, file = "<prelude>", line = 1328, sig = "fn event_name(a: Attr[M]) -> str", hash = "3b3fbfbd557112e7" }
+    "std::prelude::ui::props" = { kind = fn, pub = false, file = "<prelude>", line = 1337, sig = "fn props(pairs: [(str, str)]) -> [Attr[M]]", hash = "83524a6522eeb31d" }
+    "std::prelude::ui::css" = { kind = fn, pub = false, file = "<prelude>", line = 1339, sig = "fn css(pairs: [(str, str)]) -> str", hash = "183962996461fb5b" }
+    "std::prelude::ui::px" = { kind = fn, pub = false, file = "<prelude>", line = 1341, sig = "fn px(n: i64) -> str", hash = "f0c795622d260f49" }
+    "std::prelude::ui::escape" = { kind = fn, pub = true, file = "<prelude>", line = 1343, sig = "pub fn escape(t: str) -> str", hash = "8df3c75464f94495" }
+    "std::prelude::ui::theme" = { kind = fn, pub = false, file = "<prelude>", line = 1345, sig = "fn theme() -> str", hash = "c06fbe533ad1ab35" }
+    "std::prelude::ui::diff" = { kind = fn, pub = true, file = "<prelude>", line = 1352, sig = "pub fn diff(a: Node[M], b: Node[M], path: str) -> [Patch]", hash = "b87f36b6db37afbc" }
+    "std::prelude::ui::changes" = { kind = fn, pub = false, file = "<prelude>", line = 1356, sig = "fn changes(a: Node[M], b: Node[M], path: str) -> [Patch]", hash = "6170e989ae496537" }
+    "std::prelude::ui::kids_diff" = { kind = fn, pub = false, file = "<prelude>", line = 1367, sig = "fn kids_diff(k1: [Node[M]], k2: [Node[M]], path: str) -> [Patch]", hash = "61587842d8075cf1" }
+    "std::prelude::ui::whole_list" = { kind = fn, pub = false, file = "<prelude>", line = 1390, sig = "fn whole_list(k2: [Node[M]], path: str) -> [Patch]", hash = "01a99b6a5aa5ab51" }
+    "std::prelude::ui::pairwise" = { kind = fn, pub = false, file = "<prelude>", line = 1392, sig = "fn pairwise(k1: [Node[M]], k2: [Node[M]], path: str, n: i64) -> [Patch]", hash = "ea5465a92563aff3" }
+    "std::prelude::ui::any_text_differs" = { kind = fn, pub = false, file = "<prelude>", line = 1398, sig = "fn any_text_differs(k1: [Node[M]], k2: [Node[M]]) -> bool", hash = "63e611bc5d515a08" }
+    "std::prelude::ui::all_elems" = { kind = fn, pub = false, file = "<prelude>", line = 1402, sig = "fn all_elems(ks: [Node[M]]) -> bool", hash = "f6840f9d43244764" }
+    "std::prelude::ui::key_of" = { kind = fn, pub = false, file = "<prelude>", line = 1404, sig = "fn key_of(n: Node[M]) -> str", hash = "57849d88e3449880" }
+    "std::prelude::ui::key_in" = { kind = fn, pub = false, file = "<prelude>", line = 1411, sig = "fn key_in(attrs: [Attr[M]]) -> str", hash = "b0bf91e04096dd6f" }
+    "std::prelude::ui::keyed_diff" = { kind = fn, pub = false, file = "<prelude>", line = 1425, sig = "fn keyed_diff(k1: [Node[M]], k2: [Node[M]], keys1: [str], keys2: [str], path: str) -> [Patch]", hash = "8cacef040f946d67" }
+    "std::prelude::ui::same" = { kind = fn, pub = false, file = "<prelude>", line = 1447, sig = "fn same(a: [str], b: [str]) -> bool", hash = "80f0495986305b5a" }
+    "std::prelude::ui::text_differs" = { kind = fn, pub = false, file = "<prelude>", line = 1451, sig = "fn text_differs(a: Node[M], b: Node[M]) -> bool", hash = "75e5ef2f03cb518d" }
+    "std::prelude::ui::same_attrs" = { kind = fn, pub = false, file = "<prelude>", line = 1461, sig = "fn same_attrs(a: [Attr[M]], b: [Attr[M]]) -> bool", hash = "91fbb67f6c89896d" }
+    "std::prelude::ui::same_attr" = { kind = fn, pub = false, file = "<prelude>", line = 1465, sig = "fn same_attr(a: Attr[M], b: Attr[M]) -> bool", hash = "05ef1f63bf726c26" }
+    "std::prelude::ui::message" = { kind = fn, pub = true, file = "<prelude>", line = 1478, sig = "pub fn message(tree: Node[M], event: str) -> Option[M]", hash = "31dae542f9358b25" }
+    "std::prelude::ui::node_at" = { kind = fn, pub = false, file = "<prelude>", line = 1491, sig = "fn node_at(n: Node[M], path: [i64]) -> Option[Node[M]]", hash = "81f05bbee611dca4" }
+    "std::prelude::ui::handler" = { kind = fn, pub = false, file = "<prelude>", line = 1502, sig = "fn handler(attrs: [Attr[M]], ev: Event) -> Option[M]", hash = "ad29fe6b45643f66" }
 }
 
 lock {

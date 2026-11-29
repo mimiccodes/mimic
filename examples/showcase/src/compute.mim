@@ -49,3 +49,4 @@ fn shout(x: i64) -> i64 {
     print("  shout {x}")
     x
 }
+

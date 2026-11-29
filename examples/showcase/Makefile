@@ -26,6 +26,9 @@ compiler: ## build the mimic compiler from this repository (Rust + LLVM 23; run 
 check: _need-mimic ## type-check every module without generating code
 	$(MIMIC) check
 
+checkjson: _need-mimic ## type-check every module without generating code
+	$(MIMIC) check --emit-json
+
 run: _need-mimic ## build in debug mode (leak-checked) and run
 	$(MIMIC) run
 

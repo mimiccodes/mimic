@@ -76,5 +76,5 @@ functions {
 }
 
 lock {
-    showcase = { path = "..", rev = "101eb6c78644e6adf2521fadfb7fc1fee4e4ee1b" }
+    showcase = { path = "..", rev = "0f4cd20abee7b95ab44dd65bf8e757366e2240dd" }
 }
