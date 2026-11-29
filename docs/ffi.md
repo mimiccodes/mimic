@@ -15,7 +15,7 @@ Mimic's dtypes *are* C's dtypes, so calling C needs no wrapper types and passing
 | `cstr` | `const char *` | Mimic strings are always NUL-terminated, so they are passed without a copy. |
 | `cptr` | any other pointer: `sqlite3 *`, `FILE *`, `void *` | An opaque C handle. Mimic keeps it as its address and gives it back to C unchanged. It is only meaningful to `extern` functions. |
 | `ptr[T]` | `T *` | Points at an array's buffer. Argument position only in M1. |
-| `struct` with C layout | `struct` | Planned for M4. |
+| `struct` with C layout | `struct` | A record: from a trusted header import, or declared in a hand-written block (`struct pollfd { … }`); see Structs below. |
 
 ## Importing C functions (M1)
 
@@ -223,6 +223,19 @@ fn main() {
 **Arrays in structs.** A field such as `char data[8]` or `cc_t c_cc[NCCS]` is a list in the record: `[i64]` (or `[f64]` for floating-point elements).
 
 **Records with fields left out.** `c::Termios {}` is a record of zeros, like `struct termios t = {0};` in C, and `c::Buf { len: 2 }` sets only `len`. This works for every C struct the code names, whether or not a function passes it.
+
+**Structs in a hand-written block.** A struct can be declared in an `extern "C"` block, with the functions that use it, without importing (and trusting) a whole header:
+
+```mimic
+extern "C" {
+    struct pollfd { fd: i32, events: i16, revents: i16 }
+    fn poll(fds: ptr[pollfd], n: u64, timeout: i32) -> i32
+}
+
+let (ready, back) = unsafe { c::poll(c::Pollfd { fd: 0, events: 1 }, 1, 200) }
+```
+
+The block is made into a small C header of those declarations and imported like a trusted one: the struct is the record `c::Pollfd`, and its functions take and give records by the rules above. Only what the block declares comes in, so `mimic audit` has nothing to warn about (S06 warns about trusting every function of a header). Fields take C types: `i8` … `u64`, `f32`, `f64`, `bool`, `c_char`, `cstr`, `cptr`, `ptr[T]` and the block's other structs.
 
 **Structs through pointers.** When a struct holds only numbers and arrays of numbers (no pointers), a pointer to it crosses as the record itself:
 * `const struct box *` (C only reads it): pass a record; it is copied in.

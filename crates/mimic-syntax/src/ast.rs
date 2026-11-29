@@ -232,6 +232,18 @@ pub struct ExternBlock {
     /// `extern "C" include "sqlite3.h" as sql`: the namespace the names live
     /// in (`sql::…`); `c::` when not given.
     pub alias: Option<String>,
+    /// `struct pollfd { fd: i32, events: i16, revents: i16 }` written in a
+    /// hand-written block: a C struct, imported as a header of the block's
+    /// own declarations would be (a record; functions taking it by value or
+    /// by pointer take and give the record)
+    pub structs: Vec<CStruct>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct CStruct {
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
     pub span: Span,
 }
 

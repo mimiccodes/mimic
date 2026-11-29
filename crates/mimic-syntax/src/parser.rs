@@ -600,13 +600,14 @@ impl Parser {
                 }
                 let mut fns = Vec::new();
                 let mut includes = Vec::new();
+                let mut structs: Vec<CStruct> = Vec::new();
                 // `as sql`: the namespace its names live in (default `c::`)
                 let alias_of = |p: &mut Self| -> Result<Option<String>, Diag> { if p.eat(&Tok::As) { Ok(Some(p.ident()?.0)) } else { Ok(None) } };
                 // `extern "C" include "math.h"`: a whole header, no braces
                 if let Some(inc) = self.include_directive()? {
                     includes.push(inc);
                     let alias = alias_of(self)?;
-                    return Ok(Item::Extern(ExternBlock { abi, trusted, effect, fns, includes, is_pub, alias, span: start }));
+                    return Ok(Item::Extern(ExternBlock { abi, trusted, effect, fns, includes, is_pub, alias, structs, span: start }));
                 }
                 let alias = alias_of(self)?;
                 self.expect(&Tok::LBrace)?;
@@ -617,6 +618,26 @@ impl Parser {
                     }
                     if let Some(inc) = self.include_directive()? {
                         includes.push(inc);
+                        continue;
+                    }
+                    // `struct pollfd { fd: i32, events: i16, revents: i16 }`
+                    if matches!(self.peek(), Tok::Ident(w) if w == "struct") {
+                        let sstart = self.span();
+                        self.next();
+                        let (sname, _) = self.ident()?;
+                        self.expect(&Tok::LBrace)?;
+                        let mut fields = Vec::new();
+                        loop {
+                            self.skip_newlines();
+                            if self.eat(&Tok::RBrace) {
+                                break;
+                            }
+                            let (fname, _) = self.name_or_word()?;
+                            self.expect(&Tok::Colon)?;
+                            fields.push((fname, self.ty()?));
+                            self.eat(&Tok::Comma);
+                        }
+                        structs.push(CStruct { name: sname, fields, span: sstart.to(self.prev_span()) });
                         continue;
                     }
                     let fstart = self.span();
@@ -653,7 +674,7 @@ impl Parser {
                     fns.push(ExternFn { name, is_pub: fpub, params, variadic, link_name: None, intrinsic, type_params, effects, overlap, sync, ret, span: fstart });
                 }
                 let trusted = trusted || intrinsic;
-                Ok(Item::Extern(ExternBlock { abi, trusted, effect, fns, includes, is_pub, alias, span: start }))
+                Ok(Item::Extern(ExternBlock { abi, trusted, effect, fns, includes, is_pub, alias, structs, span: start }))
             }
             other => Err(Diag::new(&C::UNEXPECTED_TOKEN, 
                 format!("expected an item (`fn`, `module`, `use`, `extern`), found {}", other.describe()),
