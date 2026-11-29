@@ -1314,7 +1314,15 @@ impl<'ctx> Cg<'ctx, '_> {
 
     fn gpu_or(&mut self, root: &Node, plan: &Plan<'ctx>, el: El, n: IntValue<'ctx>, data: BasicValueEnum<'ctx>, cpu: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
         let gk = if self.gpu_wanted() { gpu::map_kernel(root, el, plan.slots.len()) } else { None };
-        let Some(gk) = gk else { return cpu(self) };
+        let Some(gk) = gk else {
+            // (why not: for `mimic why`, a note but no label)
+            if self.gpu_wanted()
+                && let Some(sp) = self.fused_at.get()
+            {
+                self.note(sp, "cpu", format!("on the CPU cores, not the GPU: {}", gpu::why_not(root, el)));
+            }
+            return cpu(self);
+        };
         if let Some(sp) = self.fused_at.get() {
             self.note(sp, "gpu", "also compiled for the GPU (Metal): it runs there when the arrays are large enough to pay for the copy, on the CPU otherwise".into());
         }

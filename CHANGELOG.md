@@ -6,6 +6,7 @@ Every user-visible change, by version. The plan for the versions ahead is in [do
 
 ### Added
 
+- **`mimic why` says why a map stays off the GPU**: on macOS, a fused map with no GPU kernel gets a note with the reason (it computes in f64, reads another list, or calls a function with no GPU version), where only the maps that went there were shown. Reported by a user.
 - **`term::poll_key(ms)`**: a key, or `None` when none is typed within `ms` milliseconds, so a real-time program (a game's loop) reads keys without stopping. And **Ctrl-C restores the terminal**: in raw mode, Ctrl-C, SIGTERM or a closed terminal ended the program without restoring it (raw mode, a hidden cursor and the alternate screen stayed); the terminal is restored, the cursor shown and the normal screen brought back first (unless the program set `os::on_interrupt`). Both reported by a user's game.
 - **Constants**: `const width: f64 = 80.0` at module level (glyph `≝`, digraph `\c`; `pub const` too), usable wherever an expression is. A list, text or record constant is worked out the first time it is used, then shared; a constant's value cannot have effects (E0606). Reported by a user's game, approved by the owner.
 - **Typed maps** `[K: V]`: a map's key and value types, declared (`let m: [str: i64]`, parameters, record fields) or worked out from a literal. A lookup has the value's type (a plain number in `m[k] + 1`), `get` gives a typed `Option`, `keys` and `values` typed lists; a key or value of another type is refused when checking (E0401), an integer next to floats promoted as in a list.
