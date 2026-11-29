@@ -263,7 +263,7 @@ The compiler rewritten in Mimic.
 | **0.13.0** | **The front end in Mimic:** lexer, parser, checker, types. It runs beside the Rust one on every test. | Both front ends agree on every fixture |
 | **0.13.1** | **Code generation in Mimic:** LLVM through Mimic's C interop, nets, fusion, SIMD and GPU kernels. | The Mimic code generator builds every fixture, with the same output |
 | **0.13.2** | **The driver in Mimic:** projects, packages, the toolchain (Clang and LLD through the C interop).<ul><li>Stage 1 (built by the Rust compiler) builds stage 2. Stage 2 builds stage 3.</li></ul> | Stages 2 and 3 are identical bit for bit |
-| **0.13.3** | **Parity:** the Mimic-built `mimic` passes the full suite on every tier-1 platform and compiles at least as fast as the Rust-built one. | CI green with the self-hosted compiler |
+| **0.13.3** | **Parity, then parallel:** the Mimic-built `mimic` passes the full suite on every tier-1 platform and compiles at least as fast as the Rust-built one. The compiler is parallel by default as any Mimic program is (owner's goal, 2026-11-29): files lexed and parsed, functions checked, typed, optimized and compiled across every core, with no thread code written, and an incremental rebuild a reduction over what changed. | CI green with the self-hosted compiler; it compiles the compiler faster with more cores (measured from 1 to 16) |
 | **1.0.0-rc.N** | **Release candidates:** the self-hosted compiler is the release. The Rust compiler is kept only as a frozen seed for bootstrapping from source. | No open release blockers |
 
 ## 1.0.0
