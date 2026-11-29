@@ -4483,6 +4483,9 @@ mim_val *mim_set_in_v(mim_val *xs, int64_t n, mim_val **idx, mim_val *v) {
 }
 
 int64_t mim_par_grain(void) { return g_grain; }
+/* the worker count (MIMIC_THREADS, else the CPUs online): compiled code
+ * picks a sequential or a parallel way of doing something with it */
+int64_t mim_thread_count(void) { return g_nthreads; }
 
 /* Length of a vector a fused kernel reads directly (its element type must be
  * exactly the one the compiler inferred; an empty one has none to read, so
