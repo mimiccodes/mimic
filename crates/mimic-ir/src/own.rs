@@ -43,7 +43,12 @@ fn region(r: &mut Region, next: &mut u32, given: &[Val], outer: &[Val]) {
     for (k, dst, base) in fields {
         let root = alias.iter().find(|a| a.0 == base).map_or(base, |a| a.1);
         let taken = matches!(r.insts[k].op, Op::Field { take: true, .. });
-        if !taken && matches!(r.insts[k].ty, Ty::List(_) | Ty::Rec(_)) && roots.contains(&root) && r.result != Some(dst) && !in_regions(r, dst) {
+        // (read in an inner region too when the record is an enclosing
+        // region's, which outlives this one: `f.fail` read in a loop's
+        // step, in both branches of its `if`, after the step was inlined,
+        // took a reference of its own every step)
+        let lives_on = outer.contains(&root);
+        if !taken && matches!(r.insts[k].ty, Ty::List(_) | Ty::Rec(_)) && roots.contains(&root) && r.result != Some(dst) && (lives_on || !in_regions(r, dst)) {
             if let Op::Field { borrow, .. } = &mut r.insts[k].op {
                 *borrow = true;
             }
@@ -184,6 +189,16 @@ fn field_takes(body: &mut Region) {
                 uses.push((v, here.clone(), u, i.dst));
             }
             let is_loop = matches!(i.op, Op::Loop { .. });
+            // a loop's record state: owned by its step (the step takes it on
+            // and yields the next), as a parameter taken over is by a
+            // function (a step inlined in place reads its fields from it)
+            if let Op::Loop { var, done, .. } = &i.op
+                && matches!(i.ty, Ty::Rec(_))
+            {
+                let mut home = at.clone();
+                home.push((j, done.is_some() as usize, true));
+                owned.push((*var, home));
+            }
             for (g, reg) in i.op.regions().into_iter().enumerate() {
                 at.push((j, g, is_loop));
                 scan(reg, at, owned, uses);
@@ -222,7 +237,9 @@ fn field_takes(body: &mut Region) {
         if !at.starts_with(home) || at[home.len()..].iter().any(|l| l.2) {
             continue;
         }
-        let others = || uses.iter().filter(|(v, p, _, d)| v == f && !(p == at && d == dst));
+        // (a loop's state: only its uses in the step; `done` sees the
+        // next state, the step's record put back together)
+        let others = || uses.iter().filter(|(v, p, _, d)| v == f && !(p == at && d == dst) && p.starts_with(home));
         // only worth it when the record is rebuilt with this field replaced:
         // a plain read keeps its borrow, with no rc check
         let rebuilt = others().any(|(_, p, w, _)| order(at, p) == Some(true) && matches!(w, Use::With(writes, _) if writes.contains(k)));
@@ -386,6 +403,7 @@ mod tests {
                 result: Some(Val(3)),
             },
             values: 4,
+            inlined: Vec::new(),
         };
         super::function(&mut f);
         assert_eq!(drops(&f.body), vec![(3, Val(1))]);
@@ -417,7 +435,7 @@ mod tests {
 
     fn call(dst: u32, ty: Ty, args: Vec<Val>, takes: Vec<bool>) -> Inst {
         let moves = vec![false; args.len()];
-        inst(dst, ty, Op::Call { site: 0, callee: 0, args, takes, moves })
+        inst(dst, ty, Op::Call { site: 0, callee: 0, args, takes, moves, ctx: 0 })
     }
 
     #[test]

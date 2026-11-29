@@ -22,6 +22,24 @@ pub fn why() -> bool {
     *WHY.get_or_init(|| std::env::var("MIMIC_IR").as_deref() == Ok("why"))
 }
 
+/// Whether a loop's step that calls a user function has its body lowered
+/// in place (`MIMIC_INLINE_STEPS=0`: not, to compare).
+pub fn inline_steps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_INLINE_STEPS").as_deref() != Ok("0"))
+}
+
+/// Whether loops may keep a record's fields or a list's length in
+/// registers (`MIMIC_REG_LOOPS=0`: not, to compare; `rec=0`: lists only).
+pub fn reg_loops() -> (bool, bool) {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("MIMIC_REG_LOOPS").as_deref() {
+        Ok("0") => (false, false),
+        Ok("rec=0") => (true, false),
+        _ => (true, true),
+    })
+}
+
 /// What lowering asks the code generator.
 pub trait Hints {
     /// Whether `let name = value` (followed by `rest` and `tail`) is a list
@@ -268,7 +286,10 @@ pub enum Op {
     /// arguments are handed over as they are (an owned value at its last
     /// use, set by [`own`]), the others lent (a callee that takes one gets a
     /// reference of its own).
-    Call { site: usize, callee: mimic_check::FnId, args: Vec<Val>, takes: Vec<bool>, moves: Vec<bool> },
+    /// `ctx`: 0 for a call in the function's own body, else 1 + the
+    /// [`Function::inlined`] entry of the inlined body it is in (whose
+    /// types the site is looked up in).
+    Call { site: usize, callee: mimic_check::FnId, args: Vec<Val>, takes: Vec<bool>, moves: Vec<bool>, ctx: u32 },
     /// `if cond { then } else { els }`: the value the branch taken yields.
     If { cond: Val, then: Region, els: Region },
     /// A value kept in registers made of its parts (a tuple's elements, a
@@ -346,7 +367,8 @@ pub enum Op {
     /// use of `uses[k]`, a record or a list (not text), which the old path
     /// may move on there (into a loop that changes it in place, a `push`
     /// that grows it in place) or release after it.
-    Embed { expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, lazies: Vec<(String, *const mimic_syntax::ast::Expr)>, moves: Vec<bool> },
+    /// `ctx`: the body it is in, as [`Op::Call`]'s.
+    Embed { expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, lazies: Vec<(String, *const mimic_syntax::ast::Expr)>, moves: Vec<bool>, ctx: u32 },
     /// A loop over a state (`x ▷ evolve(n, s => …)`, `x ▷ settle(s => …,
     /// s => …)`): `var` is the state, defined by the loop and seen by its
     /// regions; it starts as `init`; `step` yields the next state. With
@@ -467,6 +489,10 @@ pub struct Function {
     pub body: Region,
     /// How many values the function defines (parameters included).
     pub values: u32,
+    /// The functions whose bodies are lowered in place in this one (a
+    /// loop's step), each as specialised there: the types a call or an
+    /// embedding inside such a body is compiled with (see [`Op::Call`]).
+    pub inlined: Vec<(mimic_check::FnId, std::rc::Rc<mimic_check::types::Spec>)>,
 }
 
 impl Op {
@@ -550,6 +576,85 @@ pub fn list_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Reg
         }
     }
     cur != var && step.result == Some(cur)
+}
+
+/// Whether a loop over a record (`var`) may keep the record's fields as
+/// loop variables of their own: its regions only read its fields (a list
+/// field only measured and read, `len` and an element), and the step makes
+/// the next state from it by `with`s handed it at its last use (a list
+/// field replaced, or changed by `push`, `put`, `concat`), through `if`s
+/// whose branches each do so, the last the state it yields. Nothing else
+/// sees the record (no call, no embedding, no other reference), so the
+/// code generator can take it apart before the loop and put it back after.
+pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Region) -> bool {
+    if !matches!(var_ty, Ty::Rec(_)) {
+        return false;
+    }
+    let list = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0));
+    // the lists read off the record: used only by `len`, an element, a
+    // drop (the record keeps them)
+    fn reads_only(r: &Region, l: Val) -> bool {
+        r.result != Some(l)
+            && r.insts.iter().all(|i| match &i.op {
+                Op::Len(_) | Op::Drop(_) => true,
+                Op::Index(_, k, _) => *k != l,
+                op => !op.operands().contains(&l) && op.regions().iter().all(|r| reads_only(r, l)),
+            })
+    }
+    // `r` given the record as `cur`: what it yields, the record made from
+    // it (None: not of this shape). `whole`: the region the field reads
+    // are checked in (the step's own, or the done region).
+    fn walk(r: &Region, mut cur: Val, list: Ty, whole: &Region, may_change: bool) -> Option<Val> {
+        for i in &r.insts {
+            match &i.op {
+                Op::Field { base, borrow, .. } if *base == cur => {
+                    if i.ty == list {
+                        // (in the step, borrowed: read before the record
+                        // is changed, which may change the list in place)
+                        if (may_change && !*borrow) || !reads_only(whole, i.dst) {
+                            return None;
+                        }
+                    } else if !matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool) {
+                        return None;
+                    }
+                }
+                Op::With { base, moved: true, fields, .. } if *base == cur && may_change => {
+                    if fields.iter().any(|(_, v)| *v == cur) {
+                        return None;
+                    }
+                    cur = i.dst;
+                }
+                // an expression left to the old path that reads the record
+                // and gives a number or a list of i64: the record is put
+                // together for it (and its lists checked after)
+                Op::Embed { uses, moves, .. } if uses.iter().any(|u| u.1 == cur) && (matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool) || i.ty == list) => {
+                    if uses.iter().zip(moves).any(|(u, m)| u.1 == cur && *m) {
+                        return None;
+                    }
+                }
+                Op::If { cond, then, els } if *cond != cur && (then.mentions(cur) || els.mentions(cur)) && may_change => {
+                    let a = walk(then, cur, list, whole, true)?;
+                    let b = walk(els, cur, list, whole, true)?;
+                    if then.result != Some(a) || els.result != Some(b) || a == cur || b == cur {
+                        return None;
+                    }
+                    cur = i.dst;
+                }
+                op => {
+                    if op.operands().contains(&cur) || op.regions().iter().any(|r| r.mentions(cur)) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(cur)
+    }
+    if let Some(d) = done
+        && (walk(d, var, list, d, false) != Some(var) || d.result == Some(var))
+    {
+        return false;
+    }
+    walk(step, var, list, step, true).is_some_and(|c| c != var && step.result == Some(c))
 }
 
 /// Whether the instruction gives a value on the heap it owns (a list or a
@@ -977,7 +1082,7 @@ mod tests {
     }
 
     fn func(insts: Vec<Inst>, result: u32, values: u32) -> Function {
-        Function { name: "f".into(), params: vec![("a".into(), Ty::I64)], ret: Ty::I64, body: Region { insts, result: Some(Val(result)) }, values }
+        Function { name: "f".into(), params: vec![("a".into(), Ty::I64)], ret: Ty::I64, body: Region { insts, result: Some(Val(result)) }, values, inlined: Vec::new() }
     }
 
     #[test]

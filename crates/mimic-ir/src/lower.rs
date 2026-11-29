@@ -46,6 +46,20 @@ struct Lower<'a> {
     /// The first expression neither the IR nor an embed could take (for
     /// `MIMIC_IR=why`).
     miss: Option<String>,
+    /// The bodies lowered in place so far (see [`Function::inlined`]), and
+    /// the one being lowered now (0: the function's own; else 1 + its
+    /// entry), with the functions it is inside (none inlined twice).
+    inlined: Vec<(FnId, std::rc::Rc<Spec>)>,
+    ctx: u32,
+    inside: Vec<FnId>,
+    /// A function returning a tuple that holds values on the heap: the
+    /// tuple written as its body's last expression, and its type (made as
+    /// the code generator makes a tuple, a record of its own kind).
+    tail_tuple: Option<(*const Expr, mimic_check::types::Ty)>,
+    /// Lowering a loop's step: a call there handed a record (`took(s, p,
+    /// 4)`) has its body lowered in place too, so the state stays the
+    /// step's own value.
+    in_step: u32,
 }
 
 /// The IR of `fid` specialised as `spec`, if the IR covers all of it.
@@ -66,13 +80,28 @@ pub fn function(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool],
         let Some(it) = Ty::of(p, *t) else { return miss(&format!("parameter `{}` is of type `{}`", prm.name, mimic_check::types::show(p, *t))) };
         params.push((prm.name.clone(), it));
     }
-    let Some(ret) = Ty::of(p, spec.ret) else { return miss(&format!("it returns a `{}`", mimic_check::types::show(p, spec.ret))) };
+    // (a tuple holding values on the heap, written out as the body's last
+    // expression: a record of its own kind, `encode`'s `(bytes, counts)`)
+    let tail_tuple = match (spec.ret, decl.body.tail.as_deref()) {
+        (mimic_check::types::Ty::Tup(tt), Some(t @ Expr { kind: ExprKind::Tuple(xs), .. }))
+            if Ty::of(p, spec.ret).is_none() && mimic_check::types::tuple_elems(tt).len() == xs.len() && mimic_check::types::tuple_elems(tt).iter().all(|e| Ty::of(p, *e).is_some()) =>
+        {
+            Some((t as *const Expr, spec.ret))
+        }
+        _ => None,
+    };
+    let ret = match (Ty::of(p, spec.ret), tail_tuple) {
+        (Some(t), _) => t,
+        (None, Some(_)) => Ty::Rec(spec.ret),
+        (None, None) => return miss(&format!("it returns a `{}`", mimic_check::types::show(p, spec.ret))),
+    };
     if runs_apart(hints, &decl.body) {
         return miss("the old path runs some of its calls apart (in parallel, or as a task)");
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0 };
+    l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     for (i, (name, t)) in params.iter().enumerate() {
         let op = if takes.get(i).copied().unwrap_or(false) {
@@ -100,7 +129,7 @@ pub fn function(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool],
         return miss("its body gives another type than it returns");
     }
     body.result = Some(r);
-    let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next };
+    let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined };
     crate::fuse::function(&mut f);
     crate::sink::function(&mut f);
     crate::fold::function(&mut f);
@@ -364,6 +393,128 @@ impl Lower<'_> {
         reg.result = Some(out?);
         Some(reg)
     }
+
+    /// A loop's step lambda as a region, as [`Self::lambda_region`], but a
+    /// body that is a call of a user function (`s => step(s, px)`) has
+    /// that function's body lowered in place: its state is then the loop's
+    /// own value in the step, which later passes can keep in registers
+    /// (a record's fields, a list's length) across steps.
+    fn step_region(&mut self, e: &Expr, v: Val, t: Ty) -> Option<Region> {
+        let ExprKind::Lambda { params, body } = &e.kind else { return None };
+        if !crate::inline_steps() {
+            return self.lambda_region(e, v, t);
+        }
+        self.in_step += 1;
+        let mut reg = Region::default();
+        self.env.push((params[0].clone(), v, t));
+        let out = self.inline_call(&mut reg, body);
+        self.env.pop();
+        let out = match out {
+            Some(out) => {
+                reg.result = Some(out);
+                Some(reg)
+            }
+            None => self.lambda_region(e, v, t),
+        };
+        self.in_step -= 1;
+        out
+    }
+
+    /// The body of the user function `e` calls, lowered here, its
+    /// parameters the arguments (each evaluated once, as the call would):
+    /// its calls and embeddings compiled with its own types (an entry of
+    /// [`Function::inlined`]). Nothing is emitted when it is not covered.
+    fn inline_call(&mut self, r: &mut Region, e: &Expr) -> Option<Val> {
+        let ExprKind::Call { callee, args } = &e.kind else { return None };
+        let ExprKind::Path(path) = &callee.kind else { return None };
+        if path.len() == 1 && self.env.iter().any(|(n, ..)| *n == path[0]) {
+            return None;
+        }
+        let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return None };
+        let FnKind::User(d) = &self.p.fns[f].kind else { return None };
+        if f == self.fid || self.inside.contains(&f) || d.params.len() != args.len() || self.inline_depth > 0 {
+            return None;
+        }
+        let key = self.spec.calls.get(&id(e))?.clone();
+        let cs = self.hints.spec(&key)?;
+        if runs_apart(self.hints, &d.body) {
+            return None;
+        }
+        let ret = Ty::of(self.p, cs.ret)?;
+        let (mark, env_mark, n_inl) = (r.insts.len(), self.env.len(), self.inlined.len());
+        let undo = |l: &mut Self, r: &mut Region| {
+            r.insts.truncate(mark);
+            l.env.truncate(env_mark);
+            l.inlined.truncate(n_inl);
+        };
+        let mut binds = Vec::new();
+        for (k, (prm, a)) in d.params.iter().zip(args).enumerate() {
+            let t = self.ty(a)?;
+            // the callee specialised on exactly these types
+            if Ty::of(self.p, *cs.params.get(k)?) != Some(t) {
+                undo(self, r);
+                return None;
+            }
+            let Some(x) = self.expr(r, a) else {
+                undo(self, r);
+                return None;
+            };
+            binds.push((prm.name.clone(), x, t));
+        }
+        let mut names: Vec<String> = d.params.iter().map(|q| q.name.clone()).collect();
+        d.body.bound_names(&mut names);
+        self.inlined.push((f, cs.clone()));
+        let ctx = self.inlined.len() as u32;
+        let saved = (
+            std::mem::replace(&mut self.spec, cs),
+            std::mem::replace(&mut self.module, self.p.fns[f].module),
+            std::mem::replace(&mut self.env, binds),
+            std::mem::replace(&mut self.local_names, names),
+            std::mem::take(&mut self.lazies),
+            std::mem::replace(&mut self.bail, false),
+            std::mem::replace(&mut self.ctx, ctx),
+            self.miss.take(),
+        );
+        self.inside.push(f);
+        let body_mark = r.insts.len();
+        let out = self.block(r, &d.body);
+        self.inside.pop();
+        let bailed = self.bail;
+        let (spec, module, env, names, lazies, bail, ctx, miss) = saved;
+        (self.spec, self.module, self.local_names, self.lazies, self.bail, self.ctx, self.miss) = (spec, module, names, lazies, bail, ctx, miss);
+        self.env = env;
+        let out = match out {
+            Some(v) if !bailed && self.types[v.0 as usize] == ret => v,
+            _ => {
+                undo(self, r);
+                return None;
+            }
+        };
+        // (debug information: what the body computes is at the call, the
+        // callee's places being in its own file)
+        fn at(r: &mut Region, span: mimic_syntax::Span) {
+            for i in &mut r.insts {
+                i.span = span;
+                match &mut i.op {
+                    Op::If { then, els, .. } => {
+                        at(then, span);
+                        at(els, span);
+                    }
+                    Op::Loop { done, step, .. } => {
+                        if let Some(d) = done {
+                            at(d, span);
+                        }
+                        at(step, span);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut body = Region { insts: r.insts.split_off(body_mark), result: None };
+        at(&mut body, e.span);
+        r.insts.append(&mut body.insts);
+        Some(out)
+    }
 }
 
 /// A single number or truth value (not a value with parts).
@@ -525,6 +676,14 @@ impl Lower<'_> {
         if path.len() == 1 && self.env.iter().any(|(n, ..)| *n == path[0]) {
             return None;
         }
+        // in a loop's step, a call handed a record: its body in place
+        if self.in_step > 0
+            && !matches!(ty, Ty::Parts(_))
+            && args.iter().any(|a| matches!(self.ty(a), Some(Ty::Rec(_))))
+            && let Some(v) = self.inline_call(r, e)
+        {
+            return Some(v);
+        }
         let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return None };
         // (a call's specialisation is looked up in the caller's types by
         // the code generator: none inside an inlined body)
@@ -540,13 +699,52 @@ impl Lower<'_> {
         let mut takes = self.hints.takes(&key);
         takes.resize(vals.len(), false);
         let moves = vec![false; vals.len()];
-        Some(self.emit(r, ty, Op::Call { site: id(e), callee: f, args: vals, takes, moves }, e.span))
+        let ctx = self.ctx;
+        Some(self.emit(r, ty, Op::Call { site: id(e), callee: f, args: vals, takes, moves, ctx }, e.span))
     }
 
     /// One change of a list field, its values computed in `r`:
     /// `concat(field, x ⥊ [n])` of a number is `n` copies of it appended
     /// in place (no list made for them: `qoi`'s decoder, a run of pixels).
-    fn change(&mut self, r: &mut Region, op: &str, rest: &[Expr]) -> Option<crate::Change> {
+    fn change(&mut self, r: &mut Region, op: &str, rest: &[Expr]) -> Option<Vec<crate::Change>> {
+        if op == "concat" {
+            return self.appends(r, &rest[0]);
+        }
+        self.change1(r, op, rest).map(|c| vec![c])
+    }
+
+    /// `concat(field, e)` as the changes that append `e`'s numbers, in
+    /// order, without making `e`: `push(a, x)` appends `a` then pushes `x`,
+    /// `concat(a, b)` appends `a` then `b` (`qoi`'s `concat(s.out,
+    /// push(flush, h))` made a list each pixel only to copy it).
+    fn appends(&mut self, r: &mut Region, e: &Expr) -> Option<Vec<crate::Change>> {
+        let list = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0));
+        let i64s = |l: &Self, x: &Expr| match l.ty(x) {
+            Some(t) if t == list => true,
+            Some(Ty::Agg(a)) => crate::short_list(a).is_some_and(|(el, _)| el == mimic_check::types::El::I64),
+            _ => false,
+        };
+        if i64s(self, e)
+            && let Some((op, args)) = self.prelude_change(e)
+        {
+            match op {
+                "push" if i64s(self, &args[0]) && self.ty(&args[1]) == Some(Ty::I64) => {
+                    let mut cs = self.appends(r, &args[0])?;
+                    cs.push(crate::Change::Push(self.expr(r, &args[1])?));
+                    return Some(cs);
+                }
+                "concat" if i64s(self, &args[0]) && i64s(self, &args[1]) => {
+                    let mut cs = self.appends(r, &args[0])?;
+                    cs.extend(self.appends(r, &args[1])?);
+                    return Some(cs);
+                }
+                _ => {}
+            }
+        }
+        self.change1(r, "concat", std::slice::from_ref(e)).map(|c| vec![c])
+    }
+
+    fn change1(&mut self, r: &mut Region, op: &str, rest: &[Expr]) -> Option<crate::Change> {
         if op == "concat"
             && let ExprKind::Prim { prim: Prim::Reshape, args } = &rest[0].kind
             && args.len() == 2
@@ -787,7 +985,8 @@ impl Lower<'_> {
         }
         let (uses, lazies) = self.reads(e)?;
         let moves = vec![false; uses.len()];
-        Some(self.emit(r, ty, Op::Embed { expr: e as *const Expr, uses, lazies, moves }, e.span))
+        let ctx = self.ctx;
+        Some(self.emit(r, ty, Op::Embed { expr: e as *const Expr, uses, lazies, moves, ctx }, e.span))
     }
 
     /// `put(xs, i, x)` or `push(xs, x)` (the prelude's) of a list of i64
@@ -961,6 +1160,18 @@ impl Lower<'_> {
     }
 
     fn lower(&mut self, r: &mut Region, e: &Expr) -> Option<Val> {
+        if let Some((t, tt)) = self.tail_tuple
+            && std::ptr::eq(t, e)
+            && self.ctx == 0
+        {
+            let ExprKind::Tuple(xs) = &e.kind else { return None };
+            let mut fields = Vec::new();
+            for x in xs {
+                fields.push(self.expr(r, x)?);
+            }
+            let moves = vec![false; fields.len()];
+            return Some(self.emit(r, Ty::Rec(tt), Op::Record { tid: usize::MAX, fields, moves }, e.span));
+        }
         let ty = self.ty(e)?;
         match &e.kind {
             ExprKind::Int(n) if ty == Ty::I64 => Some(self.emit(r, ty, Op::Int(*n), e.span)),
@@ -1103,7 +1314,7 @@ impl Lower<'_> {
                     {
                         let mut cs = Vec::new();
                         for (op, rest) in chain {
-                            cs.push(self.change(r, op, rest)?);
+                            cs.extend(self.change(r, op, rest)?);
                         }
                         changes.push((k as u32, cs));
                         continue;
@@ -1142,7 +1353,7 @@ impl Lower<'_> {
                         if let Some(chain) = chain {
                             let mut cs = Vec::new();
                             for (op, rest) in chain {
-                                cs.push(self.change(&mut g, op, rest)?);
+                                cs.extend(self.change(&mut g, op, rest)?);
                             }
                             ch.push((k as u32, cs));
                         }
@@ -1281,7 +1492,7 @@ impl Lower<'_> {
                     Some(d) => Some(self.lambda_region(d, var, ty)?),
                     None => None,
                 };
-                let step = self.lambda_region(step, var, ty)?;
+                let step = self.step_region(step, var, ty)?;
                 Some(self.emit(r, ty, Op::Loop { init, var, count, done, step, moved: false }, e.span))
             }
             // match on a number, a truth value or a value kept in registers:

@@ -62,6 +62,15 @@ nothing else holds it. No annotation: the language does not change.
 * **Reads before a change.** `let x = s.v[i]` then `{ s with v: put(s.v,
   j, x) }`: a borrowed read ends where its value is last used, so the
   change still finds the list held once (`diff`).
+* **A loop's state in an inlined step.** With a step's body lowered in
+  the loop (ir.md), the record is the loop's state, not a parameter taken
+  over: `field_takes` counts the state as owned by the step (its uses in
+  `done` see the next state), so a field read on its way back into the
+  record is still taken out. And a field read from a record of an
+  enclosing region, which outlives the region reading it, is borrowed
+  even where it is read inside an `if`'s branches: `f.fail` read in
+  `kmp`'s inlined search step took a reference of its own every step
+  (84% slower) until then.
 
 ## Order of work
 
