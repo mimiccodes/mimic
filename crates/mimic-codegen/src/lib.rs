@@ -382,6 +382,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         loop_lists: Vec::new(),
         take_var: None,
         take_fields: Vec::new(),
+        no_iota_join: false,
         took_var: false,
         move_at: Default::default(),
         fj: Default::default(),
@@ -841,6 +842,8 @@ struct Cg<'ctx, 'p> {
     /// tuple field reads (`s.1`, by expression id) that take the field out
     /// of a loop step's owned state (tuple_takes)
     take_fields: Vec<usize>,
+    /// compiling the parallel way of a join that has a fused one too
+    no_iota_join: bool,
     took_var: bool,
     /// The variable uses (expression ids) where a value moves (owned.rs).
     move_at: std::collections::HashSet<usize>,
@@ -2005,6 +2008,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_set_index" => void.fn_type(&[p, p, p], false),
             "mim_set_index_v" => ptr.fn_type(&[p, p, p], false),
             "mim_std_io_flush" => ptr.fn_type(&[], false),
+            "mim_thread_count" => self.ctx.i64_type().fn_type(&[], false),
             "mim_set_in_v" => ptr.fn_type(&[p, i64t, p, p], false),
             "mim_shrink_own" => ptr.fn_type(&[p, i64t, i32t], false),
             "mim_truthy" | "mim_as_i64" => self.ctx.i64_type().fn_type(&[p], false),
@@ -6715,15 +6719,61 @@ impl<'ctx> Cg<'ctx, '_> {
                     return self.as_ty(v, ty, "result of `join`");
                 }
                 // join(⍳ n ¨ (k => …text…), sep): the texts appended as they
-                // are made, no list of them (translit's input: 8 million)
-                if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
+                // are made, no list of them (translit's input: 8 million).
+                // With a pure function and several workers, the parallel map
+                // and a join after can be faster (aho's pieces: 0.21 s on all
+                // cores against 0.32 s in one loop): chosen when running
+                if !self.no_iota_join
+                    && let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
                     && decl.intrinsic
                     && decl.name == "join"
                     && self.p.mods[self.p.fns[fid].module].name == "prelude"
                     && args.len() == 2
-                    && let Some(v) = self.iota_map_join(&args[0], &args[1])?
+                    && self.iota_join_shape(&args[0], &args[1])
                 {
-                    return self.as_ty(v, ty, "result of `join`");
+                    let pure = matches!(&args[0].kind, ExprKind::Prim { args: ea, .. } if self.purity.operand_is_pure(self.p, self.cur_mod, self.cur_fid, &ea[1]));
+                    // (light work per element, as reading a list, is fastest
+                    // in the one loop on any number of cores, as translit's;
+                    // a call of the program's own functions may be heavy
+                    // enough to share out, as aho's pieces)
+                    let heavy = matches!(&args[0].kind, ExprKind::Prim { args: ea, .. } if {
+                        let mut calls = false;
+                        ea[1].walk(&mut |y| {
+                            if let ExprKind::Call { callee, .. } = &y.kind
+                                && let ExprKind::Path(cp) = &callee.kind
+                                && let Some(Resolved::Fn(g)) = self.p.lookup(self.cur_mod, cp)
+                                && matches!(self.p.fns[g].kind, FnKind::User(_))
+                            {
+                                calls = true;
+                            }
+                        });
+                        calls
+                    });
+                    let fun = self.cur_fn.unwrap();
+                    if !pure || !heavy {
+                        let v = self.iota_map_join(&args[0], &args[1])?.ok_or("internal compiler error: join shape")?;
+                        return self.as_ty(v, ty, "result of `join`");
+                    }
+                    let th = self.call_rt("mim_thread_count", &[])?.unwrap().into_int_value();
+                    let one = self.b.build_int_compare(IntPredicate::SLE, th, self.ctx.i64_type().const_int(1, false), "").s()?;
+                    let (seq_bb, par_bb, done_bb) = (self.ctx.append_basic_block(fun, "join_seq"), self.ctx.append_basic_block(fun, "join_par"), self.ctx.append_basic_block(fun, "join_done"));
+                    self.b.build_conditional_branch(one, seq_bb, par_bb).s()?;
+                    self.b.position_at_end(seq_bb);
+                    let v1 = self.iota_map_join(&args[0], &args[1])?.ok_or("internal compiler error: join shape")?;
+                    let v1 = self.boxed(self.as_ty(v1, ty, "result of `join`")?)?;
+                    let seq_end = self.b.get_insert_block().unwrap();
+                    self.b.build_unconditional_branch(done_bb).s()?;
+                    self.b.position_at_end(par_bb);
+                    self.no_iota_join = true;
+                    let v2 = self.expr(e);
+                    self.no_iota_join = false;
+                    let v2 = self.boxed(self.as_ty(v2?, ty, "result of `join`")?)?;
+                    let par_end = self.b.get_insert_block().unwrap();
+                    self.b.build_unconditional_branch(done_bb).s()?;
+                    self.b.position_at_end(done_bb);
+                    let phi = self.b.build_phi(self.ptr, "joined").s()?;
+                    phi.add_incoming(&[(&self.basic(v1), seq_end), (&self.basic(v2), par_end)]);
+                    return Ok(V::P(phi.as_basic_value().into_pointer_value(), true));
                 }
                 // char_of of a number: the runtime's with it as it is (a
                 // boxed number made and checked per character otherwise)
@@ -8230,6 +8280,20 @@ impl<'ctx> Cg<'ctx, '_> {
     /// `join(⍳ n ¨ (k => …), sep)` with a function from an integer to text:
     /// a loop over 0 … n-1, each text appended to the result as it is made
     /// and released, instead of a list of n texts joined after.
+    /// Whether `join(xs, sep)` has the shape iota_map_join compiles: ⍳ of an
+    /// integer mapped by a one-argument lambda from an integer to text.
+    fn iota_join_shape(&self, xs: &Expr, sep: &Expr) -> bool {
+        let text = Ty::Arr(El::Char, 0);
+        let ExprKind::Prim { prim: Prim::Each, args } = &xs.kind else { return false };
+        args.len() == 2
+            && self.cur_fn.is_some()
+            && self.ty_of(sep) == text
+            && self.ty_of(xs) == Ty::Arr(El::Str, 0)
+            && matches!(&args[0].kind, ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1 && self.ty_of(&ia[0]) == Ty::I64)
+            && matches!(&args[1].kind, ExprKind::Lambda { params, .. } if params.len() == 1)
+            && self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&args[1]))).is_some_and(|(pts, rt)| pts.first() == Some(&Ty::I64) && *rt == text)
+    }
+
     fn iota_map_join(&mut self, xs: &Expr, sep: &Expr) -> R<Option<V<'ctx>>> {
         let text = Ty::Arr(El::Char, 0);
         let ExprKind::Prim { prim: Prim::Each, args } = &xs.kind else { return Ok(None) };
