@@ -346,6 +346,28 @@ fn mut_copies(name: &str, body: &Block) -> Vec<usize> {
     out
 }
 
+/// Each `let (a, b, …) = name` anywhere in `body`: the id of its value and
+/// the names it binds.
+fn tuple_lets(name: &str, body: &Block) -> Vec<(usize, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut of = |b: &Block| {
+        for st in &b.stmts {
+            if let Stmt::LetTuple { names, value, .. } = st
+                && matches!(&value.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name)
+            {
+                out.push((id(value), names.clone()));
+            }
+        }
+    };
+    of(body);
+    body.walk(&mut |e| match &e.kind {
+        ExprKind::If { then, .. } => of(then),
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => of(b),
+        _ => {}
+    });
+    out
+}
+
 /// One argument of a tail call to the function itself.
 #[derive(Clone)]
 pub(crate) struct TailArg {
@@ -584,6 +606,9 @@ impl<'ctx> Cg<'ctx, '_> {
             if !out[i] && matches!(spec.params[i], Ty::Obj(_)) && self.flat(spec.params[i]).is_none() {
                 out[i] = self.record_taken(k, &prm.name, &d.body, &spec, stack);
             }
+            if !out[i] && matches!(spec.params[i], Ty::Tup(_)) && self.flat(spec.params[i]).is_none() {
+                out[i] = self.tuple_taken(k, &prm.name, &d.body, &spec, stack);
+            }
         }
         stack.pop();
         out
@@ -656,6 +681,21 @@ impl<'ctx> Cg<'ctx, '_> {
             // j + 1)`, stay borrowed: `bipartite` 1.2-1.5x otherwise)
             || (changes_a_list(body) && !result_uses(name, body).is_empty() && self_handed(k, pos, name, body, spec).into_iter().any(|v| order.last_id(v)))
             || (changes_a_list(body) && result_uses(name, body).into_iter().any(|v| order.last_id(v)))
+    }
+
+    /// Whether the tuple parameter `name` of `k` (one on the heap) ends, at
+    /// a last use, as the value of `let (a, b, …) = name` with a part that
+    /// is a list taken as above (`push(out, x)`), or handed to a function
+    /// that takes it (`s => step(s)`). Taken over, the tuple is released
+    /// right after its parts are read, so the list is held once and changes
+    /// in place: a loop's `(i, out)` state copied `out` every step before.
+    fn tuple_taken(&self, k: &Key, name: &str, body: &Block, spec: &Spec, stack: &mut Vec<Key>) -> bool {
+        let order = UseOrder::new(name, body);
+        if order.in_closure {
+            return false;
+        }
+        tuple_lets(name, body).into_iter().any(|(v, names)| order.last_id(v) && names.iter().any(|n| n != "_" && self.list_taken(k, n, body, spec, stack)))
+            || self.list_taken(k, name, body, spec, stack)
     }
 
     /// Whether the record parameter `name` of `k` ends, at a last use, as the
