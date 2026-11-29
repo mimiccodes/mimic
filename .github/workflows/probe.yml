@@ -9,6 +9,9 @@ on:
       benches:
         description: benchmarks (bench/ names)
         default: fib mandelbrot prefix_sum sum_of_squares
+      profile:
+        description: also profile these benchmarks with perf on Linux (bench/ names, one thread)
+        default: ''
 
 permissions:
   contents: read
@@ -74,6 +77,27 @@ jobs:
           python tools/speed-probe.py ${{ inputs.benches }} | tee -a "$GITHUB_STEP_SUMMARY"
           target/release/mimic cc -O2 tools/probe-faults.c -o faults$([ "$RUNNER_OS" = Windows ] && echo .exe)
           ./faults | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # where a benchmark's time goes on Linux: perf's flat profile (one
+      # thread), its symbols and the instructions of the hottest ones
+      - name: Profile (perf)
+        if: runner.os == 'Linux' && inputs.profile != ''
+        run: |
+          sudo apt-get install -y -qq linux-tools-common linux-tools-generic "linux-tools-$(uname -r)" >/dev/null 2>&1 || sudo apt-get install -y -qq linux-tools-common linux-tools-generic >/dev/null
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          export PATH="$PWD/.llvm/bin:$PATH"
+          perf=$(ls /usr/lib/linux-tools/*/perf | head -1)
+          for b in ${{ inputs.profile }}; do
+            exe=$(target/release/mimic build --emit-json bench/$b/main.mim | python -c 'import json,sys; print(json.load(sys.stdin)["artifacts"][0]["path"])')
+            echo "## $b" | tee -a "$GITHUB_STEP_SUMMARY"
+            MIMIC_THREADS=1 "$perf" stat -e task-clock,page-faults,cycles,instructions,cache-misses,branch-misses "$exe" > /dev/null 2> stat.txt; cat stat.txt
+            MIMIC_THREADS=1 "$perf" record -q -F 20000 -o perf.data "$exe" > /dev/null
+            "$perf" report -i perf.data --stdio --no-children --sort sym 2>/dev/null | grep -v '^#' | grep -v '^$' | head -40 | tee -a "$GITHUB_STEP_SUMMARY"
+            for sym in $("$perf" report -i perf.data --stdio --no-children --sort sym 2>/dev/null | grep -v '^#' | grep -v '^$' | head -4 | awk '{print $NF}'); do
+              echo "### $sym"
+              "$perf" annotate -i perf.data --stdio -s "$sym" 2>/dev/null | grep -v '^\s*0.00' | sort -rn | head -40 || true
+            done
+          done
 
       # chat_room for Windows on Arm, for the stress job below
       - name: Cross-build chat_room (aarch64-windows)
