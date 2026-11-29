@@ -266,6 +266,7 @@ static void prof_unregister(void);
 static void prof_start(const char *path);
 static void prof_dump(void);
 void mim_rt_init(int32_t argc, char **argv);
+void mim_big_pages(void *p, size_t n); /* (below: 2 MB pages for big blocks) */
 
 /* ==== thread pool ======================================================== */
 
@@ -1358,6 +1359,23 @@ void mim_step_exit(int32_t old) {
 }
 #endif
 
+/* A block of megabytes on Linux: backed by 2 MB pages where the system
+ * allows it (transparent huge pages, `madvise` mode): its first touch
+ * faults once per 2 MB instead of once per 4 KB, each fault zeroing a page
+ * (a program keeping lists of tens of megabytes spent as long in the
+ * kernel as in its own code). */
+void mim_big_pages(void *p, size_t n) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (n < ((size_t)4 << 20)) return;
+    uintptr_t lo = ((uintptr_t)p + ((2u << 20) - 1)) & ~(uintptr_t)((2u << 20) - 1);
+    uintptr_t hi = ((uintptr_t)p + n) & ~(uintptr_t)((2u << 20) - 1);
+    if (hi > lo) madvise((void *)lo, hi - lo, MADV_HUGEPAGE);
+#else
+    (void)p;
+    (void)n;
+#endif
+}
+
 static mim_val *alloc(int dtype, int rank, int64_t len) {
     size_t bytes = payload_bytes(dtype, len);
 #ifdef MIM_COUNT_RC
@@ -1374,6 +1392,7 @@ static mim_val *alloc(int dtype, int rank, int64_t len) {
     } else {
         v = (mim_val *)malloc(sizeof(mim_val) + bytes);
         if (!v) mim_panic("out of memory");
+        mim_big_pages(v, sizeof(mim_val) + bytes);
     }
     v->rc = 1;
     v->dtype = dtype;
