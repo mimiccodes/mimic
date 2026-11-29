@@ -95,7 +95,7 @@ jobs:
             "$perf" report -i perf.data --stdio --no-children --sort sym 2>/dev/null | grep -v '^#' | grep -v '^$' | head -40 | tee -a "$GITHUB_STEP_SUMMARY"
             for sym in $("$perf" report -i perf.data --stdio --no-children --sort sym 2>/dev/null | grep -v '^#' | grep -v '^$' | head -4 | awk '{print $NF}'); do
               echo "### $sym"
-              "$perf" annotate -i perf.data --stdio -s "$sym" 2>/dev/null | grep -v '^\s*0.00' | sort -rn | head -40
+              "$perf" annotate -i perf.data --stdio -s "$sym" 2>/dev/null | grep -v '^\s*0.00' | sort -rn | head -40 || true
             done
           done
 
