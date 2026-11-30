@@ -452,6 +452,7 @@ static mim_val *grow_owned(mim_val *xs, int64_t n) {
         if (c_old >= SIZE_CLASSES || xs->desc) {
             mim_val *r = (mim_val *)realloc(xs, sizeof(mim_val) + cap);
             if (!r) mim_panic("out of memory");
+            mim_big_pages(r, sizeof(mim_val) + cap);
             xs = r;
         } else {
             mim_val *r = (mim_val *)malloc(sizeof(mim_val) + cap);
