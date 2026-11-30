@@ -1282,6 +1282,11 @@ impl Walk<'_, '_> {
                             return map_ty(mk.join(*k), mv.join(*v));
                         }
                         ("remove", [m @ Ty::Map(_), _]) => return *m,
+                        // map_of(keys, values) of two lists of known types:
+                        // a map of those types (`{ m[k] with … }` then needs
+                        // no `let` with a type)
+                        ("map_of", a) if a.contains(&Ty::Never) => return Ty::Never,
+                        ("map_of", [Ty::Arr(ek, _), Ty::Arr(ev, _)]) if *ek != El::Dyn && *ev != El::Dyn => return map_ty(Ty::of_el(*ek), Ty::of_el(*ev)),
                         _ => {}
                     }
                 }

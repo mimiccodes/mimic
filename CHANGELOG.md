@@ -21,6 +21,7 @@ Every user-visible change, by version. The plan for the versions ahead is in [do
 
 ### Changed
 
+- **`map_of(keys, values)` of two typed lists is a typed map**: `[str: P]` from `map_of(["a" "b"], [P { … } P { … }])`, so a value read from it is typed (`{ m[k] with … }` works without `let s: P = …`, E0408 before), and lookups compile for the type.
 - **`sort_by(xs, key, descending: true)` keeps equal keys in their order**, as the ascending sort does (it reversed them: the descending order was the ascending one turned round).
 - **A function named where a number is meant is an error when checking** (E0401): `math::pi * r * r` (without `()`) passed `mimic check` and stopped the program when it ran; the error offers the fix `math::pi()` for a function of no arguments.
 - **A heap stepped by a loop stays in registers through its sift**: in a `settle` or `evolve` step over a record, a call of a function that calls itself last (`sift_down(s, k)`, `sift_up(s, k)`) is compiled as a loop over the step's record, its fields kept in the registers the step holds them in: a swap is two loads and two stores, where each one checked the record's count, then the list's count, kind and length. And a step that only reads the record in an `if`'s condition, or gives it back unchanged from a branch (`if v < 0 { s } else { … }`), keeps it in registers too. `paths` (Dijkstra and A* with a binary heap) 13% faster on one core.
