@@ -1207,6 +1207,10 @@ impl<'ctx> Cg<'ctx, '_> {
     fn ir_loop(&mut self, f: &Function, ty: Ty, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
         let x0 = self.as_ty(init, ty, "loop state")?;
+        let spares = !matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit);
+        if spares {
+            self.loop_spares(true)?;
+        }
         let count_flag = self.count_loop()?;
         let n = match count {
             Some(c) => {
@@ -1271,6 +1275,9 @@ impl<'ctx> Cg<'ctx, '_> {
             out.move_after(last).map_err(|_| "internal compiler error: loop exit")?;
         }
         self.b.position_at_end(out);
+        if spares {
+            self.loop_spares(false)?;
+        }
         Ok(cur)
     }
 
@@ -1285,6 +1292,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let V::P(x0, _) = self.boxed(init)? else { return Err("internal compiler error: a list loop's state not on the heap".into()) };
         let x0 = self.rt_list_fn("mim_own_i64", &[x0.into()])?;
         let (len0, room0) = self.reg_header(x0)?;
+        self.loop_spares(true)?;
         let count_flag = self.count_loop()?;
         let n = match count {
             Some(c) => {
@@ -1349,6 +1357,7 @@ impl<'ctx> Cg<'ctx, '_> {
             out.move_after(last).map_err(|_| "internal compiler error: loop exit")?;
         }
         self.b.position_at_end(out);
+        self.loop_spares(false)?;
         self.reg_sync(p, len)?;
         self.reg_lists.retain(|k, _| before.contains(k));
         Ok(V::P(p, true))
@@ -1420,6 +1429,7 @@ impl<'ctx> Cg<'ctx, '_> {
             });
         }
         start.extend(extra_start);
+        self.loop_spares(true)?;
         let count_flag = self.count_loop()?;
         let n = match count {
             Some(c) => {
@@ -1505,6 +1515,7 @@ impl<'ctx> Cg<'ctx, '_> {
             out.move_after(last).map_err(|_| "internal compiler error: loop exit")?;
         }
         self.b.position_at_end(out);
+        self.loop_spares(false)?;
         // (the numbers carried are the loop's alone)
         let last = RegRec { shell, tid, fields: cur[..own_n].to_vec() };
         // put back together (else given on in registers)

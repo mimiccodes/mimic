@@ -4047,6 +4047,10 @@ impl<'ctx> Cg<'ctx, '_> {
         let fun = self.cur_fn.unwrap();
         let pre = self.b.get_insert_block().unwrap();
         let head = self.ctx.append_basic_block(fun, "evolve");
+        let spares = !matches!(st, Ty::I64 | Ty::F64 | Ty::Bool);
+        if spares {
+            self.loop_spares(true)?;
+        }
         let count_flag = self.count_loop()?;
         let body_bb = self.ctx.append_basic_block(fun, "evolve_step");
         let done = self.ctx.append_basic_block(fun, "evolve_done");
@@ -4075,6 +4079,9 @@ impl<'ctx> Cg<'ctx, '_> {
         ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
         xp.add_incoming(&[(&self.basic(x0), pre), (&self.basic(next), latch)]);
         self.b.position_at_end(done);
+        if spares {
+            self.loop_spares(false)?;
+        }
         for v in capv {
             self.drop_tmp(v)?;
         }
@@ -4129,6 +4136,10 @@ impl<'ctx> Cg<'ctx, '_> {
         let fun = self.cur_fn.unwrap();
         let pre = self.b.get_insert_block().unwrap();
         let head = self.ctx.append_basic_block(fun, "settle");
+        let spares = !matches!(st, Ty::I64 | Ty::F64 | Ty::Bool);
+        if spares {
+            self.loop_spares(true)?;
+        }
         let count_flag = self.count_loop()?;
         let body_bb = self.ctx.append_basic_block(fun, "settle_step");
         let out_bb = self.ctx.append_basic_block(fun, "settle_done");
@@ -4157,6 +4168,9 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.build_unconditional_branch(head).s()?;
         xp.add_incoming(&[(&self.basic(x0), pre), (&self.basic(next), latch)]);
         self.b.position_at_end(out_bb);
+        if spares {
+            self.loop_spares(false)?;
+        }
         for v in sv.into_iter().chain(dv) {
             self.drop_tmp(v)?;
         }
@@ -8418,6 +8432,22 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// A step begins (given the loop's flag): what [`Self::count_step_end`]
     /// needs.
+    /// A loop over a state holding lists begins (`on`) or ends: big lists
+    /// freed in it are kept for the lists it makes next (mim_loop_open in
+    /// mimic_rt.c), so a step making its row from the last one reuses the
+    /// row the step before let go.
+    pub(crate) fn loop_spares(&mut self, on: bool) -> R<()> {
+        let name = if on { "mim_loop_open" } else { "mim_loop_close" };
+        let f = self.module.get_function(name).unwrap_or_else(|| {
+            let f = self.module.add_function(name, self.ctx.void_type().fn_type(&[], false), Some(Linkage::External));
+            let attr = |n: &str| self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(n), 0);
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nounwind"));
+            f
+        });
+        self.b.build_call(f, &[], "").s()?;
+        Ok(())
+    }
+
     pub(crate) fn count_step(&mut self, flag: Option<PointerValue<'ctx>>) -> R<Option<IntValue<'ctx>>> {
         let Some(slot) = flag else { return Ok(None) };
         let i32t = self.ctx.i32_type();
