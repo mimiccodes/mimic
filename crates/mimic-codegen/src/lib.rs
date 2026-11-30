@@ -2446,6 +2446,13 @@ impl<'ctx> Cg<'ctx, '_> {
         self.cur_mod = self.p.fns[k.0].module;
         self.cur_fid = Some(k.0);
         self.cur_spec = Some(spec.clone());
+        // where it falls back to dynamic types (`mimic why`, editors), once
+        // per function (its first specialisation compiled)
+        if matches!(kind, Kind::Plain | Kind::Seq | Kind::Native | Kind::NativeSeq) {
+            for (span, why) in types::dynamic_origins(self.p, k.0, &spec) {
+                self.note(span, "dynamic", why);
+            }
+        }
         self.cur_ret = spec.ret;
         self.ret_what = format!("return value of `{path}`");
         self.native_frame = false;

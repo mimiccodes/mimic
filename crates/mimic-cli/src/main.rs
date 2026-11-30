@@ -1017,6 +1017,7 @@ fn why_cmd(name: Option<String>, input: Option<PathBuf>, json: bool) -> Result<E
         "waits" => "⏸",
         "fused" => "⇶",
         "simd" => "≋",
+        "dynamic" => "?",
         _ => "·",
     };
     let mut last = String::new();

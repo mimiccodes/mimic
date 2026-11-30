@@ -1,0 +1,11 @@
+module main
+
+// sort_by keeps equal keys in their order, ascending and descending
+fn main() {
+    let words = ["bb" "a" "cc" "d" "ee" "f" "gg"]
+    print(sort_by(words, w => ≢ w))
+    print(sort_by(words, w => ≢ w, descending: true))
+    let pairs = [(3, "x") (1, "y") (3, "z") (2, "w") (1, "v")]
+    print(sort_by(pairs, p => p.0, descending: true) ¨ (p => p.1))
+    print(sort_by(pairs, p => p.0) ¨ (p => p.1))
+}
