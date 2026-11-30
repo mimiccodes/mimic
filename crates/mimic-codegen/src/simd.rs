@@ -551,8 +551,10 @@ impl<'ctx> Cg<'ctx, '_> {
                     if d == 0 || d == -1 {
                         return None;
                     }
-                    // a power of two: shifts
-                    if !guarded && d > 0 && d & (d - 1) == 0 {
+                    // a number written in the program: as integers (a
+                    // multiply by its inverse, or shifts); f64 only for a
+                    // captured divisor, a real division in every lane
+                    if !guarded {
                         return self.floor_div_int(op, x, y);
                     }
                     return self.floor_div_f64(op, x, y);
