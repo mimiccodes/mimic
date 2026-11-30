@@ -291,7 +291,13 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.val_of(bv, lt, true)
                 }
                 Op::Bin(op, a, b) => {
-                    let r = self.scalar_binary(*op, get(vals, *a)?, get(vals, *b)?)?;
+                    // `div`, `%`: a dividend not negative and a positive
+                    // divisor, known by their ranges: a plain division
+                    let known = match (op, self.ir_ranges.get(&a.0), self.ir_ranges.get(&b.0)) {
+                        (mimic_syntax::ast::BinOp::IntDiv | mimic_syntax::ast::BinOp::Mod, Some(x), Some(y)) if x.0 >= 0 && y.0 > 0 => Some(self.ctx.bool_type().const_int(1, false)),
+                        _ => None,
+                    };
+                    let r = self.scalar_binary_known(*op, get(vals, *a)?, get(vals, *b)?, known)?;
                     self.as_ty(r, ty, "operator result")?
                 }
                 Op::Un(op, a) => {

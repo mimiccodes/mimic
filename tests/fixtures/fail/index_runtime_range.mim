@@ -1,0 +1,10 @@
+// expect-panic: index 12 out of bounds for length 12
+module main
+// the index's range, computed from the sizes before the kernel (0 … 12),
+// passes the list's end: the exact check stops it at the one index that does
+fn shifted(src: [i64], w: i64, h: i64) -> [i64] {
+    ⍳ (w * h) ¨ (i => src[i % w + i div w * w + 1])
+}
+fn main() {
+    print(shifted(⍳ 12, 4, 3) ▷ +/)
+}

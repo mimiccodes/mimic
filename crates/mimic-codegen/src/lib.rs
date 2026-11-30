@@ -374,6 +374,10 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         ge: Vec::new(),
         kinded: Vec::new(),
         pending_below: None,
+        pending_iota: None,
+        iota_param: None,
+        rt_caps: Vec::new(),
+        defs: std::collections::HashMap::new(),
         reg_recs: std::collections::HashMap::new(),
         lazy_deep: None,
         cur_kind: Kind::Plain,
@@ -824,6 +828,14 @@ struct Cg<'ctx, 'p> {
     /// `⍳ (≢ xs) ¨ (c => …)`: `xs`, for the lambda compiled next, and
     /// whether its kind was checked before the kernel
     pending_below: Option<(String, bool)>,
+    /// `⍳ n ¨ (c => …)`: `n`, for the lambda compiled next
+    pending_iota: Option<Expr>,
+    /// in a kernel's lambda: its index and the `n` of its `⍳`, and its
+    /// captures (the same at every step), for runtime ranges (range.rs)
+    iota_param: Option<(PointerValue<'ctx>, Expr)>,
+    rt_caps: Vec<PointerValue<'ctx>>,
+    /// the expressions of `let`s of numbers (not `mut`), by slot
+    defs: std::collections::HashMap<PointerValue<'ctx>, Expr>,
     /// IR values of records a loop keeps as loop variables, field by field
     /// (see mimic_ir::record_in_registers)
     reg_recs: std::collections::HashMap<u32, ir::RegRec<'ctx>>,
@@ -2228,7 +2240,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // (not one the function consumes: it may be gone before the end)
         let consumed = self.consumed(k);
         for (i, t) in s.params.iter().enumerate() {
-            if matches!(t, Ty::Arr(El::F64 | El::I64 | El::Bool, 0) | Ty::Obj(_)) && self.flat(*t).is_none() && !consumed.get(i).copied().unwrap_or(false) {
+            if matches!(t, Ty::Arr(El::F64 | El::I64 | El::Bool | El::U8 | El::I32 | El::F32, 0) | Ty::Obj(_)) && self.flat(*t).is_none() && !consumed.get(i).copied().unwrap_or(false) {
                 let attr = |name: &str, v: u64| self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(name), v);
                 f.add_attribute(inkwell::attributes::AttributeLoc::Param(i as u32), attr("nonnull", 0));
                 f.add_attribute(inkwell::attributes::AttributeLoc::Param(i as u32), attr("dereferenceable", self.live_bytes(*t)));
@@ -3492,6 +3504,9 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.b.build_store(slot, self.basic(v)).s()?;
                 self.dbg_var(name, slot, t, span.line, None);
                 let range = if !*mutable && t == Ty::I64 { self.range_of(value) } else { None };
+                if !*mutable && t == Ty::I64 && range.is_none() {
+                    self.defs.insert(slot, value.clone());
+                }
                 let owned = matches!(v, V::P(..));
                 let moves = std::mem::take(&mut self.let_moves);
                 self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot, ty: t, owned, mutable: *mutable, moves, range });
@@ -3882,7 +3897,9 @@ impl<'ctx> Cg<'ctx, '_> {
         let mut ranges: Vec<Option<range::Range>> = vec![None; params.len()];
         ranges.extend(caps.iter().map(|(n, _)| self.lookup(n).and_then(|l| l.range)));
         let below_of = self.pending_below.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64)).and_then(|(l, kinded)| caps.iter().position(|(n, _)| *n == l).map(|k| (params.len() + k, kinded)));
+        let iota = self.pending_iota.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64));
         let facts = (std::mem::take(&mut self.below), std::mem::take(&mut self.ge), std::mem::take(&mut self.kinded));
+        let rt_facts = (self.iota_param.take(), std::mem::take(&mut self.rt_caps));
         let r = self.in_new_fn(f, |cg| {
             cg.cur_ret = rt;
             cg.ret_what = "lambda result".into();
@@ -3910,6 +3927,15 @@ impl<'ctx> Cg<'ctx, '_> {
                     cg.kinded.push(locals[k].slot);
                 }
             }
+            // a captured list lives through the kernel: its header may be
+            // read early, and its checks leave the loop
+            for (i, pt) in all.iter().enumerate().skip(params.len()) {
+                cg.assume_params_live(f.get_nth_param(i as u32).unwrap(), *pt)?;
+            }
+            if !own_first {
+                cg.rt_caps = locals[params.len()..].iter().map(|l| l.slot).collect();
+                cg.iota_param = iota.map(|n| (locals[0].slot, n));
+            }
             cg.scopes = vec![locals];
             let v = cg.expr(body)?;
             if !cg.terminated() {
@@ -3918,6 +3944,7 @@ impl<'ctx> Cg<'ctx, '_> {
             Ok(())
         });
         (self.below, self.ge, self.kinded) = facts;
+        (self.iota_param, self.rt_caps) = rt_facts;
         r?;
         Ok((f, pts, rt))
     }
@@ -5405,6 +5432,14 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn scalar_binary(&self, op: BinOp, a: V<'ctx>, b: V<'ctx>) -> R<V<'ctx>> {
+        self.scalar_binary_known(op, a, b, None)
+    }
+
+    /// `known`, for `div` and `%`: a truth value that, when true, says the
+    /// dividend is not negative and the divisor positive (range.rs): a
+    /// constant (no test, no check for zero) or one the same at every step
+    /// of a loop (made once, before it, instead of a test at each step).
+    pub(crate) fn scalar_binary_known(&self, op: BinOp, a: V<'ctx>, b: V<'ctx>, known: Option<IntValue<'ctx>>) -> R<V<'ctx>> {
         use BinOp::*;
         let (a, b) = (self.widen(a)?, self.widen(b)?);
         let bld = &self.b;
@@ -5468,8 +5503,15 @@ impl<'ctx> Cg<'ctx, '_> {
             Add => Ok(V::I(bld.build_int_add(x, y, "").s()?)),
             Sub => Ok(V::I(bld.build_int_sub(x, y, "").s()?)),
             Mul => Ok(V::I(bld.build_int_mul(x, y, "").s()?)),
+            IntDiv | Mod if known.and_then(|k| k.get_zero_extended_constant()) == Some(1) => {
+                Ok(V::I(if op == IntDiv { bld.build_int_unsigned_div(x, y, "").s()? } else { bld.build_int_unsigned_rem(x, y, "").s()? }))
+            }
             IntDiv | Mod => {
-                let z = bld.build_int_compare(IntPredicate::EQ, y, zero, "").s()?;
+                let mut z = bld.build_int_compare(IntPredicate::EQ, y, zero, "").s()?;
+                if let Some(k) = known {
+                    let not_k = bld.build_not(k, "").s()?;
+                    z = bld.build_and(z, not_k, "").s()?;
+                }
                 self.panic_if(z, if op == IntDiv { "integer division by zero" } else { "integer modulo by zero" })?;
                 // x >= 0 and y > 0 (indices, sizes: nearly always): floored
                 // and truncated division agree, and an unsigned divide needs
@@ -5478,9 +5520,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 // for every element); else it is one well-predicted branch.
                 let bld = &self.b;
                 let f = self.cur_fn.unwrap();
-                let xp = bld.build_int_compare(IntPredicate::SGE, x, zero, "").s()?;
-                let yp = bld.build_int_compare(IntPredicate::SGT, y, zero, "").s()?;
-                let pos = bld.build_and(xp, yp, "").s()?;
+                let pos = match known {
+                    Some(k) => k,
+                    None => {
+                        let xp = bld.build_int_compare(IntPredicate::SGE, x, zero, "").s()?;
+                        let yp = bld.build_int_compare(IntPredicate::SGT, y, zero, "").s()?;
+                        bld.build_and(xp, yp, "").s()?
+                    }
+                };
                 let (fast, slow, done) = (self.ctx.append_basic_block(f, "div_pos"), self.ctx.append_basic_block(f, "div_floor"), self.ctx.append_basic_block(f, "div_done"));
                 bld.build_conditional_branch(pos, fast, slow).s()?;
                 bld.position_at_end(fast);
@@ -5957,7 +6004,7 @@ impl<'ctx> Cg<'ctx, '_> {
             Ok(())
         };
         match t {
-            Ty::Arr(El::F64 | El::I64 | El::Bool, 0) => assume(p, self.live_bytes(t))?,
+            Ty::Arr(El::F64 | El::I64 | El::Bool | El::U8 | El::I32 | El::F32, 0) => assume(p, self.live_bytes(t))?,
             Ty::Obj(_) if self.flat(t).is_some() => {}
             Ty::Obj(id) => {
                 assume(p, self.live_bytes(t))?;
@@ -5966,7 +6013,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let fields = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "fields").s()? };
                 for (i, (_, ft, _)) in fs.iter().enumerate() {
                     let fty = types::ann_in(self.p, td.module, ft).unwrap_or(Ty::Dyn);
-                    if !matches!(fty, Ty::Arr(El::F64 | El::I64 | El::Bool, 0)) {
+                    if !matches!(fty, Ty::Arr(El::F64 | El::I64 | El::Bool | El::U8 | El::I32 | El::F32, 0)) {
                         continue;
                     }
                     let fp = unsafe { self.b.build_in_bounds_gep(self.ptr, fields, &[i64t.const_int(i as u64, false)], "").s()? };
@@ -5999,7 +6046,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// tell LLVM its header can be read anywhere, so checks on it may leave
     /// loops.
     fn assume_live(&self, load: BasicValueEnum<'ctx>, t: Ty) -> R<()> {
-        if !matches!(t, Ty::Arr(El::F64 | El::I64 | El::Bool, 0) | Ty::Obj(_)) {
+        if !matches!(t, Ty::Arr(El::F64 | El::I64 | El::Bool | El::U8 | El::I32 | El::F32, 0) | Ty::Obj(_)) {
             return Ok(());
         }
         let i = inkwell::values::BasicValue::as_instruction_value(&load).ok_or("not an instruction")?;
@@ -6379,7 +6426,7 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(())
     }
 
-    fn index_fast(&mut self, arr: V<'ctx>, i: IntValue<'ctx>, bound: range::Bound, el: El, ty: Ty) -> R<V<'ctx>> {
+    fn index_fast(&mut self, arr: V<'ctx>, i: IntValue<'ctx>, bound: range::Bound<'ctx>, el: El, ty: Ty) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
         let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
@@ -6432,25 +6479,55 @@ impl<'ctx> Cg<'ctx, '_> {
             // the index's range known (range.rs): checked by its largest
             // value, the same at every step of a loop, so made once before
             // it; the exact check only when that fails
-            range::Bound::Max(h) => {
-                let ok_h = self.b.build_int_compare(IntPredicate::ULT, i64t.const_int(h as u64, false), len, "").s()?;
+            range::Bound::Max(_) | range::Bound::Rt(_) => {
+                let ok_h = match bound {
+                    range::Bound::Max(h) => self.b.build_int_compare(IntPredicate::ULT, i64t.const_int(h as u64, false), len, "").s()?,
+                    range::Bound::Rt(r) => {
+                        // both ends in 0 … len - 1 (unsigned: a negative
+                        // end is too large)
+                        let lo = self.b.build_int_compare(IntPredicate::ULT, r.lo, len, "").s()?;
+                        let hi = self.b.build_int_compare(IntPredicate::ULT, r.hi, len, "").s()?;
+                        let both = self.b.build_and(lo, hi, "").s()?;
+                        self.b.build_and(both, r.ok, "").s()?
+                    }
+                    _ => unreachable!(),
+                };
                 let go_h = self.b.build_and(ok_k, ok_h, "").s()?;
                 let go_h = likely(self, go_h)?;
                 let exact = self.ctx.append_basic_block(f, "idx_exact");
                 self.b.build_conditional_branch(go_h, fast, exact).s()?;
                 self.b.position_at_end(exact);
-                // a volatile read keeps the two checks apart: merged into
-                // `h < len or i < len`, the first is dropped (it implies the
-                // second) and the exact check is back in the loop
-                let gate = self.module.get_global("mim.index.gate").unwrap_or_else(|| {
-                    let g = self.module.add_global(self.ctx.i8_type(), None, "mim.index.gate");
-                    g.set_linkage(Linkage::Private);
-                    g.set_initializer(&self.ctx.i8_type().const_zero());
-                    g
-                });
-                let v = self.b.build_load(self.ctx.i8_type(), gate.as_pointer_value(), "").s()?;
-                use inkwell::values::AnyValue;
-                v.as_any_value_enum().into_int_value().as_instruction().unwrap().set_volatile(true).s()?;
+                // the index passed through an empty piece of assembly keeps
+                // the two checks apart: merged into `h < len or i < len`,
+                // the first is dropped (it implies the second) and the exact
+                // check is back in the loop. (Not a volatile read: that is a
+                // write to LLVM, and keeps the list's header loads in the
+                // loop; it stays for targets other than x86-64 and arm64.)
+                let triple = self.module.get_triple();
+                let arch = triple.as_str().to_string_lossy();
+                let go = if arch.starts_with("x86_64") || arch.starts_with("aarch64") || arch.starts_with("arm64") {
+                    let fty = i64t.fn_type(&[i64t.into()], false);
+                    let asm = self.ctx.create_inline_asm(fty, String::new(), "=r,0".into(), false, false, None, false);
+                    let call = self.b.build_indirect_call(fty, asm, &[i.into()], "").s()?;
+                    // it reads and writes no memory (memory(none))
+                    for (name, v) in [("memory", 0), ("nounwind", 0), ("willreturn", 0)] {
+                        call.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(name), v));
+                    }
+                    let i2 = call.try_as_basic_value().basic().unwrap().into_int_value();
+                    let ok_i = self.b.build_int_compare(IntPredicate::ULT, i2, len, "").s()?;
+                    self.b.build_and(ok_k, ok_i, "").s()?
+                } else {
+                    let gate = self.module.get_global("mim.index.gate").unwrap_or_else(|| {
+                        let g = self.module.add_global(self.ctx.i8_type(), None, "mim.index.gate");
+                        g.set_linkage(Linkage::Private);
+                        g.set_initializer(&self.ctx.i8_type().const_zero());
+                        g
+                    });
+                    let v = self.b.build_load(self.ctx.i8_type(), gate.as_pointer_value(), "").s()?;
+                    use inkwell::values::AnyValue;
+                    v.as_any_value_enum().into_int_value().as_instruction().unwrap().set_volatile(true).s()?;
+                    go
+                };
                 self.b.build_conditional_branch(go, fast, bad).s()?;
             }
             range::Bound::Unknown => {
@@ -7287,7 +7364,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let b = self.boxed(b)?;
                 let i = self.expr(index)?;
                 let i = self.to_i64(i)?;
-                let bound = self.bound_of(base, index);
+                let bound = self.bound_of(base, index)?;
                 let r = self.index_fast(b, i, bound, fuse::index_el(self.ty_of(base)).unwrap(), ty)?;
                 self.drop_tmp(b)?;
                 Ok(r)
@@ -7495,7 +7572,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     return self.narrow_binary(*op, a, ta, b, tb, ty);
                 }
                 if Self::is_unboxed(&a) && Self::is_unboxed(&b) && ty.is_unboxed() {
-                    return self.scalar_binary(*op, a, b);
+                    let known = if matches!(op, BinOp::IntDiv | BinOp::Mod) && ta == Ty::I64 && tb == Ty::I64 { self.div_known(lhs, rhs)? } else { None };
+                    return self.scalar_binary_known(*op, a, b, known);
                 }
                 let a = self.boxed(a)?;
                 let b = self.boxed(b)?;
