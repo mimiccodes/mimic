@@ -375,6 +375,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         kinded: Vec::new(),
         pending_below: None,
         pending_iota: None,
+        hdr_pre: HashMap::new(),
+        hdr_use: None,
+        rt_skip: false,
         iota_param: None,
         rt_caps: Vec::new(),
         defs: std::collections::HashMap::new(),
@@ -830,6 +833,14 @@ struct Cg<'ctx, 'p> {
     pending_below: Option<(String, bool)>,
     /// `⍳ n ¨ (c => …)`: `n`, for the lambda compiled next
     pending_iota: Option<Expr>,
+    /// a captured list's kind and length, read once where its lambda
+    /// starts (keyed by its slot): read there, before anything that may
+    /// leave the loop, the reads leave the loop the lambda runs in
+    hdr_pre: HashMap<PointerValue<'ctx>, (IntValue<'ctx>, IntValue<'ctx>)>,
+    /// those of the list the next `index_fast` reads
+    hdr_use: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
+    /// the next lambda's loop has a few steps: no runtime ranges in it
+    rt_skip: bool,
     /// in a kernel's lambda: its index and the `n` of its `⍳`, and its
     /// captures (the same at every step), for runtime ranges (range.rs)
     iota_param: Option<(PointerValue<'ctx>, Expr)>,
@@ -2134,7 +2145,9 @@ impl<'ctx> Cg<'ctx, '_> {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nounwind"));
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("willreturn"));
         }
-        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_vec_len") {
+        // (a failure never returns: it reports and exits, or parks when
+        // another thread already reports, so the values stay readable)
+        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_byte_fail" | "mim_panic" | "mim_vec_len") {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nofree"));
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nosync"));
         }
@@ -3898,8 +3911,9 @@ impl<'ctx> Cg<'ctx, '_> {
         ranges.extend(caps.iter().map(|(n, _)| self.lookup(n).and_then(|l| l.range)));
         let below_of = self.pending_below.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64)).and_then(|(l, kinded)| caps.iter().position(|(n, _)| *n == l).map(|k| (params.len() + k, kinded)));
         let iota = self.pending_iota.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64));
+        let rt_skip = std::mem::take(&mut self.rt_skip);
         let facts = (std::mem::take(&mut self.below), std::mem::take(&mut self.ge), std::mem::take(&mut self.kinded));
-        let rt_facts = (self.iota_param.take(), std::mem::take(&mut self.rt_caps));
+        let rt_facts = (self.iota_param.take(), std::mem::take(&mut self.rt_caps), std::mem::take(&mut self.hdr_pre));
         let r = self.in_new_fn(f, |cg| {
             cg.cur_ret = rt;
             cg.ret_what = "lambda result".into();
@@ -3946,8 +3960,19 @@ impl<'ctx> Cg<'ctx, '_> {
             // read early, and its checks leave the loop
             for (i, pt) in all.iter().enumerate().skip(params.len()) {
                 cg.assume_params_live(f.get_nth_param(i as u32).unwrap(), *pt)?;
+                let p = f.get_nth_param(i as u32).unwrap();
+                if fuse::index_el(*pt).is_some() && p.is_pointer_value() {
+                    let (i64t, p) = (cg.ctx.i64_type(), p.into_pointer_value());
+                    let kp = cg.b.build_struct_gep(cg.val_ty(), p, 1, "").s()?;
+                    let kind = cg.b.build_load(i64t, kp, "kind").s()?;
+                    cg.tbaa(kind, "header")?;
+                    let lp = cg.b.build_struct_gep(cg.val_ty(), p, 3, "").s()?;
+                    let len = cg.b.build_load(i64t, lp, "len").s()?;
+                    cg.tbaa(len, "header")?;
+                    cg.hdr_pre.insert(locals[i].slot, (kind.into_int_value(), len.into_int_value()));
+                }
             }
-            if !own_first {
+            if !own_first && !rt_skip {
                 cg.rt_caps = locals[params.len()..].iter().map(|l| l.slot).collect();
                 cg.iota_param = iota.map(|n| (locals[0].slot, n));
             }
@@ -3959,7 +3984,7 @@ impl<'ctx> Cg<'ctx, '_> {
             Ok(())
         });
         (self.below, self.ge, self.kinded) = facts;
-        (self.iota_param, self.rt_caps) = rt_facts;
+        (self.iota_param, self.rt_caps, self.hdr_pre) = rt_facts;
         r?;
         Ok((f, pts, rt))
     }
@@ -6470,11 +6495,15 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         // dtype and rank sit side by side: one 64-bit load and compare checks
         // both (little-endian: dtype in the low half)
-        let kind_p = self.b.build_struct_gep(hdr, p, 1, "").s()?;
-        let kind = self.b.build_load(i64t, kind_p, "").s()?;
-        self.tbaa(kind, "header")?;
-        let kind = kind.into_int_value();
-        let len = field(self, 3, i64t.into())?.into_int_value();
+        let (kind, len) = match self.hdr_use.take() {
+            Some(kl) => kl,
+            None => {
+                let kind_p = self.b.build_struct_gep(hdr, p, 1, "").s()?;
+                let kind = self.b.build_load(i64t, kind_p, "").s()?;
+                self.tbaa(kind, "header")?;
+                (kind.into_int_value(), field(self, 3, i64t.into())?.into_int_value())
+            }
+        };
         // a value's elements always follow its header (alloc in mimic_rt.c)
         let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
         let want = self.kind_want(el);
@@ -6536,8 +6565,10 @@ impl<'ctx> Cg<'ctx, '_> {
                     let fty = i64t.fn_type(&[i64t.into()], false);
                     let asm = self.ctx.create_inline_asm(fty, String::new(), "=r,0".into(), false, false, None, false);
                     let call = self.b.build_indirect_call(fty, asm, &[i.into()], "").s()?;
-                    // it reads and writes no memory (memory(none))
-                    for (name, v) in [("memory", 0), ("nounwind", 0), ("willreturn", 0)] {
+                    // it reads and writes no memory (memory(none)), and frees
+                    // none: the kernel around it stays `nofree`, so headers
+                    // read in its loop may be read once before it
+                    for (name, v) in [("memory", 0), ("nounwind", 0), ("willreturn", 0), ("nofree", 0), ("nosync", 0)] {
                         call.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(name), v));
                     }
                     let i2 = call.try_as_basic_value().basic().unwrap().into_int_value();
@@ -7392,7 +7423,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 let i = self.expr(index)?;
                 let i = self.to_i64(i)?;
                 let bound = self.bound_of(base, index)?;
-                let r = self.index_fast(b, i, bound, fuse::index_el(self.ty_of(base)).unwrap(), ty)?;
+                self.hdr_use = match &base.kind {
+                    ExprKind::Path(p) if p.len() == 1 && lent.is_none() => self.lookup(&p[0]).and_then(|l| self.hdr_pre.get(&l.slot).copied()),
+                    _ => None,
+                };
+                let r = self.index_fast(b, i, bound, fuse::index_el(self.ty_of(base)).unwrap(), ty);
+                self.hdr_use = None;
+                let r = r?;
                 self.drop_tmp(b)?;
                 Ok(r)
             }

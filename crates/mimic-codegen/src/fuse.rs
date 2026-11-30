@@ -382,6 +382,10 @@ impl<'ctx> Cg<'ctx, '_> {
                         // `⍳ n ¨ (c => …)`: `c` is in 0 … n - 1, `n` (its
                         // variables not `mut`) recomputed in the lambda
                         // from its captures, for runtime ranges (range.rs)
+                        // a few steps (`⍳ 5`) unroll, their checks folded:
+                        // a check made once would only double the code
+                        self.rt_skip = matches!(&args[0].kind, ExprKind::Prim { prim: Prim::Iota, args: ia }
+                            if ia.len() == 1 && self.range_of(&ia[0]).is_some_and(|(_, hi)| hi <= 16));
                         self.pending_iota = match &args[0].kind {
                             ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1 && self.ty_of(&ia[0]) == Ty::I64 => {
                                 let mut fixed = true;
@@ -412,6 +416,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         }
                         let made = self.lambda_fn_with(&args[1], &caps);
                         self.pending_iota = None;
+                        self.rt_skip = false;
                         let (f, pts, rt) = made?;
                         let msl = self.gpu_wanted().then(|| self.msl_lambda(&args[1], &caps)).flatten().map(std::rc::Rc::new);
                         // (the captures it divides by: as slots)
