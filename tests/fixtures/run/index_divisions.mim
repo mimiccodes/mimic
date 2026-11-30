@@ -1,0 +1,36 @@
+module main
+
+// `i % w` and `i div w` over a map's index, `w` a variable: kept as
+// counters stepped with the index (no division per element) where `w` is
+// positive, divided as written otherwise (floored, as always)
+
+// (each reads a list too, as an image's pixels are: no vector version of
+// the function is made, so the counters are used)
+fn grid(w: i64, n: i64) -> i64 {
+    let k = [1 2 3 4 5]
+    ⍳ n ¨ (i => i % w * 1000 + i div w + k[i % 5]) ▷ +/
+}
+
+fn both(w: i64, h: i64) -> [i64] {
+    let k = [3 1 4 1 5 9 2 6]
+    ⍳ (w * h) ¨ (p => (p div w) * 7 + p % w * 3 + p % w * (p div w) % 13 + k[p % 8])
+}
+
+fn shifted(w: i64, n: i64) -> i64 {
+    let k = [2 7 1 8]
+    ⍳ n ¨ (i => (i + 1) % w + i % w + i div w + k[i % 4]) ▷ +/
+}
+
+fn main() {
+    print(grid(7, 100))
+    print(grid(1, 50))
+    print(grid(-3, 20))
+    print(grid(1000003, 10))
+    let b = both(1920, 1080)
+    print(≢ b)
+    print(b ▷ +/)
+    print(b[1920 * 540 + 17])
+    print(both(5, 4))
+    print(shifted(9, 3000000))
+    print(⍳ 4 ¨ (k => grid(k + 2, 30)))
+}
