@@ -1,0 +1,87 @@
+module main
+
+// A step that calls functions calling themselves last (a heap's sift):
+// each is compiled as a loop over the step's record, its other parameters
+// carried along, the record's fields kept in registers throughout.
+
+type H = { heap: [i64], size: i64, out: [i64], sum: i64, done: bool }
+
+fn sift_down(s: H, k: i64) -> H {
+    let l = 2 * k + 1
+    let r = l + 1
+    let m0 = if l < s.size and s.heap[l] < s.heap[k] { l } else { k }
+    let m = if r < s.size and s.heap[r] < s.heap[m0] { r } else { m0 }
+    if m == k { s } else {
+        let hk = s.heap[k]
+        let hm = s.heap[m]
+        sift_down({ s with heap: put(put(s.heap, k, hm), m, hk) }, m)
+    }
+}
+
+fn sift_up(s: H, k: i64) -> H {
+    if k == 0 { s } else {
+        let p = (k - 1) div 2
+        let hk = s.heap[k]
+        let hp = s.heap[p]
+        if hk < hp { sift_up({ s with heap: put(put(s.heap, k, hp), p, hk) }, p) } else { s }
+    }
+}
+
+fn add(s: H, key: i64) -> H {
+    let k = s.size
+    if k < ≢ s.heap { sift_up({ s with heap: put(s.heap, k, key), size: k + 1 }, k) }
+    else { sift_up({ s with heap: push(s.heap, key), size: k + 1 }, k) }
+}
+
+// the base case changes the record too, and the parameters are of
+// three kinds; the call that changes nothing hands the record on as it is
+fn drain(s: H, n: i64, scale: f64, odd: bool) -> H {
+    if n == 0 { { s with sum: s.sum + math::to_int(scale) } }
+    else if odd and n % 2 == 1 { drain(s, n - 1, scale * 2.0, odd) }
+    else { drain({ s with sum: s.sum + n }, n - 1, scale, not odd) }
+}
+
+// pop the smallest, push two keys made from it while they are small
+fn step(s: H) -> H {
+    let top = s.heap[0]
+    let last = s.heap[s.size - 1]
+    let t = sift_down({ s with heap: put(s.heap, 0, last), size: s.size - 1, out: push(s.out, top) }, 0)
+    let t2 = if top < 300 { add(add(t, top * 2 + 1), top * 3 + 2) } else { t }
+    let t3 = drain(t2, top % 5, 1.5, top % 2 == 0)
+    { t3 with done: t3.size == 0 or ≢ t3.out >= 400 }
+}
+
+// the same over a record with text in it: not kept in registers, the
+// calls left as they are
+type T = { name: str, heap: [i64], size: i64 }
+
+fn tsift(s: T, k: i64) -> T {
+    let l = 2 * k + 1
+    let m = if l < s.size and s.heap[l] < s.heap[k] { l } else { k }
+    if m == k { s } else {
+        let hk = s.heap[k]
+        let hm = s.heap[m]
+        tsift({ s with heap: put(put(s.heap, k, hm), m, hk) }, m)
+    }
+}
+
+fn run(s0: H) -> H {
+    s0 ▷ settle(s => step(s), s => s.done)
+}
+
+fn trun(t: T) -> T {
+    t ▷ evolve(3, s => tsift({ s with heap: put(s.heap, 0, s.heap[s.size - 1]), size: s.size - 1 }, 0))
+}
+
+fn main() {
+    let start = H { heap: [5 1 9 3 7], size: 5, out: ⍬, sum: 0, done: false }
+    let end = run(sift_down(sift_down(start, 1), 0))
+    print(≢ end.out)
+    print(end.out ↑ 12)
+    print(end.out ▷ +/)
+    print(end.sum)
+    print(end.size)
+    let t = T { name: "t", heap: [9 8 7 6 5 4 3 2 1], size: 9 }
+    let tend = trun(t)
+    print("{tend.name} {tend.size} {tend.heap ↑ tend.size}")
+}

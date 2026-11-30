@@ -667,7 +667,9 @@ pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &R
                 Op::If { cond, then, els } if *cond != cur && (then.mentions(cur) || els.mentions(cur)) && may_change => {
                     let a = walk(then, cur, list, whole, true)?;
                     let b = walk(els, cur, list, whole, true)?;
-                    if then.result != Some(a) || els.result != Some(b) || a == cur || b == cur {
+                    // (a branch may give the record back as it was: `if v < 0
+                    // { s } else { … }`)
+                    if then.result != Some(a) || els.result != Some(b) {
                         return None;
                     }
                     cur = i.dst;
@@ -699,7 +701,7 @@ pub fn tail_loops_ok(f: &Function, reg: &mut dyn FnMut(usize) -> bool) -> bool {
         r.insts.iter().all(|i| match &i.op {
             Op::Loop { var, done, step, extra, .. } => {
                 let regs = matches!(i.ty, Ty::Rec(mimic_check::types::Ty::Obj(t)) if reg(t as usize)) && reg_loops().1 && record_in_registers(*var, i.ty, done.as_ref(), step);
-                (extra.is_empty() || inside || regs) && done.as_ref().is_none_or(|d| go(d, inside || regs, reg)) && go(step, inside || regs, reg)
+                (extra.is_empty() || inside) && done.as_ref().is_none_or(|d| go(d, inside || regs, reg)) && go(step, inside || regs, reg)
             }
             op => op.regions().into_iter().all(|g| go(g, inside, reg)),
         })

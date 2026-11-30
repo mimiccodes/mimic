@@ -154,7 +154,6 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     crate::fold::function(&mut f);
     crate::own::function(&mut f);
     if tail_loops && !crate::tail_loops_ok(&f, &mut |tid| l.hints.reg_record(tid)) {
-        if std::env::var_os("MIMIC_DEBUG_TAIL").is_some() { eprintln!("tail: {} retried without\n{f}", f.name); }
         return Err(());
     }
     if !crate::worth(&f) {
@@ -466,7 +465,6 @@ impl Lower<'_> {
             let key = self.spec.calls.get(&id(e))?.clone();
             let cs = self.hints.spec(&key)?;
             if !std::rc::Rc::ptr_eq(&cs, &self.spec) && *cs != *self.spec {
-                if std::env::var_os("MIMIC_DEBUG_TAIL").is_some() { eprintln!("tail: self call of another spec"); }
                 return None;
             }
             let Ty::Rec(rt) = self.ty(&args[0])? else { return None };
@@ -514,7 +512,6 @@ impl Lower<'_> {
         // and given back: lowered as a loop over the record, the other
         // parameters carried as numbers (Op::Loop's `extra`)
         let tail = if self.tail_loops && self.in_step > 0 { self.tail_loop_shape(f, d, &binds, ret) } else { None };
-        if std::env::var_os("MIMIC_DEBUG_TAIL").is_some() { eprintln!("tail: {} in_step {} -> {:?}", self.p.fns[f].name, self.in_step, tail); }
         let mut names: Vec<String> = d.params.iter().map(|q| q.name.clone()).collect();
         d.body.bound_names(&mut names);
         if let Some((tid, n)) = tail {
@@ -688,10 +685,7 @@ impl Lower<'_> {
         };
         let out = match out {
             Some(v) if !bailed && self.types[v.0 as usize] == ret => v,
-            _ => {
-                if std::env::var_os("MIMIC_DEBUG_TAIL").is_some() { eprintln!("tail: gave up: out {:?} bailed {bailed} miss {:?}", out.map(|v| self.types[v.0 as usize]), self.miss); }
-                return give_up(self, r);
-            }
+            _ => return give_up(self, r),
         };
         step.result = Some(out);
         // each value given last that is not a next state: the last one
@@ -725,7 +719,6 @@ impl Lower<'_> {
             g.insts.iter().any(|i| i.op.operands().iter().any(|v| nexts.contains(v)) || i.op.regions().iter().any(|h| used(h, nexts)))
         }
         if used(&step, &nexts) || used(&done, &nexts) {
-            if std::env::var_os("MIMIC_DEBUG_TAIL").is_some() { eprintln!("tail: gave up: next used"); }
             return give_up(self, r);
         }
         let _ = d;
