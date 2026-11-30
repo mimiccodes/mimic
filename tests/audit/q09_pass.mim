@@ -1,0 +1,12 @@
+module main
+
+// the same, typed: `⍬[i64]` and a declared parameter
+fn first(xs: [i64]) -> i64 {
+    xs[0]
+}
+
+fn main() {
+    let seen = ⍬[i64]
+    print(≢ seen)
+    print(first([1 2 3]))
+}

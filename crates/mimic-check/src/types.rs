@@ -2470,6 +2470,77 @@ pub fn check_types(p: &Program, library: bool) -> Vec<FileDiag> {
     infer(p, &default_roots(p, library)).errors
 }
 
+/// Where `fid` (specialised as `spec`) falls back to dynamic types: each
+/// `let` whose value has no type known when compiling, each parameter
+/// without a declared type that has none, and a result with none, with the
+/// reason in words (from what makes the value). Such values are boxed and
+/// checked when the program runs, through the runtime's generic paths. (An
+/// expression of unknown type whose value lands somewhere typed, `out: []`
+/// in a record, is not one.)
+pub fn dynamic_origins(p: &Program, fid: FnId, spec: &Spec) -> Vec<(Span, String)> {
+    use mimic_syntax::ast::{ExprKind as K, Stmt};
+    let FnKind::User(d) = &p.fns[fid].kind else { return Vec::new() };
+    let unknown = |t: Option<&Ty>| matches!(t, Some(Ty::Dyn | Ty::Arr(El::Dyn, _)));
+    let mut out = Vec::new();
+    for (k, prm) in d.params.iter().enumerate() {
+        if unknown(spec.params.get(k)) && prm.ty.is_none() {
+            out.push((prm.span, format!("parameter `{}` has no type and none is worked out from its calls (they give it values of different kinds): `{}: T` gives it one", prm.name, prm.name)));
+        }
+    }
+    let module = p.fns[fid].module;
+    let why = |e: &Expr| -> String {
+        match &e.kind {
+            K::Array(xs) if xs.is_empty() => "an empty list `[]` with nothing to give its elements a type: `⍬[i64]` (or `let x: [T] = …`) makes it typed".to_string(),
+            K::Array(_) => "a list of values of different kinds".to_string(),
+            K::Map(_) => "a map whose keys or values are of different kinds: `let m: [str: i64] = …` declares them".to_string(),
+            K::If { .. } => "the branches of its `if` give values of different kinds".to_string(),
+            K::Match { .. } => "the arms of its `match` give values of different kinds".to_string(),
+            K::Call { callee, .. } => match &callee.kind {
+                K::Path(path) => match p.lookup(module, path) {
+                    Some(crate::Resolved::Fn(g)) if p.fns[g].is_extern() => format!("`{}` returns a value of any type: `let x: T = …` says which", path.join("::")),
+                    Some(crate::Resolved::Fn(_)) => format!("`{}` returns a value of no fixed type (see why there)", path.join("::")),
+                    _ => "a function value whose result has no fixed type".to_string(),
+                },
+                _ => "a function value whose result has no fixed type".to_string(),
+            },
+            K::Index { .. } => "an element of a list or map whose elements have no fixed type".to_string(),
+            K::Field { .. } => "a field of a value of no fixed type".to_string(),
+            _ => "its value's type is not known when compiling".to_string(),
+        }
+    };
+    // every block of the body (expressions' blocks, `if`s' branches)
+    let mut blocks: Vec<*const mimic_syntax::ast::Block> = vec![&d.body];
+    d.body.walk(&mut |e| match &e.kind {
+        K::Block(b) | K::Unsafe(b) => blocks.push(b),
+        K::If { then, .. } => blocks.push(then),
+        _ => {}
+    });
+    let mut seen = std::collections::HashSet::new();
+    for b in blocks {
+        // SAFETY: the blocks are parts of `d`'s body, borrowed for this call
+        let b = unsafe { &*b };
+        for st in &b.stmts {
+            // (a matrix is a value of its own on purpose: the runtime knows
+            // its shape, and its operations are whole-array ones)
+            let matrix = |e: &Expr| matches!(&e.kind, K::Prim { prim: Prim::Reshape | Prim::Transpose | Prim::MatMul, .. });
+            if let Stmt::Let { name, ty: None, value, span, .. } = st
+                && unknown(spec.lets.get(&id(st)))
+                && !matrix(value)
+                && seen.insert(span.start)
+            {
+                // (the whole `let x = …`, as `mimic why` shows it)
+                let whole = Span { end: value.span.end.max(span.end), ..*span };
+                out.push((whole, format!("`{name}`: {}", why(value))));
+            }
+        }
+    }
+    if unknown(Some(&spec.ret)) && d.ret.is_none() && p.entry() != Some(fid) && !d.body.tail.as_deref().is_some_and(|t| matches!(&t.kind, K::Prim { prim: Prim::Reshape | Prim::Transpose | Prim::MatMul, .. })) {
+        let tail = d.body.tail.as_deref();
+        out.push((d.span, format!("its result has no fixed type: {}", tail.map(why).unwrap_or_else(|| "its value's type is not known when compiling".into()))));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
