@@ -21,6 +21,7 @@ Every user-visible change, by version. The plan for the versions ahead is in [do
 
 ### Changed
 
+- **`mimic why` explains a matrix product**: each `⊠`, of record fields too (`l.w ⊠ x`), says how it runs: through the platform's BLAS for products of floats of 32,768 multiply-adds or more (Accelerate on Apple, OpenBLAS on Linux when installed), else Mimic's own kernel with its columns split over the cores. A function that was one matrix product said "nothing to decide".
 - **A sized list longer than 16 is checked where it is bound**: `let board: [i64 × 81] = xs` (or a parameter declared so) with `xs` of another length stops the program there, naming the binding and both lengths, as a list of up to 16 already did; it was accepted unchecked.
 - **`map_of(keys, values)` of two typed lists is a typed map**: `[str: P]` from `map_of(["a" "b"], [P { … } P { … }])`, so a value read from it is typed (`{ m[k] with … }` works without `let s: P = …`, E0408 before), and lookups compile for the type.
 - **`sort_by(xs, key, descending: true)` keeps equal keys in their order**, as the ascending sort does (it reversed them: the descending order was the ascending one turned round).
