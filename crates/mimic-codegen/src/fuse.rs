@@ -70,10 +70,7 @@ pub(crate) enum Node {
     /// work however few elements there are (see `timed_apply`).
     /// `msl`: the function for a GPU kernel (gpufn.rs), when there is one.
     /// `simd`: its vector version (simd.rs), when there is one.
-    /// `divs`: slots of numbers `f` divides its argument by (`i % w`, `i
-    /// div w` with `w` captured), whose quotient and remainder it is given
-    /// after its captures, kept here as counters (see Cg::div_hints).
-    Apply { f: String, arg: Box<Node>, caps: Vec<usize>, pt: Ty, rt: Ty, depth: bool, heavy: bool, msl: Option<std::rc::Rc<super::gpufn::MslFn>>, simd: Option<(String, Vec<usize>)>, divs: Vec<usize> },
+    Apply { f: String, arg: Box<Node>, caps: Vec<usize>, pt: Ty, rt: Ty, depth: bool, heavy: bool, msl: Option<std::rc::Rc<super::gpufn::MslFn>>, simd: Option<(String, Vec<usize>)> },
     /// `⌽ xs`: element `last - index` of the inner computation (slot: last)
     Rev(usize, Box<Node>),
     /// `xs ↑ n`, `xs ↓ n`: element `index + offset` (slot: offset)
@@ -368,34 +365,20 @@ impl<'ctx> Cg<'ctx, '_> {
                         });
                         let heavy = array_work(body) || self.reaches_heavy(called);
                         // `i % w` and `i div w` of the index by a captured
-                        // number: counters instead (where no GPU or vector
-                        // version is made, which divide as written)
-                        // (a vector version, when there is one, runs several
-                        // elements at once, divisions and all: kept)
-                        let simd = if self.opt_level >= 2 { self.simd_lambda(&args[1], &caps).map(|(f, g)| (f.get_name().to_str().unwrap().to_string(), g.iter().map(|k| slots[*k]).collect())) } else { None };
-                        let divisors = if simd.is_none() && matches!(*arg, Node::Index) && !self.gpu_wanted() { self.index_divisions(params, body, &caps) } else { Vec::new() };
-                        let mut divs = Vec::new();
-                        if simd.is_none() && !divisors.is_empty() {
-                            let mut ks: Vec<usize> = Vec::new();
-                            for (eid, c, is_mod) in &divisors {
-                                let k = match ks.iter().position(|x| x == c) {
-                                    Some(k) => k,
-                                    None => {
-                                        ks.push(*c);
-                                        ks.len() - 1
-                                    }
-                                };
-                                self.div_hints.push((*eid, k, *is_mod));
-                            }
-                            divs = ks.iter().map(|c| slots[*c]).collect();
+                        // number: by a multiplication (Cg::div_hints)
+                        if matches!(*arg, Node::Index) {
+                            self.div_hints = self.index_divisions(params, body, &caps);
                         }
-                        let (f, pts, rt) = self.lambda_fn_with(&args[1], &caps)?;
+                        let made = self.lambda_fn_with(&args[1], &caps);
                         self.div_hints.clear();
-                        let msl = if divs.is_empty() { self.gpu_wanted().then(|| self.msl_lambda(&args[1], &caps)).flatten().map(std::rc::Rc::new) } else { None };
+                        let (f, pts, rt) = made?;
+                        let msl = self.gpu_wanted().then(|| self.msl_lambda(&args[1], &caps)).flatten().map(std::rc::Rc::new);
+                        // (the captures it divides by: as slots)
+                        let simd = if self.opt_level >= 2 { self.simd_lambda(&args[1], &caps).map(|(f, g)| (f.get_name().to_str().unwrap().to_string(), g.iter().map(|k| slots[*k]).collect())) } else { None };
                         if simd.is_some() {
                             self.note(args[1].span, "simd", format!("SIMD across elements: the function runs on {} elements at once (vector instructions)", crate::simd::lanes()));
                         }
-                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: slots, pt: pts[0], rt, depth: false, heavy, msl, simd, divs })
+                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: slots, pt: pts[0], rt, depth: false, heavy, msl, simd })
                     }
                     ExprKind::Path(path) => {
                         let fid = self.resolve_fn(path)?;
@@ -409,7 +392,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         if simd.is_some() {
                             self.note(args[1].span, "simd", format!("SIMD across elements: the function runs on {} elements at once (vector instructions)", crate::simd::lanes()));
                         }
-                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: vec![], pt: spec.params[0], rt: spec.ret, depth: kind == Kind::Native, heavy, msl, simd, divs: Vec::new() })
+                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: vec![], pt: spec.params[0], rt: spec.ret, depth: kind == Kind::Native, heavy, msl, simd })
                     }
                     _ => Err("internal compiler error: not a fusible ¨".into()),
                 }
@@ -689,53 +672,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 let j = self.b.build_int_add(i, slots[*s].into_int_value(), "").s()?;
                 self.eval_node(a, j, slots)?
             }
-            Node::Apply { f, arg, caps, pt, rt, depth, heavy, divs, .. } => {
+            Node::Apply { f, arg, caps, pt, rt, depth, heavy, .. } => {
                 let x = self.eval_node(arg, i, slots)?;
-                // each divisor's quotient and remainder of the index: the
-                // last ones stepped when this index follows the last one
-                // and the divisor is positive, else divided as written
-                let mut qr = Vec::new();
-                if !divs.is_empty() {
-                    let i64t = self.ctx.i64_type();
-                    let prev = self.entry_slot_init(i64t.const_int(u64::MAX - 1, true).into(), "div_prev")?;
-                    let last = self.b.build_load(i64t, prev, "").s()?.into_int_value();
-                    let one = i64t.const_int(1, false);
-                    let next = self.b.build_int_compare(IntPredicate::EQ, i, self.b.build_int_add(last, one, "").s()?, "").s()?;
-                    for d in divs {
-                        let d = slots[*d].into_int_value();
-                        let qs = self.entry_slot_init(i64t.const_zero().into(), "div_q")?;
-                        let rs = self.entry_slot_init(i64t.const_zero().into(), "div_r")?;
-                        let pos = self.b.build_int_compare(IntPredicate::SGT, d, i64t.const_zero(), "").s()?;
-                        let step = self.b.build_and(next, pos, "").s()?;
-                        let fun = self.cur_fn.ok_or("internal compiler error: a kernel outside a function")?;
-                        let (stepb, divb, join) = (self.ctx.append_basic_block(fun, "div_step"), self.ctx.append_basic_block(fun, "div_exact"), self.ctx.append_basic_block(fun, "div_got"));
-                        self.b.build_conditional_branch(step, stepb, divb).s()?;
-                        self.b.position_at_end(stepb);
-                        let (q0, r0) = (self.b.build_load(i64t, qs, "").s()?.into_int_value(), self.b.build_load(i64t, rs, "").s()?.into_int_value());
-                        let r1 = self.b.build_int_add(r0, one, "").s()?;
-                        let wrap = self.b.build_int_compare(IntPredicate::EQ, r1, d, "").s()?;
-                        let q1 = self.b.build_select(wrap, self.b.build_int_add(q0, one, "").s()?, q0, "").s()?.into_int_value();
-                        let r1 = self.b.build_select(wrap, i64t.const_zero(), r1, "").s()?.into_int_value();
-                        let stepped = self.b.get_insert_block().unwrap();
-                        self.b.build_unconditional_branch(join).s()?;
-                        self.b.position_at_end(divb);
-                        let qx = self.to_i64(self.scalar_binary(mimic_syntax::ast::BinOp::IntDiv, V::I(i), V::I(d))?)?;
-                        let rx = self.to_i64(self.scalar_binary(mimic_syntax::ast::BinOp::Mod, V::I(i), V::I(d))?)?;
-                        let divided = self.b.get_insert_block().unwrap();
-                        self.b.build_unconditional_branch(join).s()?;
-                        self.b.position_at_end(join);
-                        let qp = self.b.build_phi(i64t, "q").s()?;
-                        qp.add_incoming(&[(&q1, stepped), (&qx, divided)]);
-                        let rp = self.b.build_phi(i64t, "r").s()?;
-                        rp.add_incoming(&[(&r1, stepped), (&rx, divided)]);
-                        let (q, r) = (qp.as_basic_value().into_int_value(), rp.as_basic_value().into_int_value());
-                        self.b.build_store(qs, q).s()?;
-                        self.b.build_store(rs, r).s()?;
-                        qr.push(q);
-                        qr.push(r);
-                    }
-                    self.b.build_store(prev, i).s()?;
-                }
                 let x: BasicMetadataValueEnum = match pt {
                     Ty::F64 => self.to_f64(x)?.into(),
                     Ty::F32 | Ty::I32 => {
@@ -757,7 +695,6 @@ impl<'ctx> Cg<'ctx, '_> {
                 for c in caps {
                     args.push(slots[*c].into());
                 }
-                args.extend(qr.iter().map(|v| BasicMetadataValueEnum::from(*v)));
                 if *depth {
                     args.push(self.ctx.i32_type().const_zero().into()); // a fresh native stack
                 }
@@ -2262,24 +2199,10 @@ impl<'ctx> Cg<'ctx, '_> {
 }
 
 impl<'ctx> Cg<'ctx, '_> {
-    /// A stack slot in the function's entry block, holding `init` from the
-    /// start (a value kept from one element of a kernel to the next).
-    fn entry_slot_init(&self, init: BasicValueEnum<'ctx>, name: &str) -> R<PointerValue<'ctx>> {
-        let f = self.cur_fn.ok_or("internal compiler error: outside a function")?;
-        let entry = f.get_first_basic_block().ok_or("internal compiler error: no entry block")?;
-        let tmp = self.ctx.create_builder();
-        match entry.get_first_instruction() {
-            Some(i) => tmp.position_before(&i),
-            None => tmp.position_at_end(entry),
-        }
-        let a = tmp.build_alloca(init.get_type(), name).s()?;
-        tmp.build_store(a, init).s()?;
-        Ok(a)
-    }
-
     /// In `i => …` mapped over `⍳ n`: each `i % c` and `i div c` with `c` a
-    /// captured integer (a variable of the caller): the expression's id, the
-    /// capture, and whether it is `%`. None where `i` or `c` is bound again.
+    /// captured integer (a variable of the caller): the expression's id,
+    /// the capture, and whether it is `%`. None where `i` or `c` is bound
+    /// again.
     fn index_divisions(&self, params: &[String], body: &Expr, caps: &[(String, Ty)]) -> Vec<(usize, usize, bool)> {
         let Some(p) = params.first() else { return Vec::new() };
         if params.len() != 1 {

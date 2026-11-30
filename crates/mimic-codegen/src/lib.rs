@@ -759,10 +759,9 @@ struct Cg<'ctx, 'p> {
     cur_depth: Option<IntValue<'ctx>>,
     lambdas: usize,
     /// `⍳ n ¨ (i => … i % w … i div w …)`, `w` captured: the lambda being
-    /// compiled takes `i div w` and `i % w` as arguments of its own, kept by
-    /// the kernel as counters (no division per element). Its expressions'
-    /// ids → (which divisor, `%` rather than `div`), and while compiling it,
-    /// each expression's value.
+    /// compiled works out `i div w` and `i % w` by a multiplication
+    /// ([`Cg::index_divmod`]). Its expressions' ids → (which capture, `%`
+    /// rather than `div`), and while compiling it, each expression's value.
     div_hints: Vec<(usize, usize, bool)>,
     div_vals: HashMap<usize, IntValue<'ctx>>,
     /// Runtime descriptors of record types / union variants.
@@ -3842,26 +3841,74 @@ impl<'ctx> Cg<'ctx, '_> {
         let rt = if rt == Ty::Never { Ty::Dyn } else { rt };
         let mut all: Vec<Ty> = pts.clone();
         all.extend(caps.iter().map(|(_, t)| *t));
-        // (`i div w` and `i % w` given: two numbers per divisor, after the
-        // captures)
         let hints = std::mem::take(&mut self.div_hints);
-        let ndiv = hints.iter().map(|h| h.1 + 1).max().unwrap_or(0);
-        let base = all.len();
-        all.extend(std::iter::repeat_n(Ty::I64, 2 * ndiv));
+        let npts = pts.len();
         self.lambdas += 1;
         let f = self.module.add_function(&format!("_mimic_each_{}", self.lambdas), self.fn_type(&all, rt), Some(Linkage::Internal));
         let names: Vec<String> = params.iter().cloned().chain(caps.iter().map(|(n, _)| n.clone())).collect();
         self.in_new_fn(f, |cg| {
             let saved_divs = std::mem::take(&mut cg.div_vals);
-            for (eid, k, is_mod) in &hints {
-                let p = f.get_nth_param((base + 2 * k + *is_mod as usize) as u32).ok_or("internal compiler error: a division's argument")?;
-                cg.div_vals.insert(*eid, p.into_int_value());
+            // (`i div w` and `i % w` of the index by a captured `w`,
+            // worked out at the start, once per divisor)
+            let mut done: Vec<(usize, IntValue<'ctx>, IntValue<'ctx>)> = Vec::new();
+            for (eid, c, is_mod) in &hints {
+                let (q, r) = match done.iter().find(|d| d.0 == *c) {
+                    Some(d) => (d.1, d.2),
+                    None => {
+                        let i = f.get_nth_param(0).ok_or("internal compiler error: a lambda's argument")?.into_int_value();
+                        let w = f.get_nth_param((npts + c) as u32).ok_or("internal compiler error: a lambda's capture")?.into_int_value();
+                        let (q, r) = cg.index_divmod(i, w)?;
+                        done.push((*c, q, r));
+                        (q, r)
+                    }
+                };
+                cg.div_vals.insert(*eid, if *is_mod { r } else { q });
             }
             let r = cg.lambda_body(f, params, body, &names, &all, rt, own_first);
             cg.div_vals = saved_divs;
             r
         })?;
         Ok((f, pts, rt))
+    }
+
+    /// `i div w` and `i % w` (floored) for an index `i` (0 ≤ i < 2^51):
+    /// where `w` is positive, by a multiplication by `1.0 / w` and one
+    /// correction (exact there; `1.0 / w` and the test of `w` do not change
+    /// with `i`, so they leave a loop and the loop can still be vectorised),
+    /// else divided as written (the same errors).
+    fn index_divmod(&mut self, i: IntValue<'ctx>, w: IntValue<'ctx>) -> R<(IntValue<'ctx>, IntValue<'ctx>)> {
+        let i64t = self.ctx.i64_type();
+        let f64t = self.ctx.f64_type();
+        let f = self.cur_fn.ok_or("internal compiler error: outside a function")?;
+        let pos = self.b.build_int_compare(IntPredicate::SGT, w, i64t.const_zero(), "w_pos").s()?;
+        let (fast, exact, join) = (self.ctx.append_basic_block(f, "divmul"), self.ctx.append_basic_block(f, "divexact"), self.ctx.append_basic_block(f, "divgot"));
+        self.b.build_conditional_branch(pos, fast, exact).s()?;
+        self.b.position_at_end(fast);
+        let fi = self.b.build_signed_int_to_float(i, f64t, "").s()?;
+        let fw = self.b.build_signed_int_to_float(w, f64t, "").s()?;
+        let inv = self.b.build_float_div(f64t.const_float(1.0), fw, "").s()?;
+        let q0 = self.b.build_float_to_signed_int(self.b.build_float_mul(fi, inv, "").s()?, i64t, "").s()?;
+        let r0 = self.b.build_int_sub(i, self.b.build_int_mul(q0, w, "").s()?, "").s()?;
+        let one = i64t.const_int(1, false);
+        let low = self.b.build_int_compare(IntPredicate::SLT, r0, i64t.const_zero(), "").s()?;
+        let q1 = self.b.build_select(low, self.b.build_int_sub(q0, one, "").s()?, q0, "").s()?.into_int_value();
+        let r1 = self.b.build_select(low, self.b.build_int_add(r0, w, "").s()?, r0, "").s()?.into_int_value();
+        let high = self.b.build_int_compare(IntPredicate::SGE, r1, w, "").s()?;
+        let q2 = self.b.build_select(high, self.b.build_int_add(q1, one, "").s()?, q1, "").s()?.into_int_value();
+        let r2 = self.b.build_select(high, self.b.build_int_sub(r1, w, "").s()?, r1, "").s()?.into_int_value();
+        let fast_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(join).s()?;
+        self.b.position_at_end(exact);
+        let qx = self.to_i64(self.scalar_binary(BinOp::IntDiv, V::I(i), V::I(w))?)?;
+        let rx = self.to_i64(self.scalar_binary(BinOp::Mod, V::I(i), V::I(w))?)?;
+        let exact_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(join).s()?;
+        self.b.position_at_end(join);
+        let qp = self.b.build_phi(i64t, "q").s()?;
+        qp.add_incoming(&[(&q2, fast_end), (&qx, exact_end)]);
+        let rp = self.b.build_phi(i64t, "r").s()?;
+        rp.add_incoming(&[(&r2, fast_end), (&rx, exact_end)]);
+        Ok((qp.as_basic_value().into_int_value(), rp.as_basic_value().into_int_value()))
     }
 
     #[allow(clippy::too_many_arguments)]
