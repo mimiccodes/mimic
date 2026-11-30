@@ -21,6 +21,7 @@ Every user-visible change, by version. The plan for the versions ahead is in [do
 
 ### Changed
 
+- **A sized list longer than 16 is checked where it is bound**: `let board: [i64 × 81] = xs` (or a parameter declared so) with `xs` of another length stops the program there, naming the binding and both lengths, as a list of up to 16 already did; it was accepted unchecked.
 - **`map_of(keys, values)` of two typed lists is a typed map**: `[str: P]` from `map_of(["a" "b"], [P { … } P { … }])`, so a value read from it is typed (`{ m[k] with … }` works without `let s: P = …`, E0408 before), and lookups compile for the type.
 - **`sort_by(xs, key, descending: true)` keeps equal keys in their order**, as the ascending sort does (it reversed them: the descending order was the ascending one turned round).
 - **A function named where a number is meant is an error when checking** (E0401): `math::pi * r * r` (without `()`) passed `mimic check` and stopped the program when it ran; the error offers the fix `math::pi()` for a function of no arguments.
