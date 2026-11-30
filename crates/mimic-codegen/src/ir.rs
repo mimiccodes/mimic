@@ -75,6 +75,12 @@ impl mimic_ir::Hints for Cg<'_, '_> {
         self.consumed(key)
     }
 
+    fn reg_record(&mut self, tid: usize) -> bool {
+        // (asked while lowering, before a function is being compiled:
+        // in_place_ok's check of the target without one)
+        !self.module.get_triple().as_str().to_string_lossy().starts_with("bpf") && self.reg_fields(tid).is_some()
+    }
+
     fn runs_apart(&mut self, stmts: &[mimic_syntax::ast::Stmt]) -> bool {
         Cg::runs_apart(self, stmts)
     }
@@ -302,7 +308,21 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.as_ty(part, ty, "part of the result")?
                 }
                 Op::If { cond, then, els } => self.ir_if(f, ty, i.dst, get(vals, *cond)?, then, els, vals)?,
-                Op::Loop { init, var, count, done, step, moved } => {
+                // a function calling itself, inlined as a loop over the
+                // record its step keeps in registers: from those registers
+                // to new ones
+                Op::Loop { init, var, count, done, step, extra, .. } if !extra.is_empty() && self.reg_recs.contains_key(&init.0) => {
+                    let mimic_ir::Ty::Rec(Ty::Obj(t)) = i.ty else { return Err("internal compiler error: a loop carrying numbers not over a record".into()) };
+                    let kinds = self.reg_fields(t as usize).ok_or("internal compiler error: a record loop's fields not kept in registers")?;
+                    let from = self.reg_recs[&init.0].clone();
+                    let ex = extra.iter().map(|x| get(vals, *x)).collect::<R<Vec<_>>>()?;
+                    let count = count.map(|c| get(vals, c)).transpose()?;
+                    let (v, rr) = self.ir_loop_rec(f, t as usize, kinds, V::P(from.shell, true), Some(from), &ex, *var, count, done.as_ref(), step, vals)?;
+                    self.reg_recs.insert(i.dst.0, rr);
+                    v
+                }
+                Op::Loop { init, var, count, done, step, moved, extra } => {
+                    let ex = extra.iter().map(|x| get(vals, *x)).collect::<R<Vec<_>>>()?;
                     let (init, count) = (get(vals, *init)?, count.map(|c| get(vals, c)).transpose()?);
                     // a state on the heap: the loop holds a reference of its
                     // own (the first state handed over, or retained)
@@ -317,7 +337,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     };
                     if let Some(kinds) = rec {
                         let mimic_ir::Ty::Rec(Ty::Obj(t)) = i.ty else { unreachable!() };
-                        self.ir_loop_rec(f, t as usize, kinds, init, *var, count, done.as_ref(), step, vals)?
+                        self.ir_loop_rec(f, t as usize, kinds, init, None, &ex, *var, count, done.as_ref(), step, vals)?.0
+                    } else if !extra.is_empty() {
+                        return Err("internal compiler error: a loop carrying numbers not kept in registers".into());
                     } else if self.in_place_ok() && mimic_ir::reg_loops().0 && mimic_ir::list_in_registers(*var, i.ty, done.as_ref(), step) {
                         self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals)?
                     } else {
@@ -1304,12 +1326,33 @@ impl<'ctx> Cg<'ctx, '_> {
     /// i64), each field a phi of its own (a list's pointer, length and
     /// room), and the record put back together when the loop ends.
     #[allow(clippy::too_many_arguments)]
-    fn ir_loop_rec(&mut self, f: &Function, tid: usize, kinds: Vec<RegKind>, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+    /// `from`: the record already kept in registers (a loop made of a
+    /// function calling itself, in a step keeping it so): its fields the
+    /// start, the loop's last ones given back in registers. `extra`: the
+    /// numbers such a loop carries, as fields after the record's own.
+    fn ir_loop_rec(&mut self, f: &Function, tid: usize, kinds: Vec<RegKind>, init: V<'ctx>, from: Option<RegRec<'ctx>>, extra: &[V<'ctx>], var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<(V<'ctx>, RegRec<'ctx>)> {
         let i64t = self.ctx.i64_type();
-        let V::P(x0, _) = self.boxed(init)? else { return Err("internal compiler error: a record loop's state not on the heap".into()) };
-        let V::P(shell, _) = self.call_rt_ptr("mim_obj_unique", &[x0.into()])? else { return Err("internal compiler error: a record not on the heap".into()) };
-        let mut start = Vec::new();
-        for (k, kind) in kinds.iter().enumerate() {
+        let own_n = kinds.len();
+        let (shell, mut start) = match &from {
+            Some(rr) => (rr.shell, rr.fields[..own_n].to_vec()),
+            None => {
+                let V::P(x0, _) = self.boxed(init)? else { return Err("internal compiler error: a record loop's state not on the heap".into()) };
+                let V::P(shell, _) = self.call_rt_ptr("mim_obj_unique", &[x0.into()])? else { return Err("internal compiler error: a record not on the heap".into()) };
+                (shell, Vec::new())
+            }
+        };
+        for x in extra {
+            let t = match x {
+                V::F(..) => Ty::F64,
+                V::B(..) => Ty::Bool,
+                _ => Ty::I64,
+            };
+            let v = self.as_ty(*x, t, "loop number")?;
+            start.push(RegField::Num(self.basic(v), t));
+        }
+        let extra_start: Vec<RegField<'ctx>> = start.split_off(if from.is_some() { own_n } else { 0 });
+        let mut start = start;
+        for (k, kind) in kinds.iter().enumerate().filter(|_| from.is_none()) {
             let fp = self.slot_ptr(shell, k)?;
             start.push(match *kind {
                 RegKind::Num(el, t) => {
@@ -1326,6 +1369,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
             });
         }
+        start.extend(extra_start);
         let count_flag = self.count_loop()?;
         let n = match count {
             Some(c) => {
@@ -1411,11 +1455,15 @@ impl<'ctx> Cg<'ctx, '_> {
             out.move_after(last).map_err(|_| "internal compiler error: loop exit")?;
         }
         self.b.position_at_end(out);
-        // put back together
-        self.reg_store(&RegRec { shell, tid, fields: cur.clone() })?;
+        // (the numbers carried are the loop's alone)
+        let last = RegRec { shell, tid, fields: cur[..own_n].to_vec() };
+        // put back together (else given on in registers)
+        if from.is_none() {
+            self.reg_store(&last)?;
+        }
         self.reg_recs.retain(|k, _| before.contains(k));
         self.reg_lists.retain(|k, _| before_lists.contains(k));
-        Ok(V::P(shell, true))
+        Ok((V::P(shell, true), last))
     }
 
     /// A list kept in registers that other code has seen: as it is while
@@ -1473,7 +1521,13 @@ impl<'ctx> Cg<'ctx, '_> {
     /// A record kept in registers written into its record: numbers stored
     /// raw, each list's length into its header and the list into its slot.
     fn reg_store(&mut self, r: &RegRec<'ctx>) -> R<()> {
-        for (k, fl) in r.fields.iter().enumerate() {
+        // (a loop's carried numbers, after the record's own fields, have no
+        // slot)
+        let own_n = match &self.p.types[r.tid].decl.kind {
+            mimic_syntax::ast::TypeKind::Record(fs) => fs.len(),
+            _ => r.fields.len(),
+        };
+        for (k, fl) in r.fields.iter().enumerate().take(own_n) {
             let fp = self.slot_ptr(r.shell, k)?;
             match *fl {
                 RegField::Num(x, t) => {
