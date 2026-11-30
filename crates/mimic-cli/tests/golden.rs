@@ -952,6 +952,13 @@ fn where_code_runs() {
     let out = mimic().args(["why", "forward", "--in"]).arg(&m).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("l.w ⊠ x") && text.contains("matrix product") && text.contains("BLAS"), "{text}");
+    // where code falls back to dynamic types, with the reason
+    let d = dir.join("d.mim");
+    std::fs::write(&d, "module main\n\nfn main() {\n    let seen = []\n    let mixed = [1 \"two\" 3]\n    print(\"{≢ seen} {≢ mixed}\")\n}\n").unwrap();
+    let out = mimic().args(["why", "--json", "--in"]).arg(&d).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let dynamic = |code: &str, why: &str| v.as_array().unwrap().iter().any(|x| x["kind"] == "dynamic" && x["code"].as_str().unwrap().contains(code) && x["why"].as_str().unwrap().contains(why));
+    assert!(dynamic("let seen = []", "⍬[i64]") && dynamic("let mixed", "different kinds"), "{v}");
     // every run fixture's decisions are explained
     let mut failed = Vec::new();
     for fx in fixtures("run") {
