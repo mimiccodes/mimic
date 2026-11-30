@@ -1,5 +1,5 @@
-//! Ranges of integer expressions known when compiling: `clamp(y, 0, h() - 1)
-//! * w() + clamp(x, 0, w() - 1)` lies in 0..=2073599 whatever `x` and `y`
+//! Ranges of integer expressions known when compiling:
+//! `clamp(y, 0, h() - 1) * w() + clamp(x, 0, w() - 1)` lies in 0..=2073599 whatever `x` and `y`
 //! are. An index whose range is known is checked against the list's length
 //! by its largest value, a check that is the same at every step of a loop
 //! (and so made once, before it), the exact check kept for when it fails.

@@ -235,10 +235,10 @@ impl<'ctx> Cg<'ctx, '_> {
                 let rs = xs.iter().map(|x| self.ir_ranges.get(&x.0).copied()).collect();
                 self.ir_tuples.insert(i.dst.0, rs);
             }
-            if i.ty == mimic_ir::Ty::I64 {
-                if let Some(rg) = self.ir_range(&i.op) {
-                    self.ir_ranges.insert(i.dst.0, rg);
-                }
+            if i.ty == mimic_ir::Ty::I64
+                && let Some(rg) = self.ir_range(&i.op)
+            {
+                self.ir_ranges.insert(i.dst.0, rg);
             }
             let v = self.ir_inst(f, r, i, ty, vals);
             for v in &recs {
