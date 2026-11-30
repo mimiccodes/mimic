@@ -44,6 +44,7 @@ mod forkjoin;
 mod ir;
 mod owned;
 mod fuse;
+mod range;
 mod gpu;
 mod gpufn;
 mod dbg;
@@ -367,6 +368,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         tail_fns: std::collections::HashSet::new(),
         ir_exit_top: 0,
         reg_lists: std::collections::HashMap::new(),
+        ir_ranges: std::collections::HashMap::new(),
         reg_recs: std::collections::HashMap::new(),
         lazy_deep: None,
         cur_kind: Kind::Plain,
@@ -561,6 +563,8 @@ struct Local<'ctx> {
     mutable: bool,
     /// used once: that use takes the value (see owned.rs)
     moves: bool,
+    /// a number's smallest and largest value, when known (see range.rs)
+    range: Option<range::Range>,
 }
 
 /// An implicit future: `let name = f(…)` running on its own thread.
@@ -801,6 +805,9 @@ struct Cg<'ctx, 'p> {
     /// its length (the header's is behind until the loop ends or the
     /// runtime is called) and its room in bytes
     reg_lists: std::collections::HashMap<u32, (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)>,
+    /// In the IR function being compiled: the range of each number whose
+    /// range is known (see range.rs), by value.
+    ir_ranges: std::collections::HashMap<u32, range::Range>,
     /// IR values of records a loop keeps as loop variables, field by field
     /// (see mimic_ir::record_in_registers)
     reg_recs: std::collections::HashMap<u32, ir::RegRec<'ctx>>,
@@ -2484,7 +2491,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     m = true;
                 }
             }
-            self.scopes[0].push(Local { name: prm.name.clone(), slot, ty: t, owned: c, mutable: false, moves: m });
+            self.scopes[0].push(Local { name: prm.name.clone(), slot, ty: t, owned: c, mutable: false, moves: m, range: None });
         }
         if self.opt_level >= 2 {
             for (i, t) in spec.params.iter().enumerate() {
@@ -3439,7 +3446,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let slot = self.entry_alloca(p.ty, &p.name)?;
         self.b.build_store(slot, self.basic(v)).s()?;
         let owned = matches!(v, V::P(..));
-        self.scopes.last_mut().unwrap().push(Local { name: p.name, slot, ty: p.ty, owned, mutable: false, moves: false });
+        self.scopes.last_mut().unwrap().push(Local { name: p.name, slot, ty: p.ty, owned, mutable: false, moves: false, range: None });
         Ok(())
     }
 
@@ -3458,9 +3465,10 @@ impl<'ctx> Cg<'ctx, '_> {
                 let slot = self.entry_alloca(t, name)?;
                 self.b.build_store(slot, self.basic(v)).s()?;
                 self.dbg_var(name, slot, t, span.line, None);
+                let range = if !*mutable && t == Ty::I64 { self.range_of(value) } else { None };
                 let owned = matches!(v, V::P(..));
                 let moves = std::mem::take(&mut self.let_moves);
-                self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot, ty: t, owned, mutable: *mutable, moves });
+                self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot, ty: t, owned, mutable: *mutable, moves, range });
             }
             Stmt::Assign { name, index, value, .. } => {
                 let (slot, t) = {
@@ -3688,7 +3696,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.b.build_store(slot, self.basic(fv)).s()?;
                         let owned = matches!(fv, V::P(..));
                         let moves = owned && self.tuple_moves.contains(&n.to_string());
-                        self.scopes.last_mut().unwrap().push(Local { name: n.to_string(), slot, ty: t, owned, mutable: false, moves });
+                        self.scopes.last_mut().unwrap().push(Local { name: n.to_string(), slot, ty: t, owned, mutable: false, moves, range: None });
                     }
                     return Ok(());
                 }
@@ -3707,7 +3715,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         let slot = self.entry_alloca(t, n)?;
                         self.b.build_store(slot, self.basic(fv)).s()?;
                         let owned = matches!(fv, V::P(..));
-                        self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: t, owned, mutable: false, moves: false });
+                        self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: t, owned, mutable: false, moves: false, range: None });
                     }
                     return Ok(());
                 }
@@ -3723,7 +3731,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.b.build_store(slot, self.basic(fv)).s()?;
                     let owned = matches!(fv, V::P(..));
                     let moves = owned && self.tuple_moves.contains(n);
-                    self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: t, owned, mutable: false, moves });
+                    self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: t, owned, mutable: false, moves, range: None });
                 }
                 self.drop_tmp(b)?;
             }
@@ -3812,7 +3820,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let slot = self.entry_alloca(t, name)?;
                 self.b.build_store(slot, self.basic(fv)).s()?;
                 let owned = matches!(fv, V::P(..));
-                self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot, ty: t, owned, mutable: false, moves: false });
+                self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot, ty: t, owned, mutable: false, moves: false, range: None });
             }
         }
         Ok(())
@@ -3862,7 +3870,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         cg.take_fields = tuple_takes(name, body);
                     }
                 }
-                locals.push(Local { name: name.clone(), slot, ty: *pt, owned, mutable: false, moves: owned });
+                locals.push(Local { name: name.clone(), slot, ty: *pt, owned, mutable: false, moves: owned, range: None });
             }
             cg.scopes = vec![locals];
             let v = cg.expr(body)?;
@@ -3891,7 +3899,7 @@ impl<'ctx> Cg<'ctx, '_> {
             for (i, (name, pt)) in params.iter().zip(&pts).enumerate() {
                 let slot = cg.entry_alloca(*pt, name)?;
                 cg.b.build_store(slot, f.get_nth_param(i as u32).unwrap()).s()?;
-                locals.push(Local { name: name.clone(), slot, ty: *pt, owned: false, mutable: false, moves: false });
+                locals.push(Local { name: name.clone(), slot, ty: *pt, owned: false, mutable: false, moves: false, range: None });
             }
             cg.scopes = vec![locals];
             let v = cg.expr(body)?;
@@ -4285,7 +4293,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let owned = matches!(v, V::P(_, true));
                 let slot = cg.entry_alloca(t, name)?;
                 cg.b.build_store(slot, cg.basic(v)).s()?;
-                locals.push(Local { name: name.to_string(), slot, ty: t, owned, mutable: false, moves: false });
+                locals.push(Local { name: name.to_string(), slot, ty: t, owned, mutable: false, moves: false, range: None });
                 Ok(())
             };
             for (i, name) in params2.iter().enumerate() {
@@ -5228,7 +5236,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let slot = self.entry_alloca(t, n)?;
             self.b.build_store(slot, self.basic(v)).s()?;
             let owned = matches!(v, V::P(_, true));
-            self.scopes.last_mut().unwrap().push(Local { name: n.to_string(), slot, ty: t, owned, mutable: false, moves: false });
+            self.scopes.last_mut().unwrap().push(Local { name: n.to_string(), slot, ty: t, owned, mutable: false, moves: false, range: None });
             return Ok(());
         }
         let v = match val {
@@ -5242,7 +5250,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let slot = self.entry_alloca(t, n)?;
         self.b.build_store(slot, self.basic(v)).s()?;
         let owned = matches!(v, V::P(..));
-        self.scopes.last_mut().unwrap().push(Local { name: n.to_string(), slot, ty: t, owned, mutable: false, moves: false });
+        self.scopes.last_mut().unwrap().push(Local { name: n.to_string(), slot, ty: t, owned, mutable: false, moves: false, range: None });
         Ok(())
     }
 
@@ -5319,7 +5327,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         let lslot = self.entry_alloca(t, name)?;
                         self.b.build_store(lslot, self.basic(v)).s()?;
                         let owned = matches!(v, V::P(..));
-                        self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot: lslot, ty: t, owned, mutable: false, moves: false });
+                        self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot: lslot, ty: t, owned, mutable: false, moves: false, range: None });
                         k += 1;
                     }
                 }
@@ -5542,7 +5550,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             let slot = self.entry_alloca(*t, n)?;
             self.b.build_store(slot, v).s()?;
-            self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: *t, owned: false, mutable: false, moves: false });
+            self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: *t, owned: false, mutable: false, moves: false, range: None });
         }
         Ok(true)
     }
@@ -6293,7 +6301,7 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(phi.as_basic_value().into_int_value())
     }
 
-    fn index_fast(&mut self, arr: V<'ctx>, i: IntValue<'ctx>, el: El, ty: Ty) -> R<V<'ctx>> {
+    fn index_fast(&mut self, arr: V<'ctx>, i: IntValue<'ctx>, hi: Option<i64>, el: El, ty: Ty) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
         let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
@@ -6340,8 +6348,37 @@ impl<'ctx> Cg<'ctx, '_> {
             let bt = self.ctx.bool_type();
             self.module.add_function("llvm.expect.i1", bt.fn_type(&[bt.into(), bt.into()], false), None)
         });
-        let go = self.b.build_call(expect, &[go.into(), self.ctx.bool_type().const_int(1, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value();
-        self.b.build_conditional_branch(go, fast, bad).s()?;
+        let likely = |cg: &Self, c: IntValue<'ctx>| -> R<IntValue<'ctx>> { Ok(cg.b.build_call(expect, &[c.into(), cg.ctx.bool_type().const_int(1, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value()) };
+        match hi {
+            // the index's range known (range.rs): checked by its largest
+            // value, the same at every step of a loop, so made once before
+            // it; the exact check only when that fails
+            Some(h) => {
+                let ok_h = self.b.build_int_compare(IntPredicate::ULT, i64t.const_int(h as u64, false), len, "").s()?;
+                let go_h = self.b.build_and(ok_k, ok_h, "").s()?;
+                let go_h = likely(self, go_h)?;
+                let exact = self.ctx.append_basic_block(f, "idx_exact");
+                self.b.build_conditional_branch(go_h, fast, exact).s()?;
+                self.b.position_at_end(exact);
+                // a volatile read keeps the two checks apart: merged into
+                // `h < len or i < len`, the first is dropped (it implies the
+                // second) and the exact check is back in the loop
+                let gate = self.module.get_global("mim.index.gate").unwrap_or_else(|| {
+                    let g = self.module.add_global(self.ctx.i8_type(), None, "mim.index.gate");
+                    g.set_linkage(Linkage::Private);
+                    g.set_initializer(&self.ctx.i8_type().const_zero());
+                    g
+                });
+                let v = self.b.build_load(self.ctx.i8_type(), gate.as_pointer_value(), "").s()?;
+                use inkwell::values::AnyValue;
+                v.as_any_value_enum().into_int_value().as_instruction().unwrap().set_volatile(true).s()?;
+                self.b.build_conditional_branch(go, fast, bad).s()?;
+            }
+            None => {
+                let go = likely(self, go)?;
+                self.b.build_conditional_branch(go, fast, bad).s()?;
+            }
+        }
         // anything else stops the program (out of bounds, or a matrix): a
         // value's type says how it is stored, so a [f64] always holds f64s
         self.b.position_at_end(bad);
@@ -7171,7 +7208,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 let b = self.boxed(b)?;
                 let i = self.expr(index)?;
                 let i = self.to_i64(i)?;
-                let r = self.index_fast(b, i, fuse::index_el(self.ty_of(base)).unwrap(), ty)?;
+                let hi = self.range_of(index).filter(|r| r.0 >= 0 && r.1 < i64::MAX).map(|r| r.1);
+                let r = self.index_fast(b, i, hi, fuse::index_el(self.ty_of(base)).unwrap(), ty)?;
                 self.drop_tmp(b)?;
                 Ok(r)
             }
@@ -8007,7 +8045,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 if let V::P(p, true) = sv {
                     let slot = self.entry_alloca(Ty::Dyn, "scrutinee")?;
                     self.b.build_store(slot, p).s()?;
-                    self.scopes.last_mut().unwrap().push(Local { name: "\u{0}scrutinee".into(), slot, ty: Ty::Dyn, owned: true, mutable: false, moves: false });
+                    self.scopes.last_mut().unwrap().push(Local { name: "\u{0}scrutinee".into(), slot, ty: Ty::Dyn, owned: true, mutable: false, moves: false, range: None });
                 }
                 let merge = self.ctx.append_basic_block(f, "match_end");
                 let mut incoming = Vec::new();

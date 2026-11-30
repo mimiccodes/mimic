@@ -1205,7 +1205,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let x = val(*v)?;
                     let slot = self.entry_alloca(ct, name)?;
                     self.b.build_store(slot, self.basic(x)).s()?;
-                    locals.push(super::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false });
+                    locals.push(super::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false, range: None });
                 }
                 self.scopes.push(locals);
                 let mark = self.lazies.len();
