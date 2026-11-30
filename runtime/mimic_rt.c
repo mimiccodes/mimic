@@ -1580,6 +1580,17 @@ static void free_list_drain(void) {
     for (int c = 0; c < SIZE_CLASSES; c++) pool_give(h, c);
 }
 
+/* `let xs: [i64 × 81] = …`, a sized list longer than registers hold: its
+ * length, else the program stops naming the binding */
+void mim_sized_len(mim_val *v, int64_t n, const char *what) {
+    int64_t got = v ? v->len : 0;
+    if (!v || v->rank != 1 || got != n) {
+        char buf[256];
+        snprintf(buf, sizeof buf, "%s: expected a list of %lld, found a list of %lld", what, (long long)n, (long long)got);
+        mim_panic(buf);
+    }
+}
+
 /* A fresh vector for a fused kernel's output. */
 mim_val *mim_alloc_vec(int32_t dtype, int64_t n) { return alloc(dtype, 1, n); }
 
