@@ -1667,21 +1667,8 @@ static void raise_open_files(void) {
 static void mim_crash_handlers(void); /* (mimic_own.c) */
 static void mim_grow_stack(void);     /* (mimic_own.c) */
 
-#if defined(__linux__) && defined(__GLIBC__)
-#include <malloc.h>
-#endif
-
 void mim_rt_init(int32_t argc, char **argv) {
     __atomic_store_n(&g_rt_state, 2, __ATOMIC_RELEASE);
-#if defined(__linux__) && defined(__GLIBC__)
-    /* glibc maps a large block (128 KB and up) from the system for each
-     * malloc and gives it back at free: a list of megabytes made again each
-     * round of a loop was faulted in page by page every time (qoi spent as
-     * long in the kernel as in its own code). Large blocks come from the
-     * heap instead, and freed memory is kept for the next one. */
-    mallopt(M_MMAP_THRESHOLD, 32 << 20);
-    mallopt(M_TRIM_THRESHOLD, 64 << 20);
-#endif
     mim_crash_handlers();
     mim_grow_stack();
 #ifdef MIM_COUNT_RC
