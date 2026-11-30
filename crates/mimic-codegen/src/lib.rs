@@ -369,6 +369,11 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         ir_exit_top: 0,
         reg_lists: std::collections::HashMap::new(),
         ir_ranges: std::collections::HashMap::new(),
+        ir_tuples: std::collections::HashMap::new(),
+        below: Vec::new(),
+        ge: Vec::new(),
+        kinded: Vec::new(),
+        pending_below: None,
         reg_recs: std::collections::HashMap::new(),
         lazy_deep: None,
         cur_kind: Kind::Plain,
@@ -808,6 +813,17 @@ struct Cg<'ctx, 'p> {
     /// In the IR function being compiled: the range of each number whose
     /// range is known (see range.rs), by value.
     ir_ranges: std::collections::HashMap<u32, range::Range>,
+    /// the ranges of a tuple's parts made in registers, by value
+    ir_tuples: std::collections::HashMap<u32, Vec<Option<range::Range>>>,
+    /// Facts on variables, by slot (see range.rs): (c, xs), `c` below
+    /// `≢ xs`; (a, b), `a >= b` in the branch being compiled.
+    below: Vec<(PointerValue<'ctx>, PointerValue<'ctx>)>,
+    ge: Vec<(PointerValue<'ctx>, PointerValue<'ctx>)>,
+    /// lists whose kind was checked before the kernel reading them
+    kinded: Vec<PointerValue<'ctx>>,
+    /// `⍳ (≢ xs) ¨ (c => …)`: `xs`, for the lambda compiled next, and
+    /// whether its kind was checked before the kernel
+    pending_below: Option<(String, bool)>,
     /// IR values of records a loop keeps as loop variables, field by field
     /// (see mimic_ir::record_in_registers)
     reg_recs: std::collections::HashMap<u32, ir::RegRec<'ctx>>,
@@ -3851,7 +3867,13 @@ impl<'ctx> Cg<'ctx, '_> {
         self.lambdas += 1;
         let f = self.module.add_function(&format!("_mimic_each_{}", self.lambdas), self.fn_type(&all, rt), Some(Linkage::Internal));
         let names: Vec<String> = params.iter().cloned().chain(caps.iter().map(|(n, _)| n.clone())).collect();
-        self.in_new_fn(f, |cg| {
+        // a captured number keeps its range; `⍳ (≢ xs) ¨ (c => …)`: `c` is
+        // below `≢ xs` (the facts of the enclosing function set aside)
+        let mut ranges: Vec<Option<range::Range>> = vec![None; params.len()];
+        ranges.extend(caps.iter().map(|(n, _)| self.lookup(n).and_then(|l| l.range)));
+        let below_of = self.pending_below.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64)).and_then(|(l, kinded)| caps.iter().position(|(n, _)| *n == l).map(|k| (params.len() + k, kinded)));
+        let facts = (std::mem::take(&mut self.below), std::mem::take(&mut self.ge), std::mem::take(&mut self.kinded));
+        let r = self.in_new_fn(f, |cg| {
             cg.cur_ret = rt;
             cg.ret_what = "lambda result".into();
             // the kernel already runs in parallel: calls stay native (not the
@@ -3870,7 +3892,13 @@ impl<'ctx> Cg<'ctx, '_> {
                         cg.take_fields = tuple_takes(name, body);
                     }
                 }
-                locals.push(Local { name: name.clone(), slot, ty: *pt, owned, mutable: false, moves: owned, range: None });
+                locals.push(Local { name: name.clone(), slot, ty: *pt, owned, mutable: false, moves: owned, range: ranges[i] });
+            }
+            if let Some((k, kinded)) = below_of {
+                cg.below.push((locals[0].slot, locals[k].slot));
+                if kinded {
+                    cg.kinded.push(locals[k].slot);
+                }
             }
             cg.scopes = vec![locals];
             let v = cg.expr(body)?;
@@ -3878,7 +3906,9 @@ impl<'ctx> Cg<'ctx, '_> {
                 cg.ret(v)?;
             }
             Ok(())
-        })?;
+        });
+        (self.below, self.ge, self.kinded) = facts;
+        r?;
         Ok((f, pts, rt))
     }
 
@@ -6301,7 +6331,45 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(phi.as_basic_value().into_int_value())
     }
 
-    fn index_fast(&mut self, arr: V<'ctx>, i: IntValue<'ctx>, hi: Option<i64>, el: El, ty: Ty) -> R<V<'ctx>> {
+    /// A vector of `el`'s dtype and rank 1, as the 64-bit word they make
+    /// side by side in a value's header.
+    fn kind_want(&self, el: El) -> u64 {
+        let want: u64 = match el {
+            El::F64 => 1,
+            El::Bool => 2,
+            El::U8 => 8,
+            El::F32 => 9,
+            El::I32 => 10,
+            _ => 0,
+        };
+        let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+        if little { (1u64 << 32) | want } else { (want << 32) | 1 }
+    }
+
+    /// The list `p`, read by a kernel's every element (`⍳ (≢ xs) ¨ (c =>
+    /// … xs[c] …)`), checked once before it to be a vector of `el`: else
+    /// the program stops as its first read would (an empty one is never
+    /// read).
+    pub(crate) fn kind_check_once(&mut self, p: PointerValue<'ctx>, el: El) -> R<()> {
+        let i64t = self.ctx.i64_type();
+        let vt = self.val_ty();
+        let kind = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 1, "").s()?, "kind").s()?.into_int_value();
+        let len = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 3, "").s()?, "len").s()?.into_int_value();
+        let ok_k = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(self.kind_want(el), false), "").s()?;
+        let empty = self.b.build_int_compare(IntPredicate::EQ, len, i64t.const_zero(), "").s()?;
+        let ok = self.b.build_or(ok_k, empty, "").s()?;
+        let f = self.cur_fn.ok_or("internal compiler error: a kernel outside a function")?;
+        let go = self.ctx.append_basic_block(f, "kind_ok");
+        let bad = self.ctx.append_basic_block(f, "kind_bad");
+        self.b.build_conditional_branch(ok, go, bad).s()?;
+        self.b.position_at_end(bad);
+        self.call_rt("mim_index_fail", &[p.into(), i64t.const_zero().into()])?;
+        self.b.build_unreachable().s()?;
+        self.b.position_at_end(go);
+        Ok(())
+    }
+
+    fn index_fast(&mut self, arr: V<'ctx>, i: IntValue<'ctx>, bound: range::Bound, el: El, ty: Ty) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
         let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
@@ -6325,16 +6393,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let len = field(self, 3, i64t.into())?.into_int_value();
         // a value's elements always follow its header (alloc in mimic_rt.c)
         let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
-        let want: u64 = match el {
-            El::F64 => 1,
-            El::Bool => 2,
-            El::U8 => 8,
-            El::F32 => 9,
-            El::I32 => 10,
-            _ => 0,
-        };
-        let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
-        let want = if little { (1u64 << 32) | want } else { (want << 32) | 1 };
+        let want = self.kind_want(el);
         let b = &self.b;
         let ok_k = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
         // one unsigned compare checks 0 <= i < len
@@ -6349,11 +6408,21 @@ impl<'ctx> Cg<'ctx, '_> {
             self.module.add_function("llvm.expect.i1", bt.fn_type(&[bt.into(), bt.into()], false), None)
         });
         let likely = |cg: &Self, c: IntValue<'ctx>| -> R<IntValue<'ctx>> { Ok(cg.b.build_call(expect, &[c.into(), cg.ctx.bool_type().const_int(1, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value()) };
-        match hi {
+        match bound {
+            // proven below the length (range.rs): only the kind, the same
+            // at every step
+            // and its kind checked before the kernel: nothing
+            range::Bound::Proven { kinded: true } => {
+                self.b.build_unconditional_branch(fast).s()?;
+            }
+            range::Bound::Proven { kinded: false } => {
+                let ok = likely(self, ok_k)?;
+                self.b.build_conditional_branch(ok, fast, bad).s()?;
+            }
             // the index's range known (range.rs): checked by its largest
             // value, the same at every step of a loop, so made once before
             // it; the exact check only when that fails
-            Some(h) => {
+            range::Bound::Max(h) => {
                 let ok_h = self.b.build_int_compare(IntPredicate::ULT, i64t.const_int(h as u64, false), len, "").s()?;
                 let go_h = self.b.build_and(ok_k, ok_h, "").s()?;
                 let go_h = likely(self, go_h)?;
@@ -6374,7 +6443,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 v.as_any_value_enum().into_int_value().as_instruction().unwrap().set_volatile(true).s()?;
                 self.b.build_conditional_branch(go, fast, bad).s()?;
             }
-            None => {
+            range::Bound::Unknown => {
                 let go = likely(self, go)?;
                 self.b.build_conditional_branch(go, fast, bad).s()?;
             }
@@ -7208,8 +7277,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 let b = self.boxed(b)?;
                 let i = self.expr(index)?;
                 let i = self.to_i64(i)?;
-                let hi = self.range_of(index).filter(|r| r.0 >= 0 && r.1 < i64::MAX).map(|r| r.1);
-                let r = self.index_fast(b, i, hi, fuse::index_el(self.ty_of(base)).unwrap(), ty)?;
+                let bound = self.bound_of(base, index);
+                let r = self.index_fast(b, i, bound, fuse::index_el(self.ty_of(base)).unwrap(), ty)?;
                 self.drop_tmp(b)?;
                 Ok(r)
             }
@@ -8116,7 +8185,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 let rt = if ty == Ty::Never { Ty::Dyn } else { ty };
                 let mut incoming = Vec::new();
                 self.b.position_at_end(then_bb);
-                let tv = self.block(then)?;
+                let fact = self.ge_fact(cond);
+                self.ge.extend(fact);
+                let tv = self.block(then);
+                if fact.is_some() {
+                    self.ge.pop();
+                }
+                let tv = tv?;
                 if !self.terminated() {
                     let tv = self.as_ty(tv, rt, "branch value")?;
                     let tv = self.own(tv)?;

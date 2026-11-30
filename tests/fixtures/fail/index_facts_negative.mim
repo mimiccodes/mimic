@@ -1,0 +1,8 @@
+// expect-panic: index 5 out of bounds for length 5
+module main
+// `c >= w` with `w` negative: `c - w` can pass the end, so it is checked
+fn main() {
+    let xs = [1 2 3 4 5]
+    let w = 0 - 2
+    print(⍳ (≢ xs) ¨ (c => if c >= w { xs[c - w] } else { 0 }))
+}

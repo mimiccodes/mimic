@@ -5,10 +5,23 @@
 //! (and so made once, before it), the exact check kept for when it fails.
 
 use crate::Cg;
+use inkwell::values::PointerValue;
 use mimic_syntax::ast::{BinOp, Block, Expr, ExprKind, Type, UnOp};
 
 /// The smallest and largest value an expression can take.
 pub type Range = (i64, i64);
+
+/// What is known of an index against its list's length.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Bound {
+    Unknown,
+    /// 0 … this: checked by it, the same at every step
+    Max(i64),
+    /// always below the length (`xs[c]` in `⍳ (≢ xs) ¨ (c => …)`): only
+    /// the list's kind checked, and not that when it was checked before
+    /// the kernel
+    Proven { kinded: bool },
+}
 
 /// How deep calls are followed (`at` calling `clamp` calling nothing).
 pub(crate) const DEPTH: u32 = 4;
@@ -58,6 +71,55 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.call_range(f, &rs, depth - 1)
             }
             _ => None,
+        }
+    }
+
+    /// What is known of `index` against the length of `base` (a list read
+    /// by it): proven below it (facts on the variables), or a range.
+    pub(crate) fn bound_of(&self, base: &Expr, index: &Expr) -> Bound {
+        if self.index_proven(base, index) {
+            let kinded = self.fixed_slot(base).is_some_and(|l| self.kinded.contains(&l));
+            return Bound::Proven { kinded };
+        }
+        match self.range_of(index) {
+            Some((lo, hi)) if lo >= 0 && hi < i64::MAX => Bound::Max(hi),
+            _ => Bound::Unknown,
+        }
+    }
+
+    /// The slot of the variable (not `mut`) that `e` names.
+    fn fixed_slot(&self, e: &Expr) -> Option<PointerValue<'ctx>> {
+        let ExprKind::Path(p) = &e.kind else { return None };
+        if p.len() != 1 {
+            return None;
+        }
+        self.lookup(&p[0]).filter(|l| !l.mutable).map(|l| l.slot)
+    }
+
+    /// `a >= b` (or `a > b`, `b <= a`, `b < a`) of two variables: (a, b),
+    /// a fact in the branch it guards.
+    pub(crate) fn ge_fact(&self, cond: &Expr) -> Option<(PointerValue<'ctx>, PointerValue<'ctx>)> {
+        let ExprKind::Binary { op, lhs, rhs } = &cond.kind else { return None };
+        let (a, b) = match op {
+            BinOp::Ge | BinOp::Gt => (lhs, rhs),
+            BinOp::Le | BinOp::Lt => (rhs, lhs),
+            _ => return None,
+        };
+        Some((self.fixed_slot(a)?, self.fixed_slot(b)?))
+    }
+
+    /// `xs[c]` with `c` below `≢ xs`, or `xs[c - w]` with that, `c >= w`
+    /// and `w` not negative. The facts are kept by the variables' slots, so
+    /// a name bound again inside (a slot of its own) has none of them.
+    fn index_proven(&self, base: &Expr, index: &Expr) -> bool {
+        let Some(l) = self.fixed_slot(base) else { return false };
+        match &index.kind {
+            ExprKind::Path(_) => self.fixed_slot(index).is_some_and(|c| self.below.contains(&(c, l))),
+            ExprKind::Binary { op: BinOp::Sub, lhs, rhs } => {
+                let (Some(c), Some(w)) = (self.fixed_slot(lhs), self.fixed_slot(rhs)) else { return false };
+                self.below.contains(&(c, l)) && self.ge.contains(&(c, w)) && self.range_of(rhs).is_some_and(|r| r.0 >= 0)
+            }
+            _ => false,
         }
     }
 
@@ -157,6 +219,14 @@ pub(crate) fn binary(op: BinOp, a: Option<Range>, b: Option<Range>) -> Option<Ra
                 _ => None,
             }
         }
+        // `x >>> k`, k at least 1: not negative, whatever x is
+        UShr if a.is_none_or(|r| r.0 < 0) => {
+            let (bl, bh) = b?;
+            if bl < 1 || bh > 63 {
+                return None;
+            }
+            Some((0, i64::MAX >> bl))
+        }
         Shr | UShr => {
             let ((al, ah), (bl, bh)) = (a?, b?);
             if al < 0 || bl < 0 || bh > 63 {
@@ -192,5 +262,6 @@ mod tests {
         assert_eq!(binary(Min, binary(Max, Some((0, 0)), None), Some((99, 99))), Some((0, 99)));
         assert_eq!(binary(Mul, binary(Max, Some((0, 0)), None), Some((2, 2))), None);
         assert_eq!(binary(Mul, Some((i64::MAX, i64::MAX)), Some((2, 2))), None);
+        assert_eq!(binary(UShr, None, Some((1, 1))), Some((0, i64::MAX >> 1)));
     }
 }

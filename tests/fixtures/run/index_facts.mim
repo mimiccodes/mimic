@@ -1,0 +1,16 @@
+module main
+
+// `xs[c]` over `⍳ (≢ xs)` and `xs[c - w]` under `if c >= w` (w not
+// negative) are in bounds: read with no check.
+fn row(prev: [i64], w: i64, v: i64) -> [i64] {
+    ⍳ (≢ prev) ¨ (c => if c >= w { prev[c] ⌈ (prev[c - w] + v) } else { prev[c] })
+}
+
+fn main() {
+    let r0 = ⍳ 11 ¨ (_ => 0)
+    let r1 = row(r0, 3, 5)
+    let r2 = row(r1, 4, 7)
+    print(r2)
+    let empty: [i64] = ⍬[i64]
+    print(≢ row(empty, 1, 1))
+}

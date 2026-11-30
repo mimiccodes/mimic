@@ -146,6 +146,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let get = |v: &mimic_ir::Val| self.ir_ranges.get(&v.0).copied();
         match op {
             Op::Int(n) => Some((*n, *n)),
+            Op::Get(v, k) => *self.ir_tuples.get(&v.0)?.get(*k as usize)?,
             Op::Bin(o, a, b) => crate::range::binary(*o, get(a), get(b)),
             Op::Un(mimic_syntax::ast::UnOp::Neg, a) => {
                 let (lo, hi) = get(a)?;
@@ -162,9 +163,9 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     pub(crate) fn ir_body(&mut self, f: &Function) -> R<V<'ctx>> {
-        let saved = std::mem::take(&mut self.ir_ranges);
+        let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples));
         let r = self.ir_body_in(f);
-        self.ir_ranges = saved;
+        (self.ir_ranges, self.ir_tuples) = saved;
         r
     }
 
@@ -229,6 +230,10 @@ impl<'ctx> Cg<'ctx, '_> {
                         }
                     }
                 }
+            }
+            if let Op::Make(xs) = &i.op {
+                let rs = xs.iter().map(|x| self.ir_ranges.get(&x.0).copied()).collect();
+                self.ir_tuples.insert(i.dst.0, rs);
             }
             if i.ty == mimic_ir::Ty::I64 {
                 if let Some(rg) = self.ir_range(&i.op) {
@@ -409,6 +414,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     let mut moved = Vec::new();
                     for ((name, v, t), m) in uses.iter().zip(moves) {
                         let ct = checker_ty(*t);
+                        // a number keeps its range (range.rs)
+                        let rng = if ct == crate::Ty::I64 { self.ir_ranges.get(&v.0).copied() } else { None };
                         // its last use: owned by the expression's slot, moved
                         // on where the old path can, released after it if not
                         if *m {
@@ -424,7 +431,7 @@ impl<'ctx> Cg<'ctx, '_> {
                                 self.move_at.insert(site);
                             }
                             moved.push(crate::Local { name: name.clone(), slot, ty: ct, owned: true, mutable: false, moves: true, range: None });
-                            locals.push(crate::Local { name: name.clone(), slot, ty: ct, owned: true, mutable: false, moves: true, range: None });
+                            locals.push(crate::Local { name: name.clone(), slot, ty: ct, owned: true, mutable: false, moves: true, range: rng });
                             continue;
                         }
                         // a parameter read as it is: its own slot (never
@@ -441,7 +448,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         let val = get(vals, *v)?;
                         let slot = self.entry_alloca(ct, name)?;
                         self.b.build_store(slot, self.basic(val)).s()?;
-                        locals.push(crate::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false, range: None });
+                        locals.push(crate::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false, range: rng });
                     }
                     self.scopes.push(locals);
                     // the lazy lets it reads: fused where it reads them
@@ -695,8 +702,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 Op::Index(v, k, el) => {
                     let b = self.boxed(get(vals, *v)?)?;
                     let i = self.to_i64(get(vals, *k)?)?;
-                    let hi = self.ir_ranges.get(&k.0).filter(|r| r.0 >= 0 && r.1 < i64::MAX).map(|r| r.1);
-                    self.index_fast(b, i, hi, *el, ty)?
+                    let bound = match self.ir_ranges.get(&k.0) {
+                        Some(&(lo, hi)) if lo >= 0 && hi < i64::MAX => crate::range::Bound::Max(hi),
+                        _ => crate::range::Bound::Unknown,
+                    };
+                    self.index_fast(b, i, bound, *el, ty)?
                 }
                 Op::Get(v, k) => {
                     let base = get(vals, *v)?;

@@ -364,6 +364,30 @@ impl<'ctx> Cg<'ctx, '_> {
                             }
                         });
                         let heavy = array_work(body) || self.reaches_heavy(called);
+                        // `⍳ (≢ xs) ¨ (c => …)`, `xs` not `mut`: `c` is below its length
+                        self.pending_below = match &args[0].kind {
+                            ExprKind::Prim { prim: Prim::Iota, args: ia } => match &ia[0].kind {
+                                ExprKind::Prim { prim: Prim::Len, args: la } => match &la[0].kind {
+                                    ExprKind::Path(p) if p.len() == 1 && self.lookup(&p[0]).is_some_and(|l| !l.mutable) => Some((p[0].clone(), false)),
+                                    _ => None,
+                                },
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        // its kind checked here, once, when it is a vector of numbers
+                        if let Some((l, kinded)) = self.pending_below.as_mut() {
+                            let k = caps.iter().position(|(n, _)| n == l);
+                            let el = k.and_then(|k| index_el(caps[k].1));
+                            if let (Some(k), Some(el)) = (k, el) {
+                                let p = plan.slots[slots[k]];
+                                if p.is_pointer_value() {
+                                    let p = p.into_pointer_value();
+                                    *kinded = true;
+                                    self.kind_check_once(p, el)?;
+                                }
+                            }
+                        }
                         let (f, pts, rt) = self.lambda_fn_with(&args[1], &caps)?;
                         let msl = self.gpu_wanted().then(|| self.msl_lambda(&args[1], &caps)).flatten().map(std::rc::Rc::new);
                         // (the captures it divides by: as slots)
