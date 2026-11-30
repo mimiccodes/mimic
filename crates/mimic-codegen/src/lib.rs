@@ -7562,6 +7562,13 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     self.call_rt_ptr("mim_each", &[self.basic(a).into(), self.fn_addr(f).into(), self.i32c(pure)])?
                 } else if prim.arity() == 2 {
+                    if *prim == Prim::MatMul {
+                        self.note(
+                            e.span,
+                            "parallel",
+                            "a matrix product: of floats, with 32,768 multiply-adds or more, through the platform's BLAS (Accelerate on Apple, on its matrix units; OpenBLAS on Linux when installed), else Mimic's own kernel, its columns split over the cores".into(),
+                        );
+                    }
                     let b = self.expr(&args[1])?;
                     let b = self.boxed(b)?;
                     let r = self.call_rt_ptr("mim_prim2", &[self.i32c(*prim as i32), self.basic(a).into(), self.basic(b).into()])?;
