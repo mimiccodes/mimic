@@ -286,8 +286,14 @@ pub fn unique(xs) { keys(map_of(xs, xs)) }
 // `xs` ordered by `key(x)`; equal keys keep their order. `descending: true`
 // for the largest first.
 pub fn sort_by(xs, key, descending: bool = false) {
-    let picked = sort_index(xs ¨ key) ¨ (i => xs[i])
-    if descending { ⌽ picked } else { picked }
+    if descending {
+        // (sorted from the end, then turned round: equal keys keep their
+        // order, as ascending)
+        let r = ⌽ xs
+        ⌽ (sort_index(r ¨ key) ¨ (i => r[i]))
+    } else {
+        sort_index(xs ¨ key) ¨ (i => xs[i])
+    }
 }
 
 // Pairs of elements at the same position, as long as the shorter list.
