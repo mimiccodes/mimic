@@ -133,6 +133,7 @@ main  (src/main.mim:7)
 | `⇶ fused` | A chain of array operations is one loop with no arrays in between, split over the cores when large |
 | `≋ SIMD` | The function runs on several elements at once, with vector instructions |
 | `▣ GPU` | Also compiled for the GPU, used when the arrays are large enough |
+| `? dynamic` | A value whose type is not known when compiling (an untyped `[]`, a list of mixed kinds, a parameter given values of different kinds): boxed and checked as the program runs, several times slower; the reason says where to give it a type |
 | `◷ task` | Starts now and runs while the code after it goes on (waiting on files or the network) |
 | `→ in order` | One after another, because of effects that must keep their order (printing, writing, C calls) |
 | `⏸ waits` | Waits here for running tasks, because this changes what they might read |

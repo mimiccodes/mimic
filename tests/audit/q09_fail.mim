@@ -1,0 +1,14 @@
+module main
+
+// a list with nothing to give its elements a type, and a parameter given
+// values of two kinds: both are compiled with dynamic types
+fn first(xs) {
+    xs[0]
+}
+
+fn main() {
+    let seen = []
+    print(≢ seen)
+    print(first([1 2 3]))
+    print(first(["a" "b"]))
+}

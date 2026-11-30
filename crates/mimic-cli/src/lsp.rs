@@ -971,6 +971,7 @@ impl Server {
                 "waits" => "⏸ waits",
                 "fused" => "⇶ fused",
                 "simd" => "≋ SIMD",
+                "dynamic" => "? dynamic",
                 _ => continue,
             };
             let why = d["why"].as_str().unwrap_or("").to_string();
