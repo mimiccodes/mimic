@@ -143,6 +143,9 @@ pub(crate) struct Plan<'ctx> {
     leaf_lens: Vec<(usize, IntValue<'ctx>)>,
     /// variables already read as leaves: name, slot
     named: Vec<(String, usize)>,
+    /// slots holding a captured list or record, by type: alive through
+    /// the kernel, so its header may be read early (checks leave the loop)
+    live: Vec<(usize, Ty)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -355,6 +358,7 @@ impl<'ctx> Cg<'ctx, '_> {
                             let v = self.b.build_load(self.repr(lt), slot, name).s()?;
                             plan.slots.push(v);
                             slots.push(plan.slots.len() - 1);
+                            plan.live.push((plan.slots.len() - 1, lt));
                             let _ = t;
                         }
                         let mut called = Vec::new();
@@ -364,7 +368,56 @@ impl<'ctx> Cg<'ctx, '_> {
                             }
                         });
                         let heavy = array_work(body) || self.reaches_heavy(called);
-                        let (f, pts, rt) = self.lambda_fn_with(&args[1], &caps)?;
+                        // `⍳ (≢ xs) ¨ (c => …)`, `xs` not `mut`: `c` is below its length
+                        self.pending_below = match &args[0].kind {
+                            ExprKind::Prim { prim: Prim::Iota, args: ia } => match &ia[0].kind {
+                                ExprKind::Prim { prim: Prim::Len, args: la } => match &la[0].kind {
+                                    ExprKind::Path(p) if p.len() == 1 && self.lookup(&p[0]).is_some_and(|l| !l.mutable) => Some((p[0].clone(), false)),
+                                    _ => None,
+                                },
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        // `⍳ n ¨ (c => …)`: `c` is in 0 … n - 1, `n` (its
+                        // variables not `mut`) recomputed in the lambda
+                        // from its captures, for runtime ranges (range.rs)
+                        // a few steps (`⍳ 5`) unroll, their checks folded:
+                        // a check made once would only double the code
+                        self.rt_skip = matches!(&args[0].kind, ExprKind::Prim { prim: Prim::Iota, args: ia }
+                            if ia.len() == 1 && self.range_of(&ia[0]).is_some_and(|(_, hi)| hi <= 16));
+                        self.pending_iota = match &args[0].kind {
+                            ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1 && self.ty_of(&ia[0]) == Ty::I64 => {
+                                let mut fixed = true;
+                                ia[0].walk(&mut |x| {
+                                    if let ExprKind::Path(p) = &x.kind
+                                        && p.len() == 1
+                                        && self.lookup(&p[0]).is_some_and(|l| l.mutable)
+                                    {
+                                        fixed = false;
+                                    }
+                                });
+                                fixed.then(|| ia[0].clone())
+                            }
+                            _ => None,
+                        };
+                        // its kind checked here, once, when it is a vector of numbers
+                        if let Some((l, kinded)) = self.pending_below.as_mut() {
+                            let k = caps.iter().position(|(n, _)| n == l);
+                            let el = k.and_then(|k| index_el(caps[k].1));
+                            if let (Some(k), Some(el)) = (k, el) {
+                                let p = plan.slots[slots[k]];
+                                if p.is_pointer_value() {
+                                    let p = p.into_pointer_value();
+                                    *kinded = true;
+                                    self.kind_check_once(p, el)?;
+                                }
+                            }
+                        }
+                        let made = self.lambda_fn_with(&args[1], &caps);
+                        self.pending_iota = None;
+                        self.rt_skip = false;
+                        let (f, pts, rt) = made?;
                         let msl = self.gpu_wanted().then(|| self.msl_lambda(&args[1], &caps)).flatten().map(std::rc::Rc::new);
                         // (the captures it divides by: as slots)
                         let simd = if self.opt_level >= 2 { self.simd_lambda(&args[1], &caps).map(|(f, g)| (f.get_name().to_str().unwrap().to_string(), g.iter().map(|k| slots[*k]).collect())) } else { None };
@@ -723,6 +776,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let kinds: Vec<BasicTypeEnum<'ctx>> = plan.slots.iter().map(|v| v.get_type()).collect();
         let nslots = kinds.len();
         let root = root.clone();
+        let live = plan.live.clone();
         self.in_new_fn(f, |cg| {
             let ctxp = f.get_nth_param(0).unwrap().into_pointer_value();
             let lo = f.get_nth_param(1).unwrap().into_int_value();
@@ -744,7 +798,13 @@ impl<'ctx> Cg<'ctx, '_> {
             };
             let mut slots = Vec::new();
             for (k, t) in kinds.iter().enumerate() {
-                slots.push(load(cg, k, *t)?);
+                let v = load(cg, k, *t)?;
+                if let Some((_, lt)) = live.iter().find(|(s, _)| *s == k)
+                    && v.is_pointer_value()
+                {
+                    cg.assume_live(v, *lt)?;
+                }
+                slots.push(v);
             }
             let out: BasicValueEnum = load(cg, nslots, cg.ptr.into())?;
             let mask = {
@@ -865,6 +925,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let kinds: Vec<BasicTypeEnum<'ctx>> = plan.slots.iter().map(|v| v.get_type()).collect();
         let nslots = kinds.len();
         let root = root.clone();
+        let live = plan.live.clone();
         // the length, when the program says it (⍳ 100000000): a known bound
         let known_len = plan.lens.iter().find_map(|l| l.get_zero_extended_constant());
         self.in_new_fn(f, |cg| {
@@ -888,7 +949,13 @@ impl<'ctx> Cg<'ctx, '_> {
             };
             let mut slots = Vec::new();
             for (k, t) in kinds.iter().enumerate() {
-                slots.push(load(cg, k, *t)?);
+                let v = load(cg, k, *t)?;
+                if let Some((_, lt)) = live.iter().find(|(s, _)| *s == k)
+                    && v.is_pointer_value()
+                {
+                    cg.assume_live(v, *lt)?;
+                }
+                slots.push(v);
             }
             let out = load(cg, nslots, cg.ptr.into())?.into_pointer_value();
             // chunks start at 0 or later: indices are never negative, which
@@ -1205,7 +1272,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let x = val(*v)?;
                     let slot = self.entry_alloca(ct, name)?;
                     self.b.build_store(slot, self.basic(x)).s()?;
-                    locals.push(super::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false });
+                    locals.push(super::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false, range: None });
                 }
                 self.scopes.push(locals);
                 let mark = self.lazies.len();

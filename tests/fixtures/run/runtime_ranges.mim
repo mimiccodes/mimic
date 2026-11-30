@@ -1,0 +1,29 @@
+module main
+
+// Reads in a map over ⍳ (w2 * h2) by indices computed from sizes known only
+// when running: the indices' ranges computed from them once, before the
+// kernel, and checked then (range.rs); the results the same.
+fn shrink(src: [u8], w: i64, h: i64, w2: i64, h2: i64) -> [i64] {
+    ⍳ (w2 * h2) ¨ (i => {
+        let x = i % w2 * (w - 1) div (w2 - 1)
+        let y = i div w2 * (h - 1) div (h2 - 1)
+        src[y * w + x] + src[(y * w + x + 1) ⌊ (w * h - 1)]
+    })
+}
+
+fn rows(xs: [i64], w: i64) -> [i64] {
+    ⍳ (≢ xs div w) ¨ (r => ⍳ w ¨ (c => xs[r * w + c]) ▷ +/)
+}
+
+fn main() {
+    let (w, h) = (40, 30)
+    let src = bytes::from(⍳ (w * h) ¨ (i => (i * 7) % 256))
+    print(shrink(src, w, h, 9, 7) ▷ +/)
+    print(rows(⍳ 12, 4))
+    // dividends that go below 0, by a captured divisor: floored as always
+    let (k, d) = (17, 5)
+    print(⍳ 40 ¨ (i => (i - k) div d) ▷ +/)
+    print(⍳ 40 ¨ (i => (i - k) % d) ▷ +/)
+    print(⍳ 9 ¨ (i => (i - 4) div d))
+    print(⍳ 9 ¨ (i => (i - 4) % d))
+}

@@ -1,0 +1,10 @@
+// expect-panic: index 6 out of bounds for length 6
+module main
+// the index's range (0 … 7) passes the list's end: the exact check stops it
+fn at(xs: [i64], x: i64) -> i64 {
+    xs[clamp(x, 0, 7)]
+}
+fn main() {
+    let short = [1 2 3 4 5 6]
+    print(at(short, 6))
+}
