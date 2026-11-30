@@ -1,0 +1,14 @@
+module main
+
+// map_of(keys, values) of two typed lists is a typed map: a record read
+// from it changes with `with` directly (E0408 needed `let s: P = …`)
+type P = { x: i64, y: i64 }
+
+fn main() {
+    let m = map_of(["a" "b"], [P { x: 1, y: 2 } P { x: 3, y: 4 }])
+    let u = m["b"]
+    print({ u with y: 9 }.y + u.x)
+    let n = map_of([1 2 3], [10 20 30])
+    print(n[2] + 1)
+    print(keys(n) ▷ +/)
+}
