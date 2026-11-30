@@ -2465,67 +2465,6 @@ pub fn check_types(p: &Program, library: bool) -> Vec<FileDiag> {
     infer(p, &default_roots(p, library)).errors
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::SourceFile;
-    use mimic_syntax::parser::parse_file;
-
-    fn prog(src: &str) -> Program {
-        let f = SourceFile { path: "m.mim".into(), display: "m.mim".into(), src: src.into(), ast: parse_file(src).unwrap(), package: "t".into() };
-        let (p, d) = Program::build(vec![f], "t");
-        assert!(d.is_empty());
-        p
-    }
-    fn fid(p: &Program, n: &str) -> FnId {
-        p.fns.iter().position(|f| f.name == n).unwrap()
-    }
-
-    #[test]
-    fn recursion_and_scalars() {
-        let p = prog("module main\nfn main() { print(fib(30)) }\nfn fib(n) {\n  if n < 2 {\n    return n\n  }\n  fib(n - 1) + fib(n - 2)\n}\n");
-        let t = infer(&p, &default_roots(&p, false));
-        assert!(t.errors.is_empty());
-        assert_eq!(t.spec(&(fid(&p, "fib"), vec![Ty::I64])).ret, Ty::I64);
-        assert_eq!(t.spec(&(fid(&p, "main"), vec![])).ret, Ty::Unit);
-    }
-
-    #[test]
-    fn arrays_and_reductions() {
-        let p = prog("module main\nfn main() { print(f(⍳ 20)) }\nfn f(xs) { (xs × 2.0 ▷ +/) + (xs ▷ ≢) }\n");
-        let t = infer(&p, &default_roots(&p, false));
-        // ⍳ 20: longer than MAX_FIXED, so its length is not carried
-        assert_eq!(t.spec(&(fid(&p, "f"), vec![Ty::Arr(El::I64, 0)])).ret, Ty::F64);
-        let p = prog("module main\nfn main() { print(f(⍳ 5)) }\nfn f(xs) { xs × 2 ▷ +/ }\n");
-        let t = infer(&p, &default_roots(&p, false));
-        // ⍳ 5: five numbers, a length the compiler knows
-        assert_eq!(t.spec(&(fid(&p, "f"), vec![Ty::Arr(El::I64, 5)])).ret, Ty::I64);
-    }
-
-    #[test]
-    fn mixed_branches_are_dynamic() {
-        let p = prog("module main\nfn main() { print(g(true)) }\nfn g(c) { if c { 1 } else { 2.5 } }\n");
-        let t = infer(&p, &default_roots(&p, false));
-        assert_eq!(t.spec(&(fid(&p, "g"), vec![Ty::Bool])).ret, Ty::Dyn);
-    }
-
-    #[test]
-    fn annotations_coerce_and_report() {
-        let p = prog("module main\nfn main() {\n  print(h(3))\n  print(k(2.5))\n}\nfn h(x: f64) -> f64 { x }\nfn k(n: i64) -> i64 { n }\n");
-        let t = infer(&p, &default_roots(&p, false));
-        assert_eq!(t.spec(&(fid(&p, "h"), vec![Ty::I64])).params, vec![Ty::F64], "i64 coerces into an f64 parameter");
-        assert!(t.errors.iter().any(|e| e.diag.msg.contains("argument `n` of `k`: expected i64, found f64") && e.diag.span.line == 4), "{:?}", t.errors.iter().map(|e| &e.diag.msg).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn mutation_joins() {
-        let p = prog("module main\nfn main() {\n  let mut x = 1\n  x = 2.5\n  print(x)\n}\n");
-        let t = infer(&p, &default_roots(&p, false));
-        let s = t.spec(&(fid(&p, "main"), vec![]));
-        assert!(s.lets.values().any(|t| *t == Ty::Dyn));
-    }
-}
-
 /// Where `fid` (specialised as `spec`) falls back to dynamic types: each
 /// `let` whose value has no type known when compiling, each parameter
 /// without a declared type that has none, and a result with none, with the
@@ -2595,4 +2534,65 @@ pub fn dynamic_origins(p: &Program, fid: FnId, spec: &Spec) -> Vec<(Span, String
         out.push((d.span, format!("its result has no fixed type: {}", tail.map(why).unwrap_or_else(|| "its value's type is not known when compiling".into()))));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SourceFile;
+    use mimic_syntax::parser::parse_file;
+
+    fn prog(src: &str) -> Program {
+        let f = SourceFile { path: "m.mim".into(), display: "m.mim".into(), src: src.into(), ast: parse_file(src).unwrap(), package: "t".into() };
+        let (p, d) = Program::build(vec![f], "t");
+        assert!(d.is_empty());
+        p
+    }
+    fn fid(p: &Program, n: &str) -> FnId {
+        p.fns.iter().position(|f| f.name == n).unwrap()
+    }
+
+    #[test]
+    fn recursion_and_scalars() {
+        let p = prog("module main\nfn main() { print(fib(30)) }\nfn fib(n) {\n  if n < 2 {\n    return n\n  }\n  fib(n - 1) + fib(n - 2)\n}\n");
+        let t = infer(&p, &default_roots(&p, false));
+        assert!(t.errors.is_empty());
+        assert_eq!(t.spec(&(fid(&p, "fib"), vec![Ty::I64])).ret, Ty::I64);
+        assert_eq!(t.spec(&(fid(&p, "main"), vec![])).ret, Ty::Unit);
+    }
+
+    #[test]
+    fn arrays_and_reductions() {
+        let p = prog("module main\nfn main() { print(f(⍳ 20)) }\nfn f(xs) { (xs × 2.0 ▷ +/) + (xs ▷ ≢) }\n");
+        let t = infer(&p, &default_roots(&p, false));
+        // ⍳ 20: longer than MAX_FIXED, so its length is not carried
+        assert_eq!(t.spec(&(fid(&p, "f"), vec![Ty::Arr(El::I64, 0)])).ret, Ty::F64);
+        let p = prog("module main\nfn main() { print(f(⍳ 5)) }\nfn f(xs) { xs × 2 ▷ +/ }\n");
+        let t = infer(&p, &default_roots(&p, false));
+        // ⍳ 5: five numbers, a length the compiler knows
+        assert_eq!(t.spec(&(fid(&p, "f"), vec![Ty::Arr(El::I64, 5)])).ret, Ty::I64);
+    }
+
+    #[test]
+    fn mixed_branches_are_dynamic() {
+        let p = prog("module main\nfn main() { print(g(true)) }\nfn g(c) { if c { 1 } else { 2.5 } }\n");
+        let t = infer(&p, &default_roots(&p, false));
+        assert_eq!(t.spec(&(fid(&p, "g"), vec![Ty::Bool])).ret, Ty::Dyn);
+    }
+
+    #[test]
+    fn annotations_coerce_and_report() {
+        let p = prog("module main\nfn main() {\n  print(h(3))\n  print(k(2.5))\n}\nfn h(x: f64) -> f64 { x }\nfn k(n: i64) -> i64 { n }\n");
+        let t = infer(&p, &default_roots(&p, false));
+        assert_eq!(t.spec(&(fid(&p, "h"), vec![Ty::I64])).params, vec![Ty::F64], "i64 coerces into an f64 parameter");
+        assert!(t.errors.iter().any(|e| e.diag.msg.contains("argument `n` of `k`: expected i64, found f64") && e.diag.span.line == 4), "{:?}", t.errors.iter().map(|e| &e.diag.msg).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn mutation_joins() {
+        let p = prog("module main\nfn main() {\n  let mut x = 1\n  x = 2.5\n  print(x)\n}\n");
+        let t = infer(&p, &default_roots(&p, false));
+        let s = t.spec(&(fid(&p, "main"), vec![]));
+        assert!(s.lets.values().any(|t| *t == Ty::Dyn));
+    }
 }
