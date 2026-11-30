@@ -1351,7 +1351,6 @@ impl<'ctx> Cg<'ctx, '_> {
             start.push(RegField::Num(self.basic(v), t));
         }
         let extra_start: Vec<RegField<'ctx>> = start.split_off(if from.is_some() { own_n } else { 0 });
-        let mut start = start;
         for (k, kind) in kinds.iter().enumerate().filter(|_| from.is_none()) {
             let fp = self.slot_ptr(shell, k)?;
             start.push(match *kind {
