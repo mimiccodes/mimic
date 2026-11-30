@@ -1530,9 +1530,27 @@ impl Checker<'_> {
                 }
             }
             ExprKind::Unary { expr, .. } => self.expr(expr),
-            ExprKind::Binary { lhs, rhs, .. } => {
+            ExprKind::Binary { op, lhs, rhs } => {
                 self.expr(lhs);
                 self.expr(rhs);
+                // a function named where a number is meant: `math::pi * r`
+                // passed and stopped the program when it ran
+                if !matches!(op, BinOp::Eq | BinOp::Ne) {
+                    for side in [lhs, rhs] {
+                        if let ExprKind::Path(path) = &side.kind
+                            && !(path.len() == 1 && self.lookup(&path[0]).is_some())
+                            && let Ok(Resolved::Fn(f)) = self.p.resolve(self.module, path)
+                        {
+                            let name = path.join("::");
+                            let mut d = Diag::new(&C::TYPE_MISMATCH, format!("`{name}` is a function, not a value: `{}` needs numbers", op.symbol()), side.span);
+                            if self.p.fns[f].arity() == 0 {
+                                let end = mimic_syntax::span_at(&self.p.files[self.file].src, side.span.end, side.span.end);
+                                d = d.fix_edits(format!("call it: `{name}()`"), vec![Edit { file: None, span: end, text: "()".into() }], Applicability::MachineApplicable);
+                            }
+                            self.err(d);
+                        }
+                    }
+                }
             }
             ExprKind::Prim { prim, args } => {
                 if args.len() != prim.arity() {
