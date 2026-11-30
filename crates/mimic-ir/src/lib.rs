@@ -67,6 +67,12 @@ pub trait Hints {
     /// (its callers hand over a reference).
     fn takes(&mut self, key: &mimic_check::types::Key) -> Vec<bool>;
 
+    /// Whether a loop over a record of type `tid` can keep its fields in
+    /// registers on this target (each a number or a list of i64).
+    fn reg_record(&mut self, _tid: usize) -> bool {
+        false
+    }
+
     /// Whether the old path would run some statements of a block with
     /// these statements apart (independent calls in parallel, a call with
     /// effects as a task): the IR runs everything in order, so it leaves
@@ -379,7 +385,13 @@ pub enum Op {
     /// is given it (takes it on or releases it) and yields the next one,
     /// owned; `done` borrows it. `moved`: `init` handed over as it is (its
     /// last use), else the loop holds a reference of its own.
-    Loop { init: Val, var: Val, count: Option<Val>, done: Option<Region>, step: Region, moved: bool },
+    /// `extra`: a loop made of a function calling itself last (a heap's
+    /// sift, inlined in a step): the record state carries these numbers as
+    /// fields after its own (the function's other parameters, and a truth
+    /// value first: the call that returns instead of calling itself sets
+    /// it), read and written as fields `n`, `n + 1`, … of the record. Only
+    /// a loop kept in registers has them ([`tail_loops_ok`]).
+    Loop { init: Val, var: Val, count: Option<Val>, done: Option<Region>, step: Region, moved: bool, extra: Vec<Val> },
 }
 
 /// One change of a list of i64 (in a [`Op::With`]'s `changes`).
@@ -516,7 +528,7 @@ impl Op {
             Op::Make(xs) => xs.clone(),
             Op::Embed { uses, .. } => uses.iter().map(|(_, v, _)| *v).collect(),
             Op::If { cond, .. } => vec![*cond],
-            Op::Loop { init, count, .. } => std::iter::once(*init).chain(*count).collect(),
+            Op::Loop { init, count, extra, .. } => std::iter::once(*init).chain(*count).chain(extra.iter().copied()).collect(),
         }
     }
 
@@ -632,10 +644,32 @@ pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &R
                         return None;
                     }
                 }
+                // a function calling itself last, inlined as a loop over
+                // the record (with numbers of its own, see Op::Loop's
+                // `extra`): its fields stay in registers through it too
+                Op::Loop { init, var, count: None, done: Some(d), step: st, extra, .. } if *init == cur && may_change && !extra.is_empty() => {
+                    if walk(d, *var, list, d, false) != Some(*var) || d.result == Some(*var) {
+                        return None;
+                    }
+                    let c = walk(st, *var, list, st, true)?;
+                    if c == *var || st.result != Some(c) {
+                        return None;
+                    }
+                    cur = i.dst;
+                }
+                // an `if` giving a number that only reads the record (`l <
+                // s.size and s.heap[l] < s.heap[k]`)
+                Op::If { cond, then, els } if *cond != cur && !matches!(i.ty, Ty::Rec(_)) && then.result != Some(cur) && els.result != Some(cur) => {
+                    if walk(then, cur, list, whole, may_change)? != cur || walk(els, cur, list, whole, may_change)? != cur {
+                        return None;
+                    }
+                }
                 Op::If { cond, then, els } if *cond != cur && (then.mentions(cur) || els.mentions(cur)) && may_change => {
                     let a = walk(then, cur, list, whole, true)?;
                     let b = walk(els, cur, list, whole, true)?;
-                    if then.result != Some(a) || els.result != Some(b) || a == cur || b == cur {
+                    // (a branch may give the record back as it was: `if v < 0
+                    // { s } else { … }`)
+                    if then.result != Some(a) || els.result != Some(b) {
                         return None;
                     }
                     cur = i.dst;
@@ -655,6 +689,24 @@ pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &R
         return false;
     }
     walk(step, var, list, step, true).is_some_and(|c| c != var && step.result == Some(c))
+}
+
+/// Whether every loop of `f` carrying numbers of its own (a function
+/// calling itself, inlined: Op::Loop's `extra`) keeps its record in
+/// registers: as a loop of its own, or inside a loop over that record that
+/// does. `reg`: whether a record of that type can be (the target, its
+/// fields).
+pub fn tail_loops_ok(f: &Function, reg: &mut dyn FnMut(usize) -> bool) -> bool {
+    fn go(r: &Region, inside: bool, reg: &mut dyn FnMut(usize) -> bool) -> bool {
+        r.insts.iter().all(|i| match &i.op {
+            Op::Loop { var, done, step, extra, .. } => {
+                let regs = matches!(i.ty, Ty::Rec(mimic_check::types::Ty::Obj(t)) if reg(t as usize)) && reg_loops().1 && record_in_registers(*var, i.ty, done.as_ref(), step);
+                (extra.is_empty() || inside) && done.as_ref().is_none_or(|d| go(d, inside || regs, reg)) && go(step, inside || regs, reg)
+            }
+            op => op.regions().into_iter().all(|g| go(g, inside, reg)),
+        })
+    }
+    go(&f.body, false, reg)
 }
 
 /// Whether the instruction gives a value on the heap it owns (a list or a
@@ -781,13 +833,14 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             Op::SetAt(v, k, x) => {
                 let _ = writeln!(out, "{v} with [{k}] = {x}: {}", i.ty.name());
             }
-            Op::Loop { init, var, count, done, step, .. } => {
+            Op::Loop { init, var, count, done, step, extra, .. } => {
+                let ex = if extra.is_empty() { String::new() } else { format!(" carrying ({})", extra.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")) };
                 match count {
                     Some(n) => {
-                        let _ = writeln!(out, "loop {var} = {init}, {n} times: {} {{", i.ty.name());
+                        let _ = writeln!(out, "loop {var} = {init}{ex}, {n} times: {} {{", i.ty.name());
                     }
                     None => {
-                        let _ = writeln!(out, "loop {var} = {init}: {} {{", i.ty.name());
+                        let _ = writeln!(out, "loop {var} = {init}{ex}: {} {{", i.ty.name());
                     }
                 }
                 if let Some(d) = done {
@@ -1007,7 +1060,12 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 }
                 ty(*x, types)?;
             }
-            Op::Loop { init, var, count, done, step, .. } => {
+            Op::Loop { init, var, count, done, step, extra, .. } => {
+                for x in extra {
+                    if !matches!(ty(*x, types)?, Ty::I64 | Ty::F64 | Ty::Bool) {
+                        return Err(format!("{}: the loop {} carries {x}, not a number", f.name, i.dst));
+                    }
+                }
                 let st = ty(*init, types)?;
                 if st != i.ty {
                     return Err(format!("{}: the loop {} starts as another type", f.name, i.dst));
