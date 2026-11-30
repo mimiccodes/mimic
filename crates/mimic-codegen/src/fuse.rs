@@ -368,10 +368,12 @@ impl<'ctx> Cg<'ctx, '_> {
                         });
                         let heavy = array_work(body) || self.reaches_heavy(called);
                         // `i % w` and `i div w` of the index by a captured
-                        // number: counters instead (not with a GPU or vector
-                        // version, which divide as written)
-                        let divisors = if matches!(*arg, Node::Index) && !self.gpu_wanted() { self.index_divisions(params, body, &caps) } else { Vec::new() };
-                        let simd = if self.opt_level >= 2 && divisors.is_empty() { self.simd_lambda(&args[1], &caps).map(|(f, g)| (f.get_name().to_str().unwrap().to_string(), g.iter().map(|k| slots[*k]).collect())) } else { None };
+                        // number: counters instead (where no GPU or vector
+                        // version is made, which divide as written)
+                        // (a vector version, when there is one, runs several
+                        // elements at once, divisions and all: kept)
+                        let simd = if self.opt_level >= 2 { self.simd_lambda(&args[1], &caps).map(|(f, g)| (f.get_name().to_str().unwrap().to_string(), g.iter().map(|k| slots[*k]).collect())) } else { None };
+                        let divisors = if simd.is_none() && matches!(*arg, Node::Index) && !self.gpu_wanted() { self.index_divisions(params, body, &caps) } else { Vec::new() };
                         let mut divs = Vec::new();
                         if simd.is_none() && !divisors.is_empty() {
                             let mut ks: Vec<usize> = Vec::new();
