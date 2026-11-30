@@ -348,6 +348,8 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         native_frame: false,
         cur_depth: None,
         lambdas: 0,
+        div_hints: Vec::new(),
+        div_vals: HashMap::new(),
         heaps: Default::default(),
         descs: Default::default(),
         lazies: Vec::new(),
@@ -756,6 +758,13 @@ struct Cg<'ctx, 'p> {
     /// Recursion depth (hidden `i32` argument of `Native` bodies).
     cur_depth: Option<IntValue<'ctx>>,
     lambdas: usize,
+    /// `⍳ n ¨ (i => … i % w … i div w …)`, `w` captured: the lambda being
+    /// compiled takes `i div w` and `i % w` as arguments of its own, kept by
+    /// the kernel as counters (no division per element). Its expressions'
+    /// ids → (which divisor, `%` rather than `div`), and while compiling it,
+    /// each expression's value.
+    div_hints: Vec<(usize, usize, bool)>,
+    div_vals: HashMap<usize, IntValue<'ctx>>,
     /// Runtime descriptors of record types / union variants.
     descs: std::cell::RefCell<HashMap<(TypeId, Option<usize>), PointerValue<'ctx>>>,
     /// `let` bindings of array expressions that are fused into their uses
@@ -3833,10 +3842,32 @@ impl<'ctx> Cg<'ctx, '_> {
         let rt = if rt == Ty::Never { Ty::Dyn } else { rt };
         let mut all: Vec<Ty> = pts.clone();
         all.extend(caps.iter().map(|(_, t)| *t));
+        // (`i div w` and `i % w` given: two numbers per divisor, after the
+        // captures)
+        let hints = std::mem::take(&mut self.div_hints);
+        let ndiv = hints.iter().map(|h| h.1 + 1).max().unwrap_or(0);
+        let base = all.len();
+        all.extend(std::iter::repeat_n(Ty::I64, 2 * ndiv));
         self.lambdas += 1;
         let f = self.module.add_function(&format!("_mimic_each_{}", self.lambdas), self.fn_type(&all, rt), Some(Linkage::Internal));
         let names: Vec<String> = params.iter().cloned().chain(caps.iter().map(|(n, _)| n.clone())).collect();
         self.in_new_fn(f, |cg| {
+            let saved_divs = std::mem::take(&mut cg.div_vals);
+            for (eid, k, is_mod) in &hints {
+                let p = f.get_nth_param((base + 2 * k + *is_mod as usize) as u32).ok_or("internal compiler error: a division's argument")?;
+                cg.div_vals.insert(*eid, p.into_int_value());
+            }
+            let r = cg.lambda_body(f, params, body, &names, &all, rt, own_first);
+            cg.div_vals = saved_divs;
+            r
+        })?;
+        Ok((f, pts, rt))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lambda_body(&mut self, f: FunctionValue<'ctx>, _params: &[String], body: &Expr, names: &[String], all: &[Ty], rt: Ty, own_first: bool) -> R<()> {
+        let cg = self;
+        {
             cg.cur_ret = rt;
             cg.ret_what = "lambda result".into();
             // the kernel already runs in parallel: calls stay native (not the
@@ -3844,12 +3875,12 @@ impl<'ctx> Cg<'ctx, '_> {
             cg.native_frame = true;
             cg.cur_depth = Some(cg.ctx.i32_type().const_zero());
             let mut locals = Vec::new();
-            for (i, (name, pt)) in names.iter().zip(&all).enumerate() {
+            for (i, (name, pt)) in names.iter().zip(all).enumerate() {
                 let slot = cg.entry_alloca(*pt, name)?;
                 cg.b.build_store(slot, f.get_nth_param(i as u32).unwrap()).s()?;
                 let owned = own_first && i == 0;
                 if owned {
-                    let sites = owned::move_site(name, &[body.as_ref()]).map(|s| vec![s]).or_else(|| owned::tail_with_sites_expr(name, body)).unwrap_or_default();
+                    let sites = owned::move_site(name, &[body]).map(|s| vec![s]).or_else(|| owned::tail_with_sites_expr(name, body)).unwrap_or_default();
                     cg.move_at.extend(sites);
                     if matches!(pt, Ty::Tup(_)) {
                         cg.take_fields = tuple_takes(name, body);
@@ -3862,9 +3893,9 @@ impl<'ctx> Cg<'ctx, '_> {
             if !cg.terminated() {
                 cg.ret(v)?;
             }
+            let _ = f;
             Ok(())
-        })?;
-        Ok((f, pts, rt))
+        }
     }
 
     fn lambda_fn(&mut self, e: &Expr) -> R<(FunctionValue<'ctx>, Vec<Ty>, Ty)> {
@@ -7362,6 +7393,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 phi.add_incoming(&[(&self.basic(sv), short_end), (&self.basic(r), more_end)]);
                 self.as_ty(V::P(phi.as_basic_value().into_pointer_value(), true), ty, "operator result")
             }
+            // `i div w`, `i % w` the kernel keeps as counters
+            ExprKind::Binary { .. } if let Some(v) = self.div_vals.get(&id(e)) => Ok(V::I(*v)),
             ExprKind::Binary { op, lhs, rhs } => {
                 let a = self.expr(lhs)?;
                 let b = self.expr(rhs)?;
