@@ -60,12 +60,31 @@ struct Lower<'a> {
     /// 4)`) has its body lowered in place too, so the state stays the
     /// step's own value.
     in_step: u32,
+    /// A function calling itself last may be lowered as a loop when
+    /// inlined in a step ([`Lower::tail_loop`]); off on a second try.
+    tail_loops: bool,
+    /// The functions being lowered as such loops, innermost last: the
+    /// function, its record's own field count, and the next states made
+    /// where it calls itself.
+    tail_self: Vec<(FnId, u32, usize, Vec<Val>)>,
 }
 
 /// The IR of `fid` specialised as `spec`, if the IR covers all of it.
 /// `takes`: the parameters it takes over (owned here).
 pub fn function(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool], hints: &mut dyn crate::Hints) -> Option<Function> {
-    let FnKind::User(decl) = &p.fns[fid].kind else { return None };
+    // a loop made of a function calling itself, inlined in a step, is
+    // kept only where its record stays in registers; else lowered again
+    // without (the call left as it was)
+    match function_with(p, fid, spec.clone(), takes, hints, true) {
+        Err(()) => function_with(p, fid, spec, takes, hints, false).ok().flatten(),
+        Ok(f) => f,
+    }
+}
+
+/// `Err`: lowered with a loop made of a function calling itself that would
+/// not stay in registers (try again without).
+fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool], hints: &mut dyn crate::Hints, tail_loops: bool) -> Result<Option<Function>, ()> {
+    let FnKind::User(decl) = &p.fns[fid].kind else { return Ok(None) };
     let miss = |why: &str| {
         if crate::why() {
             eprintln!("mimic: IR: `{}` stays on the old path: {why}", p.fn_path(fid).join("::"));
@@ -77,7 +96,7 @@ pub fn function(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool],
     };
     let mut params = Vec::new();
     for (prm, t) in decl.params.iter().zip(&spec.params) {
-        let Some(it) = Ty::of(p, *t) else { return miss(&format!("parameter `{}` is of type `{}`", prm.name, mimic_check::types::show(p, *t))) };
+        let Some(it) = Ty::of(p, *t) else { return Ok(miss(&format!("parameter `{}` is of type `{}`", prm.name, mimic_check::types::show(p, *t)))) };
         params.push((prm.name.clone(), it));
     }
     // (a tuple holding values on the heap, written out as the body's last
@@ -93,21 +112,21 @@ pub fn function(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool],
     let ret = match (Ty::of(p, spec.ret), tail_tuple) {
         (Some(t), _) => t,
         (None, Some(_)) => Ty::Rec(spec.ret),
-        (None, None) => return miss(&format!("it returns a `{}`", mimic_check::types::show(p, spec.ret))),
+        (None, None) => return Ok(miss(&format!("it returns a `{}`", mimic_check::types::show(p, spec.ret)))),
     };
     if runs_apart(hints, &decl.body) {
-        return miss("the old path runs some of its calls apart (in parallel, or as a task)");
+        return Ok(miss("the old path runs some of its calls apart (in parallel, or as a task)"));
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0 };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, tail_loops, tail_self: Vec::new() };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     for (i, (name, t)) in params.iter().enumerate() {
         let op = if takes.get(i).copied().unwrap_or(false) {
             // (taken over: a value on the heap the function owns)
             if !matches!(t, Ty::List(_) | Ty::Rec(_)) {
-                return miss(&format!("parameter `{name}` is taken over but not on the heap"));
+                return Ok(miss(&format!("parameter `{name}` is taken over but not on the heap")));
             }
             Op::Take(i as u32)
         } else {
@@ -118,15 +137,15 @@ pub fn function(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool],
     }
     let Some(r) = l.block(&mut body, &decl.body) else {
         let at = l.miss.take().unwrap_or_else(|| "a statement it does not cover".into());
-        return miss(&at);
+        return Ok(miss(&at));
     };
     if l.bail {
-        return miss("an expression left to the old path would take over a variable");
+        return Ok(miss("an expression left to the old path would take over a variable"));
     }
     // what the body gives must be what the function returns
     let rt = l.types[r.0 as usize];
     if ret != Ty::Unit && rt != ret {
-        return miss("its body gives another type than it returns");
+        return Ok(miss("its body gives another type than it returns"));
     }
     body.result = Some(r);
     let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined };
@@ -134,13 +153,16 @@ pub fn function(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool],
     crate::sink::function(&mut f);
     crate::fold::function(&mut f);
     crate::own::function(&mut f);
+    if tail_loops && !crate::tail_loops_ok(&f, &mut |tid| l.hints.reg_record(tid)) {
+        return Err(());
+    }
     if !crate::worth(&f) {
-        return miss("it only leaves expressions to the old path, which compiles them as well on its own");
+        return Ok(miss("it only leaves expressions to the old path, which compiles them as well on its own"));
     }
     if crate::copies::on() {
         crate::copies::scan(p, fid, &f);
     }
-    Some(f)
+    Ok(Some(f))
 }
 
 /// Whether the old path runs some statements of a block of `body` apart
@@ -432,6 +454,31 @@ impl Lower<'_> {
         }
         let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return None };
         let FnKind::User(d) = &self.p.fns[f].kind else { return None };
+        // the function being lowered as a loop calling itself (last): the
+        // next state, its record with the call's other arguments as the
+        // numbers it carries
+        if let Some((tf, n, _, _)) = self.tail_self.last().cloned()
+            && tf == f
+            && self.inside.last() == Some(&f)
+            && d.params.len() == args.len()
+        {
+            let key = self.spec.calls.get(&id(e))?.clone();
+            let cs = self.hints.spec(&key)?;
+            if !std::rc::Rc::ptr_eq(&cs, &self.spec) && *cs != *self.spec {
+                return None;
+            }
+            let Ty::Rec(rt) = self.ty(&args[0])? else { return None };
+            let tid = tail_tid(rt)?;
+            let base = self.expr(r, &args[0])?;
+            let mut fields = vec![(n, self.emit(r, Ty::Bool, Op::Bool(false), e.span))];
+            for (j, a) in args.iter().enumerate().skip(1) {
+                fields.push((n + j as u32, self.expr(r, a)?));
+            }
+            let moves = vec![false; fields.len()];
+            let next = self.emit(r, Ty::Rec(rt), Op::With { base, tid, fields, moved: false, moves, changes: Vec::new() }, e.span);
+            self.tail_self.last_mut()?.3.push(next);
+            return Some(next);
+        }
         if f == self.fid || self.inside.contains(&f) || d.params.len() != args.len() || self.inline_depth > 0 {
             return None;
         }
@@ -461,8 +508,15 @@ impl Lower<'_> {
             };
             binds.push((prm.name.clone(), x, t));
         }
+        // a function calling itself last (a heap's sift), its record first
+        // and given back: lowered as a loop over the record, the other
+        // parameters carried as numbers (Op::Loop's `extra`)
+        let tail = if self.tail_loops && self.in_step > 0 { self.tail_loop_shape(f, d, &binds, ret) } else { None };
         let mut names: Vec<String> = d.params.iter().map(|q| q.name.clone()).collect();
         d.body.bound_names(&mut names);
+        if let Some((tid, n)) = tail {
+            return self.tail_loop(r, e, f, cs, binds, names, tid, n, ret, undo_marks(mark, env_mark, n_inl));
+        }
         self.inlined.push((f, cs.clone()));
         let ctx = self.inlined.len() as u32;
         let saved = (
@@ -514,6 +568,161 @@ impl Lower<'_> {
         at(&mut body, e.span);
         r.insts.append(&mut body.insts);
         Some(out)
+    }
+}
+
+/// The record type a loop made of a function calling itself steps.
+fn tail_tid(t: mimic_check::types::Ty) -> Option<usize> {
+    match t {
+        mimic_check::types::Ty::Obj(id) => Some(mimic_check::types::obj_tid(id)),
+        _ => None,
+    }
+}
+
+/// Where to cut back to when an inlining gives up.
+#[derive(Clone, Copy)]
+struct Marks {
+    insts: usize,
+    env: usize,
+    inlined: usize,
+}
+
+fn undo_marks(insts: usize, env: usize, inlined: usize) -> Marks {
+    Marks { insts, env, inlined }
+}
+
+impl Lower<'_> {
+    /// Whether `f` (declared `d`, its arguments `binds`) is a function
+    /// calling itself only last, its first parameter a record of the type
+    /// it returns and the others numbers, whose record can stay in
+    /// registers: that record's type and own field count.
+    fn tail_loop_shape(&mut self, f: FnId, d: &mimic_syntax::ast::FnDecl, binds: &[(String, Val, Ty)], ret: Ty) -> Option<(usize, u32)> {
+        let (_, _, t0) = binds.first()?;
+        let Ty::Rec(rt) = *t0 else { return None };
+        if *t0 != ret || binds[1..].iter().any(|b| !matches!(b.2, Ty::I64 | Ty::F64 | Ty::Bool)) {
+            return None;
+        }
+        let tid = tail_tid(rt)?;
+        let mimic_syntax::ast::TypeKind::Record(fs) = &self.p.types[tid].decl.kind else { return None };
+        let n = fs.len() as u32;
+        let m = self.p.fns[f].module;
+        let calls_f = |x: &Expr| matches!(&x.kind, ExprKind::Call { callee, .. } if matches!(&callee.kind, ExprKind::Path(p) if matches!(self.p.lookup(m, p), Some(Resolved::Fn(g)) if g == f)));
+        let mut all = 0usize;
+        d.body.walk(&mut |x| {
+            if calls_f(x) {
+                all += 1;
+            }
+        });
+        // (in last position: a block's value, an `if`'s branches)
+        fn last(e: &Expr, calls_f: &dyn Fn(&Expr) -> bool) -> usize {
+            match &e.kind {
+                _ if calls_f(e) => 1,
+                ExprKind::If { then, els, .. } => last_b(then, calls_f) + els.as_deref().map_or(0, |x| last(x, calls_f)),
+                ExprKind::Block(b) => last_b(b, calls_f),
+                _ => 0,
+            }
+        }
+        fn last_b(b: &Block, calls_f: &dyn Fn(&Expr) -> bool) -> usize {
+            b.tail.as_deref().map_or(0, |t| last(t, calls_f))
+        }
+        // its arguments must not call it again
+        let tails = last_b(&d.body, &calls_f);
+        if all == 0 || tails != all {
+            return None;
+        }
+        self.hints.reg_record(tid).then_some((tid, n))
+    }
+
+    /// `f`'s body lowered as a loop (see [`Lower::tail_loop_shape`]): its
+    /// record the loop's state, its other parameters fields `n + 1, …` of
+    /// it and field `n` set where it returns; a call of itself last the next
+    /// state ([`Lower::inline_call`]), anything else it gives the last.
+    #[allow(clippy::too_many_arguments)]
+    fn tail_loop(&mut self, r: &mut Region, e: &Expr, f: FnId, cs: std::rc::Rc<Spec>, binds: Vec<(String, Val, Ty)>, names: Vec<String>, tid: usize, n: u32, ret: Ty, marks: Marks) -> Option<Val> {
+        let FnKind::User(d) = &self.p.fns[f].kind else { return None };
+        let span = e.span;
+        let init = binds[0].1;
+        let mut extra = vec![self.emit(r, Ty::Bool, Op::Bool(false), span)];
+        extra.extend(binds[1..].iter().map(|b| b.1));
+        let var = Val(self.next);
+        self.next += 1;
+        self.types.push(ret);
+        let mut done = Region::default();
+        let flag = self.emit(&mut done, Ty::Bool, Op::Field { base: var, tid, k: n, borrow: true, take: false }, span);
+        done.result = Some(flag);
+        let mut step = Region::default();
+        let mut env = vec![(binds[0].0.clone(), var, ret)];
+        for (j, (name, _, t)) in binds.iter().enumerate().skip(1) {
+            let x = self.emit(&mut step, *t, Op::Field { base: var, tid, k: n + j as u32, borrow: true, take: false }, span);
+            env.push((name.clone(), x, *t));
+        }
+        self.inlined.push((f, cs.clone()));
+        let ctx = self.inlined.len() as u32;
+        let saved = (
+            std::mem::replace(&mut self.spec, cs),
+            std::mem::replace(&mut self.module, self.p.fns[f].module),
+            std::mem::replace(&mut self.env, env),
+            std::mem::replace(&mut self.local_names, names),
+            std::mem::take(&mut self.lazies),
+            std::mem::replace(&mut self.bail, false),
+            std::mem::replace(&mut self.ctx, ctx),
+            self.miss.take(),
+        );
+        self.inside.push(f);
+        self.tail_self.push((f, n, tid, Vec::new()));
+        let out = self.block(&mut step, &d.body);
+        let (_, _, _, nexts) = self.tail_self.pop()?;
+        self.inside.pop();
+        let bailed = self.bail;
+        let (spec, module, env, names, lazies, bail, ctx, miss) = saved;
+        (self.spec, self.module, self.local_names, self.lazies, self.bail, self.ctx, self.miss) = (spec, module, names, lazies, bail, ctx, miss);
+        self.env = env;
+        let give_up = |l: &mut Self, r: &mut Region| {
+            r.insts.truncate(marks.insts);
+            l.env.truncate(marks.env);
+            l.inlined.truncate(marks.inlined);
+            None
+        };
+        let out = match out {
+            Some(v) if !bailed && self.types[v.0 as usize] == ret => v,
+            _ => return give_up(self, r),
+        };
+        step.result = Some(out);
+        // each value given last that is not a next state: the last one
+        // (field n set)
+        fn finish(l: &mut Lower, g: &mut Region, nexts: &[Val], tid: usize, n: u32, ret: Ty, span: mimic_syntax::Span) {
+            let Some(v) = g.result else { return };
+            if nexts.contains(&v) {
+                return;
+            }
+            if let Some(i) = g.insts.iter_mut().rev().find(|i| i.dst == v)
+                && let Op::If { then, els, .. } = &mut i.op
+            {
+                let (mut a, mut b) = (std::mem::take(then), std::mem::take(els));
+                finish(l, &mut a, nexts, tid, n, ret, span);
+                finish(l, &mut b, nexts, tid, n, ret, span);
+                if let Some(i) = g.insts.iter_mut().rev().find(|i| i.dst == v)
+                    && let Op::If { then, els, .. } = &mut i.op
+                {
+                    (*then, *els) = (a, b);
+                }
+                return;
+            }
+            let t = l.emit(g, Ty::Bool, Op::Bool(true), span);
+            let w = l.emit(g, ret, Op::With { base: v, tid, fields: vec![(n, t)], moved: false, moves: vec![false], changes: Vec::new() }, span);
+            g.result = Some(w);
+        }
+        finish(self, &mut step, &nexts, tid, n, ret, span);
+        // a next state used anywhere but as what a branch gives: not a
+        // call last after all
+        fn used(g: &Region, nexts: &[Val]) -> bool {
+            g.insts.iter().any(|i| i.op.operands().iter().any(|v| nexts.contains(v)) || i.op.regions().iter().any(|h| used(h, nexts)))
+        }
+        if used(&step, &nexts) || used(&done, &nexts) {
+            return give_up(self, r);
+        }
+        let _ = d;
+        Some(self.emit(r, ret, Op::Loop { init, var, count: None, done: Some(done), step, moved: false, extra }, span))
     }
 }
 
@@ -1493,7 +1702,7 @@ impl Lower<'_> {
                     None => None,
                 };
                 let step = self.step_region(step, var, ty)?;
-                Some(self.emit(r, ty, Op::Loop { init, var, count, done, step, moved: false }, e.span))
+                Some(self.emit(r, ty, Op::Loop { init, var, count, done, step, moved: false, extra: Vec::new() }, e.span))
             }
             // match on a number, a truth value or a value kept in registers:
             // each arm's test, then the arm (its names bound) or the next;
