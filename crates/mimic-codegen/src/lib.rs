@@ -2057,6 +2057,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_index_fail" => void.fn_type(&[p, i64t], false),
             "mim_char_of_i64" => ptr.fn_type(&[i64t], false),
             "mim_byte_fail" => void.fn_type(&[i64t, i64t], false),
+            "mim_sized_len" => void.fn_type(&[self.ptr.into(), i64t, self.ptr.into()], false),
             "mim_sort_i64_small" | "mim_sort_f64_small" => void.fn_type(&[p, i64t], false),
             "mim_vec_as" => ptr.fn_type(&[p, i32t], false),
             "mim_call" => ptr.fn_type(&[p, i32t, p], false),
@@ -3477,6 +3478,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 let t = self.cur_spec.as_ref().and_then(|sp| sp.lets.get(&id(s)).copied()).unwrap_or(Ty::Dyn);
                 let what = if matches!(&value.kind, ExprKind::Path(p) if p.len() == 1 && p[0].contains('·')) { format!("parameter `{name}`") } else { format!("`let {name}`") };
                 let v = self.as_ty(v, t, &what)?;
+                // a sized list longer than registers hold (`[i64 × 81]`): its
+                // length checked here, as a shorter one's is
+                if let Stmt::Let { ty: Some(mimic_syntax::ast::Type::Sized(_, n, _)), .. } = s
+                    && matches!(t, Ty::Arr(_, 0))
+                    && let V::P(p, _) = v
+                {
+                    let w = self.b.build_global_string_ptr(&what, "").s()?;
+                    self.call_rt("mim_sized_len", &[p.into(), self.ctx.i64_type().const_int(*n, false).into(), w.as_pointer_value().into()])?;
+                }
                 let v = self.own(v)?;
                 let slot = self.entry_alloca(t, name)?;
                 self.b.build_store(slot, self.basic(v)).s()?;
@@ -7676,6 +7686,13 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     self.call_rt_ptr("mim_each", &[self.basic(a).into(), self.fn_addr(f).into(), self.i32c(pure)])?
                 } else if prim.arity() == 2 {
+                    if *prim == Prim::MatMul {
+                        self.note(
+                            e.span,
+                            "parallel",
+                            "a matrix product: of floats, with 32,768 multiply-adds or more, through the platform's BLAS (Accelerate on Apple, on its matrix units; OpenBLAS on Linux when installed), else Mimic's own kernel, its columns split over the cores".into(),
+                        );
+                    }
                     let b = self.expr(&args[1])?;
                     let b = self.boxed(b)?;
                     let r = self.call_rt_ptr("mim_prim2", &[self.i32c(*prim as i32), self.basic(a).into(), self.basic(b).into()])?;

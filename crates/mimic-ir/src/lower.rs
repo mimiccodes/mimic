@@ -759,6 +759,11 @@ impl Lower<'_> {
                     if ty.is_some() && self.spec.lets.get(&id(s)).and_then(|t| Ty::of(self.p, *t)) != Some(vt) {
                         return None;
                     }
+                    // a sized list longer than registers hold: its length is
+                    // checked by the old path's `let`
+                    if matches!(ty, Some(mimic_syntax::ast::Type::Sized(..))) && matches!(vt, Ty::List(_)) {
+                        return None;
+                    }
                     self.env.push((name.clone(), v, vt));
                 }
                 Stmt::Expr(e) => {
