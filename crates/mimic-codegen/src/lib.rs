@@ -3925,6 +3925,21 @@ impl<'ctx> Cg<'ctx, '_> {
                 cg.below.push((locals[0].slot, locals[k].slot));
                 if kinded {
                     cg.kinded.push(locals[k].slot);
+                    // and so known to LLVM: the lambda runs for an element,
+                    // so the list is not empty, and its kind was checked;
+                    // reads of it in functions inlined here lose that test
+                    if let Some(el) = fuse::index_el(locals[k].ty) {
+                        let p = f.get_nth_param(k as u32).unwrap();
+                        if p.is_pointer_value() {
+                            let i64t = cg.ctx.i64_type();
+                            let kp = cg.b.build_struct_gep(cg.val_ty(), p.into_pointer_value(), 1, "").s()?;
+                            let kind = cg.b.build_load(i64t, kp, "kind").s()?;
+                            cg.tbaa(kind, "header")?;
+                            let eq = cg.b.build_int_compare(IntPredicate::EQ, kind.into_int_value(), i64t.const_int(cg.kind_want(el), false), "").s()?;
+                            let a = Intrinsic::find("llvm.assume").ok_or("no llvm.assume")?.get_declaration(&cg.module, &[]).ok_or("no llvm.assume")?;
+                            cg.b.build_call(a, &[eq.into()], "").s()?;
+                        }
+                    }
                 }
             }
             // a captured list lives through the kernel: its header may be
@@ -6407,14 +6422,26 @@ impl<'ctx> Cg<'ctx, '_> {
     /// … xs[c] …)`), checked once before it to be a vector of `el`: else
     /// the program stops as its first read would (an empty one is never
     /// read).
+    /// A list's kind is `el`'s vector, or it is empty (an index of an
+    /// empty list is out of bounds whatever its kind).
+    pub(crate) fn kind_ok(&self, p: PointerValue<'ctx>, el: El) -> R<IntValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let i32t = self.ctx.i32_type();
+        let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+        let kp = self.b.build_struct_gep(hdr, p, 1, "").s()?;
+        let kind = self.b.build_load(i64t, kp, "kind").s()?;
+        self.tbaa(kind, "header")?;
+        let lp = self.b.build_struct_gep(hdr, p, 3, "").s()?;
+        let len = self.b.build_load(i64t, lp, "len").s()?;
+        self.tbaa(len, "header")?;
+        let ok_k = self.b.build_int_compare(IntPredicate::EQ, kind.into_int_value(), i64t.const_int(self.kind_want(el), false), "").s()?;
+        let empty = self.b.build_int_compare(IntPredicate::EQ, len.into_int_value(), i64t.const_zero(), "").s()?;
+        self.b.build_or(ok_k, empty, "").s()
+    }
+
     pub(crate) fn kind_check_once(&mut self, p: PointerValue<'ctx>, el: El) -> R<()> {
         let i64t = self.ctx.i64_type();
-        let vt = self.val_ty();
-        let kind = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 1, "").s()?, "kind").s()?.into_int_value();
-        let len = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 3, "").s()?, "len").s()?.into_int_value();
-        let ok_k = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(self.kind_want(el), false), "").s()?;
-        let empty = self.b.build_int_compare(IntPredicate::EQ, len, i64t.const_zero(), "").s()?;
-        let ok = self.b.build_or(ok_k, empty, "").s()?;
+        let ok = self.kind_ok(p, el)?;
         let f = self.cur_fn.ok_or("internal compiler error: a kernel outside a function")?;
         let go = self.ctx.append_basic_block(f, "kind_ok");
         let bad = self.ctx.append_basic_block(f, "kind_bad");
