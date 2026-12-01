@@ -1,0 +1,46 @@
+module main
+
+// A map threaded through a recursion (`tally(ws, i + 1, put(counts, w, c))`)
+// is taken over by it and changed in place at each `put`; a map still read
+// after its `put` (`before`), or held by the caller, keeps its contents.
+
+fn tally(ws: [str], i: i64, counts: [str: i64]) -> [str: i64] {
+    if i == ≢ ws { counts } else {
+        let w = ws[i]
+        let c = match get(counts, w) {
+            Some(n) => n + 1,
+            None => 1,
+        }
+        tally(ws, i + 1, put(counts, w, c))
+    }
+}
+
+fn grow(m: [i64: i64], n: i64) -> [i64: i64] {
+    if n == 0 { m } else { grow(put(m, n % 7, n), n - 1) }
+}
+
+fn both(m: [str: i64]) -> ([str: i64], [str: i64]) {
+    let after = put(m, "x", 99)
+    (m, after)
+}
+
+fn main() {
+    let ws = split("a b a c b a d a c a", " ")
+    let counts = tally(ws, 0, [:])
+    print(zip(keys(counts), values(counts)) ¨ (p => "{p.0}={p.1}") ▷ join(" "))
+    let start = ["x": 1]
+    let more = tally(ws, 0, start)
+    print(get(start, "x"))
+    print(get(more, "a"))
+    print("{≢ keys(start)} {≢ keys(more)}")
+    let g = grow([:], 1000)
+    print(≢ keys(g))
+    print(values(g) ▷ +/)
+    let (m0, m1) = both(["y": 2])
+    print("{≢ keys(m0)} {≢ keys(m1)}")
+    print(get(m0, "x"))
+    print(get(m1, "x"))
+    let big = tally(⍳ 20000 ¨ (k => "w{k % 500}"), 0, [:])
+    print(≢ keys(big))
+    print(get(big, "w7"))
+}
