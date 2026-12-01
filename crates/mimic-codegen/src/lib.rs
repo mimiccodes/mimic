@@ -4047,7 +4047,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let fun = self.cur_fn.unwrap();
         let pre = self.b.get_insert_block().unwrap();
         let head = self.ctx.append_basic_block(fun, "evolve");
-        let spares = !matches!(st, Ty::I64 | Ty::F64 | Ty::Bool);
+        let spares = matches!(st, Ty::Arr(..)) || (matches!(st, Ty::Obj(_)) && self.flat(st).is_none());
         if spares {
             self.loop_spares(true)?;
         }
@@ -4136,7 +4136,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let fun = self.cur_fn.unwrap();
         let pre = self.b.get_insert_block().unwrap();
         let head = self.ctx.append_basic_block(fun, "settle");
-        let spares = !matches!(st, Ty::I64 | Ty::F64 | Ty::Bool);
+        let spares = matches!(st, Ty::Arr(..)) || (matches!(st, Ty::Obj(_)) && self.flat(st).is_none());
         if spares {
             self.loop_spares(true)?;
         }
@@ -8440,8 +8440,13 @@ impl<'ctx> Cg<'ctx, '_> {
         let name = if on { "mim_loop_open" } else { "mim_loop_close" };
         let f = self.module.get_function(name).unwrap_or_else(|| {
             let f = self.module.add_function(name, self.ctx.void_type().fn_type(&[], false), Some(Linkage::External));
-            let attr = |n: &str| self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(n), 0);
-            f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nounwind"));
+            let attr = |n: &str, v: u64| self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(n), v);
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nounwind", 0));
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("willreturn", 0));
+            // it touches only the runtime's own memory (its spares, which
+            // the program no longer reaches): memory(inaccessiblemem:
+            // readwrite), so values stay in registers around it
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("memory", 3 << 2));
             f
         });
         self.b.build_call(f, &[], "").s()?;
