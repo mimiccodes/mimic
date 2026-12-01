@@ -1158,8 +1158,10 @@ fn tuple_takes(name: &str, body: &Expr) -> Vec<usize> {
 /// A list in registers this long or longer, read at an index known only
 /// when running, is read through a stack slot (a store of the list, one
 /// load) rather than a select per element: vm's 16-slot stack 0.18 s to
-/// 0.15 s, brainf's 0.24 s to 0.14 s. (A write the same way, the list
-/// stored and loaded back whole, was slower than its selects: brainf 0.31 s)
+/// 0.15 s, brainf's 0.24 s to 0.14 s on Apple's cores. On x86 (Windows'
+/// speed gate) vm was 8% slower than with the selects, so there only on
+/// ARM64. (A write the same way, the list stored and loaded back whole,
+/// was slower than its selects: brainf 0.31 s)
 const DYN_IN_MEMORY: u32 = 8;
 
 fn fixed(t: Ty) -> Option<(El, u32)> {
@@ -6268,10 +6270,16 @@ impl<'ctx> Cg<'ctx, '_> {
     /// Element `i` (in bounds) of a list in registers, chosen with compares
     /// and selects: no memory, and it folds to one register once `i` is
     /// known (after inlining and unrolling).
+    /// Compiling for 64-bit ARM (Apple's cores, Linux and Windows on arm64).
+    fn arm64(&self) -> bool {
+        let triple = self.module.get_triple().as_str().to_string_lossy().into_owned();
+        triple.starts_with("aarch64") || triple.starts_with("arm64")
+    }
+
     fn select_elem(&mut self, arr: inkwell::values::ArrayValue<'ctx>, el: El, i: IntValue<'ctx>) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
         let n = arr.get_type().len();
-        if n >= DYN_IN_MEMORY {
+        if n >= DYN_IN_MEMORY && self.arm64() {
             let slot = self.entry_alloca_ty(arr.get_type().into(), "dyn_list")?;
             self.b.build_store(slot, arr).s()?;
             let at = unsafe { self.b.build_in_bounds_gep(arr.get_type(), slot, &[i64t.const_zero(), i], "").s()? };
