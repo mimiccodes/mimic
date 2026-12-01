@@ -1376,15 +1376,110 @@ void mim_big_pages(void *p, size_t n) {
 #endif
 }
 
+/* Loops' spare lists: while a loop over a state holding lists runs on this
+ * thread (the compiled code opens and closes it), a list of numbers too big
+ * for the free lists, freed in it, is kept (two at most) for the next list
+ * of its kind and about its size made in the same loop: a step making its
+ * row from the last one (`evolve(n, s => { s with row: ⍳ (≢ s.row) ¨ … })`)
+ * writes into the row the step before let go, two rows in turn, as C keeps
+ * them; the loop's steady state makes nothing. */
+#define SPARES 2
+typedef struct {
+    mim_val *v;
+    size_t bytes;
+    int32_t depth;
+} spare_t;
+static __thread int32_t t_loop_depth;
+static __thread spare_t t_spare[SPARES];
+
+/* (opening and closing free nothing, so the compiled code around a loop
+ * stays `nofree` and its reads may still leave loops: spares left by a loop
+ * that ended are freed by the next big block made or freed outside loops) */
+void mim_loop_open(void) { t_loop_depth++; }
+
+void mim_loop_close(void) {
+    if (t_loop_depth > 0) t_loop_depth--;
+}
+
+/* the spares smaller than this freed */
+static void spares_drop_below(size_t bytes) {
+    for (int k = 0; k < SPARES; k++)
+        if (t_spare[k].v && t_spare[k].bytes < bytes) {
+            free(t_spare[k].v);
+            t_spare[k].v = NULL;
+        }
+}
+
+/* outside every loop: the spares left behind freed */
+static void spares_drop(void) {
+    for (int k = 0; k < SPARES; k++)
+        if (t_spare[k].v) {
+            free(t_spare[k].v);
+            t_spare[k].v = NULL;
+        }
+}
+
+/* a spare of this size (up to twice it), from the loop running: taken */
+static inline mim_val *spare_take(size_t bytes) {
+    for (int k = 0; k < SPARES; k++) {
+        spare_t *s = &t_spare[k];
+        if (s->v && s->bytes >= bytes && s->bytes / 2 <= bytes) {
+            mim_val *v = s->v;
+            s->v = NULL;
+            return v;
+        }
+    }
+    return NULL;
+}
+
+/* a big list of numbers freed in a loop: kept when a slot is free */
+static inline int spare_keep(mim_val *v, size_t bytes) {
+#ifdef MIM_MEMCHECK
+    /* (the memory check frees everything, to catch a late read) */
+    (void)v;
+    (void)bytes;
+    return 0;
+#endif
+    if (t_loop_depth <= 0 || v->rank != 1) return 0;
+#if defined(__linux__) && defined(__GLIBC__)
+    /* a block glibc mapped on its own (16 bytes into a page) is let go:
+     * freeing it raises glibc's threshold for mapping, so the next rows come
+     * from its heap; kept, two such rows sit at the same place in their pages
+     * and a step's reads of one wait on its writes to the other (x86's 4 KB
+     * aliasing: lcs 14% slower on Linux) */
+    if (((uintptr_t)v & 4095) == 16) return 0;
+#endif
+    for (int k = 0; k < SPARES; k++) {
+        spare_t *s = &t_spare[k];
+        if (!s->v) {
+            s->v = v;
+            s->bytes = bytes;
+            s->depth = t_loop_depth;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static mim_val *alloc(int dtype, int rank, int64_t len) {
     size_t bytes = payload_bytes(dtype, len);
-#ifdef MIM_COUNT_RC
-    if (t_in_step && !t_first) __atomic_fetch_add(&g_step_made, 1, __ATOMIC_RELAXED);
-#endif
     heap_state *h = &t_heap;
     int c = size_class(bytes);
-    mim_val *v;
-    if (c < SIZE_CLASSES) {
+    mim_val *v = NULL;
+    if (c >= SIZE_CLASSES) {
+        if (t_loop_depth > 0) {
+            v = spare_take(bytes);
+            /* a spare too small for the lists this loop makes now (they
+             * grow a little each step, as catalan's) is let go, not held:
+             * held, it kept the system's heap from growing a list in place */
+            if (!v) spares_drop_below(bytes);
+        } else if (t_spare[0].v || t_spare[1].v) spares_drop();
+    }
+#ifdef MIM_COUNT_RC
+    if (!v && t_in_step && !t_first) __atomic_fetch_add(&g_step_made, 1, __ATOMIC_RELAXED);
+#endif
+    if (v) {
+    } else if (c < SIZE_CLASSES) {
         if (!h->free[c]) refill(h, c);
         v = h->free[c];
         h->free[c] = *(mim_val **)v;
@@ -1477,7 +1572,8 @@ static void free_block(heap_state *h, mim_val *v) {
         *(mim_val **)v = h->free[c];
         h->free[c] = v;
         h->free_len[c]++;
-    } else {
+    } else if (!spare_keep(v, bytes)) {
+        if (t_loop_depth <= 0 && (t_spare[0].v || t_spare[1].v)) spares_drop();
         free(v);
     }
 }
@@ -4085,22 +4181,28 @@ mim_val *mim_trail(mim_val *xs, mim_val *f) {
 mim_val *mim_evolve(mim_val *x, int64_t n, mim_val *step) {
     if (n < 0) mim_panic("evolve: the number of steps cannot be negative");
     mim_retain(x);
+    mim_loop_open();
     for (int64_t i = 0; i < n; i++) {
         mim_val *nx = call1(step, x);
         mim_release(x);
         x = nx;
     }
+    mim_loop_close();
     return x;
 }
 
 /* x ▷ settle(step, done): apply step until done(x) holds (checked first). */
 mim_val *mim_settle(mim_val *x, mim_val *step, mim_val *done) {
     mim_retain(x);
+    mim_loop_open();
     for (;;) {
         mim_val *d = call1(done, x);
         int64_t stop = mim_truthy(d);
         mim_release(d);
-        if (stop) return x;
+        if (stop) {
+            mim_loop_close();
+            return x;
+        }
         mim_val *nx = call1(step, x);
         mim_release(x);
         x = nx;
