@@ -8,6 +8,11 @@ fn pairs(count: i64, v: i64) -> [i64] {
     flatten(⍳ ((count + 254) div 255) ¨ (k => [count - k * 255 ⌊ 255, v]))
 }
 
+// a lot of work per piece (a loop of steps): the map stays parallel
+fn rounds(k: i64) -> [i64] {
+    (⍳ 4 + k) ▷ evolve(3, s => s ¨ (x => x * 2 + 1))
+}
+
 fn main() {
     let lens = [3 300 0 255 256 1]
     let enc = flatten(⍳ (≢ lens) ¨ (r => pairs(lens[r], r + 10)))
@@ -24,6 +29,7 @@ fn main() {
     print(≢ empties)
     let big = flatten(⍳ 100000 ¨ (k => [k, 0 - k]))
     print("{≢ big} {+/ big} {big[199999]}")
+    print(flatten(⍳ 3 ¨ (k => rounds(k))))
     let counts = [2 0 1 3]
     print([7 8 9 10] ⌿ counts)
     print([1.5 2.5 3.5 4.5] ⌿ counts)

@@ -8758,7 +8758,8 @@ impl<'ctx> Cg<'ctx, '_> {
     /// each list appended to the result as it is made and released, where
     /// the runtime's map made a list of n lists and `flatten` copied them
     /// out again (`rle`'s pairs, a million runs: 16× C). A function that
-    /// reaches recursion (a lot of work per element) keeps the parallel map.
+    /// may be a lot of work per element (mimic_ir::heavy_body: chacha20's
+    /// blocks, ten double rounds each) keeps the parallel map.
     /// Anything else: `None`, the usual way, with nothing emitted.
     fn flatten_iota_map(&mut self, xs: &Expr) -> R<Option<V<'ctx>>> {
         let ExprKind::Prim { prim: Prim::Each, args } = &xs.kind else { return Ok(None) };
@@ -8789,13 +8790,7 @@ impl<'ctx> Cg<'ctx, '_> {
         if pts.first() != Some(&Ty::I64) || in_regs != short.is_some() {
             return Ok(None);
         }
-        let mut called = Vec::new();
-        body.walk(&mut |x| {
-            if let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&id(x)).cloned()) {
-                called.push(k);
-            }
-        });
-        if self.reaches_recursion(called) {
+        if mimic_ir::heavy_body(self.p, self.cur_mod, body) {
             return Ok(None);
         }
         let caps = self.captures(params, body);
