@@ -12,6 +12,9 @@ on:
       profile:
         description: also profile these benchmarks with perf on Linux (bench/ names, one thread)
         default: ''
+      env:
+        description: with a profile, also count each benchmark with these variables set (VAR=value ..., such as glibc's MALLOC_TRIM_THRESHOLD_)
+        default: ''
 
 permissions:
   contents: read
@@ -91,6 +94,12 @@ jobs:
             exe=$(target/release/mimic build --emit-json bench/$b/main.mim | python -c 'import json,sys; print(json.load(sys.stdin)["artifacts"][0]["path"])')
             echo "## $b" | tee -a "$GITHUB_STEP_SUMMARY"
             MIMIC_THREADS=1 "$perf" stat -e task-clock,page-faults,cycles,instructions,cache-misses,branch-misses "$exe" > /dev/null 2> stat.txt; cat stat.txt
+            if [ -n "${{ inputs.env }}" ]; then
+              echo "with ${{ inputs.env }}:"
+              for k in 1 2 3; do env ${{ inputs.env }} MIMIC_THREADS=1 "$perf" stat -e task-clock,page-faults "$exe" > /dev/null 2> stat.txt; grep -E "task-clock|page-faults|user|sys" stat.txt; done
+              echo "without:"
+              for k in 1 2 3; do MIMIC_THREADS=1 "$perf" stat -e task-clock,page-faults "$exe" > /dev/null 2> stat.txt; grep -E "task-clock|page-faults|user|sys" stat.txt; done
+            fi
             MIMIC_THREADS=1 "$perf" record -q -F 20000 -o perf.data "$exe" > /dev/null
             "$perf" report -i perf.data --stdio --no-children --sort sym 2>/dev/null | grep -v '^#' | grep -v '^$' | head -40 | tee -a "$GITHUB_STEP_SUMMARY"
             for sym in $("$perf" report -i perf.data --stdio --no-children --sort sym 2>/dev/null | grep -v '^#' | grep -v '^$' | head -4 | awk '{print $NF}'); do

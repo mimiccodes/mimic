@@ -164,7 +164,8 @@ enum Use {
 /// ([`Op::Field`]'s `take`): a list or record field of a record the function
 /// owns, read once on its path, where everything that can run after the read
 /// only reads other fields of the record or is a `with` on it writing that
-/// field anew. (`let o = if c { push(s.out, x) } else { s.out }` then
+/// field anew, and the list read is written back by that `with` or changed
+/// by a put, push or concat. (`let o = if c { push(s.out, x) } else { s.out }` then
 /// `{ s with out: o }`: the list goes through a `let` and an `if` on its way
 /// back into the record, and changes in place there instead of being copied
 /// on every step.) Reads inside a loop of the record's region stay as they are
@@ -213,6 +214,19 @@ fn field_takes(body: &mut Region) {
     }
     let (mut owned, mut uses) = (Vec::new(), Vec::new());
     scan(body, &mut Vec::new(), &mut owned, &mut uses);
+    // the lists a put, push or concat changes
+    fn changed_lists(r: &Region, out: &mut Vec<Val>) {
+        for i in &r.insts {
+            if let Op::Put { list, .. } | Op::Push { list, .. } | Op::Concat { list, .. } = &i.op {
+                out.push(*list);
+            }
+            for g in i.op.regions() {
+                changed_lists(g, out);
+            }
+        }
+    }
+    let mut changed = Vec::new();
+    changed_lists(body, &mut changed);
     // how a use `b` stands to the read `a`: in another branch of an `if`
     // (None), or before (Some(false)) or after (Some(true)) it
     let order = |a: &Place, b: &Place| -> Option<bool> {
@@ -243,7 +257,9 @@ fn field_takes(body: &mut Region) {
         // only worth it when the record is rebuilt with this field replaced:
         // a plain read keeps its borrow, with no rc check
         let rebuilt = others().any(|(_, p, w, _)| order(at, p) == Some(true) && matches!(w, Use::With(writes, _) if writes.contains(k)));
-        let ok = rebuilt && others().all(|(_, p, w, _)| match (order(at, p), w) {
+        // or the list read is then changed (a loop's result taken apart:
+        // `(concat(end.out, trailer), end.ops)`), in place once taken
+        let ok = (rebuilt || changed.contains(dst)) && others().all(|(_, p, w, _)| match (order(at, p), w) {
             (None, _) => true,
             (_, Use::Field(j)) => j != k,
             (Some(false), _) => true,
