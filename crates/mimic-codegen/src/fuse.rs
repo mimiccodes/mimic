@@ -198,15 +198,43 @@ impl<'ctx> Cg<'ctx, '_> {
     /// (no `⍳` list, no boxed call per element), in parallel.
     pub(crate) fn each_obj_fusible(&self, e: &Expr) -> bool {
         let ExprKind::Prim { prim: Prim::Each, args } = &e.kind else { return false };
-        // (strings made from strings only: a list of numbers mapped to
-        // strings is often a few heavy calls, `⍳ 6 ¨ equalize`, which the
-        // runtime's each spreads better)
-        (matches!(self.ty_of(e), Ty::Arr(El::Obj(_), _)) || (self.ty_of(e) == Ty::Arr(El::Str, 0) && args.len() == 2 && self.ty_of(&args[0]) == Ty::Arr(El::Str, 0)))
+        // (strings from anything it reads; from numbers or records by a
+        // function that may be a lot of work, `⍳ 6 ¨ equalize`, the
+        // runtime's each spreads them better: see heavy_text_each)
+        (matches!(self.ty_of(e), Ty::Arr(El::Obj(_), _)) || self.ty_of(e) == Ty::Arr(El::Str, 0))
             // (rows of a screen keep their own path: reused when unchanged)
             && !self.screen_rows(self.ty_of(e))
             && args.len() == 2
             && (self.is_fae(&args[0]) || num_el(self.ty_of(&args[0])).is_some() || self.flat_list(self.ty_of(&args[0])) || self.obj_chain(&args[0]) || self.ty_of(&args[0]) == Ty::Arr(El::Str, 0) || self.rows_in(self.ty_of(&args[0])))
             && self.each_fusible_to(e, args, true)
+    }
+
+    /// `xs ¨ f` making text from anything but text, `f` maybe a lot of
+    /// work per element (it reaches recursion or loops over arrays, as
+    /// histeq's `⍳ 6 ¨ equalize`): such a map stays with the runtime's
+    /// each, 15-18% faster there on all cores than as one fused loop. A
+    /// light `f` (`⍳ n ¨ (k => words[k % 3])`) is the fused loop's.
+    pub(crate) fn heavy_text_each(&mut self, e: &Expr) -> bool {
+        let ExprKind::Prim { prim: Prim::Each, args } = &e.kind else { return false };
+        let text = Ty::Arr(El::Str, 0);
+        if args.len() != 2 || self.ty_of(e) != text || self.ty_of(&args[0]) == text {
+            return false;
+        }
+        match &args[1].kind {
+            ExprKind::Lambda { body, .. } => {
+                let mut called = Vec::new();
+                body.walk(&mut |x| {
+                    if let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&id(x)).cloned()) {
+                        called.push(k);
+                    }
+                });
+                array_work(body) || self.reaches_heavy(called)
+            }
+            _ => match self.cur_spec.as_ref().and_then(|s| s.calls.get(&id(e)).cloned()) {
+                Some(k) => self.reaches_heavy(vec![k]),
+                None => true,
+            },
+        }
     }
 
     /// A list of lists whose rows are lists of numbers on the heap (each
