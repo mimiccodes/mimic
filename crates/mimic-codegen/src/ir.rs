@@ -1294,7 +1294,6 @@ impl<'ctx> Cg<'ctx, '_> {
         let V::P(x0, _) = self.boxed(init)? else { return Err("internal compiler error: a list loop's state not on the heap".into()) };
         let x0 = self.rt_list_fn("mim_own_i64", &[x0.into()])?;
         let (len0, room0) = self.reg_header(x0)?;
-        self.loop_spares(true)?;
         let count_flag = self.count_loop()?;
         let n = match count {
             Some(c) => {
@@ -1359,7 +1358,6 @@ impl<'ctx> Cg<'ctx, '_> {
             out.move_after(last).map_err(|_| "internal compiler error: loop exit")?;
         }
         self.b.position_at_end(out);
-        self.loop_spares(false)?;
         self.reg_sync(p, len)?;
         self.reg_lists.retain(|k, _| before.contains(k));
         Ok(V::P(p, true))
@@ -1431,10 +1429,7 @@ impl<'ctx> Cg<'ctx, '_> {
             });
         }
         start.extend(extra_start);
-        let spares = kinds.iter().any(|k| matches!(k, RegKind::List));
-        if spares {
-            self.loop_spares(true)?;
-        }
+
         let count_flag = self.count_loop()?;
         let n = match count {
             Some(c) => {
@@ -1520,9 +1515,6 @@ impl<'ctx> Cg<'ctx, '_> {
             out.move_after(last).map_err(|_| "internal compiler error: loop exit")?;
         }
         self.b.position_at_end(out);
-        if spares {
-            self.loop_spares(false)?;
-        }
         // (the numbers carried are the loop's alone)
         let last = RegRec { shell, tid, fields: cur[..own_n].to_vec() };
         // put back together (else given on in registers)
