@@ -8,6 +8,14 @@ use mimic_check::{FnId, FnKind, Program, Resolved};
 use mimic_syntax::ast::{Arm, BinOp, Block, Expr, ExprKind, Pattern, Stmt, UnOp};
 use mimic_syntax::glyphs::Prim;
 
+/// A piece of a `concat` made as one list (see `Lower::join_pieces`).
+enum JoinPiece<'e> {
+    Whole(&'e Expr),
+    Take(&'e Expr, &'e Expr),
+    Drop(&'e Expr, &'e Expr),
+    Short(&'e Expr, u32),
+}
+
 /// The first value number a lazy `let` stands for in `env` (lower ones are
 /// values): `LAZY + k` is `Lower::lazies[k]`.
 const LAZY: u32 = u32::MAX / 2;
@@ -1267,6 +1275,50 @@ impl Lower<'_> {
         ok.then_some((op, args))
     }
 
+    /// A `concat` the IR makes as one list ([`crate::Op::Join`]): not one
+    /// that changes its first list in place (`list_change`), of a list of
+    /// i64, whose pieces, through `concat`s within it, are lists of i64,
+    /// takes and drops of them (`xs ↑ n`, `xs ↓ n`) and short lists of
+    /// i64; with a take or drop, or a short list first (else a concat as
+    /// any other is as good).
+    fn join_pieces<'e>(&self, e: &'e Expr) -> Option<Vec<JoinPiece<'e>>> {
+        if self.list_change(e).is_some() {
+            return None;
+        }
+        let list = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0));
+        if self.ty(e)? != list {
+            return None;
+        }
+        fn walk<'e>(lw: &Lower<'_>, e: &'e Expr, list: Ty, top: bool, out: &mut Vec<JoinPiece<'e>>) -> Option<()> {
+            if let Some(("concat", args)) = lw.prelude_change(e) {
+                if lw.ty(e)? != list {
+                    return None;
+                }
+                walk(lw, &args[0], list, false, out)?;
+                return walk(lw, &args[1], list, false, out);
+            }
+            if top {
+                return None;
+            }
+            match &e.kind {
+                ExprKind::Prim { prim: p @ (Prim::Take | Prim::Drop), args } if args.len() == 2 && lw.ty(&args[0])? == list && lw.ty(&args[1])? == Ty::I64 => {
+                    out.push(if *p == Prim::Take { JoinPiece::Take(&args[0], &args[1]) } else { JoinPiece::Drop(&args[0], &args[1]) });
+                }
+                _ if lw.ty(e)? == list => out.push(JoinPiece::Whole(e)),
+                _ => {
+                    let Ty::Agg(t) = lw.ty(e)? else { return None };
+                    let (mimic_check::types::El::I64, n) = crate::short_list(t)? else { return None };
+                    out.push(JoinPiece::Short(e, n));
+                }
+            }
+            Some(())
+        }
+        let mut out = Vec::new();
+        walk(self, e, list, true, &mut out)?;
+        let worth = out.iter().any(|p| matches!(p, JoinPiece::Take(..) | JoinPiece::Drop(..))) || matches!(out.first(), Some(JoinPiece::Short(..)));
+        worth.then_some(out)
+    }
+
     /// The element kind of `e`, a short list of i64 or f64 kept in registers.
     fn short_numbers(&self, e: &Expr) -> Option<mimic_check::types::El> {
         let Ty::Agg(t) = self.ty(e)? else { return None };
@@ -1704,6 +1756,31 @@ impl Lower<'_> {
                     _ => Op::Concat { list, value: a, moved: false },
                 };
                 Some(self.emit(r, ty, o, e.span))
+            }
+            // concats of lists of i64, their takes and drops and short
+            // lists: one list made at its whole length (Op::Join)
+            ExprKind::Call { .. } if self.join_pieces(e).is_some() => {
+                let mut ps = Vec::new();
+                for p in self.join_pieces(e)? {
+                    match p {
+                        JoinPiece::Whole(x) => ps.push(crate::Piece::Whole(self.expr(r, x)?)),
+                        JoinPiece::Take(x, n) => {
+                            let l = self.expr(r, x)?;
+                            ps.push(crate::Piece::Take(l, self.expr(r, n)?));
+                        }
+                        JoinPiece::Drop(x, n) => {
+                            let l = self.expr(r, x)?;
+                            ps.push(crate::Piece::Drop(l, self.expr(r, n)?));
+                        }
+                        JoinPiece::Short(x, n) => {
+                            let v = self.expr(r, x)?;
+                            for k in 0..n {
+                                ps.push(crate::Piece::Num(self.emit(r, Ty::I64, Op::Get(v, k), x.span)));
+                            }
+                        }
+                    }
+                }
+                Some(self.emit(r, ty, Op::Join(ps), e.span))
             }
             ExprKind::Call { .. } => self.call(r, e, ty),
             ExprKind::If { cond, then, els } => {
