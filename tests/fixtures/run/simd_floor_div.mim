@@ -1,0 +1,25 @@
+module main
+
+// floored div and % over whole vectors, lanes of every sign; by a
+// captured divisor and by numbers written in the program; and lanes too
+// large for f64's exact quotient (2^52 and more), done as integers
+
+fn q(n: i64, d: i64, off: i64) -> [i64] {
+    ⍳ n ¨ (i => (i * 37 - off) div d)
+}
+
+fn r(n: i64, d: i64, off: i64) -> [i64] {
+    ⍳ n ¨ (i => (i * 37 - off) % d)
+}
+
+fn main() {
+    print(q(20, 7, 300))
+    print(r(20, 7, 300))
+    print(q(20, -7, 300))
+    print(r(20, -7, 300))
+    print(⍳ 20 ¨ (i => (i * 41 - 400) div 13))
+    print(⍳ 20 ¨ (i => (i * 41 - 400) % -13))
+    print(q(12, 3, 4503599627370500) ▷ +/)
+    print(r(12, 1000003, 9007199254740993) ▷ +/)
+    print(q(12, 4503599627370497, 0))
+}

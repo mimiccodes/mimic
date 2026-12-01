@@ -855,11 +855,38 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             args.push(mask.into());
             let r = cg.b.build_call(vf, &args, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: simd result")?.into_vector_value();
+            // bytes: every lane 0 … 255, then stored as W bytes at once (the
+            // lanes one by one only to stop at the first that is not)
+            let rti = r.get_type().get_element_type();
+            let vnext = if el == El::U8 && rti.is_int_type() && rti.into_int_type().get_bit_width() == 64 {
+                let lim = inkwell::types::VectorType::const_vector(&vec![i64t.const_int(255, false); w as usize]);
+                let big = cg.b.build_int_compare(IntPredicate::UGT, r, lim, "").s()?;
+                let bad = cg.any(big)?;
+                let vstore = cg.ctx.append_basic_block(f, "vbytes");
+                let vlanes = cg.ctx.append_basic_block(f, "vbytes_bad");
+                let vnext = cg.ctx.append_basic_block(f, "vbytes_done");
+                cg.b.build_conditional_branch(bad, vlanes, vstore).s()?;
+                cg.b.position_at_end(vstore);
+                let bytes = cg.b.build_int_truncate(r, cg.ctx.i8_type().vec_type(w as u32), "").s()?;
+                let p = unsafe { cg.b.build_in_bounds_gep(cg.ctx.i8_type(), out.into_pointer_value(), &[i], "").s()? };
+                let st = cg.b.build_store(p, bytes).s()?;
+                st.set_alignment(1).map_err(|e| e.to_string())?;
+                cg.tbaa(st, "elem")?;
+                cg.b.build_unconditional_branch(vnext).s()?;
+                cg.b.position_at_end(vlanes);
+                Some(vnext)
+            } else {
+                None
+            };
             for j in 0..w {
                 let ij = cg.b.build_int_add(i, i64t.const_int(j, false), "").s()?;
                 let x = cg.b.build_extract_element(r, cg.ctx.i32_type().const_int(j, false), "").s()?;
                 let v = cg.val_of(x, rt, false);
                 cg.store_elem(out, el, ij, v)?;
+            }
+            if let Some(vnext) = vnext {
+                cg.b.build_unconditional_branch(vnext).s()?;
+                cg.b.position_at_end(vnext);
             }
             let vlatch = cg.b.get_insert_block().unwrap();
             cg.b.build_unconditional_branch(vhead).s()?;
