@@ -216,7 +216,15 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     // once per process: LLVM's target registry is not safe to fill from
     // several threads at once
     static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| Target::initialize_all(&InitializationConfig::default()));
+    INIT.call_once(|| {
+        Target::initialize_all(&InitializationConfig::default());
+        // x86: keep `cmov` for a select on the loop's critical path, as
+        // the data decides it (`⌊` of a dynamic-programming cell): LLVM's
+        // converter turned levenshtein's into branches the data mispredicts
+        // (+35–60% on x86; arm64 keeps `csel` anyway)
+        let args = [c"mimic".as_ptr(), c"-x86-cmov-converter=false".as_ptr()];
+        unsafe { inkwell::llvm_sys::support::LLVMParseCommandLineOptions(args.len() as i32, args.as_ptr(), std::ptr::null()) };
+    });
     let triple = match &settings.triple {
         Some(t) => TargetTriple::create(t),
         None => TargetMachine::get_default_triple(),
