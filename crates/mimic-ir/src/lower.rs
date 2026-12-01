@@ -1201,6 +1201,37 @@ impl Lower<'_> {
         self.embed_as(r, e, ty)
     }
 
+    /// The record written out `e` made on the heap as `ty` (a record type
+    /// whose fields are numbers, lists or records): a field given as a
+    /// short list kept in registers (`[x]`) where the type declares a list
+    /// of its numbers is put on the heap.
+    fn record_on_heap(&mut self, r: &mut Region, e: &Expr, ty: Ty) -> Option<Val> {
+        let ExprKind::Record { fields, .. } = &e.kind else { return None };
+        let Ty::Rec(mimic_check::types::Ty::Obj(id)) = ty else { return None };
+        let tid = id as usize;
+        let td = &self.p.types[tid];
+        let mimic_syntax::ast::TypeKind::Record(fs) = &td.decl.kind else { return None };
+        let mut vals: Vec<Option<Val>> = vec![None; fs.len()];
+        for (n, x, _) in fields {
+            let i = fs.iter().position(|(m, _, _)| m == n)?;
+            if vals[i].is_some() {
+                return None;
+            }
+            let want = Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, &fs[i].1)?)?;
+            let xt = self.ty(x)?;
+            let v = if xt == want {
+                self.expr(r, x)?
+            } else if matches!((xt, want), (Ty::Agg(a), Ty::List(mimic_check::types::Ty::Arr(el, _))) if crate::short_list(a).is_some_and(|(k, _)| k == el && k != mimic_check::types::El::Bool)) {
+                self.embed_as(r, x, want)?
+            } else {
+                return None;
+            };
+            vals[i] = Some(v);
+        }
+        let fields: Vec<Val> = vals.into_iter().collect::<Option<_>>()?;
+        Some(self.emit(r, ty, Op::Record { tid, moves: vec![false; fields.len()], fields }, e.span))
+    }
+
     /// `e` kept whole for the old path, its value converted to `ty` (a
     /// short list in registers put on the heap).
     fn embed_as(&mut self, r: &mut Region, e: &Expr, ty: Ty) -> Option<Val> {
@@ -1708,10 +1739,23 @@ impl Lower<'_> {
                 // sha256's schedule): the start put on the heap once
                 let grows = it != ty
                     && matches!((it, ty), (Ty::Agg(a), Ty::List(mimic_check::types::Ty::Arr(el, _))) if crate::short_list(a).is_some_and(|(e, _)| e == el && e != mimic_check::types::El::Bool));
-                if (it != ty && !grows) || !self.lambda_is(step, ty, ty) || !done.is_none_or(|d| self.lambda_is(d, ty, Ty::Bool)) {
+                // a record written out whose short lists grow in the loop
+                // (`Row { j: 1, cur: [x] } ▷ settle(s => { s with cur:
+                // push(s.cur, …) }, …)`): made on the heap, field by field
+                let rec_start = it != ty
+                    && !grows
+                    && matches!(args[0].kind, ExprKind::Record { .. })
+                    && matches!((it, ty), (Ty::Agg(mimic_check::types::Ty::Obj(a)), Ty::Rec(mimic_check::types::Ty::Obj(b))) if mimic_check::types::obj_tid(a) == b as usize);
+                if (it != ty && !grows && !rec_start) || !self.lambda_is(step, ty, ty) || !done.is_none_or(|d| self.lambda_is(d, ty, Ty::Bool)) {
                     return None;
                 }
-                let init = if grows { self.embed_as(r, &args[0], ty)? } else { self.expr(r, &args[0])? };
+                let init = if grows {
+                    self.embed_as(r, &args[0], ty)?
+                } else if rec_start {
+                    self.record_on_heap(r, &args[0], ty)?
+                } else {
+                    self.expr(r, &args[0])?
+                };
                 let count = if evolve {
                     if self.ty(&args[1])? != Ty::I64 {
                         return None;
