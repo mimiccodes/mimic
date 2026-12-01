@@ -1,0 +1,13 @@
+// expect-panic: index 16 out of bounds for length 16
+module main
+
+// a list kept in registers read past its end at an index known only when
+// running stops the program, as any index out of range does
+
+type M = { i: i64, stack: [i64], acc: i64 }
+
+fn main() {
+    let n = parse_int("20") else { 0 }
+    let m = M { i: 0, stack: ⍳ 16 ¨ (k => k), acc: 0 } ▷ settle(s => { s with i: s.i + 1, acc: s.acc + s.stack[s.i] }, s => s.i == n)
+    print(m.acc)
+}

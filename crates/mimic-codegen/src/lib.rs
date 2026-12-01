@@ -1155,6 +1155,13 @@ fn tuple_takes(name: &str, body: &Expr) -> Vec<usize> {
     out
 }
 
+/// A list in registers this long or longer, read at an index known only
+/// when running, is read through a stack slot (a store of the list, one
+/// load) rather than a select per element: vm's 16-slot stack 0.18 s to
+/// 0.15 s, brainf's 0.24 s to 0.14 s. (A write the same way, the list
+/// stored and loaded back whole, was slower than its selects: brainf 0.31 s)
+const DYN_IN_MEMORY: u32 = 8;
+
 fn fixed(t: Ty) -> Option<(El, u32)> {
     match t {
         Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), n) if n > 0 => Some((el, n as u32)),
@@ -6261,9 +6268,20 @@ impl<'ctx> Cg<'ctx, '_> {
     /// Element `i` (in bounds) of a list in registers, chosen with compares
     /// and selects: no memory, and it folds to one register once `i` is
     /// known (after inlining and unrolling).
-    fn select_elem(&self, arr: inkwell::values::ArrayValue<'ctx>, el: El, i: IntValue<'ctx>) -> R<V<'ctx>> {
+    fn select_elem(&mut self, arr: inkwell::values::ArrayValue<'ctx>, el: El, i: IntValue<'ctx>) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
         let n = arr.get_type().len();
+        if n >= DYN_IN_MEMORY {
+            let slot = self.entry_alloca_ty(arr.get_type().into(), "dyn_list")?;
+            self.b.build_store(slot, arr).s()?;
+            let at = unsafe { self.b.build_in_bounds_gep(arr.get_type(), slot, &[i64t.const_zero(), i], "").s()? };
+            let x = self.b.build_load(arr.get_type().get_element_type(), at, "").s()?;
+            return Ok(match el {
+                El::F64 => V::F(x.into_float_value()),
+                El::Bool => V::B(x.into_int_value()),
+                _ => V::I(x.into_int_value()),
+            });
+        }
         let mut x = self.b.build_extract_value(arr, 0, "").s()?;
         for k in 1..n {
             let is_k = self.b.build_int_compare(IntPredicate::EQ, i, i64t.const_int(k as u64, false), "").s()?;
