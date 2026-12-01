@@ -1441,6 +1441,14 @@ static inline int spare_keep(mim_val *v, size_t bytes) {
     return 0;
 #endif
     if (t_loop_depth <= 0 || v->rank != 1) return 0;
+#if defined(__linux__) && defined(__GLIBC__)
+    /* a block glibc mapped on its own (16 bytes into a page) is let go:
+     * freeing it raises glibc's threshold for mapping, so the next rows come
+     * from its heap; kept, two such rows sit at the same place in their pages
+     * and a step's reads of one wait on its writes to the other (x86's 4 KB
+     * aliasing: lcs 14% slower on Linux) */
+    if (((uintptr_t)v & 4095) == 16) return 0;
+#endif
     for (int k = 0; k < SPARES; k++) {
         spare_t *s = &t_spare[k];
         if (!s->v) {
