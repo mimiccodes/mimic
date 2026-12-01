@@ -1,0 +1,33 @@
+module main
+
+// `¨` making a list of text from numbers or records: one compiled loop
+// (each element's function called on the number itself), split over the
+// cores when large; a few heavy calls timed and spread one per task.
+
+type P = { x: i64, y: i64 }
+
+fn fib(n: i64) -> i64 {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+fn label(n: i64) -> str {
+    "f" + string(n) + "=" + string(fib(n + 15))
+}
+
+fn main() {
+    let ws = ["ab", "cd", "ef"]
+    let n = 200000
+    let w = ⍳ n ¨ (k => ws[k % 3])
+    print(≢ w)
+    print(w[0] + w[1] + w[n - 1])
+    print(w ¨ (s => ≢ s) ▷ +/)
+    let cs = ⍳ 26 ¨ (k => char_of(97 + (25 - k)))
+    print(join(cs, ""))
+    print(join(⍳ 5 ¨ label, ","))
+    let none = ⍳ 0 ¨ (k => ws[k % 3])
+    print(≢ none)
+    let ps = ⍳ 4 ¨ (k => P { x: k, y: k * k })
+    print(join(ps ¨ (p => string(p.x) + ":" + string(p.y)), " "))
+    let fs = [1.5 2.25 -3.0] ¨ (f => string(f))
+    print(join(fs, "|"))
+}
