@@ -1,0 +1,45 @@
+module main
+
+// A function given a lambda or a function of the module, which it only
+// calls or hands on to itself, is copied for that argument (the calls
+// direct, typed). Every other use keeps the original: a function value
+// held in a variable, a parameter also stored or returned.
+
+fn digit(c: i64) -> bool { c >= 48 and c <= 57 }
+
+// the first position from `p` where `more` fails (or the end)
+fn run(b: [i64], p: i64, more: fn(i64) -> bool) -> i64 {
+    p ▷ settle(q => q + 1, q => q == ≢ b or not more(b[q]))
+}
+
+// handed on to itself
+fn count_if(xs: [i64], i: i64, test: fn(i64) -> bool, acc: i64) -> i64 {
+    if i == ≢ xs { acc } else { count_if(xs, i + 1, test, if test(xs[i]) { acc + 1 } else { acc }) }
+}
+
+// two function parameters
+fn both(x: i64, f: fn(i64) -> i64, g: fn(i64) -> i64) -> i64 { f(g(x)) + g(f(x)) }
+
+// stored in a list as well: not copied, called as a value
+fn keep_too(x: i64, f: fn(i64) -> i64) -> [i64] {
+    let fs = [f]
+    [f(x), x]
+}
+
+fn twice(x: i64) -> i64 { x * 2 }
+
+fn main() {
+    let b = [49 50 51 97 98 32 52 53]
+    print(run(b, 0, digit))
+    print(run(b, 3, x => x >= 97 and x <= 122))
+    let stop = 52
+    print(run(b, 0, x => x != stop))
+    print(count_if(⍳ 100, 0, x => x % 7 == 0, 0))
+    let m = 3
+    print(count_if(⍳ 100, 0, x => x % m == 1, 0))
+    print(both(5, twice, x => x + m))
+    print(keep_too(4, twice))
+    let h = if m > 2 { twice } else { (x => x) }
+    print(both(1, h, h))
+    print(run(b, 0, x => digit(x) or x == 97))
+}
