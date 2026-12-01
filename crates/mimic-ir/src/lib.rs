@@ -112,7 +112,7 @@ pub fn worth(f: &Function) -> bool {
                 // a function the old path compiles gains nothing here, and
                 // the old path compiling it with the rest fuses across it,
                 // as `nbody`'s `main` showed)
-                Op::Take(_) | Op::With { .. } | Op::Put { .. } | Op::Push { .. } | Op::Record { .. } | Op::Field { .. } | Op::Map(_) | Op::Reduce(..) | Op::Index(..) => *work = true,
+                Op::Take(_) | Op::With { .. } | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Record { .. } | Op::Field { .. } | Op::Map(_) | Op::Reduce(..) | Op::Index(..) => *work = true,
                 // (a short list in registers read or changed at an index:
                 // the old path does that in registers too; with nothing
                 // else left to it, the function is the IR's anyway. Counted
@@ -362,6 +362,11 @@ pub enum Op {
     Put { list: Val, index: Val, value: Val, moved: bool },
     /// `push(list, value)` on a list of i64 (owned), as [`Op::Put`].
     Push { list: Val, value: Val, moved: bool },
+    /// `concat(list, value)` on a list of i64 (owned) with another list
+    /// of i64 (or a short list in registers, borrowed), as [`Op::Put`]:
+    /// `if run > 0 { concat(s.out, run_byte(run)) } else { s.out }` appends
+    /// to `s.out` in place where it is taken out of its record.
+    Concat { list: Val, value: Val, moved: bool },
     /// An expression the IR does not cover yet (a map, a reduction, a call
     /// of the runtime, …), compiled by the code generator's old path where
     /// it stands: `uses` are the variables it reads, given as these IR
@@ -518,7 +523,7 @@ impl Op {
             Op::Record { fields, .. } => fields.clone(),
             Op::With { base, fields, changes, .. } => std::iter::once(*base).chain(fields.iter().map(|f| f.1)).chain(changes.iter().flat_map(|(_, cs)| cs.iter().flat_map(|c| c.vals()))).collect(),
             Op::Put { list, index, value, .. } => vec![*list, *index, *value],
-            Op::Push { list, value, .. } => vec![*list, *value],
+            Op::Push { list, value, .. } | Op::Concat { list, value, .. } => vec![*list, *value],
             Op::Reduce(_, t, _) | Op::Map(t) => {
                 let mut v = Vec::new();
                 t.vals(&mut v);
@@ -713,7 +718,7 @@ pub fn tail_loops_ok(f: &Function, reg: &mut dyn FnMut(usize) -> bool) -> bool {
 /// record): a call's, an `if`'s (both branches then yield owned values), a
 /// record made or changed, a parameter taken over, …
 pub fn owns(i: &Inst) -> bool {
-    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Embed { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Loop { .. } | Op::Part(..) | Op::Share(_))
+    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Embed { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Loop { .. } | Op::Part(..) | Op::Share(_))
 }
 
 // ---- printing ---------------------------------------------------------------
@@ -799,6 +804,9 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             }
             Op::Push { list, value, moved } => {
                 let _ = writeln!(out, "push {}{list}, {value}: {}", if *moved { "move " } else { "" }, i.ty.name());
+            }
+            Op::Concat { list, value, moved } => {
+                let _ = writeln!(out, "concat {}{list}, {value}: {}", if *moved { "move " } else { "" }, i.ty.name());
             }
             Op::With { base, fields, moved, changes, .. } => {
                 let mut a: Vec<String> = fields.iter().map(|(k, v)| format!(".{k} = {v}")).collect();
@@ -1001,6 +1009,11 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
             Op::Push { list, value, .. } => {
                 if ty(*list, types)? != i.ty || ty(*value, types)? != Ty::I64 || i.ty != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) {
                     return Err(format!("{}: push {} is not of a list of i64", f.name, i.dst));
+                }
+            }
+            Op::Concat { list, value, .. } => {
+                if ty(*list, types)? != i.ty || !i64_list(ty(*value, types)?) || i.ty != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) {
+                    return Err(format!("{}: concat {} is not of lists of i64", f.name, i.dst));
                 }
             }
             Op::With { base, fields, moves, changes, .. } => {

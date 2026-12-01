@@ -684,6 +684,56 @@ impl<'ctx> Cg<'ctx, '_> {
                         V::P(self.rt_list_fn("mim_push_i64", &[l.into(), x.into()])?, true)
                     }
                 }
+                // concat onto a list kept in registers: its numbers pushed
+                Op::Concat { list, value, moved: true } if self.reg_lists.contains_key(&list.0) => {
+                    let mut t = self.reg_lists[&list.0];
+                    match get(vals, *value)? {
+                        V::A(a, El::I64) => {
+                            for j in 0..a.get_type().len() {
+                                let x = self.to_i64(self.elem_at(a, El::I64, j)?)?;
+                                t = self.reg_push(t, x)?;
+                            }
+                        }
+                        v => {
+                            let b = self.boxed(v)?;
+                            t = self.reg_concat(t, self.basic(b).into_pointer_value())?;
+                            if !matches!(v, V::P(..)) {
+                                self.drop_tmp(b)?;
+                            }
+                        }
+                    }
+                    self.reg_lists.insert(i.dst.0, t);
+                    V::P(t.0, true)
+                }
+                Op::Concat { list, value, moved } => {
+                    let v = get(vals, *value)?;
+                    if *moved {
+                        let l = self.list_arg(get(vals, *list)?, true)?;
+                        if let V::A(a, El::I64) = v {
+                            let mut xs = Vec::new();
+                            for j in 0..a.get_type().len() {
+                                xs.push(self.to_i64(self.elem_at(a, El::I64, j)?)?);
+                            }
+                            V::P(self.ir_change(l, Ch::Append(xs))?, true)
+                        } else {
+                            let b = self.boxed(v)?;
+                            let r = self.ir_change(l, Ch::Concat(self.basic(b).into_pointer_value()))?;
+                            if !matches!(v, V::P(..)) {
+                                self.drop_tmp(b)?;
+                            }
+                            V::P(r, true)
+                        }
+                    } else {
+                        // borrowed: a new list (no reference taken)
+                        let l = self.borrowed_list(get(vals, *list)?)?;
+                        let b = self.boxed(v)?;
+                        let r = self.rt_list_fn("mim_std_concat", &[l.into(), self.basic(b).into()])?;
+                        if !matches!(v, V::P(..)) {
+                            self.drop_tmp(b)?;
+                        }
+                        V::P(r, true)
+                    }
+                }
                 // an owned list's last use is past: released now
                 // a list read off a record kept in registers: the record keeps it
                 Op::Drop(v) if self.reg_lists.contains_key(&v.0) => self.null(),

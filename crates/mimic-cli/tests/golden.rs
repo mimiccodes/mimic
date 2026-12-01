@@ -2544,6 +2544,21 @@ fn field_take_copies_nothing() {
     assert_eq!(v["copies"][0]["line"], 21, "{v}");
 }
 
+/// `let out = if c { concat(s.out, xs) } else { s.out }` in a loop's step:
+/// the list taken out of the record, the concat in place. Copied each
+/// step, 20,000 steps allocated 3.1 GB; in place, well under a megabyte.
+#[test]
+fn concat_taken_field_in_place() {
+    let f = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run/concat_taken_field.mim");
+    let out = mimic().args(["profile", "--json"]).arg(&f).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    let j = &text[text.find('{').unwrap_or_else(|| panic!("no report: {text}"))..];
+    let v: serde_json::Value = serde_json::from_str(j.trim()).unwrap_or_else(|e| panic!("{e}: {j}"));
+    let bytes = v["memory"]["allocated_bytes"].as_f64().unwrap();
+    assert!(bytes < 64e6, "allocated {bytes} bytes: {v}");
+}
+
 /// A loop's state a tuple holding a list, `let (i, out) = s` then a push:
 /// the tuple is taken over and the list grows in place. Copied each step,
 /// 20,000 steps allocated 1.6 GB; in place, well under a megabyte.

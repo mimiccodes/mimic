@@ -448,7 +448,11 @@ static mim_val *grow_owned(mim_val *xs, int64_t n) {
         free_block(&t_heap, xs);
         xs = r;
     } else {
-        size_t cap = need * 2 < 4096 ? 4096 : need * 2;
+        /* twice what is needed, for the appends to come; one append far
+         * past the list (`concat(header, body)`, a body of megabytes) is
+         * given what it needs and an eighth more, for a trailer */
+        size_t cap = need > 2 * old + 4096 ? need + need / 8 : need * 2;
+        if (cap < 4096) cap = 4096;
         if (c_old >= SIZE_CLASSES || xs->desc) {
             mim_val *r = (mim_val *)realloc(xs, sizeof(mim_val) + cap);
             if (!r) mim_panic("out of memory");
@@ -457,6 +461,9 @@ static mim_val *grow_owned(mim_val *xs, int64_t n) {
         } else {
             mim_val *r = (mim_val *)malloc(sizeof(mim_val) + cap);
             if (!r) mim_panic("out of memory");
+            /* (a short list grown into megabytes: backed by 2 MB pages as
+             * any block that size, not faulted in 4 KB at a time) */
+            mim_big_pages(r, sizeof(mim_val) + cap);
             memcpy(r, xs, sizeof(mim_val) + old);
             heap_state *h = &t_heap;
             padded_count *lc = live_of(h);
