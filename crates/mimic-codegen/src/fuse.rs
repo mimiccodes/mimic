@@ -331,6 +331,9 @@ impl<'ctx> Cg<'ctx, '_> {
             ExprKind::Prim { prim: Prim::Iota, args } => {
                 let n = self.expr(&args[0])?;
                 let n = self.to_i64(n)?;
+                // (as ⍳ itself: a negative count stops the program, where a
+                // fused loop over it made a list of that length: a crash)
+                self.iota_count_check(n)?;
                 plan.lens.push(n);
                 Ok(Node::Index)
             }
@@ -1213,6 +1216,24 @@ impl<'ctx> Cg<'ctx, '_> {
     /// take longer than waking it costs, else here.
     fn timed_apply(&mut self, n: IntValue<'ctx>, k: FunctionValue<'ctx>, ctx: PointerValue<'ctx>) -> R<()> {
         self.call_rt("mim_par_for_timed", &[n.into(), self.fn_addr(k).into(), ctx.into()])?;
+        Ok(())
+    }
+
+    /// Stops the program when `n`, a count given to `⍳`, is negative.
+    fn iota_count_check(&mut self, n: IntValue<'ctx>) -> R<()> {
+        if n.get_sign_extended_constant().is_some_and(|k| k >= 0) {
+            return Ok(());
+        }
+        let f = self.cur_fn.ok_or("internal compiler error: ⍳ outside a function")?;
+        let neg = self.b.build_int_compare(IntPredicate::SLT, n, self.ctx.i64_type().const_zero(), "").s()?;
+        let bad = self.ctx.append_basic_block(f, "iota_negative");
+        let ok = self.ctx.append_basic_block(f, "iota_count");
+        self.b.build_conditional_branch(neg, bad, ok).s()?;
+        self.b.position_at_end(bad);
+        let m = self.global_cstr("⍳ (iota) of a negative number");
+        self.call_rt("mim_panic", &[m.into()])?;
+        self.b.build_unreachable().s()?;
+        self.b.position_at_end(ok);
         Ok(())
     }
 
