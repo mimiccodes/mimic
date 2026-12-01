@@ -1658,17 +1658,19 @@ impl Lower<'_> {
                 let i = self.expr(r, index)?;
                 Some(self.emit(r, ty, Op::Index(b, i, el), e.span))
             }
-            // put/push of a list of i64: in place where the IR owns the list
+            // put/push/concat of a list of i64: in place where the IR owns the list
             // at its last use (own), else on a copy
-            ExprKind::Call { .. } if self.list_change(e).is_some_and(|(op, _)| op != "concat") => {
+            ExprKind::Call { .. } if self.list_change(e).is_some() => {
                 let (op, args) = self.list_change(e)?;
                 let list = self.expr(r, &args[0])?;
                 let a = self.expr(r, &args[1])?;
-                let o = if op == "put" {
-                    let x = self.expr(r, &args[2])?;
-                    Op::Put { list, index: a, value: x, moved: false }
-                } else {
-                    Op::Push { list, value: a, moved: false }
+                let o = match op {
+                    "put" => {
+                        let x = self.expr(r, &args[2])?;
+                        Op::Put { list, index: a, value: x, moved: false }
+                    }
+                    "push" => Op::Push { list, value: a, moved: false },
+                    _ => Op::Concat { list, value: a, moved: false },
                 };
                 Some(self.emit(r, ty, o, e.span))
             }

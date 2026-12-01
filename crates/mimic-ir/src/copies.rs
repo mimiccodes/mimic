@@ -113,7 +113,7 @@ fn walk(p: &Program, fid: FnId, f: &Function, r: &Region, step: Option<&BTreeSet
         let at = |what: String| note(p, fid, i.span, what);
         match &i.op {
             Op::Put { list, moved: false, .. } => out.push(at(format!("`{}` copies the list: {}", source(p, fid, i.span), lent(*list)))),
-            Op::Push { list, moved: false, .. } => out.push(at(format!("`{}` copies the list: {}", source(p, fid, i.span), lent(*list)))),
+            Op::Push { list, moved: false, .. } | Op::Concat { list, moved: false, .. } => out.push(at(format!("`{}` copies the list: {}", source(p, fid, i.span), lent(*list)))),
             Op::With { base, moved: false, .. } => out.push(at(format!("`{}` copies the record: {}", source(p, fid, i.span), lent(*base)))),
             Op::Call { args, takes, moves, callee, .. } => {
                 for (k, a) in args.iter().enumerate() {
