@@ -3498,10 +3498,35 @@ mim_val *mim_prim2(int32_t prim, mim_val *a, mim_val *b) {
         }
         mim_val *r = alloc(a->dtype, 1, total);
         size_t es = elsize(a->dtype);
-        int64_t o = 0;
-        for (int64_t i = 0; i < a->len; i++)
-            for (int64_t c = geti(b, i); c > 0; c--, o++)
-                memcpy((char *)r->data + o * es, (char *)a->data + i * es, es);
+        int64_t o = 0, m = a->len;
+        /* counts read as their kind, each element stored as its size: a
+         * copy of an element whose size is known only when running was a
+         * call to memmove (rle's decoding: a million runs, 8 million bytes) */
+#define KEEP_LOOP(T, COUNT)                                                     \
+    do {                                                                        \
+        const T *src = (const T *)a->data;                                      \
+        T *dst = (T *)r->data;                                                  \
+        for (int64_t i = 0; i < m; i++) {                                       \
+            T x = src[i];                                                       \
+            for (int64_t c = (COUNT); c > 0; c--) dst[o++] = x;                 \
+        }                                                                       \
+    } while (0)
+#define KEEP_BY(T)                                                              \
+    do {                                                                        \
+        if (b->dtype == MIM_I64) KEEP_LOOP(T, ((const int64_t *)b->data)[i]);   \
+        else if (b->dtype == MIM_BOOL || b->dtype == MIM_U8)                    \
+            KEEP_LOOP(T, ((const uint8_t *)b->data)[i]);                        \
+        else KEEP_LOOP(T, geti(b, i));                                          \
+    } while (0)
+        if (es == 8) KEEP_BY(uint64_t);
+        else if (es == 4) KEEP_BY(uint32_t);
+        else if (es == 1) KEEP_BY(uint8_t);
+        else
+            for (int64_t i = 0; i < m; i++)
+                for (int64_t c = geti(b, i); c > 0; c--, o++)
+                    memcpy((char *)r->data + o * es, (char *)a->data + i * es, es);
+#undef KEEP_BY
+#undef KEEP_LOOP
         retain_children(r);
         return r;
     }

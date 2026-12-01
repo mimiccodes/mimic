@@ -7063,6 +7063,17 @@ impl<'ctx> Cg<'ctx, '_> {
                 {
                     return self.as_ty(v, ty, "result of `join`");
                 }
+                // flatten(⍳ n ¨ (k => …list…)): the lists appended as they
+                // are made, no list of them
+                if let FnKind::User(_) = &self.p.fns[fid].kind
+                    && self.p.fns[fid].name == "flatten"
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && self.p.mods[self.p.fns[fid].module].package == "std"
+                    && args.len() == 1
+                    && let Some(v) = self.flatten_iota_map(&args[0])?
+                {
+                    return self.as_ty(v, ty, "result of `flatten`");
+                }
                 // join(⍳ n ¨ (k => …text…), sep): the texts appended as they
                 // are made, no list of them (translit's input: 8 million).
                 // With a pure function and several workers, the parallel map
@@ -8757,6 +8768,111 @@ impl<'ctx> Cg<'ctx, '_> {
         accp.add_incoming(&[(&acc0, pre), (&a1, latch)]);
         self.b.position_at_end(done);
         self.drop_tmp(s)?;
+        Ok(Some(V::P(acc, true)))
+    }
+
+    /// `flatten(⍳ n ¨ (k => …))` with the prelude's `flatten` and a
+    /// function from an integer to a list of numbers: a loop over 0 … n-1,
+    /// each list appended to the result as it is made and released, where
+    /// the runtime's map made a list of n lists and `flatten` copied them
+    /// out again (`rle`'s pairs, a million runs: 16× C). A function that
+    /// may be a lot of work per element (mimic_ir::heavy_body: chacha20's
+    /// blocks, ten double rounds each) keeps the parallel map.
+    /// Anything else: `None`, the usual way, with nothing emitted.
+    fn flatten_iota_map(&mut self, xs: &Expr) -> R<Option<V<'ctx>>> {
+        let ExprKind::Prim { prim: Prim::Each, args } = &xs.kind else { return Ok(None) };
+        if args.len() != 2 {
+            return Ok(None);
+        }
+        let ExprKind::Prim { prim: Prim::Iota, args: ia } = &args[0].kind else { return Ok(None) };
+        if ia.len() != 1 || self.ty_of(&ia[0]) != Ty::I64 {
+            return Ok(None);
+        }
+        let Some(fun) = self.cur_fn else { return Ok(None) };
+        let ExprKind::Lambda { params, body } = &args[1].kind else { return Ok(None) };
+        if params.len() != 1 {
+            return Ok(None);
+        }
+        let Some((pts, rt)) = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&args[1])).cloned()) else { return Ok(None) };
+        // (the runtime's MIM_I64 and MIM_F64; a short list of i64 of a
+        // length known when compiling, `[a, b]`, comes back as its numbers)
+        let (dt, short): (u64, Option<u32>) = match rt {
+            Ty::Arr(El::I64, 0) => (0, None),
+            Ty::Arr(El::F64, 0) => (1, None),
+            _ => match fixed(rt) {
+                Some((El::I64, k)) => (0, Some(k)),
+                _ => return Ok(None),
+            },
+        };
+        let in_regs = matches!(self.repr(rt), BasicTypeEnum::ArrayType(_));
+        if pts.first() != Some(&Ty::I64) || in_regs != short.is_some() {
+            return Ok(None);
+        }
+        if mimic_ir::heavy_body(self.p, self.cur_mod, body) {
+            return Ok(None);
+        }
+        let caps = self.captures(params, body);
+        let (f, _, _) = self.lambda_fn_with(&args[1], &caps)?;
+        let nv = self.expr(&ia[0])?;
+        let n = self.to_i64(nv)?;
+        // (as ⍳ itself: a negative count stops the program)
+        let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let neg = self.b.build_int_compare(IntPredicate::SLT, n, i64t.const_zero(), "").s()?;
+        let bad_bb = self.ctx.append_basic_block(fun, "iota_flat_negative");
+        let ok_bb = self.ctx.append_basic_block(fun, "iota_flat_count");
+        self.b.build_conditional_branch(neg, bad_bb, ok_bb).s()?;
+        self.b.position_at_end(bad_bb);
+        let m = self.global_cstr("⍳ (iota) of a negative number");
+        self.call_rt("mim_panic", &[m.into()])?;
+        self.b.build_unreachable().s()?;
+        self.b.position_at_end(ok_bb);
+        let mut capv: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
+        for (name, _) in &caps {
+            let l = self.lookup(name).ok_or("internal compiler error: captured variable")?;
+            let (slot, lt) = (l.slot, l.ty);
+            capv.push(self.b.build_load(self.repr(lt), slot, name).s()?.into());
+        }
+        let decl = |cg: &Self, name: &str, ft: inkwell::types::FunctionType<'ctx>| cg.module.get_function(name).unwrap_or_else(|| cg.module.add_function(name, ft, Some(Linkage::External)));
+        let mk = decl(self, "mim_alloc_vec", self.ptr.fn_type(&[i32t.into(), i64t.into()], false));
+        let add = decl(self, "mim_std_concat_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false));
+        let acc0 = self.b.build_call(mk, &[i32t.const_int(dt, false).into(), i64t.const_zero().into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        let pre = self.b.get_insert_block().unwrap();
+        let head = self.ctx.append_basic_block(fun, "iota_flat");
+        let body_bb = self.ctx.append_basic_block(fun, "iota_flat_step");
+        let done = self.ctx.append_basic_block(fun, "iota_flat_done");
+        self.b.build_unconditional_branch(head).s()?;
+        self.b.position_at_end(head);
+        let ip = self.b.build_phi(i64t, "i").s()?;
+        let accp = self.b.build_phi(self.ptr, "acc").s()?;
+        let i = ip.as_basic_value().into_int_value();
+        let acc = accp.as_basic_value().into_pointer_value();
+        let more = self.b.build_int_compare(IntPredicate::SLT, i, n, "").s()?;
+        self.b.build_conditional_branch(more, body_bb, done).s()?;
+        self.b.position_at_end(body_bb);
+        let mut fargs: Vec<BasicMetadataValueEnum<'ctx>> = vec![i.into()];
+        fargs.extend(capv.iter().copied());
+        let r = self.b.build_call(f, &fargs, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the function gave nothing")?;
+        let a1 = match short {
+            Some(k) => {
+                // the numbers stored where the runtime copies them from
+                let buf = self.entry_alloca_ty(r.get_type(), "flat_piece")?;
+                self.b.build_store(buf, r).s()?;
+                let addk = decl(self, "mim_concat_i64_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), i64t.into()], false));
+                self.b.build_call(addk, &[acc.into(), buf.into(), i64t.const_int(k as u64, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value()
+            }
+            None => {
+                let r = r.into_pointer_value();
+                let a1 = self.b.build_call(add, &[acc.into(), r.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                self.release(r)?;
+                a1
+            }
+        };
+        let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+        let latch = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(head).s()?;
+        ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
+        accp.add_incoming(&[(&acc0, pre), (&a1, latch)]);
+        self.b.position_at_end(done);
         Ok(Some(V::P(acc, true)))
     }
 
