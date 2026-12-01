@@ -91,7 +91,7 @@ impl<'ctx> Cg<'ctx, '_> {
         VectorType::const_vector(&vec![b; lanes() as usize])
     }
 
-    fn any(&self, m: VV<'ctx>) -> R<IntValue<'ctx>> {
+    pub(crate) fn any(&self, m: VV<'ctx>) -> R<IntValue<'ctx>> {
         let it = self.ctx.custom_width_int_type(std::num::NonZeroU32::new(lanes()).unwrap()).map_err(|e| e.to_string())?;
         let bits = self.b.build_bit_cast(m, it, "").s()?.into_int_value();
         self.b.build_int_compare(IntPredicate::NE, bits, bits.get_type().const_zero(), "").s()
@@ -513,7 +513,6 @@ impl<'ctx> Cg<'ctx, '_> {
             let x = self.vconv(x, ta, Ty::I64)?;
             let y = self.vconv(y, tb, Ty::I64)?;
             let cmp = |p: IntPredicate| b.build_int_compare(p, x, y, "").ok();
-            let i64v = self.ctx.i64_type().vec_type(lanes());
             match op {
                 Add => b.build_int_add(x, y, "").ok()?,
                 Sub => b.build_int_sub(x, y, "").ok()?,
@@ -552,20 +551,13 @@ impl<'ctx> Cg<'ctx, '_> {
                     if d == 0 || d == -1 {
                         return None;
                     }
-                    let zero = i64v.const_zero();
-                    let q = b.build_int_signed_div(x, y, "").ok()?;
-                    let r = b.build_int_signed_rem(x, y, "").ok()?;
-                    let nz = b.build_int_compare(IntPredicate::NE, r, zero, "").ok()?;
-                    let sx = b.build_xor(r, y, "").ok()?;
-                    let neg = b.build_int_compare(IntPredicate::SLT, sx, zero, "").ok()?;
-                    let adj = b.build_and(nz, neg, "").ok()?;
-                    if op == IntDiv {
-                        let a = b.build_int_z_extend(adj, i64v, "").ok()?;
-                        b.build_int_sub(q, a, "").ok()?
-                    } else {
-                        let ry = b.build_int_add(r, y, "").ok()?;
-                        self.sel(adj, ry, r).ok()?
+                    // a number written in the program: as integers (a
+                    // multiply by its inverse, or shifts); f64 only for a
+                    // captured divisor, a real division in every lane
+                    if !guarded {
+                        return self.floor_div_int(op, x, y);
                     }
+                    return self.floor_div_f64(op, x, y);
                 }
                 _ => return None,
             }
@@ -577,6 +569,79 @@ impl<'ctx> Cg<'ctx, '_> {
             (Ty::I64, Ty::I32) => b.build_int_truncate(r, self.ctx.i32_type().vec_type(lanes()), "").ok(),
             (Ty::F64, Ty::F32) => b.build_float_trunc(r, self.ctx.f32_type().vec_type(lanes()), "").ok(),
             _ => None,
+        }
+    }
+
+    /// Floored `x div y` or `x % y` of whole lanes: in f64 when every lane of
+    /// both is below 2^52 in size, the quotient then exact (no lane has a
+    /// 64-bit division, which no vector unit has: one each, lane by lane),
+    /// else as integers.
+    fn floor_div_f64(&self, op: BinOp, x: VV<'ctx>, y: VV<'ctx>) -> Option<VV<'ctx>> {
+        let b = &self.b;
+        let i64t = self.ctx.i64_type();
+        let splat = |v: u64| VectorType::const_vector(&vec![i64t.const_int(v, false); lanes() as usize]);
+        // |v| < 2^52: v + 2^52 below 2^53, unsigned
+        let small = |v: VV<'ctx>| -> Option<VV<'ctx>> {
+            let o = b.build_int_add(v, splat(1 << 52), "").ok()?;
+            b.build_int_compare(IntPredicate::ULT, o, splat(1 << 53), "").ok()
+        };
+        let both = b.build_and(small(x)?, small(y)?, "").ok()?;
+        let big = b.build_not(both, "").ok()?;
+        let all = b.build_not(self.any(big).ok()?, "").ok()?;
+        let f = b.get_insert_block()?.get_parent()?;
+        let fast = self.ctx.append_basic_block(f, "vdiv_f64");
+        let slow = self.ctx.append_basic_block(f, "vdiv_int");
+        let join = self.ctx.append_basic_block(f, "vdiv_done");
+        b.build_conditional_branch(all, fast, slow).ok()?;
+        b.position_at_end(fast);
+        let fv = self.ctx.f64_type().vec_type(lanes());
+        let fx = b.build_signed_int_to_float(x, fv, "").ok()?;
+        let fy = b.build_signed_int_to_float(y, fv, "").ok()?;
+        let q = b.build_float_div(fx, fy, "").ok()?;
+        let floor = Intrinsic::find("llvm.floor")?.get_declaration(&self.module, &[fv.into()])?;
+        let q = b.build_call(floor, &[q.into()], "").ok()?.try_as_basic_value().basic()?.into_vector_value();
+        let q = b.build_float_to_signed_int(q, x.get_type(), "").ok()?;
+        let rf = if op == BinOp::IntDiv {
+            q
+        } else {
+            let qy = b.build_int_mul(q, y, "").ok()?;
+            b.build_int_sub(x, qy, "").ok()?
+        };
+        let fast_end = b.get_insert_block()?;
+        b.build_unconditional_branch(join).ok()?;
+        b.position_at_end(slow);
+        let ri = self.floor_div_int(op, x, y)?;
+        let slow_end = b.get_insert_block()?;
+        b.build_unconditional_branch(join).ok()?;
+        b.position_at_end(join);
+        let phi = b.build_phi(x.get_type(), "").ok()?;
+        phi.add_incoming(&[(&rf, fast_end), (&ri, slow_end)]);
+        Some(phi.as_basic_value().into_vector_value())
+    }
+
+    /// Floored `x div y` or `x % y` of whole lanes, as integers.
+    fn floor_div_int(&self, op: BinOp, x: VV<'ctx>, y: VV<'ctx>) -> Option<VV<'ctx>> {
+        let b = &self.b;
+        let i64v = x.get_type();
+        {
+            {
+                {
+                    let zero = i64v.const_zero();
+                    let q = b.build_int_signed_div(x, y, "").ok()?;
+                    let r = b.build_int_signed_rem(x, y, "").ok()?;
+                    let nz = b.build_int_compare(IntPredicate::NE, r, zero, "").ok()?;
+                    let sx = b.build_xor(r, y, "").ok()?;
+                    let neg = b.build_int_compare(IntPredicate::SLT, sx, zero, "").ok()?;
+                    let adj = b.build_and(nz, neg, "").ok()?;
+                    if op == BinOp::IntDiv {
+                        let a = b.build_int_z_extend(adj, i64v, "").ok()?;
+                        b.build_int_sub(q, a, "").ok()
+                    } else {
+                        let ry = b.build_int_add(r, y, "").ok()?;
+                        self.sel(adj, ry, r).ok()
+                    }
+                }
+            }
         }
     }
 }
