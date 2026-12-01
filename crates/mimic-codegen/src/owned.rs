@@ -599,8 +599,11 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         stack.push(k.clone());
         for (i, prm) in d.params.iter().enumerate() {
-            // (a list of any kind, or a value of unknown type: a map, a list)
-            if !out[i] && matches!(spec.params[i], Ty::Arr(_, 0) | Ty::Dyn) {
+            // (a list of any kind, a map, or a value of unknown type. A map
+            // typed `[str: i64]` is taken too: left out, a recursion
+            // threading one, `tally(ws, i + 1, put(counts, w, c))`, copied
+            // the whole map at every `put`)
+            if !out[i] && matches!(spec.params[i], Ty::Arr(_, 0) | Ty::Map(_) | Ty::Dyn) {
                 out[i] = self.list_taken(k, &prm.name, &d.body, &spec, stack);
             }
             if !out[i] && matches!(spec.params[i], Ty::Obj(_)) && self.flat(spec.params[i]).is_none() {
