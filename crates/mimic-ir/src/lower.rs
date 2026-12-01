@@ -1330,6 +1330,27 @@ impl Lower<'_> {
 
     /// A call of the prelude's `put` (3 arguments), `push` or `concat` (2):
     /// its name and arguments, whatever their types.
+    /// `flatten(⍳ n ¨ (k => …))` with the prelude's `flatten`, giving a list
+    /// of i64 or f64 (see the Call arm in `expr`).
+    fn flatten_of_iota_map(&self, e: &Expr) -> bool {
+        let ExprKind::Call { callee, args } = &e.kind else { return false };
+        let ExprKind::Path(path) = &callee.kind else { return false };
+        if args.len() != 1 || path.len() == 1 && self.env.iter().any(|(n, ..)| *n == path[0]) {
+            return false;
+        }
+        let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return false };
+        let m = &self.p.mods[self.p.fns[f].module];
+        if !matches!(self.p.fns[f].kind, FnKind::User(_)) || self.p.fns[f].name != "flatten" || m.name != "prelude" || m.package != "std" {
+            return false;
+        }
+        let ExprKind::Prim { prim: Prim::Each, args: each } = &args[0].kind else { return false };
+        use mimic_check::types::{El, Ty as T};
+        each.len() == 2
+            && matches!(&each[0].kind, ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1)
+            && matches!(&each[1].kind, ExprKind::Lambda { params, .. } if params.len() == 1)
+            && matches!(self.ty(e), Some(Ty::List(T::Arr(El::I64 | El::F64, 0))))
+    }
+
     fn prelude_change<'e>(&self, e: &'e Expr) -> Option<(&'static str, &'e [Expr])> {
         let ExprKind::Call { callee, args } = &e.kind else { return None };
         let ExprKind::Path(path) = &callee.kind else { return None };
@@ -1782,6 +1803,10 @@ impl Lower<'_> {
                 }
                 Some(self.emit(r, ty, Op::Join(ps), e.span))
             }
+            // `flatten(⍳ n ¨ (k => …list…))`: embedded whole, so the old
+            // path appends each list as it is made (its flatten_iota_map),
+            // where the map's list of lists was made here and flattened
+            ExprKind::Call { .. } if self.flatten_of_iota_map(e) => self.embed(r, e),
             ExprKind::Call { .. } => self.call(r, e, ty),
             ExprKind::If { cond, then, els } => {
                 if self.ty(cond)? != Ty::Bool {
