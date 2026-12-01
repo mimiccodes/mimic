@@ -705,6 +705,43 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.reg_lists.insert(i.dst.0, t);
                     V::P(t.0, true)
                 }
+                // concats of lists, takes, drops and numbers: one list,
+                // made by the runtime from a table of the pieces
+                Op::Join(ps) => {
+                    let i64t = self.ctx.i64_type();
+                    let piece = self.ctx.struct_type(&[self.ptr.into(), i64t.into(), i64t.into()], false);
+                    let table = self.entry_alloca_ty(piece.array_type(ps.len() as u32).into(), "pieces")?;
+                    for (k, p) in ps.iter().enumerate() {
+                        let (list, n, kind) = match *p {
+                            mimic_ir::Piece::Whole(l) => (Some(l), None, 0),
+                            mimic_ir::Piece::Take(l, n) => (Some(l), Some(n), 1),
+                            mimic_ir::Piece::Drop(l, n) => (Some(l), Some(n), 2),
+                            mimic_ir::Piece::Num(x) => (None, Some(x), 3),
+                        };
+                        let xs = match list {
+                            // (a list kept in registers: its length written
+                            // into its header first)
+                            Some(l) if self.reg_lists.contains_key(&l.0) => {
+                                let (lp, ln, _) = self.reg_lists[&l.0];
+                                self.reg_sync(lp, ln)?;
+                                lp
+                            }
+                            Some(l) => self.borrowed_list(get(vals, l)?)?,
+                            None => self.ptr.const_null(),
+                        };
+                        let n = match n {
+                            Some(x) => self.to_i64(get(vals, x)?)?,
+                            None => i64t.const_zero(),
+                        };
+                        let at = |cg: &Self, f: u32| unsafe { cg.b.build_in_bounds_gep(piece.array_type(ps.len() as u32), table, &[i64t.const_zero(), i64t.const_int(k as u64, false), cg.ctx.i32_type().const_int(f as u64, false)], "").s() };
+                        self.b.build_store(at(self, 0)?, xs).s()?;
+                        self.b.build_store(at(self, 1)?, n).s()?;
+                        self.b.build_store(at(self, 2)?, i64t.const_int(kind, false)).s()?;
+                    }
+                    let f = self.module.get_function("mim_join_i64").unwrap_or_else(|| self.module.add_function("mim_join_i64", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+                    let r = self.b.build_call(f, &[table.into(), i64t.const_int(ps.len() as u64, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                    V::P(r, true)
+                }
                 Op::Concat { list, value, moved } => {
                     let v = get(vals, *value)?;
                     if *moved {

@@ -112,7 +112,7 @@ pub fn worth(f: &Function) -> bool {
                 // a function the old path compiles gains nothing here, and
                 // the old path compiling it with the rest fuses across it,
                 // as `nbody`'s `main` showed)
-                Op::Take(_) | Op::With { .. } | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Record { .. } | Op::Field { .. } | Op::Map(_) | Op::Reduce(..) | Op::Index(..) => *work = true,
+                Op::Take(_) | Op::With { .. } | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Record { .. } | Op::Field { .. } | Op::Map(_) | Op::Reduce(..) | Op::Index(..) => *work = true,
                 // (a short list in registers read or changed at an index:
                 // the old path does that in registers too; with nothing
                 // else left to it, the function is the IR's anyway. Counted
@@ -367,6 +367,12 @@ pub enum Op {
     /// `if run > 0 { concat(s.out, run_byte(run)) } else { s.out }` appends
     /// to `s.out` in place where it is taken out of its record.
     Concat { list: Val, value: Val, moved: bool },
+    /// `concat`s of lists of i64, of their takes and drops (`xs ↑ n`,
+    /// `xs ↓ n`) and of numbers, as one new list (owned), made at its whole
+    /// length with each piece copied in: no list made for a piece
+    /// (`concat([x], concat(t ↑ r, t ↓ (r + 1)))`, `bwt`'s move to front).
+    /// The lists are lent.
+    Join(Vec<Piece>),
     /// An expression the IR does not cover yet (a map, a reduction, a call
     /// of the runtime, …), compiled by the code generator's old path where
     /// it stands: `uses` are the variables it reads, given as these IR
@@ -512,6 +518,29 @@ pub struct Function {
     pub inlined: Vec<(mimic_check::FnId, std::rc::Rc<mimic_check::types::Spec>)>,
 }
 
+/// A piece of an [`Op::Join`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Piece {
+    /// a whole list of i64 (on the heap)
+    Whole(Val),
+    /// `list ↑ n`: its first n numbers (its last -n when n < 0; all of
+    /// them when it is shorter)
+    Take(Val, Val),
+    /// `list ↓ n`: all but its first n (its last -n when n < 0)
+    Drop(Val, Val),
+    /// one number
+    Num(Val),
+}
+
+impl Piece {
+    pub fn vals(&self) -> Vec<Val> {
+        match *self {
+            Piece::Whole(v) | Piece::Num(v) => vec![v],
+            Piece::Take(l, n) | Piece::Drop(l, n) => vec![l, n],
+        }
+    }
+}
+
 impl Op {
     /// The values the operation reads itself (not inside its regions).
     pub fn operands(&self) -> Vec<Val> {
@@ -524,6 +553,7 @@ impl Op {
             Op::With { base, fields, changes, .. } => std::iter::once(*base).chain(fields.iter().map(|f| f.1)).chain(changes.iter().flat_map(|(_, cs)| cs.iter().flat_map(|c| c.vals()))).collect(),
             Op::Put { list, index, value, .. } => vec![*list, *index, *value],
             Op::Push { list, value, .. } | Op::Concat { list, value, .. } => vec![*list, *value],
+            Op::Join(ps) => ps.iter().flat_map(|p| p.vals()).collect(),
             Op::Reduce(_, t, _) | Op::Map(t) => {
                 let mut v = Vec::new();
                 t.vals(&mut v);
@@ -718,7 +748,7 @@ pub fn tail_loops_ok(f: &Function, reg: &mut dyn FnMut(usize) -> bool) -> bool {
 /// record): a call's, an `if`'s (both branches then yield owned values), a
 /// record made or changed, a parameter taken over, …
 pub fn owns(i: &Inst) -> bool {
-    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Embed { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Loop { .. } | Op::Part(..) | Op::Share(_))
+    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Embed { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Loop { .. } | Op::Part(..) | Op::Share(_))
 }
 
 // ---- printing ---------------------------------------------------------------
@@ -807,6 +837,18 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             }
             Op::Concat { list, value, moved } => {
                 let _ = writeln!(out, "concat {}{list}, {value}: {}", if *moved { "move " } else { "" }, i.ty.name());
+            }
+            Op::Join(ps) => {
+                let a: Vec<String> = ps
+                    .iter()
+                    .map(|p| match p {
+                        Piece::Whole(v) => format!("{v}"),
+                        Piece::Take(l, n) => format!("{l} ↑ {n}"),
+                        Piece::Drop(l, n) => format!("{l} ↓ {n}"),
+                        Piece::Num(x) => format!("[{x}]"),
+                    })
+                    .collect();
+                let _ = writeln!(out, "join {}: {}", a.join(", "), i.ty.name());
             }
             Op::With { base, fields, moved, changes, .. } => {
                 let mut a: Vec<String> = fields.iter().map(|(k, v)| format!(".{k} = {v}")).collect();
@@ -1009,6 +1051,19 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
             Op::Push { list, value, .. } => {
                 if ty(*list, types)? != i.ty || ty(*value, types)? != Ty::I64 || i.ty != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) {
                     return Err(format!("{}: push {} is not of a list of i64", f.name, i.dst));
+                }
+            }
+            Op::Join(ps) => {
+                let list = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0));
+                for p in ps {
+                    let ok = match *p {
+                        Piece::Whole(l) => ty(l, types)? == list,
+                        Piece::Take(l, n) | Piece::Drop(l, n) => ty(l, types)? == list && ty(n, types)? == Ty::I64,
+                        Piece::Num(x) => ty(x, types)? == Ty::I64,
+                    };
+                    if !ok || i.ty != list {
+                        return Err(format!("{}: join {} is not of lists of i64", f.name, i.dst));
+                    }
                 }
             }
             Op::Concat { list, value, .. } => {
