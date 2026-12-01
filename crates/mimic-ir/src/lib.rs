@@ -146,6 +146,55 @@ use mimic_syntax::ast::{BinOp, UnOp};
 use std::fmt::{self, Write as _};
 
 /// A list of i64: on the heap, or short and in registers.
+/// Whether code may be a lot of work per call: it reaches, through the
+/// functions it calls (by name, in `module`), a loop of steps (`evolve`,
+/// `settle`), a scan, a matrix product, a gather, or recursion. A plain `¨`
+/// or `⍳` is not: `rle`'s pairs map a run of one or two. Used to keep such
+/// a function's map parallel (`flatten(⍳ n ¨ f)`: chacha20's blocks).
+pub fn heavy_body(p: &mimic_check::Program, module: mimic_check::ModId, body: &mimic_syntax::ast::Expr) -> bool {
+    use mimic_check::{FnKind, Resolved};
+    use mimic_syntax::ast::ExprKind;
+    use mimic_syntax::glyphs::Prim;
+    type Walk<'a> = &'a dyn Fn(&mut dyn FnMut(&mimic_syntax::ast::Expr));
+    fn scan(p: &mimic_check::Program, module: mimic_check::ModId, visit: Walk, path: &mut Vec<mimic_check::FnId>, done: &mut Vec<mimic_check::FnId>) -> bool {
+        let mut found = false;
+        let mut callees = Vec::new();
+        visit(&mut |x| match &x.kind {
+            ExprKind::Prim { prim: Prim::Evolve | Prim::Settle | Prim::Trail | Prim::MatMul | Prim::Gather, .. } => found = true,
+            ExprKind::Call { callee, .. } => {
+                if let ExprKind::Path(cp) = &callee.kind
+                    && let Some(Resolved::Fn(f)) = p.lookup(module, cp)
+                    && matches!(p.fns[f].kind, FnKind::User(_))
+                    // (the prelude's `flatten` copies once, whatever scan
+                    // it uses to place the pieces)
+                    && !(p.fns[f].name == "flatten" && p.mods[p.fns[f].module].name == "prelude")
+                {
+                    callees.push(f);
+                }
+            }
+            _ => {}
+        });
+        for f in callees {
+            if found {
+                break;
+            }
+            if path.contains(&f) || path.len() > 8 {
+                return true;
+            }
+            if done.contains(&f) {
+                continue;
+            }
+            let FnKind::User(d) = &p.fns[f].kind else { continue };
+            path.push(f);
+            found = scan(p, p.fns[f].module, &|g| d.body.walk(g), path, done);
+            path.pop();
+            done.push(f);
+        }
+        found
+    }
+    scan(p, module, &|g| body.walk(g), &mut Vec::new(), &mut Vec::new())
+}
+
 pub fn i64_list(t: Ty) -> bool {
     use mimic_check::types::{El, Ty as C};
     match t {
