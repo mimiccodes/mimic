@@ -3724,6 +3724,32 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
             }
             Stmt::LetTuple { names, value, .. } if self.let_tuple_in_regs(s, names, value)? => {}
+            // `let (x, b, prev) = (t.a[t.i], t.b, t.row)`: each part
+            // evaluated in order, then bound (no tuple made, nothing boxed)
+            Stmt::LetTuple { names, value, .. } if matches!(&value.kind, ExprKind::Tuple(xs) if xs.len() == names.len()) => {
+                let ExprKind::Tuple(xs) = &value.kind else { unreachable!() };
+                let mut parts = Vec::new();
+                for (i, x) in xs.iter().enumerate() {
+                    let v = self.expr(x)?;
+                    if names[i] == "_" {
+                        self.drop_tmp(v)?;
+                        parts.push(None);
+                        continue;
+                    }
+                    let t = self.cur_spec.as_ref().and_then(|sp| sp.tuple_lets.get(&(id(s), i)).copied()).unwrap_or(Ty::Dyn);
+                    let fv = self.as_ty(v, t, &format!("`{}`", names[i]))?;
+                    let fv = self.own(fv)?;
+                    parts.push(Some((fv, t)));
+                }
+                for (n, p) in names.iter().zip(parts) {
+                    let Some((fv, t)) = p else { continue };
+                    let slot = self.entry_alloca(t, n)?;
+                    self.b.build_store(slot, self.basic(fv)).s()?;
+                    let owned = matches!(fv, V::P(..));
+                    let moves = owned && self.tuple_moves.contains(n);
+                    self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: t, owned, mutable: false, moves, range: None });
+                }
+            }
             Stmt::LetTuple { names, value, .. } => {
                 // a call of a function returning parts: each part straight
                 // into its variable (no tuple made)

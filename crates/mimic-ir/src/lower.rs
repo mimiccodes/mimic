@@ -792,6 +792,26 @@ impl Lower<'_> {
                         self.env.push((n.to_string(), x, *pt));
                     }
                 }
+                // `let (cs, n) = (s.cs, ≢ s.cs - 1)`: a tuple written out,
+                // each part its own value (no tuple made), all evaluated
+                // before any is bound (`let (a, b) = (b, a)` swaps)
+                Stmt::LetTuple { names, value, .. } if matches!(&value.kind, ExprKind::Tuple(xs) if xs.len() == names.len()) => {
+                    let ExprKind::Tuple(xs) = &value.kind else { return None };
+                    let mut bound = Vec::new();
+                    for (k, x) in xs.iter().enumerate() {
+                        let v = self.expr(r, x)?;
+                        if names[k] == "_" {
+                            continue;
+                        }
+                        let vt = self.ty(x)?;
+                        // the name's own type is the part's (no conversion yet)
+                        if self.spec.tuple_lets.get(&(id(s), k)).and_then(|t| Ty::of(self.p, *t)) != Some(vt) {
+                            return None;
+                        }
+                        bound.push((names[k].clone(), v, vt));
+                    }
+                    self.env.extend(bound);
+                }
                 // `let (a, b) = t` of a tuple kept in registers: its parts
                 Stmt::LetTuple { names, value, .. } => {
                     let v = self.expr(r, value)?;
