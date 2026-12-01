@@ -1382,7 +1382,7 @@ void mim_big_pages(void *p, size_t n) {
  * of its kind and about its size made in the same loop: a step making its
  * row from the last one (`evolve(n, s => { s with row: ⍳ (≢ s.row) ¨ … })`)
  * writes into the row the step before let go, two rows in turn, as C keeps
- * them; the loop's steady state makes nothing. Freed when the loop ends. */
+ * them; the loop's steady state makes nothing. */
 #define SPARES 2
 typedef struct {
     mim_val *v;
@@ -1392,22 +1392,29 @@ typedef struct {
 static __thread int32_t t_loop_depth;
 static __thread spare_t t_spare[SPARES];
 
+/* (opening and closing free nothing, so the compiled code around a loop
+ * stays `nofree` and its reads may still leave loops: spares left by a loop
+ * that ended are freed by the next big block made or freed outside loops) */
 void mim_loop_open(void) { t_loop_depth++; }
 
 void mim_loop_close(void) {
+    if (t_loop_depth > 0) t_loop_depth--;
+}
+
+/* outside every loop: the spares left behind freed */
+static void spares_drop(void) {
     for (int k = 0; k < SPARES; k++)
-        if (t_spare[k].v && t_spare[k].depth >= t_loop_depth) {
+        if (t_spare[k].v) {
             free(t_spare[k].v);
             t_spare[k].v = NULL;
         }
-    if (t_loop_depth > 0) t_loop_depth--;
 }
 
 /* a spare of this size (up to twice it), from the loop running: taken */
 static inline mim_val *spare_take(size_t bytes) {
     for (int k = 0; k < SPARES; k++) {
         spare_t *s = &t_spare[k];
-        if (s->v && s->depth == t_loop_depth && s->bytes >= bytes && s->bytes / 2 <= bytes) {
+        if (s->v && s->bytes >= bytes && s->bytes / 2 <= bytes) {
             mim_val *v = s->v;
             s->v = NULL;
             return v;
@@ -1442,7 +1449,10 @@ static mim_val *alloc(int dtype, int rank, int64_t len) {
     heap_state *h = &t_heap;
     int c = size_class(bytes);
     mim_val *v = NULL;
-    if (c >= SIZE_CLASSES && t_loop_depth > 0) v = spare_take(bytes);
+    if (c >= SIZE_CLASSES) {
+        if (t_loop_depth > 0) v = spare_take(bytes);
+        else if (t_spare[0].v || t_spare[1].v) spares_drop();
+    }
 #ifdef MIM_COUNT_RC
     if (!v && t_in_step && !t_first) __atomic_fetch_add(&g_step_made, 1, __ATOMIC_RELAXED);
 #endif
@@ -1541,6 +1551,7 @@ static void free_block(heap_state *h, mim_val *v) {
         h->free[c] = v;
         h->free_len[c]++;
     } else if (!spare_keep(v, bytes)) {
+        if (t_loop_depth <= 0 && (t_spare[0].v || t_spare[1].v)) spares_drop();
         free(v);
     }
 }

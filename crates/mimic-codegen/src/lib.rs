@@ -8443,10 +8443,13 @@ impl<'ctx> Cg<'ctx, '_> {
             let attr = |n: &str, v: u64| self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(n), v);
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nounwind", 0));
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("willreturn", 0));
-            // it touches only the runtime's own memory (its spares, which
-            // the program no longer reaches): memory(inaccessiblemem:
-            // readwrite), so values stay in registers around it
+            // it touches only the runtime's own memory (a count) and frees
+            // nothing: memory(inaccessiblemem: readwrite), nofree, nosync,
+            // so values stay in registers around it and a kernel calling it
+            // stays nofree (its header reads leave its loops)
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("memory", 3 << 2));
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nofree", 0));
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nosync", 0));
             f
         });
         self.b.build_call(f, &[], "").s()?;
