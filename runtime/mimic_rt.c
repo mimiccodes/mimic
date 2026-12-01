@@ -1401,6 +1401,15 @@ void mim_loop_close(void) {
     if (t_loop_depth > 0) t_loop_depth--;
 }
 
+/* the spares smaller than this freed */
+static void spares_drop_below(size_t bytes) {
+    for (int k = 0; k < SPARES; k++)
+        if (t_spare[k].v && t_spare[k].bytes < bytes) {
+            free(t_spare[k].v);
+            t_spare[k].v = NULL;
+        }
+}
+
 /* outside every loop: the spares left behind freed */
 static void spares_drop(void) {
     for (int k = 0; k < SPARES; k++)
@@ -1450,8 +1459,13 @@ static mim_val *alloc(int dtype, int rank, int64_t len) {
     int c = size_class(bytes);
     mim_val *v = NULL;
     if (c >= SIZE_CLASSES) {
-        if (t_loop_depth > 0) v = spare_take(bytes);
-        else if (t_spare[0].v || t_spare[1].v) spares_drop();
+        if (t_loop_depth > 0) {
+            v = spare_take(bytes);
+            /* a spare too small for the lists this loop makes now (they
+             * grow a little each step, as catalan's) is let go, not held:
+             * held, it kept the system's heap from growing a list in place */
+            if (!v) spares_drop_below(bytes);
+        } else if (t_spare[0].v || t_spare[1].v) spares_drop();
     }
 #ifdef MIM_COUNT_RC
     if (!v && t_in_step && !t_first) __atomic_fetch_add(&g_step_made, 1, __ATOMIC_RELAXED);
