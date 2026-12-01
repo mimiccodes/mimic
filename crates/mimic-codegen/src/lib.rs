@@ -6845,7 +6845,7 @@ impl<'ctx> Cg<'ctx, '_> {
             ExprKind::Path(p) if p.len() == 1 && self.lazies.iter().any(|(n, _)| *n == p[0]) => return self.fused_map(e),
             _ if self.fusible_root(e) => return self.fused_map(e),
             // numbers into records: one fused pass
-            ExprKind::Prim { prim: Prim::Each, .. } if self.each_obj_fusible(e) => return self.fused_each_obj(e),
+            ExprKind::Prim { prim: Prim::Each, .. } if self.each_obj_fusible(e) && !self.heavy_text_each(e) => return self.fused_each_obj(e),
             _ => {}
         }
         match &e.kind {
