@@ -951,13 +951,76 @@ impl<'ctx> Cg<'ctx, '_> {
                 let join = self.ctx.append_basic_block(fun, "concat_join");
                 self.b.build_conditional_branch(none, join, call).s()?;
                 self.b.position_at_end(call);
+                // 1 … 4 numbers onto a list held once with room for them
+                // (qoi's bytes of a pixel, twice a pixel): copied here, no
+                // call; anything else is mim_std_concat_own's
+                let lrc = self.b.build_load(i64t, self.b.build_struct_gep(hdr, list, 0, "").s()?, "rc").s()?;
+                inkwell::values::BasicValue::as_instruction_value(&lrc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+                let ldt = self.b.build_load(i32t, self.b.build_struct_gep(hdr, list, 1, "").s()?, "dtype").s()?;
+                self.tbaa(ldt, "header")?;
+                let lrank = self.b.build_load(i32t, self.b.build_struct_gep(hdr, list, 2, "").s()?, "rank").s()?;
+                self.tbaa(lrank, "header")?;
+                let ydt = self.b.build_load(i32t, self.b.build_struct_gep(hdr, ys, 1, "").s()?, "dtype").s()?;
+                self.tbaa(ydt, "header")?;
+                let lenp = self.b.build_struct_gep(hdr, list, 3, "").s()?;
+                let len = self.b.build_load(i64t, lenp, "len").s()?;
+                self.tbaa(len, "header")?;
+                let len = len.into_int_value();
+                let desc = self.b.build_load(self.ptr, self.b.build_struct_gep(hdr, list, 4, "").s()?, "room").s()?.into_pointer_value();
+                let desc = self.b.build_ptr_to_int(desc, i64t, "").s()?;
+                let room = self.room_of(desc, len)?;
+                let total = self.b.build_int_add(len, n, "").s()?;
+                let need = self.b.build_int_mul(total, i64t.const_int(8, false), "").s()?;
+                let eq32 = |cg: &Self, v: inkwell::values::BasicValueEnum<'ctx>, k: u64| cg.b.build_int_compare(inkwell::IntPredicate::EQ, v.into_int_value(), i32t.const_int(k, false), "");
+                let conds = [
+                    self.b.build_int_compare(inkwell::IntPredicate::EQ, lrc.into_int_value(), i64t.const_int(1, false), "").s()?,
+                    eq32(self, ldt, 0).s()?,
+                    eq32(self, lrank, 1).s()?,
+                    eq32(self, ydt, 0).s()?,
+                    self.b.build_int_compare(inkwell::IntPredicate::EQ, rank, i32t.const_int(1, false), "").s()?,
+                    self.b.build_int_compare(inkwell::IntPredicate::NE, list, ys, "").s()?,
+                                        self.b.build_int_compare(inkwell::IntPredicate::ULE, need, room, "").s()?,
+                ];
+                let mut ok = conds[0];
+                for c in &conds[1..] {
+                    ok = self.b.build_and(ok, *c, "").s()?;
+                }
+                let copy = self.ctx.append_basic_block(fun, "concat_copy");
+                let slow = self.ctx.append_basic_block(fun, "concat_slow");
+                self.b.build_conditional_branch(ok, copy, slow).s()?;
+                self.b.position_at_end(copy);
+                let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), list, &[i32t.const_int(1, false)], "data").s()? };
+                let ydata = unsafe { self.b.build_in_bounds_gep(self.val_ty(), ys, &[i32t.const_int(1, false)], "ydata").s()? };
+                // (straight copies of 1 … 4 numbers, by a switch on the
+                // count: a loop here was made a call of memcpy by LLVM)
+                let copied = self.ctx.append_basic_block(fun, "concat_copied");
+                let cases: Vec<_> = (1..=4u64).map(|m| (m, self.ctx.append_basic_block(fun, "concat_n"))).collect();
+                let sw: Vec<_> = cases.iter().map(|(m, bb)| (i64t.const_int(*m, false), *bb)).collect();
+                self.b.build_switch(n, slow, &sw).s()?;
+                for (m, bb) in &cases {
+                    self.b.position_at_end(*bb);
+                    for k in 0..*m {
+                        let kv = i64t.const_int(k, false);
+                        let x = self.b.build_load(i64t, unsafe { self.b.build_in_bounds_gep(i64t, ydata, &[kv], "").s()? }, "").s()?;
+                        self.tbaa(x, "elem")?;
+                        let at = self.b.build_int_add(len, kv, "").s()?;
+                        let st = self.b.build_store(unsafe { self.b.build_in_bounds_gep(i64t, data, &[at], "").s()? }, x).s()?;
+                        self.tbaa(st, "elem")?;
+                    }
+                    self.b.build_unconditional_branch(copied).s()?;
+                }
+                self.b.position_at_end(copied);
+                let st = self.b.build_store(lenp, total).s()?;
+                self.tbaa(st, "header")?;
+                self.b.build_unconditional_branch(join).s()?;
+                self.b.position_at_end(slow);
                 let f = self.module.get_function("mim_std_concat_own").unwrap_or_else(|| self.module.add_function("mim_std_concat_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false), Some(inkwell::module::Linkage::External)));
                 let r = self.b.build_call(f, &[list.into(), ys.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
                 let after = self.b.get_insert_block().ok_or("internal compiler error: no block")?;
                 self.b.build_unconditional_branch(join).s()?;
                 self.b.position_at_end(join);
                 let phi = self.b.build_phi(self.ptr, "concat").s()?;
-                phi.add_incoming(&[(&list, before), (&r, after)]);
+                phi.add_incoming(&[(&list, before), (&list, copied), (&r, after)]);
                 Ok(phi.as_basic_value().into_pointer_value())
             }
         }
