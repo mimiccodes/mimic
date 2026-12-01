@@ -1,0 +1,37 @@
+module main
+
+// concats of takes, drops, whole lists and short lists, made as one list
+type M = { j: i64, table: [i64], zeros: i64 }
+
+// move to front, as bwt's: x to the front, the rest in order
+fn mtf(s: M, xs: [i64]) -> M {
+    let x = xs[s.j]
+    let r = +/ (⍳ 8 * (s.table == x))
+    { s with j: s.j + 1, table: concat([x], concat(s.table ↑ r, s.table ↓ (r + 1))), zeros: s.zeros + (if r == 0 { 1 } else { 0 }) }
+}
+
+fn pieces(t: [i64], n: i64) -> [i64] {
+    concat(concat(t ↑ n, [100, n]), t ↓ n)
+}
+
+fn tail_first(t: [i64], n: i64) -> [i64] {
+    concat([n], concat(t ↓ (0 - n), t ↑ (0 - n)))
+}
+
+fn main() {
+    let t = [1 2 3 4 5]
+    print(pieces(t, 2))
+    print(pieces(t, 0))
+    print(pieces(t, 9))
+    print(pieces(t, ¯2))
+    print(pieces(t, ¯9))
+    print(tail_first(t, 1))
+    print(tail_first(t, 7))
+    print(concat([7, 8], t ↓ 4))
+    print(concat([7], concat(t ↑ 0, t ↓ 5)))
+    print(t)
+    let xs = [3 3 1 7 0 0 5 1 2 6 4 4]
+    let m = M { j: 0, table: ⍳ 8, zeros: 0 } ▷ settle(s => mtf(s, xs), s => s.j == ≢ xs)
+    print(m.table)
+    print(m.zeros)
+}

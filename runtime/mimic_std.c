@@ -746,6 +746,55 @@ mim_val *mim_std_concat_plain(mim_val *xss) {
     return r;
 }
 
+/* concat of lists of i64, of their takes and drops and of numbers, made
+ * as one list at its whole length, each piece copied in (the IR's
+ * Op::Join): `concat([x], concat(t ↑ r, t ↓ (r + 1)))` makes one list where
+ * it made four. A piece: a list whole (kind 0), its take (1) or drop (2) of
+ * `n` as `↑`/`↓` count it, or the number `n` (3). */
+typedef struct {
+    mim_val *xs;
+    int64_t n;
+    int64_t kind;
+} mim_piece;
+
+mim_val *mim_join_i64(const mim_piece *ps, int64_t np) {
+    int64_t total = 0;
+    for (int64_t p = 0; p < np; p++) {
+        if (ps[p].kind == 3) {
+            total++;
+            continue;
+        }
+        mim_val *xs = ps[p].xs;
+        if (!xs || xs->rank == 0) mim_panic(ps[p].kind ? "take/drop expects a vector on the left" : "concat expects lists");
+        int64_t len = dim_of(xs, 0), n = ps[p].n, k = n < 0 ? -n : n;
+        if (k > len) k = len;
+        total += ps[p].kind == 0 ? len : ps[p].kind == 1 ? k : len - k;
+    }
+    mim_val *r = alloc(MIM_I64, 1, total);
+    int64_t *out = (int64_t *)r->data, at = 0;
+    for (int64_t p = 0; p < np; p++) {
+        if (ps[p].kind == 3) {
+            out[at++] = ps[p].n;
+            continue;
+        }
+        mim_val *xs = ps[p].xs;
+        int64_t len = dim_of(xs, 0), n = ps[p].n, k = n < 0 ? -n : n, lo = 0, m = len;
+        if (k > len) k = len;
+        if (ps[p].kind == 1) {
+            lo = n >= 0 ? 0 : len - k;
+            m = k;
+        } else if (ps[p].kind == 2) {
+            lo = n >= 0 ? k : 0;
+            m = len - k;
+        }
+        if (xs->rank == 1 && xs->dtype == MIM_I64) memcpy(out + at, (int64_t *)xs->data + lo, (size_t)m * sizeof(int64_t));
+        else
+            for (int64_t j = 0; j < m; j++) out[at + j] = geti(xs, lo + j);
+        at += m;
+    }
+    return r;
+}
+
 mim_val *mim_std_concat(mim_val *xs, mim_val *ys) {
     need(xs, "concat");
     need(ys, "concat");

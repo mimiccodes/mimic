@@ -342,7 +342,7 @@ fn take(op: &mut Op, v: Val) -> bool {
             *moved = true;
             true
         }
-        Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } => false,
+        Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) => false,
         Op::With { fields, moves, .. } => match fields.iter().position(|f| f.1 == v) {
             Some(k) => {
                 moves[k] = true;
