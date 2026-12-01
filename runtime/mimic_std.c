@@ -424,6 +424,28 @@ static int own_plain(const mim_val *xs) {
  * do); NULL: not known, ask the allocator. Copies of a list never copy its
  * header, so the number stays with its block. */
 #define ROOM_OF(v) ((size_t)(uintptr_t)(v)->desc)
+/* A list growing past the free lists inside a loop: a spare the loop let
+ * go (the row the step before freed), when its room fits, instead of a new
+ * block. A row built by `push` from one element (levenshtein's `cur`)
+ * outgrew the pools at every row and took a fresh 4 KB block while the
+ * last row's sat unused. (The spare's room: what growing it recorded in
+ * desc, else what the allocator gave.) */
+static mim_val *spare_with_room(size_t need, size_t *room_out) {
+    if (t_loop_depth <= 0) return NULL;
+    for (int k = 0; k < SPARES; k++) {
+        spare_t *s = &t_spare[k];
+        if (!s->v) continue;
+        size_t room = s->v->desc ? ROOM_OF(s->v) : block_usable(s->v) - sizeof(mim_val);
+        if (room >= need && (room <= 8192 || room / 4 <= need)) {
+            mim_val *v = s->v;
+            s->v = NULL;
+            *room_out = room;
+            return v;
+        }
+    }
+    return NULL;
+}
+
 static mim_val *grow_owned(mim_val *xs, int64_t n) {
     int dt = xs->dtype;
     size_t es = elsize(dt);
@@ -442,11 +464,25 @@ static mim_val *grow_owned(mim_val *xs, int64_t n) {
          * behind each time, 1 GB for 180,000 words. A block of its own is
          * now only for a list past the pools, and nothing shrinks a list in
          * place, so free_block, which picks by length, always frees it.) */
-        mim_val *r = alloc(dt, xs->rank, n);
-        memcpy(r->data, xs->data, old);
-        r->rc = xs->rc;
-        free_block(&t_heap, xs);
-        xs = r;
+        size_t room = 0;
+        mim_val *r = spare_with_room(need, &room);
+        if (r) {
+            /* (in a loop with a spare: straight into it, not through each
+             * pool on the way, as a row grown by push from one element) */
+            memcpy(r, xs, sizeof(mim_val) + old);
+            heap_state *h = &t_heap;
+            padded_count *lc = live_of(h);
+            __atomic_store_n(&lc->n, lc->n + 1, __ATOMIC_RELAXED);
+            free_block(h, xs);
+            xs = r;
+            xs->desc = (const mim_desc *)(uintptr_t)room;
+        } else {
+            r = alloc(dt, xs->rank, n);
+            memcpy(r->data, xs->data, old);
+            r->rc = xs->rc;
+            free_block(&t_heap, xs);
+            xs = r;
+        }
     } else {
         /* twice what is needed, for the appends to come; one append far
          * past the list (`concat(header, body)`, a body of megabytes) is
@@ -459,11 +495,17 @@ static mim_val *grow_owned(mim_val *xs, int64_t n) {
             mim_big_pages(r, sizeof(mim_val) + cap);
             xs = r;
         } else {
-            mim_val *r = (mim_val *)malloc(sizeof(mim_val) + cap);
-            if (!r) mim_panic("out of memory");
-            /* (a short list grown into megabytes: backed by 2 MB pages as
-             * any block that size, not faulted in 4 KB at a time) */
-            mim_big_pages(r, sizeof(mim_val) + cap);
+            size_t room = 0;
+            mim_val *r = spare_with_room(need, &room);
+            if (r) {
+                cap = room;
+            } else {
+                r = (mim_val *)malloc(sizeof(mim_val) + cap);
+                if (!r) mim_panic("out of memory");
+                /* (a short list grown into megabytes: backed by 2 MB pages
+                 * as any block that size, not faulted in 4 KB at a time) */
+                mim_big_pages(r, sizeof(mim_val) + cap);
+            }
             memcpy(r, xs, sizeof(mim_val) + old);
             heap_state *h = &t_heap;
             padded_count *lc = live_of(h);

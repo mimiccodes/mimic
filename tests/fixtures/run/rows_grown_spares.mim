@@ -1,0 +1,46 @@
+module main
+
+// Rows grown by `push` from one element, one per step of a loop, the last
+// row let go each step: a row outgrowing the small blocks takes the block
+// the step before freed, straight from its first element. Rows of every
+// length, longer than the spare and shorter, keep their numbers.
+
+type Row = { j: i64, cur: [i64] }
+type Grid = { i: i64, prev: [i64] }
+
+fn cell(r: Row, prev: [i64], x: i64, b: [i64]) -> Row {
+    let j = r.j
+    let v = (prev[j] + 1) ⌊ (r.cur[j - 1] + 1) ⌊ (prev[j - 1] + (if x == b[j - 1] { 0 } else { 1 }))
+    { r with j: j + 1, cur: push(r.cur, v) }
+}
+
+fn row(g: Grid, a: [i64], b: [i64]) -> Grid {
+    let x = a[g.i]
+    let r = Row { j: 1, cur: [g.i + 1] } ▷ settle(s => cell(s, g.prev, x, b), s => s.j > ≢ b)
+    { g with i: g.i + 1, prev: r.cur }
+}
+
+fn distance(a: [i64], b: [i64]) -> i64 {
+    let g = Grid { i: 0, prev: ⍳ (≢ b + 1) } ▷ settle(s => row(s, a, b), s => s.i == ≢ a)
+    g.prev[≢ b]
+}
+
+// rows of growing then shrinking lengths, each the running sums of the last
+fn ramp(n: i64) -> [i64] {
+    let g = Grid { i: 0, prev: [1] } ▷ settle(s => {
+        let size = if s.i < n div 2 { s.i * 37 + 2 } else { (n - s.i) * 37 + 2 }
+        let r = Row { j: 1, cur: [s.prev[0]] } ▷ settle(t => { t with j: t.j + 1, cur: push(t.cur, t.cur[t.j - 1] + t.j % 7) }, t => t.j == size)
+        { s with i: s.i + 1, prev: r.cur }
+    }, s => s.i == n)
+    g.prev
+}
+
+fn main() {
+    print(distance([0 1 2 3], [0 2 2 3 1]))
+    print(distance(⍳ 70 % 4, ⍳ 90 ¨ (k => (k * 7) % 4)))
+    print(distance(⍳ 300 % 3, ⍳ 280 % 5))
+    let r = ramp(40)
+    print("{≢ r} {+/ r} {r[0]}")
+    let r2 = ramp(7)
+    print("{≢ r2} {+/ r2}")
+}
