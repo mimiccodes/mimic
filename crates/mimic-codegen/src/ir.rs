@@ -256,7 +256,9 @@ impl<'ctx> Cg<'ctx, '_> {
             {
                 self.ir_ranges.insert(i.dst.0, rg);
             }
-            if let Some(rg) = self.ir_elems_of(&i.op) {
+            if matches!(i.ty, mimic_ir::Ty::List(mimic_check::types::Ty::Arr(El::I64, _)))
+                && let Some(rg) = self.ir_elems_of(&i.op)
+            {
                 self.ir_elems.insert(i.dst.0, rg);
             }
             let v = self.ir_inst(f, r, i, ty, vals);

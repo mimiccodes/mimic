@@ -314,10 +314,8 @@ impl Walk<'_> {
         match s {
             Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
                 self.visit(value, env);
-                if let Stmt::Let { mutable: false, value, .. } = s
-                    && int_list(self.ty(value))
-                {
-                    let e = self.list(value, env, DEPTH);
+                if let Stmt::Let { mutable, value, .. } = s {
+                    let e = if !*mutable && int_list(self.ty(value)) { self.list(value, env, DEPTH) } else { E::Top };
                     self.add(FKey::Let(id(s)), e);
                 }
                 if !self.bind(s, env, DEPTH) {
@@ -352,10 +350,8 @@ impl Walk<'_> {
 
     /// `e` is what the function gives.
     fn result(&mut self, e: &Expr, env: &[(String, Bind)]) {
-        if int_list(self.spec.ret) {
-            let r = self.list(e, env, DEPTH);
-            self.add(FKey::Ret(self.fid), r);
-        }
+        let r = if int_list(self.spec.ret) { self.list(e, env, DEPTH) } else { E::Top };
+        self.add(FKey::Ret(self.fid), r);
     }
 
     fn visit(&mut self, e: &Expr, env: &mut Vec<(String, Bind)>) {
@@ -367,10 +363,10 @@ impl Walk<'_> {
                 if let Some(f) = self.callee(callee, env) {
                     if let Some(k) = self.spec.calls.get(&id(e)) {
                         for (i, a) in args.iter().enumerate() {
-                            if k.1.get(i).is_some_and(|t| int_list(*t)) {
-                                let r = self.list(a, env, DEPTH);
-                                self.add(FKey::Param(f, i), r);
-                            }
+                            // (a specialisation given anything else: the
+                            // parameter's numbers unknown in all of them)
+                            let r = if k.1.get(i).is_some_and(|t| int_list(*t)) { self.list(a, env, DEPTH) } else { E::Top };
+                            self.add(FKey::Param(f, i), r);
                         }
                     } else {
                         // a call the types did not resolve: its list
@@ -394,10 +390,8 @@ impl Walk<'_> {
                     && self.p.types.get(t as usize).is_some_and(|d| d.is_record())
                 {
                     for (name, v, _) in fields {
-                        if let Some(k) = self.p.types.get(t as usize).and_then(|d| d.field_index(name))
-                            && int_list(self.ty(v))
-                        {
-                            let r = self.list(v, env, DEPTH);
+                        if let Some(k) = self.p.types.get(t as usize).and_then(|d| d.field_index(name)) {
+                            let r = if int_list(self.ty(v)) { self.list(v, env, DEPTH) } else { E::Top };
                             self.add(FKey::Field(t, k), r);
                         }
                     }

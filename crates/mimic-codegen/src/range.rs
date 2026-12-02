@@ -369,6 +369,10 @@ impl<'ctx> Cg<'ctx, '_> {
     /// The range of the numbers the list `base` holds, when known: a
     /// variable's (set where it is bound), or a record field's.
     pub(crate) fn elems_of(&self, base: &Expr) -> Option<Range> {
+        // (a list of integers in this specialisation only)
+        if !matches!(self.ty_of(base), crate::Ty::Arr(mimic_check::types::El::I64, _)) {
+            return None;
+        }
         match &base.kind {
             ExprKind::Path(p) if p.len() == 1 => self.lookup(&p[0]).filter(|l| !l.mutable).and_then(|l| self.elem_slots.get(&l.slot).copied()),
             ExprKind::Field { base: b, name } => match self.ty_of(b) {

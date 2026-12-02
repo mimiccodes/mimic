@@ -2577,7 +2577,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     m = true;
                 }
             }
-            if let Some(r) = self.cur_fid.and_then(|f| self.elems.get(elems::FKey::Param(f, i))) {
+            if matches!(t, Ty::Arr(El::I64, _))
+                && let Some(r) = self.cur_fid.and_then(|f| self.elems.get(elems::FKey::Param(f, i)))
+            {
                 self.elem_slots.insert(slot, r);
             }
             self.scopes[0].push(Local { name: prm.name.clone(), slot, ty: t, owned: c, mutable: false, moves: m, range: None });
@@ -3569,7 +3571,10 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 let owned = matches!(v, V::P(..));
                 let moves = std::mem::take(&mut self.let_moves);
-                if !*mutable && let Some(r) = self.elems.get(elems::FKey::Let(id(s))) {
+                if !*mutable
+                    && matches!(t, Ty::Arr(El::I64, _))
+                    && let Some(r) = self.elems.get(elems::FKey::Let(id(s)))
+                {
                     self.elem_slots.insert(slot, r);
                 }
                 self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot, ty: t, owned, mutable: *mutable, moves, range });
