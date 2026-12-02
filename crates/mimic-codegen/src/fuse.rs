@@ -70,7 +70,9 @@ pub(crate) enum Node {
     /// work however few elements there are (see `timed_apply`).
     /// `msl`: the function for a GPU kernel (gpufn.rs), when there is one.
     /// `simd`: its vector version (simd.rs), when there is one.
-    Apply { f: String, arg: Box<Node>, caps: Vec<usize>, pt: Ty, rt: Ty, depth: bool, heavy: bool, msl: Option<std::rc::Rc<super::gpufn::MslFn>>, simd: Option<(String, Vec<usize>)> },
+    /// `split`: a version of `f` taking the row and column (`p div w`,
+    /// `p % w`, `w` > 0 in the slot) as two more arguments (pending_split)
+    Apply { f: String, arg: Box<Node>, caps: Vec<usize>, pt: Ty, rt: Ty, depth: bool, heavy: bool, msl: Option<std::rc::Rc<super::gpufn::MslFn>>, simd: Option<(String, Vec<usize>)>, split: Option<(String, usize)> },
     /// `⌽ xs`: element `last - index` of the inner computation (slot: last)
     Rev(usize, Box<Node>),
     /// `xs ↑ n`, `xs ↓ n`: element `index + offset` (slot: offset)
@@ -82,6 +84,16 @@ pub(crate) enum Node {
     /// and i64 and narrow where the type says so, which is exactly f32 and
     /// i32 arithmetic for + - × ÷ (and what the runtime does)
     Narrow(El, Box<Node>),
+}
+
+/// The slot of the row width when the map's function takes row and column
+/// (Node::Apply's `split`) of the index itself.
+fn split_of(n: &Node) -> Option<usize> {
+    match n {
+        Node::Apply { arg, split: Some((_, w)), .. } if matches!(**arg, Node::Index) => Some(*w),
+        Node::Narrow(_, a) => split_of(a),
+        _ => None,
+    }
 }
 
 /// Does the computation call a function that can reach recursion?
@@ -319,6 +331,31 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// Evaluate the parts of a fusible expression that are computed once
     /// (leaves and scalars), producing the per-element computation.
+    /// `⍳ m ¨ (p => …)` whose lambda divides its index by a captured
+    /// number (`p div w`, `p % w`, `w` not `mut`): the capture divided by
+    /// most often. The element's row and column then come from two loops
+    /// (a division per row, not per element), as C's nested loops do.
+    fn split_divisor(&self, xs: &Expr, params: &[String], body: &Expr, caps: &[(String, Ty)]) -> Option<usize> {
+        if params.len() != 1 || !matches!(&xs.kind, ExprKind::Prim { prim: Prim::Iota, args } if args.len() == 1) {
+            return None;
+        }
+        let mut uses = vec![0usize; caps.len()];
+        body.walk(&mut |x| {
+            if let ExprKind::Binary { op: BinOp::IntDiv | BinOp::Mod, lhs, rhs } = &x.kind
+                && let (ExprKind::Path(a), ExprKind::Path(w)) = (&lhs.kind, &rhs.kind)
+                && a.len() == 1
+                && w.len() == 1
+                && a[0] == params[0]
+                && let Some(k) = caps.iter().position(|(n, t)| *n == w[0] && *t == Ty::I64)
+                && self.lookup(&w[0]).is_some_and(|l| !l.mutable)
+            {
+                uses[k] += 1;
+            }
+        });
+        let k = (0..caps.len()).max_by_key(|k| uses[*k])?;
+        (uses[k] > 0).then_some(k)
+    }
+
     fn build(&mut self, e: &Expr, plan: &mut Plan<'ctx>) -> R<Node> {
         if let ExprKind::Path(p) = &e.kind
             && let Some(inner) = self.lazy_expr(&p[0])
@@ -445,17 +482,30 @@ impl<'ctx> Cg<'ctx, '_> {
                                 }
                             }
                         }
+                        let again = (self.pending_below.clone(), self.pending_iota.clone(), self.rt_skip);
                         let made = self.lambda_fn_with(&args[1], &caps);
                         self.pending_iota = None;
                         self.rt_skip = false;
                         let (f, pts, rt) = made?;
+                        // rows and columns: a second version taking them
+                        let split = match self.split_divisor(&args[0], params, body, &caps) {
+                            Some(k) if self.opt_level >= 2 => {
+                                (self.pending_below, self.pending_iota, self.rt_skip) = again;
+                                self.pending_split = Some(caps[k].0.clone());
+                                let made = self.lambda_fn_with(&args[1], &caps);
+                                (self.pending_iota, self.rt_skip, self.pending_split) = (None, false, None);
+                                let f2 = made?.0;
+                                (f2.count_params() as usize == caps.len() + 3).then(|| (f2.get_name().to_str().unwrap().to_string(), slots[k]))
+                            }
+                            _ => None,
+                        };
                         let msl = self.gpu_wanted().then(|| self.msl_lambda(&args[1], &caps)).flatten().map(std::rc::Rc::new);
                         // (the captures it divides by: as slots)
-                        let simd = if self.opt_level >= 2 { self.simd_lambda(&args[1], &caps).map(|(f, g)| (f.get_name().to_str().unwrap().to_string(), g.iter().map(|k| slots[*k]).collect())) } else { None };
+                        let simd = if self.opt_level >= 2 && split.is_none() { self.simd_lambda(&args[1], &caps).map(|(f, g)| (f.get_name().to_str().unwrap().to_string(), g.iter().map(|k| slots[*k]).collect())) } else { None };
                         if simd.is_some() {
                             self.note(args[1].span, "simd", format!("SIMD across elements: the function runs on {} elements at once (vector instructions)", crate::simd::lanes()));
                         }
-                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: slots, pt: pts[0], rt, depth: false, heavy, msl, simd })
+                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: slots, pt: pts[0], rt, depth: false, heavy, msl, simd, split })
                     }
                     ExprKind::Path(path) => {
                         let fid = self.resolve_fn(path)?;
@@ -469,7 +519,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         if simd.is_some() {
                             self.note(args[1].span, "simd", format!("SIMD across elements: the function runs on {} elements at once (vector instructions)", crate::simd::lanes()));
                         }
-                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: vec![], pt: spec.params[0], rt: spec.ret, depth: kind == Kind::Native, heavy, msl, simd })
+                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: vec![], pt: spec.params[0], rt: spec.ret, depth: kind == Kind::Native, heavy, msl, simd, split: None })
                     }
                     _ => Err("internal compiler error: not a fusible ¨".into()),
                 }
@@ -749,8 +799,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 let j = self.b.build_int_add(i, slots[*s].into_int_value(), "").s()?;
                 self.eval_node(a, j, slots)?
             }
-            Node::Apply { f, arg, caps, pt, rt, depth, heavy, .. } => {
+            Node::Apply { f, arg, caps, pt, rt, depth, heavy, split, .. } => {
                 let x = self.eval_node(arg, i, slots)?;
+                // in a kernel's row loop: the version taking row and column
+                let (f, ij) = match (split, self.split_ij) {
+                    (Some((f2, _)), Some(ij)) => (f2, Some(ij)),
+                    _ => (f, None),
+                };
                 let x: BasicMetadataValueEnum = match pt {
                     Ty::F64 => self.to_f64(x)?.into(),
                     Ty::F32 | Ty::I32 => {
@@ -771,6 +826,10 @@ impl<'ctx> Cg<'ctx, '_> {
                 let mut args = vec![x];
                 for c in caps {
                     args.push(slots[*c].into());
+                }
+                if let Some((ri, cj)) = ij {
+                    args.push(ri.into());
+                    args.push(cj.into());
                 }
                 if *depth {
                     args.push(self.ctx.i32_type().const_zero().into()); // a fresh native stack
@@ -975,6 +1034,12 @@ impl<'ctx> Cg<'ctx, '_> {
         {
             return Ok(k);
         }
+        // a map over `⍳ m` whose function takes row and column: the slot
+        // holding the row's width
+        let split_w = match mode {
+            Mode::Map(_) => split_of(root),
+            _ => None,
+        };
         self.lambdas += 1;
         let i64t = self.ctx.i64_type();
         let ft = self.ctx.void_type().fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false);
@@ -1034,6 +1099,19 @@ impl<'ctx> Cg<'ctx, '_> {
                     Some(cg.b.build_load(t, p, "").s()?)
                 }
                 _ => None,
+            };
+            // a width above 0: rows and columns as two loops (below); else
+            // the one loop, the function computing them
+            let nest = match split_w {
+                Some(w) => {
+                    let wv = slots[w].into_int_value();
+                    let pos = cg.b.build_int_compare(IntPredicate::SGT, wv, i64t.const_zero(), "").s()?;
+                    let (nest, flat) = (cg.ctx.append_basic_block(f, "rows"), cg.ctx.append_basic_block(f, "flat"));
+                    cg.b.build_conditional_branch(pos, nest, flat).s()?;
+                    cg.b.position_at_end(flat);
+                    Some((nest, wv))
+                }
+                None => None,
             };
             let entry = cg.b.get_insert_block().unwrap();
             let body = cg.ctx.append_basic_block(f, "body");
@@ -1098,9 +1176,71 @@ impl<'ctx> Cg<'ctx, '_> {
                 cg.b.build_store(p, accd.as_basic_value()).s()?;
             }
             cg.b.build_return(None).s()?;
+            if let (Some((nest, w)), Mode::Map(el)) = (nest, mode) {
+                cg.b.position_at_end(nest);
+                cg.row_loops(f, &root, &slots, out, el, lo, hi, w, known_len, done)?;
+            }
             Ok(())
         })?;
         Ok(f)
+    }
+
+    /// The map's elements lo … hi - 1 as rows of `w` (> 0): a loop over the
+    /// rows, each a loop over its columns, the function given the row and
+    /// the column (one division per chunk, none per element; the inner loop
+    /// a plain count, which LLVM can vectorise).
+    #[allow(clippy::too_many_arguments)]
+    fn row_loops(&mut self, f: FunctionValue<'ctx>, root: &Node, slots: &[BasicValueEnum<'ctx>], out: PointerValue<'ctx>, el: El, lo: IntValue<'ctx>, hi: IntValue<'ctx>, w: IntValue<'ctx>, known_len: Option<u64>, done: inkwell::basic_block::BasicBlock<'ctx>) -> R<()> {
+        let i64t = self.ctx.i64_type();
+        let start = self.b.get_insert_block().unwrap();
+        let (outer, inner, latch) = (self.ctx.append_basic_block(f, "row"), self.ctx.append_basic_block(f, "col"), self.ctx.append_basic_block(f, "row_next"));
+        // (lo ≥ 0, w > 0)
+        let i0 = self.b.build_int_unsigned_div(lo, w, "").s()?;
+        let j0 = self.b.build_int_unsigned_rem(lo, w, "").s()?;
+        let empty = self.b.build_int_compare(IntPredicate::SGE, lo, hi, "").s()?;
+        self.b.build_conditional_branch(empty, done, outer).s()?;
+        self.b.position_at_end(outer);
+        let p0 = self.b.build_phi(i64t, "p0").s()?;
+        let ri = self.b.build_phi(i64t, "r").s()?;
+        let js = self.b.build_phi(i64t, "c0").s()?;
+        let (p0v, riv, jsv) = (p0.as_basic_value().into_int_value(), ri.as_basic_value().into_int_value(), js.as_basic_value().into_int_value());
+        // the row ends at its width or at hi (no overflow: both > p0)
+        let left = self.b.build_int_sub(hi, p0v, "").s()?;
+        let room = self.b.build_int_sub(w, jsv, "").s()?;
+        let less = self.b.build_int_compare(IntPredicate::SLT, left, room, "").s()?;
+        let take = self.b.build_select(less, left, room, "").s()?.into_int_value();
+        let end = self.b.build_int_add(p0v, take, "row_end").s()?;
+        self.b.build_unconditional_branch(inner).s()?;
+        self.b.position_at_end(inner);
+        let pp = self.b.build_phi(i64t, "p").s()?;
+        let cj = self.b.build_phi(i64t, "c").s()?;
+        let (p, c) = (pp.as_basic_value().into_int_value(), cj.as_basic_value().into_int_value());
+        let iv = match known_len {
+            Some(n) if n <= u32::MAX as u64 => {
+                let t = self.b.build_int_truncate(p, self.ctx.i32_type(), "").s()?;
+                self.b.build_int_z_extend(t, i64t, "i32").s()?
+            }
+            _ => p,
+        };
+        self.split_ij = Some((riv, c));
+        let v = self.eval_node(root, iv, slots);
+        self.split_ij = None;
+        self.store_elem(out.into(), el, p, v?)?;
+        let one = i64t.const_int(1, false);
+        let (p1, c1) = (self.b.build_int_add(p, one, "").s()?, self.b.build_int_add(c, one, "").s()?);
+        let more = self.b.build_int_compare(IntPredicate::SLT, p1, end, "").s()?;
+        let tail = self.b.get_insert_block().unwrap();
+        self.b.build_conditional_branch(more, inner, latch).s()?;
+        pp.add_incoming(&[(&p0v, outer), (&p1, tail)]);
+        cj.add_incoming(&[(&jsv, outer), (&c1, tail)]);
+        self.b.position_at_end(latch);
+        let r1 = self.b.build_int_add(riv, one, "").s()?;
+        let rest = self.b.build_int_compare(IntPredicate::SLT, end, hi, "").s()?;
+        self.b.build_conditional_branch(rest, outer, done).s()?;
+        p0.add_incoming(&[(&lo, start), (&end, latch)]);
+        ri.add_incoming(&[(&i0, start), (&r1, latch)]);
+        js.add_incoming(&[(&j0, start), (&i64t.const_zero(), latch)]);
+        Ok(())
     }
 
     fn identity(&self, mode: Mode, float: bool) -> BasicValueEnum<'ctx> {

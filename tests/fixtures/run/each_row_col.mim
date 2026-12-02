@@ -1,0 +1,47 @@
+module main
+
+// `⍳ m ¨ (p => … p div w … p % w …)`, `w` captured: the elements run as
+// rows and columns (two loops, the function given both); the results must
+// be those of the same division computed differently (`w + p * 0`), for
+// widths that do and do not divide the length, wider than it, 1, negative,
+// and lists long enough to be split over the cores mid-row
+
+fn grid(m: i64, w: i64) -> [i64] {
+    ⍳ m ¨ (p => (p div w) * 1000 + p % w)
+}
+
+fn plain(m: i64, w: i64) -> [i64] {
+    ⍳ m ¨ (p => (p div (w + p * 0)) * 1000 + p % (w + p * 0))
+}
+
+// only the column, through a let
+fn cols(m: i64, w: i64) -> [i64] {
+    ⍳ m ¨ (p => {
+        let c = p % w
+        c * 3 + 1
+    })
+}
+
+// a transposed copy, reading another list by row and column
+fn flip(a: [i64], h: i64, w: i64) -> [i64] {
+    ⍳ (h * w) ¨ (q => a[(q % h) * w + q div h])
+}
+
+fn main() {
+    let ok = [1 2 3 7 10 64 999 1000 1001 5000 ¯1 ¯3 ¯1000] ¨ (w => all(grid(100003, w) == plain(100003, w)))
+    print(ok)
+    print(grid(10, 4))
+    print(grid(7, 20))
+    print(grid(6, ¯4))
+    print(cols(12, 5))
+    print(≢ grid(0, 3))
+    let (h, w) = (300, 701)
+    let a = ⍳ (h * w)
+    let t = flip(a, h, w)
+    print(t ↑ 5)
+    print(all(flip(t, w, h) == a))
+    // truth values
+    print(⍳ 12 ¨ (p => p div 3 == p % 3 + p * 0 + (3 - 3)) == ⍳ 12 ¨ (p => p div (3 + p * 0) == p % (3 + p * 0)))
+    let three = 3
+    print(⍳ 12 ¨ (p => p div three == p % three))
+}
