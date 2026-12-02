@@ -1372,6 +1372,59 @@ mim_val *mim_std_bytes_from(mim_val *xs) {
     return r;
 }
 
+/* bytes::from(flatten(xss)), xss a list of lists of integers (the
+ * compiler's typed map): each list's numbers written as bytes in turn,
+ * checked as bytes::from checks them (the index counted over the whole),
+ * with no joined list of i64 in between */
+mim_val *mim_std_bytes_from_lists(mim_val *xss) {
+    need(xss, "bytes::from");
+    if (xss->rank != 1) mim_panic("bytes::from: expected a list of integers");
+    if (xss->len == 0) return alloc(MIM_U8, 1, 0);
+    if (xss->dtype != MIM_BOXED) return mim_std_bytes_from(xss);
+    mim_val **xs = (mim_val **)xss->data;
+    int64_t total = 0;
+    for (int64_t p = 0; p < xss->len; p++) {
+        mim_val *x = xs[p];
+        if (!x || x->rank != 1 || IS_HANDLES(x) || IS_FLOAT(x->dtype)) mim_panic("bytes::from: expected a list of integers");
+        total += x->len;
+    }
+    mim_val *r = alloc(MIM_U8, 1, total);
+    uint8_t *out = (uint8_t *)r->data;
+    int64_t at = 0;
+    for (int64_t p = 0; p < xss->len; p++) {
+        mim_val *x = xs[p];
+        int64_t n = x->len;
+        if (x->dtype == MIM_U8) {
+            if (n) memcpy(out + at, x->data, (size_t)n);
+            at += n;
+            continue;
+        }
+        if (x->dtype == MIM_I64) {
+            const int64_t *d = (const int64_t *)x->data;
+            uint64_t bad = 0;
+            for (int64_t i = 0; i < n; i++) {
+                bad |= (uint64_t)d[i];
+                out[at + i] = (uint8_t)d[i];
+            }
+            if (!(bad >> 8)) {
+                at += n;
+                continue;
+            }
+        }
+        for (int64_t i = 0; i < n; i++, at++) {
+            int64_t v = geti(x, i);
+            if (v < 0 || v > 255) {
+                mim_release(r);
+                char buf[128];
+                snprintf(buf, sizeof buf, "bytes::from: %lld at index %lld is not a byte (0 … 255)", (long long)v, (long long)at);
+                mim_panic(buf);
+            }
+            out[at] = (uint8_t)v;
+        }
+    }
+    return r;
+}
+
 /* bytes::try_from: as bytes::from, an Err naming the first value that is
  * not a byte instead of stopping the program */
 mim_val *mim_std_bytes_try_from(mim_val *xs) {
