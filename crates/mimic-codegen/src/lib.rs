@@ -45,6 +45,7 @@ mod ir;
 mod owned;
 mod fuse;
 mod range;
+mod elems;
 mod gpu;
 mod gpufn;
 mod dbg;
@@ -323,6 +324,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         return Err(format!("type error: {}", e.diag.msg));
     }
     let specs: HashMap<Key, Rc<Spec>> = tinfo.specs.into_iter().map(|(k, s)| (k, Rc::new(s))).collect();
+    let elems = if settings.opt_level >= 2 { elems::analyse(p, &specs) } else { elems::Elems::default() };
 
     let main_file = p.files.iter().find(|f| f.package == p.root_package).map(|f| f.path.clone()).unwrap_or_else(|| "main.mim".into());
     let dbg = settings.debug_info.then(|| dbg::Dbg::new(&module, &ctx, &main_file, settings.opt_level >= 2));
@@ -389,6 +391,10 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         pending_split: None,
         split: None,
         split_ij: None,
+        elems,
+        elem_slots: HashMap::new(),
+        ir_elems: HashMap::new(),
+        elem_hint: None,
         iota_param: None,
         rt_caps: Vec::new(),
         defs: std::collections::HashMap::new(),
@@ -860,6 +866,15 @@ struct Cg<'ctx, 'p> {
     split: Option<(PointerValue<'ctx>, PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)>,
     /// in such a kernel's row loop: the row and the column of the element
     split_ij: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
+    /// the range of the numbers each list holds, for the whole program
+    /// (elems.rs)
+    elems: elems::Elems,
+    /// a list variable's slot → the range of its numbers
+    elem_slots: HashMap<PointerValue<'ctx>, range::Range>,
+    /// an IR list value → the range of its numbers
+    ir_elems: HashMap<u32, range::Range>,
+    /// the range of the element the next `index_fast` reads
+    elem_hint: Option<range::Range>,
     /// in a kernel's lambda: its index and the `n` of its `⍳`, and its
     /// captures (the same at every step), for runtime ranges (range.rs)
     iota_param: Option<(PointerValue<'ctx>, Expr)>,
@@ -2562,6 +2577,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     m = true;
                 }
             }
+            if matches!(t, Ty::Arr(El::I64, _))
+                && let Some(r) = self.cur_fid.and_then(|f| self.elems.get(elems::FKey::Param(f, i)))
+            {
+                self.elem_slots.insert(slot, r);
+            }
             self.scopes[0].push(Local { name: prm.name.clone(), slot, ty: t, owned: c, mutable: false, moves: m, range: None });
         }
         if self.opt_level >= 2 {
@@ -3551,6 +3571,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 let owned = matches!(v, V::P(..));
                 let moves = std::mem::take(&mut self.let_moves);
+                if !*mutable
+                    && matches!(t, Ty::Arr(El::I64, _))
+                    && let Some(r) = self.elems.get(elems::FKey::Let(id(s)))
+                {
+                    self.elem_slots.insert(slot, r);
+                }
                 self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot, ty: t, owned, mutable: *mutable, moves, range });
             }
             Stmt::Assign { name, index, value, .. } => {
@@ -3970,6 +3996,8 @@ impl<'ctx> Cg<'ctx, '_> {
         // below `≢ xs` (the facts of the enclosing function set aside)
         let mut ranges: Vec<Option<range::Range>> = vec![None; params.len()];
         ranges.extend(caps.iter().map(|(n, _)| self.lookup(n).and_then(|l| l.range)));
+        let mut cap_elems: Vec<Option<range::Range>> = vec![None; params.len()];
+        cap_elems.extend(caps.iter().map(|(n, _)| self.lookup(n).and_then(|l| self.elem_slots.get(&l.slot).copied())));
         let below_of = self.pending_below.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64)).and_then(|(l, kinded)| caps.iter().position(|(n, _)| *n == l).map(|k| (params.len() + k, kinded)));
         let iota = self.pending_iota.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64));
         let rt_skip = std::mem::take(&mut self.rt_skip);
@@ -3994,6 +4022,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     if matches!(pt, Ty::Tup(_)) {
                         cg.take_fields = tuple_takes(name, body);
                     }
+                }
+                if let Some(r) = cap_elems[i] {
+                    cg.elem_slots.insert(slot, r);
                 }
                 locals.push(Local { name: name.clone(), slot, ty: *pt, owned, mutable: false, moves: owned, range: ranges[i] });
             }
@@ -6739,9 +6770,19 @@ impl<'ctx> Cg<'ctx, '_> {
                 let ep = unsafe { self.b.build_in_bounds_gep(i64t, data, &[i], "").s()? };
                 let x = self.b.build_load(i64t, ep, "").s()?;
                 self.tbaa(x, "elem")?;
+                // the numbers the list holds (elems.rs): known to LLVM too
+                if let Some((lo, hi)) = self.elem_hint.take()
+                    && hi < i64::MAX
+                    && lo <= hi
+                {
+                    let md = self.ctx.metadata_node(&[i64t.const_int(lo as u64, true).into(), i64t.const_int((hi + 1) as u64, true).into()]);
+                    let inst = unsafe { inkwell::values::InstructionValue::new(inkwell::values::AsValueRef::as_value_ref(&x)) };
+                    inst.set_metadata(md, self.ctx.get_kind_id("range")).map_err(|e| e.to_string())?;
+                }
                 V::I(x.into_int_value())
             }
         };
+        self.elem_hint = None;
         self.as_ty(fv, ty, "element")
     }
 
@@ -7559,12 +7600,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 let i = self.expr(index)?;
                 let i = self.to_i64(i)?;
                 let bound = self.bound_of(base, index)?;
+                self.elem_hint = self.elems_of(base);
                 self.hdr_use = match &base.kind {
                     ExprKind::Path(p) if p.len() == 1 && lent.is_none() => self.lookup(&p[0]).and_then(|l| self.hdr_pre.get(&l.slot).copied()),
                     _ => None,
                 };
                 let r = self.index_fast(b, i, bound, fuse::index_el(self.ty_of(base)).unwrap(), ty);
                 self.hdr_use = None;
+                self.elem_hint = None;
                 let r = r?;
                 self.drop_tmp(b)?;
                 Ok(r)

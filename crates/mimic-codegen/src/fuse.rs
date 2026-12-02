@@ -1492,6 +1492,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     let x = val(*v)?;
                     let slot = self.entry_alloca(ct, name)?;
                     self.b.build_store(slot, self.basic(x)).s()?;
+                    if let Some(r) = self.ir_elems.get(&v.0).copied() {
+                        self.elem_slots.insert(slot, r);
+                    }
                     locals.push(super::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false, range: None });
                 }
                 self.scopes.push(locals);

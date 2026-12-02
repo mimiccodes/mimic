@@ -74,6 +74,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 binary(*op, a, b)
             }
             ExprKind::Block(b) => self.block_range(b, env, depth),
+            // an element: the range of the numbers its list holds (elems.rs)
+            ExprKind::Index { base, .. } if env.is_empty() => self.elems_of(base),
             ExprKind::Call { callee, args } if depth > 0 => {
                 let ExprKind::Path(path) = &callee.kind else { return None };
                 if path.len() == 1 && (env.iter().any(|(n, _)| *n == path[0]) || self.lookup(&path[0]).is_some()) {
@@ -362,6 +364,27 @@ impl<'ctx> Cg<'ctx, '_> {
             return self.block_range(&d.body, &[(String::new(), None)], depth);
         }
         self.block_range(&d.body, &env, depth)
+    }
+
+    /// The range of the numbers the list `base` holds, when known: a
+    /// variable's (set where it is bound), or a record field's.
+    pub(crate) fn elems_of(&self, base: &Expr) -> Option<Range> {
+        // (a list of integers in this specialisation only)
+        if !matches!(self.ty_of(base), crate::Ty::Arr(mimic_check::types::El::I64, _)) {
+            return None;
+        }
+        match &base.kind {
+            ExprKind::Path(p) if p.len() == 1 => self.lookup(&p[0]).filter(|l| !l.mutable).and_then(|l| self.elem_slots.get(&l.slot).copied()),
+            ExprKind::Field { base: b, name } => match self.ty_of(b) {
+                crate::Ty::Obj(t) => {
+                    let t = mimic_check::types::obj_tid(t);
+                    let k = self.p.types.get(t)?.field_index(name)?;
+                    self.elems.get(crate::elems::FKey::Field(t as u32, k))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// A block of nothing but `let`s of numbers and a value.

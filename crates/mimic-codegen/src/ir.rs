@@ -148,6 +148,8 @@ impl<'ctx> Cg<'ctx, '_> {
             Op::Int(n) => Some((*n, *n)),
             Op::Get(v, k) => *self.ir_tuples.get(&v.0)?.get(*k as usize)?,
             Op::Bin(o, a, b) => crate::range::binary(*o, get(a), get(b)),
+            // an element: the range of the numbers its list holds (elems.rs)
+            Op::Index(v, _, _) => self.ir_elems.get(&v.0).copied(),
             Op::Un(mimic_syntax::ast::UnOp::Neg, a) => {
                 let (lo, hi) = get(a)?;
                 Some((hi.checked_neg()?, lo.checked_neg()?))
@@ -162,10 +164,24 @@ impl<'ctx> Cg<'ctx, '_> {
         }
     }
 
+    /// The range of the numbers a list `op` gives holds, when known: a
+    /// parameter's, a record field's, a function's result (elems.rs).
+    fn ir_elems_of(&self, op: &Op) -> Option<crate::range::Range> {
+        use crate::elems::FKey;
+        match op {
+            Op::Param(n) | Op::Take(n) => self.elems.get(FKey::Param(self.cur_fid?, *n as usize)),
+            Op::Field { tid, k, .. } => self.elems.get(FKey::Field(mimic_check::types::obj_tid(*tid as u32) as u32, *k as usize)),
+            Op::Call { callee, .. } => self.elems.get(FKey::Ret(*callee)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn ir_body(&mut self, f: &Function) -> R<V<'ctx>> {
-        let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples));
+        // (IR values are numbered afresh in each function: what is known of
+        // them is the function's own)
+        let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems));
         let r = self.ir_body_in(f);
-        (self.ir_ranges, self.ir_tuples) = saved;
+        (self.ir_ranges, self.ir_tuples, self.ir_elems) = saved;
         r
     }
 
@@ -239,6 +255,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 && let Some(rg) = self.ir_range(&i.op)
             {
                 self.ir_ranges.insert(i.dst.0, rg);
+            }
+            if matches!(i.ty, mimic_ir::Ty::List(mimic_check::types::Ty::Arr(El::I64, _)))
+                && let Some(rg) = self.ir_elems_of(&i.op)
+            {
+                self.ir_elems.insert(i.dst.0, rg);
             }
             let v = self.ir_inst(f, r, i, ty, vals);
             for v in &recs {
@@ -436,6 +457,9 @@ impl<'ctx> Cg<'ctx, '_> {
                             if let Some(site) = self.let_move_site(name, &[], Some(e)) {
                                 self.move_at.insert(site);
                             }
+                            if let Some(r) = self.ir_elems.get(&v.0).copied() {
+                                self.elem_slots.insert(slot, r);
+                            }
                             moved.push(crate::Local { name: name.clone(), slot, ty: ct, owned: true, mutable: false, moves: true, range: None });
                             locals.push(crate::Local { name: name.clone(), slot, ty: ct, owned: true, mutable: false, moves: true, range: rng });
                             continue;
@@ -454,6 +478,9 @@ impl<'ctx> Cg<'ctx, '_> {
                         let val = get(vals, *v)?;
                         let slot = self.entry_alloca(ct, name)?;
                         self.b.build_store(slot, self.basic(val)).s()?;
+                        if let Some(r) = self.ir_elems.get(&v.0).copied() {
+                            self.elem_slots.insert(slot, r);
+                        }
                         locals.push(crate::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false, range: rng });
                     }
                     self.scopes.push(locals);
