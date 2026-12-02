@@ -377,8 +377,9 @@ impl<'ctx> Cg<'ctx, '_> {
             ExprKind::Path(p) if p.len() == 1 => self.lookup(&p[0]).filter(|l| !l.mutable).and_then(|l| self.elem_slots.get(&l.slot).copied()),
             ExprKind::Field { base: b, name } => match self.ty_of(b) {
                 crate::Ty::Obj(t) => {
-                    let k = self.p.types.get(t as usize)?.field_index(name)?;
-                    self.elems.get(crate::elems::FKey::Field(t, k))
+                    let t = mimic_check::types::obj_tid(t);
+                    let k = self.p.types.get(t)?.field_index(name)?;
+                    self.elems.get(crate::elems::FKey::Field(t as u32, k))
                 }
                 _ => None,
             },
@@ -460,6 +461,26 @@ pub(crate) fn binary(op: BinOp, a: Option<Range>, b: Option<Range>) -> Option<Ra
                 (Some((_, h)), _) | (_, Some((_, h))) => Some((0, h)),
                 _ => None,
             }
+        }
+        // `x | y`, `x ^ y` of numbers not negative: below the next power of
+        // two of the larger (no bit higher than either's highest)
+        BitOr | BitXor => {
+            let ((al, ah), (bl, bh)) = (a?, b?);
+            if al < 0 || bl < 0 {
+                return None;
+            }
+            let top = ah.max(bh) as u64;
+            let hi = if top == 0 { 0 } else { u64::MAX >> top.leading_zeros() };
+            Some((if op == BitOr { al.max(bl) } else { 0 }, hi as i64))
+        }
+        // `x << k`, x not negative and k known: while nothing reaches the
+        // sign bit
+        Shl => {
+            let ((al, ah), (bl, bh)) = (a?, b?);
+            if al < 0 || bl != bh || !(0..63).contains(&bl) || ah > (i64::MAX >> bl) {
+                return None;
+            }
+            Some((al << bl, ah << bl))
         }
         // `x >>> k`, k at least 1: not negative, whatever x is
         UShr if a.is_none_or(|r| r.0 < 0) => {

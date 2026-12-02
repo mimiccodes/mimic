@@ -13,7 +13,7 @@
 //! (anything may call it), one exported to C, a mutable variable, a
 //! pattern's binding, a record type a decoder makes (`json::decode[T]`).
 
-use mimic_check::types::{El, Key, Spec, Ty, id};
+use mimic_check::types::{El, Key, Spec, Ty, id, obj_tid};
 use mimic_check::{FnId, FnKind, Program, Resolved};
 use mimic_syntax::ast::{BinOp, Block, Expr, ExprKind, InterpPart, Stmt, Type, UnOp};
 use mimic_syntax::glyphs::Prim;
@@ -53,6 +53,8 @@ impl E {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum FKey {
     Param(FnId, usize),
+    /// a number parameter's own range (not a list's numbers)
+    Num(FnId, usize),
     Field(u32, usize),
     Ret(FnId),
     /// a `let` of a list (by statement), as the code generator binds it
@@ -95,6 +97,7 @@ struct Walk<'a> {
     fid: FnId,
     module: usize,
     spec: &'a Spec,
+    specs: &'a HashMap<Key, Rc<Spec>>,
 }
 
 const DEPTH: u32 = 4;
@@ -131,7 +134,8 @@ impl Walk<'_> {
 
     fn std_named(&self, f: FnId, names: &[&str]) -> bool {
         let func = &self.p.fns[f];
-        names.contains(&func.name.as_str()) && self.p.mods[func.module].package == "std"
+        // (the prelude's built-ins: of a package other than the program's)
+        names.contains(&func.name.as_str()) && self.p.mods[func.module].package != self.p.root_package
     }
 
     /// The range of a number.
@@ -165,22 +169,54 @@ impl Walk<'_> {
             ExprKind::Prim { prim: Prim::Len, .. } => E::R(0, i64::MAX),
             ExprKind::Block(b) => self.block_num(b, env, depth),
             ExprKind::If { then, els: Some(els), .. } => self.block_num(then, env, depth).join(self.num(els, env, depth)),
-            // a function of no arguments (`fn p() -> i64 { 1000000007 }`)
-            ExprKind::Call { callee, args } if args.is_empty() && depth > 0 => {
+            // a function of numbers: its body, its parameters the arguments'
+            // ranges (`fn p() -> i64 { 1000000007 }`, `rotl(x, 7)` ending in
+            // `& 0xFFFFFFFF`)
+            ExprKind::Call { callee, args } if depth > 0 => {
                 let Some(f) = self.callee(callee, env) else { return E::Top };
                 let FnKind::User(d) = &self.p.fns[f].kind else { return E::Top };
-                if !d.params.is_empty() {
+                if d.params.len() != args.len() || self.p.mods[self.p.fns[f].module].package == "std" {
                     return E::Top;
                 }
-                let w = Walk { module: self.p.fns[f].module, fid: f, ..self.shallow() };
-                w.block_num(&d.body, &[], depth - 1)
+                let Some(k) = self.spec.calls.get(&id(e)) else { return E::Top };
+                let mut fenv = Vec::new();
+                for ((prm, a), t) in d.params.iter().zip(args).zip(&k.1) {
+                    let b = match t {
+                        Ty::I64 => Bind::Num(self.num(a, env, depth)),
+                        _ => Bind::Other,
+                    };
+                    fenv.push((prm.name.clone(), b));
+                }
+                // (the callee's own types: its specialisation)
+                let Some(spec) = self.specs.get(k) else { return E::Top };
+                let w = Walk { module: self.p.fns[f].module, fid: f, spec, ..self.shallow() };
+                w.block_num(&d.body, &fenv, depth - 1)
             }
             _ => E::Top,
         }
     }
 
     fn shallow(&self) -> Walk<'_> {
-        Walk { p: self.p, old: self.old, new: HashMap::new(), open_fns: self.open_fns, open_types: self.open_types, fid: self.fid, module: self.module, spec: self.spec }
+        Walk { p: self.p, old: self.old, new: HashMap::new(), open_fns: self.open_fns, open_types: self.open_types, fid: self.fid, module: self.module, spec: self.spec, specs: self.specs }
+    }
+
+    /// What the parameter of `xs ¨ (x => …)` takes: `⍳ n`'s numbers, or a
+    /// list of integers' (None: not numbers this walk follows).
+    fn each_param(&self, xs: &Expr, env: &[(String, Bind)], depth: u32) -> Option<E> {
+        match &xs.kind {
+            ExprKind::Prim { prim: Prim::Iota, args: ia } => Some(self.iota(ia, env, depth)),
+            _ if int_list(self.ty(xs)) => Some(self.list(xs, env, depth)),
+            _ => None,
+        }
+    }
+
+    /// The numbers of `⍳ n`: 0 … n - 1.
+    fn iota(&self, args: &[Expr], env: &[(String, Bind)], depth: u32) -> E {
+        match args.first().map(|n| self.num(n, env, depth)) {
+            Some(E::R(_, h)) if h >= 1 => E::R(0, h - 1),
+            Some(E::Bot) => E::Bot,
+            _ => E::R(0, i64::MAX),
+        }
     }
 
     fn block_num(&self, b: &Block, env: &[(String, Bind)], depth: u32) -> E {
@@ -252,24 +288,21 @@ impl Walk<'_> {
                 _ => E::Top,
             },
             ExprKind::Array(xs) => xs.iter().fold(E::Bot, |a, x| a.join(self.num(x, env, depth))),
-            ExprKind::Prim { prim: Prim::Iota, .. } => E::R(0, i64::MAX),
+            ExprKind::Prim { prim: Prim::Iota, args } => self.iota(args, env, depth),
             ExprKind::Prim { prim: Prim::Each, args } if args.len() == 2 => {
                 let ExprKind::Lambda { params, body } = &args[1].kind else { return E::Top };
                 if params.len() != 1 {
                     return E::Top;
                 }
-                let pr = match &args[0].kind {
-                    ExprKind::Prim { prim: Prim::Iota, .. } => E::R(0, i64::MAX),
-                    _ if int_list(self.ty(&args[0])) => self.list(&args[0], env, depth),
-                    _ => return E::Top,
-                };
+                let Some(pr) = self.each_param(&args[0], env, depth) else { return E::Top };
                 let mut env = env.to_vec();
                 env.push((params[0].clone(), Bind::Num(pr)));
                 self.num(body, &env, depth)
             }
             ExprKind::Field { base, name } => match self.ty(base) {
-                Ty::Obj(t) if !self.open_types.contains(&t) => match self.p.types.get(t as usize).and_then(|d| d.field_index(name)) {
-                    Some(k) => self.fact(FKey::Field(t, k)),
+                // (a record with its lists' lengths known: its declared type)
+                Ty::Obj(t) if !self.open_types.contains(&(obj_tid(t) as u32)) => match self.p.types.get(obj_tid(t)).and_then(|d| d.field_index(name)) {
+                    Some(k) => self.fact(FKey::Field(obj_tid(t) as u32, k)),
                     None => E::Top,
                 },
                 _ => E::Top,
@@ -277,6 +310,24 @@ impl Walk<'_> {
             ExprKind::Block(b) => self.block_list(b, env, depth),
             ExprKind::If { then, els: Some(els), .. } => self.block_list(then, env, depth).join(self.list(els, env, depth)),
             ExprKind::Call { callee, args } => {
+                // `put`, `push`, `concat`: the prelude's (unless the program
+                // has its own of that name)
+                let own = self.callee(callee, env).filter(|f| self.p.mods[self.p.fns[*f].module].package == self.p.root_package);
+                if own.is_none()
+                    && let ExprKind::Path(path) = &callee.kind
+                    && path.len() == 1
+                    && Self::lookup(env, &path[0]).is_none()
+                {
+                    match (path[0].as_str(), args.len()) {
+                        ("put", 3) => return self.list(&args[0], env, depth).join(self.num(&args[2], env, depth)),
+                        ("push", 2) => return self.list(&args[0], env, depth).join(self.num(&args[1], env, depth)),
+                        ("concat", 2) => {
+                            let b = if int_list(self.ty(&args[1])) { self.list(&args[1], env, depth) } else { self.num(&args[1], env, depth) };
+                            return self.list(&args[0], env, depth).join(b);
+                        }
+                        _ => {}
+                    }
+                }
                 let Some(f) = self.callee(callee, env) else { return E::Top };
                 if self.std_named(f, &["put"]) && args.len() == 3 {
                     return self.list(&args[0], env, depth).join(self.num(&args[2], env, depth));
@@ -367,12 +418,15 @@ impl Walk<'_> {
                             // parameter's numbers unknown in all of them)
                             let r = if k.1.get(i).is_some_and(|t| int_list(*t)) { self.list(a, env, DEPTH) } else { E::Top };
                             self.add(FKey::Param(f, i), r);
+                            let n = if k.1.get(i) == Some(&Ty::I64) { self.num(a, env, DEPTH) } else { E::Top };
+                            self.add(FKey::Num(f, i), n);
                         }
                     } else {
                         // a call the types did not resolve: its list
                         // arguments unknown
                         for i in 0..args.len() {
                             self.add(FKey::Param(f, i), E::Top);
+                            self.add(FKey::Num(f, i), E::Top);
                         }
                     }
                 } else {
@@ -387,6 +441,7 @@ impl Walk<'_> {
                     self.visit(v, env);
                 }
                 if let Ty::Obj(t) = self.ty(e)
+                    && let t = obj_tid(t) as u32
                     && self.p.types.get(t as usize).is_some_and(|d| d.is_record())
                 {
                     for (name, v, _) in fields {
@@ -396,6 +451,18 @@ impl Walk<'_> {
                         }
                     }
                 }
+            }
+            // `xs ¨ (x => …)`: `x` takes the numbers of `xs`
+            ExprKind::Prim { prim: Prim::Each, args } if args.len() == 2 && matches!(&args[1].kind, ExprKind::Lambda { params, .. } if params.len() == 1) => {
+                self.visit(&args[0], env);
+                let ExprKind::Lambda { params, body } = &args[1].kind else { unreachable!() };
+                let b = match self.each_param(&args[0], env, DEPTH) {
+                    Some(r) => Bind::Num(r),
+                    None => Bind::Other,
+                };
+                env.push((params[0].clone(), b));
+                self.visit(body, env);
+                env.pop();
             }
             ExprKind::Lambda { params, body } => {
                 let n = env.len();
@@ -454,13 +521,9 @@ impl Walk<'_> {
 
 /// Every name used other than as the function a call names (a function
 /// passed as a value, or one a `¨`, `evolve` or `settle` applies).
-fn named_as_values(e: &Expr, out: &mut HashSet<String>) {
+fn named_as_values(e: &Expr, out: &mut Vec<Vec<String>>) {
     match &e.kind {
-        ExprKind::Path(p) => {
-            if let Some(last) = p.last() {
-                out.insert(last.clone());
-            }
-        }
+        ExprKind::Path(p) => out.push(p.clone()),
         ExprKind::Call { callee, args } => {
             if !matches!(callee.kind, ExprKind::Path(_)) {
                 named_as_values(callee, out);
@@ -585,41 +648,62 @@ fn children<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
     }
 }
 
+/// Where a growing range's ends stop (see `analyse`).
+const HIGHS: [i64; 7] = [0, 255, 65_535, 0x7FFF_FFFF, 0xFFFF_FFFF, 0x7FFF_FFFF_FFFF, i64::MAX - 1];
+const LOWS: [i64; 6] = [0, -128, -32_768, -0x8000_0000, -0x8000_0000_0000, i64::MIN];
+
 /// The facts of the whole program.
 pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
-    // names used as values anywhere, and type arguments
-    let mut values = HashSet::new();
-    let mut targs = HashSet::new();
+    // functions named as values anywhere (each name resolved where it is
+    // written; a local variable of the same name counts too), and type
+    // arguments
+    let mut open_fns: HashSet<FnId> = HashSet::new();
+    let mut open_types: HashSet<u32> = HashSet::new();
     for f in &p.fns {
         if let FnKind::User(d) = &f.kind {
             let b = Expr { kind: ExprKind::Block(d.body.clone()), span: d.body.span };
-            named_as_values(&b, &mut values);
+            let mut paths = Vec::new();
+            named_as_values(&b, &mut paths);
+            for path in paths {
+                if let Ok(Resolved::Fn(g)) = p.resolve(f.module, &path) {
+                    open_fns.insert(g);
+                }
+            }
+            let mut targs = HashSet::new();
             type_args(&b, &mut targs);
+            // (a type argument resolved where it is written: a generic
+            // parameter `S` of another module is not this program's `S`)
+            for name in targs {
+                let path: Vec<String> = name.split("::").map(str::to_string).collect();
+                if let Ok(Resolved::Type(t)) = p.resolve(f.module, &path) {
+                    open_types.insert(t as u32);
+                }
+            }
         }
     }
-    let open_fns: HashSet<FnId> = p
-        .fns
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| values.contains(&f.name) || matches!(&f.kind, FnKind::User(d) if d.export_c))
-        .map(|(i, _)| i)
-        .collect();
-    let open_types: HashSet<u32> = p.types.iter().enumerate().filter(|(_, t)| targs.contains(&t.name)).map(|(i, _)| i as u32).collect();
+    for (i, f) in p.fns.iter().enumerate() {
+        if matches!(&f.kind, FnKind::User(d) if d.export_c) {
+            open_fns.insert(i);
+        }
+    }
     // (the order does not matter: facts only join)
     let keys: Vec<&Key> = specs.keys().filter(|k| matches!(p.fns[k.0].kind, FnKind::User(_))).collect();
     let mut facts: HashMap<FKey, E> = HashMap::new();
     let mut settled = false;
-    for round in 0..12 {
+    for round in 0..48 {
         let mut new: HashMap<FKey, E> = HashMap::new();
         for k in &keys {
             let FnKind::User(d) = &p.fns[k.0].kind else { continue };
             let spec = &specs[*k];
-            let mut w = Walk { p, old: &facts, new: std::mem::take(&mut new), open_fns: &open_fns, open_types: &open_types, fid: k.0, module: p.fns[k.0].module, spec };
+            let mut w = Walk { p, old: &facts, new: std::mem::take(&mut new), open_fns: &open_fns, open_types: &open_types, fid: k.0, module: p.fns[k.0].module, spec, specs };
             let mut env: Vec<(String, Bind)> = Vec::new();
             for (i, prm) in d.params.iter().enumerate() {
                 let t = spec.params.get(i).copied().unwrap_or(Ty::Dyn);
+                let fact = |key: FKey| if open_fns.contains(&k.0) { E::Top } else { facts.get(&key).copied().unwrap_or(E::Bot) };
                 let b = if int_list(t) {
-                    if open_fns.contains(&k.0) { Bind::List(E::Top) } else { Bind::List(facts.get(&FKey::Param(k.0, i)).copied().unwrap_or(E::Bot)) }
+                    Bind::List(fact(FKey::Param(k.0, i)))
+                } else if t == Ty::I64 {
+                    Bind::Num(fact(FKey::Num(k.0, i)))
                 } else {
                     Bind::Other
                 };
@@ -639,6 +723,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
             for (i, _) in d.params.iter().enumerate() {
                 if open_fns.contains(&k.0) {
                     w.add(FKey::Param(k.0, i), E::Top);
+                    w.add(FKey::Num(k.0, i), E::Top);
                 }
             }
             new = w.new;
@@ -650,10 +735,19 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
                 }
             }
         }
-        // a fact still growing after a few rounds: unknown
+        // a fact still growing after a few rounds: each end that moved
+        // widened to the next of a few bounds (a byte, 16 and 32 bits), so
+        // `(x + y) & 0xFFFFFFFF` settles at 0 … 2³² - 1; past those, unknown
         if round >= 4 {
             for (k, v) in new.iter_mut() {
-                if facts.get(k) != Some(v) {
+                if let (Some(E::R(ol, oh)), E::R(nl, nh)) = (facts.get(k).copied(), *v) {
+                    let lo = if nl < ol { LOWS.iter().copied().find(|&b| b <= nl) } else { Some(ol) };
+                    let hi = if nh > oh { HIGHS.iter().copied().find(|&b| b >= nh) } else { Some(oh) };
+                    *v = match (lo, hi) {
+                        (Some(l), Some(h)) => E::R(l, h),
+                        _ => E::Top,
+                    };
+                } else if facts.get(k).is_some_and(|o| *o != E::Bot) && facts.get(k) != Some(v) {
                     *v = E::Top;
                 }
             }
@@ -666,6 +760,25 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
     }
     if !settled {
         return Elems::default();
+    }
+    if std::env::var("MIMIC_ELEMS").is_ok() {
+        let name = |f: FnId| p.fn_path(f).join("::");
+        let mut lines: Vec<String> = facts
+            .iter()
+            .filter(|(_, v)| matches!(v, E::R(..)) || std::env::var("MIMIC_ELEMS").is_ok_and(|x| x == "2"))
+            .map(|(k, v)| match k {
+                FKey::Param(f, i) => format!("param {} #{i}: {v:?}", name(*f)),
+                FKey::Num(f, i) => format!("number {} #{i}: {v:?}", name(*f)),
+                FKey::Field(t, k) => format!("field {}.{k}: {v:?}", p.types.get(*t as usize).map_or("?", |d| d.name.as_str())),
+                FKey::Ret(f) => format!("result {}: {v:?}", name(*f)),
+                FKey::Let(_) => String::new(),
+            })
+            .filter(|l| !l.is_empty() && !l.contains("std::"))
+            .collect();
+        lines.sort();
+        for l in lines {
+            eprintln!("mimic: elems: {l}");
+        }
     }
     Elems { facts }
 }
