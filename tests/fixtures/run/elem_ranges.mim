@@ -30,6 +30,12 @@ fn apply(f: fn([i64]) -> i64, xs: [i64]) -> i64 { f(xs) }
 // a result made of negative numbers
 fn negs(n: i64) -> [i64] { ⍳ n ¨ (i => 0 - i * 3 - 1) }
 
+// two functions alike (their values numbered alike): what is known of
+// one's list is not the other's
+fn small(xs: [i64]) -> i64 { xs[0] % 7 + xs[1] div 7 }
+
+fn signed(ys: [i64]) -> i64 { ys[0] % 7 + ys[1] div 7 }
+
 fn main() {
     let start = M { a: ⍳ 200 ¨ (k => k * k % p()), step: 0 }
     let m = start ▷ evolve(30, mix)
@@ -47,6 +53,9 @@ fn main() {
     let ns = negs(5)
     print(ns ¨ (x => x % 4))
     print(ns ¨ (x => x div 3))
+
+    print(small(⍳ 20 ¨ (i => i * 5)))
+    print(signed(⍳ 20 ¨ (i => 0 - i * 5 - 3)))
 
     let mut buf = [1 2 3]
     buf[1] = -9

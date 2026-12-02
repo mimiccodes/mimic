@@ -177,9 +177,11 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     pub(crate) fn ir_body(&mut self, f: &Function) -> R<V<'ctx>> {
-        let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples));
+        // (IR values are numbered afresh in each function: what is known of
+        // them is the function's own)
+        let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems));
         let r = self.ir_body_in(f);
-        (self.ir_ranges, self.ir_tuples) = saved;
+        (self.ir_ranges, self.ir_tuples, self.ir_elems) = saved;
         r
     }
 
