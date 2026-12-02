@@ -14,7 +14,7 @@
 /// computed again where each reads it.
 const SMALL: usize = 8;
 
-use crate::{Function, Op, Region, Tree, Val};
+use crate::{Function, Op, Region, Tree, Ty, Val};
 
 /// Fuses what can be fused in the whole function.
 pub fn function(f: &mut Function) {
@@ -57,7 +57,9 @@ fn fuse_one(r: &mut Region, uses: &[u32]) -> bool {
             if n == 0 || r.result == Some(v) {
                 continue;
             }
-            let Some(i) = r.insts[..j].iter().position(|x| x.dst == v && matches!(x.op, Op::Map(_))) else { continue };
+            // (a map writing bytes checks each one: never moved into a
+            // reader, which would see the numbers unchecked)
+            let Some(i) = r.insts[..j].iter().position(|x| x.dst == v && matches!(x.op, Op::Map(_)) && !matches!(x.ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)))) else { continue };
             let Op::Map(t) = &r.insts[i].op else { unreachable!() };
             // read once; or small, with every read a leaf of a map or a
             // reduction after it in this region

@@ -1,0 +1,36 @@
+module main
+
+// flatten of a map whose function gives bytes: a list of bytes (typed, so
+// what reads it runs on bytes, not on values of unknown type), whatever
+// the pieces' lengths, none of them, or all empty; and a function whose
+// bytes come from a map writes them in its own loop
+
+type S = { v: [i64] }
+
+fn step(s: S) -> S { { s with v: put(s.v, 3, (s.v[3] * 31 + s.v[5]) & 0xFFFFFFFF) } }
+
+fn blk(c: i64) -> [u8] {
+    let init = concat([c 1 2 3 4 5 6 7], [8 9 10 11 12 13 14 15])
+    let v = (S { v: init } ▷ evolve(4, step)).v
+    bytes::from(⍳ 64 ¨ (j => ((v[j div 4] + init[j div 4]) & 0xFFFFFFFF) >>> (8 * (j % 4)) & 255))
+}
+
+fn piece(k: i64) -> [u8] {
+    if k % 3 == 0 { bytes::from([]) } else { bytes::from(⍳ k ¨ (j => (j * 7 + k) & 255)) }
+}
+
+fn main() {
+    let a = flatten(⍳ 6 ¨ (k => piece(k)))
+    print("{≢ a} {a ▷ +/} {bytes::hex(a)}")
+    let none = flatten(⍳ 0 ¨ (k => piece(k)))
+    print("{≢ none} {none ▷ +/} [{bytes::hex(none)}]")
+    let empties = flatten(⍳ 4 ¨ (k => bytes::from([])))
+    print("{≢ empties} [{bytes::hex(empties)}]")
+    let one = flatten(⍳ 1 ¨ (k => piece(2)))
+    print("{bytes::hex(one)} {one[1]}")
+    let big = flatten(⍳ 5000 ¨ (k => piece(k % 40)))
+    print("{≢ big} {big ▷ +/} {big ¨ (x => x * 2) ▷ +/}")
+    let stream = flatten(⍳ 300 ¨ (b => blk(b)))
+    let out = ⍳ (≢ stream) ¨ (i => (i * 2654435761 >> 13) & 255 ^ stream[i])
+    print("{≢ stream} {out ▷ +/} {bytes::hex(blk(7) ↑ 8)}")
+}

@@ -1370,7 +1370,8 @@ impl Walk<'_, '_> {
     }
 
     /// `flatten(xs ¨ (x => …))` with the prelude's `flatten`, the lambda's
-    /// result (already typed) a list of i64 or f64: that element type.
+    /// result (already typed) a list of i64, f64 or bytes: that element
+    /// type.
     fn flatten_of_numbers(&self, f: FnId, args: &[Expr]) -> Option<El> {
         let p = self.inf.p;
         let m = &p.mods[p.fns[f].module];
@@ -1380,7 +1381,7 @@ impl Walk<'_, '_> {
         let ExprKind::Prim { prim: Prim::Each, args: each } = &args[0].kind else { return None };
         let lam = each.get(1).filter(|x| matches!(x.kind, ExprKind::Lambda { .. }))?;
         match self.out.lambdas.get(&id(lam))?.1 {
-            Ty::Arr(el @ (El::I64 | El::F64), _) => Some(el),
+            Ty::Arr(el @ (El::I64 | El::F64 | El::U8), _) => Some(el),
             _ => None,
         }
     }
