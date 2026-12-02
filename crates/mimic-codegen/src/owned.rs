@@ -598,7 +598,24 @@ impl<'ctx> Cg<'ctx, '_> {
             return out;
         }
         stack.push(k.clone());
+        // a function calling itself last (a training loop written as a
+        // recursion): its lists and records taken, so each step's is
+        // released in the call that reads it last, not held by every caller
+        // until the recursion ends (`train(next, k - 1, …)` kept them all)
+        // (only a parameter each call gives a value of its own, `next`: one
+        // handed on as it is, `go(xs, i + 1, …)`, stays lent, its reads
+        // free to leave loops, and costs no reference counting)
+        let module = self.p.fns[k.0].module;
+        let mut self_calls = Vec::new();
+        if let Some(t) = d.body.tail.as_deref() {
+            calls_self_last(self.p, module, k.0, t, &mut self_calls);
+        }
         for (i, prm) in d.params.iter().enumerate() {
+            let heap = matches!(spec.params[i], Ty::Arr(_, 0)) || (matches!(spec.params[i], Ty::Obj(_)) && self.flat(spec.params[i]).is_none());
+            let fresh = !self_calls.is_empty() && self_calls.iter().all(|args| args.get(i).is_some_and(|a| !mentions(a, &prm.name)));
+            if !out[i] && fresh && heap && !UseOrder::new(&prm.name, &d.body).in_closure {
+                out[i] = true;
+            }
             // (a list of any kind, a map, or a value of unknown type. A map
             // typed `[str: i64]` is taken too: left out, a recursion
             // threading one, `tally(ws, i + 1, put(counts, w, c))`, copied
@@ -972,4 +989,40 @@ impl UseOrder {
             })
         })
     }
+}
+
+/// The arguments of each call `e`, a function's tail, makes to function `f`
+/// itself last (through an `if`'s branches and blocks' last expressions).
+fn calls_self_last<'e>(p: &Program, module: usize, f: usize, e: &'e Expr, out: &mut Vec<&'e [Expr]>) {
+    match &e.kind {
+        ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Path(path) if matches!(p.lookup(module, path), Some(Resolved::Fn(g)) if g == f)) => out.push(args),
+        ExprKind::If { then, els, .. } => {
+            if let Some(t) = then.tail.as_deref() {
+                calls_self_last(p, module, f, t, out);
+            }
+            if let Some(x) = els.as_deref() {
+                calls_self_last(p, module, f, x, out);
+            }
+        }
+        ExprKind::Block(b) => {
+            if let Some(t) = b.tail.as_deref() {
+                calls_self_last(p, module, f, t, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `e` reads the variable `name`.
+fn mentions(e: &Expr, name: &str) -> bool {
+    let mut seen = false;
+    e.walk(&mut |x| {
+        if let ExprKind::Path(p) = &x.kind
+            && p.len() == 1
+            && p[0] == name
+        {
+            seen = true;
+        }
+    });
+    seen
 }

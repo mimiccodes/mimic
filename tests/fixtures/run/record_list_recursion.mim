@@ -1,0 +1,46 @@
+module main
+
+// A recursion over a list of records, returning a tuple from the ends of
+// an `if` (a literal tuple on one side, the call to itself on the other):
+// a function calling itself last takes its lists over, each released where
+// it is read last, so no step's list lives on until the recursion ends; a
+// function taking a list of records (`total`) is compiled by the IR
+
+type Layer = { w: [f64], scale: f64 }
+
+fn total(ls: [Layer]) -> f64 {
+    ls ¨ (l => +/ l.w * l.scale) ▷ +/
+}
+
+fn train(ls: [Layer], k: i64, acc: f64) -> (f64, [Layer]) {
+    if k == 0 { (acc, ls) } else {
+        let next = ls ¨ (l => Layer { w: l.w * 0.5, scale: l.scale + 1.0 })
+        train(next, k - 1, acc + total(next))
+    }
+}
+
+// both ends literal tuples, in blocks
+fn split(ps: [(i64, i64)], i: i64, small: [i64], big: [i64]) -> ([i64], [i64]) {
+    if i == ≢ ps { (small, big) } else {
+        let (a, b) = ps[i]
+        if a + b < 10 {
+            split(ps, i + 1, push(small, a + b), big)
+        } else {
+            split(ps, i + 1, small, push(big, a * b))
+        }
+    }
+}
+
+fn main() {
+    let ls = ⍳ 3 ¨ (i => Layer { w: ⍳ 4 ¨ (j => (i * 4 + j) * 1.0), scale: 1.0 })
+    let (s, out) = train(ls, 5, 0.0)
+    print(s)
+    print(out ¨ (l => l.scale))
+    print(out[2].w)
+    let (s0, same) = train(ls, 0, 1.5)
+    print("{s0} {≢ same}")
+    let ps = ⍳ 8 ¨ (i => (i, i + 2))
+    let (small, big) = split(ps, 0, [], [])
+    print(small)
+    print(big)
+}
