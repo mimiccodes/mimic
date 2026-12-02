@@ -283,6 +283,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 if args.len() != sp.params.len() {
                     return false;
                 }
+                // a loop over whole numbers only: one by one (`collatz`'s
+                // steps, 2.2× slower in lanes: each runs as long as its
+                // longest lane, and a vector of i64 holds 2 of them on ARM)
+                if sp.params.iter().all(|t| matches!(t, Ty::I64 | Ty::I32 | Ty::Bool)) {
+                    return false;
+                }
                 for (i, (a, t)) in args.iter().zip(&sp.params).enumerate() {
                     let Some(v) = self.simd_expr(spec, vars, a, m, depth) else { return false };
                     let Some(v) = self.vconv(v, ty(a), *t) else { return false };
