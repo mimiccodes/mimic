@@ -1,0 +1,23 @@
+module main
+
+// A list kept in registers through a loop (a stack of 16, a tape of 12),
+// read at an index known only when running: read through a stack slot,
+// written by selects; the values the same either way.
+
+type M = { sp: i64, pc: i64, stack: [i64], acc: i64 }
+
+fn step(m: M) -> M {
+    let top = if m.sp > 0 { m.stack[m.sp - 1] } else { 0 }
+    let deep = m.stack[(m.pc * 5) % 16]
+    if m.pc % 3 == 2 and m.sp > 0 { { m with pc: m.pc + 1, sp: m.sp - 1, acc: m.acc + top * 3 + deep } }
+    else if m.sp < 16 { { m with pc: m.pc + 1, sp: m.sp + 1, stack: put(m.stack, m.sp, m.pc * m.pc % 97 + deep), acc: m.acc + top } }
+    else { { m with pc: m.pc + 1, sp: 0, acc: m.acc - deep } }
+}
+
+fn main() {
+    let m = M { sp: 0, pc: 0, stack: ⍳ 16 ¨ (_ => 0), acc: 0 } ▷ settle(s => step(s), s => s.pc == 5000)
+    print("{m.sp} {m.acc} {m.stack ▷ +/}")
+    let tape = ⍳ 12 ¨ (k => k * k)
+    let picks = ⍳ 30 ¨ (i => tape[(i * 7) % 12])
+    print(picks)
+}
