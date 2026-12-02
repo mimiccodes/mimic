@@ -487,9 +487,12 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.pending_iota = None;
                         self.rt_skip = false;
                         let (f, pts, rt) = made?;
+                        // SIMD across elements for work that loops (`mandelbrot`'s
+                        // escape, 51% slower as rows and columns)
+                        let lanes = if self.opt_level >= 2 && heavy { self.simd_lambda(&args[1], &caps) } else { None };
                         // rows and columns: a second version taking them
                         let split = match self.split_divisor(&args[0], params, body, &caps) {
-                            Some(k) if self.opt_level >= 2 => {
+                            Some(k) if self.opt_level >= 2 && lanes.is_none() => {
                                 (self.pending_below, self.pending_iota, self.rt_skip) = again;
                                 self.pending_split = Some(caps[k].0.clone());
                                 let made = self.lambda_fn_with(&args[1], &caps);
@@ -501,7 +504,8 @@ impl<'ctx> Cg<'ctx, '_> {
                         };
                         let msl = self.gpu_wanted().then(|| self.msl_lambda(&args[1], &caps)).flatten().map(std::rc::Rc::new);
                         // (the captures it divides by: as slots)
-                        let simd = if self.opt_level >= 2 && split.is_none() { self.simd_lambda(&args[1], &caps).map(|(f, g)| (f.get_name().to_str().unwrap().to_string(), g.iter().map(|k| slots[*k]).collect())) } else { None };
+                        let lanes = if lanes.is_none() && self.opt_level >= 2 && split.is_none() { self.simd_lambda(&args[1], &caps) } else { lanes };
+                        let simd = lanes.map(|(f, g)| (f.get_name().to_str().unwrap().to_string(), g.iter().map(|k| slots[*k]).collect()));
                         if simd.is_some() {
                             self.note(args[1].span, "simd", format!("SIMD across elements: the function runs on {} elements at once (vector instructions)", crate::simd::lanes()));
                         }
