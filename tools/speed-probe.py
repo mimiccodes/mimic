@@ -7,6 +7,11 @@ code generation chose and how many vector instructions the program holds.
 
     tools/speed-probe.py                   # fib mandelbrot prefix_sum sum_of_squares
     tools/speed-probe.py nbody --mimic target/release/mimic
+    tools/speed-probe.py gauss chacha20 --base ../base/target/release/mimic
+
+With --base, each benchmark is also built by that compiler (another
+commit's) and the two are timed one after the other on one thread, best of
+9 each, interleaved: a change measured on the same machine in the same run.
 """
 import argparse
 import json
@@ -39,12 +44,16 @@ def best(exe, env, runs=5):
     return min(out)
 
 
-def mimic_build(mimic, src, out_dir):
-    r = subprocess.run([mimic, "build", str(src), "--emit-json"], capture_output=True, text=True, env={**os.environ, "MIMIC_DEBUG_CPU": "1"})
+def mimic_build(mimic, src, out_dir, tag="mim", home=None):
+    env = {**os.environ, "MIMIC_DEBUG_CPU": "1"}
+    # (a compiler of its own: a cache of its own)
+    if home:
+        env["MIMIC_HOME"] = str(home)
+    r = subprocess.run([mimic, "build", str(src), "--emit-json"], capture_output=True, text=True, env=env)
     if r.returncode != 0:
         sys.exit(f"build failed: {src}\n{r.stdout}{r.stderr}")
     exe = pathlib.Path(json.loads(r.stdout)["artifacts"][0]["path"])
-    dst = out_dir / (src.parent.name + "_mim" + EXE)
+    dst = out_dir / (src.parent.name + "_" + tag + EXE)
     shutil.copy(exe, dst)
     m = re.search(r"cpu=(\S+) features=(\S*)", r.stderr)
     cpu = m.group(1) if m else "(cached)"
@@ -66,6 +75,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("benches", nargs="*", default=["fib", "mandelbrot", "prefix_sum", "sum_of_squares"])
     ap.add_argument("--mimic", default=str(ROOT / "target" / "release" / ("mimic" + EXE)))
+    ap.add_argument("--base", help="another compiler to compare with, on one thread")
     a = ap.parse_args()
     nproc = os.cpu_count() or 1
     print(f"{sys.platform}, {nproc} logical CPUs")
@@ -87,6 +97,20 @@ def main():
             t = {k: best(mexe, {"MIMIC_THREADS": str(k)}) for k in sorted({1, 2, nproc})}
             rows.append((name, cpu, c, t, vector_counts(mexe)))
             print(f"{name:<15} cpu={cpu:<24} C {c:.3f} s | " + " | ".join(f"{k} thr {v:.3f} s ({v / c:.2f}x)" for k, v in t.items()) + f" | {rows[-1][4]}", flush=True)
+        # the same benchmarks by the base compiler, timed in turns with ours
+        if a.base:
+            print(f"\nagainst {a.base} (one thread, best of 9 each, in turns)")
+            for name in a.benches:
+                src = ROOT / "bench" / name
+                bexe, _ = mimic_build(a.base, src / "main.mim", d, "base", d / "home_base")
+                nexe = d / (name + "_mim" + EXE)
+                env = {"MIMIC_THREADS": "1"}
+                bt, nt = [], []
+                for _ in range(9):
+                    bt.append(best(bexe, env, 1))
+                    nt.append(best(nexe, env, 1))
+                b, n = min(bt), min(nt)
+                print(f"{name:<15} base {b:.3f} s | new {n:.3f} s | {(n - b) / b * 100:+.0f}%", flush=True)
         # prefix_sum's parts: chunk size, and the reduce pass alone
         if "prefix_sum" in a.benches:
             red = d / "reduce"
