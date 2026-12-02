@@ -140,6 +140,7 @@ fn lift_items(items: &mut Vec<Item>) -> Result<(), Diag> {
         }
     }
     items.extend(hidden.into_iter().map(Item::Fn));
+    specialise_fn_args(items, &mut counter);
     for item in items.iter_mut() {
         if let Item::Fn(f) = item {
             let mut n = 0;
@@ -1268,4 +1269,186 @@ fn regroup_update(e: &mut Expr) {
             x.kind = ExprKind::Call { callee, args: vec![left, z] };
         }
     }
+}
+
+
+/// A function given another function as an argument, which it only calls
+/// (`fn run(b: [u8], p: i64, more: fn(i64) -> bool)`, `more(b[q])`, or hands
+/// on unchanged to itself), and called in this module with a lambda or a
+/// function of the module there: a copy of it made for that argument, the
+/// parameter gone and its calls calling the function directly (a lambda
+/// lifted to a hidden function, its captured variables passed as extra
+/// arguments). The copy is an ordinary typed function, compiled like any
+/// other, where the function value made every call through it a dynamic one
+/// (`tokenize`'s scanner: a boxed closure called per character). The
+/// original stays for every other call. (Names with `·` cannot be written
+/// in a program: `run·spec3`, `run·fn3`; the audit counts `run` as used.)
+fn specialise_fn_args(items: &mut Vec<Item>, counter: &mut usize) {
+    // (rounds: a copy may itself have another such parameter, or call one)
+    let mut made = 0usize;
+    let mut by_name: Vec<((String, usize, String), String)> = Vec::new();
+    for _ in 0..4 {
+        let fns: Vec<FnDecl> = items.iter().filter_map(|it| if let Item::Fn(f) = it { Some(f.clone()) } else { None }).collect();
+        let names: Vec<String> = fns.iter().map(|f| f.name.clone()).collect();
+        let cands: Vec<(String, Vec<usize>)> = fns.iter().map(|g| (g.name.clone(), fn_params_called(g))).filter(|(_, v)| !v.is_empty()).collect();
+        if cands.is_empty() {
+            return;
+        }
+        let mut new_fns: Vec<FnDecl> = Vec::new();
+        for item in items.iter_mut() {
+            let Item::Fn(f) = item else { continue };
+            let mut locals: Vec<String> = f.params.iter().map(|q| q.name.clone()).collect();
+            f.body.bound_names(&mut locals);
+            let caller_tp = f.type_params.clone();
+            f.body.walk_mut(&mut |e| {
+                if made >= 64 {
+                    return;
+                }
+                let ExprKind::Call { callee, args } = &mut e.kind else { return };
+                let ExprKind::Path(cp) = &callee.kind else { return };
+                if cp.len() != 1 || locals.contains(&cp[0]) || args.iter().any(|a| matches!(a.kind, ExprKind::Named { .. })) {
+                    return;
+                }
+                let Some((gname, pos)) = cands.iter().find(|(n, _)| *n == cp[0]) else { return };
+                let Some(g) = fns.iter().find(|f| f.name == *gname) else { return };
+                if args.len() != g.params.len() {
+                    return;
+                }
+                let mut g_locals: Vec<String> = g.params.iter().map(|q| q.name.clone()).collect();
+                g.body.bound_names(&mut g_locals);
+                for &i in pos {
+                    // what is passed: a function of this module, or a lambda
+                    let (target, caps): (Option<String>, Vec<String>) = match &args[i].kind {
+                        ExprKind::Path(hp) if hp.len() == 1 && names.contains(&hp[0]) && !locals.contains(&hp[0]) && !g_locals.contains(&hp[0]) => (Some(hp[0].clone()), vec![]),
+                        ExprKind::Lambda { params, body } => {
+                            let body_block = Block { stmts: vec![], tail: Some(body.clone()), span: args[i].span };
+                            let mut inside = params.clone();
+                            body_block.bound_names(&mut inside);
+                            let mut plain = true;
+                            body_block.walk(&mut |x| {
+                                if let ExprKind::Block(inner) | ExprKind::Unsafe(inner) | ExprKind::If { then: inner, .. } = &x.kind
+                                    && inner.stmts.iter().any(|s| matches!(s, Stmt::Assign { .. } | Stmt::Return(..)))
+                                {
+                                    plain = false;
+                                }
+                            });
+                            if !plain {
+                                continue;
+                            }
+                            let mut caps: Vec<String> = Vec::new();
+                            body.walk(&mut |x| {
+                                if let ExprKind::Path(p) = &x.kind
+                                    && p.len() == 1
+                                    && locals.contains(&p[0])
+                                    && !inside.contains(&p[0])
+                                    && !caps.contains(&p[0])
+                                {
+                                    caps.push(p[0].clone());
+                                }
+                            });
+                            (None, caps)
+                        }
+                        _ => continue,
+                    };
+                    let span = args[i].span;
+                    let path = |n: &str| Expr { kind: ExprKind::Path(vec![n.to_string()]), span };
+                    let key = target.as_ref().map(|h| (gname.clone(), i, h.clone()));
+                    let copy_name = match key.as_ref().and_then(|k| by_name.iter().find(|(kk, _)| kk == k)) {
+                        Some((_, n)) => n.clone(),
+                        None => {
+                            *counter += 1;
+                            made += 1;
+                            let copy_name = format!("{gname}·spec{counter}");
+                            let cap_params: Vec<String> = (0..caps.len()).map(|k| format!("fncap·{counter}·{k}")).collect();
+                            // the function called in place of the parameter
+                            let called = match &target {
+                                Some(h) => h.clone(),
+                                None => {
+                                    let ExprKind::Lambda { params, body } = &args[i].kind else { unreachable!() };
+                                    let lifted = format!("{gname}·fn{counter}");
+                                    let mut fparams: Vec<Param> = params.iter().map(|n| Param { name: n.clone(), ty: None, default: None, span }).collect();
+                                    fparams.extend(caps.iter().map(|c| Param { name: c.clone(), ty: None, default: None, span }));
+                                    let body_block = Block { stmts: vec![], tail: Some(body.clone()), span };
+                                    new_fns.push(FnDecl { is_const: false, name: lifted.clone(), type_params: caller_tp.clone(), is_pub: false, params: fparams, ret: None, body: body_block, export_c: false, requires: vec![], ensures: vec![], span });
+                                    lifted
+                                }
+                            };
+                            let m = g.params[i].name.clone();
+                            let mut copy = g.clone();
+                            copy.name = copy_name.clone();
+                            copy.is_pub = false;
+                            copy.params.remove(i);
+                            copy.params.extend(cap_params.iter().map(|c| Param { name: c.clone(), ty: None, default: None, span }));
+                            let cap_args: Vec<Expr> = cap_params.iter().map(|c| path(c)).collect();
+                            let (gn, cn, nparams) = (gname.clone(), copy_name.clone(), g.params.len());
+                            copy.body.walk_mut(&mut |x| {
+                                let ExprKind::Call { callee, args } = &mut x.kind else { return };
+                                let ExprKind::Path(cp) = &callee.kind else { return };
+                                if cp.len() != 1 {
+                                    return;
+                                }
+                                if cp[0] == m {
+                                    callee.kind = ExprKind::Path(vec![called.clone()]);
+                                    args.extend(cap_args.iter().cloned());
+                                } else if cp[0] == gn && args.len() == nparams && matches!(&args[i].kind, ExprKind::Path(p) if p.len() == 1 && p[0] == m) {
+                                    callee.kind = ExprKind::Path(vec![cn.clone()]);
+                                    args.remove(i);
+                                    args.extend(cap_args.iter().cloned());
+                                }
+                            });
+                            new_fns.push(copy);
+                            if let Some(k) = key {
+                                by_name.push((k, copy_name.clone()));
+                            }
+                            copy_name
+                        }
+                    };
+                    callee.kind = ExprKind::Path(vec![copy_name]);
+                    args.remove(i);
+                    args.extend(caps.iter().map(|c| path(c)));
+                    return;
+                }
+            });
+        }
+        if new_fns.is_empty() {
+            return;
+        }
+        items.extend(new_fns.into_iter().map(Item::Fn));
+    }
+}
+
+/// The parameters of `g` (by position) it only calls, or hands on unchanged
+/// in the same place to itself: never bound again, never stored, returned
+/// or given elsewhere, no default, not a constant or an exported function.
+fn fn_params_called(g: &FnDecl) -> Vec<usize> {
+    if g.is_const || g.export_c || !g.requires.is_empty() || !g.ensures.is_empty() {
+        return vec![];
+    }
+    let mut bound = Vec::new();
+    g.body.bound_names(&mut bound);
+    let mut out = Vec::new();
+    for (i, q) in g.params.iter().enumerate() {
+        if q.default.is_some() || bound.contains(&q.name) {
+            continue;
+        }
+        let m = &q.name;
+        let is_m = |e: &Expr| matches!(&e.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == *m);
+        let (mut all, mut called, mut passed) = (0usize, 0usize, 0usize);
+        g.body.walk(&mut |x| match &x.kind {
+            ExprKind::Path(p) if p.len() == 1 && p[0] == *m => all += 1,
+            ExprKind::Call { callee, args } => {
+                if is_m(callee) {
+                    called += 1;
+                }
+                if matches!(&callee.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == g.name) && args.len() == g.params.len() && is_m(&args[i]) {
+                    passed += 1;
+                }
+            }
+            _ => {}
+        });
+        if called > 0 && all == called + passed {
+            out.push(i);
+        }
+    }
+    out
 }
