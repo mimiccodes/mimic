@@ -1,0 +1,677 @@
+//! The range of the numbers a list of integers holds, for the whole
+//! program: of each list parameter, each list field of a record type and
+//! each function's list result, from every place one is made or handed on
+//! (calls, record literals, `with`, maps, `put`, `push`, `concat`). A
+//! matrix made by maps ending in `% p` holds 0 … p - 1, so a remainder of
+//! its elements needs no sign correction and a product of two cannot
+//! overflow.
+//!
+//! The facts are found together, by rounds, from nothing known: each round
+//! joins what every site gives with the facts of the round before, until no
+//! fact changes (a fact still growing after a few rounds becomes unknown).
+//! A list the analysis cannot follow is unknown: a function used as a value
+//! (anything may call it), one exported to C, a mutable variable, a
+//! pattern's binding, a record type a decoder makes (`json::decode[T]`).
+
+use mimic_check::types::{El, Key, Spec, Ty, id};
+use mimic_check::{FnId, FnKind, Program, Resolved};
+use mimic_syntax::ast::{BinOp, Block, Expr, ExprKind, InterpPart, Stmt, Type, UnOp};
+use mimic_syntax::glyphs::Prim;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use crate::range::{Range, binary};
+
+/// What is known of a set of numbers: none seen yet, a range, or anything.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum E {
+    Bot,
+    R(i64, i64),
+    Top,
+}
+
+impl E {
+    fn join(self, o: E) -> E {
+        match (self, o) {
+            (E::Bot, x) | (x, E::Bot) => x,
+            (E::R(a, b), E::R(c, d)) => E::R(a.min(c), b.max(d)),
+            _ => E::Top,
+        }
+    }
+    fn of(r: Option<Range>) -> E {
+        r.map_or(E::Top, |(a, b)| E::R(a, b))
+    }
+    /// As a range a use may rely on (none seen: nothing known there).
+    pub(crate) fn known(self) -> Option<Range> {
+        match self {
+            E::R(a, b) => Some((a, b)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum FKey {
+    Param(FnId, usize),
+    Field(u32, usize),
+    Ret(FnId),
+    /// a `let` of a list (by statement), as the code generator binds it
+    Let(usize),
+}
+
+/// The facts, by key.
+#[derive(Default)]
+pub(crate) struct Elems {
+    pub(crate) facts: HashMap<FKey, E>,
+}
+
+impl Elems {
+    pub(crate) fn get(&self, k: FKey) -> Option<Range> {
+        self.facts.get(&k).copied().unwrap_or(E::Bot).known()
+    }
+}
+
+/// A list of integers (the element kinds a range applies to).
+fn int_list(t: Ty) -> bool {
+    matches!(t, Ty::Arr(El::I64, _))
+}
+
+#[derive(Clone)]
+enum Bind {
+    Num(E),
+    List(E),
+    /// a name bound to something else (it hides an outer name)
+    Other,
+}
+
+struct Walk<'a> {
+    p: &'a Program,
+    old: &'a HashMap<FKey, E>,
+    new: HashMap<FKey, E>,
+    /// functions used as values, exported to C: their parameters unknown
+    open_fns: &'a HashSet<FnId>,
+    /// record types made elsewhere than in literals and `with`s
+    open_types: &'a HashSet<u32>,
+    fid: FnId,
+    module: usize,
+    spec: &'a Spec,
+}
+
+const DEPTH: u32 = 4;
+
+impl Walk<'_> {
+    fn add(&mut self, k: FKey, e: E) {
+        let cur = self.new.get(&k).copied().unwrap_or(E::Bot);
+        self.new.insert(k, cur.join(e));
+    }
+
+    fn fact(&self, k: FKey) -> E {
+        self.old.get(&k).copied().unwrap_or(E::Bot)
+    }
+
+    fn ty(&self, e: &Expr) -> Ty {
+        self.spec.exprs.get(&id(e)).copied().unwrap_or(Ty::Dyn)
+    }
+
+    fn lookup<'e>(env: &'e [(String, Bind)], n: &str) -> Option<&'e Bind> {
+        env.iter().rev().find(|(m, _)| m == n).map(|(_, b)| b)
+    }
+
+    /// The user function a call names (not a variable).
+    fn callee(&self, callee: &Expr, env: &[(String, Bind)]) -> Option<FnId> {
+        let ExprKind::Path(path) = &callee.kind else { return None };
+        if path.len() == 1 && Self::lookup(env, &path[0]).is_some() {
+            return None;
+        }
+        match self.p.resolve(self.module, path) {
+            Ok(Resolved::Fn(f)) => Some(f),
+            _ => None,
+        }
+    }
+
+    fn std_named(&self, f: FnId, names: &[&str]) -> bool {
+        let func = &self.p.fns[f];
+        names.contains(&func.name.as_str()) && self.p.mods[func.module].package == "std"
+    }
+
+    /// The range of a number.
+    fn num(&self, e: &Expr, env: &[(String, Bind)], depth: u32) -> E {
+        match &e.kind {
+            ExprKind::Int(v) => E::R(*v, *v),
+            ExprKind::Path(p) if p.len() == 1 => match Self::lookup(env, &p[0]) {
+                Some(Bind::Num(r)) => *r,
+                _ => E::Top,
+            },
+            ExprKind::Unary { op: UnOp::Neg, expr } => match self.num(expr, env, depth) {
+                E::R(lo, hi) => match (hi.checked_neg(), lo.checked_neg()) {
+                    (Some(a), Some(b)) => E::R(a, b),
+                    _ => E::Top,
+                },
+                x => x,
+            },
+            ExprKind::Binary { op, lhs, rhs } => {
+                let (a, b) = (self.num(lhs, env, depth), self.num(rhs, env, depth));
+                // (`x % m` bounds the result by m alone)
+                if a == E::Bot && !(*op == BinOp::Mod && matches!(b, E::R(..))) || b == E::Bot {
+                    return E::Bot;
+                }
+                let opt = |x: E| match x {
+                    E::R(l, h) => Some((l, h)),
+                    _ => None,
+                };
+                E::of(binary(*op, opt(a), opt(b)))
+            }
+            ExprKind::Index { base, .. } => self.list(base, env, depth),
+            ExprKind::Prim { prim: Prim::Len, .. } => E::R(0, i64::MAX),
+            ExprKind::Block(b) => self.block_num(b, env, depth),
+            ExprKind::If { then, els: Some(els), .. } => self.block_num(then, env, depth).join(self.num(els, env, depth)),
+            // a function of no arguments (`fn p() -> i64 { 1000000007 }`)
+            ExprKind::Call { callee, args } if args.is_empty() && depth > 0 => {
+                let Some(f) = self.callee(callee, env) else { return E::Top };
+                let FnKind::User(d) = &self.p.fns[f].kind else { return E::Top };
+                if !d.params.is_empty() {
+                    return E::Top;
+                }
+                let w = Walk { module: self.p.fns[f].module, fid: f, ..self.shallow() };
+                w.block_num(&d.body, &[], depth - 1)
+            }
+            _ => E::Top,
+        }
+    }
+
+    fn shallow(&self) -> Walk<'_> {
+        Walk { p: self.p, old: self.old, new: HashMap::new(), open_fns: self.open_fns, open_types: self.open_types, fid: self.fid, module: self.module, spec: self.spec }
+    }
+
+    fn block_num(&self, b: &Block, env: &[(String, Bind)], depth: u32) -> E {
+        let mut env = env.to_vec();
+        for s in &b.stmts {
+            if !self.bind(s, &mut env, depth) {
+                return E::Top;
+            }
+        }
+        b.tail.as_ref().map_or(E::Top, |t| self.num(t, &env, depth))
+    }
+
+    fn block_list(&self, b: &Block, env: &[(String, Bind)], depth: u32) -> E {
+        let mut env = env.to_vec();
+        for s in &b.stmts {
+            if !self.bind(s, &mut env, depth) {
+                return E::Top;
+            }
+        }
+        b.tail.as_ref().map_or(E::Top, |t| self.list(t, &env, depth))
+    }
+
+    /// A statement's bindings into `env` (false: one the walk cannot follow
+    /// inside an expression).
+    fn bind(&self, s: &Stmt, env: &mut Vec<(String, Bind)>, depth: u32) -> bool {
+        match s {
+            Stmt::Let { name, mutable, value, .. } => {
+                let b = if *mutable {
+                    Bind::Other
+                } else {
+                    match self.ty(value) {
+                        Ty::I64 => Bind::Num(self.num(value, env, depth)),
+                        t if int_list(t) => Bind::List(self.list(value, env, depth)),
+                        _ => Bind::Other,
+                    }
+                };
+                env.push((name.clone(), b));
+                true
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                let parts: Vec<Bind> = match &value.kind {
+                    // (a part naming a variable the tuple binds reads the
+                    // old one: evaluated before any is bound)
+                    ExprKind::Tuple(xs) if xs.len() == names.len() => xs
+                        .iter()
+                        .map(|x| match self.ty(x) {
+                            Ty::I64 => Bind::Num(self.num(x, env, depth)),
+                            t if int_list(t) => Bind::List(self.list(x, env, depth)),
+                            _ => Bind::Other,
+                        })
+                        .collect(),
+                    _ => vec![Bind::Other; names.len()],
+                };
+                for (n, b) in names.iter().zip(parts) {
+                    env.push((n.clone(), b));
+                }
+                true
+            }
+            Stmt::Expr(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The range of the numbers in a list.
+    fn list(&self, e: &Expr, env: &[(String, Bind)], depth: u32) -> E {
+        match &e.kind {
+            ExprKind::Path(p) if p.len() == 1 => match Self::lookup(env, &p[0]) {
+                Some(Bind::List(r)) => *r,
+                _ => E::Top,
+            },
+            ExprKind::Array(xs) => xs.iter().fold(E::Bot, |a, x| a.join(self.num(x, env, depth))),
+            ExprKind::Prim { prim: Prim::Iota, .. } => E::R(0, i64::MAX),
+            ExprKind::Prim { prim: Prim::Each, args } if args.len() == 2 => {
+                let ExprKind::Lambda { params, body } = &args[1].kind else { return E::Top };
+                if params.len() != 1 {
+                    return E::Top;
+                }
+                let pr = match &args[0].kind {
+                    ExprKind::Prim { prim: Prim::Iota, .. } => E::R(0, i64::MAX),
+                    _ if int_list(self.ty(&args[0])) => self.list(&args[0], env, depth),
+                    _ => return E::Top,
+                };
+                let mut env = env.to_vec();
+                env.push((params[0].clone(), Bind::Num(pr)));
+                self.num(body, &env, depth)
+            }
+            ExprKind::Field { base, name } => match self.ty(base) {
+                Ty::Obj(t) if !self.open_types.contains(&t) => match self.p.types.get(t as usize).and_then(|d| d.field_index(name)) {
+                    Some(k) => self.fact(FKey::Field(t, k)),
+                    None => E::Top,
+                },
+                _ => E::Top,
+            },
+            ExprKind::Block(b) => self.block_list(b, env, depth),
+            ExprKind::If { then, els: Some(els), .. } => self.block_list(then, env, depth).join(self.list(els, env, depth)),
+            ExprKind::Call { callee, args } => {
+                let Some(f) = self.callee(callee, env) else { return E::Top };
+                if self.std_named(f, &["put"]) && args.len() == 3 {
+                    return self.list(&args[0], env, depth).join(self.num(&args[2], env, depth));
+                }
+                if self.std_named(f, &["push"]) && args.len() == 2 {
+                    return self.list(&args[0], env, depth).join(self.num(&args[1], env, depth));
+                }
+                if self.std_named(f, &["concat"]) && args.len() == 2 {
+                    let b = if int_list(self.ty(&args[1])) { self.list(&args[1], env, depth) } else { self.num(&args[1], env, depth) };
+                    return self.list(&args[0], env, depth).join(b);
+                }
+                if matches!(self.p.fns[f].kind, FnKind::User(_)) && self.p.mods[self.p.fns[f].module].package != "std" {
+                    return self.fact(FKey::Ret(f));
+                }
+                E::Top
+            }
+            _ => E::Top,
+        }
+    }
+
+    // ---- the sites: every expression and statement of a body ----
+
+    fn visit_block(&mut self, b: &Block, env: &mut Vec<(String, Bind)>) {
+        let n = env.len();
+        for s in &b.stmts {
+            self.visit_stmt(s, env);
+        }
+        if let Some(t) = &b.tail {
+            self.visit(t, env);
+        }
+        env.truncate(n);
+    }
+
+    fn visit_stmt(&mut self, s: &Stmt, env: &mut Vec<(String, Bind)>) {
+        match s {
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
+                self.visit(value, env);
+                if let Stmt::Let { mutable: false, value, .. } = s
+                    && int_list(self.ty(value))
+                {
+                    let e = self.list(value, env, DEPTH);
+                    self.add(FKey::Let(id(s)), e);
+                }
+                if !self.bind(s, env, DEPTH) {
+                    env.push((String::new(), Bind::Other));
+                }
+            }
+            Stmt::LetElse { name, value, els, .. } => {
+                self.visit(value, env);
+                self.visit_block(els, env);
+                env.push((name.clone(), Bind::Other));
+            }
+            Stmt::Assign { name, index, value, .. } => {
+                if let Some(i) = index {
+                    self.visit(i, env);
+                }
+                self.visit(value, env);
+                // (a variable assigned is a `let mut`: unknown already)
+                let _ = name;
+            }
+            Stmt::Expr(e) => self.visit(e, env),
+            Stmt::Return(Some(e), _) => {
+                self.visit(e, env);
+                self.result(e, env);
+            }
+            Stmt::Return(None, _) | Stmt::Break(_) => {}
+            Stmt::While { cond, body, .. } => {
+                self.visit(cond, env);
+                self.visit_block(body, env);
+            }
+        }
+    }
+
+    /// `e` is what the function gives.
+    fn result(&mut self, e: &Expr, env: &[(String, Bind)]) {
+        if int_list(self.spec.ret) {
+            let r = self.list(e, env, DEPTH);
+            self.add(FKey::Ret(self.fid), r);
+        }
+    }
+
+    fn visit(&mut self, e: &Expr, env: &mut Vec<(String, Bind)>) {
+        match &e.kind {
+            ExprKind::Call { callee, args } => {
+                for a in args {
+                    self.visit(a, env);
+                }
+                if let Some(f) = self.callee(callee, env) {
+                    if let Some(k) = self.spec.calls.get(&id(e)) {
+                        for (i, a) in args.iter().enumerate() {
+                            if k.1.get(i).is_some_and(|t| int_list(*t)) {
+                                let r = self.list(a, env, DEPTH);
+                                self.add(FKey::Param(f, i), r);
+                            }
+                        }
+                    } else {
+                        // a call the types did not resolve: its list
+                        // arguments unknown
+                        for i in 0..args.len() {
+                            self.add(FKey::Param(f, i), E::Top);
+                        }
+                    }
+                } else {
+                    self.visit(callee, env);
+                }
+            }
+            ExprKind::Record { fields, .. } | ExprKind::With { fields, .. } => {
+                if let ExprKind::With { base, .. } = &e.kind {
+                    self.visit(base, env);
+                }
+                for (_, v, _) in fields {
+                    self.visit(v, env);
+                }
+                if let Ty::Obj(t) = self.ty(e)
+                    && self.p.types.get(t as usize).is_some_and(|d| d.is_record())
+                {
+                    for (name, v, _) in fields {
+                        if let Some(k) = self.p.types.get(t as usize).and_then(|d| d.field_index(name))
+                            && int_list(self.ty(v))
+                        {
+                            let r = self.list(v, env, DEPTH);
+                            self.add(FKey::Field(t, k), r);
+                        }
+                    }
+                }
+            }
+            ExprKind::Lambda { params, body } => {
+                let n = env.len();
+                for p in params {
+                    env.push((p.clone(), Bind::Other));
+                }
+                self.visit(body, env);
+                env.truncate(n);
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => self.visit_block(b, env),
+            ExprKind::If { cond, then, els } => {
+                self.visit(cond, env);
+                self.visit_block(then, env);
+                if let Some(x) = els {
+                    self.visit(x, env);
+                }
+            }
+            ExprKind::Match { scrut, arms } => {
+                self.visit(scrut, env);
+                for a in arms {
+                    // (a pattern's bindings: unknown)
+                    let n = env.len();
+                    let mut names = Vec::new();
+                    a.pat.bound_names(&mut names);
+                    for b in names {
+                        env.push((b, Bind::Other));
+                    }
+                    if let Some(g) = &a.guard {
+                        self.visit(g, env);
+                    }
+                    self.visit(&a.body, env);
+                    env.truncate(n);
+                }
+            }
+            ExprKind::Arms { params, body } => {
+                for (_, x) in params {
+                    self.visit(x, env);
+                }
+                let n = env.len();
+                for (p, _) in params {
+                    env.push((p.clone(), Bind::Other));
+                }
+                self.visit_block(body, env);
+                env.truncate(n);
+            }
+            _ => {
+                let mut kids = Vec::new();
+                children(e, &mut kids);
+                for c in kids {
+                    self.visit(c, env);
+                }
+            }
+        }
+    }
+}
+
+/// Every name used other than as the function a call names (a function
+/// passed as a value, or one a `¨`, `evolve` or `settle` applies).
+fn named_as_values(e: &Expr, out: &mut HashSet<String>) {
+    match &e.kind {
+        ExprKind::Path(p) => {
+            if let Some(last) = p.last() {
+                out.insert(last.clone());
+            }
+        }
+        ExprKind::Call { callee, args } => {
+            if !matches!(callee.kind, ExprKind::Path(_)) {
+                named_as_values(callee, out);
+            }
+            for a in args {
+                named_as_values(a, out);
+            }
+        }
+        _ => {
+            let mut kids = Vec::new();
+            children(e, &mut kids);
+            for c in kids {
+                named_as_values(c, out);
+            }
+        }
+    }
+}
+
+/// The record types named as a type argument (`json::decode[User]`): made
+/// by the runtime, their fields unknown.
+fn type_args(e: &Expr, out: &mut HashSet<String>) {
+    if let ExprKind::TypeArg(t) = &e.kind {
+        let mut names = Vec::new();
+        type_names(t, &mut names);
+        out.extend(names);
+    }
+    let mut kids = Vec::new();
+    children(e, &mut kids);
+    for c in kids {
+        type_args(c, out);
+    }
+}
+
+fn type_names(t: &Type, out: &mut Vec<String>) {
+    match t {
+        Type::Named(n, _) => out.push(n.clone()),
+        Type::App(n, ts, _) => {
+            out.push(n.clone());
+            ts.iter().for_each(|t| type_names(t, out));
+        }
+        Type::Array(t, _) | Type::Sized(t, _, _) | Type::Ptr(t, _) => type_names(t, out),
+        Type::Map(a, b, _) => {
+            type_names(a, out);
+            type_names(b, out);
+        }
+        Type::Tuple(ts, _) => ts.iter().for_each(|t| type_names(t, out)),
+        Type::Fn(ts, r, _) => {
+            ts.iter().for_each(|t| type_names(t, out));
+            if let Some(r) = r {
+                type_names(r, out);
+            }
+        }
+    }
+}
+
+/// The expressions directly inside `e` (a block's: its statements' values
+/// and its tail).
+fn children<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    let block = |b: &'e Block, out: &mut Vec<&'e Expr>| {
+        for s in &b.stmts {
+            match s {
+                Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } | Stmt::Expr(value) | Stmt::LetElse { value, .. } => out.push(value),
+                Stmt::Assign { index, value, .. } => {
+                    out.extend(index.iter());
+                    out.push(value);
+                }
+                Stmt::Return(Some(x), _) => out.push(x),
+                Stmt::While { cond, body, .. } => {
+                    out.push(cond);
+                    out.extend(body.stmts.iter().filter_map(|s| if let Stmt::Expr(x) = s { Some(x) } else { None }));
+                    out.extend(body.tail.as_deref());
+                }
+                _ => {}
+            }
+        }
+        out.extend(b.tail.as_deref());
+    };
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Path(_) | ExprKind::OpRef(_) | ExprKind::TypeArg(_) => {}
+        ExprKind::Array(xs) | ExprKind::Tuple(xs) | ExprKind::Prim { args: xs, .. } => out.extend(xs.iter()),
+        ExprKind::Call { callee, args } => {
+            out.push(callee);
+            out.extend(args.iter());
+        }
+        ExprKind::Index { base, index } => {
+            out.push(base);
+            out.push(index);
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::Field { base: expr, .. } | ExprKind::Named { value: expr, .. } => out.push(expr),
+        ExprKind::Lambda { body, .. } => out.push(body),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            out.push(lhs);
+            out.push(rhs);
+        }
+        ExprKind::Record { fields, .. } => out.extend(fields.iter().map(|(_, x, _)| x)),
+        ExprKind::With { base, fields } => {
+            out.push(base);
+            out.extend(fields.iter().map(|(_, x, _)| x));
+        }
+        ExprKind::Match { scrut, arms } => {
+            out.push(scrut);
+            for a in arms {
+                out.extend(a.guard.iter());
+                out.push(&a.body);
+            }
+        }
+        ExprKind::Interp(parts) => out.extend(parts.iter().filter_map(|p| if let InterpPart::Expr(x) = p { Some(x) } else { None })),
+        ExprKind::If { cond, then, els } => {
+            out.push(cond);
+            block(then, out);
+            out.extend(els.as_deref());
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => block(b, out),
+        ExprKind::Arms { params, body } => {
+            out.extend(params.iter().map(|(_, x)| x));
+            block(body, out);
+        }
+        ExprKind::Map(kvs) => kvs.iter().for_each(|(k, v)| {
+            out.push(k);
+            out.push(v);
+        }),
+    }
+}
+
+/// The facts of the whole program.
+pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
+    // names used as values anywhere, and type arguments
+    let mut values = HashSet::new();
+    let mut targs = HashSet::new();
+    for f in &p.fns {
+        if let FnKind::User(d) = &f.kind {
+            let b = Expr { kind: ExprKind::Block(d.body.clone()), span: d.body.span };
+            named_as_values(&b, &mut values);
+            type_args(&b, &mut targs);
+        }
+    }
+    let open_fns: HashSet<FnId> = p
+        .fns
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| values.contains(&f.name) || matches!(&f.kind, FnKind::User(d) if d.export_c))
+        .map(|(i, _)| i)
+        .collect();
+    let open_types: HashSet<u32> = p.types.iter().enumerate().filter(|(_, t)| targs.contains(&t.name)).map(|(i, _)| i as u32).collect();
+    // (the order does not matter: facts only join)
+    let keys: Vec<&Key> = specs.keys().filter(|k| matches!(p.fns[k.0].kind, FnKind::User(_))).collect();
+    let mut facts: HashMap<FKey, E> = HashMap::new();
+    let mut settled = false;
+    for round in 0..12 {
+        let mut new: HashMap<FKey, E> = HashMap::new();
+        for k in &keys {
+            let FnKind::User(d) = &p.fns[k.0].kind else { continue };
+            let spec = &specs[*k];
+            let mut w = Walk { p, old: &facts, new: std::mem::take(&mut new), open_fns: &open_fns, open_types: &open_types, fid: k.0, module: p.fns[k.0].module, spec };
+            let mut env: Vec<(String, Bind)> = Vec::new();
+            for (i, prm) in d.params.iter().enumerate() {
+                let t = spec.params.get(i).copied().unwrap_or(Ty::Dyn);
+                let b = if int_list(t) {
+                    if open_fns.contains(&k.0) { Bind::List(E::Top) } else { Bind::List(facts.get(&FKey::Param(k.0, i)).copied().unwrap_or(E::Bot)) }
+                } else {
+                    Bind::Other
+                };
+                env.push((prm.name.clone(), b));
+            }
+            w.visit_block(&d.body, &mut env);
+            // the body's value
+            if let Some(t) = &d.body.tail {
+                let mut env2 = env.clone();
+                for s in &d.body.stmts {
+                    if !w.bind(s, &mut env2, DEPTH) {
+                        env2.push((String::new(), Bind::Other));
+                    }
+                }
+                w.result(t, &env2);
+            }
+            for (i, _) in d.params.iter().enumerate() {
+                if open_fns.contains(&k.0) {
+                    w.add(FKey::Param(k.0, i), E::Top);
+                }
+            }
+            new = w.new;
+        }
+        for t in &open_types {
+            for k in 0..64 {
+                if new.contains_key(&FKey::Field(*t, k)) {
+                    new.insert(FKey::Field(*t, k), E::Top);
+                }
+            }
+        }
+        // a fact still growing after a few rounds: unknown
+        if round >= 4 {
+            for (k, v) in new.iter_mut() {
+                if facts.get(k) != Some(v) {
+                    *v = E::Top;
+                }
+            }
+        }
+        if new == facts {
+            settled = true;
+            break;
+        }
+        facts = new;
+    }
+    if !settled {
+        return Elems::default();
+    }
+    Elems { facts }
+}
