@@ -36,6 +36,14 @@ fn small(xs: [i64]) -> i64 { xs[0] % 7 + xs[1] div 7 }
 
 fn signed(ys: [i64]) -> i64 { ys[0] % 7 + ys[1] div 7 }
 
+// a record whose list's length is known (its own type id): its literal's
+// zeros count as much as the ones `with` writes later
+type Flags = { on: [i64], n: i64 }
+
+fn mark(f: Flags, i: i64) -> Flags { { f with on: put(f.on, i, 1) } }
+
+fn halves(f: Flags) -> [i64] { ⍳ f.n ¨ (i => (f.on[i] - 1) div 2 + (f.on[i] - 1) % 3) }
+
 fn main() {
     let start = M { a: ⍳ 200 ¨ (k => k * k % p()), step: 0 }
     let m = start ▷ evolve(30, mix)
@@ -56,6 +64,9 @@ fn main() {
 
     print(small(⍳ 20 ¨ (i => i * 5)))
     print(signed(⍳ 20 ¨ (i => 0 - i * 5 - 3)))
+
+    let f = Flags { on: ⍳ 4 ¨ (_ => 0), n: 4 }
+    print(halves(mark(mark(f, 1), 3)))
 
     let mut buf = [1 2 3]
     buf[1] = -9

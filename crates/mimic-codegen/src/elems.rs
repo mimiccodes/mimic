@@ -13,7 +13,7 @@
 //! (anything may call it), one exported to C, a mutable variable, a
 //! pattern's binding, a record type a decoder makes (`json::decode[T]`).
 
-use mimic_check::types::{El, Key, Spec, Ty, id};
+use mimic_check::types::{El, Key, Spec, Ty, id, obj_tid};
 use mimic_check::{FnId, FnKind, Program, Resolved};
 use mimic_syntax::ast::{BinOp, Block, Expr, ExprKind, InterpPart, Stmt, Type, UnOp};
 use mimic_syntax::glyphs::Prim;
@@ -267,9 +267,11 @@ impl Walk<'_> {
                 env.push((params[0].clone(), Bind::Num(pr)));
                 self.num(body, &env, depth)
             }
+            // (a record with its lists' lengths known has an id of its own:
+            // its declared type's facts)
             ExprKind::Field { base, name } => match self.ty(base) {
-                Ty::Obj(t) if !self.open_types.contains(&t) => match self.p.types.get(t as usize).and_then(|d| d.field_index(name)) {
-                    Some(k) => self.fact(FKey::Field(t, k)),
+                Ty::Obj(t) if !self.open_types.contains(&(obj_tid(t) as u32)) => match self.p.types.get(obj_tid(t)).and_then(|d| d.field_index(name)) {
+                    Some(k) => self.fact(FKey::Field(obj_tid(t) as u32, k)),
                     None => E::Top,
                 },
                 _ => E::Top,
@@ -386,13 +388,35 @@ impl Walk<'_> {
                 for (_, v, _) in fields {
                     self.visit(v, env);
                 }
-                if let Ty::Obj(t) = self.ty(e)
-                    && self.p.types.get(t as usize).is_some_and(|d| d.is_record())
-                {
-                    for (name, v, _) in fields {
-                        if let Some(k) = self.p.types.get(t as usize).and_then(|d| d.field_index(name)) {
-                            let r = if int_list(self.ty(v)) { self.list(v, env, DEPTH) } else { E::Top };
-                            self.add(FKey::Field(t, k), r);
+                // the record's declared type: of its id (a record with its
+                // lists' lengths known has one of its own), else a literal's
+                // name. Not known (a `with` on a value of unknown type): the
+                // field unknown in every record type that has one so named
+                let tid = match (self.ty(e), &e.kind) {
+                    (Ty::Obj(t), _) => Some(obj_tid(t) as u32),
+                    (_, ExprKind::Record { path, .. }) => match self.p.resolve(self.module, path) {
+                        Ok(Resolved::Type(t)) => Some(t as u32),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match tid {
+                    Some(t) if self.p.types.get(t as usize).is_some_and(|d| d.is_record()) => {
+                        for (name, v, _) in fields {
+                            if let Some(k) = self.p.types[t as usize].field_index(name) {
+                                let r = if int_list(self.ty(v)) { self.list(v, env, DEPTH) } else { E::Top };
+                                self.add(FKey::Field(t, k), r);
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        for (name, _, _) in fields {
+                            for (t, d) in self.p.types.iter().enumerate() {
+                                if let Some(k) = d.field_index(name) {
+                                    self.add(FKey::Field(t as u32, k), E::Top);
+                                }
+                            }
                         }
                     }
                 }

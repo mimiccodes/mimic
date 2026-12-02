@@ -377,8 +377,9 @@ impl<'ctx> Cg<'ctx, '_> {
             ExprKind::Path(p) if p.len() == 1 => self.lookup(&p[0]).filter(|l| !l.mutable).and_then(|l| self.elem_slots.get(&l.slot).copied()),
             ExprKind::Field { base: b, name } => match self.ty_of(b) {
                 crate::Ty::Obj(t) => {
-                    let k = self.p.types.get(t as usize)?.field_index(name)?;
-                    self.elems.get(crate::elems::FKey::Field(t, k))
+                    let t = mimic_check::types::obj_tid(t);
+                    let k = self.p.types.get(t)?.field_index(name)?;
+                    self.elems.get(crate::elems::FKey::Field(t as u32, k))
                 }
                 _ => None,
             },

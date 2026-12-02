@@ -170,7 +170,7 @@ impl<'ctx> Cg<'ctx, '_> {
         use crate::elems::FKey;
         match op {
             Op::Param(n) | Op::Take(n) => self.elems.get(FKey::Param(self.cur_fid?, *n as usize)),
-            Op::Field { tid, k, .. } => self.elems.get(FKey::Field(*tid as u32, *k as usize)),
+            Op::Field { tid, k, .. } => self.elems.get(FKey::Field(mimic_check::types::obj_tid(*tid as u32) as u32, *k as usize)),
             Op::Call { callee, .. } => self.elems.get(FKey::Ret(*callee)),
             _ => None,
         }
