@@ -13,8 +13,8 @@ fn run(b: [i64], p: i64, more: fn(i64) -> bool) -> i64 {
 }
 
 // handed on to itself
-fn count_if(xs: [i64], i: i64, test: fn(i64) -> bool, acc: i64) -> i64 {
-    if i == ≢ xs { acc } else { count_if(xs, i + 1, test, if test(xs[i]) { acc + 1 } else { acc }) }
+fn count_if(xs: [i64], i: i64, pick: fn(i64) -> bool, acc: i64) -> i64 {
+    if i == ≢ xs { acc } else { count_if(xs, i + 1, pick, if pick(xs[i]) { acc + 1 } else { acc }) }
 }
 
 // two function parameters
