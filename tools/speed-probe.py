@@ -79,7 +79,10 @@ def main():
             src = d / "empty" if name == "empty" else ROOT / "bench" / name
             mexe, cpu = mimic_build(a.mimic, src / "main.mim", d)
             cexe = d / (name + "_c" + EXE)
-            sh([a.mimic, "cc", "-O3", "-march=native", str(src / "main.c"), "-o", str(cexe)])
+            # (libm named for the C programs using it, `fft`'s sin and cos:
+            # glibc keeps it apart from libc)
+            libm = [] if os.name == "nt" else ["-lm"]
+            sh([a.mimic, "cc", "-O3", "-march=native", str(src / "main.c"), "-o", str(cexe)] + libm)
             c = best(cexe, {})
             t = {k: best(mexe, {"MIMIC_THREADS": str(k)}) for k in sorted({1, 2, nproc})}
             rows.append((name, cpu, c, t, vector_counts(mexe)))
