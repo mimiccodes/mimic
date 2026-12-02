@@ -1,0 +1,12 @@
+// expect-panic: bytes::from: 256 at index 7 is not a byte (0 … 255)
+module main
+
+// bytes::from of flattened lists checks every number, its index counted
+// over the whole
+
+fn piece(k: i64) -> [i64] { ⍳ 4 ¨ (j => k * 100 + j * 52) }
+
+fn main() {
+    let bs = bytes::from(flatten(⍳ 3 ¨ (k => piece(k))))
+    print(≢ bs)
+}
