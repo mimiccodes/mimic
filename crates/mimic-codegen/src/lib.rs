@@ -386,6 +386,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         hdr_pre: HashMap::new(),
         hdr_use: None,
         rt_skip: false,
+        pending_split: None,
+        split: None,
+        split_ij: None,
         iota_param: None,
         rt_caps: Vec::new(),
         defs: std::collections::HashMap::new(),
@@ -849,6 +852,14 @@ struct Cg<'ctx, 'p> {
     hdr_use: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
     /// the next lambda's loop has a few steps: no runtime ranges in it
     rt_skip: bool,
+    /// `⍳ m ¨ (p => … p div w … p % w …)`, `w` a capture: `w`, for the
+    /// lambda compiled next, which then takes `p div w` and `p % w` as two
+    /// more arguments (its kernel runs rows and columns as two loops)
+    pending_split: Option<String>,
+    /// in such a lambda: the slots of `p` and `w`, and the two arguments
+    split: Option<(PointerValue<'ctx>, PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)>,
+    /// in such a kernel's row loop: the row and the column of the element
+    split_ij: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
     /// in a kernel's lambda: its index and the `n` of its `⍳`, and its
     /// captures (the same at every step), for runtime ranges (range.rs)
     iota_param: Option<(PointerValue<'ctx>, Expr)>,
@@ -3946,8 +3957,14 @@ impl<'ctx> Cg<'ctx, '_> {
         let rt = if rt == Ty::Never { Ty::Dyn } else { rt };
         let mut all: Vec<Ty> = pts.clone();
         all.extend(caps.iter().map(|(_, t)| *t));
+        // (row and column as two more arguments: see `pending_split`)
+        let split_w = self.pending_split.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64)).and_then(|w| caps.iter().position(|(n, _)| *n == w));
+        let mut sig = all.clone();
+        if split_w.is_some() {
+            sig.extend([Ty::I64, Ty::I64]);
+        }
         self.lambdas += 1;
-        let f = self.module.add_function(&format!("_mimic_each_{}", self.lambdas), self.fn_type(&all, rt), Some(Linkage::Internal));
+        let f = self.module.add_function(&format!("_mimic_each_{}", self.lambdas), self.fn_type(&sig, rt), Some(Linkage::Internal));
         let names: Vec<String> = params.iter().cloned().chain(caps.iter().map(|(n, _)| n.clone())).collect();
         // a captured number keeps its range; `⍳ (≢ xs) ¨ (c => …)`: `c` is
         // below `≢ xs` (the facts of the enclosing function set aside)
@@ -3958,6 +3975,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let rt_skip = std::mem::take(&mut self.rt_skip);
         let facts = (std::mem::take(&mut self.below), std::mem::take(&mut self.ge), std::mem::take(&mut self.kinded));
         let rt_facts = (self.iota_param.take(), std::mem::take(&mut self.rt_caps), std::mem::take(&mut self.hdr_pre));
+        let outer_split = self.split.take();
         let r = self.in_new_fn(f, |cg| {
             cg.cur_ret = rt;
             cg.ret_what = "lambda result".into();
@@ -4020,6 +4038,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 cg.rt_caps = locals[params.len()..].iter().map(|l| l.slot).collect();
                 cg.iota_param = iota.map(|n| (locals[0].slot, n));
             }
+            if let Some(k) = split_w {
+                let n = all.len() as u32;
+                let (si, sj) = (f.get_nth_param(n).unwrap().into_int_value(), f.get_nth_param(n + 1).unwrap().into_int_value());
+                cg.split = Some((locals[0].slot, locals[params.len() + k].slot, si, sj));
+            }
             cg.scopes = vec![locals];
             let v = cg.expr(body)?;
             if !cg.terminated() {
@@ -4027,6 +4050,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             Ok(())
         });
+        self.split = outer_split;
         (self.below, self.ge, self.kinded) = facts;
         (self.iota_param, self.rt_caps, self.hdr_pre) = rt_facts;
         r?;
@@ -7738,6 +7762,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 let phi = self.b.build_phi(self.ptr, "logic").s()?;
                 phi.add_incoming(&[(&self.basic(sv), short_end), (&self.basic(r), more_end)]);
                 self.as_ty(V::P(phi.as_basic_value().into_pointer_value(), true), ty, "operator result")
+            }
+            // `p div w`, `p % w` where the kernel gives the row and column
+            ExprKind::Binary { op: op @ (BinOp::IntDiv | BinOp::Mod), lhs, rhs }
+                if let Some((ps, ws, si, sj)) = self.split
+                    && self.fixed_slot(lhs) == Some(ps)
+                    && self.fixed_slot(rhs) == Some(ws) =>
+            {
+                Ok(V::I(if *op == BinOp::IntDiv { si } else { sj }))
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let a = self.expr(lhs)?;

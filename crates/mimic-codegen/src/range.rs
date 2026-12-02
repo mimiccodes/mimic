@@ -308,7 +308,7 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// The slot of the variable (not `mut`) that `e` names.
-    fn fixed_slot(&self, e: &Expr) -> Option<PointerValue<'ctx>> {
+    pub(crate) fn fixed_slot(&self, e: &Expr) -> Option<PointerValue<'ctx>> {
         let ExprKind::Path(p) = &e.kind else { return None };
         if p.len() != 1 {
             return None;
