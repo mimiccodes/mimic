@@ -1352,6 +1352,27 @@ impl Lower<'_> {
             && matches!(self.ty(e), Some(Ty::List(T::Arr(El::I64 | El::F64, 0))))
     }
 
+    /// `bytes::from(xs)` (the standard library's), `xs` a list of i64
+    /// computed element by element.
+    fn bytes_from(&self, e: &Expr) -> bool {
+        let ExprKind::Call { callee, args } = &e.kind else { return false };
+        let ExprKind::Path(path) = &callee.kind else { return false };
+        if args.len() != 1 || path.len() == 1 && self.env.iter().any(|(n, ..)| *n == path[0]) {
+            return false;
+        }
+        let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return false };
+        let FnKind::Extern { decl, .. } = &self.p.fns[f].kind else { return false };
+        let m = &self.p.mods[self.p.fns[f].module];
+        use mimic_check::types::{El, Ty as T};
+        decl.intrinsic
+            && decl.name == "from"
+            && m.name == "bytes"
+            && m.package == "std"
+            && matches!(self.ty(e), Some(Ty::List(T::Arr(El::U8, 0))))
+            && matches!(self.ty(&args[0]), Some(Ty::List(T::Arr(El::I64, 0))))
+            && matches!(&args[0].kind, ExprKind::Prim { prim: Prim::Iota | Prim::Each, .. } | ExprKind::Binary { .. } | ExprKind::Unary { .. })
+    }
+
     fn prelude_change<'e>(&self, e: &'e Expr) -> Option<(&'static str, &'e [Expr])> {
         let ExprKind::Call { callee, args } = &e.kind else { return None };
         let ExprKind::Path(path) = &callee.kind else { return None };
@@ -1808,6 +1829,17 @@ impl Lower<'_> {
             // path appends each list as it is made (its flatten_iota_map),
             // where the map's list of lists was made here and flattened
             ExprKind::Call { .. } if self.flatten_of_iota_map(e) => self.embed(r, e),
+            // `bytes::from(⍳ 64 ¨ (j => …))`: the map's loop writes the
+            // bytes, each checked (0 … 255), no list of i64 in between; the
+            // computation's values stay the IR's (embedded, the old path
+            // made the map's function boxed: chacha20's blocks 6× slower)
+            ExprKind::Call { args, .. } if self.bytes_from(e) => {
+                let t = self.tree(r, &args[0])?;
+                if matches!(t, Tree::Leaf(..)) {
+                    return None;
+                }
+                Some(self.emit(r, ty, Op::Map(t), e.span))
+            }
             ExprKind::Call { .. } => self.call(r, e, ty),
             ExprKind::If { cond, then, els } => {
                 if self.ty(cond)? != Ty::Bool {
