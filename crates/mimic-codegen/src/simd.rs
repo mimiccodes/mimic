@@ -283,10 +283,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 if args.len() != sp.params.len() {
                     return false;
                 }
-                // a loop over whole numbers only: one by one (`collatz`'s
-                // steps, 2.2× slower in lanes: each runs as long as its
-                // longest lane, and a vector of i64 holds 2 of them on ARM)
-                if sp.params.iter().all(|t| matches!(t, Ty::I64 | Ty::I32 | Ty::Bool)) {
+                // a loop over whole numbers only, on ARM: one by one
+                // (`collatz`'s steps, 2.2× slower in lanes: each runs as
+                // long as its longest lane, and a vector of i64 holds 2 of
+                // them; x86's wider vectors keep it faster in lanes, +75%
+                // one by one on Linux)
+                if self.arm64() && sp.params.iter().all(|t| matches!(t, Ty::I64 | Ty::I32 | Ty::Bool)) {
                     return false;
                 }
                 for (i, (a, t)) in args.iter().zip(&sp.params).enumerate() {
