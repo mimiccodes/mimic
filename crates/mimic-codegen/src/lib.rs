@@ -2143,6 +2143,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_check_record" => void.fn_type(&[p, p, p], false),
             "mim_vec_len" => self.ctx.i64_type().fn_type(&[p, i32t], false),
             "mim_route" => self.ctx.i64_type().fn_type(&[p, i64t, p, p, p], false),
+            "mim_std_bytes_from_lists" => ptr.fn_type(&[p], false),
             other => panic!("unknown runtime function {other}"),
         };
         let f = self.module.add_function(name, ty, Some(Linkage::External));
@@ -7211,6 +7212,32 @@ impl<'ctx> Cg<'ctx, '_> {
                     && self.is_fae(&args[0])
                 {
                     return self.fused_bytes(&args[0]);
+                }
+                // bytes::from(flatten(xs ¨ (x => …))), the function giving
+                // lists of i64: each list written as bytes in turn, where
+                // the lists were joined into one list of i64 first
+                // (chacha20's 64 MB, for 8 MB of bytes)
+                if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
+                    && decl.intrinsic
+                    && decl.name == "from"
+                    && self.p.mods[self.p.fns[fid].module].name == "bytes"
+                    && args.len() == 1
+                    && self.ty_of(&args[0]) == Ty::Arr(El::I64, 0)
+                    && let ExprKind::Call { callee: fc, args: fargs } = &args[0].kind
+                    && fargs.len() == 1
+                    && matches!(&fargs[0].kind, ExprKind::Prim { prim: Prim::Each, .. })
+                    && let ExprKind::Path(fp) = &fc.kind
+                    && let Some(Resolved::Fn(ff)) = self.p.lookup(self.cur_mod, fp)
+                    && let FnKind::User(_) = &self.p.fns[ff].kind
+                    && self.p.fns[ff].name == "flatten"
+                    && self.p.mods[self.p.fns[ff].module].name == "prelude"
+                    && self.p.mods[self.p.fns[ff].module].package == "std"
+                {
+                    let xs = self.expr(&fargs[0])?;
+                    let b = self.boxed(xs)?;
+                    let r = self.call_rt_ptr("mim_std_bytes_from_lists", &[self.basic(b).into()])?;
+                    self.drop_tmp(b)?;
+                    return self.as_ty(r, ty, "result of `bytes::from`");
                 }
                 let mut vals = Vec::new();
                 for a in args {
