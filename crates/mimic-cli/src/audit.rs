@@ -83,6 +83,16 @@ pub fn run(p: &Program) -> Vec<Finding> {
             }
         }
     }
+    // a function copied for a function argument (`run·spec3`, desugar's
+    // specialise_fn_args): the original is used where its copies are
+    for f in &p.fns {
+        if let Some((base, rest)) = f.name.split_once('·')
+            && rest.starts_with("spec")
+            && let Some(&g) = p.mods[f.module].fns.get(base)
+        {
+            used.insert(g);
+        }
+    }
     // Q09: where code falls back to dynamic types (each specialisation of
     // the program's own functions, each place once)
     {
