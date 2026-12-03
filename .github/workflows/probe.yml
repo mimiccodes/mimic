@@ -15,6 +15,9 @@ on:
       env:
         description: with a profile, also count each benchmark with these variables set (VAR=value ..., such as glibc's MALLOC_TRIM_THRESHOLD_)
         default: ''
+      base:
+        description: also build this commit or branch (such as dev) and time the benchmarks against it, one after the other on the same machine
+        default: ''
 
 permissions:
   contents: read
@@ -68,6 +71,15 @@ jobs:
       - name: Build
         run: cargo build --release
 
+      # the compiler to compare with: another commit, built beside this one
+      - name: Build the base
+        if: inputs.base != ''
+        run: |
+          git fetch -q --no-tags origin "${{ inputs.base }}"
+          git worktree add -q ../base FETCH_HEAD
+          if [ "$RUNNER_OS" != Windows ]; then ln -sfn "$HOME/.mimic/deps/llvm-$LLVM_VERSION" ../base/.llvm; fi
+          cd ../base && cargo build --release
+
       - name: Probe
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
@@ -77,7 +89,9 @@ jobs:
             echo "CPU: $(lscpu | sed -n 's/^Model name: *//p')"
             export PATH="$PWD/.llvm/bin:$PATH"
           fi
-          python tools/speed-probe.py ${{ inputs.benches }} | tee -a "$GITHUB_STEP_SUMMARY"
+          base=""
+          if [ -n "${{ inputs.base }}" ]; then base="--base ../base/target/release/mimic$([ "$RUNNER_OS" = Windows ] && echo .exe)"; fi
+          python tools/speed-probe.py ${{ inputs.benches }} $base | tee -a "$GITHUB_STEP_SUMMARY"
           target/release/mimic cc -O2 tools/probe-faults.c -o faults$([ "$RUNNER_OS" = Windows ] && echo .exe)
           ./faults | tee -a "$GITHUB_STEP_SUMMARY"
 
