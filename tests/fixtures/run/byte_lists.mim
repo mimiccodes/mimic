@@ -1,0 +1,41 @@
+module main
+
+// lists of bytes changed by put and push: a record's field in a loop,
+// a list on its own, and a list shared (changed on a copy)
+
+type S = { i: i64, f: [u8], out: [u8] }
+
+fn step(s: S) -> S {
+    { s with i: s.i + 1, f: put(s.f, s.i % 8, (s.i * 37) % 256), out: push(s.out, s.i % 251) }
+}
+
+fn mark(f: [u8], i: i64) -> [u8] {
+    put(f, i, 255)
+}
+
+fn grow(f: [u8], n: i64) -> [u8] {
+    if n == 0 { f } else { grow(push(f, n), n - 1) }
+}
+
+type E = { n: i64, out: [u8] }
+
+// a field's push of a number that is not a byte: the list becomes one of
+// i64, as everywhere
+fn emit(e: E, z: i64) -> E {
+    if z < 128 { { e with n: e.n + 1, out: push(e.out, z) } }
+    else { emit({ e with n: e.n + 1, out: push(e.out, z & 127 | 128) }, z >>> 7) }
+}
+
+fn main() {
+    let s = S { i: 0, f: ⍳ 8 ¨ (_ => 0) ▷ bytes::from, out: bytes::of_text("") } ▷ settle(step, s => s.i == 300)
+    print("{s.f} {≢ s.out} {+/ (s.out ¨ (b => b + 0))}")
+    let a = bytes::of_text("hello")
+    let b = mark(a, 0)
+    print("{a} {b}")
+    let g = grow(bytes::of_text("x"), 5)
+    print("{g} {≢ g}")
+    let e = emit(E { n: 0, out: bytes::of_text("") }, 300000)
+    print("{e.out} {e.n}")
+    let w = { e with out: push(e.out, 999) }
+    print("{w.out}")
+}

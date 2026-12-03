@@ -423,11 +423,14 @@ pub enum Op {
     /// v: put(s.v, i, x) }`): taken out of the record once it is held once,
     /// changed in place when held once themselves, stored back.
     With { base: Val, tid: usize, fields: Vec<(u32, Val)>, moved: bool, moves: Vec<bool>, changes: Vec<(u32, Vec<Change>)> },
-    /// `put(list, index, value)` on a list of i64 (owned): in place when
+    /// `put(list, index, value)` on a list of i64 or of bytes (owned; a
+    /// value not a byte stops the program on bytes): in place when
     /// `moved` (set by [`own`]: the list at its last use) and held once,
     /// else on a copy; an index out of range stops the program.
     Put { list: Val, index: Val, value: Val, moved: bool },
-    /// `push(list, value)` on a list of i64 (owned), as [`Op::Put`].
+    /// `push(list, value)` on a list of i64 or of bytes (owned), as
+    /// [`Op::Put`] (a value not a byte makes bytes a list of i64, as the
+    /// runtime's push does).
     Push { list: Val, value: Val, moved: bool },
     /// `concat(list, value)` on a list of i64 (owned) with another list
     /// of i64 (or a short list in registers, borrowed), as [`Op::Put`]:
@@ -1111,13 +1114,13 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 }
             }
             Op::Put { list, index, value, .. } => {
-                if ty(*list, types)? != i.ty || ty(*index, types)? != Ty::I64 || ty(*value, types)? != Ty::I64 || i.ty != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) {
-                    return Err(format!("{}: put {} is not of a list of i64", f.name, i.dst));
+                if ty(*list, types)? != i.ty || ty(*index, types)? != Ty::I64 || ty(*value, types)? != Ty::I64 || !int_list(i.ty) {
+                    return Err(format!("{}: put {} is not of a list of i64 or bytes", f.name, i.dst));
                 }
             }
             Op::Push { list, value, .. } => {
-                if ty(*list, types)? != i.ty || ty(*value, types)? != Ty::I64 || i.ty != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) {
-                    return Err(format!("{}: push {} is not of a list of i64", f.name, i.dst));
+                if ty(*list, types)? != i.ty || ty(*value, types)? != Ty::I64 || !int_list(i.ty) {
+                    return Err(format!("{}: push {} is not of a list of i64 or bytes", f.name, i.dst));
                 }
             }
             Op::Join(ps) => {
@@ -1263,6 +1266,11 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
     }
     scope.truncate(mark);
     Ok(())
+}
+
+/// A list `put` and `push` store numbers into: of i64, or of bytes.
+fn int_list(t: Ty) -> bool {
+    matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::U8, 0)))
 }
 
 #[cfg(test)]
