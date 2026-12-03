@@ -1,0 +1,61 @@
+module main
+
+// `match` on an Option or a Result compiled by the IR: the arms change a
+// record's lists in place, a `let … else` returning from inside an arm
+
+type Acc = { hits: [i64], misses: i64, total: i64 }
+
+fn at(xs: [i64], k: i64) -> Option[i64] {
+    if k >= 0 and k < ≢ xs { Some(xs[k]) } else { None }
+}
+
+fn checked(x: i64) -> Result[i64, str] {
+    if x % 4 == 0 { Err("four") } else { Ok(x * 3) }
+}
+
+fn add(a: Acc, xs: [i64], k: i64) -> Acc {
+    match at(xs, k) {
+        Some(v) => { a with hits: push(a.hits, v), total: a.total + v },
+        None => { a with misses: a.misses + 1 },
+    }
+}
+
+fn pair(a: Acc, xs: [i64], k: i64) -> Acc {
+    match at(xs, k) {
+        None => a,
+        Some(v) => {
+            let w = at(xs, k + 1) else { return { a with hits: push(a.hits, v) } }
+            { a with hits: push(push(a.hits, v), w), total: a.total + v * w }
+        }
+    }
+}
+
+fn tally(a: Acc, x: i64) -> Acc {
+    match checked(x) {
+        Ok(y) => { a with total: a.total + y, hits: put(a.hits, 0, y) },
+        Err(_) => { a with misses: a.misses + 1 },
+    }
+}
+
+fn adds(a: Acc, xs: [i64], k: i64) -> Acc {
+    if k == 7 { a } else { adds(add(a, xs, k - 1), xs, k + 1) }
+}
+
+fn pairs(a: Acc, xs: [i64], ks: [i64], j: i64) -> Acc {
+    if j == ≢ ks { a } else { pairs(pair(a, xs, ks[j]), xs, ks, j + 1) }
+}
+
+fn tallies(a: Acc, k: i64) -> Acc {
+    if k == 9 { a } else { tallies(tally(a, k), k + 1) }
+}
+
+fn main() {
+    let xs = [5 6 7 9]
+    let a0 = Acc { hits: ⍳ 0, misses: 0, total: 0 }
+    let a = adds(a0, xs, 0)
+    print((a.hits, a.misses, a.total))
+    let b = pairs(a0, xs, [0 3 2 9], 0)
+    print((b.hits, b.misses, b.total))
+    let c = tallies(Acc { hits: [0], misses: 0, total: 0 }, 0)
+    print((c.hits, c.misses, c.total))
+}
