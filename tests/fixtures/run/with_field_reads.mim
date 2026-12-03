@@ -1,0 +1,33 @@
+module main
+
+// `{ s with … }` whose new values call functions on the base's own fields:
+// ones that only read them (`starts_with`, a function of the program that
+// does not keep its argument) and one that changes its list (`grow`), whose
+// record must keep its own list
+
+type S = { i: i64, cur: str, n: i64, xs: [i64], seen: i64 }
+
+fn rest(s: str, sep: str) -> str {
+    match find(s, sep) {
+        Some(k) => slice(s, k + ≢ sep, ≢ s),
+        None => "",
+    }
+}
+
+fn grow(xs: [i64]) -> [i64] { push(xs, 7) }
+
+fn step(s: S, ls: [str]) -> S {
+    let next = if s.i + 1 < ≢ ls { ls[s.i + 1] } else { "" }
+    if starts_with(s.cur, "n: ") {
+        { s with i: s.i + 1, cur: next, n: s.n + ≢ rest(s.cur, ": ") }
+    } else {
+        { s with i: s.i + 1, cur: next, seen: s.seen + ≢ grow(s.xs) + (if s.cur == "x" { 1 } else { 0 }) }
+    }
+}
+
+fn main() {
+    let ls = ["n: abc" "x" "y" "n: de" "x"]
+    let s0 = S { i: 0, cur: ls[0], n: 0, xs: [1 2], seen: 0 }
+    let s = s0 ▷ settle(s => step(s, ls), s => s.i >= ≢ ls)
+    print((s.i, s.n, s.xs, s.seen))
+}
