@@ -1354,8 +1354,9 @@ impl Walk<'_, '_> {
     }
 
     /// `push(xs, x)` with the prelude's `push`, xs a list of i64 or f64 and
-    /// x a number of the same kind: that list, of any length. (Not a
-    /// number onto bytes: one that is not a byte makes a list of i64.)
+    /// x a number of the same kind, or xs a list of text and x text: that
+    /// list, of any length. (Not a number onto bytes: one that is not a
+    /// byte makes a list of i64.)
     fn push_of_numbers(&self, f: FnId, argt: &[Ty]) -> Option<Ty> {
         let p = self.inf.p;
         let m = &p.mods[p.fns[f].module];
@@ -1365,6 +1366,7 @@ impl Walk<'_, '_> {
         match (argt[0], argt[1]) {
             (Ty::Arr(El::I64, _), Ty::I64) => Some(Ty::Arr(El::I64, 0)),
             (Ty::Arr(El::F64, _), Ty::F64) => Some(Ty::Arr(El::F64, 0)),
+            (Ty::Arr(El::Str, 0), Ty::Arr(El::Char, 0)) => Some(Ty::Arr(El::Str, 0)),
             // the number not known yet (a call whose result a later pass
             // finds): not known yet either, rather than a list of anything,
             // which would settle a loop's state as dynamic for good
