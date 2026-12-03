@@ -423,6 +423,12 @@ pub enum Op {
     /// v: put(s.v, i, x) }`): taken out of the record once it is held once,
     /// changed in place when held once themselves, stored back.
     With { base: Val, tid: usize, fields: Vec<(u32, Val)>, moved: bool, moves: Vec<bool>, changes: Vec<(u32, Vec<Change>)> },
+    /// Whether an `Option` or `Result` on the heap (borrowed) is `Some`
+    /// or `Ok` (`let x = v else { … }`).
+    IsOk(Val),
+    /// The value an `Option` or `Result` on the heap (borrowed) that is
+    /// `Some` or `Ok` holds: a value of its own (owned when on the heap).
+    Payload(Val),
     /// `put(list, index, value)` on a list of i64 (owned): in place when
     /// `moved` (set by [`own`]: the list at its last use) and held once,
     /// else on a copy; an index out of range stops the program.
@@ -615,7 +621,7 @@ impl Op {
             Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Param(_) | Op::Take(_) => vec![],
             Op::Bin(_, a, b) | Op::Index(a, b, _) | Op::Set(a, _, b) | Op::GetAt(a, b) => vec![*a, *b],
             Op::SetAt(a, b, c) => vec![*a, *b, *c],
-            Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } => vec![*a],
+            Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::IsOk(a) | Op::Payload(a) => vec![*a],
             Op::Record { fields, .. } => fields.clone(),
             Op::With { base, fields, changes, .. } => std::iter::once(*base).chain(fields.iter().map(|f| f.1)).chain(changes.iter().flat_map(|(_, cs)| cs.iter().flat_map(|c| c.vals()))).collect(),
             Op::Put { list, index, value, .. } => vec![*list, *index, *value],
@@ -815,7 +821,7 @@ pub fn tail_loops_ok(f: &Function, reg: &mut dyn FnMut(usize) -> bool) -> bool {
 /// record): a call's, an `if`'s (both branches then yield owned values), a
 /// record made or changed, a parameter taken over, …
 pub fn owns(i: &Inst) -> bool {
-    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Embed { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Loop { .. } | Op::Part(..) | Op::Share(_))
+    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Embed { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Loop { .. } | Op::Part(..) | Op::Share(_) | Op::Payload(_))
 }
 
 // ---- printing ---------------------------------------------------------------
@@ -841,6 +847,12 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             }
             Op::Float(x) => {
                 let _ = writeln!(out, "{x:?}: f64");
+            }
+            Op::IsOk(v) => {
+                let _ = writeln!(out, "is_ok {v}: bool");
+            }
+            Op::Payload(v) => {
+                let _ = writeln!(out, "payload {v}: {}", i.ty.name());
             }
             Op::Bool(b) => {
                 let _ = writeln!(out, "{b}");
@@ -1050,6 +1062,11 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
             }
             Op::Un(_, a) => {
                 ty(*a, types)?;
+            }
+            Op::IsOk(v) | Op::Payload(v) => {
+                if !matches!(ty(*v, types)?, Ty::Rec(mimic_check::types::Ty::Obj(_))) || (matches!(i.op, Op::IsOk(_)) && i.ty != Ty::Bool) {
+                    return Err(format!("{}: {} of {v}, not an Option or Result on the heap", f.name, i.dst));
+                }
             }
             Op::Make(args) => {
                 for a in args {

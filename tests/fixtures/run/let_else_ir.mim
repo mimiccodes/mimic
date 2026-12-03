@@ -1,0 +1,75 @@
+module main
+
+// `let … else` in a function's own body: the rest of the body runs with
+// the value, the `else` block (which returns) otherwise
+
+fn num(s: str) -> i64 {
+    let n = parse_int(s) else { return 0 }
+    n * 2
+}
+
+fn after(s: str, sep: str) -> str {
+    let at = find(s, sep) else { return "" }
+    slice(s, at + ≢ sep, ≢ s)
+}
+
+// two in a row, statements in an `else`
+fn pair(a: str, b: str) -> i64 {
+    let x = parse_int(a) else {
+        let fallback = ≢ a
+        return fallback * 100
+    }
+    let y = parse_int(b) else { return x }
+    x * 1000 + y
+}
+
+fn halves(xs: [i64]) -> Option[[i64]] {
+    if ≢ xs % 2 == 0 { Some(xs ↑ (≢ xs div 2)) } else { None }
+}
+
+// a list as the value
+fn first_half_sum(xs: [i64]) -> i64 {
+    let h = halves(xs) else { return ¯1 }
+    +/ h
+}
+
+fn checked(n: i64) -> Result[i64, str] {
+    if n < 0 { Err("negative") } else { Ok(n * n) }
+}
+
+fn square_or(n: i64, d: i64) -> i64 {
+    let s = checked(n) else { return d }
+    s + 1
+}
+
+// work after it: a list changed, the parameter given back otherwise
+fn bump(xs: [i64], s: str) -> [i64] {
+    let i = parse_int(s) else { return xs }
+    put(xs, i, xs[i] + 1)
+}
+
+fn count_to(s: str) -> i64 {
+    let n = parse_int(s) else { return ¯1 }
+    let (k, t) = (0, 0) ▷ settle(st => (st.0 + 1, st.1 + st.0 * st.0), st => st.0 == n)
+    t + k
+}
+
+// a function giving nothing: `return` alone
+fn show(s: str) {
+    let n = parse_int(s) else { return }
+    print("got {⍳ n ¨ (i => i * i) ▷ +/}")
+}
+
+fn main() {
+    print("{num("21")} {num("x")}")
+    print("[{after("key=value", "=")}] [{after("novalue", "=")}]")
+    print("{pair("12", "34")} {pair("12", "zz")} {pair("abc", "1")}")
+    print("{first_half_sum([1 2 3 4 5 6])} {first_half_sum([1 2 3])}")
+    print("{square_or(7, 0)} {square_or(¯3, 99)}")
+    print(+/ (⍳ 1000 ¨ (i => num("{i}"))))
+    let xs = [1 2 3]
+    print("{bump(xs, "1")} {bump(xs, "q")} {xs}")
+    print("{count_to("10")} {count_to("ten")}")
+    show("5")
+    show("five")
+}
