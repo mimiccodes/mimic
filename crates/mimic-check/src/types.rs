@@ -1272,6 +1272,9 @@ impl Walk<'_, '_> {
                         {
                             return *a;
                         }
+                        // a number into a list of bytes: still bytes (one
+                        // outside 0 … 255 stops the program where it is stored)
+                        ("put", [a @ Ty::Arr(El::U8, _), Ty::I64 | Ty::Bool, Ty::I64]) => return *a,
                         ("sort", [a @ Ty::Arr(El::I64 | El::F64, _)]) => return *a,
                         // a typed map: its keys, its values, itself back
                         ("keys", [Ty::Map(id)]) => return list_of(map_kv(*id).0),
@@ -1351,7 +1354,8 @@ impl Walk<'_, '_> {
     }
 
     /// `push(xs, x)` with the prelude's `push`, xs a list of i64 or f64 and
-    /// x a number of the same kind: that list, of any length.
+    /// x a number of the same kind: that list, of any length. (Not a
+    /// number onto bytes: one that is not a byte makes a list of i64.)
     fn push_of_numbers(&self, f: FnId, argt: &[Ty]) -> Option<Ty> {
         let p = self.inf.p;
         let m = &p.mods[p.fns[f].module];

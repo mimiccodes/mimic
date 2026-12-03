@@ -1111,13 +1111,13 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 }
             }
             Op::Put { list, index, value, .. } => {
-                if ty(*list, types)? != i.ty || ty(*index, types)? != Ty::I64 || ty(*value, types)? != Ty::I64 || i.ty != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) {
-                    return Err(format!("{}: put {} is not of a list of i64", f.name, i.dst));
+                if ty(*list, types)? != i.ty || ty(*index, types)? != Ty::I64 || ty(*value, types)? != Ty::I64 || !int_list(i.ty) {
+                    return Err(format!("{}: put {} is not of a list of i64 or bytes", f.name, i.dst));
                 }
             }
             Op::Push { list, value, .. } => {
-                if ty(*list, types)? != i.ty || ty(*value, types)? != Ty::I64 || i.ty != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) {
-                    return Err(format!("{}: push {} is not of a list of i64", f.name, i.dst));
+                if ty(*list, types)? != i.ty || ty(*value, types)? != Ty::I64 || !int_list(i.ty) {
+                    return Err(format!("{}: push {} is not of a list of i64 or bytes", f.name, i.dst));
                 }
             }
             Op::Join(ps) => {
@@ -1317,4 +1317,9 @@ mod tests {
         let f = func(vec![inst(0, Ty::I64, Op::Param(0)), inst(1, Ty::I64, Op::If { cond: Val(0), then, els })], 1, 2);
         assert!(verify(&f).unwrap_err().contains("truth value"));
     }
+}
+
+/// A list `put` and `push` store numbers into: of i64, or of bytes.
+fn int_list(t: Ty) -> bool {
+    matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::U8, 0)))
 }
