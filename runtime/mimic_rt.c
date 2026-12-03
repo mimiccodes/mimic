@@ -3945,6 +3945,7 @@ mim_val *mim_each_fn(mim_val *xs, mim_val *f) {
  * that is not a byte, in order, stops the program as bytes::from does,
  * its index counted over the whole. */
 mim_val *mim_std_bytes_from_lists(mim_val *xss);
+mim_val *mim_shrink_own(mim_val *xs, int64_t k, int32_t drop);
 
 typedef struct {
     mim_val *xs, *f;
@@ -3959,8 +3960,10 @@ static void bytes_each_range(void *vc, int64_t lo, int64_t hi) {
     bytes_each_ctx *c = (bytes_each_ctx *)vc;
     lo += c->base;
     hi += c->base;
+    /* written straight into the range's own list of bytes (room for 64 a
+     * list to start with, doubled when that is not enough) */
     int64_t cap = 64 * (hi - lo) + 64, len = 0;
-    uint8_t *out = (uint8_t *)malloc((size_t)cap);
+    mim_val *r = alloc(MIM_U8, 1, cap);
     int64_t bad = -1, badv = 0;
     for (int64_t i = lo; i < hi && bad < 0; i++) {
         mim_val *e = scalar_at(c->xs, i);
@@ -3970,29 +3973,42 @@ static void bytes_each_range(void *vc, int64_t lo, int64_t hi) {
         int64_t n = x->len;
         if (len + n > cap) {
             while (len + n > cap) cap *= 2;
-            out = (uint8_t *)realloc(out, (size_t)cap);
+            mim_val *g = alloc(MIM_U8, 1, cap);
+            if (len) memcpy(g->data, r->data, (size_t)len);
+            mim_release(r);
+            r = g;
         }
+        uint8_t *out = (uint8_t *)r->data + len;
         if (x->dtype == MIM_U8) {
-            if (n) memcpy(out + len, x->data, (size_t)n);
+            if (n) memcpy(out, x->data, (size_t)n);
             len += n;
         } else {
-            for (int64_t k = 0; k < n; k++) {
-                int64_t v = geti(x, k);
-                if (v < 0 || v > 255) {
-                    bad = len + k;
-                    badv = v;
-                    break;
+            uint64_t any = 0;
+            if (x->dtype == MIM_I64) {
+                const int64_t *d = (const int64_t *)x->data;
+                for (int64_t k = 0; k < n; k++) {
+                    any |= (uint64_t)d[k];
+                    out[k] = (uint8_t)d[k];
                 }
-                out[len + k] = (uint8_t)v;
             }
-            if (bad < 0) len += n;
+            if (x->dtype == MIM_I64 && !(any >> 8)) {
+                len += n;
+            } else {
+                for (int64_t k = 0; k < n; k++) {
+                    int64_t v = geti(x, k);
+                    if (v < 0 || v > 255) {
+                        bad = len + k;
+                        badv = v;
+                        break;
+                    }
+                    out[k] = (uint8_t)v;
+                }
+                if (bad < 0) len += n;
+            }
         }
         mim_release(x);
     }
-    mim_val *r = alloc(MIM_U8, 1, len);
-    if (len) memcpy(r->data, out, (size_t)len);
-    free(out);
-    c->buf[lo] = r;
+    c->buf[lo] = mim_shrink_own(r, len, 0); /* (in place within its size class) */
     c->end[lo] = hi;
     c->bad[lo] = bad;
     c->badv[lo] = badv;
@@ -4034,8 +4050,9 @@ mim_val *mim_std_bytes_from_each(mim_val *xs, mim_val *f) {
     } else {
         bytes_each_range(&c, 0, n);
     }
-    int64_t total = 0;
+    int64_t total = 0, ranges = 0;
     for (int64_t i = 0; i < n; i = end[i]) {
+        ranges++;
         if (c.bad[i] >= 0) {
             int64_t at = total + c.bad[i], v = c.badv[i];
             for (int64_t j = 0; j < n; j = end[j]) mim_release(buf[j]);
@@ -4046,6 +4063,12 @@ mim_val *mim_std_bytes_from_each(mim_val *xs, mim_val *f) {
             mim_panic(msg);
         }
         total += buf[i]->len;
+    }
+    if (ranges == 1) { /* one range (one core): its list is the result */
+        mim_val *r = buf[0];
+        free(buf);
+        free(end);
+        return r;
     }
     mim_val *r = alloc(MIM_U8, 1, total);
     int64_t at = 0;
