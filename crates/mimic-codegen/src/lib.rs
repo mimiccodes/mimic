@@ -2188,6 +2188,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_vec_len" => self.ctx.i64_type().fn_type(&[p, i32t], false),
             "mim_route" => self.ctx.i64_type().fn_type(&[p, i64t, p, p, p], false),
             "mim_std_bytes_from_lists" => ptr.fn_type(&[p], false),
+            "mim_std_bytes_from_each" => ptr.fn_type(&[p, p], false),
             other => panic!("unknown runtime function {other}"),
         };
         let f = self.module.add_function(name, ty, Some(Linkage::External));
@@ -7311,6 +7312,24 @@ impl<'ctx> Cg<'ctx, '_> {
                     && self.p.mods[self.p.fns[ff].module].name == "prelude"
                     && self.p.mods[self.p.fns[ff].module].package == "std"
                 {
+                    // the map's function a value (a lambda capturing, as
+                    // `b => block(key, nonce, 1 + b)`): each range of the
+                    // map writes its lists as bytes and releases them as it
+                    // goes, where every list was kept until the last
+                    if let ExprKind::Prim { args: each, .. } = &fargs[0].kind
+                        && each.len() == 2
+                        && matches!(&each[1].kind, ExprKind::Lambda { params, body } if !self.captures(params, body).is_empty())
+                        && self.purity.operand_is_pure(self.p, self.cur_mod, self.cur_fid, &each[1])
+                    {
+                        let a = self.expr(&each[0])?;
+                        let a = self.boxed(a)?;
+                        let f = self.closure_value(&each[1])?;
+                        let f = self.boxed(f)?;
+                        let r = self.call_rt_ptr("mim_std_bytes_from_each", &[self.basic(a).into(), self.basic(f).into()])?;
+                        self.drop_tmp(f)?;
+                        self.drop_tmp(a)?;
+                        return self.as_ty(r, ty, "result of `bytes::from`");
+                    }
                     let xs = self.expr(&fargs[0])?;
                     let b = self.boxed(xs)?;
                     let r = self.call_rt_ptr("mim_std_bytes_from_lists", &[self.basic(b).into()])?;

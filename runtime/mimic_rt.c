@@ -3937,6 +3937,129 @@ mim_val *mim_each_fn(mim_val *xs, mim_val *f) {
     return r;
 }
 
+/* bytes::from(flatten(xs ¨ f)), f giving lists of integers: each range of
+ * elements writes its lists' numbers as bytes into a buffer of its own,
+ * releasing each list as soon as it is written, where the lists were all
+ * kept until the last was made (chacha20: 131,072 lists of 64 i64, 70 MB,
+ * for 8 MB of bytes). The buffers are joined in order; the first number
+ * that is not a byte, in order, stops the program as bytes::from does,
+ * its index counted over the whole. */
+mim_val *mim_std_bytes_from_lists(mim_val *xss);
+
+typedef struct {
+    mim_val *xs, *f;
+    mim_val **buf;   /* by the range's first element: its bytes */
+    int64_t *end;    /* by the range's first element: one past its last */
+    int64_t *bad;    /* by the range's first element: the bad number's place in its bytes, or -1 */
+    int64_t *badv;   /* … and the number */
+    int64_t base;
+} bytes_each_ctx;
+
+static void bytes_each_range(void *vc, int64_t lo, int64_t hi) {
+    bytes_each_ctx *c = (bytes_each_ctx *)vc;
+    lo += c->base;
+    hi += c->base;
+    int64_t cap = 64 * (hi - lo) + 64, len = 0;
+    uint8_t *out = (uint8_t *)malloc((size_t)cap);
+    int64_t bad = -1, badv = 0;
+    for (int64_t i = lo; i < hi && bad < 0; i++) {
+        mim_val *e = scalar_at(c->xs, i);
+        mim_val *x = mim_call(c->f, 1, &e);
+        mim_release(e);
+        if (!x || x->rank != 1 || IS_HANDLES(x) || IS_FLOAT(x->dtype)) mim_panic("bytes::from: expected a list of integers");
+        int64_t n = x->len;
+        if (len + n > cap) {
+            while (len + n > cap) cap *= 2;
+            out = (uint8_t *)realloc(out, (size_t)cap);
+        }
+        if (x->dtype == MIM_U8) {
+            if (n) memcpy(out + len, x->data, (size_t)n);
+            len += n;
+        } else {
+            for (int64_t k = 0; k < n; k++) {
+                int64_t v = geti(x, k);
+                if (v < 0 || v > 255) {
+                    bad = len + k;
+                    badv = v;
+                    break;
+                }
+                out[len + k] = (uint8_t)v;
+            }
+            if (bad < 0) len += n;
+        }
+        mim_release(x);
+    }
+    mim_val *r = alloc(MIM_U8, 1, len);
+    if (len) memcpy(r->data, out, (size_t)len);
+    free(out);
+    c->buf[lo] = r;
+    c->end[lo] = hi;
+    c->bad[lo] = bad;
+    c->badv[lo] = badv;
+}
+
+mim_val *mim_std_bytes_from_each(mim_val *xs, mim_val *f) {
+    need(xs, "¨ (each)");
+    if (xs->rank != 1 || f->dtype != MIM_FN || FN_DESC(f)->pure != 1) {
+        mim_val *l = mim_each_fn(xs, f);
+        mim_val *r = mim_std_bytes_from_lists(l);
+        mim_release(l);
+        return r;
+    }
+    int64_t n = xs->len;
+    if (n == 0) return alloc(MIM_U8, 1, 0);
+    mim_val **buf = (mim_val **)calloc((size_t)n, sizeof(mim_val *));
+    int64_t *end = (int64_t *)malloc(sizeof(int64_t) * (size_t)n * 3);
+    bytes_each_ctx c = {xs, f, buf, end, end + n, end + 2 * n, 0};
+    if (n > 1 && g_nthreads > 1 && !t_in_parallel) {
+        /* as mim_each_fn: the first elements timed, the rest shared out
+         * once that is worth waking the threads */
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        int64_t done = 0, step = 1;
+        while (done < n) {
+            int64_t hi = done + step < n ? done + step : n;
+            bytes_each_range(&c, done, hi);
+            done = hi;
+            if (done == n) break;
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            int64_t spent = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
+            if (each_worth_sharing(spent, done, n - done)) {
+                c.base = done;
+                parallel_for_grain(n - done, fine_grain(n - done), bytes_each_range, &c);
+                break;
+            }
+            step *= 2;
+        }
+    } else {
+        bytes_each_range(&c, 0, n);
+    }
+    int64_t total = 0;
+    for (int64_t i = 0; i < n; i = end[i]) {
+        if (c.bad[i] >= 0) {
+            int64_t at = total + c.bad[i], v = c.badv[i];
+            for (int64_t j = 0; j < n; j = end[j]) mim_release(buf[j]);
+            free(buf);
+            free(end);
+            char msg[128];
+            snprintf(msg, sizeof msg, "bytes::from: %lld at index %lld is not a byte (0 … 255)", (long long)v, (long long)at);
+            mim_panic(msg);
+        }
+        total += buf[i]->len;
+    }
+    mim_val *r = alloc(MIM_U8, 1, total);
+    int64_t at = 0;
+    for (int64_t i = 0; i < n; i = end[i]) {
+        int64_t k = buf[i]->len;
+        if (k) memcpy((uint8_t *)r->data + at, buf[i]->data, (size_t)k);
+        at += k;
+        mim_release(buf[i]);
+    }
+    free(buf);
+    free(end);
+    return r;
+}
+
 /* ==== loop words: gather, trail, evolve, settle ========================== */
 
 int64_t mim_truthy(mim_val *v);
