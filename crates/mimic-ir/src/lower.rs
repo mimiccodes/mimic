@@ -75,6 +75,9 @@ struct Lower<'a> {
     /// function, its record's own field count, and the next states made
     /// where it calls itself.
     tail_self: Vec<(FnId, u32, usize, Vec<Val>)>,
+    /// the statements being lowered are the rest of the function's own
+    /// body (a `return` in a `let … else` leaves the function from here)
+    top: bool,
 }
 
 /// The IR of `fid` specialised as `spec`, if the IR covers all of it.
@@ -127,7 +130,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, tail_loops, tail_self: Vec::new() };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, tail_loops, tail_self: Vec::new(), top: false };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     for (i, (name, t)) in params.iter().enumerate() {
@@ -143,6 +146,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
         let v = l.emit(&mut body, *t, op, decl.span);
         l.env.push((name.clone(), v, *t));
     }
+    l.top = true;
     let Some(r) = l.block(&mut body, &decl.body) else {
         let at = l.miss.take().unwrap_or_else(|| "a statement it does not cover".into());
         return Ok(miss(&at));
@@ -754,12 +758,28 @@ impl Lower<'_> {
     }
 
     fn block(&mut self, r: &mut Region, b: &Block) -> Option<Val> {
+        self.stmts(r, &b.stmts, b.tail.as_deref(), b.span)
+    }
+
+    /// Statements then a tail (a block, or what follows a statement in
+    /// one).
+    fn stmts(&mut self, r: &mut Region, stmts: &[Stmt], tail: Option<&Expr>, span: mimic_syntax::Span) -> Option<Val> {
+        let top = std::mem::replace(&mut self.top, false);
         let mark = self.env.len();
-        for (i, s) in b.stmts.iter().enumerate() {
+        for (i, s) in stmts.iter().enumerate() {
             match s {
                 // a list used only inside array expressions: never built,
                 // fused where it is read (by the embedded expressions)
-                Stmt::Let { name, mutable: false, ty: None, value, .. } if self.lazy(name, value, &b.stmts[i + 1..], b.tail.as_deref()) => {}
+                Stmt::Let { name, mutable: false, ty: None, value, .. } if self.lazy(name, value, &stmts[i + 1..], tail) => {}
+                // `let x = v else { …; return e }` in the function's own
+                // body: an `if` on whether `v` is `Some`/`Ok`, the rest of
+                // the body with `x` its value one branch, the `else` block
+                // giving `e` the other
+                Stmt::LetElse { name, ty: None, value, els, span: ls } if top && self.inline_depth == 0 && self.in_step == 0 => {
+                    let v = self.let_else(r, s, name, value, els, &stmts[i + 1..], tail, *ls);
+                    self.env.truncate(mark);
+                    return v;
+                }
                 Stmt::Let { name, mutable: false, ty, value, .. } => {
                     let v = self.expr(r, value)?;
                     let vt = self.ty(value)?;
@@ -865,12 +885,53 @@ impl Lower<'_> {
                 _ => return None,
             }
         }
-        let v = match &b.tail {
+        let v = match tail {
             Some(t) => self.expr(r, t)?,
-            None => self.emit(r, Ty::Unit, Op::Unit, b.span),
+            None => self.emit(r, Ty::Unit, Op::Unit, span),
         };
         self.env.truncate(mark);
         Some(v)
+    }
+
+    /// [`Self::stmts`]' `let name = value else { els }`, `rest` and `tail`
+    /// after it.
+    #[allow(clippy::too_many_arguments)]
+    fn let_else(&mut self, r: &mut Region, s: &Stmt, name: &str, value: &Expr, els: &Block, rest: &[Stmt], tail: Option<&Expr>, span: mimic_syntax::Span) -> Option<Val> {
+        // the `else` block: statements, then `return e` (or `return` of a
+        // function giving nothing)
+        let (Some(Stmt::Return(ret, _)), None) = (els.stmts.last(), &els.tail) else { return None };
+        let before = &els.stmts[..els.stmts.len() - 1];
+        // an `Option` or `Result` on the heap, its value of a type the IR has
+        let vt = *self.spec.exprs.get(&id(value))?;
+        let mimic_check::types::Ty::Obj(oid) = vt else { return None };
+        let td = &self.p.types[mimic_check::types::obj_tid(oid)];
+        if !matches!(td.decl.kind, mimic_syntax::ast::TypeKind::Union(_)) || !matches!(td.decl.name.as_str(), "Option" | "Result") {
+            return None;
+        }
+        let pt = Ty::of(self.p, *self.spec.lets.get(&id(s))?)?;
+        if !matches!(pt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::List(_) | Ty::Rec(_)) {
+            return None;
+        }
+        let opt = self.embed_as(r, value, Ty::Rec(vt))?;
+        let c = self.emit(r, Ty::Bool, Op::IsOk(opt), span);
+        let mark = self.env.len();
+        let mut then = Region::default();
+        let x = self.emit(&mut then, pt, Op::Payload(opt), span);
+        self.env.push((name.to_string(), x, pt));
+        self.top = true;
+        let tv = self.stmts(&mut then, rest, tail, span);
+        self.top = false;
+        self.env.truncate(mark);
+        let tv = tv?;
+        then.result = Some(tv);
+        let mut other = Region::default();
+        let ev = self.stmts(&mut other, before, ret.as_ref(), els.span)?;
+        other.result = Some(ev);
+        let ty = self.types[tv.0 as usize];
+        if self.types[ev.0 as usize] != ty {
+            return None;
+        }
+        Some(self.emit(r, ty, Op::If { cond: c, then, els: other }, span))
     }
 
     /// `e` in the IR: its own operations where the IR covers it, else (a
