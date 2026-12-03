@@ -1,0 +1,42 @@
+module main
+
+// `(x << r | x >>> (32 - r)) & 0xFFFFFFFF` compiles to a 32-bit rotate
+// (and the bits above 32 that `x >>> (32 - r)` brings down): the same
+// answers as written, for any `x` and `r`, and a rotate in the rounds of a
+// cipher whose words are known to fit in 32 bits.
+
+fn rotl(x: i64, r: i64) -> i64 { (x << r | x >>> (32 - r)) & 0xFFFFFFFF }
+
+fn rotl_swapped(x: i64, r: i64) -> i64 { 0xFFFFFFFF & (x >>> (32 - r) | x << r) }
+
+type S = { v: [i64] }
+
+// a quarter round of ChaCha20 on four words of a state
+fn qr(s: S, a: i64, b: i64, c: i64, d: i64) -> S {
+    let a1 = (s.v[a] + s.v[b]) & 0xFFFFFFFF
+    let d1 = rotl(s.v[d] ^ a1, 16)
+    let c1 = (s.v[c] + d1) & 0xFFFFFFFF
+    let b1 = rotl(s.v[b] ^ c1, 12)
+    let a2 = (a1 + b1) & 0xFFFFFFFF
+    let d2 = rotl(d1 ^ a2, 8)
+    let c2 = (c1 + d2) & 0xFFFFFFFF
+    let b2 = rotl(b1 ^ c2, 7)
+    { s with v: put(put(put(put(s.v, a, a2), b, b2), c, c2), d, d2) }
+}
+
+fn rounds(s: S) -> S { qr(qr(s, 0, 1, 2, 3), 3, 2, 1, 0) }
+
+fn main() {
+    let xs = [0 1 0x80000001 0xFFFFFFFF 0x123456789AB -5 0x7FFFFFFFFFFFFFFF]
+    let rs = [0 1 7 16 31 32 33 40]
+    for x in xs {
+        print(rs ¨ (r => rotl(x, r)))
+        print(rs ¨ (r => rotl_swapped(x, r)))
+    }
+    // RFC 8439 2.1.1: the quarter round's test vector
+    let s = S { v: [0x11111111 0x01020304 0x9b8d6f43 0x01234567] }
+    let t = qr(s, 0, 1, 2, 3)
+    print(t.v ¨ (w => w))
+    let u = (S { v: [1 2 3 4] } ▷ evolve(100, rounds)).v
+    print(u)
+}
