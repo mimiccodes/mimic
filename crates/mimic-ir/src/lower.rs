@@ -1340,9 +1340,26 @@ impl Lower<'_> {
 
     /// `put(xs, i, x)` or `push(xs, x)` (the prelude's) of a list of i64
     /// and numbers, giving a list of i64: its name and arguments.
+    /// `push(xs, x)` of a number onto a list of bytes, as a change of a
+    /// record's field declared a list of bytes (the call itself is typed
+    /// no more than a list: a number not a byte makes a list of i64, as on
+    /// the old path, which the record then holds).
+    fn byte_push<'e>(&self, e: &'e Expr) -> Option<(&'static str, &'e [Expr])> {
+        let (op, args) = self.prelude_change(e)?;
+        let bytes = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0));
+        (op == "push" && self.ty(&args[0])? == bytes && self.ty(&args[1])? == Ty::I64).then_some((op, args))
+    }
+
     fn list_change<'e>(&self, e: &'e Expr) -> Option<(&'static str, &'e [Expr])> {
         let (op, args) = self.prelude_change(e)?;
         let list = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0));
+        // a list of bytes: put and push of numbers (put stops the program
+        // on one that is not a byte; push of one makes the list of i64, as
+        // the runtime's push does on the old path)
+        let bytes = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0));
+        if op != "concat" && self.ty(&args[0])? == bytes && self.ty(e)? == bytes {
+            return args[1..].iter().all(|a| self.ty(a) == Some(Ty::I64)).then_some((op, args));
+        }
         if self.ty(&args[0])? != list || self.ty(e)? != list {
             return None;
         }
@@ -1486,7 +1503,7 @@ impl Lower<'_> {
         let mut chain = Vec::new();
         let mut cur = x;
         loop {
-            let (op, args) = self.list_change(cur)?;
+            let (op, args) = self.list_change(cur).or_else(|| self.byte_push(cur))?;
             chain.push((op, &args[1..]));
             match &args[0].kind {
                 ExprKind::Field { base: fb, name } if name == n && matches!(&fb.kind, ExprKind::Path(q) if q == base) => break,

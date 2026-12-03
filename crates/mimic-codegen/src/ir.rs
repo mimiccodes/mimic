@@ -127,6 +127,9 @@ pub(crate) enum RegKind {
 enum Ch<'ctx> {
     Put(IntValue<'ctx>, IntValue<'ctx>),
     Push(IntValue<'ctx>),
+    /// put and push on a list of bytes (the number checked to be one)
+    PutU8(IntValue<'ctx>, IntValue<'ctx>),
+    PushU8(IntValue<'ctx>),
     /// appends a list of i64 (lent)
     Concat(PointerValue<'ctx>),
     /// appends these numbers (a short list of i64 kept in registers: no
@@ -692,8 +695,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     let mut temps = Vec::new();
                     for (k, cs) in changes {
                         let mut steps = Vec::new();
+                        let byte_field = self.field_is_bytes(*tid, *k as usize);
                         for c in cs {
                             steps.push(match c {
+                                mimic_ir::Change::Put(i, x) if byte_field => Ch::PutU8(self.to_i64(get(vals, *i)?)?, self.to_i64(get(vals, *x)?)?),
+                                mimic_ir::Change::Push(x) if byte_field => Ch::PushU8(self.to_i64(get(vals, *x)?)?),
                                 mimic_ir::Change::Put(i, x) => Ch::Put(self.to_i64(get(vals, *i)?)?, self.to_i64(get(vals, *x)?)?),
                                 mimic_ir::Change::Push(x) => Ch::Push(self.to_i64(get(vals, *x)?)?),
                                 mimic_ir::Change::Fill(x, n) => Ch::Fill(self.to_i64(get(vals, *x)?)?, self.to_i64(get(vals, *n)?)?),
@@ -737,6 +743,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.reg_lists.insert(i.dst.0, r);
                     V::P(r.0, true)
                 }
+                Op::Put { list, index, value, moved } if i.ty == bytes_ty() => {
+                    let (ix, x) = (self.to_i64(get(vals, *index)?)?, self.to_i64(get(vals, *value)?)?);
+                    let l = self.list_arg(get(vals, *list)?, *moved)?;
+                    V::P(self.ir_change(l, Ch::PutU8(ix, x))?, true)
+                }
                 Op::Put { list, index, value, moved } => {
                     let (i, x) = (self.to_i64(get(vals, *index)?)?, self.to_i64(get(vals, *value)?)?);
                     if *moved {
@@ -753,6 +764,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     let r = self.reg_push(self.reg_lists[&list.0], x)?;
                     self.reg_lists.insert(i.dst.0, r);
                     V::P(r.0, true)
+                }
+                Op::Push { list, value, moved } if i.ty == bytes_ty() => {
+                    let x = self.to_i64(get(vals, *value)?)?;
+                    let l = self.list_arg(get(vals, *list)?, *moved)?;
+                    V::P(self.ir_change(l, Ch::PushU8(x))?, true)
                 }
                 Op::Push { list, value, moved } => {
                     let x = self.to_i64(get(vals, *value)?)?;
@@ -1034,6 +1050,8 @@ impl<'ctx> Cg<'ctx, '_> {
         let i64t = self.ctx.i64_type();
         match c {
             Ch::Put(i, x) => self.put_i64_inline(list, i, x),
+            Ch::PutU8(i, x) => self.put_u8_inline(list, i, x),
+            Ch::PushU8(x) => self.rt_list_fn("mim_push_u8_own", &[list.into(), x.into()]),
             Ch::Push(x) => self.append_i64_inline(list, &[x], &mut |cg| {
                 let f = cg.module.get_function("mim_push_i64_own").unwrap_or_else(|| cg.module.add_function("mim_push_i64_own", cg.ptr.fn_type(&[cg.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
                 Ok(cg.b.build_call(f, &[list.into(), x.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value())
@@ -1153,6 +1171,57 @@ impl<'ctx> Cg<'ctx, '_> {
             let rf = cg.module.get_function("mim_put_i64_own").unwrap_or_else(|| cg.module.add_function("mim_put_i64_own", cg.ptr.fn_type(&[cg.ptr.into(), i64t.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
             Ok(cg.b.build_call(rf, &[list.into(), i.into(), x.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value())
         })
+    }
+
+    /// `put(xs, i, x)` on the owned list of bytes `xs`: held once, of one
+    /// dimension, `i` inside it and `x` a byte, the byte stored here;
+    /// anything else is the runtime's mim_put_u8_own (a copy, or the
+    /// message that a byte is 0 to 255).
+    fn put_u8_inline(&mut self, list: PointerValue<'ctx>, i: IntValue<'ctx>, x: IntValue<'ctx>) -> R<PointerValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let i32t = self.ctx.i32_type();
+        let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+        let rc = self.b.build_load(i64t, self.b.build_struct_gep(hdr, list, 0, "").s()?, "rc").s()?;
+        inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+        let dtype = self.b.build_load(i32t, self.b.build_struct_gep(hdr, list, 1, "").s()?, "dtype").s()?;
+        self.tbaa(dtype, "header")?;
+        let rank = self.b.build_load(i32t, self.b.build_struct_gep(hdr, list, 2, "").s()?, "rank").s()?;
+        self.tbaa(rank, "header")?;
+        let len = self.b.build_load(i64t, self.b.build_struct_gep(hdr, list, 3, "").s()?, "len").s()?;
+        self.tbaa(len, "header")?;
+        let once = self.b.build_int_compare(inkwell::IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+        let u8s = self.b.build_int_compare(inkwell::IntPredicate::EQ, dtype.into_int_value(), i32t.const_int(crate::fuse::dtype_of(El::U8) as u64, false), "").s()?;
+        let flat = self.b.build_int_compare(inkwell::IntPredicate::EQ, rank.into_int_value(), i32t.const_int(1, false), "").s()?;
+        let inside = self.b.build_int_compare(inkwell::IntPredicate::ULT, i, len.into_int_value(), "").s()?;
+        let byte = self.b.build_int_compare(inkwell::IntPredicate::ULE, x, i64t.const_int(255, false), "").s()?;
+        let ok = self.b.build_and(self.b.build_and(self.b.build_and(once, u8s, "").s()?, self.b.build_and(flat, inside, "").s()?, "").s()?, byte, "").s()?;
+        let f = self.cur_fn.ok_or("internal compiler error: put outside a function")?;
+        let here = self.ctx.append_basic_block(f, "putb_here");
+        let slow_bb = self.ctx.append_basic_block(f, "putb_slow");
+        let done = self.ctx.append_basic_block(f, "putb_done");
+        self.b.build_conditional_branch(ok, here, slow_bb).s()?;
+        self.b.position_at_end(here);
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), list, &[i32t.const_int(1, false)], "data").s()? };
+        let at = unsafe { self.b.build_in_bounds_gep(self.ctx.i8_type(), data, &[i], "").s()? };
+        let st = self.b.build_store(at, self.b.build_int_truncate(x, self.ctx.i8_type(), "").s()?).s()?;
+        self.tbaa(st, "elem")?;
+        let here_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(slow_bb);
+        let r = self.rt_list_fn("mim_put_u8_own", &[list.into(), i.into(), x.into()])?;
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let phi = self.b.build_phi(self.ptr, "list").s()?;
+        phi.add_incoming(&[(&list, here_end), (&r, slow_end)]);
+        Ok(phi.as_basic_value().into_pointer_value())
+    }
+
+    /// Whether field `k` of record type `tid` is declared a list of bytes.
+    fn field_is_bytes(&self, tid: usize, k: usize) -> bool {
+        let td = &self.p.types[tid];
+        let mimic_syntax::ast::TypeKind::Record(fs) = &td.decl.kind else { return false };
+        fs.get(k).and_then(|f| mimic_check::types::ann_in(self.p, td.module, &f.1)) == Some(Ty::Arr(El::U8, 0))
     }
 
     /// [`Self::put_i64_inline`] with the runtime's call given (`slow`).
@@ -2048,4 +2117,9 @@ fn rotate32(f: &Function, r: &Region, a: mimic_ir::Val, b: mimic_ir::Val) -> Opt
         (x == x2 && rr == rr2 && matches!(def_of(f, r, *c), Some(Op::Int(32)))).then_some((*x, *rr))
     };
     parts(*p, *q).or_else(|| parts(*q, *p))
+}
+
+/// The IR type of a list of bytes.
+fn bytes_ty() -> mimic_ir::Ty {
+    mimic_ir::Ty::List(Ty::Arr(El::U8, 0))
 }
