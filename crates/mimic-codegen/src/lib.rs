@@ -222,8 +222,12 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // x86: keep `cmov` for a select on the loop's critical path, as
         // the data decides it (`⌊` of a dynamic-programming cell): LLVM's
         // converter turned levenshtein's into branches the data mispredicts
-        // (+35–60% on x86; arm64 keeps `csel` anyway)
-        let args = [c"mimic".as_ptr(), c"-x86-cmov-converter=false".as_ptr()];
+        // (+35–60% on x86; arm64 keeps `csel` anyway). Nor a select into
+        // a branch before it, for an arm thought costly to compute: a
+        // fact turning `(s - 1) ⌈ 0` into a saturating subtract made
+        // traffic's select on a hash a branch mispredicted one time in
+        // four (+30% on Zen 5)
+        let args = [c"mimic".as_ptr(), c"-x86-cmov-converter=false".as_ptr(), c"-disable-cgp-select2branch".as_ptr()];
         unsafe { inkwell::llvm_sys::support::LLVMParseCommandLineOptions(args.len() as i32, args.as_ptr(), std::ptr::null()) };
     });
     let triple = match &settings.triple {
