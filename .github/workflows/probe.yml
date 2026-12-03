@@ -89,8 +89,12 @@ jobs:
             echo "CPU: $(lscpu | sed -n 's/^Model name: *//p')"
             export PATH="$PWD/.llvm/bin:$PATH"
           fi
+          # (an assignment fails with a failing command in it: the test
+          # outside it)
+          exe=""
+          if [ "$RUNNER_OS" = Windows ]; then exe=.exe; fi
           base=""
-          if [ -n "${{ inputs.base }}" ]; then base="--base ../base/target/release/mimic$([ "$RUNNER_OS" = Windows ] && echo .exe)"; fi
+          if [ -n "${{ inputs.base }}" ]; then base="--base ../base/target/release/mimic$exe"; fi
           python tools/speed-probe.py ${{ inputs.benches }} $base | tee -a "$GITHUB_STEP_SUMMARY"
           target/release/mimic cc -O2 tools/probe-faults.c -o faults$([ "$RUNNER_OS" = Windows ] && echo .exe)
           ./faults | tee -a "$GITHUB_STEP_SUMMARY"
