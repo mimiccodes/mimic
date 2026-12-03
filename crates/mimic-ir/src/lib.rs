@@ -1268,6 +1268,11 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
     Ok(())
 }
 
+/// A list `put` and `push` store numbers into: of i64, or of bytes.
+fn int_list(t: Ty) -> bool {
+    matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::U8, 0)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1320,9 +1325,4 @@ mod tests {
         let f = func(vec![inst(0, Ty::I64, Op::Param(0)), inst(1, Ty::I64, Op::If { cond: Val(0), then, els })], 1, 2);
         assert!(verify(&f).unwrap_err().contains("truth value"));
     }
-}
-
-/// A list `put` and `push` store numbers into: of i64, or of bytes.
-fn int_list(t: Ty) -> bool {
-    matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::U8, 0)))
 }
