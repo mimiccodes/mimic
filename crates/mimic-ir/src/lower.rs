@@ -1470,6 +1470,32 @@ impl Lower<'_> {
         matches!(&self.p.fns[f].kind, FnKind::Extern { decl, .. } if decl.intrinsic && decl.name == "sort" && self.p.mods[self.p.fns[f].module].name == "prelude")
     }
 
+    /// Whether the call `e` (its first argument a record's field) only reads
+    /// that argument, never taking it over to change it in place: `sort`, a
+    /// function of the runtime giving a number or a truth value
+    /// (`starts_with(s.cur, …)`), a user function that does not take it over
+    /// (`after(s.cur, …)`).
+    fn reads_only(&mut self, e: &Expr) -> bool {
+        if self.sort_call(e) {
+            return true;
+        }
+        let ExprKind::Call { callee, args } = &e.kind else { return false };
+        let ExprKind::Path(path) = &callee.kind else { return false };
+        if path.len() == 1 && self.env.iter().any(|(n, ..)| *n == path[0]) {
+            return false;
+        }
+        let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return false };
+        match &self.p.fns[f].kind {
+            FnKind::Extern { .. } => self.prelude_change(e).is_none() && matches!(self.ty(e), Some(Ty::I64 | Ty::F64 | Ty::Bool)),
+            FnKind::User(_) => match self.spec.calls.get(&id(e)).cloned() {
+                Some(key) => !args.is_empty() && !self.hints.takes(&key).first().copied().unwrap_or(true),
+                None => false,
+            },
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+
     /// `put(xs, i, x)` or `push(xs, x)` of numbers on a record's field
     /// typed a short list of i64 (its length known: `stack: ⍳ 12 ¨ …`)
     /// that the record holds on the heap as a list of i64 (see the field
@@ -1936,16 +1962,17 @@ impl Lower<'_> {
                         continue;
                     }
                     if let Some(bp) = &bp {
-                        let mut changes_field = false;
+                        let mut calls = Vec::new();
                         x.walk(&mut |y| {
                             if let ExprKind::Call { args, .. } = &y.kind
                                 && let Some(ExprKind::Field { base: fb, .. }) = args.first().map(|a| &a.kind)
                                 && matches!(&fb.kind, ExprKind::Path(q) if q == bp)
-                                && !self.sort_call(y)
                             {
-                                changes_field = true;
+                                calls.push(y as *const Expr);
                             }
                         });
+                        // SAFETY: the syntax tree outlives the lowering
+                        let changes_field = calls.into_iter().any(|y| !self.reads_only(unsafe { &*y }));
                         if changes_field {
                             return None;
                         }
