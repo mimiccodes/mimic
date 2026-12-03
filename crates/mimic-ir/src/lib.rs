@@ -270,9 +270,24 @@ impl Ty {
             // (a tuple holding a list or a record: a tuple on the heap, as
             // the old path makes one, its parts read as a record's fields)
             C::Tup(_) if heap_tuple(p, t).is_some() => Ty::Rec(t),
+            // (an `Option` or `Result` on the heap, as the old path makes
+            // one: read by `IsOk` and `Payload`, made by the old path)
+            C::Obj(id) if option_or_result(p, t) => Ty::Rec(C::Obj(id)),
             _ => return None,
         })
     }
+}
+
+/// Whether `t` is the standard `Option[T]` or `Result[T, E]`, its value
+/// `T` a number, a truth value, a list or a record (of a type the IR has).
+pub fn option_or_result(p: &mimic_check::Program, t: mimic_check::types::Ty) -> bool {
+    let mimic_check::types::Ty::Obj(id) = t else { return false };
+    let td = &p.types[mimic_check::types::obj_tid(id)];
+    if !matches!(td.decl.kind, mimic_syntax::ast::TypeKind::Union(_)) || !matches!(td.decl.name.as_str(), "Option" | "Result") {
+        return false;
+    }
+    let args = mimic_check::types::obj_args(id);
+    args.first().is_some_and(|a| matches!(Ty::of(p, *a), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_) | mimic_check::types::Ty::Tup(_)))) && !option_or_result(p, *a))
 }
 
 /// The IR types of the parts of a tuple held on the heap: 2 to 4 numbers,

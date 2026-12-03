@@ -78,6 +78,10 @@ struct Lower<'a> {
     /// the statements being lowered are the rest of the function's own
     /// body (a `return` in a `let … else` leaves the function from here)
     top: bool,
+    /// the expression giving the function's result from its own body (the
+    /// tail of statements that were `top`): an `if` or `match` there gives
+    /// each branch's value as the function's, so its branches are `top` too
+    tail_top: *const Expr,
 }
 
 /// The IR of `fid` specialised as `spec`, if the IR covers all of it.
@@ -130,7 +134,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, tail_loops, tail_self: Vec::new(), top: false };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null() };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     for (i, (name, t)) in params.iter().enumerate() {
@@ -886,11 +890,115 @@ impl Lower<'_> {
             }
         }
         let v = match tail {
-            Some(t) => self.expr(r, t)?,
+            Some(t) => {
+                let saved = std::mem::replace(&mut self.tail_top, if top { t as *const Expr } else { std::ptr::null() });
+                let v = self.expr(r, t);
+                self.tail_top = saved;
+                v?
+            }
             None => self.emit(r, Ty::Unit, Op::Unit, span),
         };
         self.env.truncate(mark);
         Some(v)
+    }
+
+    /// Whether `e` gives the function's result from its own body (see
+    /// `tail_top`): taken, so what it holds is not.
+    fn at_top(&mut self, e: &Expr) -> bool {
+        let t = std::mem::replace(&mut self.tail_top, std::ptr::null());
+        std::ptr::eq(t, e) && self.inline_depth == 0 && self.in_step == 0
+    }
+
+    /// A branch of an `if` or `match` giving `e`'s value (`top`: the
+    /// function's, from its own body).
+    fn branch(&mut self, r: &mut Region, e: &Expr, top: bool) -> Option<Val> {
+        let saved = std::mem::replace(&mut self.tail_top, if top { e as *const Expr } else { std::ptr::null() });
+        let v = match &e.kind {
+            ExprKind::Block(b) if top => {
+                self.top = true;
+                let v = self.block(r, b);
+                self.top = false;
+                v
+            }
+            _ => self.expr(r, e),
+        };
+        self.tail_top = saved;
+        v
+    }
+
+    /// `match v { Some(x) => a, None => b }` (or `Ok(x)`, and `Err(_)`
+    /// or `_`) of an `Option` or `Result` on the heap: an `if` on whether
+    /// it is `Some`/`Ok`, `x` its value in that arm.
+    fn match_ok(&mut self, r: &mut Region, e: &Expr, scrut: &Expr, arms: &[mimic_syntax::ast::Arm], ty: Ty) -> Option<Val> {
+        use mimic_syntax::ast::Pattern;
+        let top = self.at_top(e);
+        if arms.len() != 2 || arms.iter().any(|a| a.guard.is_some()) {
+            return None;
+        }
+        let vt = *self.spec.exprs.get(&id(scrut))?;
+        let mimic_check::types::Ty::Obj(oid) = vt else { return None };
+        let td = &self.p.types[mimic_check::types::obj_tid(oid)];
+        if !matches!(td.decl.kind, mimic_syntax::ast::TypeKind::Union(_)) {
+            return None;
+        }
+        let (ok, no) = match td.decl.name.as_str() {
+            "Option" => ("Some", "None"),
+            "Result" => ("Ok", "Err"),
+            _ => return None,
+        };
+        let last = |p: &[String]| p.last().cloned().unwrap_or_default();
+        // the arm for `Some`/`Ok`: its pattern for the value
+        let ok_arm = |p: &Pattern| match p {
+            Pattern::Variant { path, args, .. } if last(path) == ok && args.len() == 1 && matches!(args[0], Pattern::Bind(..) | Pattern::Wild(_)) => Some(()),
+            _ => None,
+        };
+        // the other: `None`, `Err(_)`, `_`
+        let other = |p: &Pattern| match p {
+            Pattern::Wild(_) => true,
+            Pattern::Variant { path, args, .. } => last(path) == no && (args.is_empty() && no == "None" || args.len() == 1 && matches!(args[0], Pattern::Wild(_))),
+            _ => false,
+        };
+        let k = if ok_arm(&arms[0].pat).is_some() && other(&arms[1].pat) {
+            0
+        } else if ok_arm(&arms[1].pat).is_some() && other(&arms[0].pat) {
+            1
+        } else {
+            return None;
+        };
+        // the value bound: of a type the IR has (its pattern's own type)
+        let bound = match &arms[k].pat {
+            Pattern::Variant { args, .. } => match &args[0] {
+                Pattern::Bind(n, _) => {
+                    let pt = Ty::of(self.p, *self.spec.binds.get(&id(&args[0]))?)?;
+                    if !matches!(pt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::List(_) | Ty::Rec(_)) {
+                        return None;
+                    }
+                    Some((n.clone(), pt))
+                }
+                _ => None,
+            },
+            _ => return None,
+        };
+        let opt = if self.ty(scrut) == Some(Ty::Rec(vt)) { self.expr(r, scrut)? } else { self.embed_as(r, scrut, Ty::Rec(vt))? };
+        let c = self.emit(r, Ty::Bool, Op::IsOk(opt), e.span);
+        let mark = self.env.len();
+        let mut then = Region::default();
+        if let Some((n, pt)) = &bound {
+            let x = self.emit(&mut then, *pt, Op::Payload(opt), e.span);
+            self.env.push((n.clone(), x, *pt));
+        }
+        let tv = self.branch(&mut then, &arms[k].body, top);
+        self.env.truncate(mark);
+        let tv = tv?;
+        let mut els = Region::default();
+        let ev = self.branch(&mut els, &arms[1 - k].body, top);
+        let ev = ev?;
+        if ty != Ty::Unit && (self.types[tv.0 as usize] != ty || self.types[ev.0 as usize] != ty) {
+            return None;
+        }
+        then.result = Some(tv);
+        els.result = Some(ev);
+        Some(self.emit(r, ty, Op::If { cond: c, then, els }, e.span))
     }
 
     /// [`Self::stmts`]' `let name = value else { els }`, `rest` and `tail`
@@ -1996,16 +2104,22 @@ impl Lower<'_> {
                 Some(self.emit(r, ty, Op::Map(t), e.span))
             }
             ExprKind::Call { .. } => self.call(r, e, ty),
+            // (on a number, a truth value or a value in registers: below)
+            ExprKind::Match { scrut, arms } if !matches!(self.ty(scrut), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_))) => self.match_ok(r, e, scrut, arms, ty),
             ExprKind::If { cond, then, els } => {
+                let top = self.at_top(e);
                 if self.ty(cond)? != Ty::Bool {
                     return None;
                 }
                 let c = self.expr(r, cond)?;
                 let mut t = Region::default();
-                let tv = self.block(&mut t, then)?;
+                self.top = top;
+                let tv = self.block(&mut t, then);
+                self.top = false;
+                let tv = tv?;
                 let mut f = Region::default();
                 let fv = match els {
-                    Some(x) => self.expr(&mut f, x)?,
+                    Some(x) => self.branch(&mut f, x, top)?,
                     None if ty == Ty::Unit => self.emit(&mut f, Ty::Unit, Op::Unit, e.span),
                     None => return None,
                 };
