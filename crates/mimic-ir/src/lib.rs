@@ -423,11 +423,14 @@ pub enum Op {
     /// v: put(s.v, i, x) }`): taken out of the record once it is held once,
     /// changed in place when held once themselves, stored back.
     With { base: Val, tid: usize, fields: Vec<(u32, Val)>, moved: bool, moves: Vec<bool>, changes: Vec<(u32, Vec<Change>)> },
-    /// `put(list, index, value)` on a list of i64 (owned): in place when
+    /// `put(list, index, value)` on a list of i64 or of bytes (owned; a
+    /// value not a byte stops the program on bytes): in place when
     /// `moved` (set by [`own`]: the list at its last use) and held once,
     /// else on a copy; an index out of range stops the program.
     Put { list: Val, index: Val, value: Val, moved: bool },
-    /// `push(list, value)` on a list of i64 (owned), as [`Op::Put`].
+    /// `push(list, value)` on a list of i64 or of bytes (owned), as
+    /// [`Op::Put`] (a value not a byte makes bytes a list of i64, as the
+    /// runtime's push does).
     Push { list: Val, value: Val, moved: bool },
     /// `concat(list, value)` on a list of i64 (owned) with another list
     /// of i64 (or a short list in registers, borrowed), as [`Op::Put`]:
