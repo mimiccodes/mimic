@@ -52,7 +52,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// `env`: the parameters of a function followed into, by name (they
     /// hide the caller's variables).
-    fn range_in(&self, e: &Expr, env: &[(String, Option<Range>)], depth: u32) -> Option<Range> {
+    pub(crate) fn range_in(&self, e: &Expr, env: &[(String, Option<Range>)], depth: u32) -> Option<Range> {
         match &e.kind {
             ExprKind::Int(v) => Some((*v, *v)),
             ExprKind::Path(p) if p.len() == 1 => {
@@ -67,6 +67,17 @@ impl<'ctx> Cg<'ctx, '_> {
             ExprKind::Unary { op: UnOp::Neg, expr } => {
                 let (lo, hi) = self.range_in(expr, env, depth)?;
                 Some((hi.checked_neg()?, lo.checked_neg()?))
+            }
+            // ∣ x: 0 … the larger of ∣ lo and ∣ hi (lo … hi when lo ≥ 0)
+            ExprKind::Unary { op: UnOp::Abs, expr } => {
+                let (lo, hi) = self.range_in(expr, env, depth)?;
+                if lo >= 0 {
+                    Some((lo, hi))
+                } else if hi <= 0 {
+                    Some((hi.checked_neg()?, lo.checked_neg()?))
+                } else {
+                    Some((0, lo.checked_neg()?.max(hi)))
+                }
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let a = self.range_in(lhs, env, depth);
