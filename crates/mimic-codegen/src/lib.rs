@@ -222,8 +222,12 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // x86: keep `cmov` for a select on the loop's critical path, as
         // the data decides it (`⌊` of a dynamic-programming cell): LLVM's
         // converter turned levenshtein's into branches the data mispredicts
-        // (+35–60% on x86; arm64 keeps `csel` anyway)
-        let args = [c"mimic".as_ptr(), c"-x86-cmov-converter=false".as_ptr()];
+        // (+35–60% on x86; arm64 keeps `csel` anyway). Nor a select into
+        // a branch before it, for an arm thought costly to compute: a
+        // fact turning `(s - 1) ⌈ 0` into a saturating subtract made
+        // traffic's select on a hash a branch mispredicted one time in
+        // four (+30% on Zen 5)
+        let args = [c"mimic".as_ptr(), c"-x86-cmov-converter=false".as_ptr(), c"-disable-cgp-select2branch".as_ptr()];
         unsafe { inkwell::llvm_sys::support::LLVMParseCommandLineOptions(args.len() as i32, args.as_ptr(), std::ptr::null()) };
     });
     let triple = match &settings.triple {
@@ -379,6 +383,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         ir_exit_top: 0,
         reg_lists: std::collections::HashMap::new(),
         ir_ranges: std::collections::HashMap::new(),
+        ir_ranges0: std::collections::HashMap::new(),
         ir_tuples: std::collections::HashMap::new(),
         below: Vec::new(),
         ge: Vec::new(),
@@ -837,6 +842,8 @@ struct Cg<'ctx, 'p> {
     /// In the IR function being compiled: the range of each number whose
     /// range is known (see range.rs), by value.
     ir_ranges: std::collections::HashMap<u32, range::Range>,
+    /// the same without what calls give parameters (for bounds checks)
+    ir_ranges0: std::collections::HashMap<u32, range::Range>,
     /// the ranges of a tuple's parts made in registers, by value
     ir_tuples: std::collections::HashMap<u32, Vec<Option<range::Range>>>,
     /// Facts on variables, by slot (see range.rs): (c, xs), `c` below
@@ -1542,6 +1549,17 @@ impl<'ctx> Cg<'ctx, '_> {
         let ty = self.ctx.metadata_node(&[self.ctx.metadata_string(kind).into(), root.into(), zero.into()]);
         let tag = self.ctx.metadata_node(&[ty.into(), ty.into(), zero.into()]);
         i.set_metadata(tag, self.ctx.get_kind_id("tbaa")).map_err(|e| e.to_string())
+    }
+
+    /// The range of the i64 a load reads (`!range`), known to LLVM.
+    pub(crate) fn range_md(&self, x: BasicValueEnum<'ctx>, (lo, hi): range::Range) -> R<()> {
+        if hi == i64::MAX || lo > hi {
+            return Ok(());
+        }
+        let i64t = self.ctx.i64_type();
+        let md = self.ctx.metadata_node(&[i64t.const_int(lo as u64, true).into(), i64t.const_int((hi + 1) as u64, true).into()]);
+        let inst = unsafe { inkwell::values::InstructionValue::new(inkwell::values::AsValueRef::as_value_ref(&x)) };
+        inst.set_metadata(md, self.ctx.get_kind_id("range")).map_err(|e| e.to_string())
     }
 
     fn val_ty(&self) -> inkwell::types::StructType<'ctx> {
@@ -6771,13 +6789,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 let x = self.b.build_load(i64t, ep, "").s()?;
                 self.tbaa(x, "elem")?;
                 // the numbers the list holds (elems.rs): known to LLVM too
-                if let Some((lo, hi)) = self.elem_hint.take()
-                    && hi < i64::MAX
-                    && lo <= hi
-                {
-                    let md = self.ctx.metadata_node(&[i64t.const_int(lo as u64, true).into(), i64t.const_int((hi + 1) as u64, true).into()]);
-                    let inst = unsafe { inkwell::values::InstructionValue::new(inkwell::values::AsValueRef::as_value_ref(&x)) };
-                    inst.set_metadata(md, self.ctx.get_kind_id("range")).map_err(|e| e.to_string())?;
+                if let Some(r) = self.elem_hint.take() {
+                    self.range_md(x, r)?;
                 }
                 V::I(x.into_int_value())
             }

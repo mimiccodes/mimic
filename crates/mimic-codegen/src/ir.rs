@@ -142,11 +142,19 @@ impl<'ctx> Cg<'ctx, '_> {
     /// The range of the number `op` makes, when known (see range.rs): of
     /// constants, operators on numbers whose ranges are known, and calls of
     /// functions of numbers.
-    fn ir_range(&self, op: &Op) -> Option<crate::range::Range> {
-        let get = |v: &mimic_ir::Val| self.ir_ranges.get(&v.0).copied();
+    ///
+    /// `params`: with what every call gives the function's parameters
+    /// (elems.rs); without, the ranges a bounds check relies on (a check
+    /// made once from a parameter's range is not hoisted out of the loop a
+    /// function calling itself becomes: `segments` +73%).
+    fn ir_range(&self, op: &Op, params: bool) -> Option<crate::range::Range> {
+        let map = if params { &self.ir_ranges } else { &self.ir_ranges0 };
+        let get = |v: &mimic_ir::Val| map.get(&v.0).copied();
         match op {
             Op::Int(n) => Some((*n, *n)),
-            Op::Get(v, k) => *self.ir_tuples.get(&v.0)?.get(*k as usize)?,
+            // a parameter: what every call gives it (elems.rs)
+            Op::Param(n) | Op::Take(n) if params => self.elems.get(crate::elems::FKey::Num(self.cur_fid?, *n as usize)),
+            Op::Get(v, k) if params => *self.ir_tuples.get(&v.0)?.get(*k as usize)?,
             Op::Bin(o, a, b) => crate::range::binary(*o, get(a), get(b)),
             // an element: the range of the numbers its list holds (elems.rs)
             Op::Index(v, _, _) => self.ir_elems.get(&v.0).copied(),
@@ -162,6 +170,18 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             _ => None,
         }
+    }
+
+    /// `(x << r | x >>> (32 - r)) & 0xFFFFFFFF` with `x` in 0 … 2³² - 1
+    /// and `r` in 1 … 31: the 32 bits rotated left by `r`.
+    fn rotl32(&self, x: IntValue<'ctx>, r: IntValue<'ctx>) -> R<IntValue<'ctx>> {
+        let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
+        let b = &self.b;
+        let lo = b.build_int_truncate(x, i32t, "").s()?;
+        let r32 = b.build_int_truncate(r, i32t, "").s()?;
+        let fshl = inkwell::intrinsics::Intrinsic::find("llvm.fshl").ok_or("no llvm.fshl")?.get_declaration(&self.module, &[i32t.into()]).ok_or("no llvm.fshl")?;
+        let rot = b.build_call(fshl, &[lo.into(), lo.into(), r32.into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value();
+        b.build_int_z_extend(rot, i64t, "").s()
     }
 
     /// The range of the numbers a list `op` gives holds, when known: a
@@ -181,9 +201,9 @@ impl<'ctx> Cg<'ctx, '_> {
     pub(crate) fn ir_body(&mut self, f: &Function) -> R<V<'ctx>> {
         // (IR values are numbered afresh in each function: what is known of
         // them is the function's own)
-        let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems));
+        let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems), std::mem::take(&mut self.ir_ranges0));
         let r = self.ir_body_in(f);
-        (self.ir_ranges, self.ir_tuples, self.ir_elems) = saved;
+        (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0) = saved;
         r
     }
 
@@ -253,10 +273,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 let rs = xs.iter().map(|x| self.ir_ranges.get(&x.0).copied()).collect();
                 self.ir_tuples.insert(i.dst.0, rs);
             }
-            if i.ty == mimic_ir::Ty::I64
-                && let Some(rg) = self.ir_range(&i.op)
-            {
-                self.ir_ranges.insert(i.dst.0, rg);
+            if i.ty == mimic_ir::Ty::I64 {
+                if let Some(rg) = self.ir_range(&i.op, true) {
+                    self.ir_ranges.insert(i.dst.0, rg);
+                }
+                if let Some(rg) = self.ir_range(&i.op, false) {
+                    self.ir_ranges0.insert(i.dst.0, rg);
+                }
             }
             if matches!(i.ty, mimic_ir::Ty::List(mimic_check::types::Ty::Arr(El::I64, _)))
                 && let Some(rg) = self.ir_elems_of(&i.op)
@@ -312,6 +335,17 @@ impl<'ctx> Cg<'ctx, '_> {
                     let bv = self.b.build_load(self.repr(lt), slot, name).s()?;
                     self.b.build_store(slot, self.ptr.const_null()).s()?;
                     self.val_of(bv, lt, true)
+                }
+                // `(x << r | x >>> (32 - r)) & 0xFFFFFFFF`: a 32-bit rotate
+                // (x known to fit in 32 bits and r in 1 … 31: its ranges)
+                Op::Bin(mimic_syntax::ast::BinOp::BitAnd, a, b)
+                    if let Some((x, rr)) = rotate32(f, r, *a, *b)
+                        && self.ir_ranges.get(&x.0).is_some_and(|&(lo, hi)| lo >= 0 && hi <= 0xFFFF_FFFF)
+                        && self.ir_ranges.get(&rr.0).is_some_and(|&(lo, hi)| lo >= 1 && hi <= 31) =>
+                {
+                    let (x, rr) = (self.to_i64(get(vals, x)?)?, self.to_i64(get(vals, rr)?)?);
+                    let v = self.rotl32(x, rr)?;
+                    self.as_ty(V::I(v), ty, "operator result")?
                 }
                 Op::Bin(op, a, b) => {
                     // `div`, `%`: a dividend not negative and a positive
@@ -444,7 +478,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     for ((name, v, t), m) in uses.iter().zip(moves) {
                         let ct = checker_ty(*t);
                         // a number keeps its range (range.rs)
-                        let rng = if ct == crate::Ty::I64 { self.ir_ranges.get(&v.0).copied() } else { None };
+                        let rng = if ct == crate::Ty::I64 { self.ir_ranges0.get(&v.0).copied() } else { None };
                         // its last use: owned by the expression's slot, moved
                         // on where the old path can, released after it if not
                         if *m {
@@ -828,7 +862,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 Op::Index(v, k, el) => {
                     let b = self.boxed(get(vals, *v)?)?;
                     let i = self.to_i64(get(vals, *k)?)?;
-                    let bound = match self.ir_ranges.get(&k.0) {
+                    let bound = match self.ir_ranges0.get(&k.0) {
                         Some(&(lo, hi)) if lo >= 0 && hi < i64::MAX => crate::range::Bound::Max(hi),
                         _ => crate::range::Bound::Unknown,
                     };
@@ -1979,4 +2013,26 @@ impl<'ctx> Cg<'ctx, '_> {
         let owned = matches!(ty, Ty::Arr(..) | Ty::Obj(_) | Ty::Tup(_)) && matches!(self.val_of(phi.as_basic_value(), ty, false), V::P(..));
         Ok(self.val_of(phi.as_basic_value(), ty, owned))
     }
+}
+
+/// The instruction defining `v`: in the function's body or the region
+/// being compiled.
+fn def_of<'f>(f: &'f Function, r: &'f Region, v: mimic_ir::Val) -> Option<&'f Op> {
+    r.insts.iter().chain(&f.body.insts).find(|i| i.dst == v).map(|i| &i.op)
+}
+
+/// `(x << r | x >>> (32 - r)) & 0xFFFFFFFF` (either order of `|` and of
+/// `&`): its `x` and `r`.
+fn rotate32(f: &Function, r: &Region, a: mimic_ir::Val, b: mimic_ir::Val) -> Option<(mimic_ir::Val, mimic_ir::Val)> {
+    use mimic_syntax::ast::BinOp::*;
+    let int = |v| matches!(def_of(f, r, v), Some(Op::Int(n)) if *n == 0xFFFF_FFFF);
+    let or = if int(b) { a } else if int(a) { b } else { return None };
+    let Some(Op::Bin(BitOr, p, q)) = def_of(f, r, or) else { return None };
+    let parts = |s, u| -> Option<(mimic_ir::Val, mimic_ir::Val)> {
+        let Some(Op::Bin(Shl, x, rr)) = def_of(f, r, s) else { return None };
+        let Some(Op::Bin(UShr, x2, t)) = def_of(f, r, u) else { return None };
+        let Some(Op::Bin(Sub, c, rr2)) = def_of(f, r, *t) else { return None };
+        (x == x2 && rr == rr2 && matches!(def_of(f, r, *c), Some(Op::Int(32)))).then_some((*x, *rr))
+    };
+    parts(*p, *q).or_else(|| parts(*q, *p))
 }
