@@ -1,0 +1,24 @@
+module main
+
+// push of text onto a list of text is a list of text (typed, not dynamic):
+// the fields of a line, a quoted field kept whole
+
+fn fields(line: str) -> [str] {
+    match find(line, "\"") {
+        None => split(line, ","),
+        Some(q) => {
+            let before = split(slice(line, 0, q - 1), ",")
+            let rest = slice(line, q + 1, ≢ line)
+            let close = find(rest, "\"") else { return push(before, rest) }
+            push(before, slice(rest, 0, close))
+        }
+    }
+}
+
+fn main() {
+    let a = fields("1,ann,30,Rome")
+    let b = fields("2,bob,41,\"Springfield, IL\"")
+    let c = fields("3,cy,\"open")
+    print((a, ≢ a, b, ≢ b, c, ≢ c))
+    print(push(push(a, "x"), "y") ¨ (s => ≢ s))
+}
