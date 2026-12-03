@@ -267,9 +267,27 @@ impl Ty {
             // the heap: its declared type; a field read of known length is
             // left to the old path, its type not the declared one)
             C::Obj(id) if mimic_check::types::obj_args(id).is_empty() && matches!(p.types[mimic_check::types::obj_tid(id)].decl.kind, mimic_syntax::ast::TypeKind::Record(_)) => Ty::Rec(C::Obj(mimic_check::types::obj_tid(id) as u32)),
+            // (a tuple holding a list or a record: a tuple on the heap, as
+            // the old path makes one, its parts read as a record's fields)
+            C::Tup(_) if heap_tuple(p, t).is_some() => Ty::Rec(t),
             _ => return None,
         })
     }
+}
+
+/// The IR types of the parts of a tuple held on the heap: 2 to 4 numbers,
+/// truth values, lists and records, one at least a list or a record (one of
+/// numbers alone is kept in registers).
+pub fn heap_tuple(p: &mimic_check::Program, t: mimic_check::types::Ty) -> Option<Vec<Ty>> {
+    let mimic_check::types::Ty::Tup(id) = t else { return None };
+    if parts(p, t).is_some() {
+        return None;
+    }
+    let es = mimic_check::types::tuple_elems(id).into_iter().map(|c| Ty::of(p, c)).collect::<Option<Vec<_>>>()?;
+    let ok = (2..=4).contains(&es.len())
+        && es.iter().all(|t| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_))))
+        && es.iter().any(|t| matches!(t, Ty::List(_) | Ty::Rec(_)));
+    ok.then_some(es)
 }
 
 /// A short list's element type and length (1 … 16 numbers or truth values).
