@@ -1289,6 +1289,28 @@ impl Lower<'_> {
         (op == "push" && self.ty(&args[0])? == bytes && self.ty(&args[1])? == Ty::I64).then_some((op, args))
     }
 
+    /// A call of the prelude's `sort`: it makes a new list, never changing
+    /// the one it is given (so a record's field it reads is not taken over).
+    fn sort_call(&self, e: &Expr) -> bool {
+        let ExprKind::Call { callee, args } = &e.kind else { return false };
+        let ExprKind::Path(path) = &callee.kind else { return false };
+        if args.len() != 1 || path.len() == 1 && self.env.iter().any(|(n, ..)| *n == path[0]) {
+            return false;
+        }
+        let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return false };
+        matches!(&self.p.fns[f].kind, FnKind::Extern { decl, .. } if decl.intrinsic && decl.name == "sort" && self.p.mods[self.p.fns[f].module].name == "prelude")
+    }
+
+    /// `put(xs, i, x)` or `push(xs, x)` of numbers on a record's field
+    /// typed a short list of i64 (its length known: `stack: ⍳ 12 ¨ …`)
+    /// that the record holds on the heap as a list of i64 (see the field
+    /// check in `with`): a change of that list.
+    fn short_change<'e>(&self, e: &'e Expr) -> Option<(&'static str, &'e [Expr])> {
+        let (op, args) = self.prelude_change(e)?;
+        let short_i64 = |t: Option<Ty>| matches!(t, Some(Ty::Agg(a)) if crate::short_list(a).is_some_and(|(el, _)| el == mimic_check::types::El::I64));
+        (op != "concat" && short_i64(self.ty(&args[0])) && short_i64(self.ty(e)) && args[1..].iter().all(|a| self.ty(a) == Some(Ty::I64))).then_some((op, args))
+    }
+
     fn list_change<'e>(&self, e: &'e Expr) -> Option<(&'static str, &'e [Expr])> {
         let (op, args) = self.prelude_change(e)?;
         let list = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0));
@@ -1442,7 +1464,7 @@ impl Lower<'_> {
         let mut chain = Vec::new();
         let mut cur = x;
         loop {
-            let (op, args) = self.list_change(cur).or_else(|| self.byte_push(cur))?;
+            let (op, args) = self.list_change(cur).or_else(|| self.byte_push(cur)).or_else(|| self.short_change(cur))?;
             chain.push((op, &args[1..]));
             match &args[0].kind {
                 ExprKind::Field { base: fb, name } if name == n && matches!(&fb.kind, ExprKind::Path(q) if q == base) => break,
@@ -1711,11 +1733,15 @@ impl Lower<'_> {
                 let mut split: Option<(usize, &Expr, Option<Vec<(&'static str, &[Expr])>>, Option<Vec<(&'static str, &[Expr])>>)> = None;
                 for (n, x, _) in fields {
                     let k = fs.iter().position(|(m, _, _)| m == n)?;
+                    // (a change of a field the record holds as a list of
+                    // i64 or of bytes: a short list's changes are its)
+                    let int_field = Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, &fs[k].1)?).is_some_and(crate::int_list);
                     // `next: if d == 0 { push(k.next, w) } else { k.next }`:
                     // two updates, one changing the field in place and one
                     // keeping it, chosen by the condition (each branch's own
                     // values computed in that branch only)
                     if split.is_none()
+                        && int_field
                         && let Some(bp) = &bp
                         && let ExprKind::If { cond, then, els: Some(els) } = &x.kind
                         && then.stmts.is_empty()
@@ -1729,7 +1755,8 @@ impl Lower<'_> {
                         split = Some((k, cond.as_ref(), a, b));
                         continue;
                     }
-                    if let Some(bp) = &bp
+                    if int_field
+                        && let Some(bp) = &bp
                         && let Some(chain) = self.change_chain(bp, n, x)
                     {
                         let mut cs = Vec::new();
@@ -1745,6 +1772,7 @@ impl Lower<'_> {
                             if let ExprKind::Call { args, .. } = &y.kind
                                 && let Some(ExprKind::Field { base: fb, .. }) = args.first().map(|a| &a.kind)
                                 && matches!(&fb.kind, ExprKind::Path(q) if q == bp)
+                                && !self.sort_call(y)
                             {
                                 changes_field = true;
                             }
@@ -1754,6 +1782,12 @@ impl Lower<'_> {
                         }
                     }
                     let want = Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, &fs[k].1)?)?;
+                    // `next: []`: an empty list of the field's type (the
+                    // literal alone says nothing of its elements)
+                    if matches!(&x.kind, ExprKind::Array(xs) if xs.is_empty()) && matches!(want, Ty::List(_)) && self.ty(x).is_none_or(|t| t == want) {
+                        news.push((k as u32, self.embed_as(r, x, want)?));
+                        continue;
+                    }
                     let v = self.expr(r, x)?;
                     if self.types[v.0 as usize] != want {
                         return None;
