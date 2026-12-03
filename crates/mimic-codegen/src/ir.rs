@@ -321,6 +321,19 @@ impl<'ctx> Cg<'ctx, '_> {
                 Op::Int(n) => V::I(self.ctx.i64_type().const_int(*n as u64, true)),
                 Op::Float(x) => V::F(self.ctx.f64_type().const_float(*x)),
                 Op::Bool(b) => V::B(self.ctx.bool_type().const_int(*b as u64, false)),
+                // `let x = v else { … }`: whether `v` is `Some`/`Ok`, and its
+                // value (a reference of its own; a number unboxed), as the
+                // old path does
+                Op::IsOk(v) => {
+                    let o = self.basic(get(vals, *v)?);
+                    let ok = self.call_rt("mim_unwrap_ok", &[o.into()])?.ok_or("internal compiler error: mim_unwrap_ok gave nothing")?.into_int_value();
+                    V::B(self.b.build_int_compare(inkwell::IntPredicate::NE, ok, self.ctx.i64_type().const_zero(), "").s()?)
+                }
+                Op::Payload(v) => {
+                    let o = self.basic(get(vals, *v)?);
+                    let x = self.call_rt_ptr("mim_obj_get", &[o.into(), self.ctx.i64_type().const_zero().into()])?;
+                    self.as_ty(x, ty, "the value of `let … else`")?
+                }
                 Op::Unit => self.null(),
                 Op::Param(n) => {
                     let name = &f.params[*n as usize].0;
