@@ -2048,8 +2048,14 @@ impl<'ctx> Cg<'ctx, '_> {
         let mut incoming: Vec<(BasicValueEnum<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> = Vec::new();
         // (records kept in registers each branch gives: merged field by field)
         let mut recs: Vec<(RegRec<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> = Vec::new();
+        // (each branch starts from the records in registers as they were
+        // before it: one branch putting one back together for the old path
+        // (its lists made held once again) must not hand the other its
+        // values, which do not reach there; nor the code after the `if`)
+        let before = self.reg_recs.clone();
         for (bb, region) in [(then_bb, then), (else_bb, els)] {
             self.b.position_at_end(bb);
+            self.reg_recs.clone_from(&before);
             let v = self.ir_region(f, region, vals)?;
             if let Some(rr) = region.result.and_then(|x| self.reg_recs.get(&x.0)).cloned() {
                 if !self.terminated() {
@@ -2070,6 +2076,9 @@ impl<'ctx> Cg<'ctx, '_> {
             }
         }
         self.b.position_at_end(merge_bb);
+        // (what the branches made is theirs; the records from before the
+        // `if` as they were)
+        self.reg_recs = before;
         if !recs.is_empty() {
             if !incoming.is_empty() {
                 return Err("internal compiler error: an `if` giving a record in registers from one branch only".into());
