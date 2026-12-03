@@ -1,0 +1,49 @@
+module main
+
+// Tuples holding lists or records, compiled by the Mimic IR: a `settle`
+// over one, built in each branch of nested `if`s, its parts read by
+// `let (…) = s` and `s.0`, the lists changed in place.
+
+type P = { name: str, xs: [i64] }
+
+// for each bracket, where its partner is (as `brainf` matches them)
+fn partners(prog: [i64]) -> [i64] {
+    let (_, _, jump) = (0, ⍳ 0 ¨ (_ => 0), ⍳ ≢ prog ¨ (_ => 0)) ▷ settle(s => {
+        let (i, open, jump) = s
+        if prog[i] == 91 { (i + 1, push(open, i), jump) }
+        else if prog[i] == 93 {
+            let j = open[≢ open - 1]
+            (i + 1, open ↓ ¯1, put(put(jump, i, j), j, i))
+        } else { (i + 1, open, jump) }
+    }, s => s.0 == ≢ prog)
+    jump
+}
+
+// a tuple chosen by an `if`, outside a loop
+fn pick(xs: [i64], k: i64) -> [i64] {
+    let t = if k == 0 { (0, xs) } else if k == 1 { (1, push(xs, 1)) } else { (2, xs ↓ 1) }
+    push(t.1, t.0)
+}
+
+// numbers of each kind and a record beside the list
+fn walk(n: i64) -> (f64, bool, P) {
+    let (_, x, b, p) = (0, 0.5, false, P { name: "p", xs: ⍳ 0 ¨ (_ => 0) }) ▷ settle(s => {
+        let (i, x, b, p) = s
+        if i % 3 == 0 { (i + 1, x * 2.0, not b, { p with xs: push(p.xs, i) }) }
+        else { (i + 1, x + 1.0, b, p) }
+    }, s => s.0 == n)
+    (x, b, p)
+}
+
+fn main() {
+    print(partners([91 1 91 93 93 1]))
+    print(partners([1 1 1]))
+    print(partners([91 91 1 93 1 93]))
+    print(pick([5 6 7], 0))
+    print(pick([5 6 7], 1))
+    print(pick([5 6 7], 2))
+    let (x, b, p) = walk(10)
+    print("{x} {b} {p.name} {p.xs}")
+    let (y, c, q) = walk(0)
+    print("{y} {c} {≢ q.xs}")
+}

@@ -190,6 +190,8 @@ impl<'ctx> Cg<'ctx, '_> {
         use crate::elems::FKey;
         match op {
             Op::Param(n) | Op::Take(n) => self.elems.get(FKey::Param(self.cur_fid?, *n as usize)),
+            // (a tuple's part: nothing known)
+            Op::Field { tid, .. } if *tid == usize::MAX => None,
             Op::Field { tid, k, .. } => self.elems.get(FKey::Field(mimic_check::types::obj_tid(*tid as u32) as u32, *k as usize)),
             Op::Call { callee, .. } => self.elems.get(FKey::Ret(*callee)),
             _ => None,
@@ -611,7 +613,11 @@ impl<'ctx> Cg<'ctx, '_> {
                         let x = self.b.build_load(self.ptr, fp, "field").s()?;
                         self.tbaa(x, "slot")?;
                         let x = x.into_pointer_value();
-                        let v = if let (V::P(_, true), true) = (base, *take) {
+                        // (a number boxed, a tuple's part: read as it is,
+                        // no reference of its own taken to unbox it)
+                        let v = if matches!(i.ty, mimic_ir::Ty::I64 | mimic_ir::Ty::F64 | mimic_ir::Ty::Bool) {
+                            V::P(x, false)
+                        } else if let (V::P(_, true), true) = (base, *take) {
                             // the field's last read (own.rs field_takes): taken
                             // out when the record is held once, else a
                             // reference of its own as usual
@@ -2003,8 +2009,8 @@ impl<'ctx> Cg<'ctx, '_> {
         for (v, b) in &incoming {
             phi.add_incoming(&[(v, *b)]);
         }
-        // (a list or a record on the heap: owned from either branch)
-        let owned = matches!(ty, Ty::Arr(..) | Ty::Obj(_)) && matches!(self.val_of(phi.as_basic_value(), ty, false), V::P(..));
+        // (a list, a record or a tuple on the heap: owned from either branch)
+        let owned = matches!(ty, Ty::Arr(..) | Ty::Obj(_) | Ty::Tup(_)) && matches!(self.val_of(phi.as_basic_value(), ty, false), V::P(..));
         Ok(self.val_of(phi.as_basic_value(), ty, owned))
     }
 }

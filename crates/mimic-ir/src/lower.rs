@@ -111,7 +111,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     // expression: a record of its own kind, `encode`'s `(bytes, counts)`)
     let tail_tuple = match (spec.ret, decl.body.tail.as_deref()) {
         (mimic_check::types::Ty::Tup(tt), Some(t @ Expr { kind: ExprKind::Tuple(xs), .. }))
-            if Ty::of(p, spec.ret).is_none() && mimic_check::types::tuple_elems(tt).len() == xs.len() && mimic_check::types::tuple_elems(tt).iter().all(|e| Ty::of(p, *e).is_some()) =>
+            if crate::heap_tuple(p, spec.ret).is_some() && mimic_check::types::tuple_elems(tt).len() == xs.len() =>
         {
             Some((t as *const Expr, spec.ret))
         }
@@ -820,6 +820,27 @@ impl Lower<'_> {
                     }
                     self.env.extend(bound);
                 }
+                // `let (a, b) = s` of a tuple on the heap: its parts read
+                Stmt::LetTuple { names, value, .. } if matches!(self.ty(value), Some(Ty::Rec(mimic_check::types::Ty::Tup(_)))) => {
+                    let tt = self.ty(value)?;
+                    let Ty::Rec(t) = tt else { return None };
+                    let ps = crate::heap_tuple(self.p, t)?;
+                    if names.len() > ps.len() {
+                        return None;
+                    }
+                    let v = self.expr(r, value)?;
+                    for (k, n) in names.iter().enumerate() {
+                        if n == "_" {
+                            continue;
+                        }
+                        let pt = ps[k];
+                        if self.spec.tuple_lets.get(&(id(s), k)).and_then(|t| Ty::of(self.p, *t)) != Some(pt) {
+                            return None;
+                        }
+                        let x = self.emit(r, pt, Op::Field { base: v, tid: usize::MAX, k: k as u32, borrow: false, take: false }, value.span);
+                        self.env.push((n.clone(), x, pt));
+                    }
+                }
                 // `let (a, b) = t` of a tuple kept in registers: its parts
                 Stmt::LetTuple { names, value, .. } => {
                     let v = self.expr(r, value)?;
@@ -1021,13 +1042,7 @@ impl Lower<'_> {
             return None;
         }
         let t = *self.spec.exprs.get(&id(e))?;
-        let mimic_check::types::Ty::Tup(tup) = t else { return None };
-        if Ty::of(self.p, t).is_some() {
-            return None;
-        }
-        let es = mimic_check::types::tuple_elems(tup).into_iter().map(|c| Ty::of(self.p, c)).collect::<Option<Vec<_>>>()?;
-        let ok = (2..=4).contains(&es.len()) && es.iter().all(|t| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::List(_) | Ty::Rec(_)));
-        ok.then_some(es)
+        crate::heap_tuple(self.p, t)
     }
 
     /// The callee of `e`, when it is a call worth lowering in place: a user
@@ -1616,6 +1631,34 @@ impl Lower<'_> {
                 }
                 let fields: Vec<Val> = vals.into_iter().collect::<Option<_>>()?;
                 Some(self.emit(r, ty, Op::Record { tid, moves: vec![false; fields.len()], fields }, e.span))
+            }
+            // a tuple on the heap, from its parts
+            ExprKind::Tuple(xs) if matches!(ty, Ty::Rec(mimic_check::types::Ty::Tup(_))) => {
+                let Ty::Rec(t) = ty else { return None };
+                let ps = crate::heap_tuple(self.p, t)?;
+                if ps.len() != xs.len() {
+                    return None;
+                }
+                let mut fields = Vec::new();
+                for (x, pt) in xs.iter().zip(&ps) {
+                    let v = self.expr(r, x)?;
+                    if self.types[v.0 as usize] != *pt {
+                        return None;
+                    }
+                    fields.push(v);
+                }
+                Some(self.emit(r, ty, Op::Record { tid: usize::MAX, moves: vec![false; fields.len()], fields }, e.span))
+            }
+            // `s.k` of a tuple on the heap
+            ExprKind::Field { base, name } if matches!(self.ty(base)?, Ty::Rec(mimic_check::types::Ty::Tup(_))) => {
+                let Ty::Rec(t) = self.ty(base)? else { return None };
+                let ps = crate::heap_tuple(self.p, t)?;
+                let k: usize = name.parse().ok()?;
+                if *ps.get(k)? != ty {
+                    return None;
+                }
+                let b = self.expr(r, base)?;
+                Some(self.emit(r, ty, Op::Field { base: b, tid: usize::MAX, k: k as u32, borrow: false, take: false }, e.span))
             }
             // a field of a record on the heap, of the type it declares
             ExprKind::Field { base, name } if matches!(self.ty(base)?, Ty::Rec(_)) => {
