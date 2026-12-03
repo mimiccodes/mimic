@@ -99,16 +99,22 @@ def main():
             print(f"{name:<15} cpu={cpu:<24} C {c:.3f} s | " + " | ".join(f"{k} thr {v:.3f} s ({v / c:.2f}x)" for k, v in t.items()) + f" | {rows[-1][4]}", flush=True)
         # the same benchmarks by the base compiler, timed in turns with ours
         if a.base:
-            print(f"\nagainst {a.base} (one thread, best of 9 each, in turns)")
+            print(f"\nagainst {a.base} (one thread, best of 10 each, in turns, each first in turn)")
             for name in a.benches:
                 src = ROOT / "bench" / name
                 bexe, _ = mimic_build(a.base, src / "main.mim", d, "base", d / "home_base")
                 nexe = d / (name + "_mim" + EXE)
                 env = {"MIMIC_THREADS": "1"}
                 bt, nt = [], []
-                for _ in range(9):
-                    bt.append(best(bexe, env, 1))
-                    nt.append(best(nexe, env, 1))
+                # (each first in turn: a machine favouring the first or
+                # the second of two runs favours neither)
+                for k in range(10):
+                    if k % 2 == 0:
+                        bt.append(best(bexe, env, 1))
+                        nt.append(best(nexe, env, 1))
+                    else:
+                        nt.append(best(nexe, env, 1))
+                        bt.append(best(bexe, env, 1))
                 b, n = min(bt), min(nt)
                 print(f"{name:<15} base {b:.3f} s | new {n:.3f} s | {(n - b) / b * 100:+.0f}%", flush=True)
         # prefix_sum's parts: chunk size, and the reduce pass alone
