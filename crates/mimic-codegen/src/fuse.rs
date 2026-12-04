@@ -217,7 +217,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // runtime's each spreads them better: see heavy_text_each)
         // (and rows of numbers, each a list made for its element: a grid
         // `⍳ 9 ¨ (r => ⍳ 9 ¨ (c => …))`, its columns `⍳ 9 ¨ (c => g ¨ (row => row[c]))`)
-        (matches!(self.ty_of(e), Ty::Arr(El::Obj(_), _)) || self.ty_of(e) == Ty::Arr(El::Str, 0) || num_rows(self.ty_of(e)))
+        (matches!(self.ty_of(e), Ty::Arr(El::Obj(_), _)) || self.ty_of(e) == Ty::Arr(El::Str, 0) || (num_rows(self.ty_of(e)) && self.few_rows(args)))
             // (rows of a screen keep their own path: reused when unchanged)
             && !self.screen_rows(self.ty_of(e))
             && args.len() == 2
@@ -251,6 +251,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 None => true,
             },
         }
+    }
+
+    /// `⍳ k ¨ f` with `k` at most 16 when compiling: a few rows (a
+    /// sudoku's 9). Many rows (`life`'s 300 of 300 cells) keep the
+    /// runtime's map: as one loop with each row's own loop inlined into it,
+    /// `life` measured 9-12% slower on Linux (no change on Windows or macOS).
+    fn few_rows(&self, args: &[Expr]) -> bool {
+        matches!(args.first().map(|a| &a.kind), Some(ExprKind::Prim { prim: Prim::Iota, args: ia })
+            if ia.len() == 1 && self.range_of(&ia[0]).is_some_and(|(_, hi)| hi <= 16))
     }
 
     /// Whether `xs ¨ f`'s function may reach recursion (its calls, or
