@@ -2129,6 +2129,8 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_each_fn_memo" => ptr.fn_type(&[p, p, p], false),
             "mim_set_index" => void.fn_type(&[p, p, p], false),
             "mim_set_index_v" => ptr.fn_type(&[p, p, p], false),
+            "mim_map_has_i" | "mim_map_get_ii" => self.ctx.i64_type().fn_type(&[p, i64t], false),
+            "mim_map_set_ii" => ptr.fn_type(&[p, i64t, i64t], false),
             "mim_std_io_flush" => ptr.fn_type(&[], false),
             "mim_thread_count" => self.ctx.i64_type().fn_type(&[], false),
             "mim_set_in_v" => ptr.fn_type(&[p, i64t, p, p], false),
@@ -3750,6 +3752,17 @@ impl<'ctx> Cg<'ctx, '_> {
                             Ok(cg.basic(r).into_pointer_value())
                         })?;
                         self.b.build_store(slot, out).s()?;
+                    }
+                    // into a map of whole numbers to whole numbers: numbers,
+                    // a value already there changed in place
+                    Some(i) if int_keyed_map(t) == Some(Ty::I64) && self.ty_of(i) == Ty::I64 && self.ty_of(value) == Ty::I64 && self.cur_fn.is_some() => {
+                        let k = self.expr(i)?;
+                        let k = self.to_i64(k)?;
+                        let v = self.expr(value)?;
+                        let x = self.to_i64(v)?;
+                        let cur = self.b.build_load(self.ptr, slot, "").s()?;
+                        let out = self.call_rt_ptr("mim_map_set_ii", &[cur.into(), k.into(), x.into()])?;
+                        self.b.build_store(slot, self.basic(out)).s()?;
                     }
                     Some(i) => {
                         let iv = self.expr(i)?;
@@ -7260,6 +7273,25 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.drop_tmp(b)?;
                     return self.as_ty(V::I(r), ty, "result of `char_code`");
                 }
+                // has(m, k) of a map with whole-number keys: the key as a
+                // number, nothing boxed
+                if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
+                    && decl.intrinsic
+                    && decl.name == "has"
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && args.len() == 2
+                    && int_keyed_map(self.ty_of(&args[0])).is_some()
+                    && self.ty_of(&args[1]) == Ty::I64
+                {
+                    let m = self.expr(&args[0])?;
+                    let m = self.boxed(m)?;
+                    let k = self.expr(&args[1])?;
+                    let k = self.to_i64(k)?;
+                    let r = self.call_rt("mim_map_has_i", &[self.basic(m).into(), k.into()])?.ok_or("internal compiler error: mim_map_has_i gave nothing")?.into_int_value();
+                    self.drop_tmp(m)?;
+                    let b = self.b.build_int_compare(IntPredicate::NE, r, self.ctx.i64_type().const_zero(), "").s()?;
+                    return self.as_ty(V::B(b), ty, "result of `has`");
+                }
                 // sort of a list kept in registers (a 3×3 neighbourhood):
                 // sorted on the stack, back in registers, no heap list
                 if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
@@ -7713,6 +7745,17 @@ impl<'ctx> Cg<'ctx, '_> {
                 let e = if matches!(b, V::P(_, true)) { self.own(e)? } else { e };
                 self.drop_tmp(b)?;
                 self.as_ty(e, ty, "element")
+            }
+            // m[k] of a map of whole numbers to whole numbers: numbers in
+            // and out
+            ExprKind::Index { base, index } if int_keyed_map(self.ty_of(base)) == Some(Ty::I64) && self.ty_of(index) == Ty::I64 && ty == Ty::I64 => {
+                let b = self.expr(base)?;
+                let b = self.boxed(b)?;
+                let k = self.expr(index)?;
+                let k = self.to_i64(k)?;
+                let r = self.call_rt("mim_map_get_ii", &[self.basic(b).into(), k.into()])?.ok_or("internal compiler error: mim_map_get_ii gave nothing")?.into_int_value();
+                self.drop_tmp(b)?;
+                Ok(V::I(r))
             }
             ExprKind::Index { base, index } => {
                 let b = self.expr(base)?;
@@ -9046,6 +9089,18 @@ impl<'ctx> Cg<'ctx, '_> {
 fn counting_rc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("MIMIC_COUNT_RC").is_ok_and(|v| v == "1"))
+}
+
+
+/// The value type of a map whose keys are whole numbers (`[i64: V]`).
+fn int_keyed_map(t: Ty) -> Option<Ty> {
+    match t {
+        Ty::Map(id) => match mimic_check::types::map_kv(id) {
+            (Ty::I64, v) => Some(v),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[cfg(test)]

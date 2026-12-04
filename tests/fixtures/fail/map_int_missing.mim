@@ -1,0 +1,9 @@
+// expect-panic: key not found: 7
+module main
+
+// a missing key of a map of whole numbers stops the program as before
+
+fn main() {
+    let m: [i64: i64] = [1: 10, 2: 20]
+    print(m[7])
+}
