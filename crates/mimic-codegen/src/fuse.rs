@@ -215,7 +215,9 @@ impl<'ctx> Cg<'ctx, '_> {
         // (strings from anything it reads; from numbers or records by a
         // function that may be a lot of work, `⍳ 6 ¨ equalize`, the
         // runtime's each spreads them better: see heavy_text_each)
-        (matches!(self.ty_of(e), Ty::Arr(El::Obj(_), _)) || self.ty_of(e) == Ty::Arr(El::Str, 0))
+        // (and rows of numbers, each a list made for its element: a grid
+        // `⍳ 9 ¨ (r => ⍳ 9 ¨ (c => …))`, its columns `⍳ 9 ¨ (c => g ¨ (row => row[c]))`)
+        (matches!(self.ty_of(e), Ty::Arr(El::Obj(_), _)) || self.ty_of(e) == Ty::Arr(El::Str, 0) || num_rows(self.ty_of(e)))
             // (rows of a screen keep their own path: reused when unchanged)
             && !self.screen_rows(self.ty_of(e))
             && args.len() == 2
@@ -287,7 +289,9 @@ impl<'ctx> Cg<'ctx, '_> {
         // of lists too)
         let text = |t: Ty| t == Ty::Arr(El::Char, 0);
         let heap_row = |t: Ty| matches!(t, Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool, 0));
-        let simple = |t: Ty| simple_num(t) || (records && (matches!(t, Ty::Obj(_)) || text(t)));
+        // (a list of numbers made for each element: a row of a list of lists)
+        let num_list = |t: Ty| matches!(t, Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool, _));
+        let simple = |t: Ty| simple_num(t) || (records && (matches!(t, Ty::Obj(_)) || text(t) || (num_rows(self.ty_of(e)) && num_list(t))));
         // a record on the heap (or a string) comes in lent, as a pointer; a
         // flat one is read into registers first
         let simple_in = |t: Ty| simple_num(t) || matches!(t, Ty::Obj(_)) || text(t) || heap_row(t);
@@ -861,8 +865,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     call.add_attribute(inkwell::attributes::AttributeLoc::Function, always);
                 }
                 let r = call.try_as_basic_value().basic().ok_or("internal compiler error: ¨ function returns nothing")?;
-                // (a record made by the function is ours)
-                self.val_of(r, *rt, matches!(rt, Ty::Obj(_) | Ty::Arr(El::Char, 0)))
+                // (a record, a string or a list on the heap made by the
+                // function is ours)
+                self.val_of(r, *rt, matches!(rt, Ty::Obj(_) | Ty::Arr(El::Char | El::I64 | El::F64 | El::U8 | El::Bool, 0)))
             }
         })
     }
@@ -1587,9 +1592,13 @@ impl<'ctx> Cg<'ctx, '_> {
     /// `xs ¨ f` making records (see each_obj_fusible).
     pub(crate) fn fused_each_obj(&mut self, e: &Expr) -> R<V<'ctx>> {
         self.fused_at.set(Some(e.span));
-        let made = if self.ty_of(e) == Ty::Arr(El::Str, 0) { "strings" } else { "records" };
+        let made = match self.ty_of(e) {
+            Ty::Arr(El::Str, _) => "strings",
+            Ty::Arr(El::Rows(_), _) => "lists",
+            _ => "records",
+        };
         self.note(e.span, "fused", format!("`¨` building {made} is one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it"));
-        let Ty::Arr(el @ (El::Obj(_) | El::Str), _) = self.ty_of(e) else { return Err("internal compiler error: not a list of records".into()) };
+        let Ty::Arr(el @ (El::Obj(_) | El::Str | El::Rows(_)), _) = self.ty_of(e) else { return Err("internal compiler error: not a list of records".into()) };
         let mut plan = Plan::default();
         let root = self.build(e, &mut plan)?;
         let n = self.plan_len(&plan)?;
@@ -1832,8 +1841,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 let st = self.b.build_store(p, self.b.build_int_truncate(n, self.ctx.i8_type(), "").s()?).s()?;
                 self.tbaa(st, "elem")?;
             }
-            // a record or a string: the list takes a reference of its own
-            El::Obj(_) | El::Str => {
+            // a record, a string or a row: the list takes a reference of its own
+            El::Obj(_) | El::Str | El::Rows(_) => {
                 let p = unsafe { self.b.build_in_bounds_gep(self.ptr, base, &[i], "").s()? };
                 let b = self.boxed(v)?;
                 let b = self.own(b)?;
@@ -2504,4 +2513,9 @@ impl<'ctx> Cg<'ctx, '_> {
             _ => true,
         }
     }
+}
+
+/// A list of lists whose rows are lists of numbers (of any length).
+fn num_rows(t: Ty) -> bool {
+    matches!(t, Ty::Arr(El::Rows(id), _) if matches!(types::rows_of(id), Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool, _)))
 }
