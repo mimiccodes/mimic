@@ -863,6 +863,65 @@ impl Lower<'_> {
                     self.env.truncate(mark);
                     return v;
                 }
+                // `let mut x = v`: a value the assignments after it bind
+                // anew (`x = e`; `x[i] = e` a `put`), each a value of its
+                // own as a `let` is (no variable is ever shadowed, so the
+                // latest binding is the variable). Only where every
+                // assignment is in this block (see Stmt::Assign) and no
+                // lambda reads it (which would see it as when it was made).
+                Stmt::Let { name, mutable: true, ty: None, value, .. } if !read_in_lambda(name, &stmts[i + 1..], tail) => {
+                    let v = self.expr(r, value)?;
+                    let vt = self.ty(value)?;
+                    if self.spec.lets.get(&id(s)).is_some_and(|t| Ty::of(self.p, *t) != Some(vt)) {
+                        return None;
+                    }
+                    self.env.push((name.clone(), v, vt));
+                }
+                // an assignment in the block that holds its variable's
+                // `let mut` (one in a branch or a loop body would be lost
+                // with the branch's bindings: the old path's)
+                Stmt::Assign { name, index, value, span: asp } => {
+                    let at = self.env.iter().rposition(|(n, ..)| n == name)?;
+                    if at < mark {
+                        return None;
+                    }
+                    let (_, cur, t) = self.env[at].clone();
+                    let nv = match index {
+                        None => {
+                            let v = self.expr(r, value)?;
+                            if self.ty(value)? != t {
+                                return None;
+                            }
+                            v
+                        }
+                        // `xs[i] = x` of a short list of numbers kept in
+                        // registers: its element replaced (checked)
+                        Some(ix) if matches!(t, Ty::Agg(ct) if crate::short_list(ct).is_some()) => {
+                            let Ty::Agg(ct) = t else { return None };
+                            let (el, _) = crate::short_list(ct)?;
+                            if self.ty(ix)? != Ty::I64 || self.ty(value)? != Ty::of_el_ir(el) {
+                                return None;
+                            }
+                            let iv = self.expr(r, ix)?;
+                            let x = self.expr(r, value)?;
+                            self.emit(r, t, Op::SetAt(cur, iv, x), *asp)
+                        }
+                        // `xs[i] = x` of a list of i64 or of bytes on the
+                        // heap: a put
+                        Some(ix) => {
+                            if !matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::U8, 0))) {
+                                return None;
+                            }
+                            if self.ty(ix)? != Ty::I64 || self.ty(value)? != Ty::I64 {
+                                return None;
+                            }
+                            let iv = self.expr(r, ix)?;
+                            let x = self.expr(r, value)?;
+                            self.emit(r, t, Op::Put { list: cur, index: iv, value: x, moved: false }, *asp)
+                        }
+                    };
+                    self.env.push((name.clone(), nv, t));
+                }
                 Stmt::Let { name, mutable: false, ty, value, .. } => {
                     let v = self.expr(r, value)?;
                     let vt = self.ty(value)?;
@@ -2390,4 +2449,21 @@ impl Lower<'_> {
 /// makes (`⍳ n`, `xs × 2`).
 fn elementwise_list(t: Ty) -> bool {
     matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64, 0)))
+}
+
+/// Whether `name` is read inside a lambda in these statements or the tail.
+fn read_in_lambda(name: &str, stmts: &[Stmt], tail: Option<&Expr>) -> bool {
+    let found = std::cell::Cell::new(false);
+    let mut look = |x: &Expr| {
+        if let ExprKind::Lambda { body, .. } = &x.kind {
+            body.walk(&mut |y| {
+                if matches!(&y.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name) {
+                    found.set(true);
+                }
+            });
+        }
+    };
+    let b = mimic_syntax::ast::Block { stmts: stmts.to_vec(), tail: tail.map(|t| Box::new(t.clone())), span: Default::default() };
+    b.walk(&mut look);
+    found.get()
 }
