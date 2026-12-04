@@ -253,6 +253,20 @@ impl<'ctx> Cg<'ctx, '_> {
         }
     }
 
+    /// Whether `xs ¨ f`'s function may reach recursion (its calls, or
+    /// itself when named).
+    fn each_recurses(&mut self, e: &Expr) -> bool {
+        let ExprKind::Prim { prim: Prim::Each, args } = &e.kind else { return true };
+        let mut called = Vec::new();
+        let at = if let ExprKind::Lambda { body, .. } = &args[1].kind { &**body } else { e };
+        at.walk(&mut |x| {
+            if let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&id(x)).cloned()) {
+                called.push(k);
+            }
+        });
+        self.reaches_heavy(called)
+    }
+
     /// A list of lists whose rows are lists of numbers on the heap (each
     /// row lent to the element's function as it is).
     fn rows_in(&self, t: Ty) -> bool {
@@ -1607,7 +1621,12 @@ impl<'ctx> Cg<'ctx, '_> {
         let mode = Mode::Map(el);
         let k = self.emit_kernel(&root, &plan, mode)?;
         let ctx = self.pack_ctx(&plan, &[data, self.ctx.i64_type().const_zero().into()])?;
-        if heavy(&root) {
+        // a few rows (a sudoku's 9, `⍳ 9 ¨ (r => ⍳ 9 ¨ …)`), each a short
+        // list made with no recursion: run here, not timed for the pool
+        let few = n.get_sign_extended_constant().is_some_and(|c| (0..=16).contains(&c));
+        if few && matches!(el, El::Rows(_)) && !self.each_recurses(e) {
+            self.b.build_call(k, &[ctx.into(), self.ctx.i64_type().const_zero().into(), n.into()], "").s()?;
+        } else if heavy(&root) {
             self.timed_apply(n, k, ctx)?;
         } else {
             self.par_for(n, k, ctx)?;
