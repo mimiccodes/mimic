@@ -50,6 +50,7 @@ mod gpu;
 mod gpufn;
 mod dbg;
 mod simd;
+mod narrow;
 pub mod tonet;
 
 pub struct Settings {
@@ -393,6 +394,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         hdr_pre: HashMap::new(),
         hdr_use: None,
         rt_skip: false,
+        narrow_bytes: false,
         pending_split: None,
         split: None,
         split_ij: None,
@@ -865,6 +867,9 @@ struct Cg<'ctx, 'p> {
     hdr_use: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
     /// the next lambda's loop has a few steps: no runtime ranges in it
     rt_skip: bool,
+    /// a kernel writing bytes is being made: a map's function in it runs
+    /// as its narrow version where it has one (narrow.rs)
+    narrow_bytes: bool,
     /// `⍳ m ¨ (p => … p div w … p % w …)`, `w` a capture: `w`, for the
     /// lambda compiled next, which then takes `p div w` and `p % w` as two
     /// more arguments (its kernel runs rows and columns as two loops)
