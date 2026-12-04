@@ -289,6 +289,47 @@ mim_val *mim_std_find_index(mim_val *s, mim_val *p) {
     return mim_int(find_bytes((const char *)s->data, s->len, (const char *)p->data, p->len, 0));
 }
 
+/* ==== text views (codegen view.rs) ==========================================
+ * A text as its bytes and length, no value: what `find`, `slice` and
+ * `parse_int` do over one, exactly as the versions over values do (the same
+ * positions, edges and numbers). */
+
+int64_t mim_view_find(const char *a, int64_t n, const char *b, int64_t m) {
+    return find_bytes(a, n, b, m, 0);
+}
+
+/* slice(text, i, j) of a view (as mim_std_slice): its length, the index of
+ * its first byte in *from */
+int64_t mim_view_slice(const char *a, int64_t n, int64_t i, int64_t j, int64_t *from) {
+    if (i < 0) i += n;
+    if (j < 0) j += n;
+    i = i < 0 ? 0 : i > n ? n : i;
+    j = j < 0 ? 0 : j > n ? n : j;
+    while (i > 0 && i < n && ((unsigned char)a[i] & 0xC0) == 0x80) i--;
+    while (j < n && j > 0 && ((unsigned char)a[j] & 0xC0) == 0x80) j++;
+    *from = i;
+    return j > i ? j - i : 0;
+}
+
+/* parse_int(text) of a view: 1 and the number in *out, or 0 (as strtoll
+ * reads it for is_int/to_int: blanks first, a sign, decimal digits to the
+ * end, nothing past the range of i64) */
+int32_t mim_view_parse_int(const char *a, int64_t n, int64_t *out) {
+    int64_t i = 0;
+    while (i < n && (a[i] == ' ' || (a[i] >= '\t' && a[i] <= '\r'))) i++;
+    int neg = 0;
+    if (i < n && (a[i] == '+' || a[i] == '-')) neg = a[i++] == '-';
+    if (i >= n) return 0;
+    uint64_t lim = neg ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX, x = 0;
+    for (; i < n; i++) {
+        unsigned d = (unsigned)((unsigned char)a[i] - '0');
+        if (d > 9 || x > (lim - d) / 10) return 0;
+        x = x * 10 + d;
+    }
+    *out = neg ? (int64_t)(0 - x) : (int64_t)x;
+    return 1;
+}
+
 mim_val *mim_std_replace(mim_val *s, mim_val *from, mim_val *to) {
     const char *a = str_arg(s, "replace"), *f = str_arg(from, "replace"), *t = str_arg(to, "replace");
     if (from->len == 0) {

@@ -1,0 +1,22 @@
+example.org
+-1
+8080
+no separator here
+true
+llo
+hello
+hé
+éll
+naïve caf
+web
+empty
+other
+one
+single
+true
+false
+false
+[42 7 -13 -1 -1 -1 -1 -1 9223372036854775807 -1 -9223372036854775808 -1 7]
+["alpha" "beta" "gamma"]
+[1 22 -1]
+[false true false]

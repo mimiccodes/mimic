@@ -1,0 +1,68 @@
+module main
+
+// Functions that only look into their texts run over views (bytes and a
+// length, nothing made): the results are the same as over texts.
+
+fn before(s: str, sep: str) -> str {
+    let at = find(s, sep) else { return s }
+    slice(s, 0, at)
+}
+
+fn after(s: str, sep: str) -> str {
+    let at = find(s, sep) else { return "" }
+    slice(s, at + ≢ sep, ≢ s)
+}
+
+fn num(s: str) -> i64 {
+    let n = parse_int(s) else { return -1 }
+    n
+}
+
+fn tail(s: str, k: i64) -> str { slice(s, -k, ≢ s) }
+
+fn kind(s: str) -> str {
+    if starts_with(s, "http") { "web" } else if s == "" { "empty" } else { "other" }
+}
+
+fn first_word(s: str) -> str {
+    let at = find_index(s, " ")
+    if at < 0 { return s }
+    slice(s, 0, at)
+}
+
+fn same(a: str, b: str) -> bool { a == b and not (a != b) }
+
+fn host(u: str) -> str { before(after(after(u, "://"), "@"), ":") }
+
+fn main() {
+    let u = "https://ann:pw@example.org:8080/a/b?x=1#top"
+    print(host(u))
+    print(num(after(after(u, "@"), ":")))
+    print(num(before(after(after(u, "@"), ":"), "/")))
+    print(before("no separator here", "|"))
+    print(after("no separator here", "|") == "")
+    print(tail("hello", 3))
+    print(tail("hello", 9))
+    // slices never split a character
+    print(slice("héllo", 0, 2))
+    print(slice("héllo", 2, 5))
+    print(before("naïve café", "é"))
+    print(kind("https://x"))
+    print(kind(""))
+    print(kind("ftp://x"))
+    print(first_word("one two"))
+    print(first_word("single"))
+    print(same("abc", "abc"))
+    print(same("abc", "abd"))
+    print(same("ab", "abc"))
+    // numbers as parse_int reads them
+    let ns = [" 42", "+7", "-13", "-", "", "  ", "12a", "0x10", "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809", "007"]
+    print(ns ¨ (s => num(s)))
+    // texts made elsewhere (not constants) and results kept
+    let words = ["alpha=1", "beta=22", "gamma"]
+    let keys = words ¨ (w => before(w, "="))
+    let vals = words ¨ (w => num(after(w, "=")))
+    print(keys)
+    print(vals)
+    print(words ¨ (w => before(w, "=") == "beta"))
+}

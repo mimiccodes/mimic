@@ -51,6 +51,7 @@ mod gpufn;
 mod dbg;
 mod simd;
 mod narrow;
+mod view;
 pub mod tonet;
 
 pub struct Settings {
@@ -414,6 +415,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         after_args: Vec::new(),
         parts_fns: HashMap::new(),
         parts_queue: Vec::new(),
+        view_oks: HashMap::new(),
+        view_fns: HashMap::new(),
+        view_queue: Vec::new(),
         parts_mode: false,
         tail_ctx: false,
         want_parts_site: None,
@@ -923,6 +927,11 @@ struct Cg<'ctx, 'p> {
     /// parts, and the parts that call gave
     parts_fns: HashMap<(Key, Kind), FunctionValue<'ctx>>,
     parts_queue: Vec<(Key, Kind)>,
+    /// Text views (view.rs): which specialisations have a version over
+    /// views, those versions, and the ones still to compile
+    view_oks: HashMap<Key, bool>,
+    view_fns: HashMap<Key, FunctionValue<'ctx>>,
+    view_queue: Vec<Key>,
     parts_mode: bool,
     tail_ctx: bool,
     want_parts_site: Option<usize>,
@@ -2196,6 +2205,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_route" => self.ctx.i64_type().fn_type(&[p, i64t, p, p, p], false),
             "mim_std_bytes_from_lists" => ptr.fn_type(&[p], false),
             "mim_std_bytes_from_each" => ptr.fn_type(&[p, p], false),
+            "mim_str" => ptr.fn_type(&[p, i64t], false),
             other => panic!("unknown runtime function {other}"),
         };
         let f = self.module.add_function(name, ty, Some(Linkage::External));
@@ -2339,6 +2349,8 @@ impl<'ctx> Cg<'ctx, '_> {
         loop {
             if let Some((k, kind)) = self.queue.pop() {
                 self.define(&k, kind)?;
+            } else if let Some(k) = self.view_queue.pop() {
+                self.define_view(&k)?;
             } else if let Some((k, kind)) = self.parts_queue.pop() {
                 let fv = self.parts_fns[&(k.clone(), kind)];
                 self.parts_mode = true;
@@ -7159,6 +7171,16 @@ impl<'ctx> Cg<'ctx, '_> {
                     return self.construct(t, Some(v), vals);
                 }
                 let fid = self.resolve_fn(path)?;
+                // a function that only looks into its texts: over views
+                // (view.rs), its result made a text once
+                if let FnKind::User(_) = &self.p.fns[fid].kind
+                    && let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&id(e)).cloned())
+                    && args.len() == k.1.len()
+                    && self.view_ok(&k)
+                {
+                    let r = self.view_call(&k, args)?;
+                    return self.as_ty(r, ty, "result");
+                }
                 // join(chars(t) ¨ (c => …), sep): one pass over t's bytes
                 if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
                     && decl.intrinsic
