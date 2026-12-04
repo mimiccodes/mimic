@@ -7831,6 +7831,15 @@ impl<'ctx> Cg<'ctx, '_> {
             {
                 let a = self.expr(lhs)?;
                 let b = self.expr(rhs)?;
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    let pa = self.basic(a).into_pointer_value();
+                    let pb = self.basic(b).into_pointer_value();
+                    let eq = self.text_eq_inline(pa, pb)?;
+                    self.drop_tmp(a)?;
+                    self.drop_tmp(b)?;
+                    let r = if *op == BinOp::Eq { eq } else { self.b.build_not(eq, "").s()? };
+                    return Ok(V::B(r));
+                }
                 let (f, pred) = match op {
                     BinOp::Eq => ("mim_str_eq", IntPredicate::NE),
                     BinOp::Ne => ("mim_str_eq", IntPredicate::EQ),
@@ -8768,6 +8777,51 @@ impl<'ctx> Cg<'ctx, '_> {
         let f = self.module.get_function("mim_step_exit").unwrap_or_else(|| self.module.add_function("mim_step_exit", self.ctx.void_type().fn_type(&[i32t.into()], false), Some(Linkage::External)));
         self.b.build_call(f, &[old.into()], "").s()?;
         Ok(())
+    }
+
+    /// Whether two texts are equal, mostly without a call: the same text
+    /// (a shared one-letter text, `cs[l] == cs[r]` over `chars`), or a
+    /// length or a first byte that differ, decide at once (a text always
+    /// ends in a 0 byte, so the first byte of an empty one can be read);
+    /// one byte long and the same: equal; longer ones the runtime compares.
+    fn text_eq_inline(&mut self, pa: PointerValue<'ctx>, pb: PointerValue<'ctx>) -> R<IntValue<'ctx>> {
+        let (i64t, i8t) = (self.ctx.i64_type(), self.ctx.i8_type());
+        let bool_t = self.ctx.bool_type();
+        let fun = self.cur_fn.ok_or("internal compiler error: text comparison outside a function")?;
+        let start = self.b.get_insert_block().unwrap();
+        let lens_bb = self.ctx.append_basic_block(fun, "text_eq_len");
+        let bytes_bb = self.ctx.append_basic_block(fun, "text_eq_byte");
+        let more_bb = self.ctx.append_basic_block(fun, "text_eq_more");
+        let call_bb = self.ctx.append_basic_block(fun, "text_eq_call");
+        let done_bb = self.ctx.append_basic_block(fun, "text_eq_done");
+        let same = self.b.build_int_compare(IntPredicate::EQ, pa, pb, "").s()?;
+        self.b.build_conditional_branch(same, done_bb, lens_bb).s()?;
+        self.b.position_at_end(lens_bb);
+        let la = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), pa, 3, "").s()?, "").s()?.into_int_value();
+        let lb = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), pb, 3, "").s()?, "").s()?.into_int_value();
+        let same_len = self.b.build_int_compare(IntPredicate::EQ, la, lb, "").s()?;
+        self.b.build_conditional_branch(same_len, bytes_bb, done_bb).s()?;
+        self.b.position_at_end(bytes_bb);
+        let one = self.ctx.i32_type().const_int(1, false);
+        let da = unsafe { self.b.build_in_bounds_gep(self.val_ty(), pa, &[one], "").s()? };
+        let db = unsafe { self.b.build_in_bounds_gep(self.val_ty(), pb, &[one], "").s()? };
+        let ca = self.b.build_load(i8t, da, "").s()?.into_int_value();
+        let cb = self.b.build_load(i8t, db, "").s()?.into_int_value();
+        let same_first = self.b.build_int_compare(IntPredicate::EQ, ca, cb, "").s()?;
+        self.b.build_conditional_branch(same_first, more_bb, done_bb).s()?;
+        self.b.position_at_end(more_bb);
+        let short = self.b.build_int_compare(IntPredicate::SLE, la, i64t.const_int(1, false), "").s()?;
+        self.b.build_conditional_branch(short, done_bb, call_bb).s()?;
+        self.b.position_at_end(call_bb);
+        let r = self.call_rt("mim_str_eq", &[pa.into(), pb.into()])?.unwrap().into_int_value();
+        let called = self.b.build_int_compare(IntPredicate::NE, r, i64t.const_zero(), "").s()?;
+        let call_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done_bb).s()?;
+        self.b.position_at_end(done_bb);
+        let ph = self.b.build_phi(bool_t, "text_eq").s()?;
+        let (t, f) = (bool_t.const_int(1, false), bool_t.const_zero());
+        ph.add_incoming(&[(&t, start), (&f, lens_bb), (&f, bytes_bb), (&t, more_bb), (&called, call_end)]);
+        Ok(ph.as_basic_value().into_int_value())
     }
 
     /// `join(chars(t) ¨ (c => …), sep)` with a function giving text: one
