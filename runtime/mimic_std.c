@@ -1074,6 +1074,14 @@ typedef struct {
 
 #define MAP_META(m) ((map_meta *)(void *)(m)->desc)
 
+/* the hash of a whole-number key (as hash_val gives it for one boxed) */
+static inline uint64_t hash_i64(int64_t k) {
+    uint64_t x = (uint64_t)k + 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
 static uint64_t hash_val(const mim_val *v) {
     uint64_t h = 1469598103934665603ULL;
     if (!v) mim_panic("map key: missing value");
@@ -1081,12 +1089,8 @@ static uint64_t hash_val(const mim_val *v) {
         for (int64_t i = 0; i < v->len; i++) h = (h ^ ((const unsigned char *)v->data)[i]) * 1099511628211ULL;
         return h;
     }
-    if (v->rank == 0 && (v->dtype == MIM_I64 || v->dtype == MIM_BOOL || v->dtype == MIM_CHAR || v->dtype == MIM_I32)) {
-        uint64_t x = (uint64_t)geti(v, 0) + 0x9E3779B97F4A7C15ULL; /* (an i32 key equals the i64 of its value) */
-        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-        return x ^ (x >> 31);
-    }
+    if (v->rank == 0 && (v->dtype == MIM_I64 || v->dtype == MIM_BOOL || v->dtype == MIM_CHAR || v->dtype == MIM_I32))
+        return hash_i64(v->dtype == MIM_I64 ? *(const int64_t *)v->data : geti(v, 0)); /* (an i32 key equals the i64 of its value) */
     if (v->rank == 0 && IS_FLOAT(v->dtype)) {
         double d = getf(v, 0); /* (an f32 key hashes as its value) */
         uint64_t x;
@@ -1102,6 +1106,8 @@ static uint64_t hash_val(const mim_val *v) {
 static int vals_equal(const mim_val *a, const mim_val *b) {
     if (a == b) return 1;
     if (!a || !b) return 0;
+    /* two whole numbers (a map's i64 keys): their values */
+    if (a->dtype == MIM_I64 && b->dtype == MIM_I64 && a->rank == 0 && b->rank == 0) return *(const int64_t *)a->data == *(const int64_t *)b->data;
     if (is_str(a) || is_str(b)) return is_str(a) && is_str(b) && a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0;
     if (a->rank == 0 && b->rank == 0 && (IS_NUMDT(a->dtype) || a->dtype == MIM_CHAR) && (IS_NUMDT(b->dtype) || b->dtype == MIM_CHAR)) {
         if (IS_FLOAT(a->dtype) || IS_FLOAT(b->dtype)) return a->dtype == b->dtype && getf(a, 0) == getf(b, 0);
@@ -1306,6 +1312,78 @@ static void map_set(mim_val **slot, mim_val *k, mim_val *v) {
     mim_retain(k);
     mim_retain(v);
     map_put_raw(m, k, v);
+}
+
+/* ---- a map with whole-number keys, from compiled code (`[i64: i64]`): the
+ * key and the value as numbers, nothing boxed on the way ---------------- */
+
+/* index of the entry holding the whole number k, or -1 (as map_find) */
+static int64_t map_find_i(const mim_val *m, int64_t k, int64_t *slot_out) {
+    map_meta *meta = MAP_META(m);
+    mim_val **h = (mim_val **)m->data;
+    int64_t mask = meta->nslots - 1;
+    int64_t s = (int64_t)(hash_i64(k) & (uint64_t)mask);
+    for (;;) {
+        int64_t e = meta->slot[s];
+        if (e == 0) {
+            if (slot_out) *slot_out = s;
+            return -1;
+        }
+        const mim_val *x = h[2 * (e - 1)];
+        int eq;
+        if (x && x->rank == 0 && x->dtype == MIM_I64) {
+            eq = *(const int64_t *)x->data == k;
+        } else { /* (a key of another kind: compared as map_find does) */
+            mim_val *bk = mim_int(k);
+            eq = vals_equal(x, bk);
+            mim_release(bk);
+        }
+        if (eq) {
+            if (slot_out) *slot_out = s;
+            return e - 1;
+        }
+        s = (s + 1) & mask;
+    }
+}
+
+int64_t mim_map_has_i(mim_val *m, int64_t k) { return map_find_i(map_check(m, "has"), k, NULL) >= 0; }
+
+/* m[k] of a map of whole numbers to whole numbers */
+int64_t mim_map_get_ii(mim_val *m, int64_t k) {
+    int64_t e = map_find_i(map_check(m, "index"), k, NULL);
+    if (e < 0) {
+        mim_val *bk = mim_int(k);
+        map_get(m, bk); /* (stops the program, as m[k] does) */
+        mim_release(bk);
+    }
+    const mim_val *v = ((mim_val **)m->data)[2 * e + 1];
+    if (v && v->rank == 0 && v->dtype == MIM_I64) return *(const int64_t *)v->data;
+    return mim_as_i64((mim_val *)v);
+}
+
+/* m[k] = v on a `let mut` map of whole numbers (owned, given back): a value
+ * already there changed in place where nothing else holds the map or it */
+mim_val *mim_map_set_ii(mim_val *m, int64_t k, int64_t v) {
+    map_check(m, "index");
+    if (__atomic_load_n(&m->rc, __ATOMIC_ACQUIRE) == 1) {
+        int64_t e = map_find_i(m, k, NULL);
+        if (e >= 0) {
+            mim_val **h = (mim_val **)m->data;
+            mim_val *old = h[2 * e + 1];
+            if (old && old->rank == 0 && old->dtype == MIM_I64 && __atomic_load_n(&old->rc, __ATOMIC_ACQUIRE) == 1) {
+                *(int64_t *)old->data = v;
+            } else {
+                h[2 * e + 1] = mim_int(v);
+                mim_release(old);
+            }
+            return m;
+        }
+    }
+    mim_val *bk = mim_int(k), *bv = mim_int(v), *slot = m;
+    map_set(&slot, bk, bv);
+    mim_release(bk);
+    mim_release(bv);
+    return slot;
 }
 
 mim_val *mim_std_has(mim_val *m, mim_val *k) { return mim_bool(map_find(map_check(m, "has"), k, NULL) >= 0); }
