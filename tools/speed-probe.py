@@ -104,7 +104,7 @@ def main():
             for name in a.benches:
                 src = ROOT / "bench" / name
                 bexe, _ = mimic_build(a.base, src / "main.mim", d, "base", d / "home_base")
-                nexe = d / (name + "_mim" + EXE)
+                nexe = d / (src.name + "_mim" + EXE)
                 env = {"MIMIC_THREADS": "1"}
                 bt, nt = [], []
                 # (each first in turn: a machine favouring the first or
