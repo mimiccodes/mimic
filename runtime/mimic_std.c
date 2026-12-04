@@ -1069,8 +1069,13 @@ typedef struct {
     int64_t count;  /* live entries */
     int64_t cap;    /* entry capacity */
     int64_t nslots; /* power of two ≥ 2 × cap */
-    int64_t slot[]; /* entry index + 1, 0 = empty */
+    /* two words a slot: the entry index + 1 (0 = empty), SLOT_INT set when
+     * the key is a whole number, which is then the second word (a probe
+     * compares it there without reading the key's box) */
+    int64_t slot[];
 } map_meta;
+
+#define SLOT_INT ((int64_t)1 << 62)
 
 #define MAP_META(m) ((map_meta *)(void *)(m)->desc)
 
@@ -1196,7 +1201,7 @@ static mim_val *map_alloc(int64_t cap) {
     while (ns < 2 * cap) ns *= 2;
     mim_val *m = alloc(MIM_MAP, 0, 2 * cap);
     memset(m->data, 0, sizeof(mim_val *) * (size_t)(2 * cap));
-    map_meta *meta = (map_meta *)calloc(1, sizeof(map_meta) + sizeof(int64_t) * (size_t)ns);
+    map_meta *meta = (map_meta *)calloc(1, sizeof(map_meta) + 2 * sizeof(int64_t) * (size_t)ns);
     meta->cap = cap;
     meta->nslots = ns;
     m->desc = (const mim_desc *)(void *)meta;
@@ -1209,13 +1214,16 @@ static int64_t map_find(const mim_val *m, const mim_val *k, int64_t *slot_out) {
     mim_val **h = (mim_val **)m->data;
     int64_t mask = meta->nslots - 1;
     int64_t s = (int64_t)(hash_val(k) & (uint64_t)mask);
+    int kint = k->rank == 0 && k->dtype == MIM_I64;
+    int64_t kv = kint ? *(const int64_t *)k->data : 0;
     for (;;) {
-        int64_t e = meta->slot[s];
-        if (e == 0) {
+        int64_t w = meta->slot[2 * s];
+        if (w == 0) {
             if (slot_out) *slot_out = s;
             return -1;
         }
-        if (vals_equal(h[2 * (e - 1)], k)) {
+        int64_t e = w & ~SLOT_INT;
+        if ((kint && (w & SLOT_INT)) ? meta->slot[2 * s + 1] == kv : vals_equal(h[2 * (e - 1)], k)) {
             if (slot_out) *slot_out = s;
             return e - 1;
         }
@@ -1238,7 +1246,9 @@ static void map_put_raw(mim_val *m, mim_val *k, mim_val *v) {
     e = meta->count++;
     h[2 * e] = k;
     h[2 * e + 1] = v;
-    meta->slot[slot] = e + 1;
+    int kint = k->rank == 0 && k->dtype == MIM_I64;
+    meta->slot[2 * slot] = (e + 1) | (kint ? SLOT_INT : 0);
+    meta->slot[2 * slot + 1] = kint ? *(const int64_t *)k->data : 0;
 }
 
 /* a copy with room for `cap` entries */
@@ -1324,15 +1334,16 @@ static int64_t map_find_i(const mim_val *m, int64_t k, int64_t *slot_out) {
     int64_t mask = meta->nslots - 1;
     int64_t s = (int64_t)(hash_i64(k) & (uint64_t)mask);
     for (;;) {
-        int64_t e = meta->slot[s];
-        if (e == 0) {
+        int64_t w = meta->slot[2 * s];
+        if (w == 0) {
             if (slot_out) *slot_out = s;
             return -1;
         }
+        int64_t e = w & ~SLOT_INT;
         const mim_val *x = h[2 * (e - 1)];
         int eq;
-        if (x && x->rank == 0 && x->dtype == MIM_I64) {
-            eq = *(const int64_t *)x->data == k;
+        if (w & SLOT_INT) {
+            eq = meta->slot[2 * s + 1] == k;
         } else { /* (a key of another kind: compared as map_find does) */
             mim_val *bk = mim_int(k);
             eq = vals_equal(x, bk);
