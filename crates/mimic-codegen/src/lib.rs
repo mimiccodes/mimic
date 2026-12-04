@@ -35,7 +35,7 @@ use mimic_check::types::{self, El, Key, Spec, Ty, id};
 use mimic_check::{FnId, FnKind, ModId, Program, Resolved, TypeId};
 use mimic_syntax::ast::*;
 use mimic_syntax::glyphs::Prim;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::path::Path;
 use std::rc::Rc;
@@ -51,6 +51,7 @@ mod gpufn;
 mod dbg;
 mod simd;
 mod narrow;
+mod view;
 pub mod tonet;
 
 pub struct Settings {
@@ -414,6 +415,12 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         after_args: Vec::new(),
         parts_fns: HashMap::new(),
         parts_queue: Vec::new(),
+        view_oks: HashMap::new(),
+        view_fns: HashMap::new(),
+        view_queue: Vec::new(),
+        view_let_ids: HashSet::new(),
+        view_lens: HashMap::new(),
+        view_pins: HashSet::new(),
         parts_mode: false,
         tail_ctx: false,
         want_parts_site: None,
@@ -923,6 +930,17 @@ struct Cg<'ctx, 'p> {
     /// parts, and the parts that call gave
     parts_fns: HashMap<(Key, Kind), FunctionValue<'ctx>>,
     parts_queue: Vec<(Key, Kind)>,
+    /// Text views (view.rs): which specialisations have a version over
+    /// views, those versions, and the ones still to compile
+    view_oks: HashMap<Key, bool>,
+    view_fns: HashMap<Key, FunctionValue<'ctx>>,
+    view_queue: Vec<Key>,
+    /// `let`s that bind a view (view.rs), the length slot of each such
+    /// local (by its pointer slot), and the locals views point into (kept
+    /// to the end of their scope, never moved or released early)
+    view_let_ids: HashSet<usize>,
+    view_lens: HashMap<PointerValue<'ctx>, PointerValue<'ctx>>,
+    view_pins: HashSet<String>,
     parts_mode: bool,
     tail_ctx: bool,
     want_parts_site: Option<usize>,
@@ -2196,6 +2214,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_route" => self.ctx.i64_type().fn_type(&[p, i64t, p, p, p], false),
             "mim_std_bytes_from_lists" => ptr.fn_type(&[p], false),
             "mim_std_bytes_from_each" => ptr.fn_type(&[p, p], false),
+            "mim_str" => ptr.fn_type(&[p, i64t], false),
             other => panic!("unknown runtime function {other}"),
         };
         let f = self.module.add_function(name, ty, Some(Linkage::External));
@@ -2339,6 +2358,8 @@ impl<'ctx> Cg<'ctx, '_> {
         loop {
             if let Some((k, kind)) = self.queue.pop() {
                 self.define(&k, kind)?;
+            } else if let Some(k) = self.view_queue.pop() {
+                self.define_view(&k)?;
             } else if let Some((k, kind)) = self.parts_queue.pop() {
                 let fv = self.parts_fns[&(k.clone(), kind)];
                 self.parts_mode = true;
@@ -2586,6 +2607,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let consumed = self.consumed(k);
         self.move_at.clear();
         self.move_at.extend(sites.iter().flatten());
+        self.view_pins.clear();
         for (i, prm) in decl.params.iter().enumerate() {
             let t = spec.params[i];
             let slot = self.entry_alloca(t, &prm.name)?;
@@ -3384,6 +3406,8 @@ impl<'ctx> Cg<'ctx, '_> {
         // (the tail of a function returning parts: returned from here)
         let tail_here = std::mem::take(&mut self.tail_ctx);
         self.scopes.push(Vec::new());
+        // texts only looked into, kept as views (view.rs)
+        self.view_lets(b);
         // the end of `main`: the process exits next (see Cg::exit_fid)
         let at_exit = self.body_exit == Some(self.scopes.len());
         let lazy_mark = self.lazies.len();
@@ -3573,6 +3597,9 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         self.cover(stmt_span(s))?;
         match s {
+            Stmt::Let { name, value, .. } if self.view_let_ids.contains(&id(s)) && !self.fj.pre.contains_key(&id(value)) && self.view_stable(value) => {
+                self.view_let(name, value)?;
+            }
             Stmt::Let { name, mutable, value, span, .. } => {
                 let v = self.expr(value)?;
                 let t = self.cur_spec.as_ref().and_then(|sp| sp.lets.get(&id(s)).copied()).unwrap_or(Ty::Dyn);
@@ -6862,6 +6889,11 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn expr_plain(&mut self, e: &Expr) -> R<V<'ctx>> {
+        if !self.view_lens.is_empty()
+            && let Some(v) = self.view_local_expr(e)?
+        {
+            return Ok(v);
+        }
         let v = self.expr_raw(e)?;
         let ty = self.ty_of(e);
         match (self.in_regs(ty), v) {
@@ -7159,6 +7191,16 @@ impl<'ctx> Cg<'ctx, '_> {
                     return self.construct(t, Some(v), vals);
                 }
                 let fid = self.resolve_fn(path)?;
+                // a function that only looks into its texts: over views
+                // (view.rs), its result made a text once
+                if let FnKind::User(_) = &self.p.fns[fid].kind
+                    && let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&id(e)).cloned())
+                    && args.len() == k.1.len()
+                    && self.view_ok(&k)
+                {
+                    let r = self.view_call(&k, args)?;
+                    return self.as_ty(r, ty, "result");
+                }
                 // join(chars(t) ¨ (c => …), sep): one pass over t's bytes
                 if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
                     && decl.intrinsic
@@ -7573,6 +7615,7 @@ impl<'ctx> Cg<'ctx, '_> {
                             // its slot is empty already)
                             && !self.move_at.contains(&id(a))
                             && self.lookup(&p[0]).is_some_and(|l| l.owned)
+                            && !self.view_pins.contains(&p[0])
                             && owned::last_in_call(&p[0], body, id(e), id(a))
                         {
                             after.push((j, p[0].clone()));
