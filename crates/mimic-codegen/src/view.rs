@@ -563,6 +563,181 @@ impl<'ctx> Cg<'ctx, '_> {
         })
     }
 
+    // ---- views kept in locals ------------------------------------------
+    //
+    // `let rest = after(u, "://")` then `before(rest, "/")`, `≢ rest`: the
+    // text `rest` is only looked into, so it stays a view (its bytes are
+    // `u`'s) and is never made. Such a local is a pointer slot (the
+    // bytes) and a length slot (view_lens), held by nothing; what it
+    // points into is a constant or a local that is not changed, moved or
+    // released before the end of its scope (view_pins).
+
+    fn view_name<'a>(&self, e: &'a Expr) -> Option<&'a str> {
+        match &e.kind {
+            ExprKind::Path(p) if p.len() == 1 => Some(&p[0]),
+            _ => None,
+        }
+    }
+
+    /// The local `e` names when it is a view: its two slots.
+    fn view_local(&self, e: &Expr) -> Option<(PointerValue<'ctx>, PointerValue<'ctx>)> {
+        let l = self.lookup(self.view_name(e)?)?;
+        self.view_lens.get(&l.slot).map(|n| (l.slot, *n))
+    }
+
+    /// Mark the `let`s of `b` whose text can be a view: made by a call
+    /// over views or a slice, and every use of it in `b` looked into (an
+    /// argument of a call over views, `≢ x`, `slice(x, …)`), none in a
+    /// lambda.
+    pub(crate) fn view_lets(&mut self, b: &Block) {
+        let Some(sp) = self.cur_spec.clone() else { return };
+        for s in &b.stmts {
+            let Stmt::Let { name, mutable: false, ty: None, value, .. } = s else { continue };
+            if !sp.lets.get(&id(s)).is_some_and(|t| is_text(*t)) || !self.view_made(&sp, value) {
+                continue;
+            }
+            // the uses looked into
+            let mut into = HashSet::new();
+            let mut in_lambda = false;
+            let is_name = |x: &Expr| matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == *name);
+            b.walk(&mut |x| match &x.kind {
+                ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 && is_name(&args[0]) => {
+                    into.insert(id(&args[0]));
+                }
+                ExprKind::Call { callee, args } => match self.view_callee(self.cur_mod, callee) {
+                    Some(Callee::Slice) if args.len() == 3 && is_name(&args[0]) => {
+                        into.insert(id(&args[0]));
+                    }
+                    Some(Callee::User) => {
+                        if let Some(k) = sp.calls.get(&id(x)).cloned()
+                            && args.len() == k.1.len()
+                            && self.view_ok(&k)
+                        {
+                            for (a, t) in args.iter().zip(&k.1) {
+                                if is_text(*t) && is_name(a) {
+                                    into.insert(id(a));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                ExprKind::Lambda { body, .. } => body.walk(&mut |y| in_lambda |= is_name(y)),
+                _ => {}
+            });
+            let mut ok = !in_lambda;
+            b.walk(&mut |x| ok &= !is_name(x) || into.contains(&id(x)));
+            if ok {
+                self.view_let_ids.insert(id(s));
+            }
+        }
+    }
+
+    /// `e` makes a text a view can stand for: a call over views, or a slice.
+    fn view_made(&mut self, sp: &Spec, e: &Expr) -> bool {
+        let ExprKind::Call { callee, args } = &e.kind else { return false };
+        match self.view_callee(self.cur_mod, callee) {
+            Some(Callee::Slice) => args.len() == 3 && is_text(self.ty_in(sp, &args[0])),
+            Some(Callee::User) => sp.calls.get(&id(e)).cloned().is_some_and(|k| args.len() == k.1.len() && self.view_ok(&k) && self.specs.get(&k).is_some_and(|s| is_text(s.ret))),
+            _ => false,
+        }
+    }
+
+    /// Every text `e` (view_made) looks into lasts: a constant, a view, or a
+    /// local or parameter nothing changes.
+    pub(crate) fn view_stable(&mut self, e: &Expr) -> bool {
+        let Some(sp) = self.cur_spec.clone() else { return false };
+        self.stable_text(&sp, e)
+    }
+
+    fn stable_text(&mut self, sp: &Spec, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Str(_) => true,
+            ExprKind::Path(p) if p.len() == 1 => self.view_local(e).is_some() || self.lookup(&p[0]).is_some_and(|l| !l.mutable && is_text(l.ty)),
+            ExprKind::Call { callee, args } if self.view_made(sp, e) => match self.view_callee(self.cur_mod, callee) {
+                Some(Callee::Slice) => self.stable_text(sp, &args[0]),
+                _ => {
+                    let k = sp.calls[&id(e)].clone();
+                    args.iter().zip(&k.1).all(|(a, t)| !is_text(*t) || self.stable_text(sp, a))
+                }
+            },
+            _ => false,
+        }
+    }
+
+    /// The locals the texts of `e` (stable_text) are: pinned, so they stay
+    /// until the end of their scope.
+    fn pin_sources(&mut self, e: &Expr) {
+        let mut names = Vec::new();
+        e.walk(&mut |x| {
+            if let ExprKind::Path(p) = &x.kind
+                && p.len() == 1
+            {
+                names.push(p[0].clone());
+            }
+        });
+        for n in names {
+            let is_view = self.lookup(&n).is_some_and(|l| self.view_lens.contains_key(&l.slot));
+            if let Some(l) = self.scopes.iter_mut().rev().flat_map(|s| s.iter_mut().rev()).find(|l| l.name == n)
+                && is_text(l.ty)
+                && !is_view
+            {
+                l.moves = false;
+                self.view_pins.insert(n);
+            }
+        }
+    }
+
+    /// `let name = value` (view_lets, view_stable) as a view.
+    pub(crate) fn view_let(&mut self, name: &str, value: &Expr) -> R<()> {
+        self.pin_sources(value);
+        let mut temps = Vec::new();
+        let w = self.view_arg(value, Ty::Arr(El::Char, 0), &mut temps, &mut Vec::new())?;
+        if !temps.is_empty() {
+            return Err("internal compiler error: a view of a temporary text".into());
+        }
+        let W::T(a, n) = w else { return Err("internal compiler error: a view that is not a text".into()) };
+        let slot = self.entry_alloca(Ty::Arr(El::Char, 0), name)?;
+        let len = self.view_len_alloca()?;
+        self.b.build_store(slot, a).s()?;
+        self.b.build_store(len, n).s()?;
+        self.view_lens.insert(slot, len);
+        self.scopes.last_mut().unwrap().push(Local { name: name.to_string(), slot, ty: Ty::Arr(El::Char, 0), owned: false, mutable: false, moves: false, range: None });
+        Ok(())
+    }
+
+    fn view_len_alloca(&self) -> R<PointerValue<'ctx>> {
+        self.view_alloca()
+    }
+
+    /// A view local in ordinary code: `≢ x` its length, `slice(x, i, j)`
+    /// and anything else a text made of it (view_lets leaves only those).
+    pub(crate) fn view_local_expr(&mut self, e: &Expr) -> R<Option<V<'ctx>>> {
+        let i64t = self.ctx.i64_type();
+        match &e.kind {
+            ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 => {
+                let Some((_, len)) = self.view_local(&args[0]) else { return Ok(None) };
+                Ok(Some(V::I(self.b.build_load(i64t, len, "").s()?.into_int_value())))
+            }
+            ExprKind::Path(_) => {
+                let Some((slot, len)) = self.view_local(e) else { return Ok(None) };
+                let a = self.b.build_load(self.ptr, slot, "").s()?;
+                let n = self.b.build_load(i64t, len, "").s()?;
+                Ok(Some(self.call_rt_ptr("mim_str", &[a.into(), n.into()])?))
+            }
+            ExprKind::Call { callee, args } if args.len() == 3 && self.view_callee(self.cur_mod, callee) == Some(Callee::Slice) && self.view_local(&args[0]).is_some() => {
+                let mut temps = Vec::new();
+                let W::T(a, n) = self.view_arg(e, Ty::Arr(El::Char, 0), &mut temps, &mut Vec::new())? else { return Err("internal compiler error: a view slice".into()) };
+                let r = self.call_rt_ptr("mim_str", &[a.into(), n.into()])?;
+                for t in temps {
+                    self.drop_tmp(t)?;
+                }
+                Ok(Some(r))
+            }
+            _ => Ok(None),
+        }
+    }
+
     // ---- calls from ordinary code ---------------------------------------
 
     /// `e`, an argument of a call made over views: a view of the text it
@@ -572,8 +747,33 @@ impl<'ctx> Cg<'ctx, '_> {
     fn view_arg(&mut self, e: &Expr, t: Ty, temps: &mut Vec<V<'ctx>>, whole: &mut Vec<PointerValue<'ctx>>) -> R<W<'ctx>> {
         let i64t = self.ctx.i64_type();
         if is_text(t) {
+            if let Some((slot, len)) = self.view_local(e) {
+                let a = self.b.build_load(self.ptr, slot, "").s()?.into_pointer_value();
+                return Ok(W::T(a, self.b.build_load(i64t, len, "").s()?.into_int_value()));
+            }
             if let ExprKind::Str(s) = &e.kind {
                 return Ok(W::T(self.global_cstr(s), i64t.const_int(s.len() as u64, false)));
+            }
+            // a slice of a text: a view of the view
+            if let ExprKind::Call { callee, args } = &e.kind
+                && args.len() == 3
+                && self.view_callee(self.cur_mod, callee) == Some(Callee::Slice)
+                && is_text(self.ty_of(&args[0]))
+                && self.ty_of(&args[1]) == Ty::I64
+                && self.ty_of(&args[2]) == Ty::I64
+            {
+                let W::T(a, n) = self.view_arg(&args[0], t, temps, &mut Vec::new())? else { return Err("internal compiler error: a view slice".into()) };
+                let mut ij = Vec::new();
+                for x in &args[1..] {
+                    let v = self.expr(x)?;
+                    ij.push(self.to_i64(v)?);
+                    self.drop_tmp(v)?;
+                }
+                let slot = self.view_alloca()?;
+                let len = self.b.build_call(self.view_rt("mim_view_slice"), &[a.into(), n.into(), ij[0].into(), ij[1].into(), slot.into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value();
+                let from = self.b.build_load(i64t, slot, "").s()?.into_int_value();
+                let at = unsafe { self.b.build_in_bounds_gep(self.ctx.i8_type(), a, &[from], "").s()? };
+                return Ok(W::T(at, len));
             }
             if let ExprKind::Call { callee, args } = &e.kind
                 && let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&id(e)).cloned())
@@ -590,7 +790,9 @@ impl<'ctx> Cg<'ctx, '_> {
             let v = self.expr(e)?;
             let v = self.as_ty(v, t, "argument")?;
             let v = self.boxed(v)?;
-            temps.push(v);
+            if matches!(v, V::P(_, true)) {
+                temps.push(v);
+            }
             let p = self.basic(v).into_pointer_value();
             let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[self.ctx.i32_type().const_int(1, false)], "data").s()? };
             let n = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?.into_int_value();

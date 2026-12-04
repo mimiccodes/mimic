@@ -34,6 +34,35 @@ fn same(a: str, b: str) -> bool { a == b and not (a != b) }
 
 fn host(u: str) -> str { before(after(after(u, "://"), "@"), ":") }
 
+// locals that only look into a text stay views of it
+fn lengths(u: str) -> [i64] {
+    let rest = after(u, "://")
+    let authority = before(rest, "/")
+    let name = before(after(authority, "@"), ":")
+    let path = slice(rest, ≢ authority, ≢ rest)
+    let q = after(path, "?")
+    [(≢ rest) (≢ authority) (≢ name) num(before(q, "&")) (≢ slice(path, 1, -1))]
+}
+
+// the text a view looks into, made here, used once or again after
+fn made(k: i64) -> str {
+    let once = "key{k}=value{k}"
+    let key = before(once, "=")
+    let again = "left{k}|right"
+    let left = before(again, "|")
+    let other = again + "!"
+    "{≢ key} {≢ left} {other}"
+}
+
+// a view's local used in a text and in a lambda (made a text there)
+fn copies(s: str) -> [i64] {
+    let a = before(s, ",")
+    let n = ≢ a
+    let twice = "{a}{a}"
+    let b = after(s, ",")
+    [n (≢ twice) (+/ ([1 2] ¨ (i => ≢ b)))]
+}
+
 fn main() {
     let u = "https://ann:pw@example.org:8080/a/b?x=1#top"
     print(host(u))
@@ -65,4 +94,9 @@ fn main() {
     print(keys)
     print(vals)
     print(words ¨ (w => before(w, "=") == "beta"))
+    print(lengths(u))
+    print(lengths("ftp://h/p?7&x"))
+    print(made(12))
+    print(⍳ 3 ¨ (k => made(k)))
+    print(copies("ab,cde"))
 }

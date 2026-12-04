@@ -20,3 +20,8 @@ false
 ["alpha" "beta" "gamma"]
 [1 22 -1]
 [false true false]
+[35 23 11 -1 10]
+[7 1 0 7 4]
+5 6 left12|right!
+["4 5 left0|right!" "4 5 left1|right!" "4 5 left2|right!"]
+[2 4 6]
