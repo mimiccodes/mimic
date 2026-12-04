@@ -1098,7 +1098,10 @@ static mim_val *sort_numbers(mim_val *xs) {
         uint64_t *k = (uint64_t *)r->data;
         memcpy(k, xs->data, sizeof(uint64_t) * (size_t)n);
         const uint64_t top = (uint64_t)1 << 63;
-        if (xs->dtype == MIM_I64) {
+        if (xs->dtype == MIM_I64 && n <= 64) {
+            /* a few (a sudoku's row of 9): compared as they are */
+            mim_sort_i64_small((int64_t *)k, n);
+        } else if (xs->dtype == MIM_I64) {
             for (int64_t i = 0; i < n; i++) k[i] ^= top;
             radix_sort_keys(k, n);
             for (int64_t i = 0; i < n; i++) k[i] ^= top;
