@@ -257,10 +257,13 @@ mim_val *mim_std_join(mim_val *xs, mim_val *sep) {
             memcpy(o, d, (size_t)sep->len);
             o += sep->len;
         }
-        /* (a short piece, a letter or a word, copied here: a call of
-         * memcpy for each of 10 million letters was most of the join) */
-        copy_short(o, (const char *)h[i]->data, h[i]->len);
-        o += h[i]->len;
+        /* (a letter copied here: a call of memcpy for each of 10 million
+         * letters was most of the join. Longer pieces by memcpy: a byte
+         * loop over words of 3-7 letters was 6% slower on Linux) */
+        int64_t m = h[i]->len;
+        if (m == 1) *o = (char)h[i]->data[0];
+        else memcpy(o, h[i]->data, (size_t)m);
+        o += m;
     }
     return r;
 }
