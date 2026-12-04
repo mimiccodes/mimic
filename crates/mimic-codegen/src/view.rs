@@ -238,7 +238,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_view_find" => i64t.fn_type(&[p, i, p, i], false),
             "mim_view_slice" => i64t.fn_type(&[p, i, i, i, p], false),
             "mim_view_parse_int" => self.ctx.i32_type().fn_type(&[p, i, p], false),
-            "memcmp" => self.ctx.i32_type().fn_type(&[p, p, i], false),
+            "mim_view_cmp" => self.ctx.i32_type().fn_type(&[p, p, i], false),
             _ => unreachable!("view runtime function {name}"),
         };
         self.module.add_function(name, ty, Some(Linkage::External))
@@ -458,7 +458,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let (b_, bn) = text(w!(&args[1]))?;
                     let long = self.b.build_int_compare(IntPredicate::SGE, an, bn, "").s()?;
                     let k = self.b.build_select(long, bn, an, "").s()?.into_int_value();
-                    let c = self.b.build_call(self.view_rt("memcmp"), &[a.into(), b_.into(), k.into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value();
+                    let c = self.b.build_call(self.view_rt("mim_view_cmp"), &[a.into(), b_.into(), k.into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value();
                     let z = self.b.build_int_compare(IntPredicate::EQ, c, c.get_type().const_zero(), "").s()?;
                     W::B(self.b.build_and(long, z, "").s()?)
                 }
@@ -509,7 +509,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let same_len = self.b.build_int_compare(IntPredicate::EQ, an, bn, "").s()?;
         let short = self.b.build_int_compare(IntPredicate::SLT, an, bn, "").s()?;
         let k = self.b.build_select(short, an, bn, "").s()?.into_int_value();
-        let c = self.b.build_call(self.view_rt("memcmp"), &[a.into(), b.into(), k.into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value();
+        let c = self.b.build_call(self.view_rt("mim_view_cmp"), &[a.into(), b.into(), k.into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value();
         let z = self.b.build_int_compare(IntPredicate::EQ, c, c.get_type().const_zero(), "").s()?;
         self.b.build_and(same_len, z, "").s()
     }

@@ -298,6 +298,12 @@ int64_t mim_view_find(const char *a, int64_t n, const char *b, int64_t m) {
     return find_bytes(a, n, b, m, 0);
 }
 
+/* the first k bytes of two views compared (memcmp with a 64-bit count, the
+ * same on every target, wasm32's 32-bit size_t included) */
+int32_t mim_view_cmp(const char *a, const char *b, int64_t k) {
+    return k > 0 ? (int32_t)memcmp(a, b, (size_t)k) : 0;
+}
+
 /* slice(text, i, j) of a view (as mim_std_slice): its length, the index of
  * its first byte in *from */
 int64_t mim_view_slice(const char *a, int64_t n, int64_t i, int64_t j, int64_t *from) {
