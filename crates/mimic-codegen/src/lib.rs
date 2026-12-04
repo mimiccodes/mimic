@@ -8876,8 +8876,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.b.position_at_end(have_bb);
                 let piece = self.b.build_phi(self.ptr, "piece").s()?;
                 piece.add_incoming(&[(&known, ascii_bb), (&r, ask_end)]);
-                let a1 = self.b.build_call(add, &[acc.into(), piece.as_basic_value().into(), self.basic(s).into(), first.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
-                let i_ascii = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+                // (this piece, then the run of ASCII characters after it
+                // whose texts the table holds, in one call)
+                let run = decl(self, "mim_text_join_run", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), self.ptr.into(), i64t.into(), self.ptr.into(), self.ptr.into(), i32t.into(), self.ptr.into()], false));
+                let a1 = self.b.build_call(run, &[acc.into(), piece.as_basic_value().into(), tp.into(), i.into(), tab.into(), self.basic(s).into(), first.into(), next.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                let i_ascii = self.b.build_load(i64t, next, "after_run").s()?.into_int_value();
                 let have_end = self.b.get_insert_block().unwrap();
                 self.b.build_unconditional_branch(join_bb).s()?;
                 self.b.position_at_end(other_bb);
