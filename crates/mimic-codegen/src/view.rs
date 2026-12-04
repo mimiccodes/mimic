@@ -787,7 +787,17 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 return self.w_call(&k, &ws);
             }
-            let v = self.expr(e)?;
+        }
+        let v = self.expr(e)?;
+        self.view_of_val(v, t, temps, whole)
+    }
+
+    /// A value made by ordinary code as an argument over views: a text's
+    /// bytes and length (the text kept in `temps` when it is owned, until
+    /// the result is made; and in `whole`), or its number.
+    fn view_of_val(&mut self, v: V<'ctx>, t: Ty, temps: &mut Vec<V<'ctx>>, whole: &mut Vec<PointerValue<'ctx>>) -> R<W<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        if is_text(t) {
             let v = self.as_ty(v, t, "argument")?;
             let v = self.boxed(v)?;
             if matches!(v, V::P(_, true)) {
@@ -799,10 +809,25 @@ impl<'ctx> Cg<'ctx, '_> {
             whole.push(p);
             return Ok(W::T(data, n));
         }
-        let v = self.expr(e)?;
         let w = if t == Ty::Bool { W::B(self.truth(v)?) } else { W::I(self.to_i64(v)?) };
         self.drop_tmp(v)?;
         Ok(w)
+    }
+
+    /// A call of `k` (view_ok) from the IR's code, its arguments made.
+    pub(crate) fn view_call_vals(&mut self, k: &Key, vals: Vec<V<'ctx>>) -> R<V<'ctx>> {
+        let mut temps = Vec::new();
+        let mut whole = Vec::new();
+        let mut ws = Vec::new();
+        for (v, t) in vals.into_iter().zip(k.1.clone()) {
+            ws.push(self.view_of_val(v, t, &mut temps, &mut whole)?);
+        }
+        let r = self.w_call(k, &ws)?;
+        let out = self.view_result(r, whole)?;
+        for t in temps {
+            self.drop_tmp(t)?;
+        }
+        Ok(out)
     }
 
     /// A call of `k` (view_ok) from ordinary code, its arguments `args`: the
@@ -816,7 +841,17 @@ impl<'ctx> Cg<'ctx, '_> {
             ws.push(self.view_arg(a, t, &mut temps, &mut whole)?);
         }
         let r = self.w_call(k, &ws)?;
-        let out = match r {
+        let out = self.view_result(r, whole)?;
+        for t in temps {
+            self.drop_tmp(t)?;
+        }
+        Ok(out)
+    }
+
+    /// The result of a call over views in ordinary code: a text made of
+    /// a view (or the argument it is whole, shared rather than copied).
+    fn view_result(&mut self, r: W<'ctx>, whole: Vec<PointerValue<'ctx>>) -> R<V<'ctx>> {
+        Ok(match r {
             W::I(x) => V::I(x),
             W::B(x) => V::B(x),
             W::T(a, n) => {
@@ -846,10 +881,6 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 V::P(ph.as_basic_value().into_pointer_value(), true)
             }
-        };
-        for t in temps {
-            self.drop_tmp(t)?;
-        }
-        Ok(out)
+        })
     }
 }

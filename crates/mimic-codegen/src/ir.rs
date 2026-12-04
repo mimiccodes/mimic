@@ -406,6 +406,15 @@ impl<'ctx> Cg<'ctx, '_> {
                             None => self.unpack_parts(r, &mimic_check::types::tuple_elems(tid))?,
                         };
                         V::R(sv, tt)
+                    } else if let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(site).cloned())
+                        && a.len() == k.1.len()
+                        && matches!(self.p.fns[*callee].kind, mimic_check::FnKind::User(_))
+                        && !(0..a.len()).any(|j| self.cur_spec.as_ref().is_some_and(|s| s.converts.contains(&(*site, j))))
+                        && self.view_ok(&k)
+                    {
+                        // a function that only looks into its texts: over views (view.rs)
+                        let r = self.view_call_vals(&k, a)?;
+                        self.as_ty(r, ty, "value")?
                     } else {
                         let r = self.call_user(*site, *callee, a)?;
                         self.as_ty(r, ty, "value")?
