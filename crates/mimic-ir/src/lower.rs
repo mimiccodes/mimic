@@ -74,7 +74,7 @@ struct Lower<'a> {
     /// The functions being lowered as such loops, innermost last: the
     /// function, its record's own field count, and the next states made
     /// where it calls itself.
-    tail_self: Vec<(FnId, u32, usize, Vec<Val>)>,
+    tail_self: Vec<(FnId, u32, usize, Vec<Val>, TailShape)>,
     /// the statements being lowered are the rest of the function's own
     /// body (a `return` in a `let … else` leaves the function from here)
     top: bool,
@@ -149,6 +149,39 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
         };
         let v = l.emit(&mut body, *t, op, decl.span);
         l.env.push((name.clone(), v, *t));
+    }
+    // a function calling itself last whose record stays in registers: its
+    // body the loop itself (`tally(img, end, c)`, a histogram's count)
+    let own = if tail_loops {
+        let binds = l.env.clone();
+        l.tail_loop_shape(fid, decl, &binds, ret).map(|shape| (binds, shape))
+    } else {
+        None
+    };
+    if let Some((binds, shape)) = own {
+        let tail = decl.body.tail.as_deref();
+        let names = l.local_names.clone();
+        let marks = undo_marks(body.insts.len(), l.env.len(), l.inlined.len());
+        let spec_rc = l.spec.clone();
+        if let Some(t) = tail
+            && let Some(r) = l.tail_loop(&mut body, t, fid, spec_rc, binds, names, shape, ret, marks, true)
+            && !l.bail
+        {
+            body.result = Some(r);
+            let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined };
+            crate::fuse::function(&mut f);
+            crate::sink::function(&mut f);
+            crate::fold::function(&mut f);
+            crate::own::function(&mut f);
+            if !crate::tail_loops_ok(&f, &mut |tid| l.hints.reg_record(tid)) {
+                return Err(());
+            }
+            if crate::copies::on() {
+                crate::copies::scan(p, fid, &f);
+            }
+            return Ok(Some(f));
+        }
+        return Err(());
     }
     l.top = true;
     let Some(r) = l.block(&mut body, &decl.body) else {
@@ -473,7 +506,7 @@ impl Lower<'_> {
         // the function being lowered as a loop calling itself (last): the
         // next state, its record with the call's other arguments as the
         // numbers it carries
-        if let Some((tf, n, _, _)) = self.tail_self.last().cloned()
+        if let Some((tf, n, _, _, shape)) = self.tail_self.last().cloned()
             && tf == f
             && self.inside.last() == Some(&f)
             && d.params.len() == args.len()
@@ -483,12 +516,12 @@ impl Lower<'_> {
             if !std::rc::Rc::ptr_eq(&cs, &self.spec) && *cs != *self.spec {
                 return None;
             }
-            let Ty::Rec(rt) = self.ty(&args[0])? else { return None };
+            let Ty::Rec(rt) = self.ty(&args[shape.state])? else { return None };
             let tid = tail_tid(rt)?;
-            let base = self.expr(r, &args[0])?;
+            let base = self.expr(r, &args[shape.state])?;
             let mut fields = vec![(n, self.emit(r, Ty::Bool, Op::Bool(false), e.span))];
-            for (j, a) in args.iter().enumerate().skip(1) {
-                fields.push((n + j as u32, self.expr(r, a)?));
+            for (j, k) in shape.carried.iter().enumerate() {
+                fields.push((n + 1 + j as u32, self.expr(r, &args[*k])?));
             }
             let moves = vec![false; fields.len()];
             let next = self.emit(r, Ty::Rec(rt), Op::With { base, tid, fields, moved: false, moves, changes: Vec::new() }, e.span);
@@ -530,8 +563,8 @@ impl Lower<'_> {
         let tail = if self.tail_loops && self.in_step > 0 { self.tail_loop_shape(f, d, &binds, ret) } else { None };
         let mut names: Vec<String> = d.params.iter().map(|q| q.name.clone()).collect();
         d.body.bound_names(&mut names);
-        if let Some((tid, n)) = tail {
-            return self.tail_loop(r, e, f, cs, binds, names, tid, n, ret, undo_marks(mark, env_mark, n_inl));
+        if let Some(shape) = tail {
+            return self.tail_loop(r, e, f, cs, binds, names, shape, ret, undo_marks(mark, env_mark, n_inl), false);
         }
         self.inlined.push((f, cs.clone()));
         let ctx = self.inlined.len() as u32;
@@ -587,6 +620,17 @@ impl Lower<'_> {
     }
 }
 
+/// How a function calling itself last is a loop: the parameter that is its
+/// record (the state), the numbers it carries (fields after the record's own
+/// and its flag, in this order), and the parameters every call of itself
+/// hands on as they are (read from outside the loop: a list, `img`).
+#[derive(Clone, Debug, Default)]
+struct TailShape {
+    state: usize,
+    carried: Vec<usize>,
+    same: Vec<usize>,
+}
+
 /// The record type a loop made of a function calling itself steps.
 fn tail_tid(t: mimic_check::types::Ty) -> Option<usize> {
     match t {
@@ -612,11 +656,38 @@ impl Lower<'_> {
     /// calling itself only last, its first parameter a record of the type
     /// it returns and the others numbers, whose record can stay in
     /// registers: that record's type and own field count.
-    fn tail_loop_shape(&mut self, f: FnId, d: &mimic_syntax::ast::FnDecl, binds: &[(String, Val, Ty)], ret: Ty) -> Option<(usize, u32)> {
-        let (_, _, t0) = binds.first()?;
-        let Ty::Rec(rt) = *t0 else { return None };
-        if *t0 != ret || binds[1..].iter().any(|b| !matches!(b.2, Ty::I64 | Ty::F64 | Ty::Bool)) {
-            return None;
+    fn tail_loop_shape(&mut self, f: FnId, d: &mimic_syntax::ast::FnDecl, binds: &[(String, Val, Ty)], ret: Ty) -> Option<(usize, u32, TailShape)> {
+        // the record: the one parameter of the type it returns
+        let Ty::Rec(rt) = ret else { return None };
+        let states: Vec<usize> = (0..binds.len()).filter(|k| binds[*k].2 == ret).collect();
+        let [state] = states[..] else { return None };
+        // the others: numbers carried, or (any other value) handed on as
+        // they are by every call of itself, their names never bound again
+        let mut bound = Vec::new();
+        d.body.bound_names(&mut bound);
+        let m0 = self.p.fns[f].module;
+        let mut self_calls: Vec<Vec<Expr>> = Vec::new();
+        d.body.walk(&mut |x| {
+            if let ExprKind::Call { callee, args } = &x.kind
+                && matches!(&callee.kind, ExprKind::Path(p) if matches!(self.p.lookup(m0, p), Some(Resolved::Fn(g)) if g == f))
+            {
+                self_calls.push(args.clone());
+            }
+        });
+        let mut shape = TailShape { state, ..Default::default() };
+        for (k, (name, _, t)) in binds.iter().enumerate() {
+            if k == state {
+                continue;
+            }
+            if matches!(t, Ty::I64 | Ty::F64 | Ty::Bool) {
+                shape.carried.push(k);
+            } else if !bound.contains(name)
+                && self_calls.iter().all(|a| matches!(a.get(k).map(|x| &x.kind), Some(ExprKind::Path(q)) if q.len() == 1 && q[0] == *name))
+            {
+                shape.same.push(k);
+            } else {
+                return None;
+            }
         }
         let tid = tail_tid(rt)?;
         let mimic_syntax::ast::TypeKind::Record(fs) = &self.p.types[tid].decl.kind else { return None };
@@ -646,7 +717,7 @@ impl Lower<'_> {
         if all == 0 || tails != all {
             return None;
         }
-        self.hints.reg_record(tid).then_some((tid, n))
+        self.hints.reg_record(tid).then_some((tid, n, shape))
     }
 
     /// `f`'s body lowered as a loop (see [`Lower::tail_loop_shape`]): its
@@ -654,12 +725,12 @@ impl Lower<'_> {
     /// it and field `n` set where it returns; a call of itself last the next
     /// state ([`Lower::inline_call`]), anything else it gives the last.
     #[allow(clippy::too_many_arguments)]
-    fn tail_loop(&mut self, r: &mut Region, e: &Expr, f: FnId, cs: std::rc::Rc<Spec>, binds: Vec<(String, Val, Ty)>, names: Vec<String>, tid: usize, n: u32, ret: Ty, marks: Marks) -> Option<Val> {
+    fn tail_loop(&mut self, r: &mut Region, e: &Expr, f: FnId, cs: std::rc::Rc<Spec>, binds: Vec<(String, Val, Ty)>, names: Vec<String>, (tid, n, shape): (usize, u32, TailShape), ret: Ty, marks: Marks, own: bool) -> Option<Val> {
         let FnKind::User(d) = &self.p.fns[f].kind else { return None };
         let span = e.span;
-        let init = binds[0].1;
+        let init = binds[shape.state].1;
         let mut extra = vec![self.emit(r, Ty::Bool, Op::Bool(false), span)];
-        extra.extend(binds[1..].iter().map(|b| b.1));
+        extra.extend(shape.carried.iter().map(|k| binds[*k].1));
         let var = Val(self.next);
         self.next += 1;
         self.types.push(ret);
@@ -667,13 +738,21 @@ impl Lower<'_> {
         let flag = self.emit(&mut done, Ty::Bool, Op::Field { base: var, tid, k: n, borrow: true, take: false }, span);
         done.result = Some(flag);
         let mut step = Region::default();
-        let mut env = vec![(binds[0].0.clone(), var, ret)];
-        for (j, (name, _, t)) in binds.iter().enumerate().skip(1) {
-            let x = self.emit(&mut step, *t, Op::Field { base: var, tid, k: n + j as u32, borrow: true, take: false }, span);
+        let mut env = vec![(binds[shape.state].0.clone(), var, ret)];
+        for (j, k) in shape.carried.iter().enumerate() {
+            let (name, _, t) = &binds[*k];
+            let x = self.emit(&mut step, *t, Op::Field { base: var, tid, k: n + 1 + j as u32, borrow: true, take: false }, span);
             env.push((name.clone(), x, *t));
         }
-        self.inlined.push((f, cs.clone()));
-        let ctx = self.inlined.len() as u32;
+        // (handed on as they are: the values from outside the loop)
+        for k in &shape.same {
+            env.push(binds[*k].clone());
+        }
+        // (the function's own body: its own context, nothing inlined)
+        if !own {
+            self.inlined.push((f, cs.clone()));
+        }
+        let ctx = if own { self.ctx } else { self.inlined.len() as u32 };
         let saved = (
             std::mem::replace(&mut self.spec, cs),
             std::mem::replace(&mut self.module, self.p.fns[f].module),
@@ -685,9 +764,9 @@ impl Lower<'_> {
             self.miss.take(),
         );
         self.inside.push(f);
-        self.tail_self.push((f, n, tid, Vec::new()));
+        self.tail_self.push((f, n, tid, Vec::new(), shape));
         let out = self.block(&mut step, &d.body);
-        let (_, _, _, nexts) = self.tail_self.pop()?;
+        let (_, _, _, nexts, _) = self.tail_self.pop()?;
         self.inside.pop();
         let bailed = self.bail;
         let (spec, module, env, names, lazies, bail, ctx, miss) = saved;
@@ -1108,8 +1187,10 @@ impl Lower<'_> {
         if path.len() == 1 && self.env.iter().any(|(n, ..)| *n == path[0]) {
             return None;
         }
-        // in a loop's step, a call handed a record: its body in place
-        if self.in_step > 0
+        // in a loop's step, a call handed a record: its body in place; in
+        // a function's body made a loop, the call of itself: the next state
+        let self_tail = self.tail_self.last().is_some_and(|t| matches!(self.p.lookup(self.module, path), Some(Resolved::Fn(g)) if g == t.0));
+        if (self.in_step > 0 || self_tail)
             && !matches!(ty, Ty::Parts(_))
             && args.iter().any(|a| matches!(self.ty(a), Some(Ty::Rec(_))))
             && let Some(v) = self.inline_call(r, e)
