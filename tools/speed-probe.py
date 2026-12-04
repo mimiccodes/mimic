@@ -88,7 +88,8 @@ def main():
         for name in ["empty"] + a.benches:
             src = d / "empty" if name == "empty" else ROOT / "bench" / name
             mexe, cpu = mimic_build(a.mimic, src / "main.mim", d)
-            cexe = d / (name + "_c" + EXE)
+            # (a held-out program, `heldout/caesar`: its name made flat)
+            cexe = d / (name.replace("/", "_") + "_c" + EXE)
             # (libm named for the C programs using it, `fft`'s sin and cos:
             # glibc keeps it apart from libc)
             libm = [] if os.name == "nt" else ["-lm"]
@@ -103,7 +104,7 @@ def main():
             for name in a.benches:
                 src = ROOT / "bench" / name
                 bexe, _ = mimic_build(a.base, src / "main.mim", d, "base", d / "home_base")
-                nexe = d / (name + "_mim" + EXE)
+                nexe = d / (src.name + "_mim" + EXE)
                 env = {"MIMIC_THREADS": "1"}
                 bt, nt = [], []
                 # (each first in turn: a machine favouring the first or

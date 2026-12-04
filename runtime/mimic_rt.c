@@ -3080,9 +3080,19 @@ static mim_val *reduce(int prim, mim_val *a) {
     int f = IS_FLOAT(a->dtype), r32 = a->dtype == MIM_F32;
     int64_t nc = nchunks_of(a->len);
     reduce_ctx c = {prim, a, NULL, NULL};
-    if (f) c.pf = (double *)malloc(sizeof(double) * (size_t)nc);
-    else c.pi = (int64_t *)malloc(sizeof(int64_t) * (size_t)nc);
-    parallel_for(a->len, reduce_range, &c);
+    /* one chunk (a short list, `all` of 9 truth values): its one partial
+     * result on the stack, the loop run here */
+    double one_f;
+    int64_t one_i;
+    if (nc == 1) {
+        if (f) c.pf = &one_f;
+        else c.pi = &one_i;
+        reduce_range(&c, 0, a->len);
+    } else {
+        if (f) c.pf = (double *)malloc(sizeof(double) * (size_t)nc);
+        else c.pi = (int64_t *)malloc(sizeof(int64_t) * (size_t)nc);
+        parallel_for(a->len, reduce_range, &c);
+    }
     mim_val *r;
     if (f) {
         double acc = c.pf[0];
@@ -3097,7 +3107,7 @@ static mim_val *reduce(int prim, mim_val *a) {
             if (r32) acc = (double)(float)acc;
         }
         r = r32 ? mim_float32(acc) : mim_float(acc);
-        free(c.pf);
+        if (nc > 1) free(c.pf);
     } else {
         int64_t acc = c.pi[0];
         for (int64_t k = 1; k < nc; k++) {
@@ -3110,7 +3120,7 @@ static mim_val *reduce(int prim, mim_val *a) {
             }
         }
         r = a->dtype == MIM_I32 ? mim_int32(acc) : mim_int(acc); /* (i32: wrapping, as each step would) */
-        free(c.pi);
+        if (nc > 1) free(c.pi);
     }
     return r;
 }
