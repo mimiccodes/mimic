@@ -72,7 +72,9 @@ pub(crate) enum Node {
     /// `simd`: its vector version (simd.rs), when there is one.
     /// `split`: a version of `f` taking the row and column (`p div w`,
     /// `p % w`, `w` > 0 in the slot) as two more arguments (pending_split)
-    Apply { f: String, arg: Box<Node>, caps: Vec<usize>, pt: Ty, rt: Ty, depth: bool, heavy: bool, msl: Option<std::rc::Rc<super::gpufn::MslFn>>, simd: Option<(String, Vec<usize>)>, split: Option<(String, usize)> },
+    /// `narrow`: a version of `f` in 32-bit machine code with the same
+    /// result (narrow.rs), for a kernel writing bytes
+    Apply { f: String, arg: Box<Node>, caps: Vec<usize>, pt: Ty, rt: Ty, depth: bool, heavy: bool, msl: Option<std::rc::Rc<super::gpufn::MslFn>>, simd: Option<(String, Vec<usize>)>, split: Option<(String, usize)>, narrow: Option<String> },
     /// `⌽ xs`: element `last - index` of the inner computation (slot: last)
     Rev(usize, Box<Node>),
     /// `xs ↑ n`, `xs ↓ n`: element `index + offset` (slot: offset)
@@ -509,7 +511,15 @@ impl<'ctx> Cg<'ctx, '_> {
                         if simd.is_some() {
                             self.note(args[1].span, "simd", format!("SIMD across elements: the function runs on {} elements at once (vector instructions)", crate::simd::lanes()));
                         }
-                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: slots, pt: pts[0], rt, depth: false, heavy, msl, simd, split })
+                        // in 32-bit machine code, over `⍳ n` with n's range known
+                        let narrow = match &args[0].kind {
+                            ExprKind::Prim { prim: Prim::Iota, args: ia } if !heavy && self.opt_level >= 2 => match self.range_of(&ia[0]) {
+                                Some((_, hi)) if hi >= 1 && hi <= i32::MAX as i64 => self.narrow_lambda(&args[1], &caps, (0, hi - 1), f).map(|g| g.get_name().to_str().unwrap().to_string()),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: slots, pt: pts[0], rt, depth: false, heavy, msl, simd, split, narrow })
                     }
                     ExprKind::Path(path) => {
                         let fid = self.resolve_fn(path)?;
@@ -523,7 +533,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         if simd.is_some() {
                             self.note(args[1].span, "simd", format!("SIMD across elements: the function runs on {} elements at once (vector instructions)", crate::simd::lanes()));
                         }
-                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: vec![], pt: spec.params[0], rt: spec.ret, depth: kind == Kind::Native, heavy, msl, simd, split: None })
+                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: vec![], pt: spec.params[0], rt: spec.ret, depth: kind == Kind::Native, heavy, msl, simd, split: None, narrow: None })
                     }
                     _ => Err("internal compiler error: not a fusible ¨".into()),
                 }
@@ -803,11 +813,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 let j = self.b.build_int_add(i, slots[*s].into_int_value(), "").s()?;
                 self.eval_node(a, j, slots)?
             }
-            Node::Apply { f, arg, caps, pt, rt, depth, heavy, split, .. } => {
+            Node::Apply { f, arg, caps, pt, rt, depth, heavy, split, narrow, .. } => {
                 let x = self.eval_node(arg, i, slots)?;
-                // in a kernel's row loop: the version taking row and column
-                let (f, ij) = match (split, self.split_ij) {
-                    (Some((f2, _)), Some(ij)) => (f2, Some(ij)),
+                // in a kernel's row loop: the version taking row and column;
+                // in one writing bytes: the narrow version (narrow.rs)
+                let (f, ij) = match (split, self.split_ij, narrow) {
+                    (Some((f2, _)), Some(ij), _) => (f2, Some(ij)),
+                    (_, None, Some(g)) if self.narrow_bytes => (g, None),
                     _ => (f, None),
                 };
                 let x: BasicMetadataValueEnum = match pt {
@@ -1033,7 +1045,20 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// Generate `void kernel(ptr ctx, i64 lo, i64 hi)`.
     fn emit_kernel(&mut self, root: &Node, plan: &Plan<'ctx>, mode: Mode) -> R<FunctionValue<'ctx>> {
+        // a kernel writing bytes: a map's function as its narrow version,
+        // which LLVM runs in vectors of 32-bit lanes (narrow.rs)
+        let saved = std::mem::replace(&mut self.narrow_bytes, matches!(mode, Mode::Map(El::U8)));
+        let k = self.emit_kernel_(root, plan, mode);
+        self.narrow_bytes = saved;
+        k
+    }
+
+    fn emit_kernel_(&mut self, root: &Node, plan: &Plan<'ctx>, mode: Mode) -> R<FunctionValue<'ctx>> {
+        // (writing bytes with a narrow version: that, rather than vectors
+        // of 64-bit lanes)
+        let narrow = self.narrow_bytes && matches!(root, Node::Apply { narrow: Some(_), .. });
         if let Mode::Map(el) = mode
+            && !narrow
             && let Some(k) = self.emit_simd_kernel(root, plan, el)?
         {
             return Ok(k);
