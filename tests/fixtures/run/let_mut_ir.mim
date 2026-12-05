@@ -1,0 +1,78 @@
+module main
+
+// `let mut` with assignments in the same block, compiled by the Mimic IR:
+// each assignment a new value of the variable, `xs[i] = x` a put (in place
+// where nothing else holds the list). Assignments it leaves to the old path
+// (in a branch, read by a lambda, in a loop) give the same results.
+
+fn swap(h: [i64], i: i64, j: i64) -> [i64] {
+    let mut s = h
+    s[i] = h[j]
+    s[j] = h[i]
+    s
+}
+
+fn bump(counts: [i64], bin: i64) -> [i64] {
+    let mut c = counts
+    c[bin] = c[bin] + 1
+    c
+}
+
+fn steps(x: i64) -> i64 {
+    let mut n = x
+    n = n * 3
+    n = n + 1
+    let k = n
+    n = n - k div 2
+    n
+}
+
+fn bytes_set(b: [u8], i: i64) -> [u8] {
+    let mut out = b
+    out[i] = 255
+    out[0] = 7
+    out
+}
+
+// assigned in a branch: the old path's
+fn clamp_first(xs: [i64]) -> [i64] {
+    let mut out = xs
+    if out[0] > 10 {
+        out[0] = 10
+    }
+    out
+}
+
+// read by a lambda after an assignment
+fn shifted(xs: [i64], k: i64) -> [i64] {
+    let mut d = k
+    d = d + 1
+    xs ¨ (x => x + d)
+}
+
+// a list held elsewhere too: the original unchanged
+fn kept(xs: [i64]) -> ([i64], [i64]) {
+    let mut ys = xs
+    ys[1] = 99
+    (xs, ys)
+}
+
+fn main() {
+    let h = [5 1 4 2 3]
+    print(swap(h, 0, 4))
+    print(h)
+    print(⍳ 6 ▷ evolve(4, xs => swap(xs, 0, ≢ xs - 1)))
+    let counts = [0 0 0]
+    print(bump(bump(bump(counts, 1), 1), 2))
+    print(counts)
+    print(steps(5))
+    print(bytes_set(bytes::from([1 2 3]), 2))
+    print(clamp_first([30 1]))
+    print(clamp_first([3 1]))
+    print(shifted([1 2 3], 10))
+    print(kept([1 2 3]))
+    // many puts on a list held once: in place
+    let big = ⍳ 100000 ▷ evolve(100000, xs => bump(xs, 7))
+    print(big[7])
+    print(+/ big)
+}
