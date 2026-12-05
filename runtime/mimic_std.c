@@ -674,6 +674,21 @@ mim_val *mim_push_i64_own(mim_val *xs, int64_t v) {
     return r;
 }
 
+/* The same for a list of f64 and a raw float: `push(acc, y / 64)` handed
+ * down a recursion boxed each number, pushed the box's value and freed it */
+mim_val *mim_push_f64_own(mim_val *xs, double v) {
+    if (own_plain(xs) && xs->dtype == MIM_F64) {
+        int64_t n = xs->len;
+        xs = grow_owned(xs, n + 1);
+        ((double *)xs->data)[n] = v;
+        return xs;
+    }
+    mim_val *x = mim_float(v);
+    mim_val *r = mim_std_push_own(xs, x);
+    mim_release(x);
+    return r;
+}
+
 /* xs (owned) as a list of i64 held once, of one dimension: as it is when
  * it already is, else a copy (released): what a loop keeping the list's
  * length in registers starts from (codegen's ir_loop) */

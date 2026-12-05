@@ -7571,6 +7571,19 @@ impl<'ctx> Cg<'ctx, '_> {
                             || (decl.name == "push"
                                 && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Call { callee, .. })
                                     if matches!(&callee.kind, ExprKind::Path(p) if p.last().is_some_and(|l| l == "push")))));
+                    // `push(acc, x)` of a raw float onto a list of f64 taken
+                    // here: the number appended as it is, not boxed first
+                    if own_first
+                        && decl.name == "push"
+                        && let [V::P(list, true), V::F(x)] = vals.as_slice()
+                        && matches!(args.first().map(|a| self.ty_of(a)), Some(Ty::Arr(El::F64, 0)))
+                    {
+                        let f = self.module.get_function("mim_push_f64_own").unwrap_or_else(|| {
+                            self.module.add_function("mim_push_f64_own", self.ptr.fn_type(&[self.ptr.into(), self.ctx.f64_type().into()], false), Some(Linkage::External))
+                        });
+                        let r = self.b.build_call(f, &[(*list).into(), (*x).into()], "").s()?.try_as_basic_value().basic().unwrap();
+                        return self.as_ty(V::P(r.into_pointer_value(), true), ty, "result of `push`");
+                    }
                     let name = if own_first {
                         format!("mim_take_{}", decl.name)
                     } else if m.name == "prelude" {
