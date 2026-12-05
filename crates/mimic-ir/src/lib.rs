@@ -403,8 +403,10 @@ pub enum Op {
     /// heap is owned (the call handed it over).
     Part(Val, u32),
     /// Element `i` of a list whose elements are of kind `el` (an index out
-    /// of range stops the program).
-    Index(Val, Val, mimic_check::types::El),
+    /// of range stops the program). A record or a row on the heap is a
+    /// reference of its own, unless borrowed (the last flag, set by the
+    /// ownership pass as a field's is: the list lives until its last use).
+    Index(Val, Val, mimic_check::types::El, bool),
     /// `+/ ×/ ⌈/ ⌊/` of the elements `tree` computes, of kind `el`, in one
     /// loop (no list in between). Of a list alone (a [`Tree::Leaf`]), `⌈/`
     /// and `⌊/` of an empty one stop the program, as the runtime's
@@ -637,7 +639,7 @@ impl Op {
     pub fn operands(&self) -> Vec<Val> {
         match self {
             Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Param(_) | Op::Take(_) => vec![],
-            Op::Bin(_, a, b) | Op::Index(a, b, _) | Op::Set(a, _, b) | Op::GetAt(a, b) => vec![*a, *b],
+            Op::Bin(_, a, b) | Op::Index(a, b, _, _) | Op::Set(a, _, b) | Op::GetAt(a, b) => vec![*a, *b],
             Op::SetAt(a, b, c) => vec![*a, *b, *c],
             Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::IsOk(a) | Op::Payload(a) => vec![*a],
             Op::Record { fields, .. } => fields.clone(),
@@ -690,7 +692,7 @@ pub fn list_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Reg
         r.result != Some(cur)
             && r.insts.iter().all(|i| match &i.op {
                 Op::Len(_) => true,
-                Op::Index(_, k, _) => *k != cur,
+                Op::Index(_, k, _, _) => *k != cur,
                 op => !op.operands().contains(&cur) && op.regions().iter().all(|r| !r.mentions(cur)),
             })
     };
@@ -703,7 +705,7 @@ pub fn list_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Reg
     for i in &step.insts {
         match &i.op {
             Op::Len(_) => {}
-            Op::Index(_, k, _) if *k != cur => {}
+            Op::Index(_, k, _, _) if *k != cur => {}
             Op::Push { list, value, moved: true } if *list == cur && *value != cur => cur = i.dst,
             Op::Put { list, index, value, moved: true } if *list == cur && *index != cur && *value != cur => cur = i.dst,
             op => {
@@ -735,7 +737,7 @@ pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &R
         r.result != Some(l)
             && r.insts.iter().all(|i| match &i.op {
                 Op::Len(_) | Op::Drop(_) => true,
-                Op::Index(_, k, _) => *k != l,
+                Op::Index(_, k, _, _) => *k != l,
                 op => !op.operands().contains(&l) && op.regions().iter().all(|r| reads_only(r, l)),
             })
     }
@@ -841,7 +843,7 @@ pub fn tail_loops_ok(f: &Function, reg: &mut dyn FnMut(usize) -> bool) -> bool {
 /// record): a call's, an `if`'s (both branches then yield owned values), a
 /// record made or changed, a parameter taken over, …
 pub fn owns(i: &Inst) -> bool {
-    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Embed { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Loop { .. } | Op::Part(..) | Op::Share(_) | Op::Payload(_))
+    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Embed { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Loop { .. } | Op::Part(..) | Op::Share(_) | Op::Payload(_) | Op::Index(_, _, _, false))
 }
 
 // ---- printing ---------------------------------------------------------------
@@ -970,8 +972,8 @@ fn region(out: &mut String, r: &Region, depth: usize) {
                 a.extend(lazies.iter().map(|(n, _)| format!("{n}=lazy")));
                 let _ = writeln!(out, "embed({}): {}", a.join(", "), i.ty.name());
             }
-            Op::Index(v, k, _) => {
-                let _ = writeln!(out, "{v}[{k}]: {}", i.ty.name());
+            Op::Index(v, k, _, borrow) => {
+                let _ = writeln!(out, "{}{v}[{k}]: {}", if *borrow { "borrow " } else { "" }, i.ty.name());
             }
             Op::Set(v, k, x) => {
                 let _ = writeln!(out, "{v} with .{k} = {x}: {}", i.ty.name());
@@ -1147,6 +1149,12 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                     return Err(format!("{}: a field of {base}, not a record", f.name));
                 }
             }
+            // (a record, a text or a list into a list of them)
+            Op::Put { list, index, value, .. } if matches!(i.ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Obj(_) | mimic_check::types::El::Str | mimic_check::types::El::Rows(_), 0))) => {
+                if ty(*list, types)? != i.ty || ty(*index, types)? != Ty::I64 || !matches!(ty(*value, types)?, Ty::Rec(_) | Ty::List(_) | Ty::Agg(_)) {
+                    return Err(format!("{}: put {} of a value not on the heap or in registers", f.name, i.dst));
+                }
+            }
             Op::Put { list, index, value, .. } => {
                 if ty(*list, types)? != i.ty || ty(*index, types)? != Ty::I64 || ty(*value, types)? != Ty::I64 || !int_list(i.ty) {
                     return Err(format!("{}: put {} is not of a list of i64 or bytes", f.name, i.dst));
@@ -1201,7 +1209,7 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                     ty(*v, types)?;
                 }
             }
-            Op::Index(v, k, _) => {
+            Op::Index(v, k, _, _) => {
                 if !matches!(ty(*v, types)?, Ty::List(_)) || ty(*k, types)? != Ty::I64 {
                     return Err(format!("{}: {v}[{k}] is not a list indexed by an i64", f.name));
                 }

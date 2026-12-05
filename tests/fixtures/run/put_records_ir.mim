@@ -1,0 +1,58 @@
+module main
+
+// `xs[i] = x` on lists of records, texts and lists, compiled by the Mimic
+// IR: the element replaced, in place where nothing else holds the list, a
+// copy otherwise; an element read keeps its value after the list changes.
+
+type Account = { id: i64, balance: i64 }
+type Named = { name: str, n: i64 }
+
+fn add(accounts: [Account], i: i64, amount: i64) -> [Account] {
+    let mut updated = accounts
+    updated[i] = { updated[i] with balance: updated[i].balance + amount }
+    updated
+}
+
+fn rename(xs: [Named], i: i64, s: str) -> [Named] {
+    let mut out = xs
+    out[i] = { out[i] with name: s + "!" }
+    out
+}
+
+fn set_word(ws: [str], i: i64, w: str) -> [str] {
+    let mut out = ws
+    out[i] = w + w
+    out
+}
+
+fn set_row(g: [[i64]], r: i64, row: [i64]) -> [[i64]] {
+    let mut out = g
+    out[r] = row
+    out
+}
+
+// the old element read before the change and kept after it
+fn swap_out(xs: [Named], i: i64) -> (Named, [Named]) {
+    let old = xs[i]
+    let mut out = xs
+    out[i] = Named { name: "new", n: 0 }
+    (old, out)
+}
+
+fn main() {
+    let accounts = ⍳ 4 ¨ (i => Account { id: i, balance: 100 })
+    print(add(accounts, 2, 50) ¨ (a => a.balance))
+    print(accounts ¨ (a => a.balance))
+    let many = accounts ▷ evolve(100000, xs => add(xs, 1, 1))
+    print(many ¨ (a => a.balance))
+    let names = [Named { name: "ann", n: 1 } Named { name: "bo", n: 2 }]
+    print(rename(names, 1, "bob") ¨ (x => x.name))
+    print(names ¨ (x => x.name))
+    let (old, changed) = swap_out(names, 0)
+    print(old.name)
+    print(changed ¨ (x => x.name))
+    print(set_word(["a" "b" "c"], 2, "zz"))
+    let g = ⍳ 3 ¨ (r => ⍳ 3 ¨ (c => r * 3 + c))
+    print(set_row(g, 1, [7 7 7]))
+    print(g)
+}

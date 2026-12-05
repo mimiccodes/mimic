@@ -4698,6 +4698,22 @@ void mim_set_index(mim_val **slot, mim_val *i, mim_val *v) {
     set_flat(slot, k, v);
 }
 
+/* xs[i] = v on a list of handles (records, texts, lists), compiled by the
+ * Mimic IR: xs owned, changed in place when held once (else a copy, its
+ * handles retained), v owned and stored as it is; the list out */
+mim_val *mim_put_handle_own(mim_val *xs, int64_t i, mim_val *v) {
+    if (xs->rank != 1 || i < 0 || i >= xs->len) mim_index_fail(xs, i);
+    if (__atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) > 1) {
+        mim_val *c = copy_whole(xs);
+        mim_release(xs);
+        xs = c;
+    }
+    mim_val **h = (mim_val **)xs->data;
+    mim_release(h[i]);
+    h[i] = v;
+    return xs;
+}
+
 /* xs[k] = v for a flat position already checked (copy-on-write) */
 static void set_flat(mim_val **slot, int64_t k, mim_val *v) {
     mim_val *xs = *slot;
