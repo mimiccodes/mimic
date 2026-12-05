@@ -329,6 +329,15 @@ fn ends_in_self_call(e: &mimic_syntax::ast::Expr) -> bool {
     !me.is_empty() && ends(e, &me)
 }
 
+/// Whether `e` is `name + …` (`name + a + b` too): text appended to `name`.
+fn appends_to(e: &mimic_syntax::ast::Expr, name: &str) -> bool {
+    use mimic_syntax::ast::{BinOp, ExprKind};
+    match &e.kind {
+        ExprKind::Binary { op: BinOp::Add, lhs, .. } => matches!(&lhs.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name) || appends_to(lhs, name),
+        _ => false,
+    }
+}
+
 /// Whether `op`, the last use of the owned `v`, takes it (and marks it so):
 /// a call's argument its callee takes over, the base of a `with`; read
 /// there once, not inside a region.
@@ -383,7 +392,12 @@ fn take(op: &mut Op, v: Val) -> bool {
                 if matches!(uses[k].2, Ty::Rec(_))
                     || matches!(uses[k].2, Ty::List(t) if !matches!(t, mimic_check::types::Ty::Arr(mimic_check::types::El::Char, _)))
                     // SAFETY: the expression is a node of the Program, which outlives its IR
-                    || (matches!(uses[k].2, Ty::List(_)) && ends_in_self_call(unsafe { &**expr })) =>
+                    || (matches!(uses[k].2, Ty::List(_)) && ends_in_self_call(unsafe { &**expr }))
+                    // (text into `acc + part`, `acc` leftmost: appended in
+                    // place where nothing else holds it, where each step of
+                    // a recursion copied the whole text)
+                    // SAFETY: as above
+                    || (matches!(uses[k].2, Ty::List(_)) && appends_to(unsafe { &**expr }, &uses[k].0)) =>
             {
                 moves[k] = true;
                 true
