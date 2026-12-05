@@ -25,7 +25,11 @@ pub fn function(f: &mut Function) {
     SELF.with(|n| *n.borrow_mut() = f.name.rsplit("::").next().unwrap_or("").to_string());
     field_takes(&mut f.body);
     let mut next = f.values;
-    region(&mut f.body, &mut next, &[], &[]);
+    // a parameter lent to the function lives through the whole call: its
+    // fields and elements are borrowed anywhere in it (`grid[r][c]` of a
+    // `[[i64]]` parameter took and dropped a reference to the row each read)
+    let lent: Vec<Val> = f.body.insts.iter().filter(|i| matches!(i.op, Op::Param(_)) && matches!(i.ty, Ty::List(_) | Ty::Rec(_))).map(|i| i.dst).collect();
+    region(&mut f.body, &mut next, &[], &lent);
     f.values = next;
 }
 
