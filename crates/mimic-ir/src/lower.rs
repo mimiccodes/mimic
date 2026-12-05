@@ -840,6 +840,33 @@ impl Lower<'_> {
         Ty::of(self.p, *self.spec.exprs.get(&id(e))?)
     }
 
+    /// Whether `name` is read in an `unsafe` block or given to a C
+    /// function in these statements or the tail: C may write into it.
+    fn lent_to_c(&self, name: &str, stmts: &[Stmt], tail: Option<&Expr>) -> bool {
+        let found = std::cell::Cell::new(false);
+        let named = |y: &Expr| matches!(&y.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name);
+        let mut look = |x: &Expr| match &x.kind {
+            ExprKind::Unsafe(b) => b.walk(&mut |y| {
+                if named(y) {
+                    found.set(true);
+                }
+            }),
+            ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Path(p) if matches!(self.p.lookup(self.module, p), Some(Resolved::Fn(f)) if matches!(self.p.fns[f].kind, FnKind::Extern { .. }) && self.p.mods[self.p.fns[f].module].name != "prelude")) => {
+                for a in args {
+                    a.walk(&mut |y| {
+                        if named(y) {
+                            found.set(true);
+                        }
+                    });
+                }
+            }
+            _ => {}
+        };
+        let b = Block { stmts: stmts.to_vec(), tail: tail.map(|t| Box::new(t.clone())), span: Default::default() };
+        b.walk(&mut look);
+        found.get()
+    }
+
     fn block(&mut self, r: &mut Region, b: &Block) -> Option<Val> {
         self.stmts(r, &b.stmts, b.tail.as_deref(), b.span)
     }
@@ -863,13 +890,16 @@ impl Lower<'_> {
                     self.env.truncate(mark);
                     return v;
                 }
+                // (`let mut ri = [0 0]` given to C, which writes its
+                // results into it through a pointer, `unsafe { f(ri, …) }`:
+                // the old path's, where the variable is that memory)
                 // `let mut x = v`: a value the assignments after it bind
                 // anew (`x = e`; `x[i] = e` a `put`), each a value of its
                 // own as a `let` is (no variable is ever shadowed, so the
                 // latest binding is the variable). Only where every
                 // assignment is in this block (see Stmt::Assign) and no
                 // lambda reads it (which would see it as when it was made).
-                Stmt::Let { name, mutable: true, ty: None, value, .. } if !read_in_lambda(name, &stmts[i + 1..], tail) => {
+                Stmt::Let { name, mutable: true, ty: None, value, .. } if !read_in_lambda(name, &stmts[i + 1..], tail) && !self.lent_to_c(name, &stmts[i + 1..], tail) => {
                     let v = self.expr(r, value)?;
                     let vt = self.ty(value)?;
                     if self.spec.lets.get(&id(s)).is_some_and(|t| Ty::of(self.p, *t) != Some(vt)) {
