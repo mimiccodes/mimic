@@ -1,0 +1,33 @@
+module main
+
+// graph::* on small graphs (repeated edges, nodes with no edges, the last
+// node with none leaving it), and sort_index on 64 or more whole numbers
+// in a narrow range (negative ones, repeats: equal keys keep their order)
+
+fn lcg(x: i64) -> i64 { (x * 1103515245 + 12345) % 2147483648 }
+
+fn main() {
+    let from = [0 0 1 2 2 3 5 5 0 6]
+    let to = [1 2 3 3 4 4 6 7 1 7]
+    print(graph::bfs(9, from, to, 0))
+    print(graph::bfs(9, from, to, 5))
+    match graph::topo(9, from, to) {
+        Some(o) => print(o),
+        None => print("cycle"),
+    }
+    match graph::topo(3, [0 1 2], [1 2 0]) {
+        Some(o) => print(o),
+        None => print("cycle"),
+    }
+    let w = [4 1 5 2 8 3 1 9 2 4]
+    print(graph::shortest(9, from, to, w, 0))
+    print(graph::components(9, from, to))
+    print(graph::mst(9, from, to, w))
+    let keys = ⍳ 100 ¨ (i => lcg(i + 7) % 23 - 11)
+    let order = sort_index(keys)
+    print(order)
+    print(order ¨ (i => keys[i]))
+    let wide = ⍳ 80 ¨ (i => lcg(i) % 1000000)
+    print(sort_index(wide) ↑ 10)
+    print(sort_by(⍳ 70, i => (i × 7) % 5))
+}

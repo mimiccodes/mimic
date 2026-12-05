@@ -2060,6 +2060,28 @@ mim_val *mim_std_sort_index(mim_val *keys) {
      * no boxing (the general way below boxes each key and compares pairs
      * through cmp_vals, 2,000,000 keys in seconds) */
     if (keys->dtype == MIM_I64 || keys->dtype == MIM_U8 || keys->dtype == MIM_I32) {
+        /* keys within a range no wider than twice their number (node
+         * numbers of a graph's edges, 1.2 million in 0 … 400,000): counted,
+         * then placed, in order, in two passes (stable as the merge is) */
+        if (n >= 64) {
+            int64_t lo = geti(keys, 0), hi = lo;
+            for (int64_t i = 1; i < n; i++) {
+                int64_t k = geti(keys, i);
+                lo = k < lo ? k : lo;
+                hi = k > hi ? k : hi;
+            }
+            if ((uint64_t)hi - (uint64_t)lo < (uint64_t)n * 2) {
+                int64_t span = hi - lo + 1;
+                int64_t *at = (int64_t *)calloc((size_t)span + 1, sizeof(int64_t));
+                for (int64_t i = 0; i < n; i++) at[geti(keys, i) - lo + 1]++;
+                for (int64_t v = 1; v <= span; v++) at[v] += at[v - 1];
+                mim_val *r = alloc(MIM_I64, 1, n);
+                int64_t *out = (int64_t *)r->data;
+                for (int64_t i = 0; i < n; i++) out[at[geti(keys, i) - lo]++] = i;
+                free(at);
+                return r;
+            }
+        }
         /* (key, index) pairs side by side, so the merges read memory in
          * order instead of reaching each key through its index */
         typedef struct { int64_t k, i; } kv_pair;

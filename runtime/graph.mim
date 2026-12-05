@@ -57,18 +57,18 @@ pub module graph {
     // The edges leaving each node, as edge numbers: `first[v]` … `first[v + 1]`
     // in `edges` (edge numbers sorted by their start).
     type Adj = { first: [i64], edges: [i64] }
+    // (`first[v]`, the edges starting before v: each edge counted at its
+    // start + 1, kept to 0 … n + 1, then running totals; a binary search
+    // for each node took longer than the sort)
     fn adjacency(n: i64, from: [i64]) -> Adj {
-        let m = ≢ from
         let edges = sort_index(from)
-        let first = ⍳ (n + 1) ¨ (v => lower(from, edges, v, 0, m))
-        Adj { first: first, edges: edges }
+        let c = (Count { i: 0, c: ⍳ (n + 2) ¨ (_ => 0) } ▷ evolve(≢ from, c => count_after(c, from, n))).c
+        Adj { first: (c ▷ trail(+)) ↑ (n + 1), edges: edges }
     }
-    // the first place in `edges` whose edge starts at v or later
-    fn lower(from: [i64], edges: [i64], v: i64, lo: i64, hi: i64) -> i64 {
-        if lo >= hi { lo } else {
-            let mid = (lo + hi) div 2
-            if from[edges[mid]] < v { lower(from, edges, v, mid + 1, hi) } else { lower(from, edges, v, lo, mid) }
-        }
+    fn count_after(c: Count, from: [i64], n: i64) -> Count {
+        let v = ((from[c.i] + 1) ⌈ 0) ⌊ (n + 1)
+        let k = c.c[v]
+        { c with i: c.i + 1, c: put(c.c, v, k + 1) }
     }
 
     // breadth-first search: the queue (from head on), the distances, and the
