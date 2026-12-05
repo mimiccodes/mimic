@@ -1,0 +1,50 @@
+module main
+
+// `lo ‥ hi ¨ (i => …)` reading lists at `i` and at `k - i`: checked once
+// before the loop from `i`'s range, the exact check kept where that fails.
+
+fn multiply(a: [i64], b: [i64]) -> [i64] {
+    let n = ≢ a
+    let m = ≢ b
+    ⍳ (n + m - 1) ¨ (k => {
+        let lo = max(0, k - (m - 1))
+        let hi = min(k, n - 1)
+        lo ‥ (hi + 1) ¨ (i => a[i] * b[k - i]) ▷ +/
+    })
+}
+
+// a window that runs off either end: the elements outside count 0
+fn window(xs: [i64], c: i64, r: i64) -> i64 {
+    let lo = c - r
+    let hi = c + r
+    lo ‥ (hi + 1) ¨ (i => if i >= 0 and i < ≢ xs { xs[i] } else { 0 }) ▷ +/
+}
+
+// empty and reversed ranges: nothing read
+fn span(xs: [i64], lo: i64, hi: i64) -> i64 {
+    lo ‥ hi ¨ (i => xs[i] * 2) ▷ +/
+}
+
+fn shifted(xs: [i64], d: i64) -> [i64] {
+    let n = ≢ xs - d
+    0 ‥ n ¨ (i => xs[i + d] - xs[i])
+}
+
+fn main() {
+    let a = ⍳ 100 ¨ (i => i % 7 - 3)
+    let b = ⍳ 90 ¨ (i => i % 5 - 2)
+    let c = multiply(a, b)
+    print(≢ c)
+    print(c ▷ +/)
+    print(c ↑ 8)
+    print(multiply([1, 2, 3], [4, 5]))
+    let xs = ⍳ 10
+    print(⍳ 10 ¨ (c => window(xs, c, 2)))
+    print(span(xs, 3, 3))
+    print(span(xs, 7, 2))
+    print(span(xs, 2, 9))
+    print(shifted(xs, 3))
+    let mut top = 4
+    top = top + 2
+    print(0 ‥ top ¨ (i => xs[i] + xs[top - 1 - i]))
+}
