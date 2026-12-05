@@ -864,8 +864,9 @@ struct Cg<'ctx, 'p> {
     /// `⍳ (≢ xs) ¨ (c => …)`: `xs`, for the lambda compiled next, and
     /// whether its kind was checked before the kernel
     pending_below: Option<(String, bool)>,
-    /// `⍳ n ¨ (c => …)`: `n`, for the lambda compiled next
-    pending_iota: Option<Expr>,
+    /// `⍳ n ¨ (c => …)`: `n`, for the lambda compiled next (and
+    /// `a ‥ b ¨ (c => …)`: `a` and `b`)
+    pending_iota: Option<(Option<Expr>, Expr)>,
     /// a captured list's kind and length, read once where its lambda
     /// starts (keyed by its slot): read there, before anything that may
     /// leave the loop, the reads leave the loop the lambda runs in
@@ -896,7 +897,7 @@ struct Cg<'ctx, 'p> {
     elem_hint: Option<range::Range>,
     /// in a kernel's lambda: its index and the `n` of its `⍳`, and its
     /// captures (the same at every step), for runtime ranges (range.rs)
-    iota_param: Option<(PointerValue<'ctx>, Expr)>,
+    iota_param: Option<(PointerValue<'ctx>, Option<Expr>, Expr)>,
     rt_caps: Vec<PointerValue<'ctx>>,
     /// the expressions of `let`s of numbers (not `mut`), by slot
     defs: std::collections::HashMap<PointerValue<'ctx>, Expr>,
@@ -4132,7 +4133,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             if !own_first && !rt_skip {
                 cg.rt_caps = locals[params.len()..].iter().map(|l| l.slot).collect();
-                cg.iota_param = iota.map(|n| (locals[0].slot, n));
+                cg.iota_param = iota.map(|(a, n)| (locals[0].slot, a, n));
             }
             if let Some(k) = split_w {
                 let n = all.len() as u32;
