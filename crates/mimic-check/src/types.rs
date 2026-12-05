@@ -1076,6 +1076,12 @@ impl Walk<'_, '_> {
                             }
                             // element store: an f64 into an int array promotes it
                             Some(_) => match (cur, v) {
+                                // a variable whose type is not known yet (the
+                                // result of a call to the function being
+                                // typed, `let mut c = p` after `let (p, r) =
+                                // find(…)`): known in a later pass, not made
+                                // dynamic for good now
+                                (Ty::Never, _) => Ty::Never,
                                 (Ty::Arr(e, _), s) if Ty::of_el(e) == s || s == Ty::Never => cur,
                                 (Ty::Arr(El::I64 | El::Bool, _), Ty::F64) => Ty::Arr(El::Dyn, 0),
                                 (Ty::Arr(_, _), _) => Ty::Arr(El::Dyn, 0),
