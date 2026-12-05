@@ -71,6 +71,25 @@ pub fn plan_unreduced(p: &Program, purity: &Purity) -> NetPlan {
         if narrow {
             continue;
         }
+        // a text parameter appended to (`acc + piece`): native code appends
+        // in place where nothing else holds it, the net copies it at every
+        // step (`caesar`'s 10 MB text built a letter at a time)
+        let appends_text = d.params.iter().any(|prm| {
+            matches!(&prm.ty, Some(Type::Named(n, _)) if n == "str") && {
+                let mut found = false;
+                d.body.walk(&mut |x| {
+                    if let ExprKind::Binary { op: BinOp::Add, lhs, .. } = &x.kind
+                        && matches!(&lhs.kind, ExprKind::Path(q) if q.len() == 1 && q[0] == prm.name)
+                    {
+                        found = true;
+                    }
+                });
+                found
+            }
+        });
+        if appends_text {
+            continue;
+        }
         let Some(body) = desugar_block(&d.body) else { continue };
         let mut callees = Vec::new();
         if (Eligible { p, module: f.module, callees: &mut callees }).block(&body) {
