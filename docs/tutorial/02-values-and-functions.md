@@ -38,7 +38,7 @@ tea time
 
 Integers are 64-bit `i64`, floats are `f64` and truth values are `bool`. Text is `str`.
 
-`and` and `or` look at their right side only when it decides the answer, as in C and Rust: `len(xs) > 0 and xs[0] == "x"` never reads `xs[0]` of an empty list. On lists of truth values they work element by element.
+`and` and `or` look at their right side only when it decides the answer, as in C and Rust: `len(xs) > 0 and xs[0] == "x"` never reads `xs[0]` of an empty list. On lists of truth values they work element by element. A `let` read only there is computed only then too, when its value has no effects (no printing, files or programs): with `let first = xs[0]` before it, `len(xs) > 0 and first == "x"` is just as safe, and `all(rows ¨ ok) and all(columns ¨ ok)` builds no `columns` once a row fails.
 
 ## Let bindings
 

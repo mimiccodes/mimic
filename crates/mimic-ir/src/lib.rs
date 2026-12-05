@@ -56,6 +56,11 @@ pub trait Hints {
         lazies: &[(String, *const mimic_syntax::ast::Expr)],
     ) -> bool;
 
+    /// Whether the old path computes `let name = value` only where it is
+    /// read, on the right of an `and` / `or` (a lazy `let`): a function
+    /// holding one stays on the old path, so it is computed the same way.
+    fn sink(&mut self, name: &str, value: &mimic_syntax::ast::Expr, rest: &[mimic_syntax::ast::Stmt], tail: Option<&mimic_syntax::ast::Expr>, scope: &[(String, Ty)]) -> bool;
+
     /// Whether the old path computes `e` (a list) element by element, as
     /// part of a fused loop (`xs ¨ f` with a pure `f` on numbers).
     fn fusible(&mut self, e: &mimic_syntax::ast::Expr, scope: &[(String, Ty)], lazies: &[(String, *const mimic_syntax::ast::Expr)]) -> bool;
