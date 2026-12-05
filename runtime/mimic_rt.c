@@ -4471,6 +4471,14 @@ static int64_t multi_offset(mim_val *xs, mim_val *t, int *nidx, int64_t *cell) {
 
 /* compiled `xs[i]` on a vector of numbers that is not in bounds (or not
  * such a vector): the error, as mim_index would give it; never returns */
+/* `(xs ⌿ mask)[k]` found no k-th kept element: the message indexing the
+ * filtered list would give */
+void mim_bounds_fail(int64_t i, int64_t len) {
+    char buf[128];
+    snprintf(buf, sizeof buf, "index %lld out of bounds for length %lld", (long long)i, (long long)len);
+    mim_panic(buf);
+}
+
 void mim_index_fail(mim_val *xs, int64_t i) {
     need(xs, "index");
     if (xs->rank == 1 && (i < 0 || i >= xs->len)) {

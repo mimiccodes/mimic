@@ -2016,6 +2016,80 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(out)
     }
 
+    /// `(xs ⌿ mask)[k]`, numbers on the left and truth values on the right,
+    /// neither side calling a function: one scan of the mask that stops at
+    /// the k-th truth value, where the filter counted all of them, built the
+    /// list, and the index read one element of it.
+    pub(crate) fn keep_nth_fusible(&self, base: &Expr) -> bool {
+        let ExprKind::Prim { prim: Prim::Keep, args } = &base.kind else { return false };
+        args.len() == 2
+            && matches!(num_el(self.ty_of(&args[0])), Some(El::I64 | El::F64))
+            && num_el(self.ty_of(&args[1])) == Some(El::Bool)
+            && num_el(self.ty_of(base)).is_some()
+            && !args.iter().any(calls)
+    }
+
+    pub(crate) fn fused_keep_nth(&mut self, base: &Expr, index: &Expr) -> R<V<'ctx>> {
+        self.fused_at.set(Some(base.span));
+        self.note(base.span, "fused", "the filter stops at the element read: one scan, the filtered list never built".into());
+        let ExprKind::Prim { args, .. } = &base.kind else { return Err("internal compiler error: not a keep".into()) };
+        let i64t = self.ctx.i64_type();
+        let mut plan = Plan::default();
+        let xs = self.operand(&args[0], &mut plan)?;
+        let lx = self.common_len(&plan.lens)?;
+        let k = plan.lens.len();
+        let m = self.operand(&args[1], &mut plan)?;
+        let lm = self.common_len(&plan.lens[k..])?;
+        let ne = self.b.build_int_compare(IntPredicate::NE, lx, lm, "").s()?;
+        self.panic_if(ne, "⌿ (keep): length mismatch")?;
+        let want = self.expr(index)?;
+        let want = self.to_i64(want)?;
+        let f = self.cur_fn.unwrap();
+        let pre = self.b.get_insert_block().unwrap();
+        let body = self.ctx.append_basic_block(f, "nth_body");
+        let hit = self.ctx.append_basic_block(f, "nth_hit");
+        let count = self.ctx.append_basic_block(f, "nth_count");
+        let next = self.ctx.append_basic_block(f, "nth_next");
+        let fail = self.ctx.append_basic_block(f, "nth_fail");
+        let found = self.ctx.append_basic_block(f, "nth_found");
+        let none = self.b.build_int_compare(IntPredicate::SLE, lx, i64t.const_zero(), "").s()?;
+        self.b.build_conditional_branch(none, fail, body).s()?;
+        self.b.position_at_end(body);
+        let iphi = self.b.build_phi(i64t, "ni").s()?;
+        let kphi = self.b.build_phi(i64t, "nk").s()?;
+        let (i, kk) = (iphi.as_basic_value().into_int_value(), kphi.as_basic_value().into_int_value());
+        let slots = plan.slots.clone();
+        let c = self.eval_node(&m, i, &slots)?;
+        let c = self.truth(c)?;
+        let test_end = self.b.get_insert_block().unwrap();
+        self.b.build_conditional_branch(c, hit, next).s()?;
+        self.b.position_at_end(hit);
+        let at = self.b.build_int_compare(IntPredicate::EQ, kk, want, "").s()?;
+        self.b.build_conditional_branch(at, found, count).s()?;
+        self.b.position_at_end(count);
+        let k1 = self.b.build_int_add(kk, i64t.const_int(1, false), "").s()?;
+        self.b.build_unconditional_branch(next).s()?;
+        self.b.position_at_end(next);
+        let kn = self.b.build_phi(i64t, "nkn").s()?;
+        kn.add_incoming(&[(&kk, test_end), (&k1, count)]);
+        let kn = kn.as_basic_value().into_int_value();
+        let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+        let more = self.b.build_int_compare(IntPredicate::SLT, i1, lx, "").s()?;
+        self.b.build_conditional_branch(more, body, fail).s()?;
+        iphi.add_incoming(&[(&i64t.const_zero(), pre), (&i1, next)]);
+        kphi.add_incoming(&[(&i64t.const_zero(), pre), (&kn, next)]);
+        // past the end: as indexing the filtered list (of `kept` elements)
+        self.b.position_at_end(fail);
+        let kept = self.b.build_phi(i64t, "nkept").s()?;
+        kept.add_incoming(&[(&i64t.const_zero(), pre), (&kn, next)]);
+        self.call_rt("mim_bounds_fail", &[want.into(), kept.as_basic_value().into()])?;
+        self.b.build_unreachable().s()?;
+        self.b.position_at_end(found);
+        let v = self.eval_node(&xs, i, &slots)?;
+        self.release_plan(&plan)?;
+        Ok(v)
+    }
+
     /// `+/ ×/ ≢` over `xs ⌿ mask` (a list of truth values): one pass, the
     /// filtered list never built.
     pub(crate) fn keep_fusible(&self, prim: Prim, arg: &Expr) -> bool {
