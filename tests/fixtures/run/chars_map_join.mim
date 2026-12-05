@@ -23,4 +23,15 @@ fn main() {
     print(chars("xyz") ¨ (c => mark + c) ▷ join(""))
     print("[" + (chars("") ¨ (c => c + c) ▷ join("")) + "]")
     print(≢ (chars(rot("abcdefghijklmnopqrstuvwxyz", 1)) ¨ (c => c) ▷ join("")))
+    // long runs of ASCII appended at once, the text growing as they go;
+    // runs broken by longer characters, by a character asked for the first
+    // time, by pieces that are empty or longer than a byte
+    let long = ⍳ 5000 ¨ (k => if k % 997 == 0 { "é" } else { char_of(97 + k % 26) }) ▷ join("")
+    let back = rot(rot(long, 7), 19)
+    print(≢ long)
+    print(back == long)
+    print(slice(rot(long, 13), 990, 1010))
+    print(chars("abcabc d☕d abc") ¨ (c => if c == "b" { "" } else if c == "d" { "<d>" } else { c }) ▷ join(""))
+    print(join(chars("ab☕cd") ¨ (c => c + c), ", "))
+    print(≢ join(chars(long) ¨ (c => c), "--"))
 }

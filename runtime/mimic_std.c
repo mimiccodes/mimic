@@ -186,6 +186,45 @@ mim_val *mim_text_join_add(mim_val *acc, mim_val *part, mim_val *sep, int32_t fi
     return acc;
 }
 
+/* mim_text_join_add of piece, then of the texts tab holds for the ASCII
+ * characters of src from byte i + 1 on, as long as it holds them: a run of
+ * characters appended in one call (`caesar`: 10 million, one call each
+ * before). *next: the byte it stopped at (non-ASCII, a character not asked
+ * yet, or the end). */
+mim_val *mim_text_join_run(mim_val *acc, mim_val *piece, mim_val *src, int64_t i, mim_val **tab, mim_val *sep, int32_t first, int64_t *next) {
+    acc = mim_text_join_add(acc, piece, sep, first);
+    const unsigned char *a = (const unsigned char *)src->data;
+    const char *d = (const char *)sep->data;
+    int64_t n = src->len, k = sep->len;
+    size_t room = text_room(acc);
+    int64_t len = acc->len;
+    char *out = (char *)acc->data;
+    for (i++; i < n; i++) {
+        unsigned char c = a[i];
+        mim_val *p = c < 0x80 ? tab[c] : NULL;
+        if (!p) break;
+        int64_t m = p->len, total = len + k + m;
+        /* (the room for the terminator too) */
+        if (payload_bytes(MIM_CHAR, total) > room) {
+            acc->len = len;
+            acc = grow_owned(acc, total);
+            room = text_room(acc);
+            out = (char *)acc->data;
+        }
+        if (k == 0 && m == 1) {
+            out[len] = p->data[0];
+        } else {
+            copy_short(out + len, d, k);
+            copy_short(out + len + k, (const char *)p->data, m);
+        }
+        len = total;
+    }
+    acc->len = len;
+    out[len] = 0;
+    *next = i;
+    return acc;
+}
+
 /* releases the values of xs[0..n) (empty ones skipped): the texts a pure
  * function gave the ASCII characters, at the end of the loop */
 void mim_release_all_of(mim_val **xs, int64_t n) {
@@ -207,7 +246,8 @@ mim_val *mim_std_join(mim_val *xs, mim_val *sep) {
     mim_val **h = (mim_val **)xs->data;
     int64_t n = xs->len, total = n > 0 ? (n - 1) * sep->len : 0;
     for (int64_t i = 0; i < n; i++) {
-        (void)str_arg(h[i], "join");
+        /* (checked here; str_arg, a call, only to say what it found) */
+        if (!is_str(h[i])) (void)str_arg(h[i], "join");
         total += h[i]->len;
     }
     mim_val *r = alloc(MIM_CHAR, 1, total);
@@ -217,8 +257,13 @@ mim_val *mim_std_join(mim_val *xs, mim_val *sep) {
             memcpy(o, d, (size_t)sep->len);
             o += sep->len;
         }
-        memcpy(o, h[i]->data, (size_t)h[i]->len);
-        o += h[i]->len;
+        /* (a letter copied here: a call of memcpy for each of 10 million
+         * letters was most of the join. Longer pieces by memcpy: a byte
+         * loop over words of 3-7 letters was 6% slower on Linux) */
+        int64_t m = h[i]->len;
+        if (m == 1) *o = (char)h[i]->data[0];
+        else memcpy(o, h[i]->data, (size_t)m);
+        o += m;
     }
     return r;
 }
