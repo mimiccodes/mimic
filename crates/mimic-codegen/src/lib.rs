@@ -2166,6 +2166,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_index_fail" => void.fn_type(&[p, i64t], false),
             "mim_char_of_i64" => ptr.fn_type(&[i64t], false),
             "mim_byte_fail" => void.fn_type(&[i64t, i64t], false),
+            "mim_bounds_fail" => void.fn_type(&[i64t, i64t], false),
             "mim_sized_len" => void.fn_type(&[self.ptr.into(), i64t, self.ptr.into()], false),
             "mim_sort_i64_small" | "mim_sort_f64_small" => void.fn_type(&[p, i64t], false),
             "mim_vec_as" => ptr.fn_type(&[p, i32t], false),
@@ -2236,7 +2237,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         // (a failure never returns: it reports and exits, or parks when
         // another thread already reports, so the values stay readable)
-        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_byte_fail" | "mim_panic" | "mim_vec_len") {
+        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_bounds_fail" | "mim_byte_fail" | "mim_panic" | "mim_vec_len") {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nofree"));
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nosync"));
         }
@@ -7663,6 +7664,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 let i = self.expr(index)?;
                 let i = self.to_i64(i)?;
                 let r = self.index_fixed(b, i)?;
+                self.as_ty(r, ty, "element")
+            }
+            // `(⍳ n ⌿ (xs == m))[0]` (where the first is): the k-th kept
+            // element found by one scan that stops there; the filtered list
+            // is not built
+            ExprKind::Index { base, index } if self.ty_of(index) == Ty::I64 && ty.is_unboxed() && self.keep_nth_fusible(base) => {
+                let r = self.fused_keep_nth(base, index)?;
                 self.as_ty(r, ty, "element")
             }
             // `sort(⍳ 9 ¨ f)[4]` (a median): the few elements on the stack,

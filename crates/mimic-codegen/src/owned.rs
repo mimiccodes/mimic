@@ -906,6 +906,10 @@ struct UseOrder {
     branches: Vec<Vec<(usize, usize)>>,
     /// a use inside a lambda (it may run any number of times, any time)
     in_closure: bool,
+    /// uses inside the lambda of a `¨`: it runs, as often as there are
+    /// elements, before what comes after the map, and is gone then; such a
+    /// use is never a last use, nor does it count as one in a closure
+    in_map: Vec<usize>,
 }
 
 impl UseOrder {
@@ -925,12 +929,19 @@ impl UseOrder {
         let mut uses = Vec::new();
         let mut closures = Vec::new();
         let mut branches = Vec::new();
+        let mut maps = Vec::new();
+        let mut map_fns = Vec::new();
         let mut n = 0;
         body.walk(&mut |x| {
             if is_name(x) {
                 uses.push((id(x), n));
             }
             match &x.kind {
+                // (`⍳ n ¨ (i => if done[i] { inf } else { dist[i] })`, then
+                // `put(done, u, true)`: the put took a copy of `done` each
+                // step, as if the lambda could still read it later)
+                ExprKind::Prim { prim: Prim::Each, args } if args.len() == 2 && matches!(args[1].kind, ExprKind::Lambda { .. }) => map_fns.push(id(&args[1])),
+                ExprKind::Lambda { body: lb, .. } if map_fns.contains(&id(x)) && !has_lambda(lb) => maps.push((n, n + size(x))),
                 ExprKind::Lambda { .. } | ExprKind::Arms { .. } => closures.push((n, n + size(x))),
                 ExprKind::If { cond, then, els } => {
                     let t = n + 1 + size(cond);
@@ -958,13 +969,17 @@ impl UseOrder {
             n += 1;
         });
         let in_closure = uses.iter().any(|(_, p)| closures.iter().any(|(s, e)| p > s && p < e));
-        UseOrder { uses, branches, in_closure }
+        let in_map = uses.iter().filter(|(_, p)| maps.iter().any(|(s, e)| p > s && p < e)).map(|(i, _)| *i).collect();
+        UseOrder { uses, branches, in_closure, in_map }
     }
 
     /// `last` for the use with id `u`, where a later use `allow(id,
     /// position)` accepts does not count.
     fn last_but(&self, u: usize, allow: impl Fn(usize, usize) -> bool) -> bool {
         let Some(&(_, at)) = self.uses.iter().find(|(i, _)| *i == u) else { return false };
+        if self.in_map.contains(&u) {
+            return false;
+        }
         self.uses.iter().filter(|(_, w)| *w > at).all(|&(wi, w)| {
             allow(wi, w)
                 || self.branches.iter().any(|bs| {
@@ -982,6 +997,9 @@ impl UseOrder {
 
     fn last_id(&self, e: usize) -> bool {
         let Some(&(_, u)) = self.uses.iter().find(|(i, _)| *i == e) else { return false };
+        if self.in_map.contains(&e) {
+            return false;
+        }
         self.uses.iter().filter(|(_, w)| *w > u).all(|(_, w)| {
             self.branches.iter().any(|bs| {
                 let at = |p: usize| bs.iter().position(|(s, t)| p >= *s && p < *t);
@@ -1025,4 +1043,11 @@ fn mentions(e: &Expr, name: &str) -> bool {
         }
     });
     seen
+}
+
+/// Whether `e` makes a closure (a lambda or arms) anywhere in it.
+fn has_lambda(e: &Expr) -> bool {
+    let mut found = false;
+    e.walk(&mut |x| found |= matches!(x.kind, ExprKind::Lambda { .. } | ExprKind::Arms { .. }));
+    found
 }
