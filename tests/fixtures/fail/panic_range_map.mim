@@ -1,0 +1,12 @@
+// expect-panic: index 10 out of bounds for length 10
+module main
+
+fn reach(xs: [i64], lo: i64, hi: i64) -> i64 {
+    lo ‥ hi ¨ (i => xs[i]) ▷ +/
+}
+
+fn main() {
+    let xs = ⍳ 10
+    print(reach(xs, 0, 10))
+    print(reach(xs, 5, 11))
+}

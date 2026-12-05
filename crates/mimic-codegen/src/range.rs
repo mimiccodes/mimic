@@ -137,14 +137,19 @@ impl<'ctx> Cg<'ctx, '_> {
         match &e.kind {
             ExprKind::Path(p) if p.len() == 1 => {
                 let Some(l) = self.lookup(&p[0]).filter(|l| !l.mutable && l.ty == crate::Ty::I64) else { return Ok(None) };
-                if let Some((slot, n)) = &self.iota_param
+                if let Some((slot, a, n)) = &self.iota_param
                     && *slot == l.slot
                 {
                     let Some(n) = self.rt_range(n, depth - 1)? else { return Ok(None) };
                     // (n's largest value at most i64::MIN: wraps to the
                     // largest, a check that fails)
                     let hi = self.b.build_int_sub(n.hi, k(1), "").s()?;
-                    return Ok(Some(Rt { lo: k(0), hi, ok: n.ok }));
+                    // `a ‥ n`: from a's smallest value (empty when a ≥ n:
+                    // no step runs, whatever the check says)
+                    let Some(a) = a else { return Ok(Some(Rt { lo: k(0), hi, ok: n.ok })) };
+                    let Some(a) = self.rt_range(a, depth - 1)? else { return Ok(None) };
+                    let ok = self.b.build_and(a.ok, n.ok, "").s()?;
+                    return Ok(Some(Rt { lo: a.lo, hi, ok }));
                 }
                 if let Some(d) = self.defs.get(&l.slot) {
                     return self.rt_range(&d.clone(), depth - 1);
