@@ -14,6 +14,7 @@ use crate::{Diag, Span};
 /// and split `|` arms that bind names into one arm per alternative.
 pub fn lift_arms(file: &mut File) -> Result<(), Diag> {
     lift_items(&mut file.module.items)?;
+    text_builders(file);
     split_or_items(&mut file.module.items)
 }
 
@@ -1451,4 +1452,311 @@ fn fn_params_called(g: &FnDecl) -> Vec<usize> {
         }
     }
     out
+}
+
+// ---- texts built from a list of pieces -------------------------------------
+
+/// A list of texts only pushed onto and then joined with `""` is one text
+/// appended to: in a private function whose parameter `acc: [str]`
+///
+/// - is handed to the function itself as `push(acc, e)` (`push(push(acc,
+///   a), b)` too, or `acc` as it is),
+/// - is joined, `join(acc, "")` (`acc ▷ join("")`), or is the function's
+///   result where every call from outside is joined that way,
+/// - and is given `[]` by every call from outside,
+///
+/// `acc` becomes a `str`: `push(acc, e)` is `acc + e` (appended in place
+/// where nothing else holds it), the join is `acc` itself and `[]` is `""`.
+/// (`random_word`'s letters and `build`'s pieces in `textstats`, and the 10
+/// million one-letter texts `caesar` pushes and then joins, were each a
+/// list of references, each piece held and released, then copied once
+/// more by the join.)
+pub fn text_builders(file: &mut File) {
+    let mut names: Vec<String> = Vec::new();
+    collect_fn_names(&file.module.items, &mut names);
+    // (a name defined twice anywhere, in two modules: left as it is)
+    let mut seen = std::collections::HashMap::new();
+    for n in &names {
+        *seen.entry(n.clone()).or_insert(0usize) += 1;
+    }
+    let mut plans: Vec<(String, usize, bool)> = Vec::new();
+    find_builders(&file.module.items, &seen, &mut plans, file);
+    for (name, p, joined_outside) in plans {
+        rewrite_builder(&mut file.module.items, &name, p, joined_outside);
+    }
+}
+
+fn collect_fn_names(items: &[Item], out: &mut Vec<String>) {
+    for item in items {
+        match item {
+            Item::Module(m) => collect_fn_names(&m.items, out),
+            Item::Fn(f) => out.push(f.name.clone()),
+            _ => {}
+        }
+    }
+}
+
+fn is_name(e: &Expr, n: &str) -> bool {
+    matches!(&e.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == n)
+}
+
+fn is_callee(e: &Expr, n: &str) -> bool {
+    matches!(&e.kind, ExprKind::Call { callee, .. } if is_name(callee, n))
+}
+
+fn is_str_list(t: &Option<Type>) -> bool {
+    matches!(t, Some(Type::Array(inner, _)) if matches!(&**inner, Type::Named(n, _) if n == "str"))
+}
+
+fn is_empty_text(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Str(s) if s.is_empty())
+}
+
+/// `join(x, "")`: its `x`
+fn joined(e: &Expr) -> Option<&Expr> {
+    match &e.kind {
+        ExprKind::Call { callee, args } if is_name(callee, "join") && args.len() == 2 && is_empty_text(&args[1]) => Some(&args[0]),
+        _ => None,
+    }
+}
+
+/// `push(…push(acc, a)…, b)` with `acc` the root and the pieces not reading
+/// it: how many pushes (0 for `acc` itself)
+fn push_chain(e: &Expr, acc: &str) -> Option<usize> {
+    if is_name(e, acc) {
+        return Some(0);
+    }
+    match &e.kind {
+        ExprKind::Call { callee, args } if is_name(callee, "push") && args.len() == 2 && !mentions_name(&args[1], acc) => push_chain(&args[0], acc).map(|k| k + 1),
+        _ => None,
+    }
+}
+
+fn mentions_name(e: &Expr, n: &str) -> bool {
+    let mut found = false;
+    e.walk(&mut |x| {
+        if is_name(x, n) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// The expressions a block gives as its value, through `if`, `match` and
+/// blocks (`None`: a `return` or a block without a value, not followed)
+fn tails<'a>(b: &'a Block, out: &mut Vec<&'a Expr>) -> bool {
+    if b.stmts.iter().any(|s| matches!(s, Stmt::Return(..))) {
+        return false;
+    }
+    let Some(t) = b.tail.as_deref() else { return false };
+    tails_expr(t, out)
+}
+
+fn tails_expr<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) -> bool {
+    match &e.kind {
+        ExprKind::If { then, els: Some(els), .. } => tails(then, out) && tails_expr(els, out),
+        ExprKind::Block(b) => tails(b, out),
+        ExprKind::Match { arms, .. } => arms.iter().all(|a| tails_expr(&a.body, out)),
+        _ => {
+            out.push(e);
+            true
+        }
+    }
+}
+
+fn find_builders(items: &[Item], seen: &std::collections::HashMap<String, usize>, plans: &mut Vec<(String, usize, bool)>, file: &File) {
+    for item in items {
+        match item {
+            Item::Module(m) => find_builders(&m.items, seen, plans, file),
+            Item::Fn(f) => {
+                if f.is_pub || f.export_c || !f.type_params.is_empty() || seen.get(&f.name).copied().unwrap_or(0) != 1 || !f.requires.is_empty() || !f.ensures.is_empty() {
+                    continue;
+                }
+                for (p, prm) in f.params.iter().enumerate() {
+                    if !is_str_list(&prm.ty) || prm.default.is_some() {
+                        continue;
+                    }
+                    if let Some(outside) = builder_param(f, p, &prm.name, file) {
+                        plans.push((f.name.clone(), p, outside));
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether parameter `p` (`acc`) of `f` is a text builder (see
+/// text_builders); `Some(true)` when it is `f`'s result, joined by every
+/// caller outside.
+fn builder_param(f: &FnDecl, p: usize, acc: &str, file: &File) -> Option<bool> {
+    let mut bound = Vec::new();
+    f.body.bound_names(&mut bound);
+    if bound.iter().any(|b| b == acc) || f.params.iter().filter(|q| q.name == acc).count() != 1 {
+        return None;
+    }
+    // every use of `acc` accounted for
+    let mut uses = 0usize;
+    let mut accounted = 0usize;
+    let mut bad = false;
+    let mut self_calls = Vec::new();
+    f.body.walk(&mut |e| {
+        if is_name(e, acc) {
+            uses += 1;
+        }
+        if let ExprKind::Call { callee, args } = &e.kind
+            && is_name(callee, &f.name)
+        {
+            self_calls.push(e as *const Expr);
+            match args.get(p).and_then(|a| push_chain(a, acc)) {
+                Some(_) => accounted += 1,
+                None => bad = true,
+            }
+        }
+        if let Some(x) = joined(e)
+            && is_name(x, acc)
+        {
+            accounted += 1;
+        }
+    });
+    if bad {
+        return None;
+    }
+    // the result: `acc` in some tail, then every tail is `acc` or a call of
+    // `f` itself, and every call of `f` inside is such a tail
+    let mut ts = Vec::new();
+    let whole = tails(&f.body, &mut ts);
+    let returned = ts.iter().filter(|t| is_name(t, acc)).count();
+    let outside_joined = returned > 0;
+    if outside_joined {
+        if !whole || !is_str_list(&f.ret) {
+            return None;
+        }
+        let tail_calls = ts.iter().filter(|t| is_callee(t, &f.name)).count();
+        if returned + tail_calls != ts.len() || tail_calls != self_calls.len() {
+            return None;
+        }
+        accounted += returned;
+    }
+    if uses != accounted {
+        return None;
+    }
+    // the calls from outside: `[]` for `acc` (and joined, when it is the
+    // result), and no other mention of `f` anywhere
+    let mut mentions = 0usize;
+    let mut good = 0usize;
+    let mut visit = |e: &Expr| {
+        mentions += count_name_shallow(e, &f.name);
+        let call = if outside_joined { joined(e) } else { Some(e) };
+        if let Some(c) = call
+            && let ExprKind::Call { callee, args } = &c.kind
+            && is_name(callee, &f.name)
+            && args.len() == f.params.len()
+            && matches!(&args[p].kind, ExprKind::Array(xs) if xs.is_empty())
+        {
+            good += 1;
+        }
+    };
+    walk_items(&file.module.items, &f.name, &mut visit);
+    (mentions == good && good > 0).then_some(outside_joined)
+}
+
+/// 1 when `e` is a path naming `n` (each node counted once by the walk)
+fn count_name_shallow(e: &Expr, n: &str) -> usize {
+    usize::from(matches!(&e.kind, ExprKind::Path(p) if p.last().is_some_and(|l| l == n)))
+}
+
+/// Every expression of every function in the file (the function `skip`'s
+/// own body too: its calls of itself are counted apart)
+fn walk_items(items: &[Item], skip: &str, f: &mut dyn FnMut(&Expr)) {
+    for item in items {
+        match item {
+            Item::Module(m) => walk_items(&m.items, skip, f),
+            Item::Fn(g) => {
+                // (its own body left out: only the calls from outside)
+                if g.name != skip {
+                    g.body.walk(f);
+                }
+                for e in g.requires.iter().chain(&g.ensures) {
+                    e.walk(f);
+                }
+                for q in &g.params {
+                    if let Some(d) = &q.default {
+                        d.walk(f);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rewrite_builder(items: &mut [Item], name: &str, p: usize, outside_joined: bool) {
+    for item in items.iter_mut() {
+        match item {
+            Item::Module(m) => rewrite_builder(&mut m.items, name, p, outside_joined),
+            Item::Fn(f) => {
+                if f.name == name {
+                    let acc = f.params[p].name.clone();
+                    let span = f.params[p].span;
+                    f.params[p].ty = Some(Type::Named("str".into(), span));
+                    if outside_joined {
+                        let rs = match &f.ret {
+                            Some(Type::Array(_, s)) => *s,
+                            _ => span,
+                        };
+                        f.ret = Some(Type::Named("str".into(), rs));
+                    }
+                    f.body.walk_mut(&mut |e| {
+                        // (bottom-up: an inner push already a `+`)
+                        let rooted = |x: &Expr| {
+                            let mut x = x;
+                            loop {
+                                match &x.kind {
+                                    ExprKind::Path(q) if q.len() == 1 && q[0] == acc => return true,
+                                    ExprKind::Binary { op: BinOp::Add, lhs, .. } => x = lhs,
+                                    _ => return false,
+                                }
+                            }
+                        };
+                        let new = match &e.kind {
+                            ExprKind::Call { callee, args } if is_name(callee, "push") && args.len() == 2 && rooted(&args[0]) => {
+                                Some(ExprKind::Binary { op: BinOp::Add, lhs: Box::new(args[0].clone()), rhs: Box::new(args[1].clone()) })
+                            }
+                            _ => match joined(e) {
+                                Some(x) if is_name(x, &acc) => Some(x.kind.clone()),
+                                _ => None,
+                            },
+                        };
+                        if let Some(k) = new {
+                            e.kind = k;
+                        }
+                    });
+                } else {
+                    rewrite_calls(&mut f.body, name, p, outside_joined);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The calls from outside: `[]` → `""`, and `join(f(…), "")` → `f(…)`
+fn rewrite_calls(b: &mut Block, name: &str, p: usize, outside_joined: bool) {
+    b.walk_mut(&mut |e| {
+        if let ExprKind::Call { callee, args } = &mut e.kind
+            && is_name(callee, name)
+            && let Some(a) = args.get_mut(p)
+            && matches!(&a.kind, ExprKind::Array(xs) if xs.is_empty())
+        {
+            a.kind = ExprKind::Str(String::new());
+        }
+        if outside_joined
+            && let Some(x) = joined(e)
+            && is_callee(x, name)
+        {
+            e.kind = x.kind.clone();
+        }
+    });
 }
