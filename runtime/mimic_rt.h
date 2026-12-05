@@ -83,6 +83,7 @@ mim_val *mim_prim2(int32_t prim, mim_val *a, mim_val *b);
 mim_val *mim_each(mim_val *xs, mim_fn1 f, int32_t pure);
 mim_val *mim_index(mim_val *xs, mim_val *i);
 void mim_index_fail(mim_val *xs, int64_t i) __attribute__((noreturn));
+void mim_bounds_fail(int64_t i, int64_t len) __attribute__((noreturn));
 void mim_byte_fail(int64_t v, int64_t i) __attribute__((noreturn));
 void mim_sort_i64_small(int64_t *a, int64_t n);
 void mim_sort_f64_small(double *a, int64_t n);

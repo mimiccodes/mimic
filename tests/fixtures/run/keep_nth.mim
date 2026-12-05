@@ -1,0 +1,36 @@
+module main
+
+// `(xs ⌿ mask)[k]`: one scan that stops at the k-th kept element
+
+fn first_at(xs: [i64], m: i64) -> i64 { (⍳ ≢ xs ⌿ (xs == m))[0] }
+
+fn nth_over(xs: [f64], t: f64, k: i64) -> f64 { (xs ⌿ (xs > t))[k] }
+
+fn least(dist: [i64], done: [bool], inf: i64) -> i64 {
+    let open = ⍳ ≢ dist ¨ (i => if done[i] { inf } else { dist[i] })
+    let best = open ▷ ⌊/
+    (⍳ ≢ dist ⌿ (open == best))[0]
+}
+
+fn mark(dist: [i64], done: [bool], inf: i64, k: i64) -> [bool] {
+    if k == 0 {
+        done
+    } else {
+        let u = least(dist, done, inf)
+        let open = ⍳ ≢ dist ¨ (i => if done[i] { 0 } else { 1 })
+        print(open ▷ +/)
+        mark(dist, put(done, u, true), inf, k - 1)
+    }
+}
+
+fn main() {
+    let xs = [5 3 9 3 7 9]
+    print(first_at(xs, 9))
+    print(first_at(xs, 3))
+    print(nth_over([0.5 2.5 1.0 4.5 3.5], 1.0, 2))
+    print((xs ⌿ (xs > 4))[1])
+    print(((xs × 2) ⌿ (xs < 6))[2])
+    let done = mark([4 1 3 2], [false false false false], 100, 3)
+    print(done)
+    print(done ▷ ≢)
+}
