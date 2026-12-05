@@ -55,6 +55,15 @@ impl mimic_ir::Hints for Cg<'_, '_> {
         lazy
     }
 
+    fn sink(&mut self, name: &str, value: &mimic_syntax::ast::Expr, rest: &[mimic_syntax::ast::Stmt], tail: Option<&mimic_syntax::ast::Expr>, scope: &[(String, mimic_ir::Ty)]) -> bool {
+        let null = self.ptr.const_null();
+        let locals = scope.iter().map(|(n, t)| crate::Local { name: n.clone(), slot: null, ty: checker_ty(*t), owned: false, mutable: false, moves: false, range: None }).collect();
+        self.scopes.push(locals);
+        let sink = self.sink_candidate(name, value, rest, tail);
+        self.scopes.pop();
+        sink
+    }
+
     fn fusible(&mut self, e: &mimic_syntax::ast::Expr, scope: &[(String, mimic_ir::Ty)], lazies: &[(String, *const mimic_syntax::ast::Expr)]) -> bool {
         let null = self.ptr.const_null();
         let locals = scope.iter().map(|(n, t)| crate::Local { name: n.clone(), slot: null, ty: checker_ty(*t), owned: false, mutable: false, moves: false, range: None }).collect();

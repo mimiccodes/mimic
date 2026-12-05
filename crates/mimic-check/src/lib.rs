@@ -2480,6 +2480,12 @@ impl Purity {
         self.walk(p, module, &self.overlap, false, &params).fn_operand(e)
     }
 
+    /// Is an expression pure: no printing, files, environment or programs?
+    pub fn expr_is_pure(&self, p: &Program, module: ModId, cur: Option<FnId>, e: &Expr) -> bool {
+        let params = param_names(p, cur);
+        self.walk(p, module, &self.fns, false, &params).expr(e)
+    }
+
     /// Is a function operand (path or lambda, as passed to `¨`) pure?
     pub fn operand_is_pure(&self, p: &Program, module: ModId, cur: Option<FnId>, e: &Expr) -> bool {
         let params = param_names(p, cur);

@@ -368,6 +368,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         heaps: Default::default(),
         descs: Default::default(),
         lazies: Vec::new(),
+        sunk: Vec::new(),
         futures: Vec::new(),
         schemas: HashMap::new(),
         opt_level: settings.opt_level,
@@ -808,6 +809,8 @@ struct Cg<'ctx, 'p> {
     /// `let` bindings of array expressions that are fused into their uses
     /// instead of being materialised (pointers into the Program's AST).
     lazies: Vec<(String, *const Expr)>,
+    /// `let`s computed at their one use instead (see `sink_candidate`)
+    sunk: Vec<(String, *const Expr)>,
     /// LLVM optimisation level (tail recursion becomes loops at ≥ 2).
     opt_level: u8,
     memcheck: bool,
@@ -3404,6 +3407,42 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(())
     }
 
+    /// `let name = value`, read once after it, on the right of an `and` /
+    /// `or` (reached through operators, calls, primitives and indexing only:
+    /// nothing that binds names on the way), with only pure `let`s between:
+    /// computed there instead, when that side is. The value is pure, and
+    /// nothing after it binds a name it reads, so it means the same there;
+    /// not computed when not needed, the "lazy `let`" of design.md.
+    fn sink_candidate(&self, name: &str, value: &Expr, rest: &[Stmt], tail: Option<&Expr>) -> bool {
+        let Some(tail) = tail else { return false };
+        if self.lookup(name).is_some() || self.p.resolve(self.cur_mod, &[name.to_string()]).is_ok() {
+            return false;
+        }
+        let mut reads: Vec<String> = Vec::new();
+        value.walk(&mut |x| {
+            if let ExprKind::Path(p) = &x.kind
+                && p.len() == 1
+            {
+                reads.push(p[0].clone());
+            }
+        });
+        let mut uses = 0;
+        let mut site = None;
+        let mut look = |e: &Expr| {
+            e.walk(&mut |x| uses += matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name) as usize);
+            site = site.or_else(|| cond_use(e, name, false));
+        };
+        for s in rest {
+            let Stmt::Let { name: n, value: v, .. } = s else { return false };
+            if n == name || reads.contains(n) || !self.purity.expr_is_pure(self.p, self.cur_mod, self.cur_fid, v) {
+                return false;
+            }
+            look(v);
+        }
+        look(tail);
+        uses == 1 && site == Some(true) && self.purity.expr_is_pure(self.p, self.cur_mod, self.cur_fid, value)
+    }
+
     fn block(&mut self, b: &Block) -> R<V<'ctx>> {
         // (the tail of a function returning parts: returned from here)
         let tail_here = std::mem::take(&mut self.tail_ctx);
@@ -3413,6 +3452,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // the end of `main`: the process exits next (see Cg::exit_fid)
         let at_exit = self.body_exit == Some(self.scopes.len());
         let lazy_mark = self.lazies.len();
+        let sunk_mark = self.sunk.len();
         // implicit futures started in this block and not awaited yet
         let mut pending: Vec<Pending<'ctx>> = Vec::new();
         self.futures.push(Vec::new());
@@ -3443,6 +3483,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 && self.lazy_candidate(name, value, &b.stmts[i + 1..], b.tail.as_deref())
             {
                 self.lazies.push((name.clone(), value as *const Expr));
+                continue;
+            }
+            // a pure `let` read once, on the right of an `and` / `or`: computed
+            // there, only when that side is (`all(rows ¨ ok) and all(columns ¨
+            // ok)` builds no columns once a row fails)
+            if let Stmt::Let { name, mutable: false, ty: None, value, .. } = s
+                && self.sink_candidate(name, value, &b.stmts[i + 1..], b.tail.as_deref())
+            {
+                self.sunk.push((name.clone(), value as *const Expr));
                 continue;
             }
             *self.futures.last_mut().unwrap() = pending.clone(); // for `return`s inside
@@ -3523,6 +3572,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let v = self.own(v)?;
         let scope = self.scopes.pop().unwrap();
         self.lazies.truncate(lazy_mark);
+        self.sunk.truncate(sunk_mark);
         if !self.terminated() && !at_exit {
             self.release_scope(&scope)?;
         }
@@ -6891,6 +6941,15 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn expr_plain(&mut self, e: &Expr) -> R<V<'ctx>> {
+        // a `let` computed where it is read (see sink_candidate)
+        if let ExprKind::Path(p) = &e.kind
+            && p.len() == 1
+            && let Some(k) = self.sunk.iter().rposition(|(n, _)| *n == p[0])
+        {
+            let (_, value) = self.sunk.remove(k);
+            // SAFETY: sunk expressions point into the Program's AST, which outlives codegen
+            return self.expr(unsafe { &*value });
+        }
         if !self.view_lens.is_empty()
             && let Some(v) = self.view_local_expr(e)?
         {
@@ -9223,6 +9282,22 @@ fn int_keyed_map(t: Ty) -> Option<Ty> {
             (Ty::I64, v) => Some(v),
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// Where `e` reads `name`, through operators, calls, primitives and indexing
+/// only: `Some(true)` on the right of an `and` / `or` (computed only when the
+/// left side leaves it open), `Some(false)` elsewhere, `None` when not reached.
+fn cond_use(e: &Expr, name: &str, cond: bool) -> Option<bool> {
+    match &e.kind {
+        ExprKind::Path(p) => (p.len() == 1 && p[0] == name).then_some(cond),
+        ExprKind::Binary { op: BinOp::And | BinOp::Or, lhs, rhs } => cond_use(lhs, name, cond).or_else(|| cond_use(rhs, name, true)),
+        ExprKind::Binary { lhs, rhs, .. } => cond_use(lhs, name, cond).or_else(|| cond_use(rhs, name, cond)),
+        ExprKind::Unary { expr, .. } => cond_use(expr, name, cond),
+        ExprKind::Call { callee, args } => cond_use(callee, name, cond).or_else(|| args.iter().find_map(|a| cond_use(a, name, cond))),
+        ExprKind::Prim { args, .. } => args.iter().find_map(|a| cond_use(a, name, cond)),
+        ExprKind::Index { base, index } => cond_use(base, name, cond).or_else(|| cond_use(index, name, cond)),
         _ => None,
     }
 }

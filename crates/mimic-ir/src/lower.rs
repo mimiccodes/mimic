@@ -878,6 +878,15 @@ impl Lower<'_> {
         let mark = self.env.len();
         for (i, s) in stmts.iter().enumerate() {
             match s {
+                // a `let` the old path computes only where it is read (on
+                // the right of an `and` / `or`): left to it
+                Stmt::Let { name, mutable: false, ty: None, value, .. } if self.sink(name, value, &stmts[i + 1..], tail) => {
+                    if self.miss.is_none() && self.inline_depth == 0 {
+                        self.miss = Some(format!("`let {name}` is computed only where it is read, on the right of an `and` / `or`"));
+                    }
+                    self.env.truncate(mark);
+                    return None;
+                }
                 // a list used only inside array expressions: never built,
                 // fused where it is read (by the embedded expressions)
                 Stmt::Let { name, mutable: false, ty: None, value, .. } if self.lazy(name, value, &stmts[i + 1..], tail) => {}
@@ -1240,6 +1249,11 @@ impl Lower<'_> {
 
     /// Whether `let name = value` is lazy (see [`crate::Hints::lazy`]); if
     /// so it is recorded, in scope from here.
+    fn sink(&mut self, name: &str, value: &Expr, rest: &[Stmt], tail: Option<&Expr>) -> bool {
+        let scope: Vec<(String, Ty)> = self.env.iter().filter(|(_, v, _)| v.0 < LAZY).map(|(n, _, t)| (n.clone(), *t)).collect();
+        self.hints.sink(name, value, rest, tail, &scope)
+    }
+
     fn lazy(&mut self, name: &str, value: &Expr, rest: &[Stmt], tail: Option<&Expr>) -> bool {
         let scope: Vec<(String, Ty)> = self.env.iter().filter(|(_, v, _)| v.0 < LAZY).map(|(n, _, t)| (n.clone(), *t)).collect();
         let lazies: Vec<(String, *const Expr)> =
