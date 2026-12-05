@@ -2137,7 +2137,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_rc_inline_free" => void.fn_type(&[], false),
             "mim_binop" | "mim_prim2" => ptr.fn_type(&[i32t, p, p], false),
             "mim_unop" | "mim_prim1" => ptr.fn_type(&[i32t, p], false),
-            "mim_index" => ptr.fn_type(&[p, p], false),
+            "mim_index" | "mim_text_add_own" => ptr.fn_type(&[p, p], false),
             "mim_pat_is" => self.ctx.i64_type().fn_type(&[p, p], false),
             "mim_pat_len" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_pat_at" | "mim_pat_rest" => ptr.fn_type(&[p, i64t], false),
@@ -7965,6 +7965,21 @@ impl<'ctx> Cg<'ctx, '_> {
                 if Self::is_unboxed(&a) && Self::is_unboxed(&b) && ty.is_unboxed() {
                     let known = if matches!(op, BinOp::IntDiv | BinOp::Mod) && ta == Ty::I64 && tb == Ty::I64 { self.div_known(lhs, rhs)? } else { None };
                     return self.scalar_binary_known(*op, a, b, known);
+                }
+                // `acc + part` on texts with `acc` a variable at its last use
+                // (handed down a recursion) or a text another `+` just made:
+                // handed over to the runtime, which appends in place when
+                // nothing else holds it, where each step copied the whole text
+                if *op == BinOp::Add
+                    && matches!(ta, Ty::Arr(El::Char, _))
+                    && matches!(tb, Ty::Arr(El::Char, _))
+                    && matches!(a, V::P(_, true))
+                    && matches!(&lhs.kind, ExprKind::Path(_) | ExprKind::Binary { op: BinOp::Add, .. })
+                {
+                    let b = self.boxed(b)?;
+                    let r = self.call_rt_ptr("mim_text_add_own", &[self.basic(a).into(), self.basic(b).into()])?;
+                    self.drop_tmp(b)?;
+                    return self.as_ty(r, ty, "operator result");
                 }
                 let a = self.boxed(a)?;
                 let b = self.boxed(b)?;
