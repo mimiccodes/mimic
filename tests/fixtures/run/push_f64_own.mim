@@ -1,0 +1,31 @@
+module main
+
+// `push(acc, x)` of a float onto a list of floats taken over: the number
+// appended as it is; a list still held elsewhere is copied as before.
+
+fn halves(n: i64, acc: [f64]) -> [f64] {
+    if n == 0 { acc } else { halves(n - 1, push(acc, n / 2)) }
+}
+
+fn both(n: i64, acc: [f64], seen: [[f64]]) -> [[f64]] {
+    if n == 0 { push(seen, acc) } else { both(n - 1, push(acc, n * 0.25), push(seen, acc)) }
+}
+
+fn odd(n: i64, acc: [f64]) -> [f64] {
+    if n == 0 { acc } else { odd(n - 1, push(acc, if n % 2 == 0 { 0.0 / 0.0 } else { -n / 3 })) }
+}
+
+fn main() {
+    print(halves(5, []))
+    print(both(3, [1.5], []))
+    let o = odd(4, [])
+    print(≢ o)
+    print(o[1])
+    print(o[2] != o[2])
+    let big = halves(300000, [])
+    print(big ▷ +/)
+    print(big[299999])
+    let start = [9.5, 8.5]
+    print(halves(2, start))
+    print(start)
+}
