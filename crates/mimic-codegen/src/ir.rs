@@ -160,7 +160,7 @@ impl<'ctx> Cg<'ctx, '_> {
             Op::Get(v, k) if params => *self.ir_tuples.get(&v.0)?.get(*k as usize)?,
             Op::Bin(o, a, b) => crate::range::binary(*o, get(a), get(b)),
             // an element: the range of the numbers its list holds (elems.rs)
-            Op::Index(v, _, _) => self.ir_elems.get(&v.0).copied(),
+            Op::Index(v, _, _, _) => self.ir_elems.get(&v.0).copied(),
             Op::Un(mimic_syntax::ast::UnOp::Neg, a) => {
                 let (lo, hi) = get(a)?;
                 Some((hi.checked_neg()?, lo.checked_neg()?))
@@ -914,12 +914,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 // an element, as the code generator reads a typed list (its
                 // kind checked, one bounds check)
-                Op::Index(v, k, _) if self.reg_lists.contains_key(&v.0) => {
+                Op::Index(v, k, _, _) if self.reg_lists.contains_key(&v.0) => {
                     let i = self.to_i64(get(vals, *k)?)?;
                     let (p, n, _) = self.reg_lists[&v.0];
                     V::I(self.reg_index(p, n, i)?)
                 }
-                Op::Index(v, k, el) => {
+                Op::Index(v, k, el, borrow) => {
                     let b = self.boxed(get(vals, *v)?)?;
                     let ix = self.to_i64(get(vals, *k)?)?;
                     let bound = match self.ir_ranges0.get(&k.0) {
@@ -930,8 +930,10 @@ impl<'ctx> Cg<'ctx, '_> {
                     // a record kept in registers: read into them
                     if matches!(i.ty, mimic_ir::Ty::Agg(_)) {
                         self.as_ty(x, ty, "element")?
-                    // a record, a text or a row: a reference of its own
-                    // (the IR releases it at its last use)
+                    // a record or a row: borrowed from its list, or a
+                    // reference of its own (the IR releases it at its last use)
+                    } else if *borrow {
+                        V::P(self.basic(x).into_pointer_value(), false)
                     } else if matches!(el, El::Obj(_) | El::Str | El::Rows(_)) {
                         let p = self.basic(x).into_pointer_value();
                         self.call_rt("mim_retain", &[p.into()])?;

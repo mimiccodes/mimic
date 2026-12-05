@@ -940,7 +940,7 @@ impl Lower<'_> {
                         // the element replaced (the list keeps a reference
                         // of its own to x), in place where the list is held
                         // once
-                        Some(ix) if matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Obj(_) | mimic_check::types::El::Str | mimic_check::types::El::Rows(_), 0))) => {
+                        Some(ix) if matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Obj(_) | mimic_check::types::El::Rows(_), 0))) => {
                             let Ty::List(mimic_check::types::Ty::Arr(el, _)) = t else { return None };
                             let et = Ty::of(self.p, mimic_check::types::Ty::of_el(el))?;
                             if (matches!(et, Ty::Agg(_)) && !matches!(el, mimic_check::types::El::Obj(_))) || self.ty(ix)? != Ty::I64 || self.ty(value)? != et {
@@ -2249,9 +2249,14 @@ impl Lower<'_> {
                 let Ty::List(mimic_check::types::Ty::Arr(el, _)) = self.ty(base)? else { return None };
                 let want = match el {
                     mimic_check::types::El::F64 => Ty::F64,
-                    // a record, a text or a row: a reference of its own
-                    // (released at its last use, as a field's is)
-                    mimic_check::types::El::Obj(_) | mimic_check::types::El::Str | mimic_check::types::El::Rows(_) => Ty::of(self.p, mimic_check::types::Ty::of_el(el))?,
+                    // a record or a row: a reference of its own (released
+                    // at its last use, as a field's is). Not a text: a
+                    // function whose last missing piece was `ts[i]` entered
+                    // the IR with its text work (`split`, `before`, a list
+                    // of interpolated texts indexed once), which the old
+                    // path does better: url 20% and semver 18-25% slower
+                    mimic_check::types::El::Obj(_) | mimic_check::types::El::Rows(_) => Ty::of(self.p, mimic_check::types::Ty::of_el(el))?,
+                    mimic_check::types::El::Str => return None,
                     _ => Ty::I64,
                 };
                 // (a record kept in registers, read out of its list: only
@@ -2264,7 +2269,7 @@ impl Lower<'_> {
                 }
                 let b = self.expr(r, base)?;
                 let i = self.expr(r, index)?;
-                Some(self.emit(r, ty, Op::Index(b, i, el), e.span))
+                Some(self.emit(r, ty, Op::Index(b, i, el, false), e.span))
             }
             // put/push/concat of a list of i64: in place where the IR owns the list
             // at its last use (own), else on a copy
