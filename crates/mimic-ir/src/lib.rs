@@ -841,7 +841,7 @@ pub fn tail_loops_ok(f: &Function, reg: &mut dyn FnMut(usize) -> bool) -> bool {
 /// record): a call's, an `if`'s (both branches then yield owned values), a
 /// record made or changed, a parameter taken over, …
 pub fn owns(i: &Inst) -> bool {
-    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Embed { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Loop { .. } | Op::Part(..) | Op::Share(_) | Op::Payload(_))
+    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Embed { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Loop { .. } | Op::Part(..) | Op::Share(_) | Op::Payload(_) | Op::Index(..))
 }
 
 // ---- printing ---------------------------------------------------------------
@@ -1145,6 +1145,12 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
             Op::Field { base, .. } => {
                 if !matches!(ty(*base, types)?, Ty::Rec(_)) {
                     return Err(format!("{}: a field of {base}, not a record", f.name));
+                }
+            }
+            // (a record, a text or a list into a list of them)
+            Op::Put { list, index, value, .. } if matches!(i.ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Obj(_) | mimic_check::types::El::Str | mimic_check::types::El::Rows(_), 0))) => {
+                if ty(*list, types)? != i.ty || ty(*index, types)? != Ty::I64 || !matches!(ty(*value, types)?, Ty::Rec(_) | Ty::List(_) | Ty::Agg(_)) {
+                    return Err(format!("{}: put {} of a value not on the heap or in registers", f.name, i.dst));
                 }
             }
             Op::Put { list, index, value, .. } => {

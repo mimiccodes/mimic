@@ -752,6 +752,28 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.reg_lists.insert(i.dst.0, r);
                     V::P(r.0, true)
                 }
+                // a record, a text or a list into a list of them: the list
+                // takes a reference of its own to it
+                Op::Put { list, index, value, moved } if matches!(i.ty, mimic_ir::Ty::List(Ty::Arr(El::Obj(_) | El::Str | El::Rows(_), _))) => {
+                    let ix = self.to_i64(get(vals, *index)?)?;
+                    // (a record in registers: put on the heap, a value of
+                    // its own; one on the heap: another reference to it)
+                    let x = match get(vals, *value)? {
+                        v @ V::P(..) => {
+                            let x = self.basic(v).into_pointer_value();
+                            self.call_rt("mim_retain", &[x.into()])?;
+                            x
+                        }
+                        v => {
+                            let V::P(x, _) = self.boxed(v)? else { return Err("internal compiler error: a record put on the heap".into()) };
+                            x
+                        }
+                    };
+                    let l = self.list_arg(get(vals, *list)?, *moved)?;
+                    let f = self.module.get_function("mim_put_handle_own").unwrap_or_else(|| self.module.add_function("mim_put_handle_own", self.ptr.fn_type(&[self.ptr.into(), self.ctx.i64_type().into(), self.ptr.into()], false), Some(inkwell::module::Linkage::External)));
+                    let r = self.b.build_call(f, &[l.into(), ix.into(), x.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                    V::P(r, true)
+                }
                 Op::Put { list, index, value, moved } if i.ty == bytes_ty() => {
                     let (ix, x) = (self.to_i64(get(vals, *index)?)?, self.to_i64(get(vals, *value)?)?);
                     let l = self.list_arg(get(vals, *list)?, *moved)?;
@@ -899,12 +921,24 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 Op::Index(v, k, el) => {
                     let b = self.boxed(get(vals, *v)?)?;
-                    let i = self.to_i64(get(vals, *k)?)?;
+                    let ix = self.to_i64(get(vals, *k)?)?;
                     let bound = match self.ir_ranges0.get(&k.0) {
                         Some(&(lo, hi)) if lo >= 0 && hi < i64::MAX => crate::range::Bound::Max(hi),
                         _ => crate::range::Bound::Unknown,
                     };
-                    self.index_fast(b, i, bound, *el, ty)?
+                    let x = if matches!(el, El::Obj(_) | El::Str | El::Rows(_)) { self.handle_at(b, ix)? } else { self.index_fast(b, ix, bound, *el, ty)? };
+                    // a record kept in registers: read into them
+                    if matches!(i.ty, mimic_ir::Ty::Agg(_)) {
+                        self.as_ty(x, ty, "element")?
+                    // a record, a text or a row: a reference of its own
+                    // (the IR releases it at its last use)
+                    } else if matches!(el, El::Obj(_) | El::Str | El::Rows(_)) {
+                        let p = self.basic(x).into_pointer_value();
+                        self.call_rt("mim_retain", &[p.into()])?;
+                        V::P(p, true)
+                    } else {
+                        x
+                    }
                 }
                 Op::Get(v, k) => {
                     let base = get(vals, *v)?;
@@ -1027,6 +1061,27 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// A list handed to put/push (which take it): as it is when moved
     /// there, else a reference of its own.
+    /// Element `i` of a list of records, texts or lists (lent): its
+    /// index checked against the length (out of range stops the program,
+    /// as any index does).
+    fn handle_at(&mut self, l: V<'ctx>, i: IntValue<'ctx>) -> R<V<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let p = self.basic(l).into_pointer_value();
+        let len = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?.into_int_value();
+        let ok = self.b.build_int_compare(inkwell::IntPredicate::ULT, i, len, "").s()?;
+        let f = self.cur_fn.ok_or("internal compiler error: an element read outside a function")?;
+        let (bad, good) = (self.ctx.append_basic_block(f, "elem_out"), self.ctx.append_basic_block(f, "elem"));
+        self.b.build_conditional_branch(ok, good, bad).s()?;
+        self.b.position_at_end(bad);
+        self.call_rt("mim_index_fail", &[p.into(), i.into()])?;
+        self.b.build_unreachable().s()?;
+        self.b.position_at_end(good);
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[self.ctx.i32_type().const_int(1, false)], "data").s()? };
+        let ep = unsafe { self.b.build_in_bounds_gep(self.ptr, data, &[i], "").s()? };
+        let x = self.b.build_load(self.ptr, ep, "elem").s()?.into_pointer_value();
+        Ok(V::P(x, false))
+    }
+
     fn list_arg(&mut self, l: V<'ctx>, moved: bool) -> R<PointerValue<'ctx>> {
         let l = match l {
             V::P(p, true) if !moved => V::P(p, false),
