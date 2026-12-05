@@ -3403,6 +3403,26 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
     return r;
 }
 
+/* +/ ×/ ⌈/ ⌊/ of a list of integers (or bytes, or truth values) to a
+ * number in a register: a short one reduced right here, nothing boxed (`all`
+ * of 9 truth values); the rest as ⌿ would, unboxed after */
+int64_t mim_reduce_i64(int32_t prim, mim_val *a) {
+    need(a, "primitive");
+    if (a->rank == 1 && !IS_HANDLES(a) && !IS_FLOAT(a->dtype) && a->dtype != MIM_I32) {
+        if (a->len == 0 && (prim == P_SUM || prim == P_PRODUCT)) return prim == P_SUM ? 0 : 1;
+        if (a->len > 0 && nchunks_of(a->len) == 1) {
+            int64_t acc;
+            reduce_ctx c = {prim, a, NULL, &acc};
+            reduce_range(&c, 0, a->len);
+            return acc;
+        }
+    }
+    mim_val *r = reduce(prim, a);
+    int64_t v = geti(r, 0);
+    mim_release(r);
+    return v;
+}
+
 mim_val *mim_prim1(int32_t prim, mim_val *a) {
     if (prim == P_PRINT) {
         print_val(a);

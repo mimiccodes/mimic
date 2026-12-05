@@ -2155,6 +2155,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_set_in_v" => ptr.fn_type(&[p, i64t, p, p], false),
             "mim_shrink_own" => ptr.fn_type(&[p, i64t, i32t], false),
             "mim_truthy" | "mim_as_i64" => self.ctx.i64_type().fn_type(&[p], false),
+            "mim_reduce_i64" => self.ctx.i64_type().fn_type(&[i32t, p], false),
             "mim_decides" => self.ctx.i64_type().fn_type(&[p, self.ctx.i64_type().into()], false),
             "mim_as_f64" => self.ctx.f64_type().fn_type(&[p], false),
             "mim_cstr" | "mim_dataptr" | "mim_from_cstr" => ptr.fn_type(&[p], false),
@@ -8092,6 +8093,17 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 let a = self.expr(&args[0])?;
                 let a = self.boxed(a)?;
+                // +/ ×/ ⌈/ ⌊/ of a list of integers or truth values to an
+                // integer: in a register, not boxed (`all(mask)` of a few)
+                if matches!(prim, Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum)
+                    && args.len() == 1
+                    && ty == Ty::I64
+                    && matches!(self.ty_of(&args[0]), Ty::Arr(El::I64 | El::Bool | El::U8, _))
+                {
+                    let r = self.call_rt("mim_reduce_i64", &[self.i32c(*prim as i32), self.basic(a).into()])?.unwrap().into_int_value();
+                    self.drop_tmp(a)?;
+                    return Ok(V::I(r));
+                }
                 let r = if *prim == Prim::Each {
                     // a function value (variable, capturing lambda, any expression): mim_each_fn
                     let value_fn = match &args[1].kind {
