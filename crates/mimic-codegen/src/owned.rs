@@ -651,7 +651,16 @@ impl<'ctx> Cg<'ctx, '_> {
             _ => None,
         };
         let mut found = false;
+        // (a text: `acc + part` at its last use, which appends in place)
+        let text = pos.is_some_and(|i| matches!(spec.params.get(i), Some(Ty::Arr(El::Char, 0))));
         body.walk(&mut |x| {
+            if text
+                && let ExprKind::Binary { op: BinOp::Add, lhs, .. } = &x.kind
+                && is_name(lhs)
+                && order.last(lhs)
+            {
+                found = true;
+            }
             let ExprKind::Call { callee, args } = &x.kind else { return };
             if found || !args.iter().any(|a| is_name(a) && order.last(a)) {
                 return;
