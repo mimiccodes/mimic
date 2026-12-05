@@ -39,7 +39,12 @@ fn region(r: &mut Region, next: &mut u32, given: &[Val], outer: &[Val]) {
     roots.extend_from_slice(outer);
     let in_regions = |r: &Region, v: Val| r.insts.iter().any(|i| i.op.regions().iter().any(|g| g.mentions(v)));
     let mut alias: Vec<(Val, Val)> = Vec::new();
-    let fields: Vec<(usize, Val, Val)> = r.insts.iter().enumerate().filter_map(|(k, i)| if let Op::Field { base, .. } = i.op { Some((k, i.dst, base)) } else { None }).collect();
+    // (an element of a list of records or rows too: `words[t.w]` read each
+    // step of a loop took a reference of its own and dropped it)
+    let fields: Vec<(usize, Val, Val)> = r.insts.iter().enumerate().filter_map(|(k, i)| match i.op {
+        Op::Field { base, .. } | Op::Index(base, ..) => Some((k, i.dst, base)),
+        _ => None,
+    }).collect();
     for (k, dst, base) in fields {
         let root = alias.iter().find(|a| a.0 == base).map_or(base, |a| a.1);
         let taken = matches!(r.insts[k].op, Op::Field { take: true, .. });
@@ -49,8 +54,9 @@ fn region(r: &mut Region, next: &mut u32, given: &[Val], outer: &[Val]) {
         // took a reference of its own every step)
         let lives_on = outer.contains(&root);
         if !taken && matches!(r.insts[k].ty, Ty::List(_) | Ty::Rec(_)) && roots.contains(&root) && r.result != Some(dst) && (lives_on || !in_regions(r, dst)) {
-            if let Op::Field { borrow, .. } = &mut r.insts[k].op {
-                *borrow = true;
+            match &mut r.insts[k].op {
+                Op::Field { borrow, .. } | Op::Index(_, _, _, borrow) => *borrow = true,
+                _ => {}
             }
             alias.push((dst, root));
         }
