@@ -646,6 +646,19 @@ mim_val *mim_std_concat_own(mim_val *xs, mim_val *ys) {
     return r;
 }
 
+/* a + b on texts, a owned: b appended to a in place when nothing else holds
+ * a (room for the appends to come kept, as push keeps it), else a new text
+ * and a released. `acc + part` handed down a recursion copied acc at every
+ * step, time growing with the square of the text's length. (Both text: the
+ * compiler checked their types) */
+mim_val *mim_text_add_own(mim_val *a, mim_val *b) {
+    if (own_plain(a) && a->dtype == MIM_CHAR && b && b != a && b->dtype == MIM_CHAR && b->rank == 1)
+        return mim_text_join_add(a, b, b, 1);
+    mim_val *r = mim_std_concat(a, b);
+    mim_release(a);
+    return r;
+}
+
 /* The same for a list of i64 with raw numbers (compiled code: no boxing).
  * Anything else (not held once, not i64, out of range) takes the usual path. */
 mim_val *mim_push_i64_own(mim_val *xs, int64_t v) {
