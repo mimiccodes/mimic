@@ -447,7 +447,40 @@ impl<'ctx> Cg<'ctx, '_> {
                 let arg = Box::new(self.operand(&args[0], plan)?);
                 match &args[1].kind {
                     ExprKind::Lambda { params, body } => {
-                        let caps = self.captures(params, body);
+                        let mut caps = self.captures(params, body);
+                        // `lo ‥ hi ¨ (i => …)`: the variables of `lo` and `hi`
+                        // (numbers, not `mut`) captured too, so the lambda knows
+                        // `i`'s range and checks `xs[i]`, `ys[k - i]` once,
+                        // before its loop (range.rs)
+                        let range_caps = match &args[0].kind {
+                            ExprKind::Prim { prim: Prim::Range, args: ra } if ra.len() == 2 && ra.iter().all(|a| self.ty_of(a) == Ty::I64) && params.len() == 1 => {
+                                let mut names = Vec::new();
+                                let mut ok = true;
+                                for a in ra {
+                                    a.walk(&mut |x| match &x.kind {
+                                        ExprKind::Path(p) if p.len() == 1 => match self.lookup(&p[0]) {
+                                            Some(l) if !l.mutable && l.ty == Ty::I64 => {
+                                                if !names.contains(&p[0]) {
+                                                    names.push(p[0].clone());
+                                                }
+                                            }
+                                            _ => ok = false,
+                                        },
+                                        ExprKind::Path(_) | ExprKind::Call { .. } | ExprKind::Lambda { .. } | ExprKind::Index { .. } => ok = false,
+                                        _ => {}
+                                    });
+                                }
+                                ok.then_some(names)
+                            }
+                            _ => None,
+                        };
+                        if let Some(names) = &range_caps {
+                            for n in names {
+                                if *n != params[0] && !caps.iter().any(|(c, _)| c == n) {
+                                    caps.push((n.clone(), Ty::I64));
+                                }
+                            }
+                        }
                         let mut slots = Vec::new();
                         for (name, t) in &caps {
                             let l = self.lookup(name).ok_or("internal compiler error: captured variable")?;
@@ -483,19 +516,23 @@ impl<'ctx> Cg<'ctx, '_> {
                         // a check made once would only double the code
                         self.rt_skip = matches!(&args[0].kind, ExprKind::Prim { prim: Prim::Iota, args: ia }
                             if ia.len() == 1 && self.range_of(&ia[0]).is_some_and(|(_, hi)| hi <= 16));
+                        let fixed = |e: &Expr| {
+                            let mut fixed = true;
+                            e.walk(&mut |x| {
+                                if let ExprKind::Path(p) = &x.kind
+                                    && p.len() == 1
+                                    && self.lookup(&p[0]).is_some_and(|l| l.mutable)
+                                {
+                                    fixed = false;
+                                }
+                            });
+                            fixed
+                        };
                         self.pending_iota = match &args[0].kind {
-                            ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1 && self.ty_of(&ia[0]) == Ty::I64 => {
-                                let mut fixed = true;
-                                ia[0].walk(&mut |x| {
-                                    if let ExprKind::Path(p) = &x.kind
-                                        && p.len() == 1
-                                        && self.lookup(&p[0]).is_some_and(|l| l.mutable)
-                                    {
-                                        fixed = false;
-                                    }
-                                });
-                                fixed.then(|| ia[0].clone())
-                            }
+                            ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1 && self.ty_of(&ia[0]) == Ty::I64 => fixed(&ia[0]).then(|| (None, ia[0].clone())),
+                            // `lo ‥ hi ¨ (i => …)`: `i` in lo … hi - 1, the
+                            // variables of `lo` and `hi` captured for it
+                            ExprKind::Prim { prim: Prim::Range, args: ra } if ra.len() == 2 && range_caps.is_some() => Some((Some(ra[0].clone()), ra[1].clone())),
                             _ => None,
                         };
                         // its kind checked here, once, when it is a vector of numbers
