@@ -503,15 +503,41 @@ impl<'ctx> Cg<'ctx, '_> {
         }))
     }
 
-    /// Two texts the same: the same length and bytes (compared over the
-    /// shorter length, so neither is read past its end).
+    /// Two texts the same: the same length and bytes (bytes read only when
+    /// the lengths match, so neither is read past its end). Decided without a call where it can be (as `==` on texts outside
+    /// views): different lengths, nothing to compare, different first
+    /// bytes, or one byte long; only longer texts go to the runtime.
+    /// (`c == "("` over a view called memcmp each time: `brackets`' scan)
     fn w_text_eq(&self, a: PointerValue<'ctx>, an: IntValue<'ctx>, b: PointerValue<'ctx>, bn: IntValue<'ctx>) -> R<IntValue<'ctx>> {
+        let f = self.cur_fn.ok_or("internal compiler error: a view comparison outside a function")?;
+        let i64t = self.ctx.i64_type();
+        let i8t = self.ctx.i8_type();
+        let start = self.b.get_insert_block().unwrap();
+        let (first, more, done) = (self.ctx.append_basic_block(f, "teq_first"), self.ctx.append_basic_block(f, "teq_more"), self.ctx.append_basic_block(f, "teq_done"));
+        // the same length and some bytes: the first ones compared
         let same_len = self.b.build_int_compare(IntPredicate::EQ, an, bn, "").s()?;
-        let short = self.b.build_int_compare(IntPredicate::SLT, an, bn, "").s()?;
-        let k = self.b.build_select(short, an, bn, "").s()?.into_int_value();
-        let c = self.b.build_call(self.view_rt("mim_view_cmp"), &[a.into(), b.into(), k.into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value();
+        let some = self.b.build_int_compare(IntPredicate::SGT, an, i64t.const_zero(), "").s()?;
+        let go = self.b.build_and(same_len, some, "").s()?;
+        // (from the start: equal when both are empty)
+        let empty_eq = self.b.build_and(same_len, self.b.build_not(some, "").s()?, "").s()?;
+        self.b.build_conditional_branch(go, first, done).s()?;
+        self.b.position_at_end(first);
+        let x = self.b.build_load(i8t, a, "").s()?.into_int_value();
+        let y = self.b.build_load(i8t, b, "").s()?.into_int_value();
+        let same0 = self.b.build_int_compare(IntPredicate::EQ, x, y, "").s()?;
+        let long = self.b.build_int_compare(IntPredicate::SGT, an, i64t.const_int(1, false), "").s()?;
+        let need = self.b.build_and(same0, long, "").s()?;
+        self.b.build_conditional_branch(need, more, done).s()?;
+        self.b.position_at_end(more);
+        let c = self.b.build_call(self.view_rt("mim_view_cmp"), &[a.into(), b.into(), an.into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value();
         let z = self.b.build_int_compare(IntPredicate::EQ, c, c.get_type().const_zero(), "").s()?;
-        self.b.build_and(same_len, z, "").s()
+        let more_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        // (from the first byte: equal when it is the same and the only one)
+        let phi = self.b.build_phi(self.ctx.bool_type(), "teq").s()?;
+        phi.add_incoming(&[(&empty_eq, start), (&same0, first), (&z, more_end)]);
+        Ok(phi.as_basic_value().into_int_value())
     }
 
     fn w_phi(&self, ins: &[(W<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)]) -> R<W<'ctx>> {

@@ -1,0 +1,28 @@
+module main
+
+// `==` and `!=` on texts in functions that only look into their texts
+// (compiled over views): decided by length and first byte where they can
+// be, the rest compared byte by byte.
+
+fn same(a: str, b: str) -> bool { a == b }
+
+fn differ(a: str, b: str) -> bool { a != b }
+
+fn is_open(c: str) -> bool { c == "(" or c == "[" or c == "\{" }
+
+fn kind(c: str) -> i64 {
+    if c == "" { 0 } else if c == "ab" { 1 } else if c == "abc" { 2 } else if c == "é" { 3 } else { 4 }
+}
+
+fn tail_is(s: str, t: str) -> bool { slice(s, 1, ≢ s) == t }
+
+fn main() {
+    let pairs = [["" ""] ["" "a"] ["a" ""] ["a" "a"] ["a" "b"] ["ab" "ab"] ["ab" "ac"] ["ab" "bb"] ["abc" "abd"] ["abcdefghij" "abcdefghij"] ["abcdefghij" "abcdefghiJ"] ["é" "é"] ["é" "è"] ["(" "("]]
+    print(pairs ¨ (p => same(p[0], p[1])))
+    print(pairs ¨ (p => differ(p[0], p[1])))
+    print(chars("a([\{x\})]") ¨ is_open)
+    print(["" "ab" "abc" "é" "abd" "a" "è"] ¨ kind)
+    print(tail_is("xabc", "abc"))
+    print(tail_is("xabc", "abd"))
+    print(tail_is("x", ""))
+}
