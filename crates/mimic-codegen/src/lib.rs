@@ -433,6 +433,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         no_iota_join: false,
         took_var: false,
         move_at: Default::default(),
+        reuse_obj: false,
         fj: Default::default(),
         fused_at: std::cell::Cell::new(None),
     };
@@ -971,6 +972,9 @@ struct Cg<'ctx, 'p> {
     took_var: bool,
     /// The variable uses (expression ids) where a value moves (owned.rs).
     move_at: std::collections::HashSet<usize>,
+    /// a map's kernel writing records over those of the list it reads (held
+    /// once: see fused_each_obj)
+    reuse_obj: bool,
     /// Fork-join state of the function being defined (see forkjoin.rs).
     fj: forkjoin::State<'ctx>,
     /// the fused expression being compiled (for the GPU decision's note)
@@ -4261,7 +4265,9 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         // a record on the heap is handed to the step, which may change it
         // in place (it holds the only reference); anything else is lent
-        let own_state = matches!(st, Ty::Obj(_) | Ty::Tup(_)) && self.flat(st).is_none() && self.in_place_ok();
+        // (and a list of flat records: `ps ¨ move` then writes each record
+        // over the old one)
+        let own_state = ((matches!(st, Ty::Obj(_) | Ty::Tup(_)) && self.flat(st).is_none()) || self.flat_list(st)) && self.in_place_ok();
         let (f, _, _) = self.lambda_fn_owning(step, &caps, own_state)?;
         let fun = self.cur_fn.unwrap();
         let pre = self.b.get_insert_block().unwrap();
