@@ -50,6 +50,7 @@ static mim_val *list_take(int64_t n, mim_val **xs) {
 /* ==== strings ============================================================== */
 
 static mim_val *ascii1(unsigned char c); /* (mimic_own.c) */
+static mim_val **g_ascii1; /* its table (mimic_own.c) */
 
 static int64_t find_bytes(const char *a, int64_t n, const char *b, int64_t m, int64_t from);
 
@@ -100,10 +101,34 @@ mim_val *mim_std_split(mim_val *s, mim_val *sep) {
     return r;
 }
 
+/* chars(s): its characters (the bytes of one UTF-8 character kept
+ * together, as split(s, "") does), counted first, then written straight
+ * into a list of that length: no list of parts grown and copied */
 mim_val *mim_std_chars(mim_val *s) {
-    mim_val *empty = mim_str("", 0);
-    mim_val *r = mim_std_split(s, empty);
-    mim_release(empty);
+    const unsigned char *a = (const unsigned char *)str_arg(s, "chars");
+    int64_t n = s->len, k = 0;
+    for (int64_t i = 0; i < n; k++) {
+        unsigned char c = a[i];
+        int64_t len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        i += len > n - i ? n - i : len;
+    }
+    mim_val *r = alloc(MIM_BOXED, 1, k);
+    mim_val **out = (mim_val **)r->data;
+    /* (the shared one-letter strings: the table read once, not per letter) */
+    mim_val **t = n ? (ascii1(a[0] & 0x7F), __atomic_load_n(&g_ascii1, __ATOMIC_ACQUIRE)) : NULL;
+    for (int64_t i = 0, j = 0; i < n; j++) {
+        unsigned char c = a[i];
+        if (c < 0x80) {
+            mim_val *v = t ? __atomic_load_n(&t[c], __ATOMIC_ACQUIRE) : NULL;
+            out[j] = v ? v : ascii1(c);
+            i++;
+            continue;
+        }
+        int64_t len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        if (len > n - i) len = n - i;
+        out[j] = mim_str((const char *)a + i, len);
+        i += len;
+    }
     return r;
 }
 
