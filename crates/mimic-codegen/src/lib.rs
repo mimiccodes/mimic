@@ -2295,6 +2295,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_closure_checked" => ptr.fn_type(&[p, p, i64t, p], false),
             "mim_index_fail" => void.fn_type(&[p, i64t], false),
             "mim_char_of_i64" => ptr.fn_type(&[i64t], false),
+            "mim_is_int_raw" | "mim_to_int_raw" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_byte_fail" => void.fn_type(&[i64t, i64t], false),
             "mim_bounds_fail" => void.fn_type(&[i64t, i64t], false),
             "mim_sized_len" => void.fn_type(&[self.ptr.into(), i64t, self.ptr.into()], false),
@@ -7614,6 +7615,24 @@ impl<'ctx> Cg<'ctx, '_> {
                     let phi = self.b.build_phi(self.ptr, "joined").s()?;
                     phi.add_incoming(&[(&self.basic(v1), seq_end), (&self.basic(v2), par_end)]);
                     return Ok(V::P(phi.as_basic_value().into_pointer_value(), true));
+                }
+                // is_int / to_int of text (parse_int: one, then the other):
+                // the answer as a number, not a boxed truth value or number
+                // made and checked per call
+                if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
+                    && decl.intrinsic
+                    && (decl.name == "is_int" || decl.name == "to_int")
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && args.len() == 1
+                    && self.ty_of(&args[0]) == Ty::Arr(El::Char, 0)
+                {
+                    let is = decl.name == "is_int";
+                    let v = self.expr(&args[0])?;
+                    let b = self.boxed(v)?;
+                    let r = self.call_rt(if is { "mim_is_int_raw" } else { "mim_to_int_raw" }, &[self.basic(b).into()])?.ok_or("internal compiler error: no integer parsed")?.into_int_value();
+                    self.drop_tmp(b)?;
+                    let r = if is { V::B(self.b.build_int_compare(IntPredicate::NE, r, self.ctx.i64_type().const_zero(), "").s()?) } else { V::I(r) };
+                    return self.as_ty(r, ty, if is { "result of `is_int`" } else { "result of `to_int`" });
                 }
                 // char_of of a number: the runtime's with it as it is (a
                 // boxed number made and checked per character otherwise)

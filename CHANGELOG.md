@@ -21,6 +21,7 @@ Every user-visible change, by version. The plan for the versions ahead is in [do
 
 ### Changed
 
+- `is_int(s)` and `to_int(s)` of text, and so `parse_int(s)`, give their answers as numbers, with a plain decimal read directly rather than by `strtoll` (csvsum 25% faster).
 - `chars(s)` writes its characters straight into a list of the right length, and a stack popped with `xs ↓ ¯1` keeps its block when it shrinks into a smaller size, where it was copied at each such pop (brackets 15% faster).
 - `sort(xs)` used in an elementwise expression, as in `all(sort(cells) == ⍳ 9 + 1)`, sorts up to 64 numbers on the stack: no sorted list is made (sudokucheck 18% faster).
 - **A row a loop reads at an index it does not change is read once, before the loop**: `grid[r - 1][c]` in a loop over `c` read the row, then its kind and length, again for every `c`, since the row is read only after `r - 1` is found inside `grid`. After LLVM's passes, in a loop that writes no row or header and calls nothing that could, such a row is read once where the loop is entered (from a static empty header when the index is outside the list, which the loop then never uses), with its kind and length. `life`'s eight neighbours: 3.7 billion instructions to 3.3 billion, 0.82 s to 0.68 s.

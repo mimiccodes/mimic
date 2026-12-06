@@ -523,6 +523,41 @@ mim_val *mim_std_to_int(mim_val *s) {
     return mim_int(x);
 }
 
+/* is_int(s) / to_int(s) for compiled code, as numbers (no boxed answer).
+ * A plain decimal of up to 18 digits, with a "-" or none, read here (what
+ * strtoll gives for it); anything else (spaces, "+", longer) by
+ * parse_i64, as before. 1: *out holds the number; 0: not an integer */
+static int int_fast(const mim_val *s, int64_t *out) {
+    if (is_str(s) && s->len > 0 && s->len <= 19) {
+        const unsigned char *a = (const unsigned char *)s->data;
+        int64_t n = s->len, i = a[0] == '-';
+        if (n - i >= 1 && n - i <= 18) {
+            int64_t x = 0;
+            for (; i < n; i++) {
+                unsigned d = (unsigned)a[i] - '0';
+                if (d > 9) break;
+                x = x * 10 + d;
+            }
+            if (i == n) {
+                *out = a[0] == '-' ? -x : x;
+                return 1;
+            }
+        }
+    }
+    return parse_i64(s, out);
+}
+
+int64_t mim_is_int_raw(mim_val *s) {
+    int64_t x;
+    return int_fast(s, &x);
+}
+
+int64_t mim_to_int_raw(mim_val *s) {
+    int64_t x;
+    if (!int_fast(s, &x)) mim_panic("to_int: not an integer");
+    return x;
+}
+
 mim_val *mim_std_is_float(mim_val *s) {
     double x;
     return mim_bool(parse_f64(s, &x));
