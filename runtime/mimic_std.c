@@ -118,16 +118,17 @@ mim_val *mim_std_lines(mim_val *s) {
     count++;
     mim_val **tmp = (mim_val **)malloc(sizeof(mim_val *) * (size_t)count);
     int64_t start = 0, k = 0;
-    for (int64_t i = 0; i <= n; i++) {
-        if (i == n || p[i] == '\n') {
-            int64_t end = i;
-            if (end > start && p[end - 1] == '\r') end--;
-            tmp[k++] = mim_str(p + start, end - start);
-            start = i + 1;
-        }
+    /* each line found with memchr, and the list takes the texts over (no
+     * count raised for the list and lowered again for this) */
+    while (k < count) {
+        const char *nl = start < n ? memchr(p + start, '\n', (size_t)(n - start)) : NULL;
+        int64_t i = nl ? nl - p : n;
+        int64_t end = i;
+        if (end > start && p[end - 1] == '\r') end--;
+        tmp[k++] = mim_str(p + start, end - start);
+        start = i + 1;
     }
-    mim_val *r = mim_array_lit(count, tmp);
-    for (int64_t i = 0; i < count; i++) mim_release(tmp[i]);
+    mim_val *r = list_take(count, tmp);
     free(tmp);
     return r;
 }
@@ -659,6 +660,26 @@ mim_val *mim_text_add_own(mim_val *a, mim_val *b) {
     return r;
 }
 
+/* acc + char_of(c), acc owned: the character's UTF-8 bytes appended in
+ * place, no one-character text made and let go for each (`random_word`'s
+ * letters). A code that is not a character stops as char_of does. */
+mim_val *mim_char_of_i64(int64_t c);
+mim_val *mim_text_add_char_own(mim_val *a, int64_t c) {
+    if (c >= 0 && c < 0x80 && own_plain(a) && a->dtype == MIM_CHAR) {
+        int64_t n = a->len;
+        if (payload_bytes(MIM_CHAR, n + 1) <= text_room(a)) {
+            a->data[n] = (char)c;
+            a->len = n + 1;
+            a->data[n + 1] = 0;
+            return a;
+        }
+    }
+    mim_val *b = mim_char_of_i64(c);
+    mim_val *r = mim_text_add_own(a, b);
+    mim_release(b);
+    return r;
+}
+
 /* The same for a list of i64 with raw numbers (compiled code: no boxing).
  * Anything else (not held once, not i64, out of range) takes the usual path. */
 mim_val *mim_push_i64_own(mim_val *xs, int64_t v) {
@@ -1090,9 +1111,31 @@ static void radix_sort_keys(uint64_t *a, int64_t n) {
 }
 
 /* A few numbers on the caller's stack (compiled `sort(⍳ 9 ¨ f)[4]`),
- * sorted in place: an insertion sort, as sort() orders them (floats by their
- * order as numbers, NaN last as the radix sort puts it) */
+ * sorted in place, as sort() orders them. Up to 16: Batcher's odd-even
+ * merge network for 16 with the comparators reaching past n left out (the
+ * places past n would hold the largest number and never move), each a
+ * minimum and a maximum with no branch: a sudoku's 9 shuffled numbers in a
+ * quarter of an insertion sort's time, whose branches guess wrong on them */
+#define SN(i, j) { int64_t x_ = a[i], y_ = a[j]; a[i] = x_ < y_ ? x_ : y_; a[j] = x_ < y_ ? y_ : x_; }
 void mim_sort_i64_small(int64_t *a, int64_t n) {
+    switch (n) {
+    case 2: SN(0,1) return;
+    case 3: SN(0,1) SN(0,2) SN(1,2) SN(1,2) SN(1,2) return;
+    case 4: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(1,2) SN(1,2) return;
+    case 5: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(0,4) SN(2,4) SN(1,2) SN(3,4) SN(2,4) SN(1,2) SN(3,4) return;
+    case 6: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(0,4) SN(2,4) SN(1,5) SN(3,5) SN(1,2) SN(3,4) SN(2,4) SN(3,5) SN(1,2) SN(3,4) return;
+    case 7: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(4,6) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(2,4) SN(3,5) SN(1,2) SN(3,4) SN(5,6) return;
+    case 8: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(2,4) SN(3,5) SN(1,2) SN(3,4) SN(5,6) return;
+    case 9: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(0,8) SN(4,8) SN(2,4) SN(6,8) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(7,8) return;
+    case 10: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(0,8) SN(4,8) SN(2,4) SN(6,8) SN(1,9) SN(5,9) SN(3,5) SN(7,9) SN(1,2) SN(3,4) SN(5,6) SN(7,8) return;
+    case 11: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(8,10) SN(9,10) SN(9,10) SN(0,8) SN(4,8) SN(2,10) SN(6,10) SN(2,4) SN(6,8) SN(1,9) SN(5,9) SN(3,5) SN(7,9) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) return;
+    case 12: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(10,11) SN(8,10) SN(9,11) SN(9,10) SN(9,10) SN(0,8) SN(4,8) SN(2,10) SN(6,10) SN(2,4) SN(6,8) SN(1,9) SN(5,9) SN(3,11) SN(7,11) SN(3,5) SN(7,9) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) return;
+    case 13: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(10,11) SN(8,10) SN(9,11) SN(9,10) SN(8,12) SN(10,12) SN(9,10) SN(11,12) SN(0,8) SN(4,12) SN(4,8) SN(2,10) SN(6,10) SN(2,4) SN(6,8) SN(10,12) SN(1,9) SN(5,9) SN(3,11) SN(7,11) SN(3,5) SN(7,9) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) SN(11,12) return;
+    case 14: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(10,11) SN(8,10) SN(9,11) SN(9,10) SN(12,13) SN(8,12) SN(10,12) SN(9,13) SN(11,13) SN(9,10) SN(11,12) SN(0,8) SN(4,12) SN(4,8) SN(2,10) SN(6,10) SN(2,4) SN(6,8) SN(10,12) SN(1,9) SN(5,13) SN(5,9) SN(3,11) SN(7,11) SN(3,5) SN(7,9) SN(11,13) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) SN(11,12) return;
+    case 15: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(10,11) SN(8,10) SN(9,11) SN(9,10) SN(12,13) SN(12,14) SN(13,14) SN(8,12) SN(10,14) SN(10,12) SN(9,13) SN(11,13) SN(9,10) SN(11,12) SN(13,14) SN(0,8) SN(4,12) SN(4,8) SN(2,10) SN(6,14) SN(6,10) SN(2,4) SN(6,8) SN(10,12) SN(1,9) SN(5,13) SN(5,9) SN(3,11) SN(7,11) SN(3,5) SN(7,9) SN(11,13) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) SN(11,12) SN(13,14) return;
+    case 16: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(10,11) SN(8,10) SN(9,11) SN(9,10) SN(12,13) SN(14,15) SN(12,14) SN(13,15) SN(13,14) SN(8,12) SN(10,14) SN(10,12) SN(9,13) SN(11,15) SN(11,13) SN(9,10) SN(11,12) SN(13,14) SN(0,8) SN(4,12) SN(4,8) SN(2,10) SN(6,14) SN(6,10) SN(2,4) SN(6,8) SN(10,12) SN(1,9) SN(5,13) SN(5,9) SN(3,11) SN(7,15) SN(7,11) SN(3,5) SN(7,9) SN(11,13) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) SN(11,12) SN(13,14) return;
+    default: break;
+    }
     for (int64_t i = 1; i < n; i++) {
         int64_t t = a[i], j = i - 1;
         while (j >= 0 && a[j] > t) {
@@ -1102,6 +1145,7 @@ void mim_sort_i64_small(int64_t *a, int64_t n) {
         a[j + 1] = t;
     }
 }
+#undef SN
 void mim_sort_f64_small(double *a, int64_t n) {
     /* the same keys as sort_numbers: order-preserving integers */
     uint64_t k[64];
@@ -1844,14 +1888,26 @@ mim_val *mim_std_text_pad_start(mim_val *s, mim_val *width, mim_val *fill) { ret
 mim_val *mim_std_text_pad_end(mim_val *s, mim_val *width, mim_val *fill) { return pad_text(s, width, fill, 0, "pad_end"); }
 
 /* words("a  b\tc") → ["a" "b" "c"]: split on runs of whitespace */
+/* the bytes between words: white space, and the zero byte (as strchr in a
+ * string of them counted it) */
+static const unsigned char word_gap[256] = {[0] = 1, [' '] = 1, ['\t'] = 1, ['\n'] = 1, ['\r'] = 1, ['\f'] = 1, ['\v'] = 1};
+
+/* ≢ words(s): the words counted, none made */
+int64_t mim_word_count(mim_val *s) {
+    const unsigned char *a = (const unsigned char *)str_arg(s, "words");
+    int64_t n = s->len, k = 0;
+    for (int64_t i = 0; i < n; i++) k += !word_gap[a[i]] && (i == 0 || word_gap[a[i - 1]]);
+    return k;
+}
+
 mim_val *mim_std_words(mim_val *s) {
     const char *a = str_arg(s, "words");
     int64_t n = s->len, k = 0, cap = 8;
     mim_val **parts = (mim_val **)malloc(sizeof(mim_val *) * (size_t)cap);
     for (int64_t i = 0; i < n;) {
-        while (i < n && strchr(" \t\n\r\f\v", a[i])) i++;
+        while (i < n && word_gap[(unsigned char)a[i]]) i++;
         int64_t j = i;
-        while (j < n && !strchr(" \t\n\r\f\v", a[j])) j++;
+        while (j < n && !word_gap[(unsigned char)a[j]]) j++;
         if (j > i) {
             if (k == cap) parts = (mim_val **)realloc(parts, sizeof(mim_val *) * (size_t)(cap *= 2));
             parts[k++] = mim_str(a + i, j - i);
