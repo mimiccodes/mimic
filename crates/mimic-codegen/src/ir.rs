@@ -1089,8 +1089,9 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(good);
         let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[self.ctx.i32_type().const_int(1, false)], "data").s()? };
         let ep = unsafe { self.b.build_in_bounds_gep(self.ptr, data, &[i], "").s()? };
-        let x = self.b.build_load(self.ptr, ep, "elem").s()?.into_pointer_value();
-        Ok(V::P(x, false))
+        let x = self.b.build_load(self.ptr, ep, "elem").s()?;
+        self.tbaa(x, "handle")?;
+        Ok(V::P(x.into_pointer_value(), false))
     }
 
     fn list_arg(&mut self, l: V<'ctx>, moved: bool) -> R<PointerValue<'ctx>> {

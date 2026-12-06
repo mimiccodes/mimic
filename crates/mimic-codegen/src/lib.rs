@@ -503,6 +503,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         }
     }
     cg.mark_arg_arrays();
+    cg.tag_header_loads()?;
     cg.module.verify().map_err(|e| format!("internal compiler error: invalid LLVM IR:\n{}", e.to_string()))?;
     if settings.opt_level > 0 {
         cg.module
@@ -1565,7 +1566,8 @@ impl<'ctx> Cg<'ctx, '_> {
     /// LLVM types shared with the runtime: `mim_val` and `heap_state`.
     /// Marks a load or store with the kind of memory it touches (TBAA): a
     /// value's header ("header": count, kind, length) or a list's numbers
-    /// ("elem"), or a record's fields ("slot"), which never overlap. So a loop writing numbers keeps the
+    /// ("elem"), a list's handles ("handle": its rows, records, strings) or
+    /// a record's fields ("slot"), which never overlap. So a loop writing numbers keeps the
     /// headers it reads in registers, while a call (a release, a free) still
     /// stops any load from moving past it, which `invariant.load` did not.
     /// Accesses not marked may touch either.
@@ -1576,6 +1578,48 @@ impl<'ctx> Cg<'ctx, '_> {
         let ty = self.ctx.metadata_node(&[self.ctx.metadata_string(kind).into(), root.into(), zero.into()]);
         let tag = self.ctx.metadata_node(&[ty.into(), ty.into(), zero.into()]);
         i.set_metadata(tag, self.ctx.get_kind_id("tbaa")).map_err(|e| e.to_string())
+    }
+
+    /// Every load of a value's kind or length (a header's fields 1 and 3)
+    /// not yet marked is marked "header" (see `tbaa`): the paths reading
+    /// lengths are many (`≢`, indexing, the IR's lists …), and one unmarked
+    /// read was enough to keep a loop writing numbers from leaving it out
+    /// (`life`'s `≢ grid` in each of a cell's eight neighbours). Safe: a
+    /// store into a header is marked "header" or not marked at all, and an
+    /// unmarked store may touch anything.
+    fn tag_header_loads(&self) -> R<()> {
+        use inkwell::values::{AsValueRef, BasicValue, InstructionOpcode};
+        let vt = self.val_ty();
+        let kind = self.ctx.get_kind_id("tbaa");
+        let mut found = Vec::new();
+        for f in self.module.get_functions() {
+            for bb in f.get_basic_blocks() {
+                let mut at = bb.get_first_instruction();
+                while let Some(i) = at {
+                    at = i.get_next_instruction();
+                    if i.get_opcode() != InstructionOpcode::Load || i.get_metadata(kind).is_some() || !i.get_type().is_int_type() {
+                        continue;
+                    }
+                    let Some(gep) = i.get_operand(0).and_then(|o| o.value()).and_then(|o| o.as_instruction_value()) else { continue };
+                    if gep.get_opcode() != InstructionOpcode::GetElementPtr || gep.get_num_operands() != 3 {
+                        continue;
+                    }
+                    // SAFETY: a GEP instruction of this module
+                    let src = unsafe { inkwell::llvm_sys::core::LLVMGetGEPSourceElementType(gep.as_value_ref()) };
+                    if src != inkwell::types::AsTypeRef::as_type_ref(&vt) {
+                        continue;
+                    }
+                    let idx = |k: u32| gep.get_operand(k).and_then(|o| o.value()).filter(|v| v.is_int_value()).and_then(|v| v.into_int_value().get_zero_extended_constant());
+                    if idx(1) == Some(0) && matches!(idx(2), Some(1 | 3)) {
+                        found.push(i);
+                    }
+                }
+            }
+        }
+        for i in found {
+            self.tbaa(i, "header")?;
+        }
+        Ok(())
     }
 
     /// The range of the i64 a load reads (`!range`), known to LLVM.
@@ -6922,8 +6966,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
         let vt = self.val_ty();
         let p = self.basic(arr).into_pointer_value();
-        let kind = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 1, "").s()?, "kind").s()?.into_int_value();
-        let len = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 3, "").s()?, "len").s()?.into_int_value();
+        let kind = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 1, "").s()?, "kind").s()?;
+        self.tbaa(kind, "header")?;
+        let len = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 3, "").s()?, "len").s()?;
+        self.tbaa(len, "header")?;
+        let (kind, len) = (kind.into_int_value(), len.into_int_value());
         let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
         let want = if little { (1u64 << 32) | 4 } else { (4u64 << 32) | 1 }; // MIM_BOXED, rank 1
         let ok_k = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
@@ -6939,7 +6986,9 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(fast);
         let data = unsafe { self.b.build_in_bounds_gep(vt, p, &[i32t.const_int(1, false)], "data").s()? };
         let ep = unsafe { self.b.build_in_bounds_gep(self.ptr, data, &[i], "").s()? };
-        Ok(V::P(self.b.build_load(self.ptr, ep, "elem").s()?.into_pointer_value(), false))
+        let x = self.b.build_load(self.ptr, ep, "elem").s()?;
+        self.tbaa(x, "handle")?;
+        Ok(V::P(x.into_pointer_value(), false))
     }
 
     /// An expression's value, in the form its type asks for: a list of known
@@ -7025,9 +7074,10 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 let v = self.boxed(v)?;
                 let p = self.basic(v).into_pointer_value();
-                let n = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?.into_int_value();
+                let n = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?;
+                self.tbaa(n, "header")?;
                 self.drop_tmp(v)?;
-                return self.as_ty(V::I(n), ty, "length");
+                return self.as_ty(V::I(n.into_int_value()), ty, "length");
             }
             // `(xs × 2) ⌿ (xs > 0)`: counted, then filled; nothing else built
             ExprKind::Prim { prim: Prim::Keep, .. } if self.keep_list_fusible(e) => {
