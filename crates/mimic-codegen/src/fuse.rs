@@ -934,6 +934,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 if !*heavy && !*depth {
                     let always = self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0);
                     call.add_attribute(inkwell::attributes::AttributeLoc::Function, always);
+                    self.elem_fns.borrow_mut().push(f.clone());
                 }
                 let r = call.try_as_basic_value().basic().ok_or("internal compiler error: ¨ function returns nothing")?;
                 // (a record, a string or a list on the heap made by the

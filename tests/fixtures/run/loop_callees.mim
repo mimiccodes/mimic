@@ -1,0 +1,42 @@
+module main
+
+// Functions called by a fused loop's element function go inside the loop
+// (small, not recursive); reads of lengths and of a list of lists' rows
+// are told apart from the numbers the loop writes.
+
+fn cell(g: [[i64]], r: i64, c: i64) -> i64 {
+    let n = ≢ g
+    if r >= 0 and r < n and c >= 0 and c < ≢ g[r] { g[r][c] } else { 0 }
+}
+
+fn around(g: [[i64]], r: i64, c: i64) -> i64 {
+    let up = cell(g, r - 1, c - 1) + cell(g, r - 1, c) + cell(g, r - 1, c + 1) + cell(g, r, c - 1)
+    up + cell(g, r, c + 1) + cell(g, r + 1, c - 1) + cell(g, r + 1, c) + cell(g, r + 1, c + 1)
+}
+
+fn step(g: [[i64]]) -> [[i64]] {
+    ⍳ (≢ g) ¨ (r => ⍳ (≢ g[r]) ¨ (c => {
+        let k = around(g, r, c)
+        if g[r][c] == 1 { if k == 2 or k == 3 { 1 } else { 0 } } else { if k == 3 { 1 } else { 0 } }
+    }))
+}
+
+// recursion inside the element function stays a call
+fn depth(n: i64) -> i64 { if n <= 1 { 0 } else { 1 + depth(n div 2) } }
+
+fn grow(g: [[i64]], k: i64) -> [[i64]] {
+    if k == 0 { g } else { grow(put(g, k % ≢ g, push(g[k % ≢ g], k)), k - 1) }
+}
+
+fn main() {
+    // a glider and a blinker on 12 by 12, rows of the same length
+    let g0 = ⍳ 12 ¨ (r => ⍳ 12 ¨ (c => if (r == 0 and c == 1) or (r == 1 and c == 2) or (r == 2 and c <= 2) or (r == 8 and c >= 4 and c <= 6) { 1 } else { 0 }))
+    let gs = g0 ▷ evolve(30, step)
+    print(gs ¨ (row => row ▷ +/) ▷ +/)
+    print(gs[9])
+    // rows of different lengths, changed in place, then read in a loop
+    let h = grow(⍳ 5 ¨ (r => ⍳ (r + 1) ¨ (c => (r + c) % 2)), 23)
+    print(h ¨ (row => ≢ row))
+    print(step(h) ¨ (row => row ▷ +/))
+    print(⍳ 40 ¨ (n => depth(n + 1) + cell(h, n % 7 - 1, n % 5)) ▷ +/)
+}

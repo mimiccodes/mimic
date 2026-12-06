@@ -435,6 +435,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         move_at: Default::default(),
         fj: Default::default(),
         fused_at: std::cell::Cell::new(None),
+        elem_fns: Default::default(),
     };
     // every standard-library type descriptor, for the runtime (see desc())
     cg.desc(usize::MAX, None);
@@ -503,6 +504,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         }
     }
     cg.mark_arg_arrays();
+    cg.inline_in_loops();
     cg.tag_header_loads()?;
     cg.module.verify().map_err(|e| format!("internal compiler error: invalid LLVM IR:\n{}", e.to_string()))?;
     if settings.opt_level > 0 {
@@ -975,6 +977,8 @@ struct Cg<'ctx, 'p> {
     /// Fork-join state of the function being defined (see forkjoin.rs).
     fj: forkjoin::State<'ctx>,
     /// the fused expression being compiled (for the GPU decision's note)
+    /// The element functions inlined into fused loops (see inline_in_loops)
+    elem_fns: std::cell::RefCell<Vec<String>>,
     fused_at: std::cell::Cell<Option<mimic_syntax::Span>>,
 }
 
@@ -1578,6 +1582,67 @@ impl<'ctx> Cg<'ctx, '_> {
         let ty = self.ctx.metadata_node(&[self.ctx.metadata_string(kind).into(), root.into(), zero.into()]);
         let tag = self.ctx.metadata_node(&[ty.into(), ty.into(), zero.into()]);
         i.set_metadata(tag, self.ctx.get_kind_id("tbaa")).map_err(|e| e.to_string())
+    }
+
+    /// The functions an element function of a fused loop calls go inside
+    /// the loop too, when small and not recursive (`life`'s `neighbours`
+    /// and the eight `cell`s it reads): their checks that hold for the
+    /// whole loop (each row's kind, the grid's length) then leave it, as
+    /// in C's loop, where LLVM's own measure of their size kept them out.
+    fn inline_in_loops(&self) {
+        use inkwell::values::{FunctionValue, InstructionOpcode};
+        const LIMIT: usize = 1500;
+        fn calls<'c>(f: FunctionValue<'c>) -> Vec<(inkwell::values::CallSiteValue<'c>, FunctionValue<'c>)> {
+            let mut out = Vec::new();
+            for bb in f.get_basic_blocks() {
+                let mut at = bb.get_first_instruction();
+                while let Some(i) = at {
+                    at = i.get_next_instruction();
+                    if i.get_opcode() == InstructionOpcode::Call
+                        && let Ok(c) = inkwell::values::CallSiteValue::try_from(i)
+                        && let Some(g) = c.get_called_fn_value()
+                        && g.count_basic_blocks() > 0
+                    {
+                        out.push((c, g));
+                    }
+                }
+            }
+            out
+        }
+        fn size(f: FunctionValue) -> usize {
+            f.get_basic_blocks().iter().map(|b| b.get_instructions().count()).sum()
+        }
+        // the whole size of g with what it calls; None: recursion or too big
+        fn total<'c>(g: FunctionValue<'c>, path: &mut Vec<FunctionValue<'c>>) -> Option<usize> {
+            if path.contains(&g) {
+                return None;
+            }
+            path.push(g);
+            let mut n = size(g);
+            for (_, h) in calls(g) {
+                n += total(h, path)?;
+                if n > LIMIT {
+                    path.pop();
+                    return None;
+                }
+            }
+            path.pop();
+            (n <= LIMIT).then_some(n)
+        }
+        fn mark<'c>(ctx: &'c inkwell::context::Context, f: FunctionValue<'c>) {
+            let always = ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0);
+            for (c, g) in calls(f) {
+                if total(g, &mut vec![f]).is_some() {
+                    c.add_attribute(inkwell::attributes::AttributeLoc::Function, always);
+                    mark(ctx, g);
+                }
+            }
+        }
+        for name in self.elem_fns.borrow().iter() {
+            if let Some(f) = self.module.get_function(name) {
+                mark(self.ctx, f);
+            }
+        }
     }
 
     /// Every load of a value's kind or length (a header's fields 1 and 3)
