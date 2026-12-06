@@ -2334,7 +2334,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_check_record" => void.fn_type(&[p, p, p], false),
             "mim_vec_len" => self.ctx.i64_type().fn_type(&[p, i32t], false),
             "mim_route" => self.ctx.i64_type().fn_type(&[p, i64t, p, p, p], false),
-            "mim_std_bytes_from_lists" => ptr.fn_type(&[p], false),
+            "mim_std_bytes_from_lists" | "mim_std_sort" => ptr.fn_type(&[p], false),
             "mim_std_bytes_from_each" => ptr.fn_type(&[p, p], false),
             "mim_str" => ptr.fn_type(&[p, i64t], false),
             other => panic!("unknown runtime function {other}"),
@@ -6834,6 +6834,18 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// `sort(e)` where e is a fusible list of numbers of a small length the
     /// program states (`⍳ 9 ¨ f`, up to 64): (e, element type, length).
+    /// `sort(xs)` of numbers: `xs`.
+    pub(crate) fn sort_call_arg<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
+        let ExprKind::Call { callee, args } = &e.kind else { return None };
+        let ExprKind::Path(path) = &callee.kind else { return None };
+        let Some(Resolved::Fn(fid)) = self.p.lookup(self.cur_mod, path) else { return None };
+        let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind else { return None };
+        if !decl.intrinsic || decl.name != "sort" || self.p.mods[self.p.fns[fid].module].name != "prelude" || args.len() != 1 {
+            return None;
+        }
+        matches!(fuse::num_el(self.ty_of(&args[0])), Some(El::I64 | El::F64)).then_some(&args[0])
+    }
+
     fn small_sort_arg<'e>(&self, base: &'e Expr) -> Option<(&'e Expr, El, u32)> {
         let ExprKind::Call { callee, args } = &base.kind else { return None };
         let ExprKind::Path(path) = &callee.kind else { return None };
