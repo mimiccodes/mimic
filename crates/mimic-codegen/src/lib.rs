@@ -2160,6 +2160,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_shrink_own" => ptr.fn_type(&[p, i64t, i32t], false),
             "mim_truthy" | "mim_as_i64" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_reduce_i64" => self.ctx.i64_type().fn_type(&[i32t, p], false),
+            "mim_word_count" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_count_u8_table" => self.ctx.i64_type().fn_type(&[p, i64t, p], false),
             "mim_decides" => self.ctx.i64_type().fn_type(&[p, self.ctx.i64_type().into()], false),
             "mim_as_f64" => self.ctx.f64_type().fn_type(&[p], false),
@@ -4952,19 +4953,19 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(f)
     }
 
-    /// The code given to the prelude's `char_of` when `e` is that call
-    /// with a number
-    fn char_of_arg<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
+    /// The argument of a call to the prelude's intrinsic `name` taking one
+    fn prelude_call<'e>(&self, e: &'e Expr, name: &str) -> Option<&'e Expr> {
         let ExprKind::Call { callee, args } = &e.kind else { return None };
         let ExprKind::Path(path) = &callee.kind else { return None };
         let Ok(Resolved::Fn(fid)) = self.p.resolve(self.cur_mod, path) else { return None };
         let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind else { return None };
-        (decl.intrinsic
-            && decl.name == "char_of"
-            && self.p.mods[self.p.fns[fid].module].name == "prelude"
-            && args.len() == 1
-            && self.ty_of(&args[0]) == Ty::I64)
-            .then(|| &args[0])
+        (decl.intrinsic && decl.name == name && self.p.mods[self.p.fns[fid].module].name == "prelude" && args.len() == 1).then(|| &args[0])
+    }
+
+    /// The code given to the prelude's `char_of` when `e` is that call
+    /// with a number
+    fn char_of_arg<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
+        self.prelude_call(e, "char_of").filter(|a| self.ty_of(a) == Ty::I64)
     }
 
     fn resolve_fn(&self, path: &[String]) -> R<usize> {
@@ -7006,6 +7007,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 let drop = self.i32c((*p == Prim::Drop) as i32);
                 let r = self.call_rt_ptr("mim_shrink_own", &[self.basic(l).into(), k.into(), drop])?;
                 return self.as_ty(r, ty, "take/drop");
+            }
+            // `≢ words(s)`: the words counted, none made
+            ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 && self.prelude_call(&args[0], "words").is_some() => {
+                let s = self.prelude_call(&args[0], "words").unwrap();
+                let v = self.expr(s)?;
+                let v = self.boxed(v)?;
+                let n = self.call_rt("mim_word_count", &[self.basic(v).into()])?.ok_or("internal compiler error: word count")?.into_int_value();
+                self.drop_tmp(v)?;
+                return self.as_ty(V::I(n), ty, "length");
             }
             // `≢ xs` of a list: its length, from the header (or known)
             ExprKind::Prim { prim: Prim::Len, args } if matches!(self.ty_of(&args[0]), Ty::Arr(..)) && !self.is_fae(&args[0]) && !self.keep_fusible(Prim::Len, &args[0]) => {
