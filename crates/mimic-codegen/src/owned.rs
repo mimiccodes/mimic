@@ -612,7 +612,12 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         for (i, prm) in d.params.iter().enumerate() {
             let heap = matches!(spec.params[i], Ty::Arr(_, 0)) || (matches!(spec.params[i], Ty::Obj(_)) && self.flat(spec.params[i]).is_none());
-            let fresh = !self_calls.is_empty() && self_calls.iter().all(|args| args.get(i).is_some_and(|a| !mentions(a, &prm.name)));
+            // (a call's result counts as a value of its own though it reads
+            // the parameter: `fill(items, i + 1, add_item(row, items[i]))`
+            // lent each new row to the next call, every row alive until the
+            // recursion ended: 1,000 rows of 800 KB)
+            let fresh = !self_calls.is_empty()
+                && self_calls.iter().all(|args| args.get(i).is_some_and(|a| !mentions(a, &prm.name) || matches!(&a.kind, ExprKind::Call { .. } | ExprKind::Prim { .. })));
             if !out[i] && fresh && heap && !UseOrder::new(&prm.name, &d.body).in_closure {
                 out[i] = true;
             }
