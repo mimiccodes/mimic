@@ -118,16 +118,17 @@ mim_val *mim_std_lines(mim_val *s) {
     count++;
     mim_val **tmp = (mim_val **)malloc(sizeof(mim_val *) * (size_t)count);
     int64_t start = 0, k = 0;
-    for (int64_t i = 0; i <= n; i++) {
-        if (i == n || p[i] == '\n') {
-            int64_t end = i;
-            if (end > start && p[end - 1] == '\r') end--;
-            tmp[k++] = mim_str(p + start, end - start);
-            start = i + 1;
-        }
+    /* each line found with memchr, and the list takes the texts over (no
+     * count raised for the list and lowered again for this) */
+    while (k < count) {
+        const char *nl = start < n ? memchr(p + start, '\n', (size_t)(n - start)) : NULL;
+        int64_t i = nl ? nl - p : n;
+        int64_t end = i;
+        if (end > start && p[end - 1] == '\r') end--;
+        tmp[k++] = mim_str(p + start, end - start);
+        start = i + 1;
     }
-    mim_val *r = mim_array_lit(count, tmp);
-    for (int64_t i = 0; i < count; i++) mim_release(tmp[i]);
+    mim_val *r = list_take(count, tmp);
     free(tmp);
     return r;
 }
@@ -1844,14 +1845,26 @@ mim_val *mim_std_text_pad_start(mim_val *s, mim_val *width, mim_val *fill) { ret
 mim_val *mim_std_text_pad_end(mim_val *s, mim_val *width, mim_val *fill) { return pad_text(s, width, fill, 0, "pad_end"); }
 
 /* words("a  b\tc") → ["a" "b" "c"]: split on runs of whitespace */
+/* the bytes between words: white space, and the zero byte (as strchr in a
+ * string of them counted it) */
+static const unsigned char word_gap[256] = {[0] = 1, [' '] = 1, ['\t'] = 1, ['\n'] = 1, ['\r'] = 1, ['\f'] = 1, ['\v'] = 1};
+
+/* ≢ words(s): the words counted, none made */
+int64_t mim_word_count(mim_val *s) {
+    const unsigned char *a = (const unsigned char *)str_arg(s, "words");
+    int64_t n = s->len, k = 0;
+    for (int64_t i = 0; i < n; i++) k += !word_gap[a[i]] && (i == 0 || word_gap[a[i - 1]]);
+    return k;
+}
+
 mim_val *mim_std_words(mim_val *s) {
     const char *a = str_arg(s, "words");
     int64_t n = s->len, k = 0, cap = 8;
     mim_val **parts = (mim_val **)malloc(sizeof(mim_val *) * (size_t)cap);
     for (int64_t i = 0; i < n;) {
-        while (i < n && strchr(" \t\n\r\f\v", a[i])) i++;
+        while (i < n && word_gap[(unsigned char)a[i]]) i++;
         int64_t j = i;
-        while (j < n && !strchr(" \t\n\r\f\v", a[j])) j++;
+        while (j < n && !word_gap[(unsigned char)a[j]]) j++;
         if (j > i) {
             if (k == cap) parts = (mim_val **)realloc(parts, sizeof(mim_val *) * (size_t)(cap *= 2));
             parts[k++] = mim_str(a + i, j - i);
