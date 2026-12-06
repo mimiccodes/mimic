@@ -1,0 +1,54 @@
+module main
+
+// Texts built a piece at a time: one letter, none, several bytes, more
+// than sixteen, a text another name still holds, and long runs of
+// characters mapped and joined, broken by ones outside ASCII.
+
+fn build(pieces: [str], i: i64, acc: str) -> str {
+    if i == ≢ pieces { acc } else { build(pieces, i + 1, acc + pieces[i]) }
+}
+
+fn grow(n: i64, acc: str) -> str {
+    if n == 0 { acc } else { grow(n - 1, acc + char_of(97 + n % 26)) }
+}
+
+fn letters(n: i64, x: i64, acc: [str]) -> [str] {
+    if n == 0 { acc } else { letters(n - 1, (x * 7 + 3) % 1000, push(acc, chars("abcXYZ é.")[x % 9])) }
+}
+
+fn rot(c: str) -> str {
+    let code = char_code(c)
+    if code >= char_code("a") and code <= char_code("z") {
+        char_of(char_code("a") + (code - char_code("a") + 1) % 26)
+    } else { c }
+}
+
+fn twice(c: str) -> str {
+    if c == "X" { "XX" } else { c }
+}
+
+fn main() {
+    let pieces = ["a", "", "é", "ünï", "a piece longer than sixteen bytes", "ß", "z"]
+    let t = build(pieces, 0, "start:")
+    print(t)
+    print(≢ t)
+    let held = "kept"
+    let other = held
+    let u = build(["+", "more"], 0, held)
+    print(u)
+    print(other)
+    let g = grow(5000, "")
+    print(≢ g)
+    print(g ▷ take(30))
+    let text = letters(3000, 1, []) ▷ join("")
+    print(≢ text)
+    let r = chars(text) ¨ (c => rot(c)) ▷ join("")
+    print(≢ r)
+    print(r ▷ take(40))
+    print(chars(r) ¨ (c => c) ▷ join("") == r)
+    let d = chars(text) ¨ (c => twice(c)) ▷ join("")
+    print(≢ d)
+    let s = chars(text ▷ take(400)) ¨ (c => rot(c)) ▷ join("-")
+    print(≢ s)
+    print(s ▷ take(21))
+}

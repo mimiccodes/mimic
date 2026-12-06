@@ -200,7 +200,35 @@ mim_val *mim_text_join_run(mim_val *acc, mim_val *piece, mim_val *src, int64_t i
     size_t room = text_room(acc);
     int64_t len = acc->len;
     char *out = (char *)acc->data;
-    for (i++; i < n; i++) {
+    i++;
+    /* a long run with no separator: the one-byte texts tab holds put in
+     * a table of bytes, and the run copied through it with room made for
+     * all of it once (caesar's letters: one load per byte, where each
+     * went through its text) */
+    if (k == 0 && n - i > 256) {
+        unsigned char map[128], one[128];
+        for (int c = 0; c < 128; c++) {
+            mim_val *p = tab[c];
+            one[c] = p && p->len == 1;
+            map[c] = one[c] ? (unsigned char)p->data[0] : 0;
+        }
+        if (payload_bytes(MIM_CHAR, len + (n - i)) > room) {
+            acc->len = len;
+            acc = grow_owned(acc, len + (n - i));
+            room = text_room(acc);
+            out = (char *)acc->data;
+        }
+        unsigned char *o = (unsigned char *)out + len;
+        int64_t start = i;
+        while (i < n) {
+            unsigned char c = a[i];
+            if (c >= 0x80 || !one[c]) break;
+            o[i - start] = map[c];
+            i++;
+        }
+        len += i - start;
+    }
+    for (; i < n; i++) {
         unsigned char c = a[i];
         mim_val *p = c < 0x80 ? tab[c] : NULL;
         if (!p) break;
