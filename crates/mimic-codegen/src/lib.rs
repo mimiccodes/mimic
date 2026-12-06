@@ -2177,9 +2177,39 @@ impl<'ctx> Cg<'ctx, '_> {
                 let Ty::Obj(id) = t else { unreachable!() };
                 // a record of this type (else the runtime reports it)
                 if check {
-                    let w = self.cstring(what)?;
+                    // (compared here: a record of the type, not null, then
+                    // its fields; the runtime is called only to report one
+                    // that is not, where a call each read cost more than the
+                    // read: a list of records updated in a loop)
                     let d = self.desc(types::obj_tid(id), None);
+                    let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
+                    let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+                    let f = self.cur_fn.unwrap();
+                    let look = self.ctx.append_basic_block(f, "rec_look");
+                    let bad = self.ctx.append_basic_block(f, "rec_bad");
+                    let ok = self.ctx.append_basic_block(f, "rec_ok");
+                    let null = self.b.build_is_null(p, "").s()?;
+                    self.b.build_conditional_branch(null, bad, look).s()?;
+                    self.b.position_at_end(look);
+                    let field = |k: u32, ty: BasicTypeEnum<'ctx>| -> R<BasicValueEnum<'ctx>> {
+                        let fp = self.b.build_struct_gep(hdr, p, k, "").s()?;
+                        let v = self.b.build_load(ty, fp, "").s()?;
+                        self.tbaa(v, "header")?;
+                        Ok(v)
+                    };
+                    let dt = field(1, i32t.into())?.into_int_value();
+                    let rank = field(2, i32t.into())?.into_int_value();
+                    let dp = field(4, self.ptr.into())?.into_pointer_value();
+                    let is_obj = self.b.build_int_compare(IntPredicate::EQ, dt, i32t.const_int(5, false), "").s()?; // MIM_OBJ
+                    let scalar = self.b.build_int_compare(IntPredicate::EQ, rank, i32t.const_zero(), "").s()?;
+                    let same = self.b.build_int_compare(IntPredicate::EQ, dp, d, "").s()?;
+                    let good = self.b.build_and(self.b.build_and(is_obj, scalar, "").s()?, same, "").s()?;
+                    self.b.build_conditional_branch(good, ok, bad).s()?;
+                    self.b.position_at_end(bad);
+                    let w = self.cstring(what)?;
                     self.call_rt("mim_check_record", &[p.into(), d.into(), w.into()])?;
+                    self.b.build_unreachable().s()?;
+                    self.b.position_at_end(ok);
                 }
                 let i32t = self.ctx.i32_type();
                 let fields = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "fields").s()? };
