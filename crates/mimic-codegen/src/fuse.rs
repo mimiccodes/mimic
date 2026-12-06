@@ -286,7 +286,7 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// A list of flat records (each read into registers as it is used).
-    fn flat_list(&self, t: Ty) -> bool {
+    pub(crate) fn flat_list(&self, t: Ty) -> bool {
         matches!(t, Ty::Arr(el @ El::Obj(_), _) if self.flat(Ty::of_el(el)).is_some())
     }
 
@@ -1671,6 +1671,9 @@ impl<'ctx> Cg<'ctx, '_> {
         let mut plan = Plan::default();
         let root = self.build(e, &mut plan)?;
         let n = self.plan_len(&plan)?;
+        if let Some(r) = self.each_obj_over(e, el, &root, &plan, n)? {
+            return Ok(r);
+        }
         let out = self.alloc_vec(4, n)?; // MIM_BOXED: a list of handles
         let data = self.data_of(out)?;
         let mode = Mode::Map(el);
@@ -1688,6 +1691,66 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         self.release_plan(&plan)?;
         Ok(out)
+    }
+
+    /// `ps ¨ f` at the last use of a list of flat records held here, `f`
+    /// making records of the same kind: when the list is held once, each
+    /// new record is written over the one it was made from (when that one
+    /// is held once too), and the list is the result. A simulation's step
+    /// (`ps ▷ evolve(n, ps => ps ¨ move)`) then neither makes nor frees a
+    /// record. Else (None) the map makes a new list.
+    fn each_obj_over(&mut self, e: &Expr, el: El, root: &Node, plan: &Plan<'ctx>, n: IntValue<'ctx>) -> R<Option<V<'ctx>>> {
+        let ExprKind::Prim { args, .. } = &e.kind else { return Ok(None) };
+        let El::Obj(oid) = el else { return Ok(None) };
+        let tid = types::obj_tid(oid);
+        let fields = self.flat(Ty::of_el(el)).map(|f| f.len()).unwrap_or(0);
+        let same = matches!(self.ty_of(&args[0]), Ty::Arr(a, _) if a == el);
+        let over_list = matches!(root, Node::Apply { arg, .. } if matches!(**arg, Node::LeafObj(0)));
+        if !self.in_place_ok() || !self.heap_ok() || fields == 0 || !same || !over_list || plan.temps.len() != 1 || !(0..fields).all(|i| self.raw_field(tid, None, i).is_some()) {
+            return Ok(None);
+        }
+        let V::P(list, true) = plan.temps[0] else { return Ok(None) };
+        let i64t = self.ctx.i64_type();
+        let f = self.cur_fn.ok_or("internal compiler error: a map outside a function")?;
+        let rc = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), list, 0, "").s()?, "rc").s()?;
+        inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+        let once = self.b.build_int_compare(IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+        let (over, fresh, join) = (self.ctx.append_basic_block(f, "map_over"), self.ctx.append_basic_block(f, "map_new"), self.ctx.append_basic_block(f, "map_done"));
+        self.b.build_conditional_branch(once, over, fresh).s()?;
+        let mode = Mode::Map(el);
+        // held once: the kernel writes into the list itself
+        self.b.position_at_end(over);
+        self.reuse_obj = true;
+        let k = self.emit_kernel(root, plan, mode);
+        self.reuse_obj = false;
+        let k = k?;
+        let ctx = self.pack_ctx(plan, &[plan.slots[0], i64t.const_zero().into()])?;
+        if heavy(root) {
+            self.timed_apply(n, k, ctx)?;
+        } else {
+            self.par_for(n, k, ctx)?;
+        }
+        let over_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(join).s()?;
+        // shared: a new list, the old one let go
+        self.b.position_at_end(fresh);
+        let out = self.alloc_vec(4, n)?;
+        let data = self.data_of(out)?;
+        let k = self.emit_kernel(root, plan, mode)?;
+        let ctx = self.pack_ctx(plan, &[data, i64t.const_zero().into()])?;
+        if heavy(root) {
+            self.timed_apply(n, k, ctx)?;
+        } else {
+            self.par_for(n, k, ctx)?;
+        }
+        self.release_plan(plan)?;
+        let fresh_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(join).s()?;
+        self.b.position_at_end(join);
+        let phi = self.b.build_phi(self.ptr, "mapped").s()?;
+        let V::P(outp, _) = out else { return Err("internal compiler error: a list not on the heap".into()) };
+        phi.add_incoming(&[(&list, over_end), (&outp, fresh_end)]);
+        Ok(Some(V::P(phi.as_basic_value().into_pointer_value(), true)))
     }
 
     /// Bytes per element of a kernel's vector.
@@ -1916,6 +1979,43 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.tbaa(st, "elem")?;
             }
             // a record, a string or a row: the list takes a reference of its own
+            // written over the record it was made from (each_obj_over): in
+            // place when that one is held once, else it is let go
+            El::Obj(oid) if self.reuse_obj => {
+                let p = unsafe { self.b.build_in_bounds_gep(self.ptr, base, &[i], "").s()? };
+                let old = self.b.build_load(self.ptr, p, "old").s()?.into_pointer_value();
+                let f = self.cur_fn.unwrap();
+                if let V::R(r, _) = v {
+                    let tid = types::obj_tid(oid);
+                    let rc = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), old, 0, "").s()?, "rc").s()?;
+                    inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+                    let once = self.b.build_int_compare(IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+                    let (inplace, fresh, done) = (self.ctx.append_basic_block(f, "rec_over"), self.ctx.append_basic_block(f, "rec_new"), self.ctx.append_basic_block(f, "rec_done"));
+                    self.b.build_conditional_branch(once, inplace, fresh).s()?;
+                    self.b.position_at_end(inplace);
+                    let fields = unsafe { self.b.build_in_bounds_gep(self.val_ty(), old, &[self.ctx.i32_type().const_int(1, false)], "fields").s()? };
+                    let fts = self.flat(Ty::Obj(oid)).ok_or("internal compiler error: not a flat record")?;
+                    for (k, ft) in fts.iter().enumerate() {
+                        let el = self.raw_field(tid, None, k).ok_or("internal compiler error: a field not raw")?;
+                        let x = self.b.build_extract_value(r, k as u32, "").s()?;
+                        let fp = unsafe { self.b.build_in_bounds_gep(self.ptr, fields, &[i64t.const_int(k as u64, false)], "").s()? };
+                        self.store_raw(fp, self.val_of(x, *ft, false), el)?;
+                    }
+                    self.b.build_unconditional_branch(done).s()?;
+                    self.b.position_at_end(fresh);
+                    let b = self.own(self.boxed(v)?)?;
+                    let st = self.b.build_store(p, self.basic(b)).s()?;
+                    self.tbaa(st, "elem")?;
+                    self.release(old)?;
+                    self.b.build_unconditional_branch(done).s()?;
+                    self.b.position_at_end(done);
+                } else {
+                    let b = self.own(self.boxed(v)?)?;
+                    let st = self.b.build_store(p, self.basic(b)).s()?;
+                    self.tbaa(st, "elem")?;
+                    self.release(old)?;
+                }
+            }
             El::Obj(_) | El::Str | El::Rows(_) => {
                 let p = unsafe { self.b.build_in_bounds_gep(self.ptr, base, &[i], "").s()? };
                 let b = self.boxed(v)?;
