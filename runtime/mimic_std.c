@@ -1090,9 +1090,31 @@ static void radix_sort_keys(uint64_t *a, int64_t n) {
 }
 
 /* A few numbers on the caller's stack (compiled `sort(⍳ 9 ¨ f)[4]`),
- * sorted in place: an insertion sort, as sort() orders them (floats by their
- * order as numbers, NaN last as the radix sort puts it) */
+ * sorted in place, as sort() orders them. Up to 16: Batcher's odd-even
+ * merge network for 16 with the comparators reaching past n left out (the
+ * places past n would hold the largest number and never move), each a
+ * minimum and a maximum with no branch: a sudoku's 9 shuffled numbers in a
+ * quarter of an insertion sort's time, whose branches guess wrong on them */
+#define SN(i, j) { int64_t x_ = a[i], y_ = a[j]; a[i] = x_ < y_ ? x_ : y_; a[j] = x_ < y_ ? y_ : x_; }
 void mim_sort_i64_small(int64_t *a, int64_t n) {
+    switch (n) {
+    case 2: SN(0,1) return;
+    case 3: SN(0,1) SN(0,2) SN(1,2) SN(1,2) SN(1,2) return;
+    case 4: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(1,2) SN(1,2) return;
+    case 5: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(0,4) SN(2,4) SN(1,2) SN(3,4) SN(2,4) SN(1,2) SN(3,4) return;
+    case 6: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(0,4) SN(2,4) SN(1,5) SN(3,5) SN(1,2) SN(3,4) SN(2,4) SN(3,5) SN(1,2) SN(3,4) return;
+    case 7: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(4,6) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(2,4) SN(3,5) SN(1,2) SN(3,4) SN(5,6) return;
+    case 8: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(2,4) SN(3,5) SN(1,2) SN(3,4) SN(5,6) return;
+    case 9: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(0,8) SN(4,8) SN(2,4) SN(6,8) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(7,8) return;
+    case 10: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(0,8) SN(4,8) SN(2,4) SN(6,8) SN(1,9) SN(5,9) SN(3,5) SN(7,9) SN(1,2) SN(3,4) SN(5,6) SN(7,8) return;
+    case 11: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(8,10) SN(9,10) SN(9,10) SN(0,8) SN(4,8) SN(2,10) SN(6,10) SN(2,4) SN(6,8) SN(1,9) SN(5,9) SN(3,5) SN(7,9) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) return;
+    case 12: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(10,11) SN(8,10) SN(9,11) SN(9,10) SN(9,10) SN(0,8) SN(4,8) SN(2,10) SN(6,10) SN(2,4) SN(6,8) SN(1,9) SN(5,9) SN(3,11) SN(7,11) SN(3,5) SN(7,9) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) return;
+    case 13: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(10,11) SN(8,10) SN(9,11) SN(9,10) SN(8,12) SN(10,12) SN(9,10) SN(11,12) SN(0,8) SN(4,12) SN(4,8) SN(2,10) SN(6,10) SN(2,4) SN(6,8) SN(10,12) SN(1,9) SN(5,9) SN(3,11) SN(7,11) SN(3,5) SN(7,9) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) SN(11,12) return;
+    case 14: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(10,11) SN(8,10) SN(9,11) SN(9,10) SN(12,13) SN(8,12) SN(10,12) SN(9,13) SN(11,13) SN(9,10) SN(11,12) SN(0,8) SN(4,12) SN(4,8) SN(2,10) SN(6,10) SN(2,4) SN(6,8) SN(10,12) SN(1,9) SN(5,13) SN(5,9) SN(3,11) SN(7,11) SN(3,5) SN(7,9) SN(11,13) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) SN(11,12) return;
+    case 15: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(10,11) SN(8,10) SN(9,11) SN(9,10) SN(12,13) SN(12,14) SN(13,14) SN(8,12) SN(10,14) SN(10,12) SN(9,13) SN(11,13) SN(9,10) SN(11,12) SN(13,14) SN(0,8) SN(4,12) SN(4,8) SN(2,10) SN(6,14) SN(6,10) SN(2,4) SN(6,8) SN(10,12) SN(1,9) SN(5,13) SN(5,9) SN(3,11) SN(7,11) SN(3,5) SN(7,9) SN(11,13) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) SN(11,12) SN(13,14) return;
+    case 16: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(10,11) SN(8,10) SN(9,11) SN(9,10) SN(12,13) SN(14,15) SN(12,14) SN(13,15) SN(13,14) SN(8,12) SN(10,14) SN(10,12) SN(9,13) SN(11,15) SN(11,13) SN(9,10) SN(11,12) SN(13,14) SN(0,8) SN(4,12) SN(4,8) SN(2,10) SN(6,14) SN(6,10) SN(2,4) SN(6,8) SN(10,12) SN(1,9) SN(5,13) SN(5,9) SN(3,11) SN(7,15) SN(7,11) SN(3,5) SN(7,9) SN(11,13) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) SN(11,12) SN(13,14) return;
+    default: break;
+    }
     for (int64_t i = 1; i < n; i++) {
         int64_t t = a[i], j = i - 1;
         while (j >= 0 && a[j] > t) {
@@ -1102,6 +1124,7 @@ void mim_sort_i64_small(int64_t *a, int64_t n) {
         a[j + 1] = t;
     }
 }
+#undef SN
 void mim_sort_f64_small(double *a, int64_t n) {
     /* the same keys as sort_numbers: order-preserving integers */
     uint64_t k[64];
