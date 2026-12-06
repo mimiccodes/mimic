@@ -2286,6 +2286,25 @@ impl<'ctx> Cg<'ctx, '_> {
         self.fused_reduce_root(prim, root, plan, float)
     }
 
+    /// `all(e)` and `any(e)` (the prelude's: `+/ mask` against `≢ mask` or
+    /// 0) over truth values computed element by element: counted in one
+    /// loop, no list of them made (a sudoku's `all(sort(row) == ⍳ 9 + 1)`)
+    pub(crate) fn fused_all_any(&mut self, all: bool, arg: &Expr) -> R<V<'ctx>> {
+        self.fused_at.set(Some(arg.span));
+        self.note(arg.span, "fused", "the operations and the reduction are one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
+        let mut plan = Plan::default();
+        let root = self.build(arg, &mut plan)?;
+        let n = self.plan_len(&plan)?;
+        let s = self.fused_reduce_root(Prim::Sum, root, plan, false)?;
+        let s = self.to_i64(s)?;
+        let r = if all {
+            self.b.build_int_compare(IntPredicate::EQ, s, n, "all").s()?
+        } else {
+            self.b.build_int_compare(IntPredicate::SGT, s, self.ctx.i64_type().const_zero(), "any").s()?
+        };
+        Ok(V::B(r))
+    }
+
     /// The IR's reduction: `+/ ×/ ⌈/ ⌊/` of the elements `t` computes, in
     /// one loop (SIMD, split over the cores when large). Of a list alone,
     /// `⌈/` and `⌊/` of an empty one stop the program, as the runtime's

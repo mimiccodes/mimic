@@ -7306,6 +7306,19 @@ impl<'ctx> Cg<'ctx, '_> {
                 {
                     return self.as_ty(v, ty, "result of `join`");
                 }
+                // all(e), any(e) over truth values worked out element by
+                // element: counted as they are computed, no list of them
+                if let FnKind::User(_) = &self.p.fns[fid].kind
+                    && matches!(self.p.fns[fid].name.as_str(), "all" | "any")
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && self.p.mods[self.p.fns[fid].module].package == "std"
+                    && args.len() == 1
+                    && matches!(self.ty_of(&args[0]), Ty::Arr(El::Bool, _))
+                    && self.is_fae(&args[0])
+                {
+                    let v = self.fused_all_any(self.p.fns[fid].name == "all", &args[0])?;
+                    return self.as_ty(v, ty, "result of `all`");
+                }
                 // flatten(⍳ n ¨ (k => …list…)): the lists appended as they
                 // are made, no list of them
                 if let FnKind::User(_) = &self.p.fns[fid].kind
