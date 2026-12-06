@@ -74,7 +74,10 @@ pub(crate) enum Node {
     /// `p % w`, `w` > 0 in the slot) as two more arguments (pending_split)
     /// `narrow`: a version of `f` in 32-bit machine code with the same
     /// result (narrow.rs), for a kernel writing bytes
-    Apply { f: String, arg: Box<Node>, caps: Vec<usize>, pt: Ty, rt: Ty, depth: bool, heavy: bool, msl: Option<std::rc::Rc<super::gpufn::MslFn>>, simd: Option<(String, Vec<usize>)>, split: Option<(String, usize)>, narrow: Option<String> },
+    /// `total`: a truth value of a byte that cannot stop the program for
+    /// any byte (it has a GPU version with nothing to guard), so it may be
+    /// worked out for all 256 bytes ahead (`count` over bytes)
+    Apply { f: String, arg: Box<Node>, caps: Vec<usize>, pt: Ty, rt: Ty, depth: bool, heavy: bool, msl: Option<std::rc::Rc<super::gpufn::MslFn>>, simd: Option<(String, Vec<usize>)>, split: Option<(String, usize)>, narrow: Option<String>, total: bool },
     /// `⌽ xs`: element `last - index` of the inner computation (slot: last)
     Rev(usize, Box<Node>),
     /// `xs ↑ n`, `xs ↓ n`: element `index + offset` (slot: offset)
@@ -569,6 +572,12 @@ impl<'ctx> Cg<'ctx, '_> {
                             _ => None,
                         };
                         let msl = self.gpu_wanted().then(|| self.msl_lambda(&args[1], &caps)).flatten().map(std::rc::Rc::new);
+                        let total = matches!(*arg, Node::Leaf(_, El::U8))
+                            && rt == Ty::Bool
+                            && match &msl {
+                                Some(m) => m.guards.is_empty(),
+                                None => self.msl_lambda(&args[1], &caps).is_some_and(|m| m.guards.is_empty()),
+                            };
                         // (the captures it divides by: as slots)
                         let lanes = if lanes.is_none() && self.opt_level >= 2 && split.is_none() { self.simd_lambda(&args[1], &caps) } else { lanes };
                         let simd = lanes.map(|(f, g)| (f.get_name().to_str().unwrap().to_string(), g.iter().map(|k| slots[*k]).collect()));
@@ -583,7 +592,7 @@ impl<'ctx> Cg<'ctx, '_> {
                             },
                             _ => None,
                         };
-                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: slots, pt: pts[0], rt, depth: false, heavy, msl, simd, split, narrow })
+                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: slots, pt: pts[0], rt, depth: false, heavy, msl, simd, split, narrow, total })
                     }
                     ExprKind::Path(path) => {
                         let fid = self.resolve_fn(path)?;
@@ -597,7 +606,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         if simd.is_some() {
                             self.note(args[1].span, "simd", format!("SIMD across elements: the function runs on {} elements at once (vector instructions)", crate::simd::lanes()));
                         }
-                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: vec![], pt: spec.params[0], rt: spec.ret, depth: kind == Kind::Native, heavy, msl, simd, split: None, narrow: None })
+                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: vec![], pt: spec.params[0], rt: spec.ret, depth: kind == Kind::Native, heavy, msl, simd, split: None, narrow: None, total: false })
                     }
                     _ => Err("internal compiler error: not a fusible ¨".into()),
                 }
@@ -2203,6 +2212,46 @@ impl<'ctx> Cg<'ctx, '_> {
             self.release_plan(&plan)?;
             return Ok(V::I(n));
         }
+        // `count(b, c => …)` over bytes, the function unable to fail: its
+        // answer for each of the 256 bytes in a table, and the runtime
+        // counts with it (a byte or a range of bytes: 16 compared at once)
+        if prim == Prim::Sum
+            && !float
+            && let Node::Apply { arg, rt: Ty::Bool, total: true, depth: false, heavy: false, .. } = &root
+            && let Node::Leaf(s, El::U8) = **arg
+        {
+            let i64t = self.ctx.i64_type();
+            let f = self.cur_fn.unwrap();
+            let (table_bb, loop_bb, done_bb) = (self.ctx.append_basic_block(f, "count_table"), self.ctx.append_basic_block(f, "count_loop"), self.ctx.append_basic_block(f, "count_done"));
+            let big = self.b.build_int_compare(IntPredicate::SGE, n, i64t.const_int(4096, false), "").s()?;
+            self.b.build_conditional_branch(big, table_bb, loop_bb).s()?;
+            self.b.position_at_end(table_bb);
+            let tab = self.entry_alloca_ty(self.ctx.i8_type().array_type(256).into(), "bytes_table")?;
+            let mut each = root.clone();
+            if let Node::Apply { arg, .. } = &mut each {
+                **arg = Node::Index;
+            }
+            self.inline_loop(&each, &plan, i64t.const_int(256, false), Mode::Map(El::Bool), tab.into())?;
+            let data = plan.slots[s];
+            let c = self.call_rt("mim_count_u8_table", &[data.into(), n.into(), tab.into()])?.ok_or("internal compiler error: count")?.into_int_value();
+            self.release_plan(&plan)?;
+            let table_end = self.b.get_insert_block().unwrap();
+            self.b.build_unconditional_branch(done_bb).s()?;
+            self.b.position_at_end(loop_bb);
+            let r = self.fused_reduce_loop(prim, root, plan, float)?;
+            let r = self.to_i64(r)?;
+            let loop_end = self.b.get_insert_block().unwrap();
+            self.b.build_unconditional_branch(done_bb).s()?;
+            self.b.position_at_end(done_bb);
+            let phi = self.b.build_phi(i64t, "count").s()?;
+            phi.add_incoming(&[(&c, table_end), (&r, loop_end)]);
+            return Ok(V::I(phi.as_basic_value().into_int_value()));
+        }
+        self.fused_reduce_loop(prim, root, plan, float)
+    }
+
+    fn fused_reduce_loop(&mut self, prim: Prim, root: Node, plan: Plan<'ctx>, float: bool) -> R<V<'ctx>> {
+        let n = self.plan_len(&plan)?;
         let i64t = self.ctx.i64_type();
         let acc_ty: BasicTypeEnum = if float { self.ctx.f64_type().into() } else { i64t.into() };
         if matches!(prim, Prim::Maximum | Prim::Minimum) {
