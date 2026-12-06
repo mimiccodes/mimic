@@ -692,6 +692,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 plan.lens.push(len);
                 return Ok(Node::Leaf(s, el));
             }
+            if matches!(el, El::I64 | El::F64)
+                && let Some(arg) = self.sort_call_arg(x)
+            {
+                return self.sorted_leaf(arg, el, plan);
+            }
             let v = self.expr(x)?;
             let node = self.leaf(v, el, plan)?;
             if let (Some(n), Node::Leaf(s, _)) = (name, &node) {
@@ -703,6 +708,69 @@ impl<'ctx> Cg<'ctx, '_> {
         let v = self.as_ty(v, t, "operand")?;
         plan.slots.push(self.basic(v));
         Ok(Node::Scalar(plan.slots.len() - 1, t))
+    }
+
+    /// `sort(xs)` read at the index (`all(sort(cells) == ⍳ 9 + 1)`): up to
+    /// 64 numbers are copied to the stack and sorted there, as sort() orders
+    /// them; no sorted list is allocated. More, or anything not a plain
+    /// vector of the element type: the runtime's sort, read as a list.
+    fn sorted_leaf(&mut self, arg: &Expr, el: El, plan: &mut Plan<'ctx>) -> R<Node> {
+        const CAP: u64 = 64;
+        let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
+        let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+        let v = self.expr(arg)?;
+        let v = self.boxed(v)?;
+        let p = self.basic(v).into_pointer_value();
+        let load = |cg: &Self, k: u32, t: BasicTypeEnum<'ctx>| -> R<BasicValueEnum<'ctx>> {
+            let fp = cg.b.build_struct_gep(hdr, p, k, "").s()?;
+            let v = cg.b.build_load(t, fp, "").s()?;
+            cg.tbaa(v, "header")?;
+            Ok(v)
+        };
+        let dtype = load(self, 1, i32t.into())?.into_int_value();
+        let rank = load(self, 2, i32t.into())?.into_int_value();
+        let len = load(self, 3, i64t.into())?.into_int_value();
+        let ok_t = self.b.build_int_compare(IntPredicate::EQ, dtype, i32t.const_int(dtype_of(el) as u64, false), "").s()?;
+        let ok_r = self.b.build_int_compare(IntPredicate::EQ, rank, i32t.const_int(1, false), "").s()?;
+        let few = self.b.build_int_compare(IntPredicate::ULE, len, i64t.const_int(CAP, false), "").s()?;
+        let ok = self.b.build_and(self.b.build_and(ok_t, ok_r, "").s()?, few, "").s()?;
+        let f = self.cur_fn.unwrap();
+        let fast = self.ctx.append_basic_block(f, "sort_stack");
+        let slow = self.ctx.append_basic_block(f, "sort_heap");
+        let join = self.ctx.append_basic_block(f, "sort_done");
+        self.b.build_conditional_branch(ok, fast, slow).s()?;
+        // on the stack
+        self.b.position_at_end(fast);
+        let buf = self.entry_alloca_ty(self.el_ty(el).array_type(CAP as u32).into(), "sort_buf")?;
+        // (the elements follow the header)
+        let dp = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "").s()? };
+        let bytes = self.b.build_left_shift(len, i64t.const_int(3, false), "").s()?;
+        self.b.build_memcpy(buf, 8, dp, 8, bytes).map_err(|e| e.to_string())?;
+        let small = self.rt(if el == El::F64 { "mim_sort_f64_small" } else { "mim_sort_i64_small" });
+        self.b.build_call(small, &[buf.into(), len.into()], "").s()?;
+        let fast_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(join).s()?;
+        // by the runtime
+        self.b.position_at_end(slow);
+        let r = self.call_rt_ptr("mim_std_sort", &[p.into()])?;
+        let (rlen, rdata) = self.vec_header(r, el)?;
+        let rp = self.basic(r).into_pointer_value();
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(join).s()?;
+        self.b.position_at_end(join);
+        let n = self.b.build_phi(i64t, "sorted_len").s()?;
+        n.add_incoming(&[(&len, fast_end), (&rlen, slow_end)]);
+        let data = self.b.build_phi(self.ptr, "sorted").s()?;
+        data.add_incoming(&[(&buf, fast_end), (&rdata.into_pointer_value(), slow_end)]);
+        let owned = self.b.build_phi(self.ptr, "sorted_list").s()?;
+        owned.add_incoming(&[(&self.ptr.const_null(), fast_end), (&rp, slow_end)]);
+        self.drop_tmp(v)?;
+        let n = n.as_basic_value().into_int_value();
+        plan.lens.push(n);
+        plan.slots.push(data.as_basic_value());
+        plan.temps.push(V::P(owned.as_basic_value().into_pointer_value(), true));
+        plan.leaf_lens.push((plan.slots.len() - 1, n));
+        Ok(Node::Leaf(plan.slots.len() - 1, el))
     }
 
     /// A numeric list read at the index.
