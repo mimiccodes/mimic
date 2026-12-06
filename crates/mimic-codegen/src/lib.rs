@@ -2142,6 +2142,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_binop" | "mim_prim2" => ptr.fn_type(&[i32t, p, p], false),
             "mim_unop" | "mim_prim1" => ptr.fn_type(&[i32t, p], false),
             "mim_index" | "mim_text_add_own" => ptr.fn_type(&[p, p], false),
+            "mim_text_add_char_own" => ptr.fn_type(&[p, i64t], false),
             "mim_pat_is" => self.ctx.i64_type().fn_type(&[p, p], false),
             "mim_pat_len" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_pat_at" | "mim_pat_rest" => ptr.fn_type(&[p, i64t], false),
@@ -2160,6 +2161,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_truthy" | "mim_as_i64" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_reduce_i64" => self.ctx.i64_type().fn_type(&[i32t, p], false),
             "mim_word_count" => self.ctx.i64_type().fn_type(&[p], false),
+            "mim_count_u8_table" => self.ctx.i64_type().fn_type(&[p, i64t, p], false),
             "mim_decides" => self.ctx.i64_type().fn_type(&[p, self.ctx.i64_type().into()], false),
             "mim_as_f64" => self.ctx.f64_type().fn_type(&[p], false),
             "mim_cstr" | "mim_dataptr" | "mim_from_cstr" => ptr.fn_type(&[p], false),
@@ -4958,6 +4960,12 @@ impl<'ctx> Cg<'ctx, '_> {
         let Ok(Resolved::Fn(fid)) = self.p.resolve(self.cur_mod, path) else { return None };
         let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind else { return None };
         (decl.intrinsic && decl.name == name && self.p.mods[self.p.fns[fid].module].name == "prelude" && args.len() == 1).then(|| &args[0])
+    }
+
+    /// The code given to the prelude's `char_of` when `e` is that call
+    /// with a number
+    fn char_of_arg<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
+        self.prelude_call(e, "char_of").filter(|a| self.ty_of(a) == Ty::I64)
     }
 
     fn resolve_fn(&self, path: &[String]) -> R<usize> {
@@ -8049,6 +8057,20 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let a = self.expr(lhs)?;
+                // `acc + char_of(code)` on texts, `acc` handed over as below:
+                // the character's bytes appended as they are, no
+                // one-character text made and let go per character
+                if *op == BinOp::Add
+                    && matches!(self.ty_of(lhs), Ty::Arr(El::Char, _))
+                    && matches!(a, V::P(_, true))
+                    && matches!(&lhs.kind, ExprKind::Path(_) | ExprKind::Binary { op: BinOp::Add, .. })
+                    && let Some(code) = self.char_of_arg(rhs)
+                {
+                    let n = self.expr(code)?;
+                    let n = self.to_i64(n)?;
+                    let r = self.call_rt_ptr("mim_text_add_char_own", &[self.basic(a).into(), n.into()])?;
+                    return self.as_ty(r, ty, "operator result");
+                }
                 let b = self.expr(rhs)?;
                 let (ta, tb) = (self.ty_of(lhs), self.ty_of(rhs));
                 let small = |t: Ty| matches!(t, Ty::F32 | Ty::I32);

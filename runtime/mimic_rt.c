@@ -3406,6 +3406,52 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
 /* +/ ×/ ⌈/ ⌊/ of a list of integers (or bytes, or truth values) to a
  * number in a register: a short one reduced right here, nothing boxed (`all`
  * of 9 truth values); the rest as ⌿ would, unboxed after */
+/* The bytes in [lo, hi] (hi - lo < 256) among b[0 … n): 16 compared at once,
+ * counted in byte lanes emptied before they can overflow */
+typedef uint8_t mim_u8x16 __attribute__((vector_size(16)));
+static int64_t count_byte_range(const uint8_t *b, int64_t n, uint8_t lo, uint8_t width) {
+    int64_t s = 0, i = 0;
+    mim_u8x16 vlo, vw;
+    memset(&vlo, lo, 16);
+    memset(&vw, width, 16);
+    while (i + 16 <= n) {
+        mim_u8x16 acc = {0};
+        int64_t lim = i + 16 * 255 < n ? i + 16 * 255 : n;
+        for (; i + 16 <= lim; i += 16) {
+            mim_u8x16 x;
+            memcpy(&x, b + i, 16);
+            acc -= (mim_u8x16)((mim_u8x16)(x - vlo) <= vw);
+        }
+        for (int j = 0; j < 16; j++) s += acc[j];
+    }
+    for (; i < n; i++) s += (uint8_t)(b[i] - lo) <= width;
+    return s;
+}
+
+/* count(b, f) over bytes with f's answer for each byte in tab (0 or 1):
+ * the bytes f holds for, when they are one range (`c == k`, `c >= 97 and
+ * c <= 122`) or all but one range, counted 16 at once; else looked up */
+int64_t mim_count_u8_table(const uint8_t *b, int64_t n, const uint8_t *tab) {
+    int first = -1, last = -1, runs = 0;
+    for (int v = 0; v < 256; v++)
+        if (tab[v] && (v == 0 || !tab[v - 1])) runs++;
+    for (int v = 0; v < 256; v++)
+        if (tab[v]) { if (first < 0) first = v; last = v; }
+    if (first < 0) return 0;
+    if (runs == 1) return count_byte_range(b, n, (uint8_t)first, (uint8_t)(last - first));
+    /* true at both ends, false in one range between: n less that range */
+    if (runs == 2 && tab[0] && tab[255]) {
+        int lo = 0, hi = 255;
+        while (tab[lo]) lo++;
+        while (tab[hi]) hi--;
+        return n - count_byte_range(b, n, (uint8_t)lo, (uint8_t)(hi - lo));
+    }
+    int64_t s0 = 0, s1 = 0, i = 0;
+    for (; i + 2 <= n; i += 2) { s0 += tab[b[i]]; s1 += tab[b[i + 1]]; }
+    if (i < n) s0 += tab[b[i]];
+    return s0 + s1;
+}
+
 int64_t mim_reduce_i64(int32_t prim, mim_val *a) {
     need(a, "primitive");
     if (a->rank == 1 && !IS_HANDLES(a) && !IS_FLOAT(a->dtype) && a->dtype != MIM_I32) {

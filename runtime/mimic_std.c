@@ -660,6 +660,26 @@ mim_val *mim_text_add_own(mim_val *a, mim_val *b) {
     return r;
 }
 
+/* acc + char_of(c), acc owned: the character's UTF-8 bytes appended in
+ * place, no one-character text made and let go for each (`random_word`'s
+ * letters). A code that is not a character stops as char_of does. */
+mim_val *mim_char_of_i64(int64_t c);
+mim_val *mim_text_add_char_own(mim_val *a, int64_t c) {
+    if (c >= 0 && c < 0x80 && own_plain(a) && a->dtype == MIM_CHAR) {
+        int64_t n = a->len;
+        if (payload_bytes(MIM_CHAR, n + 1) <= text_room(a)) {
+            a->data[n] = (char)c;
+            a->len = n + 1;
+            a->data[n + 1] = 0;
+            return a;
+        }
+    }
+    mim_val *b = mim_char_of_i64(c);
+    mim_val *r = mim_text_add_own(a, b);
+    mim_release(b);
+    return r;
+}
+
 /* The same for a list of i64 with raw numbers (compiled code: no boxing).
  * Anything else (not held once, not i64, out of range) takes the usual path. */
 mim_val *mim_push_i64_own(mim_val *xs, int64_t v) {
