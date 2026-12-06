@@ -79,6 +79,7 @@ mim_val *mim_unop(int32_t op, mim_val *a);
 /* primitives: opcodes match mimic_syntax::glyphs::Prim */
 mim_val *mim_prim1(int32_t prim, mim_val *a);
 int64_t mim_reduce_i64(int32_t prim, mim_val *a);
+int64_t mim_count_u8_table(const uint8_t *b, int64_t n, const uint8_t *tab);
 mim_val *mim_prim2(int32_t prim, mim_val *a, mim_val *b);
 /* pure != 0: f has no side effects, so elements may be processed in parallel */
 mim_val *mim_each(mim_val *xs, mim_fn1 f, int32_t pure);
