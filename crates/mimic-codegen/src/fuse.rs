@@ -835,7 +835,9 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             Node::LeafObj(s) => {
                 let p = unsafe { self.b.build_in_bounds_gep(self.ptr, slots[*s].into_pointer_value(), &[i], "").s()? };
-                V::P(self.b.build_load(self.ptr, p, "elem").s()?.into_pointer_value(), false)
+                let x = self.b.build_load(self.ptr, p, "elem").s()?;
+                self.tbaa(x, "handle")?;
+                V::P(x.into_pointer_value(), false)
             }
             Node::Scalar(s, t) => self.val_of(slots[*s], *t, false),
             Node::ConstI(v) => V::I(self.ctx.i64_type().const_int(*v as u64, true)),
@@ -932,6 +934,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 if !*heavy && !*depth {
                     let always = self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0);
                     call.add_attribute(inkwell::attributes::AttributeLoc::Function, always);
+                    self.elem_fns.borrow_mut().push(f.clone());
                 }
                 let r = call.try_as_basic_value().basic().ok_or("internal compiler error: ¨ function returns nothing")?;
                 // (a record, a string or a list on the heap made by the
@@ -2021,7 +2024,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let b = self.boxed(v)?;
                 let b = self.own(b)?;
                 let st = self.b.build_store(p, self.basic(b)).s()?;
-                self.tbaa(st, "elem")?;
+                self.tbaa(st, "handle")?;
             }
             _ => {
                 let p = unsafe { self.b.build_in_bounds_gep(i64t, base, &[i], "").s()? };
