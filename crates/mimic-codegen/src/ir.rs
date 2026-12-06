@@ -765,6 +765,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 // takes a reference of its own to it
                 Op::Put { list, index, value, moved } if matches!(i.ty, mimic_ir::Ty::List(Ty::Arr(El::Obj(_) | El::Str | El::Rows(_), _))) => {
                     let ix = self.to_i64(get(vals, *index)?)?;
+                    if *moved
+                        && let V::R(r, t @ Ty::Obj(_)) = get(vals, *value)?
+                        && let Some(p) = self.put_over(get(vals, *list)?, ix, r, t)?
+                    {
+                        V::P(p, true)
+                    } else {
                     // (a record in registers: put on the heap, a value of
                     // its own; one on the heap: another reference to it)
                     let x = match get(vals, *value)? {
@@ -782,6 +788,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let f = self.module.get_function("mim_put_handle_own").unwrap_or_else(|| self.module.add_function("mim_put_handle_own", self.ptr.fn_type(&[self.ptr.into(), self.ctx.i64_type().into(), self.ptr.into()], false), Some(inkwell::module::Linkage::External)));
                     let r = self.b.build_call(f, &[l.into(), ix.into(), x.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
                     V::P(r, true)
+                    }
                 }
                 Op::Put { list, index, value, moved } if i.ty == bytes_ty() => {
                     let (ix, x) = (self.to_i64(get(vals, *index)?)?, self.to_i64(get(vals, *value)?)?);
@@ -1092,6 +1099,94 @@ impl<'ctx> Cg<'ctx, '_> {
         let x = self.b.build_load(self.ptr, ep, "elem").s()?;
         self.tbaa(x, "handle")?;
         Ok(V::P(x.into_pointer_value(), false))
+    }
+
+    /// `put(xs, i, r)` of a record in registers whose fields are all
+    /// numbers, `xs` handed over: when the list is held once and its element
+    /// `i` is a record of that type held once, `r`'s fields are written over
+    /// that record's (`xs[i] = { xs[i] with balance: … }`: a record made and
+    /// one freed each update); else as before, `r` put on the heap and in.
+    /// None (nothing emitted) when the record has a field not a number.
+    fn put_over(&mut self, l: V<'ctx>, ix: IntValue<'ctx>, r: inkwell::values::StructValue<'ctx>, t: Ty) -> R<Option<PointerValue<'ctx>>> {
+        let Ty::Obj(id) = t else { return Ok(None) };
+        let tid = mimic_check::types::obj_tid(id);
+        let Some(fs) = self.flat(t) else { return Ok(None) };
+        let raws: Vec<El> = match (0..fs.len()).map(|k| self.raw_field(tid, None, k)).collect::<Option<Vec<_>>>() {
+            Some(v) if !v.is_empty() && self.in_place_ok() => v,
+            _ => return Ok(None),
+        };
+        let l = self.list_arg(l, true)?;
+        let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
+        let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+        let f = self.cur_fn.unwrap();
+        let elem_bb = self.ctx.append_basic_block(f, "over_elem");
+        let rec_bb = self.ctx.append_basic_block(f, "over_rec");
+        let fast = self.ctx.append_basic_block(f, "over_write");
+        let slow = self.ctx.append_basic_block(f, "over_new");
+        let done = self.ctx.append_basic_block(f, "over_done");
+        let get = |cg: &Self, p: PointerValue<'ctx>, k: u32, ty: inkwell::types::BasicTypeEnum<'ctx>, tag: &str| -> R<BasicValueEnum<'ctx>> {
+            let fp = cg.b.build_struct_gep(hdr, p, k, "").s()?;
+            let v = cg.b.build_load(ty, fp, "").s()?;
+            if k == 0 {
+                inkwell::values::BasicValue::as_instruction_value(&v).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+            } else {
+                cg.tbaa(v, tag)?;
+            }
+            Ok(v)
+        };
+        // the list: held once, a list of handles, i in it
+        let rc = get(self, l, 0, i64t.into(), "header")?.into_int_value();
+        let dt = get(self, l, 1, i32t.into(), "header")?.into_int_value();
+        let rank = get(self, l, 2, i32t.into(), "header")?.into_int_value();
+        let len = get(self, l, 3, i64t.into(), "header")?.into_int_value();
+        let ok = self.b.build_and(
+            self.b.build_and(self.b.build_int_compare(inkwell::IntPredicate::EQ, rc, i64t.const_int(1, false), "").s()?, self.b.build_int_compare(inkwell::IntPredicate::EQ, dt, i32t.const_int(4, false), "").s()?, "").s()?, // MIM_BOXED
+            self.b.build_and(self.b.build_int_compare(inkwell::IntPredicate::EQ, rank, i32t.const_int(1, false), "").s()?, self.b.build_int_compare(inkwell::IntPredicate::ULT, ix, len, "").s()?, "").s()?,
+            "",
+        ).s()?;
+        self.b.build_conditional_branch(ok, elem_bb, slow).s()?;
+        // its element: a record of this type, held once
+        self.b.position_at_end(elem_bb);
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), l, &[i32t.const_int(1, false)], "data").s()? };
+        let sp = unsafe { self.b.build_in_bounds_gep(self.ptr, data, &[ix], "").s()? };
+        let old = self.b.build_load(self.ptr, sp, "old").s()?;
+        self.tbaa(old, "handle")?;
+        let old = old.into_pointer_value();
+        let nn = self.b.build_is_not_null(old, "").s()?;
+        self.b.build_conditional_branch(nn, rec_bb, slow).s()?;
+        self.b.position_at_end(rec_bb);
+        let orc = get(self, old, 0, i64t.into(), "header")?.into_int_value();
+        let odt = get(self, old, 1, i32t.into(), "header")?.into_int_value();
+        let orank = get(self, old, 2, i32t.into(), "header")?.into_int_value();
+        let od = get(self, old, 4, self.ptr.into(), "header")?.into_pointer_value();
+        let d = self.desc(tid, None);
+        let same = self.b.build_and(
+            self.b.build_and(self.b.build_int_compare(inkwell::IntPredicate::EQ, orc, i64t.const_int(1, false), "").s()?, self.b.build_int_compare(inkwell::IntPredicate::EQ, odt, i32t.const_int(5, false), "").s()?, "").s()?, // MIM_OBJ
+            self.b.build_and(self.b.build_int_compare(inkwell::IntPredicate::EQ, orank, i32t.const_zero(), "").s()?, self.b.build_int_compare(inkwell::IntPredicate::EQ, od, d, "").s()?, "").s()?,
+            "",
+        ).s()?;
+        self.b.build_conditional_branch(same, fast, slow).s()?;
+        // written over
+        self.b.position_at_end(fast);
+        for (k, el) in raws.iter().enumerate() {
+            let x = self.b.build_extract_value(r, k as u32, "").s()?;
+            let x = self.val_of(x, fs[k], false);
+            let fp = self.slot_ptr(old, k)?;
+            self.store_raw(fp, x, *el)?;
+        }
+        let fast_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        // a new record, put in
+        self.b.position_at_end(slow);
+        let V::P(x, _) = self.boxed(V::R(r, t))? else { return Err("internal compiler error: a record put on the heap".into()) };
+        let pf = self.module.get_function("mim_put_handle_own").unwrap_or_else(|| self.module.add_function("mim_put_handle_own", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), self.ptr.into()], false), Some(inkwell::module::Linkage::External)));
+        let nl = self.b.build_call(pf, &[l.into(), ix.into(), x.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let phi = self.b.build_phi(self.ptr, "put_over").s()?;
+        phi.add_incoming(&[(&l, fast_end), (&nl, slow_end)]);
+        Ok(Some(phi.as_basic_value().into_pointer_value()))
     }
 
     fn list_arg(&mut self, l: V<'ctx>, moved: bool) -> R<PointerValue<'ctx>> {
