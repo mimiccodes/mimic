@@ -1,0 +1,29 @@
+module main
+
+// count over bytes: one byte, a range of bytes, all but a range, bytes
+// scattered, values outside a byte, a captured byte, a short list, and a
+// function that would stop the program on a byte the list does not hold.
+
+fn text(n: i64, x: i64, acc: str) -> str {
+    if n == 0 { acc } else {
+        let y = (x * 1103515245 + 12345) % 2147483648
+        text(n - 1, y, acc + char_of(32 + y % 95))
+    }
+}
+
+fn main() {
+    let b = bytes::of_text(text(20000, 7, ""))
+    print(≢ b)
+    print(count(b, c => c == 101))
+    print(count(b, c => c >= 97 and c <= 122))
+    print(count(b, c => c < 48 or c > 57))
+    print(count(b, c => c == 65 or c == 90 or c == 120))
+    print(count(b, c => c != 32))
+    print(count(b, c => c == 300))
+    print(count(b, c => c >= 0))
+    print(⍳ 5 ¨ (k => count(b, c => c == 97 + k)))
+    print(count(b, c => 1000 div (c - 31) > 20))
+    let short = bytes::of_text("hello, world")
+    print(count(short, c => c == 108))
+    print(⍳ 3 ¨ (k => count(short, c => c == 108 + k)))
+}

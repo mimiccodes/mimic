@@ -2160,6 +2160,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_shrink_own" => ptr.fn_type(&[p, i64t, i32t], false),
             "mim_truthy" | "mim_as_i64" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_reduce_i64" => self.ctx.i64_type().fn_type(&[i32t, p], false),
+            "mim_count_u8_table" => self.ctx.i64_type().fn_type(&[p, i64t, p], false),
             "mim_decides" => self.ctx.i64_type().fn_type(&[p, self.ctx.i64_type().into()], false),
             "mim_as_f64" => self.ctx.f64_type().fn_type(&[p], false),
             "mim_cstr" | "mim_dataptr" | "mim_from_cstr" => ptr.fn_type(&[p], false),
