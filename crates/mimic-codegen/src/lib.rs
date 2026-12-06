@@ -52,6 +52,7 @@ mod dbg;
 mod simd;
 mod narrow;
 mod view;
+mod hoist;
 pub mod tonet;
 
 pub struct Settings {
@@ -512,6 +513,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         cg.module
             .run_passes(&format!("default<O{}>", settings.opt_level.min(3)), &tm, PassBuilderOptions::create())
             .s()?;
+        if cg.hoist_rows()? {
+            cg.module.run_passes("function(instcombine,gvn,loop-mssa(licm),early-cse,simplifycfg,instcombine)", &tm, PassBuilderOptions::create()).s()?;
+        }
     } else {
         // (every other function is left as written: `optnone`, which these
         // passes skip, so the debugger finds its variables where they are)
@@ -1581,11 +1585,16 @@ impl<'ctx> Cg<'ctx, '_> {
     /// Accesses not marked may touch either.
     pub(crate) fn tbaa<T: inkwell::values::AsValueRef + Copy>(&self, v: T, kind: &str) -> R<()> {
         let i = unsafe { inkwell::values::InstructionValue::new(v.as_value_ref()) };
+        i.set_metadata(self.tbaa_tag(kind), self.ctx.get_kind_id("tbaa")).map_err(|e| e.to_string())
+    }
+
+    /// The TBAA tag of a kind of memory (nodes are uniqued: the same one
+    /// each time, so tags compare equal)
+    fn tbaa_tag(&self, kind: &str) -> inkwell::values::MetadataValue<'ctx> {
         let root = self.ctx.metadata_node(&[self.ctx.metadata_string("mimic memory").into()]);
         let zero = self.ctx.i64_type().const_zero();
         let ty = self.ctx.metadata_node(&[self.ctx.metadata_string(kind).into(), root.into(), zero.into()]);
-        let tag = self.ctx.metadata_node(&[ty.into(), ty.into(), zero.into()]);
-        i.set_metadata(tag, self.ctx.get_kind_id("tbaa")).map_err(|e| e.to_string())
+        self.ctx.metadata_node(&[ty.into(), ty.into(), zero.into()])
     }
 
     /// The functions an element function of a fused loop calls go inside
