@@ -258,7 +258,10 @@ mim_val *mim_shrink_own(mim_val *xs, int64_t k, int32_t drop) {
         int64_t from = (!drop && k < 0) || (drop && k >= 0) ? len - keep : 0;
         int dt = xs->dtype;
         int c_old = size_class(payload_bytes(dt, len)), c_new = size_class(payload_bytes(dt, keep));
-        if (c_old == c_new || (c_old >= SIZE_CLASSES && c_new >= SIZE_CLASSES)) {
+        /* (a pooled block into a smaller pool: the block is bigger than
+         * that pool's, which is no harm there; a stack popped back and
+         * forth over a pool's edge was copied at each pop) */
+        if (c_old == c_new || (c_old >= SIZE_CLASSES && c_new >= SIZE_CLASSES) || c_old < SIZE_CLASSES) {
             size_t es = elsize(dt);
             if (IS_HANDLES(xs)) {
                 mim_val **h = (mim_val **)xs->data;
