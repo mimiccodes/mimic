@@ -5086,6 +5086,98 @@ impl<'ctx> Cg<'ctx, '_> {
         (decl.intrinsic && decl.name == name && self.p.mods[self.p.fns[fid].module].name == "prelude" && args.len() == 1).then(|| &args[0])
     }
 
+    /// `a + b` on texts, `a` owned: `b`'s bytes copied after `a`'s right
+    /// here when `a` is held once, its room is known and `b` is short, else
+    /// mim_text_add_own. (A text built one piece at a time, as caesar's 10
+    /// million letters, called the runtime for each piece, and the loop
+    /// read everything again after each call.)
+    fn text_add_inline(&mut self, a: PointerValue<'ctx>, b: PointerValue<'ctx>) -> R<V<'ctx>> {
+        let (i64t, i8t, vt) = (self.ctx.i64_type(), self.ctx.i8_type(), self.val_ty());
+        let f = self.cur_fn.ok_or("internal compiler error: an append outside a function")?;
+        let hdr = |s: &mut Self, p: PointerValue<'ctx>, k: u32, name: &str| -> R<IntValue<'ctx>> {
+            let v = s.b.build_load(i64t, s.b.build_struct_gep(vt, p, k, "").s()?, name).s()?;
+            s.tbaa(v, "header")?;
+            Ok(v.into_int_value())
+        };
+        let rc = self.b.build_load(i64t, self.b.build_struct_gep(vt, a, 0, "").s()?, "rc").s()?;
+        inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+        let (ka, la) = (hdr(self, a, 1, "kind")?, hdr(self, a, 3, "len")?);
+        let (kb, lb) = (hdr(self, b, 1, "kind")?, hdr(self, b, 3, "len")?);
+        let room = self.b.build_load(self.ptr, self.b.build_struct_gep(vt, a, 4, "").s()?, "room").s()?;
+        self.tbaa(room, "header")?;
+        let room = self.b.build_ptr_to_int(room.into_pointer_value(), i64t, "").s()?;
+        // a text: dtype MIM_CHAR (3), rank 1
+        let text = i64t.const_int(3 | (1 << 32), false);
+        let total = self.b.build_int_add(la, lb, "total").s()?;
+        let need = self.b.build_int_add(total, i64t.const_int(1, false), "").s()?;
+        let conds = [
+            self.b.build_int_compare(IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?,
+            self.b.build_int_compare(IntPredicate::EQ, ka, text, "").s()?,
+            self.b.build_int_compare(IntPredicate::EQ, kb, text, "").s()?,
+            self.b.build_int_compare(IntPredicate::NE, a, b, "").s()?,
+            self.b.build_int_compare(IntPredicate::ULE, lb, i64t.const_int(16, false), "").s()?,
+            // (need is at least 1: a room not recorded, 0, never passes)
+            self.b.build_int_compare(IntPredicate::ULE, need, room, "").s()?,
+        ];
+        let mut ok = conds[0];
+        for c in &conds[1..] {
+            ok = self.b.build_and(ok, *c, "").s()?;
+        }
+        let (fast, one, many, copy, tail, slow, done) = (
+            self.ctx.append_basic_block(f, "add_fast"),
+            self.ctx.append_basic_block(f, "add_one"),
+            self.ctx.append_basic_block(f, "add_many"),
+            self.ctx.append_basic_block(f, "add_copy"),
+            self.ctx.append_basic_block(f, "add_end"),
+            self.ctx.append_basic_block(f, "add_slow"),
+            self.ctx.append_basic_block(f, "add_done"),
+        );
+        self.b.build_conditional_branch(ok, fast, slow).s()?;
+        // in place: one byte (a letter) stored, else at most 16 one at a time
+        self.b.position_at_end(fast);
+        let da = self.data_of(V::P(a, false))?.into_pointer_value();
+        let db = self.data_of(V::P(b, false))?.into_pointer_value();
+        let dst = unsafe { self.b.build_in_bounds_gep(i8t, da, &[la], "").s()? };
+        let single = self.b.build_int_compare(IntPredicate::EQ, lb, i64t.const_int(1, false), "").s()?;
+        self.b.build_conditional_branch(single, one, many).s()?;
+        self.b.position_at_end(one);
+        let byte = self.b.build_load(i8t, db, "").s()?;
+        self.tbaa(byte, "elem")?;
+        let st = self.b.build_store(dst, byte).s()?;
+        self.tbaa(st, "elem")?;
+        self.b.build_unconditional_branch(tail).s()?;
+        self.b.position_at_end(many);
+        let any = self.b.build_int_compare(IntPredicate::NE, lb, i64t.const_zero(), "").s()?;
+        self.b.build_conditional_branch(any, copy, tail).s()?;
+        self.b.position_at_end(copy);
+        let j = self.b.build_phi(i64t, "j").s()?;
+        let jv = j.as_basic_value().into_int_value();
+        let byte = self.b.build_load(i8t, unsafe { self.b.build_in_bounds_gep(i8t, db, &[jv], "").s()? }, "").s()?;
+        self.tbaa(byte, "elem")?;
+        let st = self.b.build_store(unsafe { self.b.build_in_bounds_gep(i8t, dst, &[jv], "").s()? }, byte).s()?;
+        self.tbaa(st, "elem")?;
+        let jn = self.b.build_int_add(jv, i64t.const_int(1, false), "").s()?;
+        let more = self.b.build_int_compare(IntPredicate::ULT, jn, lb, "").s()?;
+        j.add_incoming(&[(&i64t.const_zero(), many), (&jn, copy)]);
+        self.b.build_conditional_branch(more, copy, tail).s()?;
+        self.b.position_at_end(tail);
+        let st = self.b.build_store(self.b.build_struct_gep(vt, a, 3, "").s()?, total).s()?;
+        self.tbaa(st, "header")?;
+        let st = self.b.build_store(unsafe { self.b.build_in_bounds_gep(i8t, da, &[total], "").s()? }, i8t.const_zero()).s()?;
+        self.tbaa(st, "elem")?;
+        self.b.build_unconditional_branch(done).s()?;
+        // shared, a pooled text whose room is not recorded, or a long piece
+        self.b.position_at_end(slow);
+        let r = self.call_rt_ptr("mim_text_add_own", &[a.into(), b.into()])?;
+        let r = self.basic(r).into_pointer_value();
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let phi = self.b.build_phi(self.ptr, "added").s()?;
+        phi.add_incoming(&[(&a, tail), (&r, slow_end)]);
+        Ok(V::P(phi.as_basic_value().into_pointer_value(), true))
+    }
+
     /// The code given to the prelude's `char_of` when `e` is that call
     /// with a number
     fn char_of_arg<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
@@ -8235,7 +8327,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     && matches!(&lhs.kind, ExprKind::Path(_) | ExprKind::Binary { op: BinOp::Add, .. })
                 {
                     let b = self.boxed(b)?;
-                    let r = self.call_rt_ptr("mim_text_add_own", &[self.basic(a).into(), self.basic(b).into()])?;
+                    let r = self.text_add_inline(self.basic(a).into_pointer_value(), self.basic(b).into_pointer_value())?;
                     self.drop_tmp(b)?;
                     return self.as_ty(r, ty, "operator result");
                 }
