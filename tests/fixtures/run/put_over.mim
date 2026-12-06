@@ -1,0 +1,62 @@
+module main
+
+// A record of numbers put back into a list at its own place: written over
+// the old record when the list and that record are held once, never when
+// something else can still see either
+
+type Acc = { id: i64, balance: i64 }
+type Pt = { x: f64, y: f64, on: bool }
+type Named = { name: str, n: i64 }
+
+fn add(xs: [Acc], i: i64, amount: i64) -> [Acc] {
+    let mut out = xs
+    out[i] = { out[i] with balance: out[i].balance + amount }
+    out
+}
+
+fn nudge(ps: [Pt], i: i64) -> [Pt] {
+    let mut out = ps
+    out[i] = { out[i] with x: out[i].x + 0.5, on: not out[i].on }
+    out
+}
+
+fn bump(ns: [Named], i: i64) -> [Named] {
+    let mut out = ns
+    out[i] = { out[i] with n: out[i].n + 1 }
+    out
+}
+
+fn many(n: i64, xs: [Acc]) -> [Acc] {
+    if n == 0 { xs } else { many(n - 1, add(xs, n % 3, n)) }
+}
+
+fn main() {
+    let start = ⍳ 3 ¨ (i => Acc { id: i, balance: 100 })
+    // the list kept: the change is on a copy
+    let changed = add(start, 1, 5)
+    print(start ¨ (a => a.balance))
+    print(changed ¨ (a => a.balance))
+    // a record also held by a name: not written over
+    let mut xs = ⍳ 3 ¨ (i => Acc { id: i, balance: 10 * i })
+    let kept = xs[2]
+    xs = add(xs, 2, 7)
+    print(kept.balance)
+    print(xs ¨ (a => a.balance))
+    // the same record twice in a list: changing one leaves the other
+    let one = Acc { id: 9, balance: 1 }
+    let twice = [one one]
+    let t2 = add(twice, 0, 100)
+    print(t2 ¨ (a => a.balance))
+    print(one.balance)
+    // many updates in a loop
+    print(many(1000, ⍳ 3 ¨ (i => Acc { id: i, balance: 0 })) ¨ (a => a.balance))
+    // floats and truth values
+    let ps = nudge(nudge(⍳ 2 ¨ (i => Pt { x: 1.25 * i, y: -1.0, on: false }), 1), 1)
+    print(ps ¨ (p => p.x))
+    print(ps ¨ (p => p.on))
+    let ps1 = nudge(ps, 0)
+    print(ps1 ¨ (p => p.on))
+    // a record with text: put in as before
+    let ns = bump(bump([Named { name: "a", n: 1 } Named { name: "b", n: 2 }], 0), 0)
+    print(ns ¨ (r => "{r.name}{r.n}"))
+}
