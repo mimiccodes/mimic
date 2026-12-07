@@ -5109,6 +5109,95 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// The argument of a call to the prelude's intrinsic `name` taking one
+    /// `match parse_int(s) { Some(v) => a, None => b }` (base 10; `_` for
+    /// either arm's pattern): `if is_int(s) { let v = to_int(s); a } else
+    /// { b }`, which is what parse_int does, with no `Some` made to be
+    /// taken apart at once (a CSV's fields, a million of them). Anything
+    /// else: `None`.
+    fn match_parse_int(&mut self, scrut: &Expr, arms: &[Arm], ty: Ty) -> R<Option<V<'ctx>>> {
+        let ExprKind::Call { callee, args } = &scrut.kind else { return Ok(None) };
+        let ExprKind::Path(path) = &callee.kind else { return Ok(None) };
+        let Ok(Resolved::Fn(fid)) = self.p.resolve(self.cur_mod, path) else { return Ok(None) };
+        let m = &self.p.mods[self.p.fns[fid].module];
+        if self.p.fns[fid].name != "parse_int" || m.name != "prelude" || m.package != "std" || !matches!(self.p.fns[fid].kind, FnKind::User(_)) {
+            return Ok(None);
+        }
+        let base10 = match args.len() {
+            1 => true,
+            2 => matches!(args[1].kind, ExprKind::Int(10)),
+            _ => false,
+        };
+        if !base10 || self.ty_of(&args[0]) != Ty::Arr(El::Char, 0) || arms.len() != 2 || arms.iter().any(|a| a.guard.is_some()) {
+            return Ok(None);
+        }
+        // which arm is `Some(…)` and which `None` (or `_`)
+        let variant = |cg: &Self, pat: &Pattern| -> Option<&'static str> {
+            let Pattern::Variant { path, .. } = pat else { return None };
+            let Ok(Resolved::Variant(t, v)) = cg.p.resolve(cg.cur_mod, path) else { return None };
+            let td = &cg.p.types[t];
+            if td.decl.name != "Option" || cg.p.mods[td.module].name != "prelude" {
+                return None;
+            }
+            match td.variants()[v].name.as_str() {
+                "Some" => Some("Some"),
+                "None" => Some("None"),
+                _ => None,
+            }
+        };
+        let (some, none) = match (variant(self, &arms[0].pat), variant(self, &arms[1].pat), &arms[0].pat, &arms[1].pat) {
+            (Some("Some"), Some("None") | None, _, p1) if variant(self, p1).is_some() || matches!(p1, Pattern::Wild(_)) => (&arms[0], &arms[1]),
+            (Some("None") | None, Some("Some"), p0, _) if variant(self, p0).is_some() || matches!(p0, Pattern::Wild(_)) => (&arms[1], &arms[0]),
+            _ => return Ok(None),
+        };
+        let Pattern::Variant { args: sargs, .. } = &some.pat else { return Ok(None) };
+        let [inner] = &sargs[..] else { return Ok(None) };
+        if !matches!(inner, Pattern::Bind(..) | Pattern::Wild(_)) {
+            return Ok(None);
+        }
+        let sv = self.expr(&args[0])?;
+        let sv = self.boxed(sv)?;
+        let sp = self.basic(sv);
+        let i64t = self.ctx.i64_type();
+        let ok = self.call_rt("mim_is_int_raw", &[sp.into()])?.unwrap().into_int_value();
+        let ok = self.b.build_int_compare(IntPredicate::NE, ok, i64t.const_zero(), "").s()?;
+        let f = self.cur_fn.unwrap();
+        let (some_bb, none_bb, merge) = (self.ctx.append_basic_block(f, "parsed"), self.ctx.append_basic_block(f, "not_parsed"), self.ctx.append_basic_block(f, "parse_end"));
+        self.b.build_conditional_branch(ok, some_bb, none_bb).s()?;
+        let rt = if ty == Ty::Never { Ty::Dyn } else { ty };
+        let mut incoming = Vec::new();
+        for (arm, bb, is_some) in [(some, some_bb, true), (none, none_bb, false)] {
+            self.b.position_at_end(bb);
+            self.scopes.push(Vec::new());
+            if is_some && let Pattern::Bind(n, _) = inner {
+                let x = self.call_rt("mim_to_int_raw", &[sp.into()])?.unwrap().into_int_value();
+                self.bind_local(n, id(inner), V::I(x))?;
+            }
+            let v = self.expr(&arm.body)?;
+            if !self.terminated() {
+                let v = self.as_ty(v, rt, "match value")?;
+                let v = self.own(v)?;
+                let scope = self.scopes.pop().unwrap();
+                self.release_scope(&scope)?;
+                incoming.push((self.basic(v), self.b.get_insert_block().unwrap()));
+                self.b.build_unconditional_branch(merge).s()?;
+            } else {
+                self.scopes.pop();
+            }
+        }
+        self.b.position_at_end(merge);
+        if incoming.is_empty() {
+            self.b.build_unreachable().s()?;
+            self.dead_block();
+            return Ok(Some(self.null()));
+        }
+        let phi = self.b.build_phi(self.repr(rt), "parsev").s()?;
+        for (v, bb) in &incoming {
+            phi.add_incoming(&[(v, *bb)]);
+        }
+        self.drop_tmp(sv)?;
+        Ok(Some(self.val_of(phi.as_basic_value(), rt, true)))
+    }
+
     fn prelude_call<'e>(&self, e: &'e Expr, name: &str) -> Option<&'e Expr> {
         let ExprKind::Call { callee, args } = &e.kind else { return None };
         let ExprKind::Path(path) = &callee.kind else { return None };
@@ -9024,6 +9113,9 @@ impl<'ctx> Cg<'ctx, '_> {
                 Ok(r)
             }
             ExprKind::Match { scrut, arms } => {
+                if let Some(v) = self.match_parse_int(scrut, arms, ty)? {
+                    return Ok(v);
+                }
                 let sv = self.expr(scrut)?;
                 // patterns read lists through the runtime: a list in registers
                 // is boxed once (and released with the match)
