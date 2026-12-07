@@ -1,4 +1,4 @@
-# Where does a benchmark's time go on GitHub's Windows and Linux machines?
+# Where does a benchmark's time go on GitHub's Windows, Linux and macOS machines?
 # Builds mimic and runs tools/speed-probe.py (Mimic next to C, 1, 2 and all
 # threads, process start-up, the CPU code generation chose). Run by hand.
 name: speed probe
@@ -17,6 +17,9 @@ on:
         default: ''
       base:
         description: also build this commit or branch (such as dev) and time the benchmarks against it, one after the other on the same machine
+        default: ''
+      heldout:
+        description: held-out programs (bench/heldout names) to time against C, with cycles and instructions on macOS and perf stat on Linux (and against the base, when one is given)
         default: ''
 
 permissions:
@@ -37,6 +40,8 @@ jobs:
             platform: windows-x86_64
           - os: ubuntu-24.04
             platform: linux-x86_64
+          - os: macos-15
+            platform: macos-arm64
     name: probe (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -81,10 +86,14 @@ jobs:
           cd ../base && cargo build --release
 
       - name: Probe
+        if: inputs.benches != ''
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
             echo "CPU: $(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" | tr -d '\r')"
             export PATH="/c/Program Files/LLVM/bin:$PATH"
+          elif [ "$RUNNER_OS" = macOS ]; then
+            echo "CPU: $(sysctl -n machdep.cpu.brand_string)"
+            export PATH="$PWD/.llvm/bin:$PATH"
           else
             echo "CPU: $(lscpu | sed -n 's/^Model name: *//p')"
             export PATH="$PWD/.llvm/bin:$PATH"
@@ -98,6 +107,48 @@ jobs:
           python tools/speed-probe.py ${{ inputs.benches }} $base | tee -a "$GITHUB_STEP_SUMMARY"
           target/release/mimic cc -O2 tools/probe-faults.c -o faults$([ "$RUNNER_OS" = Windows ] && echo .exe)
           ./faults | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # held-out programs against C (built as bench/run.py builds it), and
+      # against the base: best of 5 user times, with the cycles and
+      # instructions of the last run (macOS: time -l; Linux: perf stat)
+      - name: Held-out programs
+        if: inputs.heldout != '' && runner.os != 'Windows'
+        run: |
+          export PATH="$PWD/.llvm/bin:$PATH"
+          if [ "$RUNNER_OS" = macOS ]; then cpu=-mcpu=native; echo "CPU: $(sysctl -n machdep.cpu.brand_string)"; else cpu=-march=native; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get install -y -qq linux-tools-common linux-tools-generic "linux-tools-$(uname -r)" >/dev/null 2>&1 || sudo apt-get install -y -qq linux-tools-common linux-tools-generic >/dev/null
+            sudo sysctl -q kernel.perf_event_paranoid=-1
+            perf=$(ls /usr/lib/linux-tools/*/perf | head -1)
+          fi
+          count() {  # count <exe>: best user time of 5, and the counters of one run
+            best=99
+            for k in 1 2 3 4 5; do
+              u=$( { /usr/bin/time -p env MIMIC_THREADS=1 "$1" > /dev/null; } 2>&1 | awk '/^user/{print $2}')
+              best=$(echo "$u $best" | awk '{print ($1<$2)?$1:$2}')
+            done
+            if [ "$RUNNER_OS" = macOS ]; then
+              c=$( { /usr/bin/time -l env MIMIC_THREADS=1 "$1" > /dev/null; } 2>&1 | awk '/instructions retired/{i=$1} /cycles elapsed/{c=$1} END{printf "cycles %s, instructions %s", c, i}')
+            else
+              c=$(MIMIC_THREADS=1 "$perf" stat -x, -e cycles,instructions,branch-misses "$1" 2>&1 > /dev/null | awk -F, '{printf "%s %s, ", $3, $1}')
+            fi
+            echo "$best s ($c)"
+          }
+          mkdir -p ho
+          for h in ${{ inputs.heldout }}; do
+            echo "## $h" | tee -a "$GITHUB_STEP_SUMMARY"
+            target/release/mimic cc -O3 $cpu bench/heldout/$h/main.c -o ho/$h-c
+            echo "- C: $(count ho/$h-c)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exe=$(target/release/mimic build --release --emit-json bench/heldout/$h/main.mim | python3 -c 'import json,sys; print(json.load(sys.stdin)["artifacts"][0]["path"])')
+            cp "$exe" ho/$h-new
+            rm -rf "$(dirname "$exe")"  # (so the base builds its own)
+            echo "- Mimic: $(count ho/$h-new)" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ -n "${{ inputs.base }}" ]; then
+              exe=$(../base/target/release/mimic build --release --emit-json bench/heldout/$h/main.mim | python3 -c 'import json,sys; print(json.load(sys.stdin)["artifacts"][0]["path"])')
+              cp "$exe" ho/$h-base
+              echo "- Mimic, base: $(count ho/$h-base)" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          done
 
       # where a benchmark's time goes on Linux: perf's flat profile (one
       # thread), its symbols and the instructions of the hottest ones
