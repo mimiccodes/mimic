@@ -214,7 +214,24 @@ impl<'ctx> Cg<'ctx, '_> {
         // (IR values are numbered afresh in each function: what is known of
         // them is the function's own)
         let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems), std::mem::take(&mut self.ir_ranges0), std::mem::take(&mut self.ir_chars));
-        let r = self.ir_body_in(f);
+        let saved_regs = (std::mem::take(&mut self.reg_lists), std::mem::take(&mut self.regs_vals), self.regs_param.take());
+        // a list parameter kept in registers through calls of itself (regs.rs)
+        let r = (|| {
+            self.regs_param = self.cur_key.clone().and_then(|k| self.regs_choose(f, &k));
+            if let Some(n) = self.regs_mode
+                && self.regs_param != Some(n)
+            {
+                // (a version handed the list in registers that cannot keep
+                // it so after all: the length written back first)
+                if let Some((len, _)) = self.regs_in.take() {
+                    let p = self.cur_fn.ok_or("internal compiler error: no function")?.get_nth_param(n as u32).ok_or("internal compiler error: no parameter")?.into_pointer_value();
+                    self.reg_sync(p, len)?;
+                }
+                self.regs_param = None;
+            }
+            self.ir_body_in(f)
+        })();
+        (self.reg_lists, self.regs_vals, self.regs_param) = saved_regs;
         (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0, self.ir_chars) = saved;
         r
     }
@@ -239,6 +256,22 @@ impl<'ctx> Cg<'ctx, '_> {
 
     fn ir_region(&mut self, f: &Function, r: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
         for i in &r.insts {
+            self.ir_one(f, r, i, vals)?;
+        }
+        // a list kept in registers through calls, leaving: its length
+        // written back into its header
+        if let Some(v) = r.result
+            && self.regs_vals.contains(&v.0)
+            && let Some(&(p, len, _)) = self.reg_lists.get(&v.0)
+        {
+            self.reg_sync(p, len)?;
+        }
+        self.ir_region_end(r, vals)
+    }
+
+    /// One instruction of region `r`, its value stored.
+    pub(crate) fn ir_one(&mut self, f: &Function, r: &Region, i: &mimic_ir::Inst, vals: &mut Vec<Option<V<'ctx>>>) -> R<()> {
+        {
             self.dbg_at(i.span);
             let ty = checker_ty(i.ty);
             // a call or an embedding in a body inlined here: compiled with
@@ -299,6 +332,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.ir_elems.insert(i.dst.0, rg);
             }
             let v = self.ir_inst(f, r, i, ty, vals);
+            // (a change of a list kept in registers through calls: that list)
+            if let Op::Put { list, .. } | Op::Push { list, .. } | Op::Concat { list, .. } = &i.op
+                && self.regs_vals.contains(&list.0)
+            {
+                self.regs_vals.insert(i.dst.0);
+            }
             for v in &recs {
                 let mut rr = self.reg_recs[v].clone();
                 for fl in rr.fields.iter_mut() {
@@ -319,7 +358,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let v = v?;
             vals[i.dst.0 as usize] = Some(v);
         }
-        self.ir_region_end(r, vals)
+        Ok(())
     }
 
     /// One instruction's value.
@@ -353,6 +392,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 // a parameter taken over: owned by the IR from here (its slot
                 // cleared, so the function's end does not release it again)
+                Op::Take(n) if self.regs_param == Some(*n as usize) => {
+                    let name = &f.params[*n as usize].0;
+                    let l = self.scopes[0].iter().find(|l| l.name == *name).ok_or("internal compiler error: IR parameter without a slot")?;
+                    let slot = l.slot;
+                    let p = self.b.build_load(self.ptr, slot, name).s()?.into_pointer_value();
+                    self.b.build_store(slot, self.ptr.const_null()).s()?;
+                    self.regs_take(i.dst, p)?
+                }
                 Op::Take(n) => {
                     let name = &f.params[*n as usize].0;
                     let l = self.scopes[0].iter().find(|l| l.name == *name).ok_or("internal compiler error: IR parameter without a slot")?;
@@ -417,6 +464,12 @@ impl<'ctx> Cg<'ctx, '_> {
                             None => self.unpack_parts(r, &mimic_check::types::tuple_elems(tid))?,
                         };
                         V::R(sv, tt)
+                    } else if let Some(&(_, len, room)) = args.iter().find(|v| self.regs_vals.contains(&v.0)).and_then(|v| self.reg_lists.get(&v.0)) {
+                        // (the function calling itself with its list kept in
+                        // registers: regs.rs)
+                        self.regs_alt = Some((len, room));
+                        let r = self.call_user(*site, *callee, a)?;
+                        self.as_ty(r, ty, "value")?
                     } else if let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(site).cloned())
                         && a.len() == k.1.len()
                         && matches!(self.p.fns[*callee].kind, mimic_check::FnKind::User(_))
@@ -445,6 +498,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     let x = self.b.build_extract_value(sv, *k, "").s()?;
                     let part = self.val_of(x, es[*k as usize], true);
                     self.as_ty(part, ty, "part of the result")?
+                }
+                // (pushes and calls of itself in both branches, regs.rs)
+                Op::If { cond, then, els } if self.regs_fold_ok(r, i, then, els) => {
+                    let v = self.regs_fold(f, get(vals, *cond)?, then, els, vals)?;
+                    self.as_ty(v, ty, "value")?
                 }
                 Op::If { cond, then, els } => self.ir_if(f, ty, i.dst, get(vals, *cond)?, then, els, vals)?,
                 // a function calling itself, inlined as a loop over the
@@ -1533,7 +1591,7 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// The header of the list of i64 `p`: its length and room, loaded.
-    fn reg_header(&mut self, p: PointerValue<'ctx>) -> R<(IntValue<'ctx>, IntValue<'ctx>)> {
+    pub(crate) fn reg_header(&mut self, p: PointerValue<'ctx>) -> R<(IntValue<'ctx>, IntValue<'ctx>)> {
         let i64t = self.ctx.i64_type();
         let hdr = self.val_ty();
         let len = self.b.build_load(i64t, self.b.build_struct_gep(hdr, p, 3, "").s()?, "len").s()?;
@@ -1545,7 +1603,7 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// The length `len` (in registers) written into the list's header.
-    fn reg_sync(&mut self, p: PointerValue<'ctx>, len: IntValue<'ctx>) -> R<()> {
+    pub(crate) fn reg_sync(&mut self, p: PointerValue<'ctx>, len: IntValue<'ctx>) -> R<()> {
         let st = self.b.build_store(self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, len).s()?;
         self.tbaa(st, "header")
     }

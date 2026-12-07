@@ -1,0 +1,3 @@
+Changed
+- A function calling itself last with a list of `i64` it changes (`push`, `put`, `concat` of the list at its last use) keeps the list's length and room in registers through the calls, as a loop over one does: no header read back, no count checked at each step (held-out `insertionsort` 0.28 s → 0.19 s on an M3, C 0.17 s; `bigfactorial` 38% fewer instructions).
+- When both branches of an `if` in such a function push onto the list and call the function, with only numbers worked out besides, one push and one call are made with the values chosen: merge sort's step is branch-free, as C's is (held-out `mergesort` 0.65 s → 0.48 s).
