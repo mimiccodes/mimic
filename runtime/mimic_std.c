@@ -552,6 +552,50 @@ int64_t mim_is_int_raw(mim_val *s) {
     return int_fast(s, &x);
 }
 
+/* all(sort(xs) == ⍳ n + c), xs a list of n integers: whether it holds
+ * c … c + n - 1, each once, which is what its sorted copy equalling the
+ * range means. One pass and a table of what was seen, no sort (a
+ * sudoku's groups: nine numbers each). Lengths were checked before. */
+int64_t mim_perm_range(mim_val *xs, int64_t n, int64_t c) {
+    mim_val *v = xs;
+    mim_val *conv = NULL;
+    if (!xs || xs->dtype != MIM_I64 || xs->rank != 1) {
+        conv = mim_vec_as(xs, MIM_I64);
+        v = conv;
+    }
+    int64_t ok = 1;
+    if (!v || v->dtype != MIM_I64 || v->len != n) {
+        ok = 0;
+    } else if (n <= 64) {
+        /* n values, each inside, covering all n places: each once. No
+         * branch per value (a sudoku group is nine) */
+        const int64_t *d = (const int64_t *)v->data;
+        uint64_t seen = 0, out = 0;
+        for (int64_t i = 0; i < n; i++) {
+            uint64_t k = (uint64_t)d[i] - (uint64_t)c;
+            out |= k >= (uint64_t)n;
+            seen |= (uint64_t)1 << (k & 63);
+        }
+        uint64_t all = n == 64 ? ~(uint64_t)0 : ((uint64_t)1 << n) - 1;
+        ok = !out && seen == all;
+    } else {
+        const int64_t *d = (const int64_t *)v->data;
+        unsigned char *seen = calloc((size_t)n, 1);
+        if (!seen) mim_panic("out of memory");
+        for (int64_t i = 0; i < n; i++) {
+            uint64_t k = (uint64_t)d[i] - (uint64_t)c;
+            if (k >= (uint64_t)n || seen[k]) {
+                ok = 0;
+                break;
+            }
+            seen[k] = 1;
+        }
+        free(seen);
+    }
+    if (conv) mim_release(conv);
+    return ok;
+}
+
 int64_t mim_to_int_raw(mim_val *s) {
     int64_t x;
     if (!int_fast(s, &x)) mim_panic("to_int: not an integer");
