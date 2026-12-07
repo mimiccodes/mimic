@@ -387,7 +387,11 @@ fn take(op: &mut Op, v: Val) -> bool {
         // list's last use grows it in place. Text stays lent: moving it into
         // the old path made `roman`, `semver` and `url` slower)
         // (text too into one that ends with the function calling itself)
-        Op::Embed { uses, moves, expr, .. } => match uses.iter().position(|u| u.1 == v) {
+        // (not a variable a lazy `let` substituted into the expression reads
+        // too: moved at its own use, its slot was empty when the lazy one,
+        // `≢ b` in `b * weights`, came to read it)
+        Op::Embed { uses, moves, expr, lazies, .. } => match uses.iter().position(|u| u.1 == v) {
+            Some(k) if lazies_read(lazies, &uses[k].0) => false,
             Some(k)
                 if matches!(uses[k].2, Ty::Rec(_))
                     || matches!(uses[k].2, Ty::List(t) if !matches!(t, mimic_check::types::Ty::Arr(mimic_check::types::El::Char, _)))
@@ -406,6 +410,20 @@ fn take(op: &mut Op, v: Val) -> bool {
         },
         _ => false,
     }
+}
+
+/// Whether one of an embedding's lazy `let`s reads `name`.
+fn lazies_read(lazies: &[(String, *const mimic_syntax::ast::Expr)], name: &str) -> bool {
+    lazies.iter().any(|(_, e)| {
+        let mut hit = false;
+        // SAFETY: the expressions are nodes of the Program, which outlives its IR
+        unsafe { &**e }.walk(&mut |x| {
+            if matches!(&x.kind, mimic_syntax::ast::ExprKind::Path(p) if p.len() == 1 && p[0] == name) {
+                hit = true;
+            }
+        });
+        hit
+    })
 }
 
 #[cfg(test)]
@@ -533,3 +551,4 @@ mod tests {
         assert_eq!(drops(&body), vec![(5, Val(1))]);
     }
 }
+
