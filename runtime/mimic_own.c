@@ -280,6 +280,21 @@ mim_val *mim_shrink_own(mim_val *xs, int64_t k, int32_t drop) {
     mim_release(xs);
     return r;
 }
+/* `xs ↑ k` and `xs ↓ k` of a list the compiled code lends, the count a
+ * plain integer: what mim_prim2 gives, with no box made for the count (a
+ * merge sort's halves, `xs ↑ mid` and `xs ↓ mid`, made one per call). */
+mim_val *mim_take_drop_i(mim_val *a, int64_t n, int32_t drop) {
+    need(a, "primitive");
+    if (a->rank == 0) mim_panic("take/drop expects a vector on the left");
+    int64_t len = dim_of(a, 0), k = n < 0 ? -n : n;
+    if (k > len) k = len;
+    if (a->rank >= 2) {
+        if (!drop) return n >= 0 ? slice_rows(a, 0, k) : slice_rows(a, len - k, k);
+        return n >= 0 ? slice_rows(a, k, len - k) : slice_rows(a, 0, len - k);
+    }
+    if (!drop) return n >= 0 ? slice(a, 0, k) : slice(a, len - k, k);
+    return n >= 0 ? slice(a, k, len - k) : slice(a, 0, len - k);
+}
 /* ==== a float's bits, and floats as bytes ================================
  * (math::to_bits and the rest, bytes::of_f64s and bytes::to_f64s: weights
  * saved exactly, as 8 bytes each, little-endian on every target) */
