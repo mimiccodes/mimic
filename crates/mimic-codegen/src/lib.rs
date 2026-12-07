@@ -8788,7 +8788,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 {
                     let n = self.expr(code)?;
                     let n = self.to_i64(n)?;
-                    let r = self.call_rt_ptr("mim_text_add_char_own", &[self.basic(a).into(), n.into()])?;
+                    let r = if self.heap_ok() {
+                        self.text_add_char_inline(self.basic(a).into_pointer_value(), n)?
+                    } else {
+                        self.call_rt_ptr("mim_text_add_char_own", &[self.basic(a).into(), n.into()])?
+                    };
                     return self.as_ty(r, ty, "operator result");
                 }
                 let b = self.expr(rhs)?;
