@@ -1,0 +1,2 @@
+Changed
+- `f(chars(s), …)` where `f` only indexes the list, measures it or hands it on to a function that reads it the same way (itself, `skip(cs, i, is_digit)`) reads an ASCII text directly: `cs[i]` is the text's byte `i` and `≢ cs` its length, so no list of one-letter strings is made and released. A text with any other character makes the list as before. On M3, held-out `brackets` takes 20% less time, `tokenizer` 16%, `calculator` 13% and `rle` 7%.

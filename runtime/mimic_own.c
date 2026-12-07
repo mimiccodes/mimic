@@ -295,6 +295,39 @@ mim_val *mim_take_drop_i(mim_val *a, int64_t n, int32_t drop) {
     if (!drop) return n >= 0 ? slice(a, 0, k) : slice(a, len - k, k);
     return n >= 0 ? slice(a, k, len - k) : slice(a, 0, len - k);
 }
+/* `f(chars(s), …)` where f only reads the list (codegen's chars views):
+ * whether s is all ASCII, so that its i-th character is its i-th byte and
+ * f can read s itself (s is text: the compiler checked its type) */
+static mim_val *ascii1(unsigned char c);
+static mim_val **g_ascii1;
+int64_t mim_text_ascii(mim_val *s) {
+    const unsigned char *a = (const unsigned char *)s->data;
+    int64_t n = s->len, i = 0;
+    uint64_t acc = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, a + i, 8);
+        acc |= w;
+    }
+    for (; i < n; i++) acc |= a[i];
+    return (acc & 0x8080808080808080ull) == 0;
+}
+/* the shared one-letter strings, every ASCII one made: what such a view's
+ * `cs[i]` reads (byte i of the text, an index into this table) */
+static int g_ascii_full;
+mim_val **mim_ascii_table(void) {
+    if (!__atomic_load_n(&g_ascii_full, __ATOMIC_ACQUIRE)) {
+        for (int c = 0; c < 128; c++) ascii1((unsigned char)c);
+        __atomic_store_n(&g_ascii_full, 1, __ATOMIC_RELEASE);
+    }
+    return __atomic_load_n(&g_ascii1, __ATOMIC_ACQUIRE);
+}
+/* `cs[i]` of such a view out of bounds: the list's own error */
+void mim_text_index_fail(mim_val *s, int64_t i) {
+    char buf[128];
+    snprintf(buf, sizeof buf, "index %lld out of bounds for length %lld", (long long)i, (long long)s->len);
+    mim_panic(buf);
+}
 /* ==== a float's bits, and floats as bytes ================================
  * (math::to_bits and the rest, bytes::of_f64s and bytes::to_f64s: weights
  * saved exactly, as 8 bytes each, little-endian on every target) */
