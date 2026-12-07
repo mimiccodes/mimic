@@ -1,0 +1,2 @@
+Changed
+- While a program runs on one thread (`MIMIC_THREADS=1`, or before anything runs in parallel), reference counts change with plain loads and stores instead of atomic instructions; they become atomic for good just before the runtime starts any other thread, and from the start in a program that exports `extern "C" fn`s or in a library. An atomic add costs about 20 cycles on x86, and programs built from small lists and records make millions of them.

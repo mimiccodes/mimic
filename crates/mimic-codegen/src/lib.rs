@@ -488,7 +488,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     cg.emit_book()?;
     cg.drain()?;
     if let Some(f) = entry_fn {
-        cg.emit_main(f, settings.leak_check)?;
+        cg.emit_main(f, settings.leak_check, !c_exports.is_empty())?;
     }
     if settings.tests {
         cg.emit_test_main(&test_fns, settings.leak_check)?;
@@ -2346,7 +2346,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_check_type" => void.fn_type(&[p, i32t, p], false),
             "mim_is_type" => self.ctx.i32_type().fn_type(&[p, i32t], false),
             "mim_rt_init" => void.fn_type(&[i32t, p], false),
-            "mim_rt_ensure" => void.fn_type(&[], false),
+            "mim_rt_ensure" | "mim_rc_threads" => void.fn_type(&[], false),
             "mim_closure" => ptr.fn_type(&[p, i64t, p], false),
             "mim_closure_checked" => ptr.fn_type(&[p, p, i64t, p], false),
             "mim_index_fail" | "mim_text_index_fail" => void.fn_type(&[p, i64t], false),
@@ -3423,7 +3423,9 @@ impl<'ctx> Cg<'ctx, '_> {
         })
     }
 
-    fn emit_main(&mut self, entry: FunctionValue<'ctx>, leak_check: bool) -> R<()> {
+    /// `c_called`: the program exports `extern "C" fn`s, which C may call
+    /// from threads of its own: reference counts atomic from the start.
+    fn emit_main(&mut self, entry: FunctionValue<'ctx>, leak_check: bool, c_called: bool) -> R<()> {
         let i32t = self.ctx.i32_type();
         let ty = i32t.fn_type(&[i32t.into(), self.ptr.into()], false);
         // WebAssembly's C ABI names a `main(argc, argv)` `__main_argc_argv`
@@ -3436,6 +3438,9 @@ impl<'ctx> Cg<'ctx, '_> {
         let argc = main.get_nth_param(0).unwrap();
         let argv = main.get_nth_param(1).unwrap();
         self.call_rt("mim_rt_init", &[argc.into(), argv.into()])?;
+        if c_called {
+            self.call_rt("mim_rc_threads", &[])?;
+        }
         let r = self.b.build_call(entry, &[], "").s()?.try_as_basic_value().basic().unwrap();
         if r.is_pointer_value() {
             self.call_rt("mim_release", &[r.into()])?;

@@ -268,6 +268,17 @@ static void prof_dump(void);
 void mim_rt_init(int32_t argc, char **argv);
 void mim_big_pages(void *p, size_t n); /* (below: 2 MB pages for big blocks) */
 
+/* Whether more than one thread may touch values. While only the program's
+ * own thread runs (MIMIC_THREADS=1, or nothing yet parallel), reference
+ * counts change with plain loads and stores: an atomic add is ~20 cycles on
+ * x86, and a program of small lists and records makes millions of them. Set
+ * for good before the runtime starts any thread (starting it orders every
+ * plain store before it); set from the start when C may call in (a library,
+ * or a program exporting `extern "C" fn`s: codegen calls mim_rc_threads). */
+static int g_rc_shared = 1;
+void mim_rc_threads(void) { __atomic_store_n(&g_rc_shared, 1, __ATOMIC_RELAXED); }
+#define RC_SHARED() __atomic_load_n(&g_rc_shared, __ATOMIC_RELAXED)
+
 /* ==== thread pool ======================================================== */
 
 typedef void (*mim_task)(void *ctx, int64_t lo, int64_t hi);
@@ -370,6 +381,7 @@ static void start_pool(void) {
     cond_init(&g_work);
     cond_init(&g_done);
     for (int i = 1; i < g_nthreads; i++) {
+        mim_rc_threads();
 #ifdef _WIN32
         HANDLE h = CreateThread(NULL, (SIZE_T)32 << 20, worker, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (h) CloseHandle(h);
@@ -1239,6 +1251,7 @@ static void prof_start(const char *path) {
     mim_prof_on = 1;
     g_prof_t0 = prof_now();
     prof_register("main");
+    mim_rc_threads();
 #ifdef _WIN32
     g_prof_thread = CreateThread(NULL, 0, prof_sampler, NULL, 0, NULL);
 #else
@@ -1539,7 +1552,9 @@ static inline void release_in(heap_state *h, mim_val *v) {
     RC_COUNT(g_rc_releases);
     int64_t rc = __atomic_load_n(&v->rc, __ATOMIC_ACQUIRE);
     if (rc == 1) dealloc_in(h, v);
-    else if (rc < MIM_IMMORTAL && __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0) dealloc_in(h, v);
+    else if (rc >= MIM_IMMORTAL) return;
+    else if (!RC_SHARED()) v->rc = rc - 1;
+    else if (__atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0) dealloc_in(h, v);
 }
 
 static inline int holds_values(int dt) { return dt == MIM_BOXED || dt == MIM_OBJ || dt == MIM_FN || dt == MIM_MAP; }
@@ -1550,7 +1565,13 @@ static inline int drop_ref(mim_val *v) {
     MEMCHECK(v, "released");
     RC_COUNT(g_rc_releases);
     int64_t rc = __atomic_load_n(&v->rc, __ATOMIC_ACQUIRE);
-    return rc == 1 || (rc < MIM_IMMORTAL && __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0);
+    if (rc == 1) return 1;
+    if (rc >= MIM_IMMORTAL) return 0;
+    if (!RC_SHARED()) {
+        v->rc = rc - 1;
+        return 0;
+    }
+    return __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0;
 }
 
 /* Give one value's block back (what it holds is released already). */
@@ -1693,7 +1714,11 @@ mim_val *mim_alloc_vec(int32_t dtype, int64_t n) { return alloc(dtype, 1, n); }
 void mim_retain(mim_val *v) {
     MEMCHECK(v, "retained");
     if (v) RC_COUNT(g_rc_retains);
-    if (v && __atomic_load_n(&v->rc, __ATOMIC_RELAXED) < MIM_IMMORTAL) __atomic_fetch_add(&v->rc, 1, __ATOMIC_RELAXED);
+    if (!v) return;
+    int64_t rc = __atomic_load_n(&v->rc, __ATOMIC_RELAXED);
+    if (rc >= MIM_IMMORTAL) return;
+    if (!RC_SHARED()) v->rc = rc + 1;
+    else __atomic_fetch_add(&v->rc, 1, __ATOMIC_RELAXED);
 }
 
 void mim_release(mim_val *v) {
@@ -1701,7 +1726,10 @@ void mim_release(mim_val *v) {
     MEMCHECK(v, "released");
     RC_COUNT(g_rc_releases);
     int64_t rc = __atomic_load_n(&v->rc, __ATOMIC_ACQUIRE);
-    if (rc == 1 || (rc < MIM_IMMORTAL && __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0)) dealloc_in(&t_heap, v);
+    if (rc == 1) dealloc_in(&t_heap, v);
+    else if (rc >= MIM_IMMORTAL) return;
+    else if (!RC_SHARED()) v->rc = rc - 1;
+    else if (__atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0) dealloc_in(&t_heap, v);
 }
 
 /* Immortal values are never counted, refcounted or freed. */
@@ -1776,6 +1804,10 @@ static void mim_grow_stack(void);     /* (mimic_own.c) */
 
 void mim_rt_init(int32_t argc, char **argv) {
     __atomic_store_n(&g_rt_state, 2, __ATOMIC_RELEASE);
+    /* a program's own main: one thread until the runtime starts another
+     * (a library started by mim_rt_ensure stays shared: C may call in from
+     * any thread) */
+    if (argv) g_rc_shared = 0;
     mim_crash_handlers();
     mim_grow_stack();
 #ifdef MIM_COUNT_RC

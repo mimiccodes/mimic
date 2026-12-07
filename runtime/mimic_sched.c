@@ -766,6 +766,7 @@ static void start_thread(void *(*fn)(void *), void *arg) {
     pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&a, (size_t)32 << 20); /* native code runs here too */
+    mim_rc_threads(); /* counts atomic from now on (mimic_rt.c) */
     if (pthread_create(&t, &a, fn, arg) != 0) mim_panic("cannot start the event loop");
     pthread_attr_destroy(&a);
 }

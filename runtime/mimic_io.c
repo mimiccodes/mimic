@@ -784,6 +784,7 @@ static mim_val *win_run_in(const char *what, const char *cmdline, const char *di
     /* read both pipes together so a full one never blocks the child */
     win_reader re = {err_r, {0}};
     pthread_t th;
+    mim_rc_threads(); /* counts atomic from now on (mimic_rt.c) */
     int threaded = pthread_create(&th, NULL, win_read_all, &re) == 0;
     win_reader ro = {out_r, {0}};
     win_read_all(&ro);
@@ -1076,6 +1077,7 @@ void *mim_spawn(mim_val *f, int32_t n, mim_val **args) {
     pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, (size_t)32 << 20);
     fu->started = 1; /* read by the thread: set before it starts */
+    mim_rc_threads(); /* counts atomic from now on (mimic_rt.c) */
     if (pthread_create(&fu->th, &a, future_main, fu) != 0) fu->started = 0;
     pthread_attr_destroy(&a);
 #endif
@@ -1146,6 +1148,7 @@ mim_val *mim_std_ui_detach(mim_val *f) {
     pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&a, (size_t)32 << 20);
+    mim_rc_threads(); /* counts atomic from now on (mimic_rt.c) */
     int ok = pthread_create(&t, &a, detach_thread, f) == 0;
     pthread_attr_destroy(&a);
     if (ok) return NULL;
@@ -2266,6 +2269,7 @@ mim_val *mim_std_os_on_interrupt(mim_val *handler) {
         fcntl(intr_pipe[0], F_SETFD, FD_CLOEXEC);
         fcntl(intr_pipe[1], F_SETFD, FD_CLOEXEC);
         pthread_t t;
+        mim_rc_threads(); /* counts atomic from now on (mimic_rt.c) */
         pthread_create(&t, NULL, intr_watch, NULL);
         pthread_detach(t);
         struct sigaction sa;
