@@ -213,9 +213,9 @@ impl<'ctx> Cg<'ctx, '_> {
     pub(crate) fn ir_body(&mut self, f: &Function) -> R<V<'ctx>> {
         // (IR values are numbered afresh in each function: what is known of
         // them is the function's own)
-        let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems), std::mem::take(&mut self.ir_ranges0));
+        let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems), std::mem::take(&mut self.ir_ranges0), std::mem::take(&mut self.ir_chars));
         let r = self.ir_body_in(f);
-        (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0) = saved;
+        (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0, self.ir_chars) = saved;
         r
     }
 
@@ -404,9 +404,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     // a tuple holding values on the heap, taken apart at once:
                     // the version giving its parts where there is one, else
                     // the tuple's parts taken out of it (each owned)
+                    let chars_alt = args.iter().enumerate().find_map(|(j, v)| self.ir_chars.get(&v.0).filter(|(jj, _)| *jj == j).map(|(_, ascii)| crate::chars::CharsAlt::Branch(j, *ascii)));
                     if let mimic_ir::Ty::Parts(tt) = i.ty {
                         let Ty::Tup(tid) = tt else { return Err("internal compiler error: IR parts of a value not a tuple".into()) };
                         self.want_parts_site = Some(*site);
+                        self.chars_alt = chars_alt;
                         let r = self.call_user(*site, *callee, a);
                         self.want_parts_site = None;
                         let r = r?;
@@ -425,6 +427,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         let r = self.view_call_vals(&k, a)?;
                         self.as_ty(r, ty, "value")?
                     } else {
+                        self.chars_alt = chars_alt;
                         let r = self.call_user(*site, *callee, a)?;
                         self.as_ty(r, ty, "value")?
                     }
@@ -557,7 +560,16 @@ impl<'ctx> Cg<'ctx, '_> {
                     // the lazy lets it reads: fused where it reads them
                     let lazy_mark = self.lazies.len();
                     self.lazies.extend(lazies.iter().cloned());
-                    let out = self.expr(e);
+                    // (`chars(s)` handed to a function reading it as a view:
+                    // the text itself where it is ASCII, see chars.rs)
+                    let chars_j = if self.prelude_call(e, "chars").is_some() { self.ir_chars_use(&f.body, r, i) } else { None };
+                    let out = match chars_j {
+                        Some(j) => self.chars_arg(e).map(|(v, ascii)| {
+                            self.ir_chars.insert(i.dst.0, (j, ascii));
+                            v
+                        }),
+                        None => self.expr(e),
+                    };
                     self.lazies.truncate(lazy_mark);
                     self.scopes.pop();
                     let out = out?;

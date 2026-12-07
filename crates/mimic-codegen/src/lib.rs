@@ -52,6 +52,7 @@ mod dbg;
 mod simd;
 mod narrow;
 mod view;
+mod chars;
 mod hoist;
 pub mod tonet;
 
@@ -423,6 +424,14 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         view_let_ids: HashSet::new(),
         view_lens: HashMap::new(),
         view_pins: HashSet::new(),
+        chars_oks: HashMap::new(),
+        chars_fns: HashMap::new(),
+        chars_queue: Vec::new(),
+        chars_mode: None,
+        chars_slot: None,
+        chars_tab: None,
+        chars_alt: None,
+        ir_chars: HashMap::new(),
         parts_mode: false,
         tail_ctx: false,
         want_parts_site: None,
@@ -954,6 +963,20 @@ struct Cg<'ctx, 'p> {
     view_let_ids: HashSet<usize>,
     view_lens: HashMap<PointerValue<'ctx>, PointerValue<'ctx>>,
     view_pins: HashSet<String>,
+    /// Chars views (chars.rs): which parameters qualify, the versions over
+    /// one, those still to compile, the one being compiled (its
+    /// specialisation and parameter, the parameter's slot, the table of
+    /// one-letter strings) and how the call being compiled goes to one
+    chars_oks: HashMap<(Key, usize), bool>,
+    chars_fns: HashMap<(Key, Kind, usize, bool), FunctionValue<'ctx>>,
+    chars_queue: Vec<(Key, Kind, usize, bool)>,
+    chars_mode: Option<(Key, usize)>,
+    chars_slot: Option<PointerValue<'ctx>>,
+    chars_tab: Option<PointerValue<'ctx>>,
+    chars_alt: Option<chars::CharsAlt<'ctx>>,
+    /// IR values that are `chars(s)` made a view where ASCII: the argument
+    /// of the call they go to, and whether they are
+    ir_chars: HashMap<u32, (usize, IntValue<'ctx>)>,
     parts_mode: bool,
     tail_ctx: bool,
     want_parts_site: Option<usize>,
@@ -2311,7 +2334,8 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_thread_count" => self.ctx.i64_type().fn_type(&[], false),
             "mim_set_in_v" => ptr.fn_type(&[p, i64t, p, p], false),
             "mim_shrink_own" | "mim_take_drop_i" => ptr.fn_type(&[p, i64t, i32t], false),
-            "mim_truthy" | "mim_as_i64" => self.ctx.i64_type().fn_type(&[p], false),
+            "mim_truthy" | "mim_as_i64" | "mim_text_ascii" => self.ctx.i64_type().fn_type(&[p], false),
+            "mim_ascii_table" => ptr.fn_type(&[], false),
             "mim_reduce_i64" => self.ctx.i64_type().fn_type(&[i32t, p], false),
             "mim_word_count" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_count_u8_table" => self.ctx.i64_type().fn_type(&[p, i64t, p], false),
@@ -2324,7 +2348,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_rt_ensure" => void.fn_type(&[], false),
             "mim_closure" => ptr.fn_type(&[p, i64t, p], false),
             "mim_closure_checked" => ptr.fn_type(&[p, p, i64t, p], false),
-            "mim_index_fail" => void.fn_type(&[p, i64t], false),
+            "mim_index_fail" | "mim_text_index_fail" => void.fn_type(&[p, i64t], false),
             "mim_char_of_i64" => ptr.fn_type(&[i64t], false),
             "mim_is_int_raw" | "mim_to_int_raw" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_perm_range" => self.ctx.i64_type().fn_type(&[p, i64t, i64t], false),
@@ -2376,7 +2400,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_check_record" => void.fn_type(&[p, p, p], false),
             "mim_vec_len" => self.ctx.i64_type().fn_type(&[p, i32t], false),
             "mim_route" => self.ctx.i64_type().fn_type(&[p, i64t, p, p, p], false),
-            "mim_std_bytes_from_lists" | "mim_std_sort" => ptr.fn_type(&[p], false),
+            "mim_std_bytes_from_lists" | "mim_std_sort" | "mim_std_chars" => ptr.fn_type(&[p], false),
             "mim_std_bytes_from_each" => ptr.fn_type(&[p, p], false),
             "mim_str" => ptr.fn_type(&[p, i64t], false),
             other => panic!("unknown runtime function {other}"),
@@ -2400,7 +2424,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         // (a failure never returns: it reports and exits, or parks when
         // another thread already reports, so the values stay readable)
-        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_bounds_fail" | "mim_byte_fail" | "mim_panic" | "mim_vec_len") {
+        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_text_index_fail" | "mim_bounds_fail" | "mim_byte_fail" | "mim_panic" | "mim_vec_len") {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nofree"));
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nosync"));
         }
@@ -2524,6 +2548,17 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.define(&k, kind)?;
             } else if let Some(k) = self.view_queue.pop() {
                 self.define_view(&k)?;
+            } else if let Some((k, kind, j, parts)) = self.chars_queue.pop() {
+                let fv = self.chars_fns[&(k.clone(), kind, j, parts)];
+                self.chars_mode = Some((k.clone(), j));
+                self.parts_mode = parts;
+                let r = self.define_with(fv, &k, kind);
+                self.parts_mode = false;
+                self.tail_ctx = false;
+                self.chars_mode = None;
+                self.chars_slot = None;
+                self.chars_tab = None;
+                r?;
             } else if let Some((k, kind)) = self.parts_queue.pop() {
                 let fv = self.parts_fns[&(k.clone(), kind)];
                 self.parts_mode = true;
@@ -2751,7 +2786,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.cur_spec = Some(spec.clone());
         // where it falls back to dynamic types (`mimic why`, editors), once
         // per function (its first specialisation compiled)
-        if matches!(kind, Kind::Plain | Kind::Seq | Kind::Native | Kind::NativeSeq) {
+        if matches!(kind, Kind::Plain | Kind::Seq | Kind::Native | Kind::NativeSeq) && self.chars_mode.is_none() {
             for (span, why) in types::dynamic_origins(self.p, k.0, &spec) {
                 self.note(span, "dynamic", why);
             }
@@ -2795,6 +2830,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.elem_slots.insert(slot, r);
             }
             self.scopes[0].push(Local { name: prm.name.clone(), slot, ty: t, owned: c, mutable: false, moves: m, range: None });
+            if self.chars_mode.as_ref().is_some_and(|(_, j)| *j == i) {
+                self.chars_slot = Some(slot);
+            }
+        }
+        if self.chars_mode.is_some() {
+            let tab = self.call_rt("mim_ascii_table", &[])?.ok_or("internal compiler error: letter table")?;
+            self.chars_tab = Some(tab.into_pointer_value());
         }
         if self.opt_level >= 2 {
             for (i, t) in spec.params.iter().enumerate() {
@@ -2923,7 +2965,7 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         // through the Mimic IR, when it covers the function (MIMIC_IR, ir.rs)
         let (use_ir, print_ir) = ir::wanted();
-        let use_ir = use_ir && cache_slot.is_none();
+        let use_ir = use_ir && cache_slot.is_none() && self.chars_mode.is_none();
         // (MIMIC_IR_ONLY=text: only functions whose path holds it, to find
         // which function an IR difference comes from)
         let only = std::env::var("MIMIC_IR_ONLY").ok();
@@ -6384,6 +6426,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// from the call at `site` (its syntax node: the callee's
     /// specialisation and the version to run are keyed by it).
     pub(crate) fn call_user(&mut self, site: usize, fid: FnId, vals: Vec<V<'ctx>>) -> R<V<'ctx>> {
+        let chars_alt = self.chars_alt.take();
         let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&site).cloned()) else {
             // the call's argument types never became known (it cannot be reached)
             let m = self.cstring("internal error: unreachable call")?;
@@ -6525,7 +6568,36 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.b.build_store(slot, self.ptr.const_null()).s()?;
             }
         }
-        let r = self.b.build_call(f, &argv, "").s()?.try_as_basic_value().basic().unwrap();
+        let r = match chars_alt {
+            None => self.b.build_call(f, &argv, "").s()?.try_as_basic_value().basic().unwrap(),
+            // (a function reading the view so too: its version over it)
+            Some(chars::CharsAlt::View(j)) => {
+                if fork_depth.is_some() {
+                    return Err("internal compiler error: a chars view call of the wrong kind".into());
+                }
+                let fv = self.request_chars(&k, kind, j, parts)?;
+                self.b.build_call(fv, &argv, "").s()?.try_as_basic_value().basic().unwrap()
+            }
+            Some(chars::CharsAlt::Branch(j, ascii)) => {
+                if fork_depth.is_some() {
+                    return Err("internal compiler error: a chars view call of the wrong kind".into());
+                }
+                let fv = self.request_chars(&k, kind, j, parts)?;
+                let fun = self.cur_fn.unwrap();
+                let (vb, lb, done) = (self.ctx.append_basic_block(fun, "call_view"), self.ctx.append_basic_block(fun, "call_list"), self.ctx.append_basic_block(fun, "called"));
+                self.b.build_conditional_branch(ascii, vb, lb).s()?;
+                self.b.position_at_end(vb);
+                let rv = self.b.build_call(fv, &argv, "").s()?.try_as_basic_value().basic().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(lb);
+                let rl = self.b.build_call(f, &argv, "").s()?.try_as_basic_value().basic().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(done);
+                let ph = self.b.build_phi(rv.get_type(), "").s()?;
+                ph.add_incoming(&[(&rv, vb), (&rl, lb)]);
+                ph.as_basic_value()
+            }
+        };
         if parts {
             self.parts_result = Some(r.into_struct_value());
         }
@@ -7526,6 +7598,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.drop_tmp(l)?;
                 return self.as_ty(r, ty, "take/drop");
             }
+            // `≢ cs` of a chars view (chars.rs): its text's length
+            ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 && self.chars_view(&args[0]) => {
+                let n = self.chars_len()?;
+                return self.as_ty(V::I(n), ty, "length");
+            }
             // `≢ words(s)`: the words counted, none made
             ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 && self.prelude_call(&args[0], "words").is_some() => {
                 let s = self.prelude_call(&args[0], "words").unwrap();
@@ -8065,9 +8142,20 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.drop_tmp(b)?;
                     return self.as_ty(r, ty, "result of `bytes::from`");
                 }
+                // (`f(chars(s), …)`: the text itself, when f reads it as a
+                // view; a view version handing its view on to itself)
+                let chars_at = self.chars_site(e, fid, args);
+                let passed = if chars_at.is_none() { self.chars_passed(args) } else { None };
+                let mut chars_alt = passed.map(chars::CharsAlt::View);
                 let mut vals = Vec::new();
-                for a in args {
-                    vals.push(self.expr(a)?);
+                for (i, a) in args.iter().enumerate() {
+                    if chars_at == Some(i) {
+                        let (v, ascii) = self.chars_arg(a)?;
+                        chars_alt = Some(chars::CharsAlt::Branch(i, ascii));
+                        vals.push(v);
+                    } else {
+                        vals.push(self.expr(a)?);
+                    }
                 }
                 // math:: on numbers: an LLVM intrinsic or a libm call, no boxing
                 if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
@@ -8286,7 +8374,13 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                 }
                 self.after_args = after;
+                self.chars_alt = chars_alt;
                 self.call_user(id(e), fid, vals)
+            }
+            // `cs[i]` of a chars view (chars.rs): the letter of its byte i
+            ExprKind::Index { base, index } if self.chars_view(base) && self.ty_of(index) == Ty::I64 => {
+                let r = self.chars_at(index)?;
+                self.as_ty(r, ty, "element")
             }
             // an element of a list in registers
             ExprKind::Index { base, index } if fixed(self.ty_of(base)).is_some() && self.ty_of(index) == Ty::I64 && ty.is_unboxed() => {
@@ -8501,6 +8595,25 @@ impl<'ctx> Cg<'ctx, '_> {
             {
                 if let Some(r) = self.text_cmp_char(*op, lhs, rhs)? {
                     return Ok(V::B(r));
+                }
+                // two letters of a chars view (chars.rs): their bytes
+                if let (ExprKind::Index { base: lb, index: li }, ExprKind::Index { base: rb, index: ri }) = (&lhs.kind, &rhs.kind)
+                    && self.chars_view(lb)
+                    && self.chars_view(rb)
+                    && self.ty_of(li) == Ty::I64
+                    && self.ty_of(ri) == Ty::I64
+                {
+                    let a = self.chars_byte(li)?;
+                    let b = self.chars_byte(ri)?;
+                    let pred = match op {
+                        BinOp::Eq => IntPredicate::EQ,
+                        BinOp::Ne => IntPredicate::NE,
+                        BinOp::Lt => IntPredicate::ULT,
+                        BinOp::Le => IntPredicate::ULE,
+                        BinOp::Gt => IntPredicate::UGT,
+                        _ => IntPredicate::UGE,
+                    };
+                    return Ok(V::B(self.b.build_int_compare(pred, a, b, "").s()?));
                 }
                 let a = self.expr(lhs)?;
                 let b = self.expr(rhs)?;
@@ -9559,6 +9672,14 @@ impl<'ctx> Cg<'ctx, '_> {
             _ => IntPredicate::SGE,
         };
         let (i64t, i8t) = (self.ctx.i64_type(), self.ctx.i8_type());
+        // (a letter of a chars view: its byte, compared as it is)
+        if let ExprKind::Index { base, index } = &other.kind
+            && self.chars_view(base)
+            && self.ty_of(index) == Ty::I64
+        {
+            let b = self.chars_byte(index)?;
+            return Ok(Some(self.b.build_int_compare(pred, b, i64t.const_int(c as u64, false), "").s()?));
+        }
         let fun = self.cur_fn.ok_or("internal compiler error: text comparison outside a function")?;
         let a = self.expr(other)?;
         let pa = self.basic(a).into_pointer_value();
