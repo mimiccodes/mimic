@@ -72,6 +72,11 @@ jobs:
       - name: Build
         run: cargo build --release
 
+      # each changelog fragment (changes/) names its section and has an entry
+      - name: Changelog fragments
+        if: runner.os == 'Linux'
+        run: python3 tools/changelog.py --check
+
       # lints: a new clippy warning fails CI (clippy.toml has the settings)
       - name: Clippy
         if: runner.os == 'Linux'

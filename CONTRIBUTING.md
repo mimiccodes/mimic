@@ -29,7 +29,7 @@ Work happens on `dev`; `main` holds releases only, and CI changes between releas
 Every change:
 
 * **Tests.** A new feature or fix comes with a golden program in `tests/fixtures/run` (`name.mim` and the expected output in `name.out`), or an expected failure in `tests/fixtures/fail`.
-* **Docs in the same change.** Anything a user can see goes under **Unreleased** in [CHANGELOG.md](CHANGELOG.md), and into the tutorial (`docs/tutorial`) and the reference (`docs/*.md`) where it belongs. The examples in the tutorial are run by the tests, so they stay true.
+* **Docs in the same change.** Anything a user can see gets a changelog fragment, a file of its own in [changes/](changes/README.md) that is gathered into **Unreleased** in [CHANGELOG.md](CHANGELOG.md) before each release, and into the tutorial (`docs/tutorial`) and the reference (`docs/*.md`) where it belongs. The examples in the tutorial are run by the tests, so they stay true.
 * **Speed.** Changes to code generation or the runtime run the benchmarks (`python3 bench/run.py`, see [BENCHMARK.md](BENCHMARK.md)). Numbers in the docs are measured, never estimated.
 * **New library features** go in a module (`fs::`, `http::`, …), not in the global namespace.
 * **Parallel by default.** Mimic has no annotations for parallelism; the compiler decides. A change that needs one is a design question: open an issue first.
