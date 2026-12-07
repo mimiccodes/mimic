@@ -2326,7 +2326,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_index_fail" => void.fn_type(&[p, i64t], false),
             "mim_char_of_i64" => ptr.fn_type(&[i64t], false),
             "mim_is_int_raw" | "mim_to_int_raw" => self.ctx.i64_type().fn_type(&[p], false),
-            "mim_perm_range" => self.ctx.i64_type().fn_type(&[p, i64t.into(), i64t.into()], false),
+            "mim_perm_range" => self.ctx.i64_type().fn_type(&[p, i64t, i64t], false),
             "mim_byte_fail" => void.fn_type(&[i64t, i64t], false),
             "mim_bounds_fail" => void.fn_type(&[i64t, i64t], false),
             "mim_sized_len" => void.fn_type(&[self.ptr.into(), i64t, self.ptr.into()], false),
