@@ -53,17 +53,18 @@ pub module text {
     // the code points of a string
     fn codes(s: str) -> [i64] { chars(s) ¨ char_code }
 
-    // Levenshtein: the row above, and the row being made
+    // Levenshtein: the row above, and the row being made (with its last
+    // value at hand, not read back from the list it was just pushed to)
     type Grid = { i: i64, prev: [i64] }
-    type Row = { j: i64, cur: [i64] }
+    type Row = { j: i64, cur: [i64], last: i64 }
     fn lev_cell(r: Row, prev: [i64], c: i64, y: [i64]) -> Row {
         let j = r.j
-        let v = (prev[j] + 1) ⌊ (r.cur[j - 1] + 1) ⌊ (prev[j - 1] + (if c == y[j - 1] { 0 } else { 1 }))
-        { r with j: j + 1, cur: push(r.cur, v) }
+        let v = (prev[j] + 1) ⌊ (r.last + 1) ⌊ (prev[j - 1] + (if c == y[j - 1] { 0 } else { 1 }))
+        { r with j: j + 1, cur: push(r.cur, v), last: v }
     }
     fn lev_row(g: Grid, x: [i64], y: [i64]) -> Grid {
         let (c, prev) = (x[g.i], g.prev)
-        let r = Row { j: 1, cur: ⍳ 1 ¨ (_ => g.i + 1) } ▷ evolve(≢ y, r => lev_cell(r, prev, c, y))
+        let r = Row { j: 1, cur: ⍳ 1 ¨ (_ => g.i + 1), last: g.i + 1 } ▷ evolve(≢ y, r => lev_cell(r, prev, c, y))
         { g with i: g.i + 1, prev: r.cur }
     }
 
