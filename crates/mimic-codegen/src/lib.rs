@@ -2309,7 +2309,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_std_io_flush" => ptr.fn_type(&[], false),
             "mim_thread_count" => self.ctx.i64_type().fn_type(&[], false),
             "mim_set_in_v" => ptr.fn_type(&[p, i64t, p, p], false),
-            "mim_shrink_own" => ptr.fn_type(&[p, i64t, i32t], false),
+            "mim_shrink_own" | "mim_take_drop_i" => ptr.fn_type(&[p, i64t, i32t], false),
             "mim_truthy" | "mim_as_i64" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_reduce_i64" => self.ctx.i64_type().fn_type(&[i32t, p], false),
             "mim_word_count" => self.ctx.i64_type().fn_type(&[p], false),
@@ -7270,6 +7270,21 @@ impl<'ctx> Cg<'ctx, '_> {
                 let k = self.to_i64(k)?;
                 let drop = self.i32c((*p == Prim::Drop) as i32);
                 let r = self.call_rt_ptr("mim_shrink_own", &[self.basic(l).into(), k.into(), drop])?;
+                return self.as_ty(r, ty, "take/drop");
+            }
+            // `xs ↑ k` / `xs ↓ k` of a list not made element by element
+            // here (a list lent, `xs ↑ mid`): the runtime's, its count an
+            // integer, not boxed first
+            ExprKind::Prim { prim: p @ (Prim::Take | Prim::Drop), args }
+                if args.len() == 2 && matches!(self.ty_of(&args[0]), Ty::Arr(..)) && self.ty_of(&args[1]) == Ty::I64 && !self.fusible_root(e) =>
+            {
+                let l = self.expr(&args[0])?;
+                let l = self.boxed(l)?;
+                let k = self.expr(&args[1])?;
+                let k = self.to_i64(k)?;
+                let drop = self.i32c((*p == Prim::Drop) as i32);
+                let r = self.call_rt_ptr("mim_take_drop_i", &[self.basic(l).into(), k.into(), drop])?;
+                self.drop_tmp(l)?;
                 return self.as_ty(r, ty, "take/drop");
             }
             // `≢ words(s)`: the words counted, none made

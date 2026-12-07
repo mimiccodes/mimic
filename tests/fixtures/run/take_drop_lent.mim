@@ -1,0 +1,46 @@
+module main
+
+// `xs ↑ k` and `xs ↓ k` of a list lent to the function (not its last
+// use), the count worked out when running: positive, negative, zero and
+// past the end, on lists of numbers, floats, text, records and truth
+// values, and a merge sort made of them
+
+type P = { x: i64, y: i64 }
+
+fn halves(xs: [i64], k: i64) -> str {
+    "{xs ↑ k} {xs ↓ k} {≢ xs}"
+}
+
+fn merge(a: [i64], b: [i64], i: i64, j: i64, out: [i64]) -> [i64] {
+    if i == ≢ a { concat(out, b ↓ j) }
+    else if j == ≢ b { concat(out, a ↓ i) }
+    else if a[i] <= b[j] { merge(a, b, i + 1, j, push(out, a[i])) }
+    else { merge(a, b, i, j + 1, push(out, b[j])) }
+}
+
+fn msort(xs: [i64]) -> [i64] {
+    let n = ≢ xs
+    if n <= 1 { xs } else {
+        let mid = n div 2
+        merge(msort(xs ↑ mid), msort(xs ↓ mid), 0, 0, [])
+    }
+}
+
+fn pick(fs: [f64], ws: [str], ps: [P], bs: [bool], k: i64) -> str {
+    "{fs ↑ k} {fs ↓ k} {ws ↑ k} {ws ↓ k} {≢ (ps ↑ k)} {bs ↓ k}"
+}
+
+fn main() {
+    let xs = [5 3 9 1 7]
+    print(halves(xs, 2))
+    print(halves(xs, -2))
+    print(halves(xs, 0))
+    print(halves(xs, 9))
+    print(halves(xs, -9))
+    print(halves(⍬[i64], 3))
+    print(msort([38 27 43 3 9 82 10 3]))
+    print(msort(⍳ 1000 ¨ (i => (i * 7919) % 1009)) ▷ +/)
+    let ps = [P { x: 1, y: 2 } P { x: 3, y: 4 } P { x: 5, y: 6 }]
+    print(pick([1.5 2.5 3.5], ["a" "b" "c"], ps, [true false true], 1))
+    print(pick([1.5 2.5 3.5], ["a" "b" "c"], ps, [true false true], -1))
+}
