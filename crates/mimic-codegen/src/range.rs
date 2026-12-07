@@ -128,6 +128,20 @@ impl<'ctx> Cg<'ctx, '_> {
         let i64t = self.ctx.i64_type();
         let yes = self.ctx.bool_type().const_int(1, false);
         let k = |v: i64| i64t.const_int(v as u64, true);
+        // a capture: its value itself, the same at every step, before any
+        // range known when compiling (`lo = max(0, k - (m - 1))` is only
+        // 0 … i64::MAX when compiling; taken as 0, `b[k - i]` over
+        // `lo ‥ hi` was checked by k, not k - lo, and failed for half the
+        // ks of `polynomial`, which then took the slow loop)
+        if let ExprKind::Path(p) = &e.kind
+            && p.len() == 1
+            && let Some(l) = self.lookup(&p[0]).filter(|l| !l.mutable && l.ty == crate::Ty::I64)
+            && self.rt_caps.contains(&l.slot)
+            && self.iota_param.as_ref().is_none_or(|(slot, _, _)| *slot != l.slot)
+        {
+            let v = self.b.build_load(i64t, l.slot, "").s()?.into_int_value();
+            return Ok(Some(Rt { lo: v, hi: v, ok: yes }));
+        }
         if let Some((lo, hi)) = self.range_of(e) {
             return Ok(Some(Rt { lo: k(lo), hi: k(hi), ok: yes }));
         }

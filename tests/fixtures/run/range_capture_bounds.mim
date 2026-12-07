@@ -1,0 +1,34 @@
+module main
+
+// a map over lo ‥ hi whose index reads two lists, lo and hi captured
+// values with ranges only partly known when compiling: polynomial
+// products of different lengths, windows at both ends, and a range
+// where a read would fall outside a list unless lo is used
+
+fn multiply(a: [i64], b: [i64]) -> [i64] {
+    let n = ≢ a
+    let m = ≢ b
+    ⍳ (n + m - 1) ¨ (k => {
+        let lo = max(0, k - (m - 1))
+        let hi = min(k, n - 1)
+        lo ‥ (hi + 1) ¨ (i => a[i] * b[k - i]) ▷ +/
+    })
+}
+
+// sums of the w values ending at each place (fewer at the start)
+fn trailing(xs: [i64], w: i64) -> [i64] {
+    ⍳ (≢ xs) ¨ (k => {
+        let lo = max(0, k - w + 1)
+        lo ‥ (k + 1) ¨ (i => xs[i] * xs[k - i + lo]) ▷ +/
+    })
+}
+
+fn main() {
+    print(multiply([1 2 3], [4 5]))
+    print(multiply([1], [7 8 9 10]))
+    print(multiply([3 -1 4 1 5 9 2 6], [2 7 1 8 2 8]))
+    print(multiply(⍳ 40 ¨ (i => i % 7 - 3), ⍳ 25 ¨ (i => i % 5 + 1)) ▷ +/)
+    print(multiply(⍳ 301 ¨ (i => i % 201 - 100), ⍳ 301 ¨ (i => (i * 7) % 201 - 100)) ¨ (c => c % 1000) ▷ +/)
+    print(trailing([5 1 4 2 3 9 8], 3))
+    print(trailing(⍳ 100 ¨ (i => i % 11), 10) ▷ +/)
+}
