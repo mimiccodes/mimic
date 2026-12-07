@@ -1,0 +1,26 @@
+: true 
+(): true 
+([]): true 
+(]: false 
+((: false 
+x(y)z: false xyz
+([é]): false 
+(é: false 
+[[()]](): true 
+-ellorldabc
+4
+3
+["a" "b"]
+2
+422
+422
+0
+["x" "y" "z"]
+3
+["x" "é" "z"]
+3
+aceg
+acég
+105
+103
+true
