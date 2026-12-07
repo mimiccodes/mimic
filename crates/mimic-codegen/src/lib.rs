@@ -2327,6 +2327,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_index_fail" => void.fn_type(&[p, i64t], false),
             "mim_char_of_i64" => ptr.fn_type(&[i64t], false),
             "mim_is_int_raw" | "mim_to_int_raw" => self.ctx.i64_type().fn_type(&[p], false),
+            "mim_perm_range" => self.ctx.i64_type().fn_type(&[p, i64t, i64t], false),
             "mim_byte_fail" => void.fn_type(&[i64t, i64t], false),
             "mim_bounds_fail" => void.fn_type(&[i64t, i64t], false),
             "mim_sized_len" => void.fn_type(&[self.ptr.into(), i64t, self.ptr.into()], false),
@@ -7042,6 +7043,77 @@ impl<'ctx> Cg<'ctx, '_> {
     /// `sort(e)` where e is a fusible list of numbers of a small length the
     /// program states (`⍳ 9 ¨ f`, up to 64): (e, element type, length).
     /// `sort(xs)` of numbers: `xs`.
+    /// `sort(xs) == ⍳ n + c` (either side, `+ c` either side of `⍳ n` or
+    /// none), `xs` a list of integers, `n` known not negative: inside
+    /// `all(…)`, whether xs holds c … c + n - 1 once each (that is what its
+    /// sorted copy equalling the range means), checked in one pass with
+    /// no sort (sudokucheck's groups). Lengths that differ stop the program
+    /// as the comparison would. Anything else: `None`.
+    fn perm_range_all(&mut self, e: &Expr) -> R<Option<V<'ctx>>> {
+        let ExprKind::Binary { op: BinOp::Eq, lhs, rhs } = &e.kind else { return Ok(None) };
+        let int_list = |cg: &Self, x: &Expr| -> Option<Expr> {
+            let a = cg.sort_call_arg(x)?;
+            (fuse::num_el(cg.ty_of(a)) == Some(El::I64)).then(|| a.clone())
+        };
+        // `⍳ n`, `⍳ n + c`, `c + ⍳ n`: (n, c)
+        let range = |cg: &Self, x: &Expr| -> Option<(Expr, Option<Expr>)> {
+            let iota = |y: &Expr| match &y.kind {
+                ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1 && cg.ty_of(&ia[0]) == Ty::I64 && cg.range_of(&ia[0]).is_some_and(|(lo, _)| lo >= 0) => Some(ia[0].clone()),
+                _ => None,
+            };
+            if let Some(n) = iota(x) {
+                return Some((n, None));
+            }
+            let ExprKind::Binary { op: BinOp::Add, lhs: a, rhs: b } = &x.kind else { return None };
+            if let Some(n) = iota(a)
+                && cg.ty_of(b) == Ty::I64
+            {
+                return Some((n, Some(b.as_ref().clone())));
+            }
+            if let Some(n) = iota(b)
+                && cg.ty_of(a) == Ty::I64
+            {
+                return Some((n, Some(a.as_ref().clone())));
+            }
+            None
+        };
+        let (xs_e, (n_e, c_e), xs_first) = match (int_list(self, lhs), range(self, rhs), int_list(self, rhs), range(self, lhs)) {
+            (Some(x), Some(r), _, _) => (x, r, true),
+            (_, _, Some(x), Some(r)) => (x, r, false),
+            _ => return Ok(None),
+        };
+        let i64t = self.ctx.i64_type();
+        // (in the order written)
+        let eval_range = |cg: &mut Self| -> R<(IntValue<'ctx>, IntValue<'ctx>)> {
+            let n = cg.expr(&n_e)?;
+            let n = cg.as_ty(n, Ty::I64, "length")?;
+            let c = match &c_e {
+                Some(c) => {
+                    let v = cg.expr(c)?;
+                    cg.as_ty(v, Ty::I64, "number")?
+                }
+                None => V::I(i64t.const_zero()),
+            };
+            Ok((cg.basic(n).into_int_value(), cg.basic(c).into_int_value()))
+        };
+        let (xs, (n, c)) = if xs_first {
+            let xs = self.expr(&xs_e)?;
+            let xs = self.boxed(xs)?;
+            (xs, eval_range(self)?)
+        } else {
+            let r = eval_range(self)?;
+            let xs = self.expr(&xs_e)?;
+            (self.boxed(xs)?, r)
+        };
+        let p = self.basic(xs).into_pointer_value();
+        let len = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?.into_int_value();
+        let ne = self.b.build_int_compare(IntPredicate::NE, len, n, "").s()?;
+        self.panic_if(ne, "length mismatch between arrays in an elementwise operation")?;
+        let r = self.call_rt("mim_perm_range", &[p.into(), n.into(), c.into()])?.unwrap().into_int_value();
+        self.drop_tmp(xs)?;
+        Ok(Some(V::B(self.b.build_int_compare(IntPredicate::NE, r, i64t.const_zero(), "").s()?)))
+    }
+
     pub(crate) fn sort_call_arg<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
         let ExprKind::Call { callee, args } = &e.kind else { return None };
         let ExprKind::Path(path) = &callee.kind else { return None };
@@ -7746,6 +7818,17 @@ impl<'ctx> Cg<'ctx, '_> {
                     && let Some(v) = self.chars_map_join(&args[0], &args[1])?
                 {
                     return self.as_ty(v, ty, "result of `join`");
+                }
+                // all(sort(xs) == ⍳ n + c): whether xs holds c … c + n - 1
+                // once each, without sorting it
+                if let FnKind::User(_) = &self.p.fns[fid].kind
+                    && self.p.fns[fid].name == "all"
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && self.p.mods[self.p.fns[fid].module].package == "std"
+                    && args.len() == 1
+                    && let Some(v) = self.perm_range_all(&args[0])?
+                {
+                    return self.as_ty(v, ty, "result of `all`");
                 }
                 // all(e), any(e) over truth values worked out element by
                 // element: counted as they are computed, no list of them
