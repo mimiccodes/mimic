@@ -46,3 +46,13 @@ overflow-checks = false
 incremental = false
 # no symbol tables in the binary (much smaller)
 strip = "symbols"
+
+# a quick build of the compiler for trying changes locally (`cargo build
+# --profile quick -p mimic-cli`, then target/quick/mimic): the programs it
+# compiles are the same; only the compiler itself runs a little slower.
+# Measurements that count come from CI's release builds.
+[profile.quick]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = true
