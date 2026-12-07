@@ -1,0 +1,14 @@
+[] true true false false false true | false false true true false true
+[a] true true false false false true | false false true true false true
+[l] true true false false false true | false false true true false true
+[m] false true false true true false | false true false true true false
+[ma] false false true true false true | true true false false false true
+[mz] false false true true false true | true true false false false true
+[n] false false true true false true | true true false false false true
+[z] false false true true false true | true true false false false true
+[é] false false true true false true | true true false false false true
+[~] false false true true false true | true true false false false true
+[M] true true false false false true | false false true true false true
+7
+true
+true

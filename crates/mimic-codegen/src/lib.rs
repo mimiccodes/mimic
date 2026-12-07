@@ -8234,6 +8234,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     && self.ty_of(lhs) == Ty::Arr(El::Char, 0)
                     && self.ty_of(rhs) == Ty::Arr(El::Char, 0) =>
             {
+                if let Some(r) = self.text_cmp_char(*op, lhs, rhs)? {
+                    return Ok(V::B(r));
+                }
                 let a = self.expr(lhs)?;
                 let b = self.expr(rhs)?;
                 if matches!(op, BinOp::Eq | BinOp::Ne) {
@@ -9229,6 +9232,70 @@ impl<'ctx> Cg<'ctx, '_> {
     /// length or a first byte that differ, decide at once (a text always
     /// ends in a 0 byte, so the first byte of an empty one can be read);
     /// one byte long and the same: equal; longer ones the runtime compares.
+    /// Text compared with a one-letter literal (`c >= "0"`, `c == " "`):
+    /// its length and first byte read in place, no literal made and no
+    /// call (each character of a tokenizer checked this way). Anything
+    /// else: `None`, the usual way.
+    fn text_cmp_char(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> R<Option<IntValue<'ctx>>> {
+        let one_byte = |e: &Expr| match &e.kind {
+            ExprKind::Str(s) if s.len() == 1 => Some(s.as_bytes()[0]),
+            _ => None,
+        };
+        // (the literal on the left: the order turned around)
+        let (other, c, op) = match (one_byte(lhs), one_byte(rhs)) {
+            (_, Some(c)) => (lhs, c, op),
+            (Some(c), None) => (
+                rhs,
+                c,
+                match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::Ge => BinOp::Le,
+                    o => o,
+                },
+            ),
+            _ => return Ok(None),
+        };
+        let pred = match op {
+            BinOp::Eq => IntPredicate::EQ,
+            BinOp::Ne => IntPredicate::NE,
+            BinOp::Lt => IntPredicate::SLT,
+            BinOp::Le => IntPredicate::SLE,
+            BinOp::Gt => IntPredicate::SGT,
+            _ => IntPredicate::SGE,
+        };
+        let (i64t, i8t) = (self.ctx.i64_type(), self.ctx.i8_type());
+        let fun = self.cur_fn.ok_or("internal compiler error: text comparison outside a function")?;
+        let a = self.expr(other)?;
+        let pa = self.basic(a).into_pointer_value();
+        // -1, 0 or 1: the text against the letter
+        let start = self.b.get_insert_block().unwrap();
+        let byte_bb = self.ctx.append_basic_block(fun, "text_ch_byte");
+        let done_bb = self.ctx.append_basic_block(fun, "text_ch_done");
+        let len = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), pa, 3, "").s()?, "").s()?.into_int_value();
+        let empty = self.b.build_int_compare(IntPredicate::EQ, len, i64t.const_zero(), "").s()?;
+        self.b.build_conditional_branch(empty, done_bb, byte_bb).s()?;
+        self.b.position_at_end(byte_bb);
+        let one = self.ctx.i32_type().const_int(1, false);
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), pa, &[one], "").s()? };
+        let b0 = self.b.build_load(i8t, data, "").s()?.into_int_value();
+        let ch = i8t.const_int(c as u64, false);
+        let lt = self.b.build_int_compare(IntPredicate::ULT, b0, ch, "").s()?;
+        let gt = self.b.build_int_compare(IntPredicate::UGT, b0, ch, "").s()?;
+        let longer = self.b.build_int_compare(IntPredicate::SGT, len, i64t.const_int(1, false), "").s()?;
+        let after = self.b.build_or(gt, longer, "").s()?;
+        let pos = self.b.build_select(after, i64t.const_int(1, false), i64t.const_zero(), "").s()?.into_int_value();
+        let byte_r = self.b.build_select(lt, i64t.const_all_ones(), pos, "").s()?.into_int_value();
+        self.b.build_unconditional_branch(done_bb).s()?;
+        self.b.position_at_end(done_bb);
+        let ph = self.b.build_phi(i64t, "text_ch").s()?;
+        ph.add_incoming(&[(&i64t.const_all_ones(), start), (&byte_r, byte_bb)]);
+        let r = self.b.build_int_compare(pred, ph.as_basic_value().into_int_value(), i64t.const_zero(), "").s()?;
+        self.drop_tmp(a)?;
+        Ok(Some(r))
+    }
+
     fn text_eq_inline(&mut self, pa: PointerValue<'ctx>, pb: PointerValue<'ctx>) -> R<IntValue<'ctx>> {
         let (i64t, i8t) = (self.ctx.i64_type(), self.ctx.i8_type());
         let bool_t = self.ctx.bool_type();
