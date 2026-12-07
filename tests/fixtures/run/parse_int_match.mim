@@ -1,0 +1,34 @@
+module main
+
+// `match parse_int(s) { Some(v) => …, None => … }` in its shapes: either
+// order, `_` for either arm, the number unused, an arm that returns, an
+// explicit base 10, another base (the usual way), and texts that are not
+// numbers
+
+fn a(s: str) -> i64 { match parse_int(s) { Some(v) => v * 2, None => -1 } }
+fn b(s: str) -> i64 { match parse_int(s) { None => 0, Some(v) => v + 1 } }
+fn c(s: str) -> str { match parse_int(s) { Some(_) => "number", _ => "text" } }
+fn d(s: str) -> i64 { match parse_int(s, 10) { Some(v) => v, None => 7 } }
+fn e(s: str) -> i64 { match parse_int(s, 16) { Some(v) => v, None => -16 } }
+fn first_bad(xs: [str], i: i64) -> i64 {
+    if i == ≢ xs { return -1 }
+    match parse_int(xs[i]) {
+        Some(_) => first_bad(xs, i + 1),
+        None => { return i },
+    }
+}
+fn total(fields: [str]) -> i64 {
+    fields ¨ (f => match parse_int(f) { Some(v) => v, None => 0 }) ▷ +/
+}
+
+fn main() {
+    let ts = ["42" "-7" "0" "" "12x" " 3" "+5" "9223372036854775807" "007" "-" "1e3"]
+    print(ts ¨ a)
+    print(ts ¨ b)
+    print(ts ¨ c ▷ join(" "))
+    print(ts ¨ d)
+    print(["ff" "10" "zz"] ¨ e)
+    print(first_bad(["1" "2" "x" "4"], 0))
+    print(first_bad(["1" "2"], 0))
+    print(total(split("10,20,,abc,30", ",")))
+}
