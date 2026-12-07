@@ -607,6 +607,7 @@ enum V<'ctx> {
     R(inkwell::values::StructValue<'ctx>, Ty),
 }
 
+#[derive(Clone)]
 struct Local<'ctx> {
     name: String,
     slot: PointerValue<'ctx>,
@@ -5828,6 +5829,83 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// A new local `n` holding (a retained copy of) `val`; its type was recorded under `key`.
+    /// An arm `Ctor(a, b, …) => Ctor(…)` on a node of our own (owned.rs
+    /// reuse_match): when nothing else holds it, its named fields move out
+    /// into the arm's names (each slot left null), the new fields are
+    /// written into the node itself, and that is the arm's value (sent to
+    /// `merge`); else the code after this, the usual way, runs.
+    #[allow(clippy::too_many_arguments)]
+    fn reuse_node(&mut self, arm: &Arm, node: PointerValue<'ctx>, sslot: PointerValue<'ctx>, t: TypeId, vi: usize, merge: inkwell::basic_block::BasicBlock<'ctx>, incoming: &mut Vec<(BasicValueEnum<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)>) -> R<()> {
+        let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let f = self.cur_fn.unwrap();
+        let rc = self.b.build_load(i64t, node, "rc").s()?;
+        inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+        let once = self.b.build_int_compare(IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+        let reuse = self.ctx.append_basic_block(f, "reuse_node");
+        let usual = self.ctx.append_basic_block(f, "usual_node");
+        self.b.build_conditional_branch(once, reuse, usual).s()?;
+        self.b.position_at_end(reuse);
+        let saved_scope = self.scopes.last().cloned().unwrap_or_default();
+        let saved_moves = self.move_at.clone();
+        let vt = self.val_ty();
+        let fields = unsafe { self.b.build_in_bounds_gep(vt, node, &[i32t.const_int(1, false)], "fields").s()? };
+        let field = |cg: &Self, i: usize| unsafe { cg.b.build_in_bounds_gep(cg.ptr, fields, &[i64t.const_int(i as u64, false)], "").s() };
+        let Pattern::Variant { args: pats, .. } = &arm.pat else { unreachable!() };
+        for (i, a) in pats.iter().enumerate() {
+            let Pattern::Bind(n, _) = a else { continue };
+            if self.raw_field(t, Some(vi), i).is_some() {
+                continue;
+            }
+            // (only a name holding the field's handle itself: a generic
+            // field read as a number, `v` of a `Tree[i64]`, holds a copy,
+            // and the field keeps its own)
+            let Some(lt) = self.scopes.last().unwrap().iter().rev().find(|l| l.name == *n).map(|l| l.ty) else { continue };
+            if !self.repr(lt).is_pointer_type() || self.flat(lt).is_some() {
+                continue;
+            }
+            // the field now the name's own
+            let fp = field(self, i)?;
+            self.b.build_store(fp, self.ptr.const_null()).s()?;
+            if let Some(l) = self.scopes.last_mut().unwrap().iter_mut().rev().find(|l| l.name == *n) {
+                l.owned = true;
+                l.moves = true;
+            }
+            if let Some(site) = owned::move_site(n, &[&arm.body]) {
+                self.move_at.insert(site);
+            }
+        }
+        let ExprKind::Call { args: made, .. } = &arm.body.kind else { unreachable!() };
+        let ftys = self.field_tys(t, vi);
+        let mut vals = Vec::new();
+        for (i, e) in made.iter().enumerate() {
+            let v = self.expr(e)?;
+            let v = if self.raw_field(t, Some(vi), i).is_some() { v } else { self.as_ty(v, ftys.get(i).copied().unwrap_or(Ty::Dyn), "field")? };
+            vals.push(v);
+        }
+        for (i, v) in vals.into_iter().enumerate() {
+            let fp = field(self, i)?;
+            if let Some(el) = self.raw_field(t, Some(vi), i) {
+                self.store_raw(fp, v, el)?;
+                continue;
+            }
+            let b = self.boxed(v)?;
+            let b = self.own(b)?;
+            let old = self.b.build_load(self.ptr, fp, "old").s()?.into_pointer_value();
+            self.b.build_store(fp, self.basic(b)).s()?;
+            self.release(old)?;
+        }
+        // the node is the arm's value now, not the match's to release
+        self.b.build_store(sslot, self.ptr.const_null()).s()?;
+        let scope = self.scopes.pop().unwrap();
+        self.release_scope(&scope)?;
+        incoming.push((node.into(), self.b.get_insert_block().unwrap()));
+        self.b.build_unconditional_branch(merge).s()?;
+        self.move_at = saved_moves;
+        self.scopes.push(saved_scope);
+        self.b.position_at_end(usual);
+        Ok(())
+    }
+
     fn bind_local(&mut self, n: &str, key: usize, val: V<'ctx>) -> R<()> {
         let t = self.cur_spec.as_ref().and_then(|s| s.binds.get(&key).copied()).unwrap_or(Ty::Dyn);
         // part of a scrutinee that outlives the arm: borrowed, like a parameter
@@ -9037,11 +9115,19 @@ impl<'ctx> Cg<'ctx, '_> {
                 let f = self.cur_fn.unwrap();
                 // keep an owned scrutinee in a scope so early `return`s release it
                 self.scopes.push(Vec::new());
+                let mut scrut_slot = None;
                 if let V::P(p, true) = sv {
                     let slot = self.entry_alloca(Ty::Dyn, "scrutinee")?;
                     self.b.build_store(slot, p).s()?;
                     self.scopes.last_mut().unwrap().push(Local { name: "\u{0}scrutinee".into(), slot, ty: Ty::Dyn, owned: true, mutable: false, moves: false, range: None });
+                    scrut_slot = Some(slot);
                 }
+                // a variant parameter taken over to be reused (owned.rs
+                // reuse_match): its name, which moved into the scrutinee
+                let taken_name = match (&scrut.kind, sv) {
+                    (ExprKind::Path(q), V::P(_, true)) if q.len() == 1 => Some(q[0].clone()),
+                    _ => None,
+                };
                 let merge = self.ctx.append_basic_block(f, "match_end");
                 let mut incoming = Vec::new();
                 for arm in arms {
@@ -9068,7 +9154,24 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.b.build_unconditional_branch(next).s()?;
                         self.b.position_at_end(pass);
                     }
-                    let v = self.expr(&arm.body)?;
+                    // the node held once: the arm's new fields written into it
+                    if let (V::P(node, true), Some(sslot)) = (sv, scrut_slot)
+                        && taken_name.is_some()
+                        && self.heap_ok()
+                        && let Some((t, vi)) = owned::reuse_arm(self.p, self.cur_mod, arm)
+                    {
+                        self.reuse_node(arm, node, sslot, t, vi, merge, &mut incoming)?;
+                    }
+                    // the scrutinee itself as the arm's value (`_ => t`): it
+                    // moved into the match, which now gives it up
+                    let whole = taken_name.as_ref().is_some_and(|n| matches!(&arm.body.kind, ExprKind::Path(q) if q.len() == 1 && q[0] == *n));
+                    let v = match (whole, sv, scrut_slot) {
+                        (true, V::P(node, true), Some(sslot)) => {
+                            self.b.build_store(sslot, self.ptr.const_null()).s()?;
+                            V::P(node, true)
+                        }
+                        _ => self.expr(&arm.body)?,
+                    };
                     if !self.terminated() {
                         let v = self.as_ty(v, rt, "match value")?;
                         let v = self.own(v)?;

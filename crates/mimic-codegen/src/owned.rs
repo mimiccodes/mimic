@@ -832,6 +832,12 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                 });
             }
+            // a variant taken apart and built again from its parts, its
+            // node then reused (see reuse_match)
+            if let Some(s) = reuse_match(self.p, self.p.fns[k.0].module, &prm.name, &d.body) {
+                out[i] = vec![s];
+                continue;
+            }
             out[i] = match site.filter(|_| is_base) {
                 Some(s) => vec![s],
                 // a state machine's step: `{ s with … }` in every branch
@@ -1064,4 +1070,49 @@ fn has_lambda(e: &Expr) -> bool {
     let mut found = false;
     e.walk(&mut |x| found |= matches!(x.kind, ExprKind::Lambda { .. } | ExprKind::Arms { .. }));
     found
+}
+
+/// The arm `Ctor(a, b, …) => Ctor(…)`: the variant it takes apart into
+/// names (or `_`) and builds again with as many fields; (type, variant).
+pub(crate) fn reuse_arm(p: &Program, module: ModId, arm: &Arm) -> Option<(TypeId, usize)> {
+    let Pattern::Variant { path, args, .. } = &arm.pat else { return None };
+    if args.is_empty() || !args.iter().all(|a| matches!(a, Pattern::Bind(..) | Pattern::Wild(_))) {
+        return None;
+    }
+    let ExprKind::Call { callee, args: made } = &arm.body.kind else { return None };
+    let ExprKind::Path(cpath) = &callee.kind else { return None };
+    let Ok(Resolved::Variant(t, v)) = p.resolve(module, path) else { return None };
+    let Ok(Resolved::Variant(t2, v2)) = p.resolve(module, cpath) else { return None };
+    (t == t2 && v == v2 && made.len() == args.len()).then_some((t, v))
+}
+
+/// A function whose result is `match name { … }`, `name` a variant it
+/// can take over: an arm takes the variant apart into names and builds the
+/// same variant again (`Node(l, v, r) if key < v => Node(insert(l, key),
+/// v, r)`), so the node, held once, takes the new fields in place (no node
+/// made, none freed, no field counted up and down). `name` is used nowhere
+/// else but as a whole arm's value (`_ => t`), and no arm binds that name
+/// again. The scrutinee's id: where it moves.
+pub(crate) fn reuse_match(p: &Program, module: ModId, name: &str, body: &Block) -> Option<usize> {
+    let tail = body.tail.as_deref()?;
+    let ExprKind::Match { scrut, arms } = &tail.kind else { return None };
+    let is_name = |x: &Expr| matches!(&x.kind, ExprKind::Path(q) if q.len() == 1 && q[0] == name);
+    if !is_name(scrut) || !arms.iter().any(|a| reuse_arm(p, module, a).is_some()) {
+        return None;
+    }
+    if arms.iter().any(|a| {
+        let mut ns = Vec::new();
+        a.pat.bound_names(&mut ns);
+        ns.iter().any(|n| n == name)
+    }) {
+        return None;
+    }
+    let whole: usize = arms.iter().filter(|a| is_name(&a.body)).count();
+    let mut uses = 0;
+    body.walk(&mut |x| {
+        if is_name(x) {
+            uses += 1;
+        }
+    });
+    (uses == 1 + whole).then(|| id(scrut.as_ref()))
 }

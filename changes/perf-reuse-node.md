@@ -1,0 +1,2 @@
+Changed
+- A function that takes a variant apart in a `match` and builds the same variant again from its parts (`Node(l, v, r) if key < v => Node(insert(l, key), v, r)`) takes that variant over: when nothing else holds the node, the new fields are written into it in place, with no node made or freed and no field counted up and down. A tree still held elsewhere is copied as before, so it never changes. The held-out `bst` retires 55% fewer instructions.
