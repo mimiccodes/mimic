@@ -21,7 +21,7 @@ Every user-visible change, by version. The plan for the versions ahead is in [do
 
 ### Changed
 
-- `text::distance` keeps the last value of the row it is making at hand rather than reading it back from the list it was just pushed to. The held-out `editdistance` retires 11% fewer instructions.
+- Text compared with a one-letter literal (`c >= "0"`, `c == " "`) reads its length and first byte in place, without making the literal or calling the runtime. The held-out `tokenizer` goes from 0.84 s to 0.58 s.
 - `is_int(s)` and `to_int(s)` of text, and so `parse_int(s)`, give their answers as numbers, with a plain decimal read directly rather than by `strtoll` (csvsum 25% faster).
 - `xs[i] = { xs[i] with … }` of a record of numbers writes the new fields over the old record when the list and that record are held once, where a record was made and one freed each time; a record read from a list is checked for its type in place, not by a call (bank 2.6 times as fast).
 - `chars(s)` writes its characters straight into a list of the right length, and a stack popped with `xs ↓ ¯1` keeps its block when it shrinks into a smaller size, where it was copied at each such pop (brackets 15% faster).
