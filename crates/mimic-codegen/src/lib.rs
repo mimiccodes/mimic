@@ -52,6 +52,7 @@ mod dbg;
 mod simd;
 mod narrow;
 mod view;
+mod stack;
 mod chars;
 mod regs;
 mod hoist;
@@ -2341,7 +2342,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_rc_inline_free" => void.fn_type(&[], false),
             "mim_binop" | "mim_prim2" => ptr.fn_type(&[i32t, p, p], false),
             "mim_unop" | "mim_prim1" => ptr.fn_type(&[i32t, p], false),
-            "mim_index" | "mim_text_add_own" => ptr.fn_type(&[p, p], false),
+            "mim_index" | "mim_text_add_own" | "mim_take_push" => ptr.fn_type(&[p, p], false),
             "mim_text_add_char_own" => ptr.fn_type(&[p, i64t], false),
             "mim_pat_is" => self.ctx.i64_type().fn_type(&[p, p], false),
             "mim_pat_len" => self.ctx.i64_type().fn_type(&[p], false),
@@ -7637,6 +7638,19 @@ impl<'ctx> Cg<'ctx, '_> {
                 let l = self.own(self.boxed(l)?)?;
                 let k = self.expr(&args[1])?;
                 let k = self.to_i64(k)?;
+                // (its last element left off, a stack's pop: in place here, stack.rs)
+                let pops = match (&args[1].kind, *p) {
+                    (ExprKind::Int(-1), Prim::Drop) => true,
+                    (ExprKind::Unary { op: UnOp::Neg, expr }, Prim::Drop) => matches!(expr.kind, ExprKind::Int(1)),
+                    (ExprKind::Binary { op: BinOp::Sub, lhs, rhs }, Prim::Take) => {
+                        matches!(rhs.kind, ExprKind::Int(1)) && matches!(&lhs.kind, ExprKind::Prim { prim: Prim::Len, args: la } if la.len() == 1 && matches!((&la[0].kind, &args[0].kind), (ExprKind::Path(a), ExprKind::Path(b)) if a == b))
+                    }
+                    _ => false,
+                };
+                if pops && self.heap_ok() && self.size.get_bit_width() == 64 {
+                    let r = self.pop_inline(self.basic(l).into_pointer_value(), k, *p == Prim::Drop)?;
+                    return self.as_ty(r, ty, "take/drop");
+                }
                 let drop = self.i32c((*p == Prim::Drop) as i32);
                 let r = self.call_rt_ptr("mim_shrink_own", &[self.basic(l).into(), k.into(), drop])?;
                 return self.as_ty(r, ty, "take/drop");
@@ -8318,6 +8332,19 @@ impl<'ctx> Cg<'ctx, '_> {
                         });
                         let r = self.b.build_call(f, &[(*list).into(), (*x).into()], "").s()?.try_as_basic_value().basic().unwrap();
                         return self.as_ty(V::P(r.into_pointer_value(), true), ty, "result of `push`");
+                    }
+                    // `push(stack, x)` of a reference onto a list of them: in
+                    // place here when it is held once and has room (stack.rs)
+                    if own_first
+                        && decl.name == "push"
+                        && self.heap_ok()
+                        && self.size.get_bit_width() == 64
+                        && let [V::P(list, true), V::P(x, x_owned)] = vals.as_slice()
+                        && matches!(args.first().map(|a| self.ty_of(a)), Some(Ty::Arr(El::Str | El::Obj(_) | El::Rows(_), 0)))
+                        && matches!(args.get(1).map(|a| self.ty_of(a)), Some(Ty::Arr(El::Char, 0) | Ty::Obj(_) | Ty::Arr(_, 0)))
+                    {
+                        let r = self.push_handle_inline(*list, *x, *x_owned)?;
+                        return self.as_ty(r, ty, "result of `push`");
                     }
                     // the same for a whole number onto a list of i64 (it
                     // was boxed, then pushed as a value of any kind)
