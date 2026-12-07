@@ -1,0 +1,22 @@
+module main
+
+// text::distance on empty texts, equal ones, one-letter changes,
+// prefixes, reversals, non-ASCII letters and longer texts of a few letters
+
+fn next(x: i64) -> i64 { (x * 1103515245 + 12345) % 2147483648 }
+
+fn word(n: i64, x: i64, acc: str) -> (str, i64) {
+    if n == 0 { (acc, x) } else {
+        let y = next(x)
+        word(n - 1, y, acc + char_of(97 + y % 3))
+    }
+}
+
+fn main() {
+    let pairs = [["" ""] ["" "abc"] ["abc" ""] ["abc" "abc"] ["kitten" "sitting"] ["flaw" "lawn"] ["abc" "cba"] ["a" "b"] ["ab" "abcd"] ["intention" "execution"] ["héllo" "hello"] ["日本語" "日本"] ["aaaa" "bbbb"]]
+    pairs ¨ (p => print("{p[0]} {p[1]} {text::distance(p[0], p[1])}"))
+    let (a, x) = word(60, 7, "")
+    let (b, _) = word(45, x, "")
+    print(text::distance(a, b))
+    print(text::distance(b, a))
+}
