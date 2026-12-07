@@ -1400,22 +1400,24 @@ impl<'ctx> Cg<'ctx, '_> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
         let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
-        let rc = self.b.build_load(i64t, self.b.build_struct_gep(hdr, list, 0, "").s()?, "rc").s()?;
-        inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
-        let dtype = self.b.build_load(i32t, self.b.build_struct_gep(hdr, list, 1, "").s()?, "dtype").s()?;
-        self.tbaa(dtype, "header")?;
-        let dtype = dtype.into_int_value();
-        let rank = self.b.build_load(i32t, self.b.build_struct_gep(hdr, list, 2, "").s()?, "rank").s()?;
-        self.tbaa(rank, "header")?;
-        let rank = rank.into_int_value();
+        // the kind (dtype and rank side by side, one 64-bit load, as an
+        // index check reads it) and the length read before the count: the
+        // count's acquire keeps later reads after it, so read first they
+        // are the same reads as an `xs[j]` just before (insertion sort's
+        // `put(xs, j + 1, xs[j])`) and are not made again
+        let kind = self.b.build_load(i64t, self.b.build_struct_gep(hdr, list, 1, "").s()?, "kind").s()?;
+        self.tbaa(kind, "header")?;
         let len = self.b.build_load(i64t, self.b.build_struct_gep(hdr, list, 3, "").s()?, "len").s()?;
         self.tbaa(len, "header")?;
         let len = len.into_int_value();
+        let rc = self.b.build_load(i64t, self.b.build_struct_gep(hdr, list, 0, "").s()?, "rc").s()?;
+        inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+        let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+        let want = if little { 1u64 << 32 } else { 1 }; // MIM_I64, one dimension
         let once = self.b.build_int_compare(inkwell::IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
-        let ints = self.b.build_int_compare(inkwell::IntPredicate::EQ, dtype, i32t.const_zero(), "").s()?;
-        let flat = self.b.build_int_compare(inkwell::IntPredicate::EQ, rank, i32t.const_int(1, false), "").s()?;
+        let ints = self.b.build_int_compare(inkwell::IntPredicate::EQ, kind.into_int_value(), i64t.const_int(want, false), "").s()?;
         let inside = self.b.build_int_compare(inkwell::IntPredicate::ULT, i, len, "").s()?;
-        let ok = self.b.build_and(self.b.build_and(once, ints, "").s()?, self.b.build_and(flat, inside, "").s()?, "").s()?;
+        let ok = self.b.build_and(self.b.build_and(once, ints, "").s()?, inside, "").s()?;
         let f = self.cur_fn.ok_or("internal compiler error: put outside a function")?;
         let here = self.ctx.append_basic_block(f, "put_here");
         let slow_bb = self.ctx.append_basic_block(f, "put_slow");
