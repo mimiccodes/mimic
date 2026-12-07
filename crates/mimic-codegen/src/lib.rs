@@ -7589,7 +7589,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     _ => false,
                 };
-                if pops && self.heap_ok() {
+                if pops && self.heap_ok() && self.size.get_bit_width() == 64 {
                     let r = self.pop_inline(self.basic(l).into_pointer_value(), k, *p == Prim::Drop)?;
                     return self.as_ty(r, ty, "take/drop");
                 }
@@ -8280,6 +8280,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     if own_first
                         && decl.name == "push"
                         && self.heap_ok()
+                        && self.size.get_bit_width() == 64
                         && let [V::P(list, true), V::P(x, x_owned)] = vals.as_slice()
                         && matches!(args.first().map(|a| self.ty_of(a)), Some(Ty::Arr(El::Str | El::Obj(_) | El::Rows(_), 0)))
                         && matches!(args.get(1).map(|a| self.ty_of(a)), Some(Ty::Arr(El::Char, 0) | Ty::Obj(_) | Ty::Arr(_, 0)))

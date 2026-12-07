@@ -6,7 +6,8 @@
 //! in the two calls. When the list is held once, is a plain list of
 //! references (or of 8-byte numbers, for the pop) and its block has room
 //! (for the pop: stays in its pool), the step is a store and a new length;
-//! anything else goes to the runtime as before.
+//! anything else goes to the runtime as before. (Pointers of 8 bytes only:
+//! the pool sizes and the room below count 8-byte references.)
 
 use super::*;
 
