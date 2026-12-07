@@ -1,0 +1,14 @@
+// expect-panic: index 3 out of bounds for length 3
+module main
+// a list kept in registers through a function calling itself, read past
+// its end: the same message as any list's
+fn walk(xs: [i64], i: i64, out: [i64]) -> [i64] {
+    if i > 3 { out } else { walk(xs, i + 1, push(out, xs[i] * 2)) }
+}
+fn grow(n: i64, acc: [i64]) -> [i64] {
+    if n == 0 { acc } else { grow(n - 1, put(push(acc, n), ≢ acc, acc[≢ acc - 1 + n * 0] + n)) }
+}
+fn main() {
+    print(grow(3, [7]))
+    print(walk([1, 2, 3], 0, []))
+}

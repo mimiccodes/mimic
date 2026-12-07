@@ -1,0 +1,9 @@
+// expect-panic: index 4 out of bounds for length 4
+module main
+// put past the end of a list kept in registers through calls
+fn fill(xs: [i64], i: i64) -> [i64] {
+    if i > 4 { xs } else { fill(put(xs, i, i * i), i + 1) }
+}
+fn main() {
+    print(fill([0, 0, 0, 0], 0))
+}
