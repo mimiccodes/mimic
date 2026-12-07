@@ -4207,7 +4207,7 @@ static int64_t loop_chunks(int64_t n) {
 /* xs ▷ gather(f): combine every element with f. A pure f is applied as a
  * parallel tree (chunks fold on all cores, partial results combine in
  * order), which gives the same result as a left fold when f is associative. */
-static mim_val *num_scan(mim_val *xs, mim_val *f, int scan);
+static mim_val *num_scan(mim_val *xs, mim_val *f, int scan, mim_val *into);
 
 mim_val *mim_gather(mim_val *xs, mim_val *f) {
     need(xs, "gather");
@@ -4218,7 +4218,7 @@ mim_val *mim_gather(mim_val *xs, mim_val *f) {
     }
     int64_t n = xs->len;
     if (n == 0) mim_panic("gather of an empty array: there is no first value to start from");
-    mim_val *fast = num_scan(xs, f, 0);
+    mim_val *fast = num_scan(xs, f, 0, NULL);
     if (fast) return fast;
     if (!fn_pure(f) || g_nthreads < 2 || n < 64) return fold_range(xs, f, 0, n);
     int64_t nch = loop_chunks(n);
@@ -4311,14 +4311,16 @@ static void nscan_fix(void *vc, int64_t lo, int64_t hi) {
 
 /* trail (scan = 1) or gather (scan = 0) of a non-empty number vector with
  * a fast operator; NULL when this does not apply */
-static mim_val *num_scan(mim_val *xs, mim_val *f, int scan) {
+/* (into: the list the running results go to, xs itself when the caller
+ * hands over a list held once (mim_trail_own); NULL, a new one) */
+static mim_val *num_scan(mim_val *xs, mim_val *f, int scan, mim_val *into) {
     int op = fast_op(f);
     if (op == SOP_NONE || xs->rank != 1 || xs->len == 0 || (xs->dtype != MIM_I64 && xs->dtype != MIM_F64)) return NULL;
     int64_t n = xs->len, nch = (n + SCAN_CHUNK - 1) / SCAN_CHUNK;
     nscan_ctx c = {xs->data, NULL, n, op, xs->dtype == MIM_F64, malloc(8 * (size_t)nch), malloc(8 * (size_t)nch)};
     mim_val *r = NULL;
     if (scan) {
-        r = alloc(xs->dtype, 1, n);
+        r = into ? into : alloc(xs->dtype, 1, n);
         c.dst = r->data;
     }
     parallel_for_grain(nch, 1, nscan_local, &c);
@@ -4392,7 +4394,7 @@ mim_val *mim_trail(mim_val *xs, mim_val *f) {
     }
     int64_t n = xs->len;
     if (n == 0) return alloc(xs->dtype == MIM_F64 ? MIM_F64 : MIM_I64, 1, 0);
-    mim_val *fast = num_scan(xs, f, 1);
+    mim_val *fast = num_scan(xs, f, 1, NULL);
     if (fast) return fast;
     trail_ctx c = {xs, f, n, n, NULL, NULL};
     c.out = (mim_val **)malloc(sizeof(mim_val *) * (size_t)n);
@@ -4421,6 +4423,18 @@ mim_val *mim_trail(mim_val *xs, mim_val *f) {
     mim_val *r = mim_array_lit(n, c.out);
     for (int64_t i = 0; i < n; i++) mim_release(c.out[i]);
     free(c.out);
+    return r;
+}
+
+/* xs ▷ trail(f), xs handed over: the running results written over xs when
+ * nothing else holds it and f is + × max or min of numbers (each element is
+ * read before its result is written); else mim_trail's, xs released. */
+mim_val *mim_trail_own(mim_val *xs, mim_val *f) {
+    if (xs && xs->rank == 1 && xs->len > 0 && (xs->dtype == MIM_I64 || xs->dtype == MIM_F64) && fast_op(f) != SOP_NONE
+        && __atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) == 1)
+        return num_scan(xs, f, 1, xs);
+    mim_val *r = mim_trail(xs, f);
+    mim_release(xs);
     return r;
 }
 

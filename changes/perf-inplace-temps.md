@@ -1,0 +1,2 @@
+Changed
+- Lists that die where they are used are reused instead of copied: `xs ▷ trail(+)` (also `×`, `⌈`, `⌊`) on a list held once writes the running results over it; an elementwise map such as `windows / width` writes over the list it reads when that list is not used after; `concat([x], rest)` with `rest` a temporary puts `x` in front of it in place. A 50-wide moving average over 10 million numbers peaks at 164 MB, down from 243 MB.
