@@ -249,7 +249,7 @@ Nodes are numbered `0` … `n - 1`; edge `e` goes from `from[e]` to `to[e]`, wit
 | `graph::bfs(n, from, to, start)` | `[i64]`: the number of edges from `start` to each node along directed edges (breadth-first search); `¯1` where it cannot be reached |
 | `graph::shortest(n, from, to, w, start)` | `[i64]`: the length of the shortest path from `start` to each node along directed edges of weights `w` (none negative), by Dijkstra's algorithm with a binary heap; `¯1` where it cannot be reached |
 | `graph::components(n, a, b)` | `[i64]`: the connected components of the undirected graph, each node labelled with the smallest node of its component (union-find) |
-| `graph::topo(n, from, to)` | `Option[[i64]]`: an order in which every edge goes forwards (Kahn's algorithm, first come first served from the smallest node), or `None` if the edges make a cycle |
+| `graph::topo(n, from, to)` | `Option[[i64]]`: an order in which every edge goes forwards (Kahn's algorithm, first come first served from the smallest node), or `None` if the edges make a cycle (an edge from outside 0 … n - 1 leads nowhere; one to outside them, or `from` and `to` of different lengths, stops the program) |
 | `graph::mst(n, a, b, w)` | `[i64]`: the edges of a minimum spanning forest of the undirected graph, by number (Kruskal's algorithm; equal weights by their place in the lists) |
 
 ### `order`: searching sorted lists (pure)
