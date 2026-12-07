@@ -27,11 +27,8 @@ pub module graph {
     // algorithm: nodes with nothing left before them, first come first
     // served, from the smallest), or None if the edges make a cycle.
     pub fn topo(n: i64, from: [i64], to: [i64]) -> Option[[i64]] {
-        let out = adjacency(n, from)
-        let indeg = (Count { i: 0, c: ⍳ n ¨ (_ => 0) } ▷ evolve(≢ to, c => count_step(c, to))).c
-        let ready = ⍳ n ⌿ (indeg ¨ (d => d == 0))
-        let s = Kahn { head: 0, order: ready, indeg: indeg, at: 0 } ▷ settle(k => kahn_step(k, out, from, to), k => k.head == ≢ k.order)
-        if ≢ s.order == n { Some(s.order) } else { None }
+        let order = kahn(n, from, to)
+        if ≢ order == n { Some(order) } else { None }
     }
 
     // The length of the shortest path from `start` to every node along
@@ -107,17 +104,10 @@ pub module graph {
         { c with i: c.i + 1, c: put(c.c, v, k + 1) }
     }
 
-    // Kahn: the order so far (its head the node being emptied), the
-    // remaining in-degrees, and the head's next edge
-    type Kahn = { head: i64, order: [i64], indeg: [i64], at: i64 }
-    fn kahn_step(k: Kahn, out: Adj, from: [i64], to: [i64]) -> Kahn {
-        let u = k.order[k.head]
-        let i = out.first[u] + k.at
-        if i == out.first[u + 1] { { k with head: k.head + 1, at: 0 } } else {
-            let v = to[out.edges[i]]
-            let d = k.indeg[v] - 1
-            if d == 0 { { k with at: k.at + 1, indeg: put(k.indeg, v, d), order: push(k.order, v) } } else { { k with at: k.at + 1, indeg: put(k.indeg, v, d) } }
-        }
+    // Kahn's algorithm, in the runtime (mim_std_graph_kahn): the order,
+    // short of n nodes when the edges make a cycle
+    extern "mimic" {
+        fn kahn(n: i64, from: [i64], to: [i64]) -> [i64]
     }
 
     // Dijkstra: distances, nodes settled, the heap of nodes by their key

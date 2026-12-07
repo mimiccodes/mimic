@@ -1360,6 +1360,81 @@ mim_val *mim_std_sort(mim_val *xs) {
     return r;
 }
 
+/* ==== graphs =============================================================== */
+
+/* An i64 list argument of graph::… (an empty list of any kind passes). */
+static const int64_t *graph_ints(const mim_val *xs, const char *fn, const char *what) {
+    need(xs, fn);
+    if (xs->rank == 1 && xs->len == 0) return NULL;
+    if (xs->rank != 1 || xs->dtype != MIM_I64) {
+        char buf[160];
+        snprintf(buf, sizeof buf, "%s: expected %s to be a list of whole numbers, found %s", fn, what, dtname(xs));
+        mim_panic(buf);
+    }
+    return (const int64_t *)xs->data;
+}
+
+/* graph::topo's work (runtime/graph.mim): Kahn's algorithm, nodes with
+ * nothing left before them taken first come first served, from the
+ * smallest; a node's edges in their order in the lists. Gives the order,
+ * short of n nodes when the edges make a cycle. An edge from outside
+ * 0 … n - 1 leads nowhere but still counts against the node it goes to. */
+mim_val *mim_std_graph_kahn(mim_val *nv, mim_val *from_v, mim_val *to_v) {
+    const char *fn = "graph::topo";
+    int64_t n = int_arg(nv, fn);
+    if (n < 0) mim_panic("graph::topo: the number of nodes is negative");
+    const int64_t *from = graph_ints(from_v, fn, "from"), *to = graph_ints(to_v, fn, "to");
+    int64_t m = from_v->len;
+    if (to_v->len != m) {
+        char buf[160];
+        snprintf(buf, sizeof buf, "graph::topo: %lld edges start in `from` but %lld end in `to`", (long long)m, (long long)to_v->len);
+        mim_panic(buf);
+    }
+    for (int64_t e = 0; e < m; e++)
+        if (to[e] < 0 || to[e] >= n) {
+            char buf[160];
+            snprintf(buf, sizeof buf, "graph::topo: edge %lld goes to %lld, not a node 0 … %lld", (long long)e, (long long)to[e], (long long)(n - 1));
+            mim_panic(buf);
+        }
+    /* the edges leaving each node (counting sort by start, stable) and
+     * the in-degrees */
+    int64_t *first = (int64_t *)calloc((size_t)n + 1, sizeof(int64_t));
+    int64_t *adj = (int64_t *)malloc(sizeof(int64_t) * (size_t)(m + 1));
+    int64_t *indeg = (int64_t *)calloc((size_t)n + 1, sizeof(int64_t));
+    int64_t *order = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1));
+    if (!first || !adj || !indeg || !order) mim_panic("graph::topo: out of memory");
+    for (int64_t e = 0; e < m; e++) {
+        indeg[to[e]]++;
+        if (from[e] >= 0 && from[e] < n) first[from[e] + 1]++;
+    }
+    for (int64_t v = 0; v < n; v++) first[v + 1] += first[v];
+    {
+        int64_t *at = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1));
+        if (!at) mim_panic("graph::topo: out of memory");
+        memcpy(at, first, sizeof(int64_t) * (size_t)n);
+        for (int64_t e = 0; e < m; e++)
+            if (from[e] >= 0 && from[e] < n) adj[at[from[e]]++] = to[e];
+        free(at);
+    }
+    int64_t tail = 0;
+    for (int64_t v = 0; v < n; v++)
+        if (indeg[v] == 0) order[tail++] = v;
+    for (int64_t head = 0; head < tail; head++) {
+        int64_t u = order[head];
+        for (int64_t i = first[u]; i < first[u + 1]; i++) {
+            int64_t v = adj[i];
+            if (--indeg[v] == 0) order[tail++] = v;
+        }
+    }
+    mim_val *r = alloc(MIM_I64, 1, tail);
+    if (tail) memcpy(r->data, order, sizeof(int64_t) * (size_t)tail);
+    free(first);
+    free(adj);
+    free(indeg);
+    free(order);
+    return r;
+}
+
 /* ==== maps ================================================================= */
 /* MIM_MAP: entries in insertion order as handle pairs (k0 v0 k1 v1 …, `len`
  * = 2 × capacity) plus a hash index in a side table kept in `desc`. */

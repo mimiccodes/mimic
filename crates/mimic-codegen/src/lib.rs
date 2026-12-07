@@ -8261,6 +8261,22 @@ impl<'ctx> Cg<'ctx, '_> {
                         let r = self.b.build_call(f, &[(*list).into(), (*x).into()], "").s()?.try_as_basic_value().basic().unwrap();
                         return self.as_ty(V::P(r.into_pointer_value(), true), ty, "result of `push`");
                     }
+                    // the same for a whole number onto a list of i64 (it
+                    // was boxed, then pushed as a value of any kind)
+                    if own_first
+                        && decl.name == "push"
+                        && let [V::P(list, true), V::I(x)] = vals.as_slice()
+                        && x.get_type().get_bit_width() == 64
+                        && matches!(args.first().map(|a| self.ty_of(a)), Some(Ty::Arr(El::I64, 0)))
+                        && matches!(args.get(1).map(|a| self.ty_of(a)), Some(Ty::I64))
+                    {
+                        let i64t = self.ctx.i64_type();
+                        let f = self.module.get_function("mim_push_i64_own").unwrap_or_else(|| {
+                            self.module.add_function("mim_push_i64_own", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(Linkage::External))
+                        });
+                        let r = self.b.build_call(f, &[(*list).into(), (*x).into()], "").s()?.try_as_basic_value().basic().unwrap();
+                        return self.as_ty(V::P(r.into_pointer_value(), true), ty, "result of `push`");
+                    }
                     let name = if own_first {
                         format!("mim_take_{}", decl.name)
                     } else if m.name == "prelude" {
