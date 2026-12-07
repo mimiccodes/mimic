@@ -2830,7 +2830,9 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             ExprKind::Binary { lhs, rhs, .. } => self.trivially_pure(lhs) && self.trivially_pure(rhs),
             ExprKind::Unary { expr, .. } => self.trivially_pure(expr),
-            ExprKind::Prim { prim: Prim::Iota | Prim::Range | Prim::Reverse | Prim::Take | Prim::Drop, args } => args.iter().all(|a| self.trivially_pure(a)),
+            // (`≢ b` too: a variable's length, read again at each use, is
+            // the same; `(⍳ (≢ b)) % 255 + 1` was made as a list of its own)
+            ExprKind::Prim { prim: Prim::Iota | Prim::Range | Prim::Reverse | Prim::Take | Prim::Drop | Prim::Len, args } => args.iter().all(|a| self.trivially_pure(a)),
             _ => false,
         }
     }

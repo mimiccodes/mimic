@@ -54,6 +54,7 @@ mod narrow;
 mod view;
 mod stack;
 mod chars;
+mod regs;
 mod hoist;
 pub mod tonet;
 
@@ -432,6 +433,14 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         chars_slot: None,
         chars_tab: None,
         chars_alt: None,
+        regs_fns: HashMap::new(),
+        regs_queue: Vec::new(),
+        regs_mode: None,
+        regs_in: None,
+        regs_alt: None,
+        regs_param: None,
+        regs_vals: std::collections::HashSet::new(),
+        cur_key: None,
         ir_chars: HashMap::new(),
         parts_mode: false,
         tail_ctx: false,
@@ -975,6 +984,21 @@ struct Cg<'ctx, 'p> {
     chars_slot: Option<PointerValue<'ctx>>,
     chars_tab: Option<PointerValue<'ctx>>,
     chars_alt: Option<chars::CharsAlt<'ctx>>,
+    /// A function's version handed a list in registers (regs.rs), by
+    /// specialisation and kind; those still to compile (with the parameter)
+    regs_fns: HashMap<(Key, Kind), FunctionValue<'ctx>>,
+    regs_queue: Vec<(Key, Kind, usize)>,
+    /// compiling such a version: the parameter; and its length and room
+    regs_mode: Option<usize>,
+    regs_in: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
+    /// the next call_user calls that version, with this length and room
+    regs_alt: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
+    /// the IR function being compiled keeps this parameter's list in
+    /// registers; the IR values that are that list
+    regs_param: Option<usize>,
+    regs_vals: std::collections::HashSet<u32>,
+    /// the specialisation being compiled
+    cur_key: Option<Key>,
     /// IR values that are `chars(s)` made a view where ASCII: the argument
     /// of the call they go to, and whether they are
     ir_chars: HashMap<u32, (usize, IntValue<'ctx>)>,
@@ -2560,6 +2584,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.chars_slot = None;
                 self.chars_tab = None;
                 r?;
+            } else if let Some((k, kind, n)) = self.regs_queue.pop() {
+                let fv = self.regs_fns[&(k.clone(), kind)];
+                self.regs_mode = Some(n);
+                let r = self.define_with(fv, &k, kind);
+                self.regs_mode = None;
+                self.regs_in = None;
+                self.tail_ctx = false;
+                r?;
             } else if let Some((k, kind)) = self.parts_queue.pop() {
                 let fv = self.parts_fns[&(k.clone(), kind)];
                 self.parts_mode = true;
@@ -2785,6 +2817,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.cur_mod = self.p.fns[k.0].module;
         self.cur_fid = Some(k.0);
         self.cur_spec = Some(spec.clone());
+        self.cur_key = Some(k.clone());
         // where it falls back to dynamic types (`mimic why`, editors), once
         // per function (its first specialisation compiled)
         if matches!(kind, Kind::Plain | Kind::Seq | Kind::Native | Kind::NativeSeq) && self.chars_mode.is_none() {
@@ -2838,6 +2871,13 @@ impl<'ctx> Cg<'ctx, '_> {
         if self.chars_mode.is_some() {
             let tab = self.call_rt("mim_ascii_table", &[])?.ok_or("internal compiler error: letter table")?;
             self.chars_tab = Some(tab.into_pointer_value());
+        }
+        // a version handed a list in registers: its length and room, after
+        // the parameters
+        if self.regs_mode.is_some() {
+            let np = decl.params.len() as u32;
+            let (len, room) = (fv.get_nth_param(np).unwrap().into_int_value(), fv.get_nth_param(np + 1).unwrap().into_int_value());
+            self.regs_in = Some((len, room));
         }
         if self.opt_level >= 2 {
             for (i, t) in spec.params.iter().enumerate() {
@@ -2991,6 +3031,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.ir_body(f)?
             }
             None => {
+                // (a version handed a list in registers, compiled without
+                // the IR after all: the length written back first)
+                if let (Some(n), Some((len, _))) = (self.regs_mode, self.regs_in.take()) {
+                    self.reg_sync(fv.get_nth_param(n as u32).unwrap().into_pointer_value(), len)?;
+                }
                 self.tail_ctx = self.parts_mode;
                 self.block(&decl.body)?
             }
@@ -6428,6 +6473,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// specialisation and the version to run are keyed by it).
     pub(crate) fn call_user(&mut self, site: usize, fid: FnId, vals: Vec<V<'ctx>>) -> R<V<'ctx>> {
         let chars_alt = self.chars_alt.take();
+        let regs_alt = self.regs_alt.take();
         let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&site).cloned()) else {
             // the call's argument types never became known (it cannot be reached)
             let m = self.cstring("internal error: unreachable call")?;
@@ -6570,6 +6616,18 @@ impl<'ctx> Cg<'ctx, '_> {
             }
         }
         let r = match chars_alt {
+            // (a function keeping a list in registers calling itself: its
+            // version handed the list's length and room, regs.rs)
+            None if let Some((len, room)) = regs_alt => {
+                if fork_depth.is_some() || parts {
+                    return Err("internal compiler error: a call with a list in registers of the wrong kind".into());
+                }
+                let fv = self.request_regs(&k, kind, self.regs_param.ok_or("internal compiler error: no list in registers")?)?;
+                let mut av = argv.clone();
+                av.push(len.into());
+                av.push(room.into());
+                self.b.build_call(fv, &av, "").s()?.try_as_basic_value().basic().unwrap()
+            }
             None => self.b.build_call(f, &argv, "").s()?.try_as_basic_value().basic().unwrap(),
             // (a function reading the view so too: its version over it)
             Some(chars::CharsAlt::View(j)) => {
