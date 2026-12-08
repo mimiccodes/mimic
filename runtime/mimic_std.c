@@ -1421,6 +1421,61 @@ mim_val *mim_std_sort(mim_val *xs) {
     return r;
 }
 
+/* ==== text algorithms ====================================================== */
+
+/* The code points of a text, split as chars() splits it and read as
+ * char_code() reads one; gives how many. */
+static int64_t lev_codes(const unsigned char *a, int64_t n, uint32_t *out) {
+    int64_t k = 0;
+    for (int64_t i = 0; i < n; k++) {
+        uint32_t c = a[i];
+        int64_t len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        if (len > n - i) len = n - i;
+        int more = c < 0x80 ? 0 : c < 0xE0 ? 1 : c < 0xF0 ? 2 : 3;
+        if (more) c &= 0x3F >> more;
+        for (int64_t j = 1; j <= more && j < len; j++) c = c << 6 | (a[i + j] & 0x3F);
+        out[k] = c;
+        i += len;
+    }
+    return k;
+}
+
+/* text::distance's work (runtime/text.mim): the Levenshtein distance over
+ * code points, a row at a time in one buffer (the cell above-left kept
+ * at hand); small texts on the stack. */
+mim_val *mim_std_text_lev(mim_val *av, mim_val *bv) {
+    const unsigned char *a = (const unsigned char *)str_arg(av, "text::distance");
+    const unsigned char *b = (const unsigned char *)str_arg(bv, "text::distance");
+    int64_t na = av->len, nb = bv->len;
+    uint32_t xs_s[256], ys_s[256];
+    int64_t row_s[257];
+    uint32_t *xs = na <= 256 ? xs_s : (uint32_t *)malloc(sizeof(uint32_t) * (size_t)na);
+    uint32_t *ys = nb <= 256 ? ys_s : (uint32_t *)malloc(sizeof(uint32_t) * (size_t)nb);
+    int64_t *row = nb <= 256 ? row_s : (int64_t *)malloc(sizeof(int64_t) * (size_t)(nb + 1));
+    if (!xs || !ys || !row) mim_panic("text::distance: out of memory");
+    int64_t n = lev_codes(a, na, xs), m = lev_codes(b, nb, ys);
+    for (int64_t j = 0; j <= m; j++) row[j] = j;
+    for (int64_t i = 1; i <= n; i++) {
+        uint32_t c = xs[i - 1];
+        int64_t diag = row[0], left = i;
+        row[0] = i;
+        for (int64_t j = 1; j <= m; j++) {
+            int64_t up = row[j];
+            int64_t v = diag + (c != ys[j - 1]);
+            if (up + 1 < v) v = up + 1;
+            if (left + 1 < v) v = left + 1;
+            row[j] = v;
+            diag = up;
+            left = v;
+        }
+    }
+    int64_t d = row[m];
+    if (xs != xs_s) free(xs);
+    if (ys != ys_s) free(ys);
+    if (row != row_s) free(row);
+    return mim_int(d);
+}
+
 /* ==== graphs =============================================================== */
 
 /* An i64 list argument of graph::… (an empty list of any kind passes). */
