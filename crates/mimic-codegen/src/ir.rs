@@ -398,6 +398,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let slot = l.slot;
                     let p = self.b.build_load(self.ptr, slot, name).s()?.into_pointer_value();
                     self.b.build_store(slot, self.ptr.const_null()).s()?;
+                    let p = self.countdown_reserve(*n as usize, p)?;
                     self.regs_take(i.dst, p)?
                 }
                 Op::Take(n) => {
@@ -406,6 +407,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let (slot, lt) = (l.slot, l.ty);
                     let bv = self.b.build_load(self.repr(lt), slot, name).s()?;
                     self.b.build_store(slot, self.ptr.const_null()).s()?;
+                    let bv = if bv.is_pointer_value() { self.countdown_reserve(*n as usize, bv.into_pointer_value())?.into() } else { bv };
                     self.val_of(bv, lt, true)
                 }
                 // `(x << r | x >>> (32 - r)) & 0xFFFFFFFF`: a 32-bit rotate
@@ -2412,4 +2414,111 @@ fn rotate32(f: &Function, r: &Region, a: mimic_ir::Val, b: mimic_ir::Val) -> Opt
 /// The IR type of a list of bytes.
 fn bytes_ty() -> mimic_ir::Ty {
     mimic_ir::Ty::List(Ty::Arr(El::U8, 0))
+}
+
+impl<'ctx> Cg<'ctx, '_> {
+    /// The parameters (count, list) of a function counting down to 0 that
+    /// pushes one element onto its list at each step and gives the list at
+    /// the end: `if n == 0 { acc } else { … f(n - 1, …, push(acc, …)) }`, the
+    /// list one of numbers. Its result has `n` more elements than the list
+    /// it is handed, exactly.
+    fn countdown_push(&self) -> Option<(usize, usize)> {
+        use mimic_check::{FnKind, Resolved};
+        use mimic_syntax::ast::{BinOp, Expr, ExprKind};
+        let fid = self.cur_fid?;
+        let FnKind::User(d) = &self.p.fns[fid].kind else { return None };
+        let tail = d.body.tail.as_deref()?;
+        if !d.body.stmts.is_empty() {
+            return None;
+        }
+        let ExprKind::If { cond, then, els: Some(els) } = &tail.kind else { return None };
+        let name_of = |e: &Expr| match &e.kind {
+            ExprKind::Path(p) if p.len() == 1 => Some(p[0].clone()),
+            _ => None,
+        };
+        let param = |n: &str| d.params.iter().position(|q| q.name == n);
+        // n == 0 (or 0 == n, n <= 0)
+        let ExprKind::Binary { op, lhs, rhs } = &cond.kind else { return None };
+        let count = match (op, &lhs.kind, &rhs.kind) {
+            (BinOp::Eq | BinOp::Le, _, ExprKind::Int(0)) => name_of(lhs)?,
+            (BinOp::Eq, ExprKind::Int(0), _) => name_of(rhs)?,
+            _ => return None,
+        };
+        let ci = param(&count)?;
+        // then: the list itself
+        let acc = name_of(then.tail.as_deref()?)?;
+        if !then.stmts.is_empty() {
+            return None;
+        }
+        let ai = param(&acc)?;
+        // else: a block ending in the call of itself
+        let ExprKind::Block(eb) = &els.kind else { return None };
+        let ExprKind::Call { callee, args } = &eb.tail.as_deref()?.kind else { return None };
+        let ExprKind::Path(cp) = &callee.kind else { return None };
+        if !matches!(self.p.lookup(self.cur_mod, cp), Some(Resolved::Fn(g)) if g == fid) || args.len() != d.params.len() {
+            return None;
+        }
+        // its count n - 1
+        let ExprKind::Binary { op: BinOp::Sub, lhs: cl, rhs: cr } = &args[ci].kind else { return None };
+        if name_of(cl).as_deref() != Some(count.as_str()) || !matches!(cr.kind, ExprKind::Int(1)) {
+            return None;
+        }
+        // its list push(acc, …), the prelude's push
+        let ExprKind::Call { callee: pc, args: pa } = &args[ai].kind else { return None };
+        let ExprKind::Path(pp) = &pc.kind else { return None };
+        let Some(Resolved::Fn(pf)) = self.p.lookup(self.cur_mod, pp) else { return None };
+        let m = &self.p.mods[self.p.fns[pf].module];
+        if self.p.fns[pf].name != "push" || m.name != "prelude" || m.package != "std" || pa.len() != 2 || name_of(&pa[0]).as_deref() != Some(acc.as_str()) {
+            return None;
+        }
+        Some((ci, ai))
+    }
+
+    /// The list parameter `n` taken over at the start of a countdown that
+    /// pushes once a step (countdown_push): room for its whole result made
+    /// once (mim_reserve_own), not doubled step by step; checked inline at
+    /// each step after the first (room recorded, enough). Anything else: p.
+    fn countdown_reserve(&mut self, n: usize, p: PointerValue<'ctx>) -> R<PointerValue<'ctx>> {
+        use inkwell::IntPredicate;
+        use mimic_check::FnKind;
+        let Some((ci, ai)) = self.countdown_push() else { return Ok(p) };
+        if ai != n || !self.heap_ok() {
+            return Ok(p);
+        }
+        let Some(fid) = self.cur_fid else { return Ok(p) };
+        let FnKind::User(d) = &self.p.fns[fid].kind else { return Ok(p) };
+        let cname = d.params[ci].name.clone();
+        let aname = d.params[ai].name.clone();
+        // (lists of 8-byte numbers: the room counted in those)
+        if !self.scopes[0].iter().any(|l| l.name == aname && matches!(l.ty, Ty::Arr(El::I64 | El::F64, _))) {
+            return Ok(p);
+        }
+        let Some(l) = self.scopes[0].iter().find(|l| l.name == cname) else { return Ok(p) };
+        if l.ty != Ty::I64 {
+            return Ok(p);
+        }
+        let Some(f) = self.cur_fn else { return Ok(p) };
+        let i64t = self.ctx.i64_type();
+        let extra = self.b.build_load(i64t, l.slot, "count").s()?.into_int_value();
+        // (skipped once the list has room recorded: reserved by an earlier
+        // step, or grown past the pools already; and for a count the pools
+        // hold, 32 numbers or fewer. Two tests a step: the full check, with
+        // the length, cost 7% of movingavg's instructions)
+        let desc = self.b.build_load(self.ptr, self.b.build_struct_gep(self.val_ty(), p, 4, "").s()?, "desc").s()?.into_pointer_value();
+        let recorded = self.b.build_is_not_null(desc, "recorded").s()?;
+        let few = self.b.build_int_compare(IntPredicate::SLE, extra, i64t.const_int(32, false), "").s()?;
+        let skip = self.b.build_or(recorded, few, "").s()?;
+        let here = self.b.get_insert_block().unwrap();
+        let (go, done) = (self.ctx.append_basic_block(f, "reserve"), self.ctx.append_basic_block(f, "reserved"));
+        self.b.build_conditional_branch(skip, done, go).s()?;
+        self.b.position_at_end(go);
+        let r = self.call_rt_ptr("mim_reserve_own", &[p.into(), extra.into()])?;
+        let r = self.basic(r).into_pointer_value();
+        let go_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let phi = self.b.build_phi(self.ptr, "acc").s()?;
+        phi.add_incoming(&[(&p, here), (&r, go_end)]);
+        Ok(phi.as_basic_value().into_pointer_value())
+    }
 }

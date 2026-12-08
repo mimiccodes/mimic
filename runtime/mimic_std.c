@@ -765,6 +765,25 @@ mim_val *mim_std_push_own(mim_val *xs, mim_val *x) {
     return r;
 }
 
+/* xs (owned) with room for `extra` more elements, its length unchanged: a
+ * function counting down to 0 that pushes one element at each step
+ * (`generate(n - 1, y, push(acc, …))`) reserves its whole result once, not
+ * doubling its way up (movingavg's 10,000,000 floats: 128 MB of copies and
+ * the pages behind them). Anything but a plain list held once: as it is. */
+mim_val *mim_reserve_own(mim_val *xs, int64_t extra) {
+    if (extra <= 0 || !own_plain(xs)) return xs;
+    int64_t n = xs->len;
+    size_t need = payload_bytes(xs->dtype, n + extra);
+    /* (within the pools: as it is; a pooled block is freed by its length,
+     * so room reserved there would be lost) */
+    if (size_class(need) < SIZE_CLASSES) return xs;
+    if (xs->desc && ROOM_OF(xs) >= need) return xs;
+    xs = grow_owned(xs, n + extra);
+    xs->len = n;
+    if (elsize(xs->dtype) == 1) ((char *)xs->data)[n] = 0;
+    return xs;
+}
+
 /* concat(xs, ys), xs owned */
 mim_val *mim_std_concat_own(mim_val *xs, mim_val *ys) {
     if (own_plain(xs) && ys != xs && ys && ys->rank == 1 && ys->dtype == xs->dtype && xs->dtype != MIM_CHAR) {
