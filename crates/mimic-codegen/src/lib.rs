@@ -2388,6 +2388,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_each_fn" => ptr.fn_type(&[p, p], false),
             "mim_map_lit" => ptr.fn_type(&[i64t, p, p], false),
             "mim_gather" | "mim_trail" | "mim_trail_own" => ptr.fn_type(&[p, p], false),
+            "mim_reserve_own" => ptr.fn_type(&[p, i64t], false),
             "mim_evolve" => ptr.fn_type(&[p, i64t, p], false),
             "mim_settle" => ptr.fn_type(&[p, p, p], false),
             "mim_cstr_dup" => ptr.fn_type(&[p], false),
