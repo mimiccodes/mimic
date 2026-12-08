@@ -1378,6 +1378,143 @@ void mim_step_exit(int32_t old) {
 }
 #endif
 
+/* Blocks of values past the pools: malloc's, except on Windows, where a
+ * block of a megabyte or more gets address space of its own, reserved four
+ * times over (64 MB at least) and committed as it is used. Growing it
+ * (push, concat onto it) then commits more pages in place: Windows' heap
+ * moved such a block at every doubling, copying it and touching fresh
+ * pages for it (a list of 10 million numbers built by push: twice its
+ * size in page faults, and its size again in copies). The blocks are
+ * listed, so that freeing or growing one can tell them from malloc's. */
+#ifdef _WIN32
+#include <malloc.h>
+#define VM_MIN ((size_t)1 << 20)
+#define VM_GRAIN ((size_t)64 << 10)
+typedef struct {
+    char *base;
+    size_t reserved, committed;
+} vm_block;
+static vm_block *g_vm;
+static int g_vm_n, g_vm_cap;
+static int32_t g_vm_lock;
+static void vm_lock(void) {
+    while (__atomic_exchange_n(&g_vm_lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&g_vm_lock, __ATOMIC_RELAXED)) YieldProcessor();
+}
+static void vm_unlock(void) { __atomic_store_n(&g_vm_lock, 0, __ATOMIC_RELEASE); }
+static size_t vm_round(size_t n) { return (n + VM_GRAIN - 1) & ~(VM_GRAIN - 1); }
+/* (under the lock) the index of p's block, or -1 */
+static int vm_find(const void *p) {
+    for (int i = 0; i < g_vm_n; i++)
+        if (g_vm[i].base == (const char *)p) return i;
+    return -1;
+}
+static void *vm_new(size_t n) {
+    size_t res = vm_round(n > (SIZE_MAX / 4) ? n : n * 4);
+    if (res < ((size_t)64 << 20)) res = (size_t)64 << 20;
+    char *base = (char *)VirtualAlloc(NULL, res, MEM_RESERVE, PAGE_READWRITE);
+    if (!base) return NULL;
+    size_t com = vm_round(n);
+    if (!VirtualAlloc(base, com, MEM_COMMIT, PAGE_READWRITE)) {
+        VirtualFree(base, 0, MEM_RELEASE);
+        return NULL;
+    }
+    vm_lock();
+    if (g_vm_n == g_vm_cap) {
+        int cap = g_vm_cap ? g_vm_cap * 2 : 64;
+        vm_block *nb = (vm_block *)realloc(g_vm, sizeof(vm_block) * (size_t)cap);
+        if (!nb) {
+            vm_unlock();
+            VirtualFree(base, 0, MEM_RELEASE);
+            return NULL;
+        }
+        g_vm = nb;
+        g_vm_cap = cap;
+    }
+    g_vm[g_vm_n++] = (vm_block){base, res, com};
+    vm_unlock();
+    return base;
+}
+/* A fresh block of a few megabytes comes from malloc: a list made at its
+ * full size and dropped again (a new grid each step) is served from the
+ * heap's freed pages, where a reservation of its own would fault every page
+ * anew each time. Past VM_FRESH the heap maps and unmaps the block itself
+ * anyway, so it gets a reservation, with room to grow in place. */
+#define VM_FRESH ((size_t)16 << 20)
+static void *big_malloc(size_t n) {
+    if (n >= VM_FRESH) {
+        void *p = vm_new(n);
+        if (p) return p;
+    }
+    return malloc(n);
+}
+static void big_free(void *p) {
+    if (!p) return;
+    vm_lock();
+    int i = vm_find(p);
+    if (i >= 0) {
+        g_vm[i] = g_vm[--g_vm_n];
+        vm_unlock();
+        VirtualFree(p, 0, MEM_RELEASE);
+        return;
+    }
+    vm_unlock();
+    free(p);
+}
+/* the bytes p may use without growing */
+static size_t big_usable(void *p) {
+    vm_lock();
+    int i = vm_find(p);
+    size_t n = i >= 0 ? g_vm[i].committed : 0;
+    vm_unlock();
+    return i >= 0 ? n : _msize(p);
+}
+static void *big_realloc(void *p, size_t n) {
+    if (!p) return big_malloc(n);
+    vm_lock();
+    int i = vm_find(p);
+    if (i >= 0) {
+        vm_block b = g_vm[i];
+        if (n <= b.committed) {
+            vm_unlock();
+            return p;
+        }
+        if (n <= b.reserved) {
+            size_t com = vm_round(n);
+            if (com > b.reserved) com = b.reserved;
+            if (VirtualAlloc(b.base + b.committed, com - b.committed, MEM_COMMIT, PAGE_READWRITE)) {
+                g_vm[i].committed = com;
+                vm_unlock();
+                return p;
+            }
+        }
+        vm_unlock();
+        /* past its reservation: a new block, the old one copied and freed */
+        void *q = vm_new(n);
+        if (!q) q = malloc(n);
+        if (!q) return NULL;
+        memcpy(q, p, b.committed < n ? b.committed : n);
+        big_free(p);
+        return q;
+    }
+    vm_unlock();
+    if (n >= VM_MIN) {
+        size_t old = _msize(p);
+        void *q = vm_new(n);
+        if (q) {
+            memcpy(q, p, old < n ? old : n);
+            free(p);
+            return q;
+        }
+    }
+    return realloc(p, n);
+}
+#else
+#define big_malloc malloc
+#define big_free free
+#define big_realloc realloc
+#endif
+
 /* A block of megabytes on Linux: backed by 2 MB pages where the system
  * allows it (transparent huge pages, `madvise` mode): its first touch
  * faults once per 2 MB instead of once per 4 KB, each fault zeroing a page
@@ -1424,7 +1561,7 @@ void mim_loop_close(void) {
 static void spares_drop_below(size_t bytes) {
     for (int k = 0; k < SPARES; k++)
         if (t_spare[k].v && t_spare[k].bytes < bytes) {
-            free(t_spare[k].v);
+            big_free(t_spare[k].v);
             t_spare[k].v = NULL;
         }
 }
@@ -1433,7 +1570,7 @@ static void spares_drop_below(size_t bytes) {
 static void spares_drop(void) {
     for (int k = 0; k < SPARES; k++)
         if (t_spare[k].v) {
-            free(t_spare[k].v);
+            big_free(t_spare[k].v);
             t_spare[k].v = NULL;
         }
 }
@@ -1504,7 +1641,7 @@ static mim_val *alloc(int dtype, int rank, int64_t len) {
         h->free[c] = *(mim_val **)v;
         h->free_len[c]--;
     } else {
-        v = (mim_val *)malloc(sizeof(mim_val) + bytes);
+        v = (mim_val *)big_malloc(sizeof(mim_val) + bytes);
         if (!v) mim_panic("out of memory");
         mim_big_pages(v, sizeof(mim_val) + bytes);
     }
@@ -1593,7 +1730,7 @@ static void free_block(heap_state *h, mim_val *v) {
         h->free_len[c]++;
     } else if (!spare_keep(v, bytes)) {
         if (t_loop_depth <= 0 && (t_spare[0].v || t_spare[1].v)) spares_drop();
-        free(v);
+        big_free(v);
     }
 }
 
