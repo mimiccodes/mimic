@@ -1065,6 +1065,24 @@ fn contracts() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A program's arguments arrive as they were given: spaces, quotes,
+/// backslashes (on Windows the runtime splits the command line itself, by
+/// the system's rules), letters past ASCII and an empty one.
+#[test]
+fn program_arguments() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-args-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("a.mim");
+    std::fs::write(&f, "module main\n\nfn main() {\n    os::args() ¨ (a => print(\"[{a}]\"))\n}\n").unwrap();
+    let given = ["plain", "two words", "say \"hi\"", "back\\slash", "end\\", "tab\there", "", "héllo 日本", "a\\\"b", "\"\""];
+    let out = mimic().arg("run").arg(&f).arg("--").args(given).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want: String = given.iter().map(|a| format!("[{a}]\n")).collect();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Property tests: `test "…" for xs: [i64]` runs generated inputs, and a
 /// failure is shrunk to the smallest case, the same on every run.
 #[test]
