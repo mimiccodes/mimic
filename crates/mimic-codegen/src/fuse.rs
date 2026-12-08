@@ -281,7 +281,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// A list of lists whose rows are lists of numbers on the heap (each
     /// row lent to the element's function as it is).
-    fn rows_in(&self, t: Ty) -> bool {
+    pub(crate) fn rows_in(&self, t: Ty) -> bool {
         matches!(t, Ty::Arr(El::Rows(id), _) if matches!(types::rows_of(id), Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool, 0)))
     }
 
