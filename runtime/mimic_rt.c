@@ -1272,6 +1272,11 @@ static inline size_t payload_bytes(int dtype, int64_t len) {
  * and an empty one takes a batch from there before it carves a new chunk.
  * (Threads never contend in malloc for small values.) */
 #define CHUNK_BYTES (256 * 1024)
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+#define HUGE_CHUNK ((size_t)2 << 20) /* (a 2 MB page; chunks of two) */
+#define HUGE_AFTER 4                 /* chunks of 256 KB first */
+static __thread int t_chunks[SIZE_CLASSES];
+#endif
 #define POOL_BATCH 4096
 typedef struct {
     int32_t lock;
@@ -1328,7 +1333,21 @@ static void refill(heap_state *h, int c) {
     }
     size_t block = sizeof(mim_val) + class_bytes[c];
     size_t nb = CHUNK_BYTES / block;
-    char *chunk = (char *)malloc(nb * block);
+    char *chunk = NULL;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    /* a thread past a megabyte of one size's blocks: chunks of 4 MB on 2 MB
+     * pages, as big blocks have (mim_big_pages). Each 4 KB of a chunk
+     * faulted on its first touch, the kernel zeroing it: brackets' 57 MB of
+     * texts and tuples, 8% of its time on Linux */
+    if (++t_chunks[c] > HUGE_AFTER) {
+        chunk = (char *)aligned_alloc(HUGE_CHUNK, HUGE_CHUNK * 2);
+        if (chunk) {
+            madvise(chunk, HUGE_CHUNK * 2, MADV_HUGEPAGE);
+            nb = HUGE_CHUNK * 2 / block;
+        }
+    }
+#endif
+    if (!chunk) chunk = (char *)malloc(nb * block);
     if (!chunk) mim_panic("out of memory");
     for (size_t i = nb; i-- > 0;) {
         mim_val *b = (mim_val *)(chunk + i * block);
