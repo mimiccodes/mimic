@@ -284,22 +284,16 @@ impl Program {
             let FnKind::User(d) = &mut self.fns[fid].kind else { continue };
             // the body is taken out while it is rewritten, and put back below
             let mut body = std::mem::take(&mut d.body);
-            // names this function binds (parameters, lets, lambda parameters):
+            // the paths naming a local (a parameter, a `let` of an enclosing
+            // block, a lambda's, arm's or pattern's name) where they stand:
             // those are its own, not the standard functions of the same name
-            let mut locals: Vec<String> = d.params.iter().map(|q| q.name.clone()).collect();
-            for st in &body.stmts {
-                match st {
-                    Stmt::Let { name, .. } | Stmt::LetElse { name, .. } => locals.push(name.clone()),
-                    Stmt::LetTuple { names, .. } => locals.extend(names.iter().cloned()),
-                    _ => {}
-                }
-            }
-            body.walk(&mut |x: &Expr| {
-                if let ExprKind::Lambda { params, .. } = &x.kind {
-                    locals.extend(params.iter().cloned());
-                }
-            });
-            body.walk_mut(&mut |e: &mut Expr| match &mut e.kind {
+            // (`let sort = [5, 6]` in a lambda was read as `sort`, 2026-12-08;
+            // a `sort` elsewhere in the function is still the function)
+            let params: Vec<String> = d.params.iter().map(|q| q.name.clone()).collect();
+            let locals = local_paths(&body, &params);
+            body.walk_mut(&mut |e: &mut Expr| {
+                let at = &*e as *const Expr as usize;
+                match &mut e.kind {
                 ExprKind::Path(path) => {
                     // a runtime function (`math::sqrt`) as a value: the lambda calling it
                     let intrinsic_arity = match self.lookup(module, path) {
@@ -311,7 +305,7 @@ impl Program {
                     };
                     if let Some(n) = intrinsic_arity
                         && n > 0
-                        && !(path.len() == 1 && (locals.contains(&path[0])))
+                        && !(path.len() == 1 && locals.contains(&at))
                     {
                         let params: Vec<String> = (0..n).map(|i| format!("{PARAM}{i}")).collect();
                         let span = e.span;
@@ -341,6 +335,7 @@ impl Program {
                     }
                 }
                 _ => {}
+                }
             });
             if let FnKind::User(d) = &mut self.fns[fid].kind {
                 d.body = body;
@@ -2650,4 +2645,77 @@ fn insert_arms(src: &str, span: Span, arms: &[String]) -> Option<Edit> {
         let sep = if trimmed.ends_with('{') || trimmed.ends_with(',') { " " } else { ", " };
         Some(Edit { file: None, span: mimic_syntax::span_at(src, at, at), text: format!("{sep}{}", arms.join(", ")) })
     }
+}
+
+/// The addresses of the one-name paths in `body` that name a local where they
+/// stand: a function parameter (`params`), a `let` of a block around them
+/// (anywhere in that block: a use before the `let` counts too, and then
+/// cannot be the standard function's value, E0803 says so), a lambda's or
+/// arm's parameter, or a name a `match` arm's pattern binds. Addresses: the
+/// rewrite after changes nodes in place and moves none.
+fn local_paths(body: &Block, params: &[String]) -> std::collections::HashSet<usize> {
+    let mut out = std::collections::HashSet::new();
+    fn mark(out: &mut std::collections::HashSet<usize>, names: &[String], walk: &mut dyn FnMut(&mut dyn FnMut(&Expr))) {
+        if names.is_empty() {
+            return;
+        }
+        walk(&mut |x: &Expr| {
+            if let ExprKind::Path(p) = &x.kind
+                && p.len() == 1
+                && names.contains(&p[0])
+            {
+                out.insert(x as *const Expr as usize);
+            }
+        });
+    }
+    fn in_block(out: &mut std::collections::HashSet<usize>, b: &Block) {
+        let mut names = Vec::new();
+        for st in &b.stmts {
+            match st {
+                Stmt::Let { name, .. } | Stmt::LetElse { name, .. } => names.push(name.clone()),
+                Stmt::LetTuple { names: ns, .. } => names.extend(ns.iter().cloned()),
+                _ => {}
+            }
+        }
+        mark(out, &names, &mut |f| b.walk(f));
+        for st in &b.stmts {
+            match st {
+                Stmt::While { body, .. } => in_block(out, body),
+                Stmt::LetElse { els, .. } => in_block(out, els),
+                _ => {}
+            }
+        }
+    }
+    mark(&mut out, params, &mut |f| body.walk(f));
+    in_block(&mut out, body);
+    let mut inner: Vec<*const Expr> = Vec::new();
+    body.walk(&mut |e| inner.push(e as *const Expr));
+    for e in inner {
+        // SAFETY: the addresses are of nodes of `body`, borrowed for this whole function
+        let e = unsafe { &*e };
+        match &e.kind {
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => in_block(&mut out, b),
+            ExprKind::If { then, .. } => in_block(&mut out, then),
+            ExprKind::Lambda { params, body } => mark(&mut out, params, &mut |f| body.walk(f)),
+            ExprKind::Arms { params, body } => {
+                let names: Vec<String> = params.iter().map(|(n, _)| n.clone()).collect();
+                mark(&mut out, &names, &mut |f| body.walk(f));
+                in_block(&mut out, body);
+            }
+            ExprKind::Match { arms, .. } => {
+                for a in arms {
+                    let mut names = Vec::new();
+                    a.pat.bound_names(&mut names);
+                    mark(&mut out, &names, &mut |f| {
+                        a.body.walk(f);
+                        if let Some(g) = &a.guard {
+                            g.walk(f);
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
