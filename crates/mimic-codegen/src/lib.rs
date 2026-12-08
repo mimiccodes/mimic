@@ -1572,13 +1572,31 @@ impl<'ctx> Cg<'ctx, '_> {
         let null = self.b.build_is_null(p, "").s()?;
         self.b.build_conditional_branch(null, done, go).s()?;
         self.b.position_at_end(go);
-        // (the inline release where there is a heap: a grid of rows held
-        // once given back without the runtime, sudokucheck's loop)
-        if self.heap_ok() {
-            self.release(p)?;
-        } else {
-            self.call_rt("mim_release", &[p.into()])?;
+        self.call_rt("mim_release", &[p.into()])?;
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        Ok(())
+    }
+
+    /// release_out for a value of type `ty`: a list of lists of numbers,
+    /// where there is a heap, through `_mimic_release_rows` (rows and list
+    /// given back without the runtime: sudokucheck's grid, released before
+    /// each self-call); anything else as release_out.
+    fn release_typed(&self, p: PointerValue<'ctx>, ty: Ty) -> R<()> {
+        if !(self.heap_ok() && self.rows_in(ty)) {
+            return self.release_out(p);
         }
+        let f = self.b.get_insert_block().and_then(|b| b.get_parent()).ok_or("internal compiler error: release outside a function")?;
+        let go = self.ctx.append_basic_block(f, "rel");
+        let done = self.ctx.append_basic_block(f, "rel_done");
+        let null = self.b.build_is_null(p, "").s()?;
+        self.b.build_conditional_branch(null, done, go).s()?;
+        self.b.position_at_end(go);
+        let known = self.cur_fn.and_then(|f| self.heaps.borrow().iter().find(|(g, _)| *g == f).map(|(_, h)| *h));
+        match known {
+            Some(h) => self.b.build_call(self.release_fn_k(true, true), &[h.into(), p.into()], "").s()?,
+            None => self.b.build_call(self.release_fn_k(false, true), &[p.into()], "").s()?,
+        };
         self.b.build_unconditional_branch(done).s()?;
         self.b.position_at_end(done);
         Ok(())
@@ -1875,21 +1893,25 @@ impl<'ctx> Cg<'ctx, '_> {
     /// fetched only then: releases that free nothing cost nothing more).
     /// (`with_heap`: `_mimic_release_h(heap, v)`, for functions that have it.)
     ///
-    /// A list of lists held once (rank 1, its block in a free list), each
-    /// row released by the numbers-only version (`rows` false: no nesting
-    /// followed, so no depth of calls) and its block given back, all here:
-    /// a sudoku grid of nine rows, made and dropped 400,000 times, cost
-    /// ten runtime frees each (a third of sudokucheck's time).
+    /// `rows` (`_mimic_release_rows`, only where the value is known to be a
+    /// list of lists of numbers, see release_typed): a list of lists held
+    /// once (rank 1, its block in a free list), each row released by the
+    /// plain version (no nesting followed, so no depth of calls) and its
+    /// block given back, all here: a sudoku grid of nine rows, made and
+    /// dropped 400,000 times, cost ten runtime frees each (a third of
+    /// sudokucheck's time). Not in the plain version: a larger
+    /// `_mimic_release` everywhere made text loops 5-10% slower (regex,
+    /// translit, utf8 on x86).
     fn release_fn(&self, with_heap: bool) -> FunctionValue<'ctx> {
-        self.release_fn_k(with_heap, true)
+        self.release_fn_k(with_heap, false)
     }
 
     fn release_fn_k(&self, with_heap: bool, rows: bool) -> FunctionValue<'ctx> {
         let name = match (with_heap, rows) {
-            (true, true) => "_mimic_release_h",
-            (false, true) => "_mimic_release",
-            (true, false) => "_mimic_release_flat_h",
-            (false, false) => "_mimic_release_flat",
+            (true, true) => "_mimic_release_rows_h",
+            (false, true) => "_mimic_release_rows",
+            (true, false) => "_mimic_release_h",
+            (false, false) => "_mimic_release",
         };
         if let Some(f) = self.module.get_function(name) {
             return f;
@@ -3724,7 +3746,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 } else if !self.tail_calls.is_empty() {
                     // (a function that calls itself last: checked for the
                     // null an early release left, see release_out)
-                    self.release_out(cur.into_pointer_value())?;
+                    self.release_typed(cur.into_pointer_value(), l.ty)?;
                 } else {
                     self.call_rt("mim_release", &[cur.into()])?;
                 }
@@ -6645,12 +6667,12 @@ impl<'ctx> Cg<'ctx, '_> {
         // in place instead of copying it at every level of a `find`)
         for (j, name) in std::mem::take(&mut self.after_args) {
             if consumed.get(j).copied().unwrap_or(false)
-                && let Some(slot) = self.lookup(&name).filter(|l| l.owned).map(|l| l.slot)
+                && let Some((slot, lty)) = self.lookup(&name).filter(|l| l.owned).map(|l| (l.slot, l.ty))
             {
                 // (checked for null: a variable that moved into the call
                 // left one, and the release then folds away)
                 let cur = self.b.build_load(self.ptr, slot, "").s()?;
-                self.release_out(cur.into_pointer_value())?;
+                self.release_typed(cur.into_pointer_value(), lty)?;
                 self.b.build_store(slot, self.ptr.const_null()).s()?;
             }
         }
@@ -6682,14 +6704,14 @@ impl<'ctx> Cg<'ctx, '_> {
             };
             // (a number held in a register borrows nothing)
             let borrows = keep.iter().any(|n| !params.contains(n) && self.lookup(n).is_some_and(|l| !l.owned && self.repr(l.ty).is_pointer_type()));
-            let early: Vec<(PointerValue<'ctx>, bool)> =
-                if borrows { Vec::new() } else { self.scopes.iter().flatten().filter(|l| l.owned && !keep.contains(&l.name)).map(|l| (l.slot, l.moves)).collect() };
-            for (slot, moves) in early {
+            let early: Vec<(PointerValue<'ctx>, bool, Ty)> =
+                if borrows { Vec::new() } else { self.scopes.iter().flatten().filter(|l| l.owned && !keep.contains(&l.name)).map(|l| (l.slot, l.moves, l.ty)).collect() };
+            for (slot, moves, lty) in early {
                 let cur = self.b.build_load(self.ptr, slot, "").s()?;
                 if moves {
                     self.release(cur.into_pointer_value())?;
                 } else {
-                    self.release_out(cur.into_pointer_value())?;
+                    self.release_typed(cur.into_pointer_value(), lty)?;
                 }
                 self.b.build_store(slot, self.ptr.const_null()).s()?;
             }
