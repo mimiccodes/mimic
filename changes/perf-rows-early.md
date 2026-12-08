@@ -1,0 +1,2 @@
+Changed
+- `all(rows ¨ test)` and `any(rows ¨ test)` with a pure test over a list of lists stop at the first row that decides, and when the rows are written as `⍳ n ¨ (k => …)` (or in a `let` computed only where it is read) each row is made, tested and released in turn, with no list of rows or of truth values. A list of lists of numbers held once is released by the compiled code itself, rows and all, and `all(sort(xs) == ⍳ n + c)` on up to 64 numbers is checked inline. Checking 400,000 sudoku grids: 2.10 G instructions down to 1.44 G (C 0.54 G).

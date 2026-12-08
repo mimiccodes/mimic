@@ -1572,7 +1572,13 @@ impl<'ctx> Cg<'ctx, '_> {
         let null = self.b.build_is_null(p, "").s()?;
         self.b.build_conditional_branch(null, done, go).s()?;
         self.b.position_at_end(go);
-        self.call_rt("mim_release", &[p.into()])?;
+        // (the inline release where there is a heap: a grid of rows held
+        // once given back without the runtime, sudokucheck's loop)
+        if self.heap_ok() {
+            self.release(p)?;
+        } else {
+            self.call_rt("mim_release", &[p.into()])?;
+        }
         self.b.build_unconditional_branch(done).s()?;
         self.b.position_at_end(done);
         Ok(())
@@ -1868,8 +1874,23 @@ impl<'ctx> Cg<'ctx, '_> {
     /// numbers held once whose block fits a free list (this thread's heap is
     /// fetched only then: releases that free nothing cost nothing more).
     /// (`with_heap`: `_mimic_release_h(heap, v)`, for functions that have it.)
+    ///
+    /// A list of lists held once (rank 1, its block in a free list), each
+    /// row released by the numbers-only version (`rows` false: no nesting
+    /// followed, so no depth of calls) and its block given back, all here:
+    /// a sudoku grid of nine rows, made and dropped 400,000 times, cost
+    /// ten runtime frees each (a third of sudokucheck's time).
     fn release_fn(&self, with_heap: bool) -> FunctionValue<'ctx> {
-        let name = if with_heap { "_mimic_release_h" } else { "_mimic_release" };
+        self.release_fn_k(with_heap, true)
+    }
+
+    fn release_fn_k(&self, with_heap: bool, rows: bool) -> FunctionValue<'ctx> {
+        let name = match (with_heap, rows) {
+            (true, true) => "_mimic_release_h",
+            (false, true) => "_mimic_release",
+            (true, false) => "_mimic_release_flat_h",
+            (false, false) => "_mimic_release_flat",
+        };
         if let Some(f) = self.module.get_function(name) {
             return f;
         }
@@ -1920,20 +1941,78 @@ impl<'ctx> Cg<'ctx, '_> {
             let zero = i32t.const_zero();
             let numfit = b.build_and(num, fits, "").s()?;
             let heap_bb = self.ctx.append_basic_block(f, "heap");
-            b.build_conditional_branch(numfit, heap_bb, slow).s()?;
-            b.position_at_end(heap_bb);
-            let h = if with_heap {
-                f.get_nth_param(0).unwrap().into_pointer_value()
-            } else {
-                b.build_call(self.rt("mim_heap"), &[], "heap").s()?.try_as_basic_value().basic().unwrap().into_pointer_value()
+            let get_heap = |b: &Builder<'ctx>| -> R<PointerValue<'ctx>> {
+                Ok(if with_heap {
+                    f.get_nth_param(0).unwrap().into_pointer_value()
+                } else {
+                    b.build_call(self.rt("mim_heap"), &[], "heap").s()?.try_as_basic_value().basic().unwrap().into_pointer_value()
+                })
             };
             // c < 3 is checked before the free-list length is read
             let c_safe = b.build_select(fits, c, i64t.const_zero(), "").s()?.into_int_value();
+            let hp = if rows {
+                // a list of lists (MIM_BOXED, rank 1) whose block fits
+                let rows_bb = self.ctx.append_basic_block(f, "rows");
+                let is_rows = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(k(4), false), "").s()?;
+                let rowsfit = b.build_and(is_rows, fits, "").s()?;
+                let not_num = self.ctx.append_basic_block(f, "not_num");
+                b.build_conditional_branch(numfit, heap_bb, not_num).s()?;
+                b.position_at_end(not_num);
+                b.build_conditional_branch(rowsfit, rows_bb, slow).s()?;
+                b.position_at_end(rows_bb);
+                let h = get_heap(&b)?;
+                // room for the block after the rows (each row its own check)
+                let lenp = unsafe { b.build_in_bounds_gep(ht, h, &[zero, i32t.const_int(1, false), c_safe], "").s()? };
+                let fl = b.build_load(i32t, lenp, "").s()?.into_int_value();
+                let fl64 = b.build_int_z_extend(fl, i64t, "").s()?;
+                let after = b.build_int_add(fl64, len, "").s()?;
+                let room = b.build_int_compare(IntPredicate::ULT, after, i64t.const_int(1 << 18, false), "").s()?; // FREE_LIST_CAP
+                let loop_pre = self.ctx.append_basic_block(f, "rows_pre");
+                let loop_head = self.ctx.append_basic_block(f, "rows_head");
+                let loop_step = self.ctx.append_basic_block(f, "rows_step");
+                b.build_conditional_branch(room, loop_pre, slow).s()?;
+                b.position_at_end(loop_pre);
+                let flat = self.release_fn_k(true, false);
+                let data = unsafe { b.build_in_bounds_gep(vt, v, &[i64t.const_int(1, false)], "rows").s()? };
+                b.build_unconditional_branch(loop_head).s()?;
+                b.position_at_end(loop_head);
+                let jp = b.build_phi(i64t, "j").s()?;
+                let j = jp.as_basic_value().into_int_value();
+                let more = b.build_int_compare(IntPredicate::SLT, j, len, "").s()?;
+                b.build_conditional_branch(more, loop_step, push_bb).s()?;
+                b.position_at_end(loop_step);
+                let rp = unsafe { b.build_in_bounds_gep(self.ptr, data, &[j], "").s()? };
+                let row = b.build_load(self.ptr, rp, "row").s()?;
+                b.build_call(flat, &[h.into(), row.into()], "").s()?;
+                let j1 = b.build_int_add(j, i64t.const_int(1, false), "").s()?;
+                b.build_unconditional_branch(loop_head).s()?;
+                jp.add_incoming(&[(&i64t.const_zero(), loop_pre), (&j1, loop_step)]);
+                // (the numbers' way, the same block length check)
+                b.position_at_end(heap_bb);
+                let h2 = get_heap(&b)?;
+                let lenp2 = unsafe { b.build_in_bounds_gep(ht, h2, &[zero, i32t.const_int(1, false), c_safe], "").s()? };
+                let fl2 = b.build_load(i32t, lenp2, "").s()?.into_int_value();
+                let room2 = b.build_int_compare(IntPredicate::ULT, fl2, i32t.const_int(1 << 18, false), "").s()?; // FREE_LIST_CAP
+                b.build_conditional_branch(room2, push_bb, slow).s()?;
+                b.position_at_end(push_bb);
+                let hp = b.build_phi(self.ptr, "h").s()?;
+                hp.add_incoming(&[(&h, loop_head), (&h2, heap_bb)]);
+                hp.as_basic_value().into_pointer_value()
+            } else {
+                b.build_conditional_branch(numfit, heap_bb, slow).s()?;
+                b.position_at_end(heap_bb);
+                let h = get_heap(&b)?;
+                let lenp = unsafe { b.build_in_bounds_gep(ht, h, &[zero, i32t.const_int(1, false), c_safe], "").s()? };
+                let fl = b.build_load(i32t, lenp, "").s()?.into_int_value();
+                let room = b.build_int_compare(IntPredicate::ULT, fl, i32t.const_int(1 << 18, false), "").s()?; // FREE_LIST_CAP
+                b.build_conditional_branch(room, push_bb, slow).s()?;
+                b.position_at_end(push_bb);
+                h
+            };
+            let h = hp;
+            // (the length read again: the rows may have pushed blocks of this class)
             let lenp = unsafe { b.build_in_bounds_gep(ht, h, &[zero, i32t.const_int(1, false), c_safe], "").s()? };
             let fl = b.build_load(i32t, lenp, "").s()?.into_int_value();
-            let room = b.build_int_compare(IntPredicate::ULT, fl, i32t.const_int(1 << 18, false), "").s()?; // FREE_LIST_CAP
-            b.build_conditional_branch(room, push_bb, slow).s()?;
-            b.position_at_end(push_bb);
             // (MIMIC_COUNT_RC=1: the one release that does not reach the
             // runtime, counted there; the code around stays as it is)
             if counting_rc() {
@@ -7240,9 +7319,66 @@ impl<'ctx> Cg<'ctx, '_> {
         let len = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?.into_int_value();
         let ne = self.b.build_int_compare(IntPredicate::NE, len, n, "").s()?;
         self.panic_if(ne, "length mismatch between arrays in an elementwise operation")?;
+        // a list of i64 (rank 1) of at most 64: the runtime's bit loop here
+        // (a sudoku's 27 groups per grid: the call was a sixth of the time)
+        let f = self.cur_fn.ok_or("internal compiler error: a check outside a function")?;
+        let kind = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 1, "").s()?, "kind").s()?.into_int_value();
+        let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+        let ik = if little { 1u64 << 32 } else { 1 }; // dtype MIM_I64 (0), rank 1
+        let is_i = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(ik, false), "").s()?;
+        let small = self.b.build_int_compare(IntPredicate::ULE, n, i64t.const_int(64, false), "").s()?;
+        let fast = self.b.build_and(is_i, small, "").s()?;
+        let (fast_bb, head, step, tail, slow_bb, join) = (
+            self.ctx.append_basic_block(f, "perm_fast"),
+            self.ctx.append_basic_block(f, "perm_head"),
+            self.ctx.append_basic_block(f, "perm_step"),
+            self.ctx.append_basic_block(f, "perm_tail"),
+            self.ctx.append_basic_block(f, "perm_slow"),
+            self.ctx.append_basic_block(f, "perm_done"),
+        );
+        self.b.build_conditional_branch(fast, fast_bb, slow_bb).s()?;
+        self.b.position_at_end(fast_bb);
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i64t.const_int(1, false)], "elems").s()? };
+        self.b.build_unconditional_branch(head).s()?;
+        self.b.position_at_end(head);
+        let (ip, sp, op) = (self.b.build_phi(i64t, "i").s()?, self.b.build_phi(i64t, "seen").s()?, self.b.build_phi(i64t, "out").s()?);
+        let (i, seen, out) = (ip.as_basic_value().into_int_value(), sp.as_basic_value().into_int_value(), op.as_basic_value().into_int_value());
+        let more = self.b.build_int_compare(IntPredicate::SLT, i, n, "").s()?;
+        self.b.build_conditional_branch(more, step, tail).s()?;
+        self.b.position_at_end(step);
+        let ep = unsafe { self.b.build_in_bounds_gep(i64t, data, &[i], "").s()? };
+        let x = self.b.build_load(i64t, ep, "x").s()?.into_int_value();
+        let k = self.b.build_int_sub(x, c, "").s()?;
+        let outside = self.b.build_int_compare(IntPredicate::UGE, k, n, "").s()?;
+        let out1 = self.b.build_or(out, self.b.build_int_z_extend(outside, i64t, "").s()?, "").s()?;
+        let bit = self.b.build_left_shift(i64t.const_int(1, false), self.b.build_and(k, i64t.const_int(63, false), "").s()?, "").s()?;
+        let seen1 = self.b.build_or(seen, bit, "").s()?;
+        let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+        self.b.build_unconditional_branch(head).s()?;
+        ip.add_incoming(&[(&i64t.const_zero(), fast_bb), (&i1, step)]);
+        sp.add_incoming(&[(&i64t.const_zero(), fast_bb), (&seen1, step)]);
+        op.add_incoming(&[(&i64t.const_zero(), fast_bb), (&out1, step)]);
+        self.b.position_at_end(tail);
+        // all n bits: (1 << n) - 1, all ones at 64 (the shift by 64 avoided)
+        let is64 = self.b.build_int_compare(IntPredicate::EQ, n, i64t.const_int(64, false), "").s()?;
+        let sh = self.b.build_and(n, i64t.const_int(63, false), "").s()?;
+        let want = self.b.build_int_sub(self.b.build_left_shift(i64t.const_int(1, false), sh, "").s()?, i64t.const_int(1, false), "").s()?;
+        let want = self.b.build_select(is64, i64t.const_all_ones(), want, "").s()?.into_int_value();
+        let none_out = self.b.build_int_compare(IntPredicate::EQ, out, i64t.const_zero(), "").s()?;
+        let all_seen = self.b.build_int_compare(IntPredicate::EQ, seen, want, "").s()?;
+        let ok_fast = self.b.build_and(none_out, all_seen, "").s()?;
+        let tail_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(join).s()?;
+        self.b.position_at_end(slow_bb);
         let r = self.call_rt("mim_perm_range", &[p.into(), n.into(), c.into()])?.unwrap().into_int_value();
+        let ok_slow = self.b.build_int_compare(IntPredicate::NE, r, i64t.const_zero(), "").s()?;
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(join).s()?;
+        self.b.position_at_end(join);
+        let okp = self.b.build_phi(self.ctx.bool_type(), "perm_ok").s()?;
+        okp.add_incoming(&[(&ok_fast, tail_end), (&ok_slow, slow_end)]);
         self.drop_tmp(xs)?;
-        Ok(Some(V::B(self.b.build_int_compare(IntPredicate::NE, r, i64t.const_zero(), "").s()?)))
+        Ok(Some(V::B(okp.as_basic_value().into_int_value())))
     }
 
     pub(crate) fn sort_call_arg<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
@@ -7976,6 +8112,17 @@ impl<'ctx> Cg<'ctx, '_> {
                     && self.p.mods[self.p.fns[fid].module].package == "std"
                     && args.len() == 1
                     && let Some(v) = self.perm_range_all(&args[0])?
+                {
+                    return self.as_ty(v, ty, "result of `all`");
+                }
+                // all(rows ¨ ok), any(…): a pure test of each row, stopping
+                // at the first that decides (rows made as they are tested)
+                if let FnKind::User(_) = &self.p.fns[fid].kind
+                    && matches!(self.p.fns[fid].name.as_str(), "all" | "any")
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && self.p.mods[self.p.fns[fid].module].package == "std"
+                    && args.len() == 1
+                    && let Some(v) = self.rows_all_any(self.p.fns[fid].name == "all", &args[0])?
                 {
                     return self.as_ty(v, ty, "result of `all`");
                 }
@@ -10191,6 +10338,170 @@ impl<'ctx> Cg<'ctx, '_> {
         accp.add_incoming(&[(&acc0, pre), (&a1, latch)]);
         self.b.position_at_end(done);
         Ok(Some(V::P(acc, true)))
+    }
+
+    /// `all(xs ¨ f)` / `any(xs ¨ f)`, `xs` a list of lists of numbers and
+    /// `f` a pure test of one: a loop stopping at the first row that
+    /// decides, as C's `for … if (!ok(row)) return 0` does, with no list of
+    /// truth values. `xs` written (or sunk, see sink_candidate) as
+    /// `⍳ n ¨ (k => …row…)`: each row made, tested and released in turn,
+    /// no list of rows either (sudokucheck's columns and boxes: one box
+    /// made of nine when the first is wrong). `f` pure, so not running it
+    /// on the rows after changes nothing but the time (and a row's own
+    /// failure, as a lazy `let`'s). Anything else: `None`, nothing emitted.
+    fn rows_all_any(&mut self, all: bool, arg: &Expr) -> R<Option<V<'ctx>>> {
+        let ExprKind::Prim { prim: Prim::Each, args } = &arg.kind else { return Ok(None) };
+        if args.len() != 2 || !matches!(self.ty_of(arg), Ty::Arr(El::Bool, _)) || !self.rows_in(self.ty_of(&args[0])) {
+            return Ok(None);
+        }
+        let Some(fun) = self.cur_fn else { return Ok(None) };
+        if !self.purity.operand_is_pure(self.p, self.cur_mod, self.cur_fid, &args[1]) {
+            return Ok(None);
+        }
+        let Ty::Arr(El::Rows(rid), _) = self.ty_of(&args[0]) else { return Ok(None) };
+        let row_t = types::rows_of(rid);
+        // the test: its function, what it captures, and an i32 0 when it is
+        // the native kind (a fresh native stack)
+        let (test, tcaps, native): (FunctionValue<'ctx>, Vec<(String, Ty)>, bool) = match &args[1].kind {
+            ExprKind::Lambda { params, body } if params.len() == 1 => {
+                let Some((pts, rt)) = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&args[1])).cloned()) else { return Ok(None) };
+                if pts.first() != Some(&row_t) || rt != Ty::Bool {
+                    return Ok(None);
+                }
+                let caps = self.captures(params, body);
+                let (f, _, _) = self.lambda_fn_with(&args[1], &caps)?;
+                (f, caps, false)
+            }
+            ExprKind::Path(path) => {
+                let Ok(tfid) = self.resolve_fn(path) else { return Ok(None) };
+                if !matches!(self.p.fns[tfid].kind, FnKind::User(_)) {
+                    return Ok(None);
+                }
+                let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&id(arg)).cloned()) else { return Ok(None) };
+                let spec = self.spec(&k)?;
+                if spec.params.len() != 1 || spec.params[0] != row_t || spec.ret != Ty::Bool {
+                    return Ok(None);
+                }
+                let kind = if self.plan.entered.contains(&tfid) { Kind::Native } else { Kind::Plain };
+                (self.request(&k, kind)?, Vec::new(), kind == Kind::Native)
+            }
+            _ => return Ok(None),
+        };
+        // where the rows come from: `⍳ n ¨ (k => row)` (written there or
+        // in a sunk `let`), or a list held
+        let sunk = match &args[0].kind {
+            ExprKind::Path(p) if p.len() == 1 => self.sunk.iter().rposition(|(n, _)| *n == p[0]),
+            _ => None,
+        };
+        // SAFETY: sunk expressions point into the Program's AST, which outlives codegen
+        let src: &Expr = match sunk {
+            Some(k) => unsafe { &*self.sunk[k].1 },
+            None => &args[0],
+        };
+        let maker = match &src.kind {
+            ExprKind::Prim { prim: Prim::Each, args: ma }
+                if ma.len() == 2
+                    && matches!(&ma[0].kind, ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1 && self.ty_of(&ia[0]) == Ty::I64)
+                    && matches!(&ma[1].kind, ExprKind::Lambda { params, body } if params.len() == 1 && !mimic_ir::heavy_body(self.p, self.cur_mod, body))
+                    && self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&ma[1]))).is_some_and(|(pts, rt)| pts.first() == Some(&Ty::I64) && *rt == row_t) =>
+            {
+                Some(ma)
+            }
+            _ => None,
+        };
+        let load_caps = |cg: &mut Self, caps: &[(String, Ty)]| -> R<Vec<BasicMetadataValueEnum<'ctx>>> {
+            let mut out = Vec::new();
+            for (name, _) in caps {
+                let l = cg.lookup(name).ok_or("internal compiler error: captured variable")?;
+                let (slot, lt) = (l.slot, l.ty);
+                out.push(cg.b.build_load(cg.repr(lt), slot, name).s()?.into());
+            }
+            Ok(out)
+        };
+        let i64t = self.ctx.i64_type();
+        // (rows made here: the maker and its captures; else the list)
+        let (n, made, held) = match maker {
+            Some(ma) => {
+                if let Some(k) = sunk {
+                    self.sunk.remove(k);
+                }
+                let ExprKind::Prim { args: ia, .. } = &ma[0].kind else { unreachable!() };
+                let ExprKind::Lambda { params, body } = &ma[1].kind else { unreachable!() };
+                let caps = self.captures(params, body);
+                let (mf, _, _) = self.lambda_fn_with(&ma[1], &caps)?;
+                let nv = self.expr(&ia[0])?;
+                let n = self.to_i64(nv)?;
+                // (as ⍳ itself: a negative count stops the program)
+                let neg = self.b.build_int_compare(IntPredicate::SLT, n, i64t.const_zero(), "").s()?;
+                let bad_bb = self.ctx.append_basic_block(fun, "rows_test_negative");
+                let ok_bb = self.ctx.append_basic_block(fun, "rows_test_count");
+                self.b.build_conditional_branch(neg, bad_bb, ok_bb).s()?;
+                self.b.position_at_end(bad_bb);
+                let m = self.global_cstr("⍳ (iota) of a negative number");
+                self.call_rt("mim_panic", &[m.into()])?;
+                self.b.build_unreachable().s()?;
+                self.b.position_at_end(ok_bb);
+                let mcaps = load_caps(self, &caps)?;
+                (n, Some((mf, mcaps)), None)
+            }
+            None => {
+                let v = self.expr(&args[0])?;
+                let v = self.boxed(v)?;
+                let (n, data) = self.vec_header(v, El::Rows(rid))?;
+                (n, None, Some((v, data.into_pointer_value())))
+            }
+        };
+        let tcapv = load_caps(self, &tcaps)?;
+        let pre = self.b.get_insert_block().unwrap();
+        let head = self.ctx.append_basic_block(fun, "rows_test");
+        let step = self.ctx.append_basic_block(fun, "rows_test_step");
+        let done = self.ctx.append_basic_block(fun, "rows_test_done");
+        self.b.build_unconditional_branch(head).s()?;
+        self.b.position_at_end(head);
+        let ip = self.b.build_phi(i64t, "i").s()?;
+        let i = ip.as_basic_value().into_int_value();
+        let more = self.b.build_int_compare(IntPredicate::SLT, i, n, "").s()?;
+        self.b.build_conditional_branch(more, step, done).s()?;
+        self.b.position_at_end(step);
+        let row = match (&made, &held) {
+            (Some((mf, mcaps)), _) => {
+                let mut a: Vec<BasicMetadataValueEnum<'ctx>> = vec![i.into()];
+                a.extend(mcaps.iter().copied());
+                self.b.build_call(*mf, &a, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the function gave nothing")?.into_pointer_value()
+            }
+            (None, Some((_, data))) => {
+                let p = unsafe { self.b.build_in_bounds_gep(self.ptr, *data, &[i], "").s()? };
+                let x = self.b.build_load(self.ptr, p, "row").s()?;
+                self.tbaa(x, "handle")?;
+                x.into_pointer_value()
+            }
+            _ => unreachable!(),
+        };
+        let mut a: Vec<BasicMetadataValueEnum<'ctx>> = vec![row.into()];
+        a.extend(tcapv.iter().copied());
+        if native {
+            a.push(self.ctx.i32_type().const_zero().into());
+        }
+        let r = self.b.build_call(test, &a, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the test gave nothing")?;
+        let r = self.val_of(r, Ty::Bool, false);
+        let r = self.truth(r)?;
+        if made.is_some() {
+            self.release(row)?;
+        }
+        // all: on while true; any: on while false
+        let on = if all { r } else { self.b.build_not(r, "").s()? };
+        let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+        let latch = self.b.get_insert_block().unwrap();
+        self.b.build_conditional_branch(on, head, done).s()?;
+        ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
+        self.b.position_at_end(done);
+        // reached the end: every row passed (all) / none did (any)
+        let ended = self.b.build_int_compare(IntPredicate::SGE, i, n, "").s()?;
+        let res = if all { ended } else { self.b.build_not(ended, "").s()? };
+        if let Some((v, _)) = held {
+            self.drop_tmp(v)?;
+        }
+        Ok(Some(V::B(res)))
     }
 
     /// One character the general way: made (or shared), given to the
