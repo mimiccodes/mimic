@@ -1435,11 +1435,19 @@ static void *vm_new(size_t n) {
     vm_unlock();
     return base;
 }
-/* A fresh block comes from malloc even when big: a list made at its full
- * size and dropped again (a new grid each step) is served from the heap's
- * freed pages, where a reservation of its own would fault every page anew
- * each time. Only growing moves a block into a reservation. */
-static void *big_malloc(size_t n) { return malloc(n); }
+/* A fresh block of a few megabytes comes from malloc: a list made at its
+ * full size and dropped again (a new grid each step) is served from the
+ * heap's freed pages, where a reservation of its own would fault every page
+ * anew each time. Past VM_FRESH the heap maps and unmaps the block itself
+ * anyway, so it gets a reservation, with room to grow in place. */
+#define VM_FRESH ((size_t)16 << 20)
+static void *big_malloc(size_t n) {
+    if (n >= VM_FRESH) {
+        void *p = vm_new(n);
+        if (p) return p;
+    }
+    return malloc(n);
+}
 static void big_free(void *p) {
     if (!p) return;
     vm_lock();
