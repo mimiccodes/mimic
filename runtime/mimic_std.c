@@ -627,8 +627,7 @@ mim_val *mim_std_to_float(mim_val *s) {
 #include <malloc/malloc.h>
 static size_t block_usable(void *p) { return malloc_size(p); }
 #elif defined(_WIN32)
-#include <malloc.h>
-static size_t block_usable(void *p) { return _msize(p); }
+static size_t block_usable(void *p) { return big_usable(p); }
 #else
 #include <malloc.h>
 static size_t block_usable(void *p) { return malloc_usable_size(p); }
@@ -715,7 +714,7 @@ static mim_val *grow_owned(mim_val *xs, int64_t n) {
         size_t cap = need > 2 * old + 4096 ? need + need / 8 : need * 2;
         if (cap < 4096) cap = 4096;
         if (c_old >= SIZE_CLASSES || xs->desc) {
-            mim_val *r = (mim_val *)realloc(xs, sizeof(mim_val) + cap);
+            mim_val *r = (mim_val *)big_realloc(xs, sizeof(mim_val) + cap);
             if (!r) mim_panic("out of memory");
             mim_big_pages(r, sizeof(mim_val) + cap);
             xs = r;
@@ -725,7 +724,7 @@ static mim_val *grow_owned(mim_val *xs, int64_t n) {
             if (r) {
                 cap = room;
             } else {
-                r = (mim_val *)malloc(sizeof(mim_val) + cap);
+                r = (mim_val *)big_malloc(sizeof(mim_val) + cap);
                 if (!r) mim_panic("out of memory");
                 /* (a short list grown into megabytes: backed by 2 MB pages
                  * as any block that size, not faulted in 4 KB at a time) */
