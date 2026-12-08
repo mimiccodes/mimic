@@ -2387,7 +2387,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_await" => ptr.fn_type(&[p], false),
             "mim_each_fn" => ptr.fn_type(&[p, p], false),
             "mim_map_lit" => ptr.fn_type(&[i64t, p, p], false),
-            "mim_gather" | "mim_trail" => ptr.fn_type(&[p, p], false),
+            "mim_gather" | "mim_trail" | "mim_trail_own" => ptr.fn_type(&[p, p], false),
             "mim_evolve" => ptr.fn_type(&[p, i64t, p], false),
             "mim_settle" => ptr.fn_type(&[p, p, p], false),
             "mim_cstr_dup" => ptr.fn_type(&[p], false),
@@ -8362,6 +8362,23 @@ impl<'ctx> Cg<'ctx, '_> {
                         let r = self.b.build_call(f, &[(*list).into(), (*x).into()], "").s()?.try_as_basic_value().basic().unwrap();
                         return self.as_ty(V::P(r.into_pointer_value(), true), ty, "result of `push`");
                     }
+                    // `concat(xs, ys)` with ys a list of numbers of our own
+                    // (a temporary): handed over, xs put in front of it in
+                    // place when it is held once (mim_std_concat_onto)
+                    if !own_first
+                        && m.name == "prelude"
+                        && decl.name == "concat"
+                        && let [xs, V::P(ys, true)] = vals.as_slice()
+                        && matches!(args.get(1).map(|a| self.ty_of(a)), Some(Ty::Arr(El::I64 | El::F64, 0)))
+                    {
+                        let xb = self.boxed(*xs)?;
+                        let f = self.module.get_function("mim_std_concat_onto").unwrap_or_else(|| {
+                            self.module.add_function("mim_std_concat_onto", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false), Some(Linkage::External))
+                        });
+                        let r = self.b.build_call(f, &[self.basic(xb).into(), (*ys).into()], "").s()?.try_as_basic_value().basic().unwrap();
+                        self.drop_tmp(xb)?;
+                        return self.as_ty(V::P(r.into_pointer_value(), true), ty, "result of `concat`");
+                    }
                     let name = if own_first {
                         format!("mim_take_{}", decl.name)
                     } else if m.name == "prelude" {
@@ -8923,6 +8940,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 let r = match prim {
                     Prim::Gather => self.call_rt_ptr("mim_gather", &[self.basic(vals[0]).into(), self.basic(vals[1]).into()])?,
+                    // (a list of our own handed over: scanned in place when
+                    // held once; the runtime releases it)
+                    Prim::Trail if matches!(vals[0], V::P(_, true)) => {
+                        let r = self.call_rt_ptr("mim_trail_own", &[self.basic(vals[0]).into(), self.basic(vals[1]).into()])?;
+                        vals[0] = V::P(self.ptr.const_null(), false);
+                        r
+                    }
                     Prim::Trail => self.call_rt_ptr("mim_trail", &[self.basic(vals[0]).into(), self.basic(vals[1]).into()])?,
                     Prim::Evolve => {
                         let n = self.to_i64(vals[1])?;

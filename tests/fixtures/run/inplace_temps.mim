@@ -1,0 +1,47 @@
+module main
+
+// Lists that die where they are used: a running total written over its
+// list, a map written over the list it reads, `concat([x], rest)` put in
+// front of `rest`; and the same on lists still held elsewhere, kept as
+// they were.
+
+fn gen(n: i64, acc: [f64]) -> [f64] {
+    if n == 0 { acc } else { gen(n - 1, push(acc, n / 4)) }
+}
+
+fn ints(n: i64, acc: [i64]) -> [i64] {
+    if n == 0 { acc } else { ints(n - 1, push(acc, n * 3 % 7)) }
+}
+
+fn halves(xs: [f64]) -> [f64] {
+    let t = xs ▷ trail(+)
+    t / 2
+}
+
+fn main() {
+    let values = gen(100000, [])
+    let n = ≢ values
+    let totals = values ▷ trail(+)
+    let windows = concat([totals[2]], (totals ↓ 3) - (totals ↑ (n - 3)))
+    let averages = windows / 3
+    print("{averages[0]} {averages[n - 3]} {≢ averages}")
+    print(halves(gen(6, [])))
+    // still held: nothing changed under them
+    let ys = gen(6, [])
+    let zs = ys ▷ trail(+)
+    let a = ys / 2
+    let b = concat([1.0, 2.0], ys + 1.0)
+    let c = concat(ys, ys * 2)
+    print(ys)
+    print(zs)
+    print(a)
+    print(b)
+    print(c)
+    let is = ints(12, [])
+    let ts = is ▷ trail(+)
+    let ms = is ▷ trail(⌈)
+    print(is)
+    print(ts)
+    print(ms)
+    print(concat([¯1], ts - 1))
+}

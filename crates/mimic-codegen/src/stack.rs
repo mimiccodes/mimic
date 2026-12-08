@@ -13,13 +13,13 @@ use super::*;
 
 impl<'ctx> Cg<'ctx, '_> {
     /// The kind word (dtype, rank 1) of a list of `dtype`, as read at +8.
-    fn list_kind(&self, dtype: u64) -> u64 {
+    pub(crate) fn list_kind(&self, dtype: u64) -> u64 {
         let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
         if little { (1u64 << 32) | dtype } else { (dtype << 32) | 1 }
     }
 
     /// The list's count is 1: it is this code's alone.
-    fn held_once(&self, p: PointerValue<'ctx>) -> R<IntValue<'ctx>> {
+    pub(crate) fn held_once(&self, p: PointerValue<'ctx>) -> R<IntValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         let rc = self.b.build_load(i64t, p, "rc").s()?;
         inkwell::values::BasicValue::as_instruction_value(&rc)
@@ -27,6 +27,11 @@ impl<'ctx> Cg<'ctx, '_> {
             .set_atomic_ordering(inkwell::AtomicOrdering::Acquire)
             .map_err(|e| e.to_string())?;
         self.b.build_int_compare(IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "once").s()
+    }
+
+    /// The kind word (dtype, rank) at +8.
+    pub(crate) fn list_header_kind(&self, p: PointerValue<'ctx>) -> R<IntValue<'ctx>> {
+        Ok(self.header(p, 1, self.ctx.i64_type().into(), "kind")?.into_int_value())
     }
 
     fn header(&self, p: PointerValue<'ctx>, field: u32, ty: BasicTypeEnum<'ctx>, name: &str) -> R<BasicValueEnum<'ctx>> {

@@ -996,7 +996,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 Op::Map(t) => {
                     let Ty::Arr(el, _) = ty else { return Err("internal compiler error: an IR map that is not a list".into()) };
                     let vals: &Vec<Option<V<'ctx>>> = vals;
-                    self.map_tree(t, &|v| get(vals, v), el, i.span)?
+                    let over = self.map_over(r, i, t, el, vals);
+                    self.map_tree(t, &|v| get(vals, v), el, i.span, over)?
                 }
                 // an element, as the code generator reads a typed list (its
                 // kind checked, one bounds check)
@@ -1070,6 +1071,43 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// What a region yields. (Every value the region owns ends where the
     /// ownership pass says: dropped, moved on, or yielded.)
+    /// A list an elementwise map may write its result over: one it reads
+    /// element `i` of (of the result's kind), made in this region and owned
+    /// here, that nothing after the map reads (only its drop, if any: `main`
+    /// keeps no drops). Whether it is held once is checked when running.
+    fn map_over(&self, r: &Region, at: &mimic_ir::Inst, t: &mimic_ir::Tree, el: El, vals: &[Option<V<'ctx>>]) -> Option<PointerValue<'ctx>> {
+        fn leaves(t: &mimic_ir::Tree, el: El, out: &mut Vec<mimic_ir::Val>) -> bool {
+            use mimic_ir::Tree as T;
+            match t {
+                T::Leaf(v, e) => {
+                    if *e == el {
+                        out.push(*v);
+                    }
+                    true
+                }
+                T::Scalar(_) | T::Int(_) | T::Float(_) | T::Iota(_) => true,
+                T::Bin(_, a, b) => leaves(a, el, out) && leaves(b, el, out),
+                T::Un(_, a) => leaves(a, el, out),
+                T::Ast { .. } => false,
+            }
+        }
+        if !matches!(el, El::I64 | El::F64) || !self.in_place_ok() {
+            return None;
+        }
+        let mut cands = Vec::new();
+        if !leaves(t, el, &mut cands) {
+            return None;
+        }
+        let pos = r.insts.iter().position(|x| std::ptr::eq(x, at))?;
+        cands.into_iter().find_map(|v| {
+            let Some(Some(V::P(p, true))) = vals.get(v.0 as usize) else { return None };
+            let made_here = r.insts[..pos].iter().any(|x| x.dst == v);
+            let unread_after = r.result != Some(v)
+                && r.insts[pos + 1..].iter().all(|x| matches!(x.op, Op::Drop(d) if d == v) || (!x.op.operands().contains(&v) && !x.op.regions().iter().any(|g| g.mentions(v))));
+            (made_here && unread_after && !self.reg_lists.contains_key(&v.0)).then_some(*p)
+        })
+    }
+
     fn ir_region_end(&self, r: &Region, vals: &[Option<V<'ctx>>]) -> R<V<'ctx>> {
         match r.result {
             Some(v) => vals[v.0 as usize].ok_or_else(|| format!("internal compiler error: IR value {v} has no LLVM value")),

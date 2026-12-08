@@ -1559,12 +1559,12 @@ impl<'ctx> Cg<'ctx, '_> {
         let mut plan = Plan::default();
         let root = self.build(e, &mut plan)?;
         let fixed = super::fixed(self.ty_of(e)).map(|(_, len)| len);
-        self.map_root(root, plan, el, fixed)
+        self.map_root(root, plan, el, fixed, None)
     }
 
     /// The list of the elements `root` computes (of a length the program
     /// states: on the stack, in registers).
-    fn map_root(&mut self, root: Node, plan: Plan<'ctx>, el: El, fixed: Option<u32>) -> R<V<'ctx>> {
+    fn map_root(&mut self, root: Node, plan: Plan<'ctx>, el: El, fixed: Option<u32>, over: Option<PointerValue<'ctx>>) -> R<V<'ctx>> {
         let n = self.plan_len(&plan)?;
         // elements that may each be much work: timed, then shared out
         if heavy(&root) {
@@ -1580,7 +1580,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     V::A(a, el)
                 }
                 None => {
-                    let out = self.alloc_vec(dtype_of(el), n)?;
+                    let out = self.out_vec(el, n, over)?;
                     let data = self.data_of(out)?;
                     self.gpu_or(&root, &plan, el, n, data, |cg| {
                         let ctx = cg.pack_ctx(&plan, &[data, cg.ctx.i64_type().const_zero().into()])?;
@@ -1603,7 +1603,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let a = self.b.build_load(at, buf, "").s()?.into_array_value();
             return Ok(V::A(a, el));
         }
-        let out = self.alloc_vec(dtype_of(el), n)?;
+        let out = self.out_vec(el, n, over)?;
         let data = self.data_of(out)?;
         let mode = Mode::Map(el);
         self.small_or_kernel(&root, &plan, n, mode, data, |cg| {
@@ -1616,6 +1616,34 @@ impl<'ctx> Cg<'ctx, '_> {
         })?;
         self.release_plan(&plan)?;
         Ok(out)
+    }
+
+    /// The list an elementwise map writes: `over` itself when it is held
+    /// once (a list the map reads element `i` of and that dies with it, see
+    /// ir.rs map_over; its reference kept for the drop that follows), else
+    /// a new one.
+    fn out_vec(&mut self, el: El, n: IntValue<'ctx>, over: Option<PointerValue<'ctx>>) -> R<V<'ctx>> {
+        let Some(p) = over else { return self.alloc_vec(dtype_of(el), n) };
+        let f = self.cur_fn.ok_or("internal compiler error: a map outside a function")?;
+        let (reuse, fresh, done) = (self.ctx.append_basic_block(f, "map_over"), self.ctx.append_basic_block(f, "map_new"), self.ctx.append_basic_block(f, "map_out"));
+        let once = self.held_once(p)?;
+        let kind = self.list_header_kind(p)?;
+        let list = self.b.build_int_compare(IntPredicate::EQ, kind, self.ctx.i64_type().const_int(self.list_kind(dtype_of(el) as u64), false), "").s()?;
+        let go = self.b.build_and(once, list, "").s()?;
+        self.b.build_conditional_branch(go, reuse, fresh).s()?;
+        self.b.position_at_end(reuse);
+        self.call_rt("mim_retain", &[p.into()])?;
+        let reuse_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(fresh);
+        let q = self.alloc_vec(dtype_of(el), n)?;
+        let qp = self.basic(q).into_pointer_value();
+        let fresh_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let phi = self.b.build_phi(self.ptr, "map_out").s()?;
+        phi.add_incoming(&[(&p, reuse_end), (&qp, fresh_end)]);
+        Ok(V::P(phi.as_basic_value().into_pointer_value(), true))
     }
 
     /// An IR tree (mimic-ir's element-by-element computation) as the
@@ -1680,12 +1708,12 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// The IR's map: the list of the elements `t` computes, in one loop.
-    pub(crate) fn map_tree(&mut self, t: &mimic_ir::Tree, val: &dyn Fn(mimic_ir::Val) -> R<V<'ctx>>, el: El, span: mimic_syntax::Span) -> R<V<'ctx>> {
+    pub(crate) fn map_tree(&mut self, t: &mimic_ir::Tree, val: &dyn Fn(mimic_ir::Val) -> R<V<'ctx>>, el: El, span: mimic_syntax::Span, over: Option<PointerValue<'ctx>>) -> R<V<'ctx>> {
         self.fused_at.set(Some(span));
         self.note(span, "fused", "the whole chain of array operations is one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
         let mut plan = Plan::default();
         let root = self.ir_node(t, val, &mut plan)?;
-        self.map_root(root, plan, el, None)
+        self.map_root(root, plan, el, None, over)
     }
 
     /// A fusible list of a length the program states (`⍳ 9 ¨ f`): its

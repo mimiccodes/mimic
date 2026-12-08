@@ -779,6 +779,25 @@ mim_val *mim_std_concat_own(mim_val *xs, mim_val *ys) {
     return r;
 }
 
+/* concat(xs, ys), ys a temporary handed over (released here): xs put in
+ * front of ys in place when ys is held once, of plain elements, and xs no
+ * longer than it (moving ys's elements up costs no more than copying them).
+ * `concat([first], rest)` over a computed list of millions copied them all
+ * into a third list, three lists alive at once. */
+mim_val *mim_std_concat_onto(mim_val *xs, mim_val *ys) {
+    if (own_plain(ys) && xs && xs != ys && xs->rank == 1 && xs->dtype == ys->dtype && ys->dtype != MIM_CHAR && xs->len <= ys->len) {
+        int64_t n = xs->len, m = ys->len;
+        size_t es = elsize(ys->dtype);
+        ys = grow_owned(ys, n + m);
+        memmove((char *)ys->data + (size_t)n * es, ys->data, (size_t)m * es);
+        memcpy(ys->data, xs->data, (size_t)n * es);
+        return ys;
+    }
+    mim_val *r = mim_std_concat(xs, ys);
+    mim_release(ys);
+    return r;
+}
+
 /* a + b on texts, a owned: b appended to a in place when nothing else holds
  * a (room for the appends to come kept, as push keeps it), else a new text
  * and a released. `acc + part` handed down a recursion copied acc at every
