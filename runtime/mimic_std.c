@@ -825,6 +825,14 @@ mim_val *mim_text_add_char_own(mim_val *a, int64_t c) {
             return a;
         }
     }
+    /* the first letter onto the empty text (a shared literal): the text of
+     * that letter, made at once */
+    if (c >= 0 && c < 0x80 && a && a->dtype == MIM_CHAR && a->rank == 1 && a->len == 0) {
+        char one = (char)c;
+        mim_val *r = mim_str(&one, 1);
+        mim_release(a);
+        return r;
+    }
     mim_val *b = mim_char_of_i64(c);
     mim_val *r = mim_text_add_own(a, b);
     mim_release(b);

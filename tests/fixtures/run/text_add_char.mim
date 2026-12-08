@@ -1,30 +1,28 @@
 module main
 
-// Characters appended one at a time to a text handed down a recursion:
-// ASCII, characters of two, three and four bytes, and a shared start.
+// A text built letter by letter with `acc + char_of(c)`: in place while it
+// is held once and its block has room, across the block sizes (15, 16, 17,
+// 63, 64, 65, 255, 256, 257 bytes); a text still held elsewhere is left as
+// it was; characters past ASCII take the runtime's way.
 
-fn spell(n: i64, k: i64, acc: str) -> str {
-    if n == 0 { acc } else { spell(n - 1, k + 1, acc + char_of(97 + k % 26)) }
+fn grow(n: i64, acc: str) -> str {
+    if n == 0 { acc } else { grow(n - 1, acc + char_of(97 + n % 26)) }
 }
 
-fn wide(codes: [i64], i: i64, acc: str) -> str {
-    if i == ≢ codes { acc } else { wide(codes, i + 1, acc + char_of(codes[i])) }
-}
-
-fn letters(n: i64, x: i64, parts: [str]) -> str {
-    if n == 0 { join(parts, "") } else { letters(n - 1, x + 3, push(parts, char_of(65 + x % 26))) }
+fn wide(n: i64, acc: str) -> str {
+    if n == 0 { acc } else { wide(n - 1, acc + char_of(955 + n % 3)) }
 }
 
 fn main() {
-    let start = "ab"
-    let s = spell(30, 0, start)
-    print(s)
-    print(start)
-    print(≢ spell(1000, 0, ""))
-    let w = wide([233, 8364, 128512, 120, 955], 0, "→")
-    print(w)
-    print(≢ w)
-    print(letters(12, 0, []))
-    let empty = spell(0, 0, "")
-    print("[{empty}]")
+    for k in [0, 1, 14, 15, 16, 17, 62, 63, 64, 65, 254, 255, 256, 257, 300] {
+        let t = grow(k, "")
+        print("{k} {≢ t} {t ↑ (if k < 5 { k } else { 5 })}")
+    }
+    let base = grow(10, "")
+    let more = grow(3, base)
+    print(base)
+    print(more)
+    print(wide(5, "x"))
+    print(grow(4, wide(2, "")))
+    print(≢ grow(1000, ""))
 }
