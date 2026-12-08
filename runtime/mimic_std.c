@@ -1051,6 +1051,21 @@ mim_val *mim_std_push(mim_val *xs, mim_val *x) {
         memcpy((char *)r->data + (size_t)n * es, x->data, es);
         return r;
     }
+    /* a value held by reference (a text, a list, a record) onto an empty
+     * list or a list of such values: the list of them, made directly, as
+     * list_take would (a stack of brackets starting from `[]` in every
+     * call took a malloc and a free for the list of one) */
+    if (x && x != xs && (x->rank != 0 || IS_HANDLES(x)) && (n == 0 || (xs->dtype == MIM_BOXED && xs->rank == 1))) {
+        mim_val *r = alloc(MIM_BOXED, 1, n + 1);
+        mim_val **d = (mim_val **)r->data, **s = n > 0 ? (mim_val **)xs->data : NULL;
+        for (int64_t i = 0; i < n; i++) {
+            mim_retain(s[i]);
+            d[i] = s[i];
+        }
+        mim_retain(x);
+        d[n] = x;
+        return r;
+    }
     mim_val **tmp = (mim_val **)malloc(sizeof(mim_val *) * (size_t)(n + 1));
     for (int64_t i = 0; i < n; i++) tmp[i] = scalar_at(xs, i);
     mim_retain(x);

@@ -1,0 +1,2 @@
+Changed
+- A text, list or record pushed onto an empty list, or onto a list of such values, makes the new list directly (no temporary array, no boxing each element). A number or truth value read from a tuple on the heap (`count(results, r => r.0)`) is loaded where it is used when the field holds that kind, without a runtime call. Checking 200,000 bracket strings: 1.41 G instructions down to 1.34 G.
