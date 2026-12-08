@@ -5463,7 +5463,20 @@ impl<'ctx> Cg<'ctx, '_> {
         let (kb, lb) = (hdr(self, b, 1, "kind")?, hdr(self, b, 3, "len")?);
         let room = self.b.build_load(self.ptr, self.b.build_struct_gep(vt, a, 4, "").s()?, "room").s()?;
         self.tbaa(room, "header")?;
-        let room = self.b.build_ptr_to_int(room.into_pointer_value(), i64t, "").s()?;
+        let room_p = room.into_pointer_value();
+        let room = self.b.build_ptr_to_int(room_p, i64t, "").s()?;
+        // (none recorded: a text in a pool block, whose size its length
+        // gives, as the runtime's text_room reads it: pools of 16, 64 and
+        // 256 payload bytes, the NUL counted. pieces' `body + frags[k]`
+        // called the runtime for every piece)
+        let used = self.b.build_int_add(la, i64t.const_int(1, false), "used").s()?;
+        let mut pool = i64t.const_zero();
+        for cap in [256u64, 64, 16] {
+            let fits = self.b.build_int_compare(IntPredicate::ULE, used, i64t.const_int(cap, false), "").s()?;
+            pool = self.b.build_select(fits, i64t.const_int(cap, false), pool, "").s()?.into_int_value();
+        }
+        let none = self.b.build_is_null(room_p, "").s()?;
+        let room = self.b.build_select(none, pool, room, "room").s()?.into_int_value();
         // a text: dtype MIM_CHAR (3), rank 1
         let text = i64t.const_int(3 | (1 << 32), false);
         let total = self.b.build_int_add(la, lb, "total").s()?;
@@ -6653,6 +6666,12 @@ impl<'ctx> Cg<'ctx, '_> {
         let converts: Vec<bool> = (0..vals.len()).map(|i| self.cur_spec.as_ref().is_some_and(|s| s.converts.contains(&(site, i)))).collect();
         // (converted copies of lent lists, released after the call)
         let mut copies = Vec::new();
+        // a variable at its last use, also read by another argument, handed
+        // to a parameter the callee takes: its own reference handed over
+        // (its slot emptied below), not a new one taken for the callee and
+        // the variable's dropped (brackets' `check(…, grown, max(d, ≢ grown))`:
+        // two runtime calls at every push)
+        let mut handed: Vec<(usize, PointerValue<'ctx>)> = Vec::new();
         for (i, v) in vals.into_iter().enumerate() {
             // a list of unknown type for a parameter declared a typed list:
             // converted here (the callee is compiled for the declared type)
@@ -6667,6 +6686,16 @@ impl<'ctx> Cg<'ctx, '_> {
             } else {
                 self.as_ty(v, spec.params[i], &what)?
             };
+            if takes
+                && !converts[i]
+                && let (V::P(p, false), V::P(q, false)) = (v, c)
+                && p == q
+                && self.after_args.iter().any(|(j, name)| *j == i && self.lookup(name).is_some_and(|l| l.owned))
+            {
+                handed.push((i, p));
+                argv.push(p.into());
+                continue;
+            }
             if takes {
                 let c = self.hand_over(c)?; // the callee takes it
                 argv.push(self.basic(c).into());
@@ -6716,6 +6745,23 @@ impl<'ctx> Cg<'ctx, '_> {
             if consumed.get(j).copied().unwrap_or(false)
                 && let Some((slot, lty)) = self.lookup(&name).filter(|l| l.owned).map(|l| (l.slot, l.ty))
             {
+                if let Some(&(_, p)) = handed.iter().find(|(i, _)| *i == j) {
+                    // (its reference is the callee's now; should the slot
+                    // hold another value, the callee is given one of its own
+                    // and the slot's goes, as before)
+                    let cur = self.b.build_load(self.ptr, slot, "").s()?.into_pointer_value();
+                    self.b.build_store(slot, self.ptr.const_null()).s()?;
+                    let fun = self.cur_fn.ok_or("internal compiler error: a call outside a function")?;
+                    let (fix, done) = (self.ctx.append_basic_block(fun, "handed_other"), self.ctx.append_basic_block(fun, "handed"));
+                    let same = self.b.build_int_compare(IntPredicate::EQ, cur, p, "").s()?;
+                    self.b.build_conditional_branch(same, done, fix).s()?;
+                    self.b.position_at_end(fix);
+                    self.call_rt("mim_retain", &[p.into()])?;
+                    self.release_typed(cur, lty)?;
+                    self.b.build_unconditional_branch(done).s()?;
+                    self.b.position_at_end(done);
+                    continue;
+                }
                 // (checked for null: a variable that moved into the call
                 // left one, and the release then folds away)
                 let cur = self.b.build_load(self.ptr, slot, "").s()?;
