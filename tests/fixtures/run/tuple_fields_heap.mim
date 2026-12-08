@@ -1,0 +1,40 @@
+module main
+
+// Numbers and truth values read from tuples on the heap (a list of
+// tuples, a map's values, a tuple kept in a list of texts' pairs), and a
+// first push of texts, lists and records onto an empty list.
+
+type P = { x: i64, y: f64 }
+
+fn pair(i: i64) -> (bool, i64) { (i % 3 == 0, i * i) }
+
+fn trio(i: i64) -> (f64, i64, bool) { (i / 4, i - 7, i > 2) }
+
+fn main() {
+    let results = ⍳ 10 ¨ (i => pair(i))
+    print(count(results, r => r.0))
+    print(results ¨ (r => r.1) ▷ +/)
+    let ts = ⍳ 6 ¨ (i => trio(i))
+    print(ts ¨ (t => t.0) ▷ +/)
+    print(ts ¨ (t => t.1) ▷ ⌊/)
+    print(count(ts, t => t.2))
+    let named = [("a", 1), ("bb", 2), ("ccc", 3)]
+    print(named ¨ (t => t.1 * 10))
+    print(named ¨ (t => ≢ t.0))
+    let mut m: [str: (i64, f64)] = [:]
+    m["one"] = (1, 1.5)
+    m["two"] = (2, 2.5)
+    let v = m["two"]
+    print(v.0 + 1)
+    print(v.1 * 2)
+    // pushes onto []
+    let a: [str] = []
+    print(push(a, "x") ▷ push("y"))
+    let b: [[i64]] = []
+    print(push(b, [1, 2]) ▷ push([3]))
+    let c: [P] = []
+    let c2 = push(c, P { x: 4, y: 0.5 })
+    print(c2[0].x)
+    let d = push(push(["p"], "q"), "r")
+    print(d)
+}

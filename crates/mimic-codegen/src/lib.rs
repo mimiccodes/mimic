@@ -9159,6 +9159,62 @@ impl<'ctx> Cg<'ctx, '_> {
                     return self.as_ty(self.val_of(x, fs[k], false), ty, &format!("field `{name}`"));
                 }
                 let b = self.boxed(b)?;
+                // a number or truth value of a tuple on the heap (its fields
+                // are always handles): read through its handle here when it
+                // holds that kind, else the runtime as below (`count(results,
+                // r => r.0)` over brackets' 200,000 results: 9% on Linux in
+                // the runtime's checks, boxing and counts)
+                if let Ty::Tup(_) = self.ty_of(base)
+                    && matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool)
+                    && !self.take_fields.contains(&id(e))
+                    && let Some(f) = self.cur_fn
+                    && let Ok(i) = name.parse::<u64>()
+                {
+                    let p = self.basic(b).into_pointer_value();
+                    let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i64t.const_int(1, false)], "fields").s()? };
+                    let hp = unsafe { self.b.build_in_bounds_gep(self.ptr, data, &[i64t.const_int(i, false)], "").s()? };
+                    let h = self.b.build_load(self.ptr, hp, "field").s()?.into_pointer_value();
+                    let kind = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), h, 1, "").s()?, "kind").s()?.into_int_value();
+                    let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+                    // (dtype, rank 0): MIM_I64 0, MIM_F64 1, MIM_BOOL 2
+                    let dt: u64 = match ty {
+                        Ty::I64 => 0,
+                        Ty::F64 => 1,
+                        _ => 2,
+                    };
+                    let want = if little { dt } else { dt << 32 };
+                    let is = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
+                    let (fast_bb, slow_bb, join) = (self.ctx.append_basic_block(f, "tup_fast"), self.ctx.append_basic_block(f, "tup_slow"), self.ctx.append_basic_block(f, "tup_done"));
+                    self.b.build_conditional_branch(is, fast_bb, slow_bb).s()?;
+                    self.b.position_at_end(fast_bb);
+                    let vp = unsafe { self.b.build_in_bounds_gep(self.val_ty(), h, &[i64t.const_int(1, false)], "").s()? };
+                    let fast: BasicValueEnum<'ctx> = match ty {
+                        Ty::I64 => self.b.build_load(i64t, vp, "").s()?,
+                        Ty::F64 => self.b.build_load(self.ctx.f64_type(), vp, "").s()?,
+                        _ => {
+                            let x = self.b.build_load(self.ctx.i8_type(), vp, "").s()?.into_int_value();
+                            self.b.build_int_compare(IntPredicate::NE, x, self.ctx.i8_type().const_zero(), "").s()?.into()
+                        }
+                    };
+                    let fast_end = self.b.get_insert_block().unwrap();
+                    self.b.build_unconditional_branch(join).s()?;
+                    self.b.position_at_end(slow_bb);
+                    let x = self.call_rt_ptr("mim_obj_get", &[p.into(), i64t.const_int(i, false).into()])?;
+                    let sv = self.as_ty(x, ty, &format!("field `{name}`"))?;
+                    let slow = self.basic(sv);
+                    let slow_end = self.b.get_insert_block().unwrap();
+                    self.b.build_unconditional_branch(join).s()?;
+                    self.b.position_at_end(join);
+                    let phi = self.b.build_phi(fast.get_type(), "tup_field").s()?;
+                    phi.add_incoming(&[(&fast, fast_end), (&slow, slow_end)]);
+                    self.drop_tmp(b)?;
+                    let r = phi.as_basic_value();
+                    return Ok(match ty {
+                        Ty::I64 => V::I(r.into_int_value()),
+                        Ty::F64 => V::F(r.into_float_value()),
+                        _ => V::B(r.into_int_value()),
+                    });
+                }
                 let r = match self.ty_of(base) {
                     Ty::Tup(_) => {
                         let i: u64 = name.parse().map_err(|_| "bad tuple index")?;
