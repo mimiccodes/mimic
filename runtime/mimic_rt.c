@@ -1743,7 +1743,71 @@ static int g_rt_state = 0; /* 0 = not started, 1 = starting, 2 = ready */
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
-#include <shellapi.h>
+/* The command line split as CommandLineToArgvW splits it (the program up
+ * to its closing quote or first blank; then 2n backslashes and a quote are
+ * n backslashes and a quote that opens or closes, 2n + 1 are n and a
+ * literal quote, and three quotes in a row are a literal one), without
+ * that function's shell32.dll: loading it, and what it loads, cost every
+ * program milliseconds before main. */
+static wchar_t **win_split_args(const wchar_t *s, int *argc) {
+    size_t len = wcslen(s);
+    wchar_t **av = (wchar_t **)malloc(sizeof(wchar_t *) * (len / 2 + 3));
+    wchar_t *d = (wchar_t *)malloc(sizeof(wchar_t) * (len + 2));
+    if (!av || !d) {
+        free(av);
+        free(d);
+        return NULL;
+    }
+    int n = 0;
+    av[n++] = d;
+    if (*s == L'"') {
+        s++;
+        while (*s && *s != L'"') *d++ = *s++;
+        if (*s) s++;
+    } else {
+        while (*s && *s != L' ' && *s != L'\t') *d++ = *s++;
+    }
+    *d++ = 0;
+    for (;;) {
+        while (*s == L' ' || *s == L'\t') s++;
+        if (!*s) break;
+        av[n++] = d;
+        int q = 0;
+        size_t bs = 0;
+        while (*s && (q || (*s != L' ' && *s != L'\t'))) {
+            if (*s == L'\\') {
+                *d++ = *s++;
+                bs++;
+            } else if (*s == L'"') {
+                if ((bs & 1) == 0) {
+                    d -= bs / 2;
+                    q++;
+                } else {
+                    d -= bs / 2 + 1;
+                    *d++ = L'"';
+                }
+                s++;
+                bs = 0;
+                while (*s == L'"') {
+                    if (++q == 3) {
+                        *d++ = L'"';
+                        q = 0;
+                    }
+                    s++;
+                }
+                if (q == 2) q = 0;
+            } else {
+                *d++ = *s++;
+                bs = 0;
+            }
+        }
+        *d++ = 0;
+    }
+    av[n] = NULL;
+    *argc = n;
+    return av;
+}
+
 /* Windows: bytes out as they are (no \n → \r\n), UTF-8 on the console, and
  * the arguments as UTF-8 (the C runtime's argv uses the local code page). */
 static void win_start(int32_t *argc, char ***argv) {
@@ -1757,7 +1821,9 @@ static void win_start(int32_t *argc, char ***argv) {
     if (out != INVALID_HANDLE_VALUE && GetConsoleMode(out, &mode)) SetConsoleMode(out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
     if (*argc <= 0) return;
     int n = 0;
-    wchar_t **w = CommandLineToArgvW(GetCommandLineW(), &n);
+    const wchar_t *line = GetCommandLineW();
+    if (!line || !*line) return;
+    wchar_t **w = win_split_args(line, &n);
     if (!w || n <= 0) return;
     char **a = (char **)calloc((size_t)n + 1, sizeof(char *));
     for (int i = 0; i < n; i++) {
@@ -1766,7 +1832,8 @@ static void win_start(int32_t *argc, char ***argv) {
         if (len > 0) WideCharToMultiByte(CP_UTF8, 0, w[i], -1, a[i], len, NULL, NULL);
         else a[i][0] = 0;
     }
-    LocalFree(w);
+    free(w[0]);
+    free(w);
     *argc = n;
     *argv = a;
 }
