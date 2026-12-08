@@ -1,0 +1,2 @@
+Changed
+- A text built one piece at a time (`body + part` handed down a recursion) is appended to in place by the compiled code while it fits its block, where it called the runtime for every piece. A list at its last use passed to a function that takes it over, and also read by another argument (`check(cs, i + 1, grown, max(deepest, ≢ grown))`), hands its reference over instead of taking a new one and dropping its own. brackets: 1.34 G → 1.24 G instructions on one core.

@@ -1,0 +1,54 @@
+module main
+
+// A list at its last use handed to a function that calls itself, also read
+// by another argument (its length), and texts grown a piece at a time
+// across the pool sizes (16, 64 and 256 bytes).
+
+fn stack(cs: [str], i: i64, st: [str], deepest: i64) -> (i64, i64, str) {
+    if i == ≢ cs {
+        (≢ st, deepest, join(st, ""))
+    } else if cs[i] == ")" {
+        stack(cs, i + 1, st ↓ ¯1, deepest)
+    } else {
+        let grown = push(st, cs[i])
+        stack(cs, i + 1, grown, max(deepest, ≢ grown))
+    }
+}
+
+fn nums(n: i64, acc: [i64], top: i64) -> (i64, i64) {
+    if n == 0 { (≢ acc, top) } else {
+        let more = push(acc, n * n)
+        nums(n - 1, more, max(top, ≢ more + more[≢ more - 1]))
+    }
+}
+
+fn build(k: i64, body: str, parts: [str]) -> str {
+    if k == 0 { body } else { build(k - 1, body + parts[k % 4], parts) }
+}
+
+fn twice(xs: [str], i: i64, acc: [str], lens: [i64]) -> [i64] {
+    if i == ≢ xs { lens } else {
+        let a = push(acc, xs[i])
+        twice(xs, i + 1, a, push(lens, ≢ a + ≢ join(a, "")))
+    }
+}
+
+fn main() {
+    print(stack(chars("(([a]b)c(d(e(f(g(h(i(j(k(l"), 0, [], 0))
+    print(stack(chars(""), 0, [], 0))
+    print(nums(40, [], 0))
+    let parts = ["a" "bc" "def" "ghij"]
+    for k in [0, 3, 6, 7, 8, 15, 16, 30, 31, 32, 100, 101, 200] {
+        let t = build(k, "", parts)
+        print((k, ≢ t, t ↑ min(12, ≢ t)))
+    }
+    let long = build(120, "x", parts)
+    print(≢ long)
+    print(long ↓ (≢ long - 20))
+    print(twice(["p" "qq" "rrr" "s" "tt"], 0, [], []))
+    // a text shared: appended to a copy, the first unchanged
+    let base = build(5, "", parts)
+    let other = base + "zz"
+    print(base)
+    print(other)
+}
