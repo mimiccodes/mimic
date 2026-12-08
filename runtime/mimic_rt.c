@@ -1435,13 +1435,11 @@ static void *vm_new(size_t n) {
     vm_unlock();
     return base;
 }
-static void *big_malloc(size_t n) {
-    if (n >= VM_MIN) {
-        void *p = vm_new(n);
-        if (p) return p;
-    }
-    return malloc(n);
-}
+/* A fresh block comes from malloc even when big: a list made at its full
+ * size and dropped again (a new grid each step) is served from the heap's
+ * freed pages, where a reservation of its own would fault every page anew
+ * each time. Only growing moves a block into a reservation. */
+static void *big_malloc(size_t n) { return malloc(n); }
 static void big_free(void *p) {
     if (!p) return;
     vm_lock();
@@ -1484,7 +1482,8 @@ static void *big_realloc(void *p, size_t n) {
         }
         vm_unlock();
         /* past its reservation: a new block, the old one copied and freed */
-        void *q = big_malloc(n);
+        void *q = vm_new(n);
+        if (!q) q = malloc(n);
         if (!q) return NULL;
         memcpy(q, p, b.committed < n ? b.committed : n);
         big_free(p);
