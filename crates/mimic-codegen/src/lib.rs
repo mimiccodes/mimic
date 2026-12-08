@@ -9132,6 +9132,21 @@ impl<'ctx> Cg<'ctx, '_> {
                     };
                     return self.as_ty(r, ty, "operator result");
                 }
+                // `acc + cs[i]`, cs a chars view (an ASCII text): the letter
+                // is byte i, appended as `acc + char_of(byte)` is
+                if *op == BinOp::Add
+                    && matches!(self.ty_of(lhs), Ty::Arr(El::Char, _))
+                    && matches!(a, V::P(_, true))
+                    && matches!(&lhs.kind, ExprKind::Path(_) | ExprKind::Binary { op: BinOp::Add, .. })
+                    && self.heap_ok()
+                    && let ExprKind::Index { base, index } = &rhs.kind
+                    && self.chars_view(base)
+                    && self.ty_of(index) == Ty::I64
+                {
+                    let n = self.chars_byte(index)?;
+                    let r = self.text_add_char_inline(self.basic(a).into_pointer_value(), n)?;
+                    return self.as_ty(r, ty, "operator result");
+                }
                 let b = self.expr(rhs)?;
                 let (ta, tb) = (self.ty_of(lhs), self.ty_of(rhs));
                 let small = |t: Ty| matches!(t, Ty::F32 | Ty::I32);

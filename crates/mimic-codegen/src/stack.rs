@@ -119,11 +119,13 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// `acc + char_of(c)`, acc an owned text: the character stored in
-    /// place when acc is held once, a pooled block (no room recorded) with
-    /// room for one more byte and c is ASCII; else `mim_text_add_char_own`
-    /// (a block grown earlier, a longer character, a text still shared).
-    /// Gives the text, owned. (A word built letter by letter called the
-    /// runtime for every letter.)
+    /// place when acc is held once, has room for one more byte (its
+    /// recorded room, or its pool block's: 16, 64 or 256 payload bytes, the
+    /// NUL counted, as the runtime's text_room reads it) and c is ASCII;
+    /// else `mim_text_add_char_own` (a longer character, a text still
+    /// shared, a full block). Gives the text, owned. (A word built letter
+    /// by letter called the runtime for every letter, and a text of
+    /// megabytes, its room recorded, for every letter too.)
     pub(crate) fn text_add_char_inline(&mut self, a: PointerValue<'ctx>, c: IntValue<'ctx>) -> R<V<'ctx>> {
         let (i64t, i32t, i8t) = (self.ctx.i64_type(), self.ctx.i32_type(), self.ctx.i8_type());
         let f = self.cur_fn.ok_or("internal compiler error: a text append outside a function")?;
@@ -140,18 +142,21 @@ impl<'ctx> Cg<'ctx, '_> {
         let len = self.header(a, 3, i64t.into(), "len")?.into_int_value();
         let desc = self.header(a, 4, self.ptr.into(), "desc")?.into_pointer_value();
         let is_text = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(self.list_kind(3), false), "").s()?;
-        let pooled = self.b.build_is_null(desc, "").s()?;
         let ascii = self.b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(0x80, false), "").s()?;
-        // the payload (with its NUL) after: len + 2 bytes, in the same pool
-        // block as len + 1 (16, 64 and 256 bytes: the runtime's size classes)
+        // the room: recorded, else the pool block's for len + 1 bytes
+        let used = self.b.build_int_add(len, i64t.const_int(1, false), "used").s()?;
+        let mut pool = i64t.const_zero();
+        for cap in [256u64, 64, 16] {
+            let le = self.b.build_int_compare(IntPredicate::ULE, used, i64t.const_int(cap, false), "").s()?;
+            pool = self.b.build_select(le, i64t.const_int(cap, false), pool, "").s()?.into_int_value();
+        }
+        let pooled = self.b.build_is_null(desc, "").s()?;
+        let recorded = self.b.build_ptr_to_int(desc, i64t, "").s()?;
+        let room = self.b.build_select(pooled, pool, recorded, "room").s()?.into_int_value();
+        // the payload (with its NUL) after: len + 2 bytes
         let need = self.b.build_int_add(len, i64t.const_int(2, false), "").s()?;
-        let fits = {
-            let le = self.b.build_int_compare(IntPredicate::ULE, need, i64t.const_int(256, false), "").s()?;
-            let ne17 = self.b.build_int_compare(IntPredicate::NE, need, i64t.const_int(17, false), "").s()?;
-            let ne65 = self.b.build_int_compare(IntPredicate::NE, need, i64t.const_int(65, false), "").s()?;
-            self.b.build_and(self.b.build_and(le, ne17, "").s()?, ne65, "").s()?
-        };
-        let go = self.b.build_and(self.b.build_and(is_text, pooled, "").s()?, self.b.build_and(ascii, fits, "").s()?, "").s()?;
+        let fits = self.b.build_int_compare(IntPredicate::ULE, need, room, "").s()?;
+        let go = self.b.build_and(is_text, self.b.build_and(ascii, fits, "").s()?, "").s()?;
         self.b.build_conditional_branch(go, fast, slow).s()?;
         self.b.position_at_end(fast);
         let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), a, &[i32t.const_int(1, false)], "data").s()? };
