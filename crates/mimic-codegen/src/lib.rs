@@ -2869,7 +2869,16 @@ impl<'ctx> Cg<'ctx, '_> {
             }
         }
         if self.chars_mode.is_some() {
-            let tab = self.call_rt("mim_ascii_table", &[])?.ok_or("internal compiler error: letter table")?;
+            // (the same table at every call, built once: marked as reading
+            // and writing no memory, so a function calling itself last, a
+            // loop once LLVM has turned the call around, fetches it once
+            // before the loop, not at every letter: caesar's make_text spent
+            // 13% here. Its letters are read only through what it gives.)
+            let call = self.b.build_call(self.rt("mim_ascii_table"), &[], "letters").s()?;
+            for (name, v) in [("memory", 0), ("nounwind", 0), ("willreturn", 0), ("nosync", 0)] {
+                call.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(name), v));
+            }
+            let tab = call.try_as_basic_value().basic().ok_or("internal compiler error: letter table")?;
             self.chars_tab = Some(tab.into_pointer_value());
         }
         // a version handed a list in registers: its length and room, after
