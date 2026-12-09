@@ -1218,7 +1218,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let i64t = self.ctx.i64_type();
         let ft = self.ctx.void_type().fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false);
         let f = self.module.add_function(&self.kernel_name(), ft, Some(Linkage::Internal));
-        self.kernels.push(f);
+        self.kernels.push(f.get_name().to_string_lossy().into_owned());
         // slot types in the kernel mirror the caller's values
         let kinds: Vec<BasicTypeEnum<'ctx>> = plan.slots.iter().map(|v| v.get_type()).collect();
         let nslots = kinds.len();

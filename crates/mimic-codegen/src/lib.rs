@@ -881,8 +881,9 @@ struct Cg<'ctx, 'p> {
     /// builds only these are optimised (into loops), the rest stay as written
     /// for the debugger
     tail_fns: std::collections::HashSet<String>,
-    /// the kernels made (a function over a chunk `lo ‥ hi` of a map)
-    kernels: Vec<FunctionValue<'ctx>>,
+    /// the names of the kernels made (a function over a chunk `lo ‥ hi`
+    /// of a map; by name: LLVM deletes the ones it inlines or finds unused)
+    kernels: Vec<String>,
     /// The IR region of `main`'s body while it is compiled (its address):
     /// what an expression there is handed is not released after it either,
     /// as main's own values are not (the process exits next)
@@ -1794,7 +1795,7 @@ impl<'ctx> Cg<'ctx, '_> {
     fn kernel_latches(&self) -> R<bool> {
         use inkwell::values::{BasicValue, InstructionOpcode};
         let mut any = false;
-        for &f in &self.kernels {
+        for f in self.kernels.iter().filter_map(|k| self.module.get_function(k)) {
             let (Some(lo), Some(hi)) = (f.get_nth_param(1), f.get_nth_param(2)) else { continue };
             for bb in f.get_basic_blocks() {
                 let Some(br) = bb.get_terminator() else { continue };
