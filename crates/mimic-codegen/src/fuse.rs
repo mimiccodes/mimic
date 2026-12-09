@@ -1339,10 +1339,18 @@ impl<'ctx> Cg<'ctx, '_> {
             };
             // (no overflow, either way: i < hi; which keeps i known not
             // negative when LLVM folds the loop's end into an index check)
-            let i1 = cg.b.build_int_nsw_add(i, i64t.const_int(1, false), "").s()?;
-            if let Some(a) = i1.as_instruction() {
-                a.set_no_unsigned_wrap_flag(true).s()?;
-            }
+            // (but a scan's left for LLVM to find so: told, it keeps the
+            // loop's end a `<`, and the running total then waits on a
+            // multiply its `%` folds in)
+            let i1 = if matches!(mode, Mode::Scan(..)) {
+                cg.b.build_int_add(i, i64t.const_int(1, false), "").s()?
+            } else {
+                let i1 = cg.b.build_int_nsw_add(i, i64t.const_int(1, false), "").s()?;
+                if let Some(a) = i1.as_instruction() {
+                    a.set_no_unsigned_wrap_flag(true).s()?;
+                }
+                i1
+            };
             let more = cg.b.build_int_compare(IntPredicate::SLT, i1, hi, "").s()?;
             let latch = cg.b.get_insert_block().unwrap();
             cg.b.build_conditional_branch(more, body, done).s()?;
