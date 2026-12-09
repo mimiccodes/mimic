@@ -1834,9 +1834,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 if !starts || phi.get_parent() != Some(header) || cmp.get_first_use().and_then(|u| u.get_next_use()).is_some() {
                     continue;
                 }
-                self.b.position_before(&br);
-                let lt = self.b.build_int_compare(IntPredicate::SLT, x.into_int_value(), hi.into_int_value(), "more").s()?;
-                self.b.build_conditional_branch(lt, header, exit).s()?;
+                // (a builder of its own: one left placed at the branch erased
+                // here would point at freed memory)
+                let b = self.ctx.create_builder();
+                b.position_before(&br);
+                let lt = b.build_int_compare(IntPredicate::SLT, x.into_int_value(), hi.into_int_value(), "more").s()?;
+                b.build_conditional_branch(lt, header, exit).s()?;
                 br.erase_from_basic_block();
                 cmp.erase_from_basic_block();
                 any = true;
