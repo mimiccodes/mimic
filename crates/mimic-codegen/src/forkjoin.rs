@@ -105,6 +105,13 @@ impl<'ctx> Cg<'ctx, '_> {
             }
         }
         self.fj.in_lambda = in_lambda;
+        // (in a version over a chars view, a call handing the view on is an
+        // ordinary call: its callee's view version, never a fork)
+        let view = self.chars_mode.as_ref().map(|(_, j)| decl.params[*j].name.clone());
+        let hands_view = |c: *const Expr| match (&view, unsafe { &(*c).kind }) {
+            (Some(n), ExprKind::Call { args, .. }) => args.iter().any(|a| matches!(&a.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == *n)),
+            _ => false,
+        };
         // outermost first: a site claims its calls
         let mut claimed: HashSet<usize> = HashSet::new();
         for &x in &all {
@@ -114,7 +121,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             let mut calls = Vec::new();
             self.fj_collect(e, true, &mut calls);
-            calls.retain(|c| !claimed.contains(&(*c as usize)));
+            calls.retain(|c| !claimed.contains(&(*c as usize)) && !hands_view(*c));
             if calls.len() >= 2 {
                 claimed.extend(calls.iter().map(|c| *c as usize));
                 self.fj.sites.insert(id(e), calls);
