@@ -1218,6 +1218,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let i64t = self.ctx.i64_type();
         let ft = self.ctx.void_type().fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false);
         let f = self.module.add_function(&self.kernel_name(), ft, Some(Linkage::Internal));
+        self.kernels.push(f);
         // slot types in the kernel mirror the caller's values
         let kinds: Vec<BasicTypeEnum<'ctx>> = plan.slots.iter().map(|v| v.get_type()).collect();
         let nslots = kinds.len();
@@ -1262,6 +1263,10 @@ impl<'ctx> Cg<'ctx, '_> {
                 .and_then(|i| i.get_declaration(&cg.module, &[]))
                 .ok_or("internal compiler error: llvm.assume")?;
             cg.b.build_call(assume, &[nonneg.into()], "").s()?;
+            // (and end there or later: what lets LLVM split off a loop's
+            // middle, where it reads nothing past an edge)
+            let hi_ok = cg.b.build_int_compare(IntPredicate::SGE, hi, i64t.const_zero(), "").s()?;
+            cg.b.build_call(assume, &[hi_ok.into()], "").s()?;
             // a scan's chunk starts from what the chunks before it combine to
             let scan_start: Option<BasicValueEnum<'ctx>> = match mode {
                 Mode::Scan(_, el) => {

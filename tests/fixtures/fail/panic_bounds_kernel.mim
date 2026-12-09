@@ -1,0 +1,10 @@
+// expect-panic: index 300 out of bounds for length 300
+module main
+
+// a map whose function reads past a list's end in the middle of its range
+// (not at an edge it tests): still the list's own error
+fn main() {
+    let xs = ⍳ 300 ¨ (i => i * 3)
+    let ys = ⍳ 1000 ¨ (i => if i > 0 { xs[i - 1] + xs[i] } else { 0 })
+    print(ys ▷ +/)
+}
