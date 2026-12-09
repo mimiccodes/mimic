@@ -629,13 +629,20 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
 /// Record a decision, when `plan` is listening.
 /// Whether `p` is a text literal laid out by `lit_text` (immortal).
 fn lit_text_ptr(p: PointerValue) -> bool {
-    use inkwell::llvm_sys::core::{LLVMGetValueName2, LLVMIsAGlobalVariable, LLVMIsGlobalConstant};
-    let v = inkwell::values::AsValueRef::as_value_ref(&p);
+    use inkwell::llvm_sys::core::{LLVMGetOperand, LLVMGetValueName2, LLVMIsAGetElementPtrInst, LLVMIsAGlobalVariable, LLVMIsGlobalConstant};
+    let mut v = inkwell::values::AsValueRef::as_value_ref(&p);
     unsafe {
+        // (a letter: a place in the table of letters)
+        if !LLVMIsAGetElementPtrInst(v).is_null() {
+            v = LLVMGetOperand(v, 0);
+            if LLVMIsAGlobalVariable(v).is_null() { return false; }
+            let mut n = 0usize;
+            return std::slice::from_raw_parts(LLVMGetValueName2(v, &mut n) as *const u8, n) == b"mim.letters";
+        }
         if LLVMIsAGlobalVariable(v).is_null() || LLVMIsGlobalConstant(v) == 0 { return false; }
         let mut n = 0usize;
         let name = std::slice::from_raw_parts(LLVMGetValueName2(v, &mut n) as *const u8, n);
-        name.starts_with(b"text")
+        name.starts_with(b"text") || name == b"mim.letters"
     }
 }
 
@@ -2861,6 +2868,44 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(self.gaddr(g))
     }
 
+    /// The 128 one-letter texts of ASCII, immortal, laid out in the program
+    /// one after another (and the type of one): a letter is an address in
+    /// it, and what LLVM reads of one it knows (its length is 1, and a test
+    /// of its byte is a test of where it is).
+    fn letter_ty(&self) -> inkwell::types::StructType<'ctx> {
+        let (i64t, i32t, i8t) = (self.ctx.i64_type(), self.ctx.i32_type(), self.ctx.i8_type());
+        self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), i64t.into(), i8t.array_type(8).into()], false)
+    }
+
+    pub(crate) fn letters(&self) -> (PointerValue<'ctx>, inkwell::types::ArrayType<'ctx>) {
+        let ty = self.letter_ty();
+        let at = ty.array_type(128);
+        if let Some(g) = self.module.get_global("mim.letters") {
+            return (self.gaddr(g), at);
+        }
+        let (i64t, i32t, i8t) = (self.ctx.i64_type(), self.ctx.i32_type(), self.ctx.i8_type());
+        let vals: Vec<_> = (0..128u64)
+            .map(|c| {
+                let mut b = [i8t.const_zero(); 8];
+                b[0] = i8t.const_int(c, false);
+                ty.const_named_struct(&[
+                    i64t.const_int(1 << 62, false).into(), // MIM_IMMORTAL
+                    i32t.const_int(3, false).into(),       // MIM_CHAR
+                    i32t.const_int(1, false).into(),
+                    i64t.const_int(1, false).into(),
+                    i64t.const_zero().into(),
+                    i8t.const_array(&b).into(),
+                ])
+            })
+            .collect();
+        let g = self.module.add_global(at, None, "mim.letters");
+        g.set_linkage(Linkage::Internal);
+        g.set_initializer(&ty.const_array(&vals));
+        g.set_constant(true);
+        g.set_alignment(8);
+        (self.gaddr(g), at)
+    }
+
     /// A text literal: an immortal value laid out in the program itself
     /// (count, dtype, rank, length, desc, the bytes and a 0), so using
     /// one is its address, with no call to make it and none to hold it.
@@ -3257,12 +3302,7 @@ impl<'ctx> Cg<'ctx, '_> {
             // loop once LLVM has turned the call around, fetches it once
             // before the loop, not at every letter: caesar's make_text spent
             // 13% here. Its letters are read only through what it gives.)
-            let call = self.b.build_call(self.rt("mim_ascii_table"), &[], "letters").s()?;
-            for (name, v) in [("memory", 0), ("nounwind", 0), ("willreturn", 0), ("nosync", 0)] {
-                call.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(name), v));
-            }
-            let tab = call.try_as_basic_value().basic().ok_or("internal compiler error: letter table")?;
-            self.chars_tab = Some(tab.into_pointer_value());
+            self.chars_tab = Some(self.letters().0);
         }
         // a version handed a list in registers: its length and room, after
         // the parameters

@@ -270,9 +270,8 @@ impl<'ctx> Cg<'ctx, '_> {
     /// it lives as long as the program).
     pub(crate) fn chars_at(&mut self, index: &Expr) -> R<V<'ctx>> {
         let c = self.chars_byte(index)?;
-        let tab = self.chars_tab.ok_or("internal compiler error: no letter table")?;
-        let ep = unsafe { self.b.build_in_bounds_gep(self.ptr, tab, &[c], "").s()? };
-        let x = self.b.build_load(self.ptr, ep, "letter").s()?;
-        Ok(V::P(x.into_pointer_value(), false))
+        let (tab, at) = self.letters();
+        let x = unsafe { self.b.build_in_bounds_gep(at, tab, &[self.ctx.i64_type().const_zero(), c], "letter").s()? };
+        Ok(V::P(x, false))
     }
 }
