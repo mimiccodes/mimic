@@ -549,9 +549,12 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             cg.hold_inner_loops(f)?;
             cg.run_on(f, "irce", &tm)?;
             // (and the rest only where it split one: run again, the passes
-            // undo some of what they did the first time)
+            // undo some of what they did the first time; where it split none,
+            // the blocks it added to every loop for its look taken out)
             if cg.release_loops(f) {
                 cg.run_on(f, KERNEL_SPLIT, &tm)?;
+            } else {
+                cg.run_on(f, "simplifycfg,instcombine<no-verify-fixpoint>", &tm)?;
             }
         }
     } else {
