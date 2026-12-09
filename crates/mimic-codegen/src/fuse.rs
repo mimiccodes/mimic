@@ -2223,6 +2223,19 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     pub(crate) fn fused_keep_list(&mut self, e: &Expr) -> R<V<'ctx>> {
+        /// Whether reading the element can never stop the program (no
+        /// division, remainder, shift nor call): safe to compute for
+        /// elements the mask drops.
+        fn cannot_fail(n: &Node) -> bool {
+            match n {
+                Node::Index | Node::Offset(_) | Node::Leaf(..) | Node::Scalar(..) | Node::ConstI(_) | Node::ConstF(_) => true,
+                Node::Bin(op, a, b) => {
+                    !matches!(op, BinOp::Div | BinOp::Mod | BinOp::IntDiv | BinOp::Shl | BinOp::Shr | BinOp::UShr) && cannot_fail(a) && cannot_fail(b)
+                }
+                Node::Un(_, a) => cannot_fail(a),
+                _ => false,
+            }
+        }
         self.fused_at.set(Some(e.span));
         self.note(e.span, "fused", "filtering is fused into one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
         let ExprKind::Prim { args, .. } = &e.kind else { return Err("internal compiler error: not a keep".into()) };
@@ -2259,6 +2272,34 @@ impl<'ctx> Cg<'ctx, '_> {
         let slots = plan.slots.clone();
         let c = self.eval_node(&m, i, &slots)?;
         let c = self.truth(c)?;
+        if cannot_fail(&xs) {
+            // (an element that cannot stop the program: written whether
+            // kept or not, the place moving on only when kept; no branch to
+            // guess wrong half the time on a mask of random data. Past the
+            // last kept one, the writes go to a slot of their own.)
+            let v = self.eval_node(&xs, i, &slots)?;
+            let spare = self.entry_alloca_ty(i64t.into(), "keep_spare")?;
+            let inside = self.b.build_int_compare(IntPredicate::ULT, kk, count, "").s()?;
+            let at = self.b.build_select(inside, data.into_pointer_value(), spare, "").s()?;
+            let ix = self.b.build_select(inside, kk, i64t.const_zero(), "").s()?.into_int_value();
+            self.store_elem(at, el, ix, v)?;
+            let step = self.b.build_int_z_extend(c, i64t, "").s()?;
+            let kn = self.b.build_int_add(kk, step, "").s()?;
+            let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+            let more = self.b.build_int_compare(IntPredicate::SLT, i1, lx, "").s()?;
+            let latch = self.b.get_insert_block().unwrap();
+            self.b.build_conditional_branch(more, body, done).s()?;
+            iphi.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
+            kphi.add_incoming(&[(&i64t.const_zero(), pre), (&kn, latch)]);
+            // (the blocks of the branchy loop are left unused)
+            for bb in [put, next] {
+                self.b.position_at_end(bb);
+                self.b.build_unreachable().s()?;
+            }
+            self.b.position_at_end(done);
+            self.release_plan(&plan)?;
+            return Ok(out);
+        }
         let test_end = self.b.get_insert_block().unwrap(); // (the mask may add blocks)
         self.b.build_conditional_branch(c, put, next).s()?;
         self.b.position_at_end(put);
