@@ -627,6 +627,18 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
 }
 
 /// Record a decision, when `plan` is listening.
+/// Whether `p` is a text literal laid out by `lit_text` (immortal).
+fn lit_text_ptr(p: PointerValue) -> bool {
+    use inkwell::llvm_sys::core::{LLVMGetValueName2, LLVMIsAGlobalVariable, LLVMIsGlobalConstant};
+    let v = inkwell::values::AsValueRef::as_value_ref(&p);
+    unsafe {
+        if LLVMIsAGlobalVariable(v).is_null() || LLVMIsGlobalConstant(v) == 0 { return false; }
+        let mut n = 0usize;
+        let name = std::slice::from_raw_parts(LLVMGetValueName2(v, &mut n) as *const u8, n);
+        name.starts_with(b"text")
+    }
+}
+
 fn note_at(fid: Option<mimic_check::FnId>, file: usize, span: mimic_syntax::Span, kind: &'static str, why: String) {
     DECISIONS.with(|d| {
         if let Some(v) = d.borrow_mut().as_mut() {
@@ -1527,7 +1539,8 @@ impl<'ctx> Cg<'ctx, '_> {
 
     fn own(&self, v: V<'ctx>) -> R<V<'ctx>> {
         if let V::P(p, false) = v {
-            self.call_rt("mim_retain", &[p.into()])?;
+            // (a text literal is immortal: nothing to count)
+            if !lit_text_ptr(p) { self.call_rt("mim_retain", &[p.into()])?; }
             return Ok(V::P(p, true));
         }
         Ok(v)
@@ -2681,7 +2694,6 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_int" | "mim_bool" => ptr.fn_type(&[i64t], false),
             "mim_float" | "mim_float32" => ptr.fn_type(&[f64t], false),
             "mim_int32" => ptr.fn_type(&[i64t], false),
-            "mim_lit_str" => ptr.fn_type(&[p, p, i64t], false),
             "mim_lit_variant" => ptr.fn_type(&[p, p], false),
             "mim_array_lit" => ptr.fn_type(&[i64t, p], false),
             "mim_retain" | "mim_release" | "mim_panic" => void.fn_type(&[p], false),
@@ -2847,6 +2859,30 @@ impl<'ctx> Cg<'ctx, '_> {
     fn cstring(&self, s: &str) -> R<PointerValue<'ctx>> {
         let g = self.b.build_global_string_ptr(s, "s").s()?;
         Ok(self.gaddr(g))
+    }
+
+    /// A text literal: an immortal value laid out in the program itself
+    /// (count, dtype, rank, length, desc, the bytes and a 0), so using
+    /// one is its address, with no call to make it and none to hold it.
+    fn lit_text(&self, s: &str) -> PointerValue<'ctx> {
+        let (i64t, i32t, i8t) = (self.ctx.i64_type(), self.ctx.i32_type(), self.ctx.i8_type());
+        let bytes = self.ctx.const_string(s.as_bytes(), true);
+        let ty = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), i64t.into(), i8t.array_type(s.len() as u32 + 1).into()], false);
+        let v = ty.const_named_struct(&[
+            i64t.const_int(1 << 62, false).into(), // MIM_IMMORTAL
+            i32t.const_int(3, false).into(),       // MIM_CHAR
+            i32t.const_int(1, false).into(),
+            i64t.const_int(s.len() as u64, false).into(),
+            i64t.const_zero().into(),
+            bytes.into(),
+        ]);
+        let g = self.module.add_global(ty, None, "text");
+        g.set_linkage(Linkage::Internal);
+        g.set_initializer(&v);
+        g.set_constant(true);
+        g.set_unnamed_addr(true);
+        g.set_alignment(8);
+        self.gaddr(g)
     }
 
     fn intrinsic(&self, name: &str) -> R<FunctionValue<'ctx>> {
@@ -8204,14 +8240,8 @@ impl<'ctx> Cg<'ctx, '_> {
             ExprKind::Float(f) => Ok(V::F(self.ctx.f64_type().const_float(*f))),
             ExprKind::Bool(b) => Ok(V::B(self.ctx.bool_type().const_int(*b as u64, false))),
             ExprKind::Str(s) => {
-                // an immortal literal created once and cached in a global slot
-                let g = self.module.add_global(self.ptr, None, "lit");
-                g.set_linkage(Linkage::Internal);
-                g.set_initializer(&self.ptr.const_null());
-                let p = self.cstring(s)?;
-                let v = self.call_rt_ptr("mim_lit_str", &[self.gaddr(g).into(), p.into(), i64t.const_int(s.len() as u64, false).into()])?;
-                let V::P(x, _) = v else { unreachable!() };
-                Ok(V::P(x, false))
+                // an immortal value in the program itself
+                Ok(V::P(self.lit_text(s), false))
             }
             // a list of literals (a table of names, of constants): built the
             // first time, then the same immortal list every time after (a
@@ -10043,12 +10073,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 for (i, part) in parts.iter().enumerate() {
                     let s = match part {
                         InterpPart::Text(t) => {
-                            let g = self.module.add_global(self.ptr, None, "lit");
-                            g.set_linkage(Linkage::Internal);
-                            g.set_initializer(&self.ptr.const_null());
-                            let p = self.cstring(t)?;
-                            let V::P(x, _) = self.call_rt_ptr("mim_lit_str", &[self.gaddr(g).into(), p.into(), i64t.const_int(t.len() as u64, false).into()])? else { unreachable!() };
-                            V::P(x, false)
+                            V::P(self.lit_text(t), false)
                         }
                         InterpPart::Expr(x) => match self.expr(x)? {
                             // an integer: straight to text
