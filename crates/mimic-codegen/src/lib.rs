@@ -56,6 +56,7 @@ mod stack;
 mod chars;
 mod regs;
 mod hoist;
+mod guard;
 pub mod tonet;
 
 pub struct Settings {
@@ -552,6 +553,11 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             // undo some of what they did the first time; where it split none,
             // the blocks it added to every loop for its look taken out)
             if cg.release_loops(f) {
+                // (its tests on what the loop does not change, IRCE's
+                // answers to them simplified first: one copy of the loop
+                // without them)
+                cg.run_on(f, "instcombine<no-verify-fixpoint>", &tm)?;
+                cg.merge_checks(f)?;
                 cg.run_on(f, KERNEL_SPLIT, &tm)?;
             } else {
                 cg.run_on(f, "simplifycfg,instcombine<no-verify-fixpoint>", &tm)?;
