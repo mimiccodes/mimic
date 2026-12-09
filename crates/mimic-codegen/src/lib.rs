@@ -548,8 +548,11 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             let Some(f) = cg.module.get_function(&k) else { continue };
             cg.hold_inner_loops(f)?;
             cg.run_on(f, "irce", &tm)?;
-            cg.release_loops(f);
-            cg.run_on(f, KERNEL_SPLIT, &tm)?;
+            // (and the rest only where it split one: run again, the passes
+            // undo some of what they did the first time)
+            if cg.release_loops(f) {
+                cg.run_on(f, KERNEL_SPLIT, &tm)?;
+            }
         }
     } else {
         // (every other function is left as written: `optnone`, which these
@@ -1214,19 +1217,19 @@ fn loops_only(p: &Program, fid: usize, d: &FnDecl) -> bool {
 /// simplified and vectorised as `default<O3>` would.
 const KERNEL_SPLIT: &str = concat!(
     "sroa<modify-cfg>,early-cse<memssa>,jump-threading,correlated-propagation,",
-    "simplifycfg<keep-loops>,instcombine,aggressive-instcombine,reassociate,",
+    "simplifycfg<keep-loops>,instcombine<no-verify-fixpoint>,aggressive-instcombine,reassociate,",
     "constraint-elimination,",
     "loop-mssa(loop-instsimplify,loop-simplifycfg,licm<no-allowspeculation>,loop-rotate,licm<allowspeculation>,simple-loop-unswitch<nontrivial;trivial>),",
-    "simplifycfg<keep-loops>,instcombine,",
+    "simplifycfg<keep-loops>,instcombine<no-verify-fixpoint>,",
     "loop(loop-idiom,indvars,loop-deletion,loop-unroll-full),sroa<modify-cfg>,",
-    "vector-combine,mldst-motion,gvn,sccp,bdce,instcombine,jump-threading,",
+    "vector-combine,mldst-motion,gvn,sccp,bdce,instcombine<no-verify-fixpoint>,jump-threading,",
     "correlated-propagation,adce,memcpyopt,dse,loop-mssa(licm<allowspeculation>),",
-    "simplifycfg<keep-loops;hoist-common-insts;sink-common-insts>,instcombine,",
+    "simplifycfg<keep-loops;hoist-common-insts;sink-common-insts>,instcombine<no-verify-fixpoint>,",
     "float2int,loop(loop-rotate,loop-deletion),loop-distribute,inject-tli-mappings,",
-    "loop-vectorize,infer-alignment,loop-load-elim,instcombine,",
+    "loop-vectorize,infer-alignment,loop-load-elim,instcombine<no-verify-fixpoint>,",
     "simplifycfg<hoist-common-insts;sink-common-insts;switch-to-lookup>,",
-    "slp-vectorizer,vector-combine,instcombine,loop-unroll<O3>,sroa<preserve-cfg>,",
-    "infer-alignment,instcombine,loop-mssa(licm<allowspeculation>),",
+    "slp-vectorizer,vector-combine,instcombine<no-verify-fixpoint>,loop-unroll<O3>,sroa<preserve-cfg>,",
+    "infer-alignment,instcombine<no-verify-fixpoint>,loop-mssa(licm<allowspeculation>),",
     "alignment-from-assumptions,loop-sink,instsimplify,div-rem-pairs,simplifycfg",
 );
 
@@ -1923,10 +1926,13 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// The `freeze`s `hold_inner_loops` put in `f` (and in the copies `irce`
-    /// made of them) taken out.
-    fn release_loops(&self, f: FunctionValue<'ctx>) {
+    /// made of them) taken out. Whether `irce` split a loop of `f` (its
+    /// blocks after the middle named `postloop`).
+    fn release_loops(&self, f: FunctionValue<'ctx>) -> bool {
         use inkwell::values::{AsValueRef, InstructionOpcode};
+        let mut split = false;
         for bb in f.get_basic_blocks() {
+            split |= bb.get_name().to_bytes().ends_with(b"postloop");
             let mut at = bb.get_first_instruction();
             while let Some(i) = at {
                 at = i.get_next_instruction();
@@ -1940,6 +1946,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
             }
         }
+        split
     }
 
     /// LLVM's passes `passes` run over the one function `f`.
