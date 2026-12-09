@@ -1218,6 +1218,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let i64t = self.ctx.i64_type();
         let ft = self.ctx.void_type().fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false);
         let f = self.module.add_function(&self.kernel_name(), ft, Some(Linkage::Internal));
+        self.kernels.push(f.get_name().to_string_lossy().into_owned());
         // slot types in the kernel mirror the caller's values
         let kinds: Vec<BasicTypeEnum<'ctx>> = plan.slots.iter().map(|v| v.get_type()).collect();
         let nslots = kinds.len();
@@ -1262,6 +1263,10 @@ impl<'ctx> Cg<'ctx, '_> {
                 .and_then(|i| i.get_declaration(&cg.module, &[]))
                 .ok_or("internal compiler error: llvm.assume")?;
             cg.b.build_call(assume, &[nonneg.into()], "").s()?;
+            // (and end there or later: what lets LLVM split off a loop's
+            // middle, where it reads nothing past an edge)
+            let hi_ok = cg.b.build_int_compare(IntPredicate::SGE, hi, i64t.const_zero(), "").s()?;
+            cg.b.build_call(assume, &[hi_ok.into()], "").s()?;
             // a scan's chunk starts from what the chunks before it combine to
             let scan_start: Option<BasicValueEnum<'ctx>> = match mode {
                 Mode::Scan(_, el) => {
@@ -1332,7 +1337,20 @@ impl<'ctx> Cg<'ctx, '_> {
                     next
                 }
             };
-            let i1 = cg.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+            // (no overflow, either way: i < hi; which keeps i known not
+            // negative when LLVM folds the loop's end into an index check)
+            // (but a scan's left for LLVM to find so: told, it keeps the
+            // loop's end a `<`, and the running total then waits on a
+            // multiply its `%` folds in)
+            let i1 = if matches!(mode, Mode::Scan(..)) {
+                cg.b.build_int_add(i, i64t.const_int(1, false), "").s()?
+            } else {
+                let i1 = cg.b.build_int_nsw_add(i, i64t.const_int(1, false), "").s()?;
+                if let Some(a) = i1.as_instruction() {
+                    a.set_no_unsigned_wrap_flag(true).s()?;
+                }
+                i1
+            };
             let more = cg.b.build_int_compare(IntPredicate::SLT, i1, hi, "").s()?;
             let latch = cg.b.get_insert_block().unwrap();
             cg.b.build_conditional_branch(more, body, done).s()?;
@@ -1401,7 +1419,11 @@ impl<'ctx> Cg<'ctx, '_> {
         self.split_ij = None;
         self.store_elem(out.into(), el, p, v?)?;
         let one = i64t.const_int(1, false);
-        let (p1, c1) = (self.b.build_int_add(p, one, "").s()?, self.b.build_int_add(c, one, "").s()?);
+        // (no overflow: p < hi, c < w)
+        let (p1, c1) = (self.b.build_int_nsw_add(p, one, "").s()?, self.b.build_int_nsw_add(c, one, "").s()?);
+        for a in [p1, c1].iter().filter_map(|v| v.as_instruction()) {
+            a.set_no_unsigned_wrap_flag(true).s()?;
+        }
         let more = self.b.build_int_compare(IntPredicate::SLT, p1, end, "").s()?;
         let tail = self.b.get_insert_block().unwrap();
         self.b.build_conditional_branch(more, inner, latch).s()?;

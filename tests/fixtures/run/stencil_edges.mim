@@ -1,0 +1,35 @@
+module main
+
+// Maps over a range whose function reads its neighbours, with the edges
+// tested: the loop is split into a middle without the tests and the two
+// ends with them, and each part must give what the whole loop would.
+
+fn at(xs: [i64], i: i64) -> i64 { if i >= 0 and i < ≢ xs { xs[i] } else { 0 } }
+
+// a grid's cell, nothing outside it (rows of any length)
+fn cell(g: [[i64]], r: i64, c: i64) -> i64 {
+    if r >= 0 and r < ≢ g and c >= 0 and c < ≢ g[r] { g[r][c] } else { 0 }
+}
+
+fn around(g: [[i64]], r: i64, c: i64) -> i64 {
+    cell(g, r - 1, c - 1) + cell(g, r - 1, c) + cell(g, r - 1, c + 1) + cell(g, r, c - 1) + cell(g, r, c + 1) + cell(g, r + 1, c - 1) + cell(g, r + 1, c) + cell(g, r + 1, c + 1)
+}
+
+fn main() {
+    // one row: the sum of each number's neighbours, 1000 of them
+    let xs = ⍳ 1000 ¨ (i => i * 7 % 13)
+    let near = ⍳ (≢ xs) ¨ (i => at(xs, i - 1) + at(xs, i + 1))
+    print("{near ▷ +/} {near[0]} {near[1]} {near[998]} {near[999]}")
+    // two apart, and past the end on purpose (a list longer than xs)
+    let far = ⍳ (≢ xs + 5) ¨ (i => at(xs, i - 2) × at(xs, i + 2))
+    print("{far ▷ +/} {far[0]} {far[1000]} {far[1004]}")
+    // a square grid
+    let g = ⍳ 120 ¨ (r => ⍳ 120 ¨ (c => (r * 31 + c * 17) % 5 % 2))
+    let n = ⍳ 120 ¨ (r => ⍳ 120 ¨ (c => around(g, r, c)))
+    print("{n ¨ (row => row ▷ +/) ▷ +/} {n[0][0]} {n[119][119]} {n[60][60]}")
+    // rows of different lengths: a row's neighbours read only as far as
+    // each row goes
+    let ragged = ⍳ 90 ¨ (r => ⍳ (70 + r * 13 % 40) ¨ (c => (r + c) % 3))
+    let m = ⍳ 90 ¨ (r => ⍳ 100 ¨ (c => around(ragged, r, c)))
+    print("{m ¨ (row => row ▷ +/) ▷ +/} {m[0][99]} {m[45][80]} {m[89][0]}")
+}

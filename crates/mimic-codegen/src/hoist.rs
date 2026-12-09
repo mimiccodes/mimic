@@ -13,8 +13,8 @@
 //! list's length, read there): from the row when the index is
 //! inside the list, else from a static empty header that is never used
 //! (the loop reads the row only when the index is inside). The row's kind
-//! and length are read there too, and LLVM's passes run again over what
-//! is left.
+//! and length, and the list's own kind, are read there too, and LLVM's
+//! passes run again over what is left.
 
 use super::*;
 use inkwell::llvm_sys::core as llc;
@@ -279,15 +279,17 @@ impl<'ctx> Cg<'ctx, '_> {
                 let r = r.into_pointer_value();
                 let null = b.build_is_null(r, "").s()?;
                 let rs = b.build_select(null, hdr, r, "").s()?.into_pointer_value();
-                // the row's kind and length, read in the loop
+                // the row's kind and length, and the list's own, read in the
+                // loop (the list's header is read here already, above)
                 for &hl in &heads {
                     if done.contains(&key(&hl)) {
                         continue;
                     }
                     if let Some((base, off @ (8 | 16))) = op(hl, 0).and_then(|p| self.byte_off(p))
-                        && key(&base) == key(&row)
+                        && (key(&base) == key(&row) || key(&base) == key(&list))
                     {
-                        let p = unsafe { b.build_in_bounds_gep(self.ctx.i8_type(), rs, &[self.ctx.i64_type().const_int(off, false)], "").s()? };
+                        let from = if key(&base) == key(&row) { rs } else { ls };
+                        let p = unsafe { b.build_in_bounds_gep(self.ctx.i8_type(), from, &[self.ctx.i64_type().const_int(off, false)], "").s()? };
                         let v = b.build_load(self.ctx.i64_type(), p, "row_head").s()?;
                         self.tbaa(v, "header")?;
                         // SAFETY: both values of this module, of type i64

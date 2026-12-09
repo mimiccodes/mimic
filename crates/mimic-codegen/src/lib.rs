@@ -387,6 +387,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         body_exit: None,
         tail_calls: HashMap::new(),
         tail_fns: std::collections::HashSet::new(),
+        kernels: Vec::new(),
         ir_exit_top: 0,
         reg_lists: std::collections::HashMap::new(),
         ir_ranges: std::collections::HashMap::new(),
@@ -534,6 +535,27 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             .s()?;
         if cg.hoist_rows()? {
             cg.module.run_passes("function(instcombine,gvn,loop-mssa(licm),early-cse,simplifycfg,instcombine)", &tm, PassBuilderOptions::create()).s()?;
+        }
+        // a kernel's checks against the edges of what it reads (a grid's
+        // neighbours, `xs[i + 1]`; the rows it reads hoisted first, above):
+        // its loop split into a middle without them, which can be
+        // vectorised, and the ends with them
+        // (only in the kernels rewritten: the rest of the program, already
+        // optimised, is left as it is)
+        // (the loops inside the kernel's, such as a call's inlined, held
+        // from `irce` while it runs: split, a short one runs slower)
+        for k in cg.kernel_latches()? {
+            let Some(f) = cg.module.get_function(&k) else { continue };
+            cg.hold_inner_loops(f)?;
+            cg.run_on(f, "irce", &tm)?;
+            // (and the rest only where it split one: run again, the passes
+            // undo some of what they did the first time; where it split none,
+            // the blocks it added to every loop for its look taken out)
+            if cg.release_loops(f) {
+                cg.run_on(f, KERNEL_SPLIT, &tm)?;
+            } else {
+                cg.run_on(f, "simplifycfg,instcombine<no-verify-fixpoint>", &tm)?;
+            }
         }
     } else {
         // (every other function is left as written: `optnone`, which these
@@ -870,6 +892,9 @@ struct Cg<'ctx, 'p> {
     /// builds only these are optimised (into loops), the rest stay as written
     /// for the debugger
     tail_fns: std::collections::HashSet<String>,
+    /// the names of the kernels made (a function over a chunk `lo ‥ hi`
+    /// of a map; by name: LLVM deletes the ones it inlines or finds unused)
+    kernels: Vec<String>,
     /// The IR region of `main`'s body while it is compiled (its address):
     /// what an expression there is handed is not released after it either,
     /// as main's own values are not (the process exits next)
@@ -1189,6 +1214,27 @@ fn loops_only(p: &Program, fid: usize, d: &FnDecl) -> bool {
     w.block(&d.body, true);
     w.ok
 }
+
+/// What a kernel whose loop exit was rewritten goes through: its checks
+/// against the edges split off its middle (`irce`), and the middle then
+/// simplified and vectorised as `default<O3>` would.
+const KERNEL_SPLIT: &str = concat!(
+    "sroa<modify-cfg>,early-cse<memssa>,jump-threading,correlated-propagation,",
+    "simplifycfg<keep-loops>,instcombine<no-verify-fixpoint>,aggressive-instcombine,reassociate,",
+    "constraint-elimination,",
+    "loop-mssa(loop-instsimplify,loop-simplifycfg,licm<no-allowspeculation>,loop-rotate,licm<allowspeculation>,simple-loop-unswitch<nontrivial;trivial>),",
+    "simplifycfg<keep-loops>,instcombine<no-verify-fixpoint>,",
+    "loop(loop-idiom,indvars,loop-deletion,loop-unroll-full),sroa<modify-cfg>,",
+    "vector-combine,mldst-motion,gvn,sccp,bdce,instcombine<no-verify-fixpoint>,jump-threading,",
+    "correlated-propagation,adce,memcpyopt,dse,loop-mssa(licm<allowspeculation>),",
+    "simplifycfg<keep-loops;hoist-common-insts;sink-common-insts>,instcombine<no-verify-fixpoint>,",
+    "float2int,loop(loop-rotate,loop-deletion),loop-distribute,inject-tli-mappings,",
+    "loop-vectorize,infer-alignment,loop-load-elim,instcombine<no-verify-fixpoint>,",
+    "simplifycfg<hoist-common-insts;sink-common-insts;switch-to-lookup>,",
+    "slp-vectorizer,vector-combine,instcombine<no-verify-fixpoint>,loop-unroll<O3>,sroa<preserve-cfg>,",
+    "infer-alignment,instcombine<no-verify-fixpoint>,loop-mssa(licm<allowspeculation>),",
+    "alignment-from-assumptions,loop-sink,instsimplify,div-rem-pairs,simplifycfg",
+);
 
 /// Native recursion is bounded: deeper calls go to the heap-allocated net.
 const NATIVE_LIMIT: u64 = 2048;
@@ -1771,6 +1817,162 @@ impl<'ctx> Cg<'ctx, '_> {
             self.tbaa(i, "header")?;
         }
         Ok(())
+    }
+
+    /// After optimising: each kernel's loop exit, which LLVM turns into
+    /// `i + 1 == hi`, written back as `i + 1 < hi` continuing the loop (the
+    /// same where `i` counts up by one from `lo < hi`, as a kernel's does),
+    /// the form LLVM's range check elimination (`irce`) takes a loop in.
+    /// The names of the kernels rewritten.
+    fn kernel_latches(&self) -> R<Vec<String>> {
+        use inkwell::values::{BasicValue, InstructionOpcode};
+        let mut any = Vec::new();
+        for (k, f) in self.kernels.iter().filter_map(|k| Some((k, self.module.get_function(k)?))) {
+            let (Some(lo), Some(hi)) = (f.get_nth_param(1), f.get_nth_param(2)) else { continue };
+            for bb in f.get_basic_blocks() {
+                let Some(br) = bb.get_terminator() else { continue };
+                if br.get_opcode() != InstructionOpcode::CondBr || br.get_num_operands() != 3 {
+                    continue;
+                }
+                let Some(cmp) = br.get_operand(0).and_then(|o| o.value()).and_then(|v| v.as_instruction_value()) else { continue };
+                if cmp.get_opcode() != InstructionOpcode::ICmp || cmp.get_icmp_predicate() != Some(IntPredicate::EQ) {
+                    continue;
+                }
+                let (Some(x), Some(y)) = (cmp.get_operand(0).and_then(|o| o.value()), cmp.get_operand(1).and_then(|o| o.value())) else { continue };
+                if y != hi {
+                    continue;
+                }
+                // x = phi + 1, the phi in the block the loop goes back to
+                let Some(inc) = x.as_instruction_value() else { continue };
+                if inc.get_opcode() != InstructionOpcode::Add {
+                    continue;
+                }
+                let one = inc.get_operand(1).and_then(|o| o.value()).filter(|v| v.is_int_value()).and_then(|v| v.into_int_value().get_zero_extended_constant());
+                let Some(phi) = inc.get_operand(0).and_then(|o| o.value()).and_then(|v| v.as_instruction_value()) else { continue };
+                if one != Some(1) || phi.get_opcode() != InstructionOpcode::Phi {
+                    continue;
+                }
+                // `br (x == hi), exit, header`: successor 0 is where it goes
+                // when the test holds (LLVMGetSuccessor; the operands' order
+                // changed with LLVM 23)
+                let succ = |k: u32| -> Option<inkwell::basic_block::BasicBlock<'ctx>> {
+                    use inkwell::values::AsValueRef;
+                    // SAFETY: a conditional branch of this module has two successors
+                    let b = unsafe { inkwell::llvm_sys::core::LLVMGetSuccessor(br.as_value_ref(), k) };
+                    unsafe { inkwell::basic_block::BasicBlock::new(b) }
+                };
+                let (Some(exit), Some(header)) = (succ(0), succ(1)) else { continue };
+                // (and starting at `lo`: below `hi`, past the kernel's test)
+                let starts = inkwell::values::PhiValue::try_from(phi).map(|p| (0..p.count_incoming()).any(|k| p.get_incoming(k).is_some_and(|(v, _)| v == lo))).unwrap_or(false);
+                if !starts || phi.get_parent() != Some(header) || cmp.get_first_use().and_then(|u| u.get_next_use()).is_some() {
+                    continue;
+                }
+                // (a builder of its own: one left placed at the branch erased
+                // here would point at freed memory)
+                let b = self.ctx.create_builder();
+                b.position_before(&br);
+                let lt = b.build_int_compare(IntPredicate::SLT, x.into_int_value(), hi.into_int_value(), "more").s()?;
+                b.build_conditional_branch(lt, header, exit).s()?;
+                br.erase_from_basic_block();
+                cmp.erase_from_basic_block();
+                if !any.contains(k) {
+                    any.push(k.clone());
+                }
+            }
+        }
+        Ok(any)
+    }
+
+    /// Every loop of kernel `f` but its own (over its positions, or its
+    /// rows and their columns: blocks `body`, `row` and `col`) hidden from
+    /// `irce`: its exit's test behind a `freeze` named `hold`, which `irce`
+    /// does not see through, undone by `release_loops`. A loop's exit here
+    /// is a branch back to a block before it with a phi it feeds.
+    fn hold_inner_loops(&self, f: FunctionValue<'ctx>) -> R<()> {
+        use inkwell::values::{AsValueRef, BasicValue, InstructionOpcode};
+        use inkwell::llvm_sys::core::{LLVMBuildFreeze, LLVMGetCondition, LLVMGetSuccessor, LLVMSetCondition};
+        let blocks = f.get_basic_blocks();
+        let b = self.ctx.create_builder();
+        for (at, bb) in blocks.iter().enumerate() {
+            let Some(br) = bb.get_terminator() else { continue };
+            if br.get_opcode() != InstructionOpcode::CondBr || br.get_num_operands() != 3 {
+                continue;
+            }
+            // SAFETY: a conditional branch of this function
+            let cond = unsafe { LLVMGetCondition(br.as_value_ref()) };
+            let is_cmp = br.get_operand(0).and_then(|o| o.value()).and_then(|v| v.as_instruction_value()).is_some_and(|i| i.get_opcode() == InstructionOpcode::ICmp);
+            if !is_cmp {
+                continue;
+            }
+            let back = (0..2).any(|k| {
+                // SAFETY: a conditional branch has two successors
+                let s = unsafe { BasicBlock::new(LLVMGetSuccessor(br.as_value_ref(), k)) };
+                s.is_some_and(|s| {
+                    let own = s.get_name().to_bytes().split(|&c| c == b'.').next().is_some_and(|n| matches!(n, b"body" | b"col" | b"row"));
+                    !own && blocks[..=at].contains(&s)
+                        && s.get_first_instruction().and_then(|i| inkwell::values::PhiValue::try_from(i).ok()).is_some_and(|p| p.get_incomings().any(|(_, from)| from == *bb))
+                })
+            });
+            if !back {
+                continue;
+            }
+            b.position_before(&br);
+            let name = std::ffi::CString::new("hold").s()?;
+            // SAFETY: the builder is placed in this function, and the
+            // condition an i1 of it
+            unsafe {
+                let fr = LLVMBuildFreeze(b.as_mut_ptr(), cond, name.as_ptr());
+                LLVMSetCondition(br.as_value_ref(), fr);
+            }
+        }
+        Ok(())
+    }
+
+    /// The `freeze`s `hold_inner_loops` put in `f` (and in the copies `irce`
+    /// made of them) taken out. Whether `irce` split a loop of `f` (its
+    /// blocks after the middle named `postloop`).
+    fn release_loops(&self, f: FunctionValue<'ctx>) -> bool {
+        use inkwell::values::{AsValueRef, InstructionOpcode};
+        let mut split = false;
+        for bb in f.get_basic_blocks() {
+            split |= bb.get_name().to_bytes().ends_with(b"postloop");
+            let mut at = bb.get_first_instruction();
+            while let Some(i) = at {
+                at = i.get_next_instruction();
+                if i.get_opcode() == InstructionOpcode::Freeze
+                    && i.get_name().is_some_and(|n| n.to_bytes().starts_with(b"hold"))
+                    && let Some(v) = i.get_operand(0).and_then(|o| o.value())
+                {
+                    // SAFETY: both values of this function, of one type
+                    unsafe { inkwell::llvm_sys::core::LLVMReplaceAllUsesWith(i.as_value_ref(), v.as_value_ref()) };
+                    i.erase_from_basic_block();
+                }
+            }
+        }
+        split
+    }
+
+    /// LLVM's passes `passes` run over the one function `f`.
+    fn run_on(&self, f: FunctionValue<'ctx>, passes: &str, tm: &TargetMachine) -> R<()> {
+        use inkwell::values::AsValueRef;
+        let opts = PassBuilderOptions::create();
+        let p = std::ffi::CString::new(passes).s()?;
+        // SAFETY: a function of this module, and a target machine and
+        // options alive for the call
+        let err = unsafe {
+            inkwell::llvm_sys::transforms::pass_builder::LLVMRunPassesOnFunction(f.as_value_ref(), p.as_ptr(), tm.as_mut_ptr(), opts.as_mut_ptr())
+        };
+        if err.is_null() {
+            return Ok(());
+        }
+        // SAFETY: an error just returned, read and freed once
+        let msg = unsafe {
+            let m = inkwell::llvm_sys::error::LLVMGetErrorMessage(err);
+            let s = std::ffi::CStr::from_ptr(m).to_string_lossy().into_owned();
+            inkwell::llvm_sys::error::LLVMDisposeErrorMessage(m);
+            s
+        };
+        Err(format!("internal compiler error: {msg}"))
     }
 
     /// The range of the i64 a load reads (`!range`), known to LLVM.
