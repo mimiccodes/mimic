@@ -8867,11 +8867,16 @@ impl<'ctx> Cg<'ctx, '_> {
                         && let [V::P(list, true), V::F(x)] = vals.as_slice()
                         && matches!(args.first().map(|a| self.ty_of(a)), Some(Ty::Arr(El::F64, 0)))
                     {
-                        let f = self.module.get_function("mim_push_f64_own").unwrap_or_else(|| {
-                            self.module.add_function("mim_push_f64_own", self.ptr.fn_type(&[self.ptr.into(), self.ctx.f64_type().into()], false), Some(Linkage::External))
-                        });
-                        let r = self.b.build_call(f, &[(*list).into(), (*x).into()], "").s()?.try_as_basic_value().basic().unwrap();
-                        return self.as_ty(V::P(r.into_pointer_value(), true), ty, "result of `push`");
+                        // (in place here when it has room: stack.rs)
+                        let r = if self.heap_ok() && self.size.get_bit_width() == 64 {
+                            self.push_f64_inline(*list, *x)?
+                        } else {
+                            let f = self.module.get_function("mim_push_f64_own").unwrap_or_else(|| {
+                                self.module.add_function("mim_push_f64_own", self.ptr.fn_type(&[self.ptr.into(), self.ctx.f64_type().into()], false), Some(Linkage::External))
+                            });
+                            V::P(self.b.build_call(f, &[(*list).into(), (*x).into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value(), true)
+                        };
+                        return self.as_ty(r, ty, "result of `push`");
                     }
                     // `push(stack, x)` of a reference onto a list of them: in
                     // place here when it is held once and has room (stack.rs)
