@@ -2456,15 +2456,65 @@ impl<'ctx> Cg<'ctx, '_> {
             (Ty::I64, V::B(_)) => Ok(V::I(self.to_i64(v)?)),
             (Ty::F64, V::I(_) | V::B(_)) => Ok(V::F(self.to_f64(v)?)),
             (Ty::I64 | Ty::F64 | Ty::Bool, V::P(p, _)) => {
+                // a scalar of exactly that type read in place; anything else
+                // (another number type to convert, or the wrong value, which
+                // the runtime reports) through the runtime
+                let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
+                let f = self.cur_fn.unwrap();
+                let look = self.ctx.append_basic_block(f, "unbox_look");
+                let fast = self.ctx.append_basic_block(f, "unbox_fast");
+                let slow = self.ctx.append_basic_block(f, "unbox_slow");
+                let done = self.ctx.append_basic_block(f, "unboxed");
+                let null = self.b.build_is_null(p, "").s()?;
+                self.b.build_conditional_branch(null, slow, look).s()?;
+                self.b.position_at_end(look);
+                let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into()], false);
+                let dt = self.b.build_load(i32t, self.b.build_struct_gep(hdr, p, 1, "").s()?, "dtype").s()?;
+                self.tbaa(dt, "header")?;
+                let rank = self.b.build_load(i32t, self.b.build_struct_gep(hdr, p, 2, "").s()?, "rank").s()?;
+                self.tbaa(rank, "header")?;
+                let want = match t {
+                    Ty::I64 => 0, // MIM_I64
+                    Ty::F64 => 1, // MIM_F64
+                    _ => 2,       // MIM_BOOL
+                };
+                let same = self.b.build_int_compare(IntPredicate::EQ, dt.into_int_value(), i32t.const_int(want, false), "").s()?;
+                let scalar = self.b.build_int_compare(IntPredicate::EQ, rank.into_int_value(), i32t.const_zero(), "").s()?;
+                let good = self.b.build_and(same, scalar, "").s()?;
+                self.b.build_conditional_branch(good, fast, slow).s()?;
+                self.b.position_at_end(fast);
+                let data = unsafe { self.b.build_in_bounds_gep(self.ctx.i8_type(), p, &[i64t.const_int(32, false)], "data").s()? };
+                let quick: BasicValueEnum = match t {
+                    Ty::I64 => self.b.build_load(i64t, data, "").s()?,
+                    Ty::F64 => self.b.build_load(self.ctx.f64_type(), data, "").s()?,
+                    _ => {
+                        let byte = self.b.build_load(self.ctx.i8_type(), data, "").s()?.into_int_value();
+                        self.b.build_int_compare(IntPredicate::NE, byte, self.ctx.i8_type().const_zero(), "").s()?.into()
+                    }
+                };
+                let fast_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(slow);
                 let w = self.cstring(what)?;
                 self.call_rt("mim_check_type", &[p.into(), self.i32c(type_code(t)), w.into()])?;
-                let r = match t {
-                    Ty::I64 => V::I(self.to_i64(v)?),
-                    Ty::F64 => V::F(self.to_f64(v)?),
+                let slowv: BasicValueEnum = match t {
+                    Ty::I64 => self.to_i64(v)?.into(),
+                    Ty::F64 => self.to_f64(v)?.into(),
                     _ => {
                         let i = self.call_rt("mim_as_i64", &[p.into()])?.unwrap().into_int_value();
-                        V::B(self.b.build_int_compare(IntPredicate::NE, i, self.ctx.i64_type().const_zero(), "").s()?)
+                        self.b.build_int_compare(IntPredicate::NE, i, i64t.const_zero(), "").s()?.into()
                     }
+                };
+                let slow_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(done);
+                let phi = self.b.build_phi(quick.get_type(), "scalar").s()?;
+                phi.add_incoming(&[(&quick, fast_end), (&slowv, slow_end)]);
+                let x = phi.as_basic_value();
+                let r = match t {
+                    Ty::I64 => V::I(x.into_int_value()),
+                    Ty::F64 => V::F(x.into_float_value()),
+                    _ => V::B(x.into_int_value()),
                 };
                 self.drop_tmp(v)?;
                 Ok(r)
@@ -2581,6 +2631,61 @@ impl<'ctx> Cg<'ctx, '_> {
                     let x = self.as_ty(self.val_of(x, us[k], false), *ft, what)?;
                     out = self.b.build_insert_value(out, self.basic(x), k as u32, "").s()?.into_struct_value();
                 }
+            }
+            V::P(p, _) if matches!(t, Ty::Tup(_)) && fs.iter().all(|f| matches!(f, Ty::I64 | Ty::F64 | Ty::Bool)) && self.heap_ok() => {
+                // a tuple of numbers on the heap: its fields read in place
+                // when it is a tuple long enough (each field then read as
+                // as_ty reads a number); anything else through the runtime
+                let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
+                let f = self.cur_fn.unwrap();
+                let look = self.ctx.append_basic_block(f, "tup_look");
+                let fast = self.ctx.append_basic_block(f, "tup_fast");
+                let slow = self.ctx.append_basic_block(f, "tup_slow");
+                let done = self.ctx.append_basic_block(f, "tup_read");
+                let null = self.b.build_is_null(p, "").s()?;
+                self.b.build_conditional_branch(null, slow, look).s()?;
+                self.b.position_at_end(look);
+                let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+                let load = |k: u32, ty: BasicTypeEnum<'ctx>| -> R<BasicValueEnum<'ctx>> {
+                    let v = self.b.build_load(ty, self.b.build_struct_gep(hdr, p, k, "").s()?, "").s()?;
+                    self.tbaa(v, "header")?;
+                    Ok(v)
+                };
+                let dt = load(1, i32t.into())?.into_int_value();
+                let rank = load(2, i32t.into())?.into_int_value();
+                let len = load(3, i64t.into())?.into_int_value();
+                let dp = load(4, self.ptr.into())?.into_pointer_value();
+                let d = self.desc(usize::MAX, None);
+                let is_obj = self.b.build_int_compare(IntPredicate::EQ, dt, i32t.const_int(5, false), "").s()?; // MIM_OBJ
+                let scalar = self.b.build_int_compare(IntPredicate::EQ, rank, i32t.const_zero(), "").s()?;
+                let tuple = self.b.build_int_compare(IntPredicate::EQ, dp, d, "").s()?;
+                let long = self.b.build_int_compare(IntPredicate::SGE, len, i64t.const_int(fs.len() as u64, false), "").s()?;
+                let good = self.b.build_and(self.b.build_and(is_obj, scalar, "").s()?, self.b.build_and(tuple, long, "").s()?, "").s()?;
+                self.b.build_conditional_branch(good, fast, slow).s()?;
+                self.b.position_at_end(fast);
+                let fields = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "fields").s()? };
+                let mut quick = st.get_undef();
+                for (k, ft) in fs.iter().enumerate() {
+                    let fp = unsafe { self.b.build_in_bounds_gep(self.ptr, fields, &[i64t.const_int(k as u64, false)], "").s()? };
+                    let fv = self.b.build_load(self.ptr, fp, "").s()?.into_pointer_value();
+                    let x = self.as_ty(V::P(fv, false), *ft, what)?;
+                    quick = self.b.build_insert_value(quick, self.basic(x), k as u32, "").s()?.into_struct_value();
+                }
+                let fast_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(slow);
+                for (k, ft) in fs.iter().enumerate() {
+                    let x = self.call_rt_ptr("mim_obj_get", &[p.into(), i64t.const_int(k as u64, false).into()])?;
+                    let x = self.as_ty(x, *ft, what)?;
+                    out = self.b.build_insert_value(out, self.basic(x), k as u32, "").s()?.into_struct_value();
+                }
+                let slow_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(done);
+                let phi = self.b.build_phi(st, "tuple").s()?;
+                phi.add_incoming(&[(&quick, fast_end), (&out, slow_end)]);
+                out = phi.as_basic_value().into_struct_value();
+                self.drop_tmp(v)?;
             }
             V::P(p, _) if matches!(t, Ty::Tup(_)) => {
                 // a tuple on the heap: element by element (the runtime checks
