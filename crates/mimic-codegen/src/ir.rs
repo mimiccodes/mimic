@@ -2493,8 +2493,15 @@ impl<'ctx> Cg<'ctx, '_> {
             return Ok(self.null());
         }
         // (a tuple in registers, a loop's or a branch's changes: a phi per
-        // part, which LLVM follows part by part as it does not a struct's)
-        if let BasicValueEnum::StructValue(sv) = incoming[0].0 {
+        // part, which LLVM follows part by part as it does not a struct's.
+        // One a call gives as it is: a phi of the whole, so a call of the
+        // function itself stays last and LLVM makes it a loop; split, the
+        // call was followed by its parts taken apart, xxhash64's lanes
+        // calling itself 262,144 deep)
+        let from_call = |v: &BasicValueEnum<'ctx>| inkwell::values::BasicValue::as_instruction_value(v).is_some_and(|i| i.get_opcode() == inkwell::values::InstructionOpcode::Call);
+        if let BasicValueEnum::StructValue(sv) = incoming[0].0
+            && !incoming.iter().any(|(v, _)| from_call(v))
+        {
             let st = sv.get_type();
             let mut out = st.get_undef();
             let mut phis = Vec::new();
