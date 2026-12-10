@@ -674,13 +674,19 @@ static mim_val *grow_owned(mim_val *xs, int64_t n) {
     int dt = xs->dtype;
     size_t es = elsize(dt);
     size_t old = payload_bytes(dt, xs->len), need = payload_bytes(dt, n);
-    int c_old = size_class(old);
-    if (c_old < SIZE_CLASSES && size_class(need) == c_old && !xs->desc) {
+    /* (a pooled block with its pool's room in desc: shrunk past the pool's
+     * edge, mim_shrink_own; it stays a pooled block, of that pool) */
+    int pooled = 1, c_old = size_class(old);
+    if (__builtin_expect(xs->desc != NULL, 0)) {
+        pooled = ROOM_OF(xs) <= class_bytes[SIZE_CLASSES - 1];
+        if (pooled) c_old = size_class(ROOM_OF(xs));
+    }
+    if (c_old < SIZE_CLASSES && size_class(need) <= c_old && pooled) {
         /* the same pooled block has room */
     } else if ((c_old >= SIZE_CLASSES || xs->desc) && (xs->desc ? ROOM_OF(xs) : block_usable(xs) - sizeof(mim_val)) >= need) {
         /* the malloc'd block has room (a short list grown here earlier has
          * one too: its room is in desc, though its length is a pool size) */
-    } else if (c_old < SIZE_CLASSES && !xs->desc && size_class(need) < SIZE_CLASSES) {
+    } else if (c_old < SIZE_CLASSES && pooled && size_class(need) < SIZE_CLASSES) {
         /* a pooled list growing into the next pool: a block of that pool.
          * (Given a 4 KB block of its own instead, a list of a few elements
          * kept a pool length, and went back to a pool's free list when
@@ -713,7 +719,7 @@ static mim_val *grow_owned(mim_val *xs, int64_t n) {
          * given what it needs and an eighth more, for a trailer */
         size_t cap = need > 2 * old + 4096 ? need + need / 8 : need * 2;
         if (cap < 4096) cap = 4096;
-        if (c_old >= SIZE_CLASSES || xs->desc) {
+        if (c_old >= SIZE_CLASSES || !pooled) {
             mim_val *r = (mim_val *)big_realloc(xs, sizeof(mim_val) + cap);
             if (!r) mim_panic("out of memory");
             mim_big_pages(r, sizeof(mim_val) + cap);

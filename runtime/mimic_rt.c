@@ -1715,6 +1715,12 @@ static void free_block(heap_state *h, mim_val *v) {
     if (dt == MIM_MAP) map_dealloc_meta(v);
     if (v->rank >= 2 && dt != MIM_MAP) free((void *)v->desc); /* the shape of a matrix */
     size_t bytes = payload_bytes(dt, v->len);
+    /* a list or text that knows its room (grown into a block of its own, or
+     * shrunk past its pool's edge, mim_shrink_own): freed by that room, not
+     * by its length. (By its length, a stack popped back to empty gave its
+     * 64-byte block to the 16-byte pool, and every stack after took a fresh
+     * block from new memory: brackets' checks) */
+    if (__builtin_expect(v->desc != NULL, 0) && v->rank == 1 && dt != MIM_MAP && dt != MIM_OBJ && dt != MIM_FN && (size_t)(uintptr_t)v->desc > bytes) bytes = (size_t)(uintptr_t)v->desc;
     padded_count *lc = live_of(h);
     __atomic_store_n(&lc->n, lc->n - 1, __ATOMIC_RELAXED);
 #ifdef MIM_MEMCHECK
