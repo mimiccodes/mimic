@@ -177,7 +177,9 @@ cannot name variables, parameters or functions.
 
     let sum = 3        // error: `sum` is `+/`
 
-Pick another name (`total`). Run `mimic glyphs` for the reserved words.";
+The error offers free names made from the word (`sum_`, `sums`); a name
+that says what the value is (`total`) reads better still. Run `mimic glyphs`
+for the reserved words.";
 
     PRIM_USAGE = "E0215" "primitive-usage" "a primitive used with the wrong form"
 "Dyadic primitives take a left and a right argument: write `xs ↑ 3` or

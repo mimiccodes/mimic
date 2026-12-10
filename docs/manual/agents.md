@@ -88,7 +88,7 @@ Glyphs and words mean the same thing and mix freely: `xs ▷ +/` is `xs |> sum`,
 | `printf(…)`, `sqrt(…)` from C | E0303 | `c::printf(…)` in `unsafe { }`, or a `trusted extern "C"` block; `math::sqrt` exists already |
 | `≢ "héllo"` expecting 5 | no error, but it is `6` | `≢` counts bytes; `≢ chars(s)` counts characters |
 | `xs.len()`, `s.upper()` | E0303 or similar | `≢ xs`, `upper(s)` |
-| `let sum = …`, `let len = …`, `let max = …` | E0214 | another name: the words of the primitives (`sum`, `len`, `take`, `keep`, `max`, `min`, `each`, …) are reserved; `mimic glyphs` lists them |
+| `let sum = …`, `let len = …`, `let max = …` | E0214 | another name: the words of the primitives (`sum`, `len`, `take`, `keep`, `max`, `min`, `each`, …) are reserved; the error suggests free ones (`sum_`, `sums`); `mimic glyphs` lists them |
 
 ## Making code fast
 

@@ -189,7 +189,7 @@ Everything planned for 0.4.4 (its row above, and the rows of [gaps.md](gaps.md) 
 | Errors when checking (a user's image program) | Done | #254 (indexing a number, E0401), #253 (`bytes::try_from`, `bytes::clamped`, a literal out of range), #252 (`mimic run` on a project's file) |
 | From a user's game | Done | #234, #235, #236, #237, #238, #239, #240, #241, #255; every row of that gaps section ✅ |
 | Constants (`const`, `≝`) | Done | #233 |
-| E0214 suggests free names | Not started | The message says the word is reserved and names no free one (`crates/mimic-syntax/src/parser.rs`) |
+| E0214 suggests free names | Done | A help line offers the word with a trailing `_` and its plural, whichever are free (`sum_`, `sums`) |
 | Done when: the hot loops of `scale` and `filters` carry no checks | Partial | `scale`: its index checked once before the loop (#267), its divisions on whole vectors (#268). `filters` is faster (#267), but nothing records its loop as free of checks |
 | Done when: twice the SIMD lanes where narrow | Partial | 32-bit code for byte maps (#303). Lanes not measured as doubled, and nothing narrower than 32 bits |
 | Done when: `qoi`'s steps in the IR, copying nothing | Done | #273, #275 (gaps row on `qoi`) |

@@ -201,7 +201,7 @@ struct Lexer<'a> {
     delims: Vec<bool>,
 }
 
-fn keyword(w: &str) -> Option<Tok> {
+pub(crate) fn keyword(w: &str) -> Option<Tok> {
     Some(match w {
         "module" => Tok::Module,
         "fn" => Tok::Fn,
