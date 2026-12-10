@@ -642,7 +642,7 @@ fn lit_text_ptr(p: PointerValue) -> bool {
         if LLVMIsAGlobalVariable(v).is_null() || LLVMIsGlobalConstant(v) == 0 { return false; }
         let mut n = 0usize;
         let name = std::slice::from_raw_parts(LLVMGetValueName2(v, &mut n) as *const u8, n);
-        name.starts_with(b"text") || name == b"mim.letters"
+        name.starts_with(b"text") || name.starts_with(b"mim.unit.") || name == b"mim.letters"
     }
 }
 
@@ -6001,38 +6001,37 @@ impl<'ctx> Cg<'ctx, '_> {
         gp
     }
 
-    /// A variant without fields: one immortal value per variant, made once
-    /// and cached in a global (no allocation, no counting afterwards).
+    /// A variant without fields: one immortal value per variant, a constant
+    /// global of the program (no allocation, no counting).
     fn unit_variant(&mut self, t: TypeId, v: usize) -> R<V<'ctx>> {
         if !self.field_tys(t, v).is_empty() {
             return self.construct(t, Some(v), vec![]);
         }
-        let name = format!("unit_variant.{t}.{v}");
-        let g = self.module.get_global(&name).unwrap_or_else(|| {
-            let g = self.module.add_global(self.ptr, None, &name);
-            g.set_linkage(Linkage::Internal);
-            g.set_initializer(&self.ptr.const_null());
-            g
-        });
-        let slot = self.gaddr(g);
-        let cur = self.b.build_load(self.ptr, slot, "").s()?;
-        inkwell::values::BasicValue::as_instruction_value(&cur).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
-        let cur = cur.into_pointer_value();
-        let f = self.cur_fn.unwrap();
-        let have = self.b.build_is_not_null(cur, "").s()?;
-        let pre = self.b.get_insert_block().unwrap();
-        let make = self.ctx.append_basic_block(f, "variant_make");
-        let done = self.ctx.append_basic_block(f, "variant_done");
-        self.b.build_conditional_branch(have, done, make).s()?;
-        self.b.position_at_end(make);
-        let d = self.desc(t, Some(v));
-        let made = self.call_rt("mim_lit_variant", &[slot.into(), d.into()])?.unwrap().into_pointer_value();
-        let make_end = self.b.get_insert_block().unwrap();
-        self.b.build_unconditional_branch(done).s()?;
-        self.b.position_at_end(done);
-        let phi = self.b.build_phi(self.ptr, "variant").s()?;
-        phi.add_incoming(&[(&cur, pre), (&made, make_end)]);
-        Ok(V::P(phi.as_basic_value().into_pointer_value(), false))
+        // a constant in the program, immortal: no load, no making, nothing
+        // to count (`Leaf` in a tree built node by node)
+        let name = format!("mim.unit.{t}.{v}");
+        let g = match self.module.get_global(&name) {
+            Some(g) => g,
+            None => {
+                let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+                let ty = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+                let d = self.desc(t, Some(v));
+                let val = ty.const_named_struct(&[
+                    i64t.const_int(1 << 62, false).into(), // MIM_IMMORTAL
+                    i32t.const_int(5, false).into(),       // MIM_OBJ
+                    i32t.const_zero().into(),
+                    i64t.const_zero().into(),
+                    d.into(),
+                ]);
+                let g = self.module.add_global(ty, None, &name);
+                g.set_linkage(Linkage::Internal);
+                g.set_initializer(&val);
+                g.set_constant(true);
+                g.set_alignment(8);
+                g
+            }
+        };
+        Ok(V::P(self.gaddr(g), false))
     }
 
     fn construct(&mut self, t: TypeId, variant: Option<usize>, vals: Vec<V<'ctx>>) -> R<V<'ctx>> {
@@ -10162,7 +10161,9 @@ impl<'ctx> Cg<'ctx, '_> {
                 if let V::P(p, true) = sv {
                     let slot = self.entry_alloca(Ty::Dyn, "scrutinee")?;
                     self.b.build_store(slot, p).s()?;
-                    self.scopes.last_mut().unwrap().push(Local { name: "\u{0}scrutinee".into(), slot, ty: Ty::Dyn, owned: true, mutable: false, moves: false, range: None });
+                    // (`moves`: a node reused or given up leaves a null, and
+                    // the release at the end folds away there)
+                    self.scopes.last_mut().unwrap().push(Local { name: "\u{0}scrutinee".into(), slot, ty: Ty::Dyn, owned: true, mutable: false, moves: true, range: None });
                     scrut_slot = Some(slot);
                 }
                 // a variant parameter taken over to be reused (owned.rs
