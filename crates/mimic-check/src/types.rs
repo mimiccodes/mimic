@@ -1438,10 +1438,15 @@ impl Walk<'_, '_> {
             ExprKind::Array(xs) => {
                 let mut el = Ty::Never;
                 let mut empties = Vec::new();
+                // (rows written out as numbers, `[[1 2] [3]]`, stay of
+                // unknown type when their lengths differ, as before: such a
+                // literal handed to a `[[f64]]` is converted where it goes,
+                // which a list of lists of i64 is not)
+                let written = xs.iter().all(|x| matches!(&x.kind, ExprKind::Array(r) if r.iter().all(is_literal)));
                 for x in xs {
                     let t = self.expr(x);
                     // a row that is `[]` takes the other rows' type (below)
-                    if is_empty_list(x) && matches!(t, Ty::Arr(El::Dyn, _)) {
+                    if !written && is_empty_list(x) && matches!(t, Ty::Arr(El::Dyn, _)) {
                         empties.push(x);
                         continue;
                     }
@@ -1452,7 +1457,7 @@ impl Walk<'_, '_> {
                         // rows of one kind of element and different lengths
                         // (`[[1 2 3] [4]]`, `[⍳ 3, ⍳ 5]`): a list of lists of
                         // that kind, not a list of unknown type
-                        (Ty::Arr(a, _), Ty::Arr(b, _)) if a == b && a != El::Dyn => Ty::Arr(a, 0),
+                        (Ty::Arr(a, _), Ty::Arr(b, _)) if a == b && a != El::Dyn && !written => Ty::Arr(a, 0),
                         _ => Ty::Dyn,
                     };
                 }
