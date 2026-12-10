@@ -1273,6 +1273,8 @@ impl Walk<'_, '_> {
                         // concat of two lists of one kind of number: that
                         // kind of list (the runtime copies them as they are)
                         ("concat", [Ty::Arr(e1 @ (El::I64 | El::F64 | El::Bool | El::U8), _), Ty::Arr(e2, _)]) if e1 == e2 => return Ty::Arr(*e1, 0),
+                        // and of two lists of the same kind of rows
+                        ("concat", [Ty::Arr(e1 @ El::Rows(_), _), Ty::Arr(e2, _)]) if e1 == e2 => return Ty::Arr(*e1, 0),
                         ("put", [a @ Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), _), Ty::I64 | Ty::Bool, x])
                             if *x == Ty::of_el(*el) || (*el == El::F64 && *x == Ty::I64) =>
                         {
@@ -1373,6 +1375,12 @@ impl Walk<'_, '_> {
             (Ty::Arr(El::I64, _), Ty::I64) => Some(Ty::Arr(El::I64, 0)),
             (Ty::Arr(El::F64, _), Ty::F64) => Some(Ty::Arr(El::F64, 0)),
             (Ty::Arr(El::Str, 0), Ty::Arr(El::Char, 0)) => Some(Ty::Arr(El::Str, 0)),
+            // a row onto a list of such rows (of any lengths): still one
+            (Ty::Arr(El::Rows(r), _), Ty::Arr(e, _)) if rows_of(r) == Ty::Arr(e, 0) => Some(Ty::Arr(El::Rows(r), 0)),
+            (Ty::Arr(El::Rows(_), _), Ty::Never) => Some(Ty::Never),
+            // and a record onto a list of records of its type
+            (Ty::Arr(El::Obj(t), _), Ty::Obj(u)) if t == u => Some(Ty::Arr(El::Obj(t), 0)),
+            (Ty::Arr(El::Obj(_), _), Ty::Never) => Some(Ty::Never),
             // the number not known yet (a call whose result a later pass
             // finds): not known yet either, rather than a list of anything,
             // which would settle a loop's state as dynamic for good
@@ -1429,14 +1437,41 @@ impl Walk<'_, '_> {
             ExprKind::Str(_) => Ty::Arr(El::Char, 0),
             ExprKind::Array(xs) => {
                 let mut el = Ty::Never;
+                let mut empties = Vec::new();
                 for x in xs {
                     let t = self.expr(x);
+                    // a row that is `[]` takes the other rows' type (below)
+                    if is_empty_list(x) && matches!(t, Ty::Arr(El::Dyn, _)) {
+                        empties.push(x);
+                        continue;
+                    }
                     el = match (el, t) {
                         (Ty::Never, t) => t,
                         (a, b) if a == b => a,
                         (a, b) if a.is_scalar() && b.is_scalar() => num_join(a, false, b, false),
+                        // rows of one kind of element and different lengths
+                        // (`[[1 2 3] [4]]`, `[⍳ 3, ⍳ 5]`): a list of lists of
+                        // that kind, not a list of unknown type
+                        (Ty::Arr(a, _), Ty::Arr(b, _)) if a == b && a != El::Dyn => Ty::Arr(a, 0),
                         _ => Ty::Dyn,
                     };
+                }
+                // `[]` rows next to rows of numbers (`[[7 8] [] [9]]`): empty
+                // lists of those numbers; else, as before, a list of unknown
+                // type
+                if !empties.is_empty() {
+                    let lone = empties.len() == xs.len();
+                    match empty_branch_as(el) {
+                        Some(nt) => {
+                            for x in empties {
+                                self.out.exprs.insert(id(x), nt);
+                            }
+                            el = nt;
+                        }
+                        None if lone => el = Ty::Arr(El::Dyn, 0),
+                        None if el == Ty::Never => {}
+                        None => el = Ty::Dyn,
+                    }
                 }
                 match el {
                     // `[]` has no element type of its own: it fits any list
@@ -2116,9 +2151,9 @@ impl Walk<'_, '_> {
 
 impl Walk<'_, '_> {
     /// A loop's start `init` (typed `a`) that is `[]`, or a tuple literal
-    /// with `[]` parts: retyped with those lists of i64, or else of f64,
-    /// when the step (one parameter) gives back that state (list lengths
-    /// aside); else `a` as it was.
+    /// with `[]` parts: retyped with those lists of i64, or else of f64, or
+    /// else lists of rows of either, when the step (one parameter) gives
+    /// back that state (list lengths aside); else `a` as it was.
     fn empty_lists_from_step(&mut self, init: &Expr, a: Ty, step: &Expr) -> Ty {
         let empties: Vec<&Expr> = match (&init.kind, a) {
             (_, Ty::Arr(El::Dyn, _)) if is_empty_list(init) => vec![init],
@@ -2140,7 +2175,9 @@ impl Walk<'_, '_> {
             }
             _ => Ty::Arr(el, 0),
         };
-        for el in [El::I64, El::F64] {
+        // (or rows of them, pushed one at a time: a list of lists)
+        let rows = |t: Ty| El::Rows(rows_id(t));
+        for el in [El::I64, El::F64, rows(Ty::Arr(El::I64, 0)), rows(Ty::Arr(El::F64, 0))] {
             let try_a = with(el);
             let r = self.lambda(step, vec![try_a]);
             // the step's lists may differ in their known lengths: the state

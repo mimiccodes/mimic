@@ -1779,6 +1779,27 @@ impl Lower<'_> {
         if op != "concat" && self.ty(&args[0])? == bytes && self.ty(e)? == bytes {
             return args[1..].iter().all(|a| self.ty(a) == Some(Ty::I64)).then_some((op, args));
         }
+        // a record or a row pushed onto a list of them (a list of lists
+        // grown in a loop's state): the list keeps a reference of its own,
+        // in place where it is held once. A row may be a short list kept
+        // in registers (`[a, b]`), put on the heap as it is pushed
+        if op == "push"
+            && let Some(lt @ Ty::List(mimic_check::types::Ty::Arr(el @ (mimic_check::types::El::Obj(_) | mimic_check::types::El::Rows(_)), 0))) = self.ty(&args[0])
+            && self.ty(e)? == lt
+        {
+            let et = Ty::of(self.p, mimic_check::types::Ty::of_el(el))?;
+            let xt = self.ty(&args[1])?;
+            let row_el = match el {
+                mimic_check::types::El::Rows(r) => match mimic_check::types::rows_of(r) {
+                    mimic_check::types::Ty::Arr(re, 0) => Some(re),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let short_row = matches!(xt, Ty::Agg(ct) if row_el.is_some() && crate::short_list(ct).map(|s| s.0) == row_el);
+            let ok = (xt == et && (!matches!(et, Ty::Agg(_)) || matches!(el, mimic_check::types::El::Obj(_)))) || short_row;
+            return ok.then_some((op, args));
+        }
         if self.ty(&args[0])? != list || self.ty(e)? != list {
             return None;
         }
