@@ -1,0 +1,30 @@
+module main
+
+// Two cases found reviewing for/while in the IR: a range whose end minus
+// start does not fit a number is empty (its count is not wrapped), and
+// `concat` of a `let mut` list still used after it compiles.
+
+fn cnt(a: i64, b: i64) -> i64 {
+    let mut c = 0
+    for i in a ‥ b { c += 1 }
+    c
+}
+
+fn churn(n: i64) -> [i64] {
+    let mut b = [0]
+    let mut c = [1 2]
+    for i in 0 ‥ n {
+        b = push(b, 5)
+        c = concat(b, c)
+    }
+    c
+}
+
+fn main() {
+    print(cnt(9223372036854775807, ¯9223372036854775806))
+    print(cnt(3, 7))
+    print(cnt(7, 3))
+    print(cnt(¯2, 2))
+    print(churn(3))
+    print(churn(0))
+}

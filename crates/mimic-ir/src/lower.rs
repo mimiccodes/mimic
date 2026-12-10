@@ -3019,9 +3019,10 @@ impl Lower<'_> {
         let tys: Vec<Ty> = vals.iter().map(|v| self.types[v.0 as usize]).collect();
         let ty = self.state_ty(&tys, span)?;
         let h = self.expr(r, hi)?;
-        let n = self.emit(r, Ty::I64, Op::Bin(BinOp::Sub, h, lo), span);
-        let zero = self.emit(r, Ty::I64, Op::Int(0), span);
-        let count = self.emit(r, Ty::I64, Op::Bin(BinOp::Max, n, zero), span);
+        // max(hi, lo) - lo: 0 for an empty range, where `hi - lo` could
+        // wrap (a range from near the largest number to near the smallest)
+        let top = self.emit(r, Ty::I64, Op::Bin(BinOp::Max, h, lo), span);
+        let count = self.emit(r, Ty::I64, Op::Bin(BinOp::Sub, top, lo), span);
         let init = self.pack(r, vals, ty, span);
         let var = Val(self.next);
         self.next += 1;

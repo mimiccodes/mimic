@@ -1000,7 +1000,9 @@ impl<'ctx> Cg<'ctx, '_> {
                         // borrowed: a new list (no reference taken)
                         let l = self.borrowed_list(get(vals, *list)?)?;
                         let b = self.boxed(v)?;
-                        let r = self.rt_list_fn("mim_std_concat", &[l.into(), self.basic(b).into()])?;
+                        // (a list and a list: not one of rt_list_fn's list-then-numbers)
+                        let f = self.module.get_function("mim_std_concat").unwrap_or_else(|| self.module.add_function("mim_std_concat", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false), Some(inkwell::module::Linkage::External)));
+                        let r = self.b.build_call(f, &[l.into(), self.basic(b).into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
                         if !matches!(v, V::P(..)) {
                             self.drop_tmp(b)?;
                         }
