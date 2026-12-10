@@ -275,6 +275,18 @@ impl<'ctx> Cg<'ctx, '_> {
         // elements becoming 32, the runtime's own condition)
         let nonempty = self.b.build_int_compare(IntPredicate::SGE, last, i64t.const_zero(), "").s()?;
         let not33 = self.b.build_int_compare(IntPredicate::NE, len, i64t.const_int(33, false), "").s()?;
+        // (a list of references into a smaller pool, 3 elements becoming 2
+        // or 9 becoming 8, once: the runtime records its pool's room, so the
+        // block goes back to that pool when freed, not to the smaller one)
+        let desc = self.header(xs, 4, self.ptr.into(), "room")?.into_pointer_value();
+        let known = self.b.build_is_not_null(desc, "").s()?;
+        let edge = self.b.build_or(
+            self.b.build_int_compare(IntPredicate::EQ, len, i64t.const_int(3, false), "").s()?,
+            self.b.build_int_compare(IntPredicate::EQ, len, i64t.const_int(9, false), "").s()?,
+            "",
+        ).s()?;
+        let edge = self.b.build_and(self.b.build_and(edge, handles, "").s()?, self.b.build_not(known, "").s()?, "").s()?;
+        let not33 = self.b.build_and(not33, self.b.build_not(edge, "").s()?, "").s()?;
         let go = self.b.build_and(self.b.build_and(one_off, eight, "").s()?, self.b.build_and(nonempty, not33, "").s()?, "").s()?;
         self.b.build_conditional_branch(go, fast, slow).s()?;
         self.b.position_at_end(fast);
