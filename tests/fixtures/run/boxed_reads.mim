@@ -1,0 +1,35 @@
+module main
+
+// Numbers and tuples of numbers read from boxed values (a lambda over a
+// list of tuples), variants without fields shared as constants, and a
+// match that reads the variant once for all its arms.
+
+type Shape = Dot | Line(i64) | Box(i64, i64)
+
+fn area(s: Shape) -> i64 {
+    match s {
+        Dot => 0,
+        Line(n) if n < 0 => 0 - n,
+        Line(n) => n,
+        Box(w, h) => w * h,
+    }
+}
+
+fn pairs(n: i64, acc: [(bool, i64)]) -> [(bool, i64)] {
+    if n == 0 { acc } else { pairs(n - 1, push(acc, (n % 3 == 0, n * 7))) }
+}
+
+fn main() {
+    let ps = pairs(10, [])
+    print(count(ps, p => p.0))
+    print(ps ¨ (p => p.1) ▷ +/)
+    print(ps ¨ (p => p.1) ▷ ⌈/)
+    let fs = [(1.5, 2) (2.5, 4)]
+    print(fs ¨ (p => p.0 * 2.0) ▷ +/)
+    print(fs ¨ (p => p.1) ▷ +/)
+    let shapes = [Dot Line(4) Line(¯3) Box(2, 5) Dot]
+    print(shapes ¨ (s => area(s)) ▷ +/)
+    print(Dot == Dot)
+    print(shapes[0] == shapes[4])
+    print(area(Dot))
+}

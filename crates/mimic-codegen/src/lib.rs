@@ -417,6 +417,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         lazy_deep: None,
         cur_kind: Kind::Plain,
         borrow_binds: false,
+        match_tag: None,
         let_moves: false,
         tuple_moves: Vec::new(),
         after_args: Vec::new(),
@@ -642,7 +643,7 @@ fn lit_text_ptr(p: PointerValue) -> bool {
         if LLVMIsAGlobalVariable(v).is_null() || LLVMIsGlobalConstant(v) == 0 { return false; }
         let mut n = 0usize;
         let name = std::slice::from_raw_parts(LLVMGetValueName2(v, &mut n) as *const u8, n);
-        name.starts_with(b"text") || name == b"mim.letters"
+        name.starts_with(b"text") || name.starts_with(b"mim.unit.") || name == b"mim.letters"
     }
 }
 
@@ -995,6 +996,9 @@ struct Cg<'ctx, 'p> {
     cur_kind: Kind,
     /// Pattern variables borrow what they bind (see the `match` codegen).
     borrow_binds: bool,
+    /// The tag of the value a `match` looks at, read once before its arms
+    /// when the first arm tests it (each arm after it compares the same tag)
+    match_tag: Option<(FunctionValue<'ctx>, PointerValue<'ctx>, IntValue<'ctx>)>,
     /// The `let` about to be compiled may move (owned.rs).
     let_moves: bool,
     /// The names of the `let (a, b) = …` being compiled that move at their
@@ -2452,15 +2456,65 @@ impl<'ctx> Cg<'ctx, '_> {
             (Ty::I64, V::B(_)) => Ok(V::I(self.to_i64(v)?)),
             (Ty::F64, V::I(_) | V::B(_)) => Ok(V::F(self.to_f64(v)?)),
             (Ty::I64 | Ty::F64 | Ty::Bool, V::P(p, _)) => {
+                // a scalar of exactly that type read in place; anything else
+                // (another number type to convert, or the wrong value, which
+                // the runtime reports) through the runtime
+                let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
+                let f = self.cur_fn.unwrap();
+                let look = self.ctx.append_basic_block(f, "unbox_look");
+                let fast = self.ctx.append_basic_block(f, "unbox_fast");
+                let slow = self.ctx.append_basic_block(f, "unbox_slow");
+                let done = self.ctx.append_basic_block(f, "unboxed");
+                let null = self.b.build_is_null(p, "").s()?;
+                self.b.build_conditional_branch(null, slow, look).s()?;
+                self.b.position_at_end(look);
+                let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into()], false);
+                let dt = self.b.build_load(i32t, self.b.build_struct_gep(hdr, p, 1, "").s()?, "dtype").s()?;
+                self.tbaa(dt, "header")?;
+                let rank = self.b.build_load(i32t, self.b.build_struct_gep(hdr, p, 2, "").s()?, "rank").s()?;
+                self.tbaa(rank, "header")?;
+                let want = match t {
+                    Ty::I64 => 0, // MIM_I64
+                    Ty::F64 => 1, // MIM_F64
+                    _ => 2,       // MIM_BOOL
+                };
+                let same = self.b.build_int_compare(IntPredicate::EQ, dt.into_int_value(), i32t.const_int(want, false), "").s()?;
+                let scalar = self.b.build_int_compare(IntPredicate::EQ, rank.into_int_value(), i32t.const_zero(), "").s()?;
+                let good = self.b.build_and(same, scalar, "").s()?;
+                self.b.build_conditional_branch(good, fast, slow).s()?;
+                self.b.position_at_end(fast);
+                let data = unsafe { self.b.build_in_bounds_gep(self.ctx.i8_type(), p, &[i64t.const_int(32, false)], "data").s()? };
+                let quick: BasicValueEnum = match t {
+                    Ty::I64 => self.b.build_load(i64t, data, "").s()?,
+                    Ty::F64 => self.b.build_load(self.ctx.f64_type(), data, "").s()?,
+                    _ => {
+                        let byte = self.b.build_load(self.ctx.i8_type(), data, "").s()?.into_int_value();
+                        self.b.build_int_compare(IntPredicate::NE, byte, self.ctx.i8_type().const_zero(), "").s()?.into()
+                    }
+                };
+                let fast_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(slow);
                 let w = self.cstring(what)?;
                 self.call_rt("mim_check_type", &[p.into(), self.i32c(type_code(t)), w.into()])?;
-                let r = match t {
-                    Ty::I64 => V::I(self.to_i64(v)?),
-                    Ty::F64 => V::F(self.to_f64(v)?),
+                let slowv: BasicValueEnum = match t {
+                    Ty::I64 => self.to_i64(v)?.into(),
+                    Ty::F64 => self.to_f64(v)?.into(),
                     _ => {
                         let i = self.call_rt("mim_as_i64", &[p.into()])?.unwrap().into_int_value();
-                        V::B(self.b.build_int_compare(IntPredicate::NE, i, self.ctx.i64_type().const_zero(), "").s()?)
+                        self.b.build_int_compare(IntPredicate::NE, i, i64t.const_zero(), "").s()?.into()
                     }
+                };
+                let slow_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(done);
+                let phi = self.b.build_phi(quick.get_type(), "scalar").s()?;
+                phi.add_incoming(&[(&quick, fast_end), (&slowv, slow_end)]);
+                let x = phi.as_basic_value();
+                let r = match t {
+                    Ty::I64 => V::I(x.into_int_value()),
+                    Ty::F64 => V::F(x.into_float_value()),
+                    _ => V::B(x.into_int_value()),
                 };
                 self.drop_tmp(v)?;
                 Ok(r)
@@ -2577,6 +2631,61 @@ impl<'ctx> Cg<'ctx, '_> {
                     let x = self.as_ty(self.val_of(x, us[k], false), *ft, what)?;
                     out = self.b.build_insert_value(out, self.basic(x), k as u32, "").s()?.into_struct_value();
                 }
+            }
+            V::P(p, _) if matches!(t, Ty::Tup(_)) && fs.iter().all(|f| matches!(f, Ty::I64 | Ty::F64 | Ty::Bool)) && self.heap_ok() => {
+                // a tuple of numbers on the heap: its fields read in place
+                // when it is a tuple long enough (each field then read as
+                // as_ty reads a number); anything else through the runtime
+                let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
+                let f = self.cur_fn.unwrap();
+                let look = self.ctx.append_basic_block(f, "tup_look");
+                let fast = self.ctx.append_basic_block(f, "tup_fast");
+                let slow = self.ctx.append_basic_block(f, "tup_slow");
+                let done = self.ctx.append_basic_block(f, "tup_read");
+                let null = self.b.build_is_null(p, "").s()?;
+                self.b.build_conditional_branch(null, slow, look).s()?;
+                self.b.position_at_end(look);
+                let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+                let load = |k: u32, ty: BasicTypeEnum<'ctx>| -> R<BasicValueEnum<'ctx>> {
+                    let v = self.b.build_load(ty, self.b.build_struct_gep(hdr, p, k, "").s()?, "").s()?;
+                    self.tbaa(v, "header")?;
+                    Ok(v)
+                };
+                let dt = load(1, i32t.into())?.into_int_value();
+                let rank = load(2, i32t.into())?.into_int_value();
+                let len = load(3, i64t.into())?.into_int_value();
+                let dp = load(4, self.ptr.into())?.into_pointer_value();
+                let d = self.desc(usize::MAX, None);
+                let is_obj = self.b.build_int_compare(IntPredicate::EQ, dt, i32t.const_int(5, false), "").s()?; // MIM_OBJ
+                let scalar = self.b.build_int_compare(IntPredicate::EQ, rank, i32t.const_zero(), "").s()?;
+                let tuple = self.b.build_int_compare(IntPredicate::EQ, dp, d, "").s()?;
+                let long = self.b.build_int_compare(IntPredicate::SGE, len, i64t.const_int(fs.len() as u64, false), "").s()?;
+                let good = self.b.build_and(self.b.build_and(is_obj, scalar, "").s()?, self.b.build_and(tuple, long, "").s()?, "").s()?;
+                self.b.build_conditional_branch(good, fast, slow).s()?;
+                self.b.position_at_end(fast);
+                let fields = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "fields").s()? };
+                let mut quick = st.get_undef();
+                for (k, ft) in fs.iter().enumerate() {
+                    let fp = unsafe { self.b.build_in_bounds_gep(self.ptr, fields, &[i64t.const_int(k as u64, false)], "").s()? };
+                    let fv = self.b.build_load(self.ptr, fp, "").s()?.into_pointer_value();
+                    let x = self.as_ty(V::P(fv, false), *ft, what)?;
+                    quick = self.b.build_insert_value(quick, self.basic(x), k as u32, "").s()?.into_struct_value();
+                }
+                let fast_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(slow);
+                for (k, ft) in fs.iter().enumerate() {
+                    let x = self.call_rt_ptr("mim_obj_get", &[p.into(), i64t.const_int(k as u64, false).into()])?;
+                    let x = self.as_ty(x, *ft, what)?;
+                    out = self.b.build_insert_value(out, self.basic(x), k as u32, "").s()?.into_struct_value();
+                }
+                let slow_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(done);
+                let phi = self.b.build_phi(st, "tuple").s()?;
+                phi.add_incoming(&[(&quick, fast_end), (&out, slow_end)]);
+                out = phi.as_basic_value().into_struct_value();
+                self.drop_tmp(v)?;
             }
             V::P(p, _) if matches!(t, Ty::Tup(_)) => {
                 // a tuple on the heap: element by element (the runtime checks
@@ -3242,6 +3351,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let FnKind::User(decl) = &p.fns[k.0].kind else { return Ok(()) };
         let path = self.p.fn_path(k.0).join("::");
         self.cur_fn = Some(fv);
+        self.match_tag = None;
         self.cur_mod = self.p.fns[k.0].module;
         self.cur_fid = Some(k.0);
         self.cur_spec = Some(spec.clone());
@@ -6001,38 +6111,37 @@ impl<'ctx> Cg<'ctx, '_> {
         gp
     }
 
-    /// A variant without fields: one immortal value per variant, made once
-    /// and cached in a global (no allocation, no counting afterwards).
+    /// A variant without fields: one immortal value per variant, a constant
+    /// global of the program (no allocation, no counting).
     fn unit_variant(&mut self, t: TypeId, v: usize) -> R<V<'ctx>> {
         if !self.field_tys(t, v).is_empty() {
             return self.construct(t, Some(v), vec![]);
         }
-        let name = format!("unit_variant.{t}.{v}");
-        let g = self.module.get_global(&name).unwrap_or_else(|| {
-            let g = self.module.add_global(self.ptr, None, &name);
-            g.set_linkage(Linkage::Internal);
-            g.set_initializer(&self.ptr.const_null());
-            g
-        });
-        let slot = self.gaddr(g);
-        let cur = self.b.build_load(self.ptr, slot, "").s()?;
-        inkwell::values::BasicValue::as_instruction_value(&cur).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
-        let cur = cur.into_pointer_value();
-        let f = self.cur_fn.unwrap();
-        let have = self.b.build_is_not_null(cur, "").s()?;
-        let pre = self.b.get_insert_block().unwrap();
-        let make = self.ctx.append_basic_block(f, "variant_make");
-        let done = self.ctx.append_basic_block(f, "variant_done");
-        self.b.build_conditional_branch(have, done, make).s()?;
-        self.b.position_at_end(make);
-        let d = self.desc(t, Some(v));
-        let made = self.call_rt("mim_lit_variant", &[slot.into(), d.into()])?.unwrap().into_pointer_value();
-        let make_end = self.b.get_insert_block().unwrap();
-        self.b.build_unconditional_branch(done).s()?;
-        self.b.position_at_end(done);
-        let phi = self.b.build_phi(self.ptr, "variant").s()?;
-        phi.add_incoming(&[(&cur, pre), (&made, make_end)]);
-        Ok(V::P(phi.as_basic_value().into_pointer_value(), false))
+        // a constant in the program, immortal: no load, no making, nothing
+        // to count (`Leaf` in a tree built node by node)
+        let name = format!("mim.unit.{t}.{v}");
+        let g = match self.module.get_global(&name) {
+            Some(g) => g,
+            None => {
+                let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+                let ty = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+                let d = self.desc(t, Some(v));
+                let val = ty.const_named_struct(&[
+                    i64t.const_int(1 << 62, false).into(), // MIM_IMMORTAL
+                    i32t.const_int(5, false).into(),       // MIM_OBJ
+                    i32t.const_zero().into(),
+                    i64t.const_zero().into(),
+                    d.into(),
+                ]);
+                let g = self.module.add_global(ty, None, &name);
+                g.set_linkage(Linkage::Internal);
+                g.set_initializer(&val);
+                g.set_constant(true);
+                g.set_alignment(8);
+                g
+            }
+        };
+        Ok(V::P(self.gaddr(g), false))
     }
 
     fn construct(&mut self, t: TypeId, variant: Option<usize>, vals: Vec<V<'ctx>>) -> R<V<'ctx>> {
@@ -6368,6 +6477,9 @@ impl<'ctx> Cg<'ctx, '_> {
     fn obj_tag(&mut self, b: V<'ctx>) -> R<IntValue<'ctx>> {
         let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
         let p = self.basic(b).into_pointer_value();
+        if let Some((g, q, tag)) = self.match_tag && q == p && Some(g) == self.cur_fn {
+            return Ok(tag);
+        }
         let vt = self.val_ty();
         // dtype OBJ (5) and rank 0, as one 64-bit word
         let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
@@ -10162,7 +10274,9 @@ impl<'ctx> Cg<'ctx, '_> {
                 if let V::P(p, true) = sv {
                     let slot = self.entry_alloca(Ty::Dyn, "scrutinee")?;
                     self.b.build_store(slot, p).s()?;
-                    self.scopes.last_mut().unwrap().push(Local { name: "\u{0}scrutinee".into(), slot, ty: Ty::Dyn, owned: true, mutable: false, moves: false, range: None });
+                    // (`moves`: a node reused or given up leaves a null, and
+                    // the release at the end folds away there)
+                    self.scopes.last_mut().unwrap().push(Local { name: "\u{0}scrutinee".into(), slot, ty: Ty::Dyn, owned: true, mutable: false, moves: true, range: None });
                     scrut_slot = Some(slot);
                 }
                 // a variant parameter taken over to be reused (owned.rs
@@ -10173,6 +10287,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 };
                 let merge = self.ctx.append_basic_block(f, "match_end");
                 let mut incoming = Vec::new();
+                // the first arm tests the variant: its tag read here, once,
+                // in a block every later arm's test follows
+                let outer_tag = self.match_tag;
+                if let (Some(first), V::P(p, _)) = (arms.first(), sv)
+                    && matches!(first.pat, Pattern::Variant { .. })
+                {
+                    let tag = self.obj_tag(sv)?;
+                    self.match_tag = Some((f, p, tag));
+                }
                 for arm in arms {
                     let next = self.ctx.append_basic_block(f, "next_arm");
                     self.pattern_test(&arm.pat, sv, next)?;
@@ -10227,6 +10350,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     self.b.position_at_end(next);
                 }
+                self.match_tag = outer_tag;
                 let m = self.cstring("no `match` arm matched")?;
                 self.call_rt("mim_panic", &[m.into()])?;
                 self.b.build_unreachable().s()?;
