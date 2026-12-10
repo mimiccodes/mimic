@@ -417,6 +417,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         lazy_deep: None,
         cur_kind: Kind::Plain,
         borrow_binds: false,
+        match_tag: None,
         let_moves: false,
         tuple_moves: Vec::new(),
         after_args: Vec::new(),
@@ -995,6 +996,9 @@ struct Cg<'ctx, 'p> {
     cur_kind: Kind,
     /// Pattern variables borrow what they bind (see the `match` codegen).
     borrow_binds: bool,
+    /// The tag of the value a `match` looks at, read once before its arms
+    /// when the first arm tests it (each arm after it compares the same tag)
+    match_tag: Option<(FunctionValue<'ctx>, PointerValue<'ctx>, IntValue<'ctx>)>,
     /// The `let` about to be compiled may move (owned.rs).
     let_moves: bool,
     /// The names of the `let (a, b) = …` being compiled that move at their
@@ -3242,6 +3246,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let FnKind::User(decl) = &p.fns[k.0].kind else { return Ok(()) };
         let path = self.p.fn_path(k.0).join("::");
         self.cur_fn = Some(fv);
+        self.match_tag = None;
         self.cur_mod = self.p.fns[k.0].module;
         self.cur_fid = Some(k.0);
         self.cur_spec = Some(spec.clone());
@@ -6367,6 +6372,9 @@ impl<'ctx> Cg<'ctx, '_> {
     fn obj_tag(&mut self, b: V<'ctx>) -> R<IntValue<'ctx>> {
         let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
         let p = self.basic(b).into_pointer_value();
+        if let Some((g, q, tag)) = self.match_tag && q == p && Some(g) == self.cur_fn {
+            return Ok(tag);
+        }
         let vt = self.val_ty();
         // dtype OBJ (5) and rank 0, as one 64-bit word
         let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
@@ -10174,6 +10182,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 };
                 let merge = self.ctx.append_basic_block(f, "match_end");
                 let mut incoming = Vec::new();
+                // the first arm tests the variant: its tag read here, once,
+                // in a block every later arm's test follows
+                let outer_tag = self.match_tag;
+                if let (Some(first), V::P(p, _)) = (arms.first(), sv)
+                    && matches!(first.pat, Pattern::Variant { .. })
+                {
+                    let tag = self.obj_tag(sv)?;
+                    self.match_tag = Some((f, p, tag));
+                }
                 for arm in arms {
                     let next = self.ctx.append_basic_block(f, "next_arm");
                     self.pattern_test(&arm.pat, sv, next)?;
@@ -10228,6 +10245,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     self.b.position_at_end(next);
                 }
+                self.match_tag = outer_tag;
                 let m = self.cstring("no `match` arm matched")?;
                 self.call_rt("mim_panic", &[m.into()])?;
                 self.b.build_unreachable().s()?;
