@@ -1,5 +1,5 @@
 Changed
-- A list literal whose rows differ in length or include `[]` (`[[1 2 3] [4]]`, `[[7 8] [] [9]]`, `[⍳ 3, ⍳ 5]`) is a list of lists of their numbers, `[[i64]]` or `[[f64]]`, not a list of unknown type; its `[]` rows are typed empty lists.
+- A list literal whose rows are computed and differ in length or include `[]` (`[⍳ 3, ⍳ 5]`, `[xs, [], ys]`) is a list of lists of their numbers, `[[i64]]` or `[[f64]]`, not a list of unknown type; its `[]` rows are typed empty lists.
 - A row pushed onto a list of such rows, a record onto a list of records of its type, and `concat` of two lists of the same rows keep the list's type; a `settle` whose state is `[]` or a tuple with `[]` parts that the step grows by rows (`(0, []) ▷ settle(s => (s.0 + 1, push(s.1, [a, b])), …)`) types those lists as lists of rows.
 - A record or a row pushed onto a list of them goes through the Mimic IR, changed in place when the list is held once: 20,000 rows pushed in such a `settle` took 5.4 billion instructions, each push copying the list; now 33 million.
 - Rows written out as whole numbers of different lengths (`[[1 2] [3]]`, `[[1 2] []]`) stay a list of unknown type as before, so such a literal handed to a `[[f64]]` still converts; a function declared to give `[[f64]]` whose rows are pushed as whole numbers is now an error when checking (E0401) rather than a failure when run.
