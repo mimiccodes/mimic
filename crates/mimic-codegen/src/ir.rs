@@ -398,8 +398,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let slot = l.slot;
                     let p = self.b.build_load(self.ptr, slot, name).s()?.into_pointer_value();
                     self.b.build_store(slot, self.ptr.const_null()).s()?;
-                    let p = self.countdown_reserve(*n as usize, p)?;
-                    self.regs_take(i.dst, p)?
+                    self.regs_take(i.dst, *n as usize, p)?
                 }
                 Op::Take(n) => {
                     let name = &f.params[*n as usize].0;
@@ -2478,7 +2477,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// pushes once a step (countdown_push): room for its whole result made
     /// once (mim_reserve_own), not doubled step by step; checked inline at
     /// each step after the first (room recorded, enough). Anything else: p.
-    fn countdown_reserve(&mut self, n: usize, p: PointerValue<'ctx>) -> R<PointerValue<'ctx>> {
+    pub(crate) fn countdown_reserve(&mut self, n: usize, p: PointerValue<'ctx>) -> R<PointerValue<'ctx>> {
         use inkwell::IntPredicate;
         use mimic_check::FnKind;
         let Some((ci, ai)) = self.countdown_push() else { return Ok(p) };

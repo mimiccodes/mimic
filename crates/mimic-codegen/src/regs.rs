@@ -120,13 +120,17 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// Parameter `n` taken: its list held once and of i64, its length and
-    /// room in registers (handed in, in the `.regs` version).
-    pub(crate) fn regs_take(&mut self, dst: Val, p: PointerValue<'ctx>) -> R<V<'ctx>> {
+    /// room in registers (handed in, in the `.regs` version). A countdown's
+    /// whole result reserved once that list is the function's own: a shared
+    /// list (an immortal `[]`) is copied first, and in the `.regs` version
+    /// the header's length is stale, so nothing is reserved there.
+    pub(crate) fn regs_take(&mut self, dst: Val, n: usize, p: PointerValue<'ctx>) -> R<V<'ctx>> {
         let (p, len, room) = match self.regs_in {
             Some((len, room)) => (p, len, room),
             None => {
                 let f = self.module.get_function("mim_own_i64").unwrap_or_else(|| self.module.add_function("mim_own_i64", self.ptr.fn_type(&[self.ptr.into()], false), Some(Linkage::External)));
                 let q = self.b.build_call(f, &[p.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                let q = self.countdown_reserve(n, q)?;
                 let (len, room) = self.reg_header(q)?;
                 (q, len, room)
             }
