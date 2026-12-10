@@ -375,7 +375,7 @@ fn take(op: &mut Op, v: Val) -> bool {
             *moved = true;
             true
         }
-        Op::Record { fields, moves, .. } => {
+        Op::Record { fields, moves, .. } | Op::Pack { parts: fields, moves } => {
             let k = fields.iter().position(|f| *f == v).expect("an operand");
             moves[k] = true;
             true
@@ -476,7 +476,7 @@ mod tests {
             insts: vec![
                 inst(0, Ty::I64, Op::Param(0)),
                 inst(1, list(), Op::Map(Tree::Iota(Val(0)))),
-                inst(2, Ty::I64, Op::Loop { init: Val(0), var: Val(3), count: Some(Val(0)), done: None, step, moved: false, extra: Vec::new() }),
+                inst(2, Ty::I64, Op::Loop { init: Val(0), var: Val(3), count: Some(Val(0)), index: None, done: None, step, moved: false, extra: Vec::new() }),
             ],
             result: Some(Val(1)),
         };

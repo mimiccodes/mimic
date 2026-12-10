@@ -823,7 +823,7 @@ impl Lower<'_> {
             return give_up(self, r);
         }
         let _ = d;
-        Some(self.emit(r, ret, Op::Loop { init, var, count: None, done: Some(done), step, moved: false, extra }, span))
+        Some(self.emit(r, ret, Op::Loop { init, var, count: None, index: None, done: Some(done), step, moved: false, extra }, span))
     }
 }
 
@@ -880,10 +880,35 @@ impl Lower<'_> {
     /// Statements then a tail (a block, or what follows a statement in
     /// one).
     fn stmts(&mut self, r: &mut Region, stmts: &[Stmt], tail: Option<&Expr>, span: mimic_syntax::Span) -> Option<Val> {
+        let floor = self.env.len();
+        self.stmts_in(r, stmts, tail, span, floor, false)
+    }
+
+    /// [`Self::stmts`], where an assignment may rebind any variable bound
+    /// at `floor` or later in `env` (those of the block, and of enclosing
+    /// blocks whose bindings the caller carries on: a loop's state, a
+    /// branch's changes); `keep`: the block's bindings are left in `env`
+    /// for the caller to read (and truncate).
+    fn stmts_in(&mut self, r: &mut Region, stmts: &[Stmt], tail: Option<&Expr>, span: mimic_syntax::Span, floor: usize, keep: bool) -> Option<Val> {
         let top = std::mem::replace(&mut self.top, false);
         let mark = self.env.len();
         for (i, s) in stmts.iter().enumerate() {
             match s {
+                // a loop: the IR's, its state the variables it changes
+                Stmt::While { cond, body, span: ws } => {
+                    if self.while_loop(r, cond, body, *ws, floor).is_none() {
+                        self.env.truncate(mark);
+                        return None;
+                    }
+                }
+                // a block or an `if` run for what it changes (a `for`, a
+                // branch assigning a variable): its changes carried out
+                Stmt::Expr(e) if changes_vars(e) => {
+                    if self.effect(r, e, floor).is_none() {
+                        self.env.truncate(mark);
+                        return None;
+                    }
+                }
                 // a `let` the old path computes only where it is read (on
                 // the right of an `and` / `or`): left to it
                 Stmt::Let { name, mutable: false, ty: None, value, .. } if self.sink(name, value, &stmts[i + 1..], tail) => {
@@ -915,10 +940,21 @@ impl Lower<'_> {
                 // assignment is in this block (see Stmt::Assign) and no
                 // lambda reads it (which would see it as when it was made).
                 Stmt::Let { name, mutable: true, ty: None, value, .. } if !read_in_lambda(name, &stmts[i + 1..], tail) && !self.lent_to_c(name, &stmts[i + 1..], tail) => {
-                    let v = self.expr(r, value)?;
                     let vt = self.ty(value)?;
+                    let lt = self.spec.lets.get(&id(s)).and_then(|t| Ty::of(self.p, *t));
+                    // a short list kept in registers made the start of a
+                    // list that grows on the heap (`let mut out = [0]`, then
+                    // pushes): put on the heap once
+                    if let Some(lt @ Ty::List(mimic_check::types::Ty::Arr(el, 0))) = lt
+                        && matches!(vt, Ty::Agg(a) if crate::short_list(a).is_some_and(|(e, _)| e == el && e != mimic_check::types::El::Bool))
+                    {
+                        let v = self.embed_as(r, value, lt)?;
+                        self.env.push((name.clone(), v, lt));
+                        continue;
+                    }
+                    let v = self.expr(r, value)?;
                     if self.spec.lets.get(&id(s)).is_some_and(|t| Ty::of(self.p, *t) != Some(vt)) {
-                        return None;
+                        return self.why_not(format!("line {}:{}: `let mut {name}` holds another type than its value's", value.span.line, value.span.col)).map(|_| v);
                     }
                     self.env.push((name.clone(), v, vt));
                 }
@@ -927,7 +963,10 @@ impl Lower<'_> {
                 // with the branch's bindings: the old path's)
                 Stmt::Assign { name, index, value, span: asp } => {
                     let at = self.env.iter().rposition(|(n, ..)| n == name)?;
-                    if at < mark {
+                    if at < floor {
+                        if self.miss.is_none() && self.inline_depth == 0 {
+                            self.miss = Some(format!("line {}:{}: `{name}` is assigned where its change cannot be carried out (an expression's block)", asp.line, asp.col));
+                        }
                         return None;
                     }
                     let (_, cur, t) = self.env[at].clone();
@@ -969,6 +1008,7 @@ impl Lower<'_> {
                         // heap: a put
                         Some(ix) => {
                             if !matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::U8, 0))) {
+                                self.why_not(format!("line {}:{}: `{name}[…] = …` on a `{}` (not covered yet)", asp.line, asp.col, t.name()));
                                 return None;
                             }
                             if self.ty(ix)? != Ty::I64 || self.ty(value)? != Ty::I64 {
@@ -1083,10 +1123,27 @@ impl Lower<'_> {
                         self.env.push((n.clone(), x, pt));
                     }
                 }
-                _ => return None,
+                _ => {
+                    let what = match s {
+                        Stmt::Let { name, mutable: true, ty: Some(_), .. } => format!("`let mut {name}` with a declared type"),
+                        Stmt::Let { name, mutable: true, .. } => format!("`let mut {name}` read in a lambda or given to C"),
+                        Stmt::Return(..) => "a `return`".to_string(),
+                        Stmt::Break(_) => "a `break` outside the statements of a loop's body".to_string(),
+                        Stmt::LetElse { .. } => "a `let … else` inside a loop, branch or inlined body".to_string(),
+                        _ => "a statement".to_string(),
+                    };
+                    let sp = stmt_span(s);
+                    self.why_not(format!("line {}:{}: {what} (not covered yet)", sp.line, sp.col));
+                    return None;
+                }
             }
         }
         let v = match tail {
+            // (a block's last `if`, run for what it changes)
+            Some(t) if keep && changes_vars(t) => {
+                self.effect(r, t, floor)?;
+                self.emit(r, Ty::Unit, Op::Unit, span)
+            }
             Some(t) => {
                 let saved = std::mem::replace(&mut self.tail_top, if top { t as *const Expr } else { std::ptr::null() });
                 let v = self.expr(r, t);
@@ -1095,7 +1152,9 @@ impl Lower<'_> {
             }
             None => self.emit(r, Ty::Unit, Op::Unit, span),
         };
-        self.env.truncate(mark);
+        if !keep {
+            self.env.truncate(mark);
+        }
         Some(v)
     }
 
@@ -1943,7 +2002,8 @@ impl Lower<'_> {
                 unknown = true;
             }
         });
-        if unknown {
+        // (a loop or a `break` inside: a loop's changes are the IR's)
+        if unknown || has_stmt(e, &|s| matches!(s, Stmt::While { .. } | Stmt::Break(_))) {
             return None;
         }
         // the lazy lets it reads, and those they read (in the order they
@@ -2421,7 +2481,7 @@ impl Lower<'_> {
                     None => None,
                 };
                 let step = self.step_region(step, var, ty)?;
-                Some(self.emit(r, ty, Op::Loop { init, var, count, done, step, moved: false, extra: Vec::new() }, e.span))
+                Some(self.emit(r, ty, Op::Loop { init, var, count, index: None, done, step, moved: false, extra: Vec::new() }, e.span))
             }
             // match on a number, a truth value or a value kept in registers:
             // each arm's test, then the arm (its names bound) or the next;
@@ -2543,4 +2603,557 @@ fn read_in_lambda(name: &str, stmts: &[Stmt], tail: Option<&Expr>) -> bool {
     let b = mimic_syntax::ast::Block { stmts: stmts.to_vec(), tail: tail.map(|t| Box::new(t.clone())), span: Default::default() };
     b.walk(&mut look);
     found.get()
+}
+
+// ---- loops and the variables they change ------------------------------------
+
+/// A piece of a loop's body still to lower (see [`Lower::body_seq`]):
+/// statements then a tail, or one expression run as a statement (an `if`
+/// that may `break`).
+#[derive(Clone, Copy)]
+enum Item<'e> {
+    Stmts(&'e [Stmt], Option<&'e Expr>, mimic_syntax::Span),
+    Expr(&'e Expr),
+}
+
+/// A loop's state: the variables it carries, their types, and whether a
+/// truth value set by `break` follows them.
+struct LoopState {
+    names: Vec<String>,
+    tys: Vec<Ty>,
+    broke: bool,
+    ty: Ty,
+}
+
+/// The block an expression holds directly (a block, an `if`'s first
+/// branch, an arms body).
+fn block_of(x: &Expr) -> Option<&Block> {
+    match &x.kind {
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::If { then: b, .. } | ExprKind::Arms { body: b, .. } => Some(b),
+        _ => None,
+    }
+}
+
+/// Whether a block inside `e` (`e`'s own included, loops' bodies too, not
+/// one inside a lambda) has a statement `pred` holds for.
+fn has_stmt(e: &Expr, pred: &dyn Fn(&Stmt) -> bool) -> bool {
+    fn scan(b: &Block, pred: &dyn Fn(&Stmt) -> bool) -> bool {
+        b.stmts.iter().any(|s| {
+            pred(s)
+                || match s {
+                    Stmt::While { body, .. } => scan(body, pred),
+                    Stmt::LetElse { els, .. } => scan(els, pred),
+                    _ => false,
+                }
+        })
+    }
+    let mut in_lambda: Vec<*const Block> = Vec::new();
+    e.walk(&mut |x| {
+        if let ExprKind::Lambda { body, .. } = &x.kind {
+            body.walk(&mut |y| {
+                if let Some(b) = block_of(y) {
+                    in_lambda.push(b as *const Block);
+                }
+            });
+        }
+    });
+    let mut found = false;
+    e.walk(&mut |x| {
+        if let Some(b) = block_of(x)
+            && !in_lambda.contains(&(b as *const Block))
+            && scan(b, pred)
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Whether `e`, a block or an `if` run as a statement, assigns a variable
+/// or holds a loop: lowered by [`Lower::effect`].
+fn changes_vars(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::Block(_) | ExprKind::If { .. }) && has_stmt(e, &|s| matches!(s, Stmt::Assign { .. } | Stmt::While { .. }))
+}
+
+/// The variables assigned anywhere in `b` (its loops and branches too).
+fn assigned(b: &Block, out: &mut Vec<String>) {
+    fn scan(b: &Block, out: &mut Vec<String>) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Assign { name, .. } if !out.contains(name) => out.push(name.clone()),
+                Stmt::While { body, .. } => scan(body, out),
+                Stmt::LetElse { els, .. } => scan(els, out),
+                _ => {}
+            }
+        }
+    }
+    scan(b, out);
+    b.walk(&mut |x| {
+        if let Some(bb) = block_of(x) {
+            scan(bb, out);
+        }
+    });
+}
+
+/// Whether the statements of a loop's body `break` from it (in the body,
+/// or in the branches of its `if`s and blocks run as statements; a nested
+/// loop's are its own).
+fn breaks_here(b: &Block) -> bool {
+    b.stmts.iter().any(stmt_breaks) || b.tail.as_deref().is_some_and(tail_breaks)
+}
+
+fn stmt_breaks(s: &Stmt) -> bool {
+    match s {
+        Stmt::Break(_) => true,
+        Stmt::Expr(e) => tail_breaks(e),
+        _ => false,
+    }
+}
+
+fn tail_breaks(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::If { then, els, .. } => breaks_here(then) || els.as_deref().is_some_and(tail_breaks),
+        ExprKind::Block(b) => breaks_here(b),
+        _ => false,
+    }
+}
+
+/// A `for` over a range or a list, as the parser writes it (see its
+/// `for_loop`): `while __i < __hi { let x = …; __i = __i + 1; … }`, the
+/// counter's and the bound's names.
+fn for_counter<'e>(cond: &'e Expr, body: &Block) -> Option<(&'e str, &'e Expr)> {
+    let ExprKind::Binary { op: BinOp::Lt, lhs, rhs } = &cond.kind else { return None };
+    let (ExprKind::Path(i), ExprKind::Path(hi)) = (&lhs.kind, &rhs.kind) else { return None };
+    if i.len() != 1 || hi.len() != 1 || !i[0].starts_with("__i") || !hi[0].starts_with("__hi") {
+        return None;
+    }
+    let Some(Stmt::Assign { name, index: None, value, .. }) = body.stmts.get(1) else { return None };
+    let ExprKind::Binary { op: BinOp::Add, lhs: a, rhs: one } = &value.kind else { return None };
+    if *name != i[0] || !matches!(&a.kind, ExprKind::Path(p) if *p == *i) || !matches!(one.kind, ExprKind::Int(1)) {
+        return None;
+    }
+    Some((&i[0], rhs))
+}
+
+impl Lower<'_> {
+    /// Records why the function stays on the old path (the first reason).
+    fn why_not(&mut self, m: String) -> Option<()> {
+        if self.miss.is_none() && self.inline_depth == 0 {
+            self.miss = Some(m);
+        }
+        None
+    }
+
+    /// The variables of `env` among `names` a statement at `span` changes,
+    /// each bound before it, at `floor` or later (`inside`: names bound
+    /// inside the statement too, which must not be such a variable).
+    fn carried(&mut self, names: Vec<String>, inside: &[String], floor: usize, span: mimic_syntax::Span) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        for n in names {
+            let Some(at) = self.env.iter().rposition(|(m, ..)| *m == n) else { continue };
+            if inside.contains(&n) {
+                return self.why_not(format!("line {}:{}: `{n}` is bound inside a loop or branch that changes the `{n}` outside it", span.line, span.col)).map(|_| Vec::new());
+            }
+            if at < floor || self.env[at].1.0 >= LAZY {
+                return self.why_not(format!("line {}:{}: `{n}` is changed where the change cannot be carried out (an expression's block)", span.line, span.col)).map(|_| Vec::new());
+            }
+            out.push(n);
+        }
+        Some(out)
+    }
+
+    /// The type of a state made of values of types `tys`: the one value's,
+    /// else a tuple in registers (numbers, truth values and short lists),
+    /// else, with values on the heap, its parts ([`Ty::Parts`], at most 8).
+    fn state_ty(&mut self, tys: &[Ty], span: mimic_syntax::Span) -> Option<Ty> {
+        match tys {
+            [] => Some(Ty::Unit),
+            [t] => Some(*t),
+            _ => {
+                let mut cs = Vec::new();
+                let mut heap = false;
+                for t in tys {
+                    cs.push(match t {
+                        Ty::I64 => mimic_check::types::Ty::I64,
+                        Ty::F64 => mimic_check::types::Ty::F64,
+                        Ty::Bool => mimic_check::types::Ty::Bool,
+                        Ty::Agg(c) if crate::short_list(*c).is_some() => *c,
+                        Ty::List(c) | Ty::Rec(c) => {
+                            heap = true;
+                            *c
+                        }
+                        _ => {
+                            return self.why_not(format!("line {}:{}: a loop or branch changes a value of type `{}` along with others (not covered yet)", span.line, span.col, t.name())).map(|_| Ty::Unit);
+                        }
+                    });
+                }
+                let t = mimic_check::types::Ty::Tup(mimic_check::types::tuple_id(&cs));
+                if heap {
+                    if cs.len() > 8 {
+                        return self.why_not(format!("line {}:{}: a loop or branch changes more than 8 variables, values on the heap among them", span.line, span.col)).map(|_| Ty::Unit);
+                    }
+                    return Some(Ty::Parts(t));
+                }
+                if crate::parts(self.p, t).is_none() {
+                    return self.why_not(format!("line {}:{}: a loop or branch changes more numbers than registers hold", span.line, span.col)).map(|_| Ty::Unit);
+                }
+                Some(Ty::Agg(t))
+            }
+        }
+    }
+
+    /// The current values of `names`.
+    fn values_of(&self, names: &[String]) -> Option<Vec<Val>> {
+        names.iter().map(|n| self.env.iter().rev().find(|(m, ..)| m == n).map(|e| e.1)).collect()
+    }
+
+    /// `vals` as one value of type `ty` (see [`Self::state_ty`]).
+    fn pack(&mut self, r: &mut Region, vals: Vec<Val>, ty: Ty, span: mimic_syntax::Span) -> Val {
+        match vals.len() {
+            0 => self.emit(r, Ty::Unit, Op::Unit, span),
+            1 => vals[0],
+            _ if matches!(ty, Ty::Parts(_)) => {
+                let moves = vec![false; vals.len()];
+                self.emit(r, ty, Op::Pack { parts: vals, moves }, span)
+            }
+            _ => self.emit(r, ty, Op::Make(vals), span),
+        }
+    }
+
+    /// `names` (of types `tys`) bound to the parts of `v`, a value packed
+    /// by [`Self::pack`] (as many parts as `n`). Of [`Ty::Parts`], each
+    /// part is taken (owned), every one of them (none left behind), unless
+    /// `borrow` (a loop's `done`, which only reads its state).
+    #[allow(clippy::too_many_arguments)]
+    fn unpack(&mut self, r: &mut Region, v: Val, names: &[String], tys: &[Ty], n: usize, borrow: bool, span: mimic_syntax::Span) {
+        if n == 1 {
+            if let Some(name) = names.first() {
+                self.env.push((name.clone(), v, tys[0]));
+            }
+            return;
+        }
+        let parts = matches!(self.types[v.0 as usize], Ty::Parts(_)) && !borrow;
+        for (k, (name, t)) in names.iter().zip(tys).enumerate() {
+            let op = if parts { Op::Part(v, k as u32) } else { Op::Get(v, k as u32) };
+            let x = self.emit(r, *t, op, span);
+            self.env.push((name.clone(), x, *t));
+        }
+    }
+
+    /// `e`, a block or an `if` run as a statement whose blocks assign
+    /// variables bound before it (at `floor` or later) or hold loops: each
+    /// such variable bound after it to the value it holds there.
+    fn effect(&mut self, r: &mut Region, e: &Expr, floor: usize) -> Option<()> {
+        let mut names = Vec::new();
+        let mut inside = Vec::new();
+        match &e.kind {
+            ExprKind::Block(b) => {
+                assigned(b, &mut names);
+                b.bound_names(&mut inside);
+            }
+            ExprKind::If { .. } => {
+                // (every block of the `if`, the `else` branches included)
+                e.walk(&mut |x| {
+                    if let Some(bb) = block_of(x) {
+                        assigned(bb, &mut names);
+                    }
+                });
+                e.walk(&mut |x| {
+                    if let Some(bb) = block_of(x) {
+                        bb.bound_names(&mut inside);
+                    }
+                });
+            }
+            _ => return None,
+        }
+        // (a name bound inside before it is assigned is the inner one: a
+        // `let mut` of the block's own)
+        let names = self.carried(names, &inside, floor, e.span)?;
+        match &e.kind {
+            ExprKind::Block(b) => {
+                let mark = self.env.len();
+                self.stmts_in(r, &b.stmts, b.tail.as_deref(), b.span, floor, true)?;
+                let vals = self.values_of(&names)?;
+                let tys: Vec<Ty> = vals.iter().map(|v| self.types[v.0 as usize]).collect();
+                self.env.truncate(mark);
+                for ((n, v), t) in names.iter().zip(vals).zip(tys) {
+                    self.env.push((n.clone(), v, t));
+                }
+                Some(())
+            }
+            ExprKind::If { cond, then, els } => {
+                if self.ty(cond)? != Ty::Bool {
+                    return None;
+                }
+                let tys: Vec<Ty> = self.values_of(&names)?.iter().map(|v| self.types[v.0 as usize]).collect();
+                let ty = self.state_ty(&tys, e.span)?;
+                let c = self.expr(r, cond)?;
+                let mut t = Region::default();
+                let tv = self.changed_branch(&mut t, Some(BranchOf::Block(then)), &names, &tys, ty, floor, e.span)?;
+                t.result = Some(tv);
+                let mut f = Region::default();
+                let other = match els.as_deref() {
+                    None => None,
+                    Some(Expr { kind: ExprKind::Block(b), .. }) => Some(BranchOf::Block(b)),
+                    Some(x @ Expr { kind: ExprKind::If { .. }, .. }) => Some(BranchOf::Expr(x)),
+                    Some(_) => return None,
+                };
+                let fv = self.changed_branch(&mut f, other, &names, &tys, ty, floor, e.span)?;
+                f.result = Some(fv);
+                let v = self.emit(r, ty, Op::If { cond: c, then: t, els: f }, e.span);
+                self.unpack(r, v, &names, &tys, names.len(), false, e.span);
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    /// A branch of an `if` run for what it changes: `names`' values after
+    /// it, packed as `ty`.
+    #[allow(clippy::too_many_arguments)]
+    fn changed_branch(&mut self, g: &mut Region, b: Option<BranchOf>, names: &[String], tys: &[Ty], ty: Ty, floor: usize, span: mimic_syntax::Span) -> Option<Val> {
+        let mark = self.env.len();
+        match b {
+            Some(BranchOf::Block(b)) => {
+                self.stmts_in(g, &b.stmts, b.tail.as_deref(), b.span, floor, true)?;
+            }
+            Some(BranchOf::Expr(x)) if changes_vars(x) => self.effect(g, x, floor)?,
+            Some(BranchOf::Expr(x)) => {
+                self.expr(g, x)?;
+            }
+            None => {}
+        }
+        let vals = self.values_of(names)?;
+        self.env.truncate(mark);
+        if vals.iter().zip(tys).any(|(v, t)| self.types[v.0 as usize] != *t) {
+            return None;
+        }
+        Some(self.pack(g, vals, ty, span))
+    }
+
+    /// `while cond { body }` (and a `for`, a `while` over a hidden counter):
+    /// the IR loop, its state the variables its body changes (bound at
+    /// `floor` or later), each bound after it to its last value. A `for`
+    /// with no `break` counts its steps (its counter the step's index); a
+    /// loop that can `break` carries a truth value set where it does,
+    /// asked before the condition.
+    fn while_loop(&mut self, r: &mut Region, cond: &Expr, body: &Block, span: mimic_syntax::Span, floor: usize) -> Option<()> {
+        if self.ty(cond)? != Ty::Bool {
+            return None;
+        }
+        let mut names = Vec::new();
+        assigned(body, &mut names);
+        let mut inside = Vec::new();
+        body.bound_names(&mut inside);
+        let names = self.carried(names, &inside, floor, span)?;
+        let breaks = breaks_here(body);
+        let counter = for_counter(cond, body).filter(|(i, _)| !breaks && names.iter().any(|n| n == i));
+        if let Some((i, hi)) = counter {
+            let state: Vec<String> = names.iter().filter(|n| *n != i).cloned().collect();
+            if !state.is_empty() {
+                return self.counted_loop(r, i, hi, body, state, span);
+            }
+        }
+        let vals = self.values_of(&names)?;
+        let mut tys: Vec<Ty> = vals.iter().map(|v| self.types[v.0 as usize]).collect();
+        if breaks {
+            tys.push(Ty::Bool);
+        }
+        let ty = self.state_ty(&tys, span)?;
+        if ty == Ty::Unit {
+            return self.why_not(format!("line {}:{}: a loop that changes no variable (not covered yet)", span.line, span.col));
+        }
+        if breaks {
+            tys.pop();
+        }
+        let st = LoopState { names, tys, broke: breaks, ty };
+        let parts = st.names.len() + st.broke as usize;
+        let mut init_vals = vals;
+        if breaks {
+            init_vals.push(self.emit(r, Ty::Bool, Op::Bool(false), span));
+        }
+        let init = self.pack(r, init_vals, ty, span);
+        let var = Val(self.next);
+        self.next += 1;
+        self.types.push(ty);
+        // until: it broke, or the condition no longer holds
+        let mut d = Region::default();
+        let mark = self.env.len();
+        self.unpack(&mut d, var, &st.names, &st.tys, parts, true, span);
+        let stop = if breaks {
+            let b = if parts == 1 { var } else { self.emit(&mut d, Ty::Bool, Op::Get(var, st.names.len() as u32), span) };
+            let mut yes = Region::default();
+            let t = self.emit(&mut yes, Ty::Bool, Op::Bool(true), span);
+            yes.result = Some(t);
+            let mut no = Region::default();
+            let c = self.expr(&mut no, cond);
+            let c = c.map(|c| self.emit(&mut no, Ty::Bool, Op::Un(UnOp::Not, c), span));
+            no.result = c;
+            c.map(|_| self.emit(&mut d, Ty::Bool, Op::If { cond: b, then: yes, els: no }, span))
+        } else {
+            let c = self.expr(&mut d, cond);
+            c.map(|c| self.emit(&mut d, Ty::Bool, Op::Un(UnOp::Not, c), span))
+        };
+        self.env.truncate(mark);
+        d.result = Some(stop?);
+        // the step: the body, the state's next value its result
+        let mut g = Region::default();
+        self.unpack(&mut g, var, &st.names, &st.tys, parts, false, span);
+        let next = self.body_seq(&mut g, vec![Item::Stmts(&body.stmts, body.tail.as_deref(), body.span)], &st, mark);
+        self.env.truncate(mark);
+        g.result = Some(next?);
+        let v = self.emit(r, ty, Op::Loop { init, var, count: None, index: None, done: Some(d), step: g, moved: false, extra: Vec::new() }, span);
+        self.unpack(r, v, &st.names, &st.tys, parts, false, span);
+        Some(())
+    }
+
+    /// A `for` with no `break` over `lo ‥ hi` (`i`'s value now, and `hi`):
+    /// a loop of `hi - lo` steps (none when below), `i` the step's index
+    /// plus `lo`, its state the variables `state` the body changes.
+    fn counted_loop(&mut self, r: &mut Region, i: &str, hi: &Expr, body: &Block, state: Vec<String>, span: mimic_syntax::Span) -> Option<()> {
+        let lo = self.values_of(&[i.to_string()])?[0];
+        if self.types[lo.0 as usize] != Ty::I64 || self.ty(hi)? != Ty::I64 {
+            return None;
+        }
+        let vals = self.values_of(&state)?;
+        let tys: Vec<Ty> = vals.iter().map(|v| self.types[v.0 as usize]).collect();
+        let ty = self.state_ty(&tys, span)?;
+        let h = self.expr(r, hi)?;
+        // max(hi, lo) - lo: 0 for an empty range, where `hi - lo` could
+        // wrap (a range from near the largest number to near the smallest)
+        let top = self.emit(r, Ty::I64, Op::Bin(BinOp::Max, h, lo), span);
+        let count = self.emit(r, Ty::I64, Op::Bin(BinOp::Sub, top, lo), span);
+        let init = self.pack(r, vals, ty, span);
+        let var = Val(self.next);
+        self.next += 1;
+        self.types.push(ty);
+        let index = Val(self.next);
+        self.next += 1;
+        self.types.push(Ty::I64);
+        let mut g = Region::default();
+        let mark = self.env.len();
+        self.unpack(&mut g, var, &state, &tys, state.len(), false, span);
+        let iv = self.emit(&mut g, Ty::I64, Op::Bin(BinOp::Add, lo, index), span);
+        self.env.push((i.to_string(), iv, Ty::I64));
+        let out = self.stmts_in(&mut g, &body.stmts, body.tail.as_deref(), body.span, mark, true).and_then(|_| self.values_of(&state));
+        self.env.truncate(mark);
+        let out = out?;
+        if out.iter().zip(&tys).any(|(v, t)| self.types[v.0 as usize] != *t) {
+            return None;
+        }
+        g.result = Some(self.pack(&mut g, out, ty, span));
+        let v = self.emit(r, ty, Op::Loop { init, var, count: Some(count), index: Some(index), done: None, step: g, moved: false, extra: Vec::new() }, span);
+        self.unpack(r, v, &state, &tys, state.len(), false, span);
+        Some(())
+    }
+
+    /// The rest of a loop's step, `items` in turn: the state's next value.
+    /// An `if` that may `break` takes what follows it into the branches
+    /// that do not (each then ends the step its own way).
+    fn body_seq(&mut self, g: &mut Region, items: Vec<Item>, st: &LoopState, floor: usize) -> Option<Val> {
+        let Some((&first, rest)) = items.split_first() else { return self.loop_next(g, st, false) };
+        match first {
+            Item::Stmts(stmts, tail, sp) => {
+                let k = stmts.iter().position(stmt_breaks);
+                let Some(k) = k else {
+                    if let Some(t) = tail.filter(|t| tail_breaks(t)) {
+                        self.stmts_in(g, stmts, None, sp, floor, true)?;
+                        let mut more = vec![Item::Expr(t)];
+                        more.extend_from_slice(rest);
+                        return self.body_seq(g, more, st, floor);
+                    }
+                    self.stmts_in(g, stmts, tail, sp, floor, true)?;
+                    return self.body_seq(g, rest.to_vec(), st, floor);
+                };
+                self.stmts_in(g, &stmts[..k], None, sp, floor, true)?;
+                match &stmts[k] {
+                    Stmt::Break(_) => self.loop_next(g, st, true),
+                    Stmt::Expr(e) => {
+                        let mut more = vec![Item::Expr(e), Item::Stmts(&stmts[k + 1..], tail, sp)];
+                        more.extend_from_slice(rest);
+                        self.body_seq(g, more, st, floor)
+                    }
+                    _ => None,
+                }
+            }
+            Item::Expr(e) if !tail_breaks(e) => {
+                if changes_vars(e) {
+                    self.effect(g, e, floor)?;
+                } else {
+                    self.expr(g, e)?;
+                }
+                self.body_seq(g, rest.to_vec(), st, floor)
+            }
+            Item::Expr(e) => match &e.kind {
+                // (a block that breaks: its names would be seen by what
+                // follows it)
+                ExprKind::Block(b) => {
+                    let mut inner = Vec::new();
+                    b.bound_names(&mut inner);
+                    if !inner.is_empty() {
+                        self.why_not(format!("line {}:{}: a block binding names that may `break` (not covered yet)", e.span.line, e.span.col));
+                        return None;
+                    }
+                    let mut more = vec![Item::Stmts(&b.stmts, b.tail.as_deref(), b.span)];
+                    more.extend_from_slice(rest);
+                    self.body_seq(g, more, st, floor)
+                }
+                ExprKind::If { cond, then, els } => {
+                    if self.ty(cond)? != Ty::Bool {
+                        return None;
+                    }
+                    let c = self.expr(g, cond)?;
+                    let mark = self.env.len();
+                    let mut t = Region::default();
+                    let mut more = vec![Item::Stmts(&then.stmts, then.tail.as_deref(), then.span)];
+                    more.extend_from_slice(rest);
+                    let tv = self.body_seq(&mut t, more, st, floor);
+                    self.env.truncate(mark);
+                    t.result = Some(tv?);
+                    let mut f = Region::default();
+                    let mut more = match els.as_deref() {
+                        None => vec![],
+                        Some(Expr { kind: ExprKind::Block(b), .. }) => vec![Item::Stmts(&b.stmts, b.tail.as_deref(), b.span)],
+                        Some(x @ Expr { kind: ExprKind::If { .. }, .. }) => vec![Item::Expr(x)],
+                        Some(_) => return None,
+                    };
+                    more.extend_from_slice(rest);
+                    let fv = self.body_seq(&mut f, more, st, floor);
+                    self.env.truncate(mark);
+                    f.result = Some(fv?);
+                    Some(self.emit(g, st.ty, Op::If { cond: c, then: t, els: f }, e.span))
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// The state a step yields: the variables' values now (and whether it
+    /// broke).
+    fn loop_next(&mut self, g: &mut Region, st: &LoopState, broke: bool) -> Option<Val> {
+        let mut vals = self.values_of(&st.names)?;
+        if vals.iter().zip(&st.tys).any(|(v, t)| self.types[v.0 as usize] != *t) {
+            return None;
+        }
+        let span = mimic_syntax::Span::default();
+        if st.broke {
+            vals.push(self.emit(g, Ty::Bool, Op::Bool(broke), span));
+        }
+        Some(self.pack(g, vals, st.ty, span))
+    }
+}
+
+/// A branch of an `if` run as a statement (see [`Lower::changed_branch`]).
+#[derive(Clone, Copy)]
+enum BranchOf<'e> {
+    Block(&'e Block),
+    Expr(&'e Expr),
+}
+
+/// Where a statement is written.
+fn stmt_span(s: &Stmt) -> mimic_syntax::Span {
+    match s {
+        Stmt::Let { span, .. } | Stmt::Assign { span, .. } | Stmt::LetTuple { span, .. } | Stmt::LetElse { span, .. } | Stmt::Return(_, span) | Stmt::While { span, .. } | Stmt::Break(span) => *span,
+        Stmt::Expr(e) => e.span,
+    }
 }

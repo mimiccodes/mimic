@@ -231,6 +231,9 @@ pub enum Ty {
     /// The parts of a tuple (the checker's type) a call gives, no tuple
     /// made: 2 to 4 numbers, truth values and values on the heap, each
     /// taken once by an [`Op::Part`] right after the call, and nothing else.
+    /// Also the state of a loop changing values on the heap and others (an
+    /// [`Op::Pack`]): each part taken once by an [`Op::Part`] in its step
+    /// and after it, read by an [`Op::Get`] (borrowed) in its `done`.
     Parts(mimic_check::types::Ty),
 }
 
@@ -388,8 +391,13 @@ pub enum Op {
     /// A value kept in registers made of its parts (a tuple's elements, a
     /// short list's, a record's fields in declaration order).
     Make(Vec<Val>),
-    /// Part `k` of a value kept in registers.
+    /// Part `k` of a value kept in registers (of [`Ty::Parts`] too: a
+    /// value on the heap borrowed).
     Get(Val, u32),
+    /// Parts made one value of [`Ty::Parts`] (a loop's state, what a
+    /// branch changes): owned, each value on the heap handed over where
+    /// `moves` says (set by [`own`]), else with a reference of its own.
+    Pack { parts: Vec<Val>, moves: Vec<bool> },
     /// The value with part `k` replaced (`{ r with f: x }`).
     Set(Val, u32, Val),
     /// Element `i` of a short list kept in registers (an index out of range
@@ -500,7 +508,10 @@ pub enum Op {
     /// value first: the call that returns instead of calling itself sets
     /// it), read and written as fields `n`, `n + 1`, … of the record. Only
     /// a loop kept in registers has them ([`tail_loops_ok`]).
-    Loop { init: Val, var: Val, count: Option<Val>, done: Option<Region>, step: Region, moved: bool, extra: Vec<Val> },
+    /// `index` (with `count` only): a value the loop defines, seen by the
+    /// step, the number of steps run before this one (0 ‥ count - 1): a
+    /// `for i in a ‥ b` loop's counter, `a` added to it.
+    Loop { init: Val, var: Val, count: Option<Val>, index: Option<Val>, done: Option<Region>, step: Region, moved: bool, extra: Vec<Val> },
 }
 
 /// One change of a list of i64 (in a [`Op::With`]'s `changes`).
@@ -658,7 +669,7 @@ impl Op {
                 v
             }
             Op::Call { args, .. } => args.clone(),
-            Op::Make(xs) => xs.clone(),
+            Op::Make(xs) | Op::Pack { parts: xs, .. } => xs.clone(),
             Op::Embed { uses, .. } => uses.iter().map(|(_, v, _)| *v).collect(),
             Op::If { cond, .. } => vec![*cond],
             Op::Loop { init, count, extra, .. } => std::iter::once(*init).chain(*count).chain(extra.iter().copied()).collect(),
@@ -907,6 +918,10 @@ fn region(out: &mut String, r: &Region, depth: usize) {
                 let a: Vec<String> = xs.iter().map(|v| v.to_string()).collect();
                 let _ = writeln!(out, "make({}): {}", a.join(", "), i.ty.name());
             }
+            Op::Pack { parts, moves } => {
+                let a: Vec<String> = parts.iter().zip(moves).map(|(v, m)| format!("{}{v}", if *m { "move " } else { "" })).collect();
+                let _ = writeln!(out, "pack({}): {}", a.join(", "), i.ty.name());
+            }
             Op::Get(v, k) => {
                 let _ = writeln!(out, "{v}.{k}: {}", i.ty.name());
             }
@@ -989,11 +1004,12 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             Op::SetAt(v, k, x) => {
                 let _ = writeln!(out, "{v} with [{k}] = {x}: {}", i.ty.name());
             }
-            Op::Loop { init, var, count, done, step, extra, .. } => {
+            Op::Loop { init, var, count, index, done, step, extra, .. } => {
                 let ex = if extra.is_empty() { String::new() } else { format!(" carrying ({})", extra.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")) };
                 match count {
                     Some(n) => {
-                        let _ = writeln!(out, "loop {var} = {init}{ex}, {n} times: {} {{", i.ty.name());
+                        let ix = index.map(|k| format!(" (step {k})")).unwrap_or_default();
+                        let _ = writeln!(out, "loop {var} = {init}{ex}, {n} times{ix}: {} {{", i.ty.name());
                     }
                     None => {
                         let _ = writeln!(out, "loop {var} = {init}{ex}: {} {{", i.ty.name());
@@ -1220,8 +1236,18 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 }
             }
             Op::Get(v, _) => {
-                if !matches!(ty(*v, types)?, Ty::Agg(_)) {
+                if !matches!(ty(*v, types)?, Ty::Agg(_) | Ty::Parts(_)) {
                     return Err(format!("{}: {v} has no parts", f.name));
+                }
+            }
+            Op::Pack { parts, moves } => {
+                let Ty::Parts(mimic_check::types::Ty::Tup(t)) = i.ty else { return Err(format!("{}: a pack {} not of parts", f.name, i.dst)) };
+                let es = mimic_check::types::tuple_elems(t);
+                if es.len() != parts.len() || moves.len() != parts.len() {
+                    return Err(format!("{}: the pack {} has another number of parts", f.name, i.dst));
+                }
+                for v in parts {
+                    ty(*v, types)?;
                 }
             }
             Op::Part(v, _) => {
@@ -1245,7 +1271,7 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 }
                 ty(*x, types)?;
             }
-            Op::Loop { init, var, count, done, step, extra, .. } => {
+            Op::Loop { init, var, count, index, done, step, extra, .. } => {
                 for x in extra {
                     if !matches!(ty(*x, types)?, Ty::I64 | Ty::F64 | Ty::Bool) {
                         return Err(format!("{}: the loop {} carries {x}, not a number", f.name, i.dst));
@@ -1274,12 +1300,21 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                         return Err(format!("{}: the loop's until is not a truth value", f.name));
                     }
                 }
+                // the step's index: defined by the loop, seen by its step
+                if let Some(k) = index {
+                    let kd = k.0 as usize;
+                    if count.is_none() || kd >= types.len() || types[kd].is_some() {
+                        return Err(format!("{}: the loop's index {k} is defined twice, or it has no count", f.name));
+                    }
+                    types[kd] = Some(Ty::I64);
+                    scope.push(*k);
+                }
                 verify_region(f, step, types, scope)?;
                 let v = step.result.ok_or_else(|| format!("{}: the loop's step yields nothing", f.name))?;
                 if types[v.0 as usize] != Some(st) {
                     return Err(format!("{}: the loop's step yields another type", f.name));
                 }
-                scope.retain(|x| x != var);
+                scope.retain(|x| x != var && Some(*x) != *index);
             }
             Op::If { cond, then, els } => {
                 if ty(*cond, types)? != Ty::Bool {

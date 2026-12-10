@@ -509,7 +509,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 // a function calling itself, inlined as a loop over the
                 // record its step keeps in registers: from those registers
                 // to new ones
-                Op::Loop { init, var, count, done, step, extra, .. } if !extra.is_empty() && self.reg_recs.contains_key(&init.0) => {
+                Op::Loop { init, var, count, index, done, step, extra, .. } if !extra.is_empty() && self.reg_recs.contains_key(&init.0) => {
+                    self.ir_index = *index;
                     let mimic_ir::Ty::Rec(Ty::Obj(t)) = i.ty else { return Err("internal compiler error: a loop carrying numbers not over a record".into()) };
                     let kinds = self.reg_fields(t as usize).ok_or("internal compiler error: a record loop's fields not kept in registers")?;
                     let from = self.reg_recs[&init.0].clone();
@@ -519,7 +520,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.reg_recs.insert(i.dst.0, rr);
                     v
                 }
-                Op::Loop { init, var, count, done, step, moved, extra } => {
+                Op::Loop { init, var, count, index, done, step, moved, extra } => {
+                    self.ir_index = *index;
+                    self.loop_ranges(i.ty, *init, *var, *count, *index, step);
                     let ex = extra.iter().map(|x| get(vals, *x)).collect::<R<Vec<_>>>()?;
                     let (init, count) = (get(vals, *init)?, count.map(|c| get(vals, c)).transpose()?);
                     // a state on the heap: the loop holds a reference of its
@@ -541,8 +544,26 @@ impl<'ctx> Cg<'ctx, '_> {
                     } else if self.in_place_ok() && mimic_ir::reg_loops().0 && mimic_ir::list_in_registers(*var, i.ty, done.as_ref(), step) {
                         self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals)?
                     } else {
-                        self.ir_loop(f, ty, init, *var, count, done.as_ref(), step, vals)?
+                        self.ir_loop(f, ty, matches!(i.ty, mimic_ir::Ty::Parts(_)), init, *var, count, done.as_ref(), step, vals)?
                     }
+                }
+                // parts made one value (a loop's state): each value on the
+                // heap owned by it, handed over or with a reference of its own
+                Op::Pack { parts, moves } => {
+                    let mimic_ir::Ty::Parts(Ty::Tup(t)) = i.ty else { return Err("internal compiler error: a pack not of parts".into()) };
+                    let es = mimic_check::types::tuple_elems(t);
+                    let st = self.parts_struct(&es);
+                    let mut out = st.get_undef();
+                    for (k, ((v, m), et)) in parts.iter().zip(moves).zip(&es).enumerate() {
+                        let x = match get(vals, *v)? {
+                            V::P(p, true) if !m => V::P(p, false),
+                            x => x,
+                        };
+                        let x = self.as_ty(x, *et, "part")?;
+                        let x = self.own(x)?;
+                        out = self.b.build_insert_value(out, self.basic(x), k as u32, "").s()?.into_struct_value();
+                    }
+                    V::R(out, Ty::Tup(t))
                 }
                 // a value kept in registers: a short list, or a tuple or
                 // record as a struct of its parts
@@ -978,7 +999,9 @@ impl<'ctx> Cg<'ctx, '_> {
                         // borrowed: a new list (no reference taken)
                         let l = self.borrowed_list(get(vals, *list)?)?;
                         let b = self.boxed(v)?;
-                        let r = self.rt_list_fn("mim_std_concat", &[l.into(), self.basic(b).into()])?;
+                        // (a list and a list: not one of rt_list_fn's list-then-numbers)
+                        let f = self.module.get_function("mim_std_concat").unwrap_or_else(|| self.module.add_function("mim_std_concat", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false), Some(inkwell::module::Linkage::External)));
+                        let r = self.b.build_call(f, &[l.into(), self.basic(b).into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
                         if !matches!(v, V::P(..)) {
                             self.drop_tmp(b)?;
                         }
@@ -1034,8 +1057,14 @@ impl<'ctx> Cg<'ctx, '_> {
                     let base = get(vals, *v)?;
                     match base {
                         V::A(a, el) => self.elem_at(a, el, *k)?,
+                        // (a loop's state of parts, values on the heap among
+                        // them: borrowed)
                         V::R(rv, rt) => {
-                            let parts = mimic_ir::parts(self.p, rt).ok_or("internal compiler error: IR value in registers")?;
+                            let parts = match (mimic_ir::parts(self.p, rt), rt) {
+                                (Some(ps), _) => ps,
+                                (None, Ty::Tup(t)) => mimic_check::types::tuple_elems(t),
+                                _ => return Err("internal compiler error: IR value in registers".into()),
+                            };
                             let x = self.b.build_extract_value(rv, *k, "").s()?;
                             self.val_of(x, parts[*k as usize], false)
                         }
@@ -1785,9 +1814,11 @@ impl<'ctx> Cg<'ctx, '_> {
     /// `done`, when there is one, asked before each step, as the runtime
     /// asks it; a count below zero stops the program, as evolve does.
     #[allow(clippy::too_many_arguments)]
-    fn ir_loop(&mut self, f: &Function, ty: Ty, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+    /// `parts`: a state of [`mimic_ir::Ty::Parts`] (a struct of its parts,
+    /// those on the heap owned by the loop and given to its step).
+    fn ir_loop(&mut self, f: &Function, ty: Ty, parts_state: bool, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
-        let x0 = self.as_ty(init, ty, "loop state")?;
+        let x0 = if parts_state { init } else { self.as_ty(init, ty, "loop state")? };
         // (a state holding lists on the heap: numbers, and lists of a
         // few numbers kept in registers, make no lists)
         let spares = matches!(ty, Ty::Arr(..)) || (matches!(ty, Ty::Obj(_)) && self.flat(ty).is_none());
@@ -1811,22 +1842,61 @@ impl<'ctx> Cg<'ctx, '_> {
         let out = self.ctx.append_basic_block(fun, "loop_done");
         self.b.build_unconditional_branch(head).s()?;
         self.b.position_at_end(head);
-        let xp = self.b.build_phi(self.repr(ty), "state").s()?;
+        // (a tuple in registers: a phi per part, put together after them)
+        let rt: inkwell::types::BasicTypeEnum<'ctx> = match x0 {
+            V::R(sv, _) if parts_state => sv.get_type().into(),
+            _ => self.repr(ty),
+        };
+        let parts: Vec<inkwell::values::PhiValue<'ctx>> = match rt {
+            inkwell::types::BasicTypeEnum::StructType(st) => (0..st.count_fields()).map(|k| self.b.build_phi(st.get_field_type_at_index(k).unwrap(), "state_part").s()).collect::<R<Vec<_>>>()?,
+            _ => Vec::new(),
+        };
+        let xp = if parts.is_empty() { Some(self.b.build_phi(rt, "state").s()?) } else { None };
         let ip = match n {
             Some(_) => Some(self.b.build_phi(i64t, "i").s()?),
             None => None,
         };
+        // (the step's index: the counter itself)
+        if let (Some(k), Some(ip)) = (self.ir_index.take(), ip) {
+            vals[k.0 as usize] = Some(V::I(ip.as_basic_value().into_int_value()));
+        }
+        let state = match xp {
+            Some(xp) => xp.as_basic_value(),
+            None => {
+                let inkwell::types::BasicTypeEnum::StructType(st) = rt else { unreachable!() };
+                let mut out = st.get_undef();
+                for (k, phi) in parts.iter().enumerate() {
+                    out = self.b.build_insert_value(out, phi.as_basic_value(), k as u32, "").s()?.into_struct_value();
+                }
+                out.into()
+            }
+        };
         // (on the heap: owned, given to the step; lent to `done`)
-        let cur = self.val_of(xp.as_basic_value(), ty, true);
+        let cur = if parts_state { V::R(state.into_struct_value(), ty) } else { self.val_of(state, ty, true) };
         let lent = match cur {
             V::P(p, _) => V::P(p, false),
             x => x,
         };
         vals[var.0 as usize] = Some(lent);
+        // a loop that can `break` (its state's last part set where it
+        // does, asked first by `done`): the step leaves the loop there and
+        // then, and `done` asks only the condition (as the old path made
+        // it: LLVM keeps the exit a branch of its own)
+        let brk = match (n, done, parts.len()) {
+            (None, Some(d), k) if k > 1 => breaks_as(d, var, k as u32 - 1),
+            _ => None,
+        };
         let stop = match (n, done) {
             (Some(n), _) => {
                 let i = ip.unwrap().as_basic_value().into_int_value();
                 self.b.build_int_compare(inkwell::IntPredicate::SGE, i, n, "").s()?
+            }
+            (None, Some(d)) if brk.is_some() => {
+                for i in &d.insts[..d.insts.len() - 1] {
+                    self.ir_one(f, d, i, vals)?;
+                }
+                let v = self.ir_region(f, brk.unwrap(), vals)?;
+                self.truth(v)?
             }
             (None, Some(d)) => {
                 let v = self.ir_region(f, d, vals)?;
@@ -1834,12 +1904,13 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             (None, None) => return Err("internal compiler error: a loop with no end".into()),
         };
+        let test = self.b.get_insert_block().unwrap();
         self.b.build_conditional_branch(stop, out, body).s()?;
         self.b.position_at_end(body);
         vals[var.0 as usize] = Some(cur);
         let counted = self.count_step(count_flag)?;
         let next = self.ir_region(f, step, vals)?;
-        let next = self.as_ty(next, ty, "loop state")?;
+        let next = if parts_state { next } else { self.as_ty(next, ty, "loop state")? };
         self.count_step_end(counted)?;
         let latch = self.b.get_insert_block().unwrap();
         if let Some(ip) = ip {
@@ -1847,8 +1918,24 @@ impl<'ctx> Cg<'ctx, '_> {
             let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
             ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
         }
-        self.b.build_unconditional_branch(head).s()?;
-        xp.add_incoming(&[(&self.basic(x0), pre), (&self.basic(next), latch)]);
+        match xp {
+            Some(xp) => xp.add_incoming(&[(&self.basic(x0), pre), (&self.basic(next), latch)]),
+            None => {
+                let (a, b) = (self.basic(x0).into_struct_value(), self.basic(next).into_struct_value());
+                for (k, phi) in parts.iter().enumerate() {
+                    let x = self.extract_at(a, k as u32, pre)?;
+                    let y = self.b.build_extract_value(b, k as u32, "").s()?;
+                    phi.add_incoming(&[(&x, pre), (&y, latch)]);
+                }
+            }
+        }
+        if brk.is_some() {
+            let b = self.basic(next).into_struct_value();
+            let broke = self.b.build_extract_value(b, parts.len() as u32 - 1, "broke").s()?.into_int_value();
+            self.b.build_conditional_branch(broke, out, head).s()?;
+        } else {
+            self.b.build_unconditional_branch(head).s()?;
+        }
         // the exit after the step's blocks, as the old path laid it out
         // (made before them, it sat between the test and the step, and
         // sieve's crossing-out loop ran 8% slower on Linux)
@@ -1860,6 +1947,23 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(out);
         if spares {
             self.loop_spares(false)?;
+        }
+        // (left from the test or where it broke: the state of either)
+        if brk.is_some() {
+            let (a, b) = (self.basic(cur).into_struct_value(), self.basic(next).into_struct_value());
+            let inkwell::types::BasicTypeEnum::StructType(st) = rt else { unreachable!() };
+            let mut phis = Vec::new();
+            for k in 0..parts.len() {
+                phis.push(self.b.build_phi(st.get_field_type_at_index(k as u32).unwrap(), "left_part").s()?);
+            }
+            let mut v = st.get_undef();
+            for (k, phi) in phis.iter().enumerate() {
+                let x = self.extract_at(a, k as u32, test)?;
+                let y = self.extract_at(b, k as u32, latch)?;
+                phi.add_incoming(&[(&x, test), (&y, latch)]);
+                v = self.b.build_insert_value(v, phi.as_basic_value(), k as u32, "").s()?.into_struct_value();
+            }
+            return Ok(if parts_state { V::R(v, ty) } else { self.val_of(v.into(), ty, false) });
         }
         Ok(cur)
     }
@@ -1899,6 +2003,10 @@ impl<'ctx> Cg<'ctx, '_> {
             Some(_) => Some(self.b.build_phi(i64t, "i").s()?),
             None => None,
         };
+        // (the step's index: the counter itself)
+        if let (Some(k), Some(ip)) = (self.ir_index.take(), ip) {
+            vals[k.0 as usize] = Some(V::I(ip.as_basic_value().into_int_value()));
+        }
         let (p, len) = (pp.as_basic_value().into_pointer_value(), lp.as_basic_value().into_int_value());
         // (the values kept in registers are this loop's alone: forgotten
         // after it, as IR values are numbered afresh in each function)
@@ -2048,6 +2156,10 @@ impl<'ctx> Cg<'ctx, '_> {
             Some(_) => Some(self.b.build_phi(i64t, "i").s()?),
             None => None,
         };
+        // (the step's index: the counter itself)
+        if let (Some(k), Some(ip)) = (self.ir_index.take(), ip) {
+            vals[k.0 as usize] = Some(V::I(ip.as_basic_value().into_int_value()));
+        }
         // (the values kept in registers are this loop's alone: forgotten
         // after it, as IR values are numbered afresh in each function)
         let before: std::collections::HashSet<u32> = self.reg_recs.keys().copied().collect();
@@ -2348,7 +2460,8 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             if !self.terminated() {
                 if ty != Ty::Unit {
-                    let v = self.as_ty(v, ty, "branch value")?;
+                    // (parts, a loop's state or a branch's changes: as they are)
+                    let v = if matches!(v, V::R(_, t) if t == ty) { v } else { self.as_ty(v, ty, "branch value")? };
                     // a list: owned from either branch (one passed in is
                     // retained), so the if's list is owned
                     let v = if matches!(v, V::P(..)) { self.own(v)? } else { v };
@@ -2378,6 +2491,37 @@ impl<'ctx> Cg<'ctx, '_> {
             self.dead_block();
             return Ok(self.null());
         }
+        // (a tuple in registers, a loop's or a branch's changes: a phi per
+        // part, which LLVM follows part by part as it does not a struct's.
+        // One a call gives as it is: a phi of the whole, so a call of the
+        // function itself stays last and LLVM makes it a loop; split, the
+        // call was followed by its parts taken apart, xxhash64's lanes
+        // calling itself 262,144 deep)
+        let from_call = |v: &BasicValueEnum<'ctx>| inkwell::values::BasicValue::as_instruction_value(v).is_some_and(|i| i.get_opcode() == inkwell::values::InstructionOpcode::Call);
+        if let BasicValueEnum::StructValue(sv) = incoming[0].0
+            && !incoming.iter().any(|(v, _)| from_call(v))
+        {
+            let st = sv.get_type();
+            let mut out = st.get_undef();
+            let mut phis = Vec::new();
+            for k in 0..st.count_fields() {
+                phis.push(self.b.build_phi(st.get_field_type_at_index(k).unwrap(), "if_part").s()?);
+            }
+            for (k, phi) in phis.iter().enumerate() {
+                for (v, b) in &incoming {
+                    let x = self.extract_at(v.into_struct_value(), k as u32, *b)?;
+                    phi.add_incoming(&[(&x, *b)]);
+                }
+            }
+            for (k, phi) in phis.iter().enumerate() {
+                out = self.b.build_insert_value(out, phi.as_basic_value(), k as u32, "").s()?.into_struct_value();
+            }
+            // (parts: a struct of their own, not a tuple's representation)
+            if self.flat(ty).is_none() && crate::fixed(ty).is_none() {
+                return Ok(V::R(out, ty));
+            }
+            return Ok(self.val_of(out.into(), ty, false));
+        }
         let phi = self.b.build_phi(incoming[0].0.get_type(), "if").s()?;
         for (v, b) in &incoming {
             phi.add_incoming(&[(v, *b)]);
@@ -2385,6 +2529,51 @@ impl<'ctx> Cg<'ctx, '_> {
         // (a list, a record or a tuple on the heap: owned from either branch)
         let owned = matches!(ty, Ty::Arr(..) | Ty::Obj(_) | Ty::Tup(_)) && matches!(self.val_of(phi.as_basic_value(), ty, false), V::P(..));
         Ok(self.val_of(phi.as_basic_value(), ty, owned))
+    }
+
+    /// What is known of a loop's numbers before its step runs: its index
+    /// (0 up to the count less one), and each number of its state that a
+    /// step only keeps or adds a number not negative to (`d += 1`), at
+    /// least what it starts as (so `n % d` of a `d` from 2 up is a plain
+    /// remainder, as on the old path, which knew it of the variable).
+    fn loop_ranges(&mut self, ty: mimic_ir::Ty, init: mimic_ir::Val, var: mimic_ir::Val, count: Option<mimic_ir::Val>, index: Option<mimic_ir::Val>, step: &Region) {
+        // (a count of no known limit: none, else a bounds check is made
+        // against an i64's limit)
+        if let (Some(k), Some(c)) = (index, count)
+            && let Some(&(_, hi)) = self.ir_ranges0.get(&c.0)
+            && hi < i64::MAX
+        {
+            self.ir_ranges.insert(k.0, (0, hi.max(1) - 1));
+            self.ir_ranges0.insert(k.0, (0, hi.max(1) - 1));
+        }
+        match ty {
+            mimic_ir::Ty::I64 => {
+                if let Some(&(lo, _)) = self.ir_ranges.get(&init.0)
+                    && grows(step, step.result, var, None)
+                {
+                    self.ir_ranges.insert(var.0, (lo, i64::MAX));
+                }
+            }
+            mimic_ir::Ty::Agg(_) => {
+                let Some(starts) = self.ir_tuples.get(&init.0).cloned() else { return };
+                let rs = starts.iter().enumerate().map(|(k, r)| r.filter(|_| grows_part(step, step.result, var, k as u32)).map(|(lo, _)| (lo, i64::MAX))).collect();
+                self.ir_tuples.insert(var.0, rs);
+            }
+            _ => {}
+        }
+    }
+
+    /// Part `k` of the struct `v`, read at the end of block `b` (before its
+    /// terminator), where `v` is known.
+    fn extract_at(&mut self, v: inkwell::values::StructValue<'ctx>, k: u32, b: inkwell::basic_block::BasicBlock<'ctx>) -> R<BasicValueEnum<'ctx>> {
+        let here = self.b.get_insert_block().unwrap();
+        match b.get_terminator() {
+            Some(t) => self.b.position_before(&t),
+            None => self.b.position_at_end(b),
+        }
+        let x = self.b.build_extract_value(v, k, "").s()?;
+        self.b.position_at_end(here);
+        Ok(x)
     }
 }
 
@@ -2521,3 +2710,65 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(phi.as_basic_value().into_pointer_value())
     }
 }
+
+/// The instruction defining `v` anywhere in `r` (its regions included).
+fn def_in(r: &Region, v: mimic_ir::Val) -> Option<&mimic_ir::Inst> {
+    for i in &r.insts {
+        if i.dst == v {
+            return Some(i);
+        }
+        for g in i.op.regions() {
+            if let Some(d) = def_in(g, v) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+/// Whether the number `v` (of a loop's step `r`) is the loop's state
+/// `var`'s part `k` (`var` itself when `k` is none) with only numbers not
+/// negative added to it, in every branch.
+fn grows(r: &Region, v: Option<mimic_ir::Val>, var: mimic_ir::Val, k: Option<u32>) -> bool {
+    let Some(v) = v else { return false };
+    if k.is_none() && v == var {
+        return true;
+    }
+    let nonneg = |x: mimic_ir::Val| matches!(def_in(r, x).map(|d| &d.op), Some(Op::Int(n)) if *n >= 0);
+    match def_in(r, v).map(|d| &d.op) {
+        Some(Op::Get(w, j)) if *w == var => Some(*j) == k,
+        Some(Op::Get(w, j)) if k.is_some() => Some(*j) == k && grows_part(r, Some(*w), var, *j),
+        Some(Op::Bin(mimic_syntax::ast::BinOp::Add, a, b)) => (grows(r, Some(*a), var, k) && nonneg(*b)) || (grows(r, Some(*b), var, k) && nonneg(*a)),
+        Some(Op::If { then, els, .. }) => grows(r, then.result, var, k) && grows(r, els.result, var, k),
+        _ => false,
+    }
+}
+
+/// Whether part `k` of the tuple `v` (of a loop's step `r`) grows from
+/// the state `var`'s part `k` (see [`grows`]).
+fn grows_part(r: &Region, v: Option<mimic_ir::Val>, var: mimic_ir::Val, k: u32) -> bool {
+    let Some(v) = v else { return false };
+    match def_in(r, v).map(|d| &d.op) {
+        Some(Op::Make(xs)) => grows(r, xs.get(k as usize).copied(), var, Some(k)),
+        Some(Op::If { then, els, .. }) => grows_part(r, then.result, var, k) && grows_part(r, els.result, var, k),
+        _ => false,
+    }
+}
+
+/// A loop's `done` asking first whether the state's part `k` is true (it
+/// broke: `if s.k { true } else { … }`): the region asked otherwise.
+fn breaks_as(d: &Region, var: mimic_ir::Val, k: u32) -> Option<&Region> {
+    let last = d.insts.last()?;
+    if d.result != Some(last.dst) {
+        return None;
+    }
+    let Op::If { cond, then, els } = &last.op else { return None };
+    if const_bool(then) != Some(true) {
+        return None;
+    }
+    match d.insts.iter().find(|i| i.dst == *cond).map(|i| &i.op) {
+        Some(Op::Get(w, j)) if *w == var && *j == k => Some(els),
+        _ => None,
+    }
+}
+

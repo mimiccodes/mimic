@@ -143,8 +143,9 @@ fn walk(p: &Program, fid: FnId, f: &Function, r: &Region, step: Option<&BTreeSet
             if let Some(d) = done {
                 defs(d, &mut inside);
             }
-            if let Op::Loop { var, .. } = &i.op {
+            if let Op::Loop { var, index, .. } = &i.op {
                 inside.insert(*var);
+                inside.extend(*index);
             }
             if let Some(d) = done {
                 walk(p, fid, f, d, Some(&inside), out);
