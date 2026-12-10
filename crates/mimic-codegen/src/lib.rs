@@ -6157,8 +6157,9 @@ impl<'ctx> Cg<'ctx, '_> {
         let i64t = self.ctx.i64_type();
         // optimised builds: allocate inline and move the fields in (a value
         // owned here becomes the record's; a borrowed one is retained;
-        // numbers are stored raw, never boxed first)
-        if self.heap_ok() && t != usize::MAX {
+        // numbers are stored raw, never boxed first; a tuple's fields are
+        // all handles, see raw_field)
+        if self.heap_ok() {
             let i32t = self.ctx.i32_type();
             let n = vals.len() as u64;
             let V::P(r, _) = self.alloc_vec(5, i64t.const_int(n, false))? else { unreachable!() }; // MIM_OBJ

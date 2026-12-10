@@ -220,7 +220,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // runtime's each spreads them better: see heavy_text_each)
         // (and rows of numbers, each a list made for its element: a grid
         // `⍳ 9 ¨ (r => ⍳ 9 ¨ (c => …))`, its columns `⍳ 9 ¨ (c => g ¨ (row => row[c]))`)
-        (matches!(self.ty_of(e), Ty::Arr(El::Obj(_), _)) || self.ty_of(e) == Ty::Arr(El::Str, 0) || (num_rows(self.ty_of(e)) && self.few_rows(args)))
+        (matches!(self.ty_of(e), Ty::Arr(El::Obj(_) | El::Tup(_), _)) || self.ty_of(e) == Ty::Arr(El::Str, 0) || (num_rows(self.ty_of(e)) && self.few_rows(args)))
             // (rows of a screen keep their own path: reused when unchanged)
             && !self.screen_rows(self.ty_of(e))
             && args.len() == 2
@@ -304,7 +304,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// (`records`: `f` may return a record)
     fn each_fusible_to(&self, e: &Expr, args: &[Expr], records: bool) -> bool {
-        if args.len() != 2 || !(self.is_fae(&args[0]) || index_el(self.ty_of(&args[0])).is_some() || matches!(self.ty_of(&args[0]), Ty::Arr(El::Obj(_) | El::Str, _)) || self.rows_in(self.ty_of(&args[0]))) {
+        if args.len() != 2 || !(self.is_fae(&args[0]) || index_el(self.ty_of(&args[0])).is_some() || matches!(self.ty_of(&args[0]), Ty::Arr(El::Obj(_) | El::Str | El::Tup(_), _)) || self.rows_in(self.ty_of(&args[0]))) {
             return false;
         }
         if !self.purity.operand_is_pure(self.p, self.cur_mod, self.cur_fid, &args[1]) {
@@ -317,10 +317,10 @@ impl<'ctx> Cg<'ctx, '_> {
         let heap_row = |t: Ty| matches!(t, Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool, 0));
         // (a list of numbers made for each element: a row of a list of lists)
         let num_list = |t: Ty| matches!(t, Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool, _));
-        let simple = |t: Ty| simple_num(t) || (records && (matches!(t, Ty::Obj(_)) || text(t) || (num_rows(self.ty_of(e)) && num_list(t))));
+        let simple = |t: Ty| simple_num(t) || (records && (matches!(t, Ty::Obj(_) | Ty::Tup(_)) || text(t) || (num_rows(self.ty_of(e)) && num_list(t))));
         // a record on the heap (or a string) comes in lent, as a pointer; a
         // flat one is read into registers first
-        let simple_in = |t: Ty| simple_num(t) || matches!(t, Ty::Obj(_)) || text(t) || heap_row(t);
+        let simple_in = |t: Ty| simple_num(t) || matches!(t, Ty::Obj(_) | Ty::Tup(_)) || text(t) || heap_row(t);
         match &args[1].kind {
             ExprKind::Lambda { params, body } => {
                 let Some((pts, rt)) = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&args[1])).cloned()) else { return false };
@@ -666,7 +666,7 @@ impl<'ctx> Cg<'ctx, '_> {
             return self.build(x, plan);
         }
         let t = self.ty_of(x);
-        if let Ty::Arr(el @ (El::Obj(_) | El::Str | El::Rows(_)), _) = t
+        if let Ty::Arr(el @ (El::Obj(_) | El::Str | El::Tup(_) | El::Rows(_)), _) = t
             && (!matches!(el, El::Rows(_)) || self.rows_in(t))
         {
             let v = self.expr(x)?;
@@ -973,13 +973,13 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     Ty::Bool => self.truth(x)?.into(),
                     // a flat record in registers (read from the heap when it is there)
-                    Ty::Obj(_) if let Some(fs) = self.flat(*pt) => {
+                    Ty::Obj(_) | Ty::Tup(_) if let Some(fs) = self.flat(*pt) => {
                         // (an element of a list of these records: no check)
                         let r = self.as_flat_in(x, *pt, &fs, "argument", false)?;
                         self.basic(r).into()
                     }
                     // a record, a string or a row of a list of lists, lent
-                    Ty::Obj(_) | Ty::Arr(El::Char | El::I64 | El::F64 | El::U8 | El::Bool, 0) => self.basic(x).into(),
+                    Ty::Obj(_) | Ty::Tup(_) | Ty::Arr(El::Char | El::I64 | El::F64 | El::U8 | El::Bool, 0) => self.basic(x).into(),
                     _ => self.to_i64(x)?.into(),
                 };
                 let mut args = vec![x];
@@ -1007,7 +1007,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let r = call.try_as_basic_value().basic().ok_or("internal compiler error: ¨ function returns nothing")?;
                 // (a record, a string or a list on the heap made by the
                 // function is ours)
-                self.val_of(r, *rt, matches!(rt, Ty::Obj(_) | Ty::Arr(El::Char | El::I64 | El::F64 | El::U8 | El::Bool, 0)))
+                self.val_of(r, *rt, matches!(rt, Ty::Obj(_) | Ty::Tup(_) | Ty::Arr(El::Char | El::I64 | El::F64 | El::U8 | El::Bool, 0)))
             }
         })
     }
@@ -1785,10 +1785,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let made = match self.ty_of(e) {
             Ty::Arr(El::Str, _) => "strings",
             Ty::Arr(El::Rows(_), _) => "lists",
+            Ty::Arr(El::Tup(_), _) => "tuples",
             _ => "records",
         };
         self.note(e.span, "fused", format!("`¨` building {made} is one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it"));
-        let Ty::Arr(el @ (El::Obj(_) | El::Str | El::Rows(_)), _) = self.ty_of(e) else { return Err("internal compiler error: not a list of records".into()) };
+        let Ty::Arr(el @ (El::Obj(_) | El::Str | El::Tup(_) | El::Rows(_)), _) = self.ty_of(e) else { return Err("internal compiler error: not a list of records".into()) };
         let mut plan = Plan::default();
         let root = self.build(e, &mut plan)?;
         let n = self.plan_len(&plan)?;
@@ -2137,7 +2138,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.release(old)?;
                 }
             }
-            El::Obj(_) | El::Str | El::Rows(_) => {
+            El::Obj(_) | El::Str | El::Tup(_) | El::Rows(_) => {
                 let p = unsafe { self.b.build_in_bounds_gep(self.ptr, base, &[i], "").s()? };
                 let b = self.boxed(v)?;
                 let b = self.own(b)?;
@@ -2740,7 +2741,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let dtype = load(self, 1, i32t.into())?.into_int_value();
         let rank = load(self, 2, i32t.into())?.into_int_value();
         // a list of records holds handles (an empty list has no elements to read)
-        let want = if matches!(el, El::Obj(_) | El::Str | El::Rows(_)) { 4 } else { dtype_of(el) };
+        let want = if matches!(el, El::Obj(_) | El::Str | El::Tup(_) | El::Rows(_)) { 4 } else { dtype_of(el) };
         let mut ok_t = self.b.build_int_compare(IntPredicate::EQ, dtype, i32t.const_int(want as u64, false), "").s()?;
         if want == 4 {
             let n = load(self, 3, i64t.into())?.into_int_value();
