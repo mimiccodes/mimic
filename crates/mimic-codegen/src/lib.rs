@@ -9554,14 +9554,15 @@ impl<'ctx> Cg<'ctx, '_> {
                     return self.scalar_binary_known(*op, a, b, known);
                 }
                 // `acc + part` on texts with `acc` a variable at its last use
-                // (handed down a recursion) or a text another `+` just made:
+                // (handed down a recursion), a text another `+` just made or
+                // one a call just gave (`repeat("(", k) + body`):
                 // handed over to the runtime, which appends in place when
                 // nothing else holds it, where each step copied the whole text
                 if *op == BinOp::Add
                     && matches!(ta, Ty::Arr(El::Char, _))
                     && matches!(tb, Ty::Arr(El::Char, _))
                     && matches!(a, V::P(_, true))
-                    && matches!(&lhs.kind, ExprKind::Path(_) | ExprKind::Binary { op: BinOp::Add, .. })
+                    && matches!(&lhs.kind, ExprKind::Path(_) | ExprKind::Binary { op: BinOp::Add, .. } | ExprKind::Call { .. })
                 {
                     let b = self.boxed(b)?;
                     let r = self.text_add_inline(self.basic(a).into_pointer_value(), self.basic(b).into_pointer_value())?;

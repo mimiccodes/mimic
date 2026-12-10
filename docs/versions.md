@@ -160,6 +160,66 @@ Alongside these, each in the release where it is ready, with no new syntax:
 * **A fast `mimic run`, and hot reload** (on the IR): optimised code cached per function, keyed by its body and what it calls, so `mimic run` is optimised by default and rebuilds only what changed (`mimic build` stays the fastest, with whole-program fusion and parallelism); then functions swapped while the program runs, at the points where that is safe (a step of `evolve` or `settle`, a UI frame, an HTTP request), first in `mimic edit` and `mimic run --watch`, with a clear rule for a record whose fields changed.
 * **Steadier speed measurements:** the runtime's functions aligned, so a benchmark's time does not move with where its code lands in memory.
 
+### 0.4.4 audit (2026-12-10)
+
+Everything planned for 0.4.4 (its row above, and the rows of [gaps.md](gaps.md) whose version names 0.4.4), checked against `dev` at 4edcb29: the commits since the `v0.4.3` tag (#212 to #374), their tests and the gap rows. **Done** means the plan's words are met; **Partial** says what is left; **Moved** only where the owner approved the move. In all: 14 done, 14 partial, 4 not started, 1 moved.
+
+**The speed goal.** The held-out set on one core, `dev` 4edcb29 (2026-12-10): geometric mean 1.42× C on Linux, 1.40–1.41× on macOS, 1.41× on Windows; the slowest program 2.87× (`brackets` on Linux, `sudokucheck` on macOS). That is within the stage's closing target (1.5× geometric mean, no program above 3×, on every system), from 3.61× at 0.4.3. The margin is thin: the slowest program is 0.13× under the line, and held-out programs that run 30 to 60 ms moved 20 to 40% between runs on the shared macOS runners (#374 now times C and Mimic in turns). The target belongs to the stage's close (0.4.13), so it has to hold until then.
+
+| Item | Status | Evidence, and what is left |
+|---|---|---|
+| Loops: `for`, `while`, `break` | Partial | Syntax, glyphs (`∀ ⟳ ↯`), E0216, `mimic fmt`, the editors' grammars, tutorial chapter 4 (#212); a `let mut` list only written by index checked once per loop (#214); `let mut` and assignments in the IR (#311). Left: a loop is not yet the IR loop `settle` and `evolve` are (a function with a `for` or `while` goes to the old code generator), so a counted range does not yet drop its bounds checks or let the loop vectorise |
+| Compound assignment (`+=`, `-=`, `×=`, `÷=`) | Done | #221; on nested places too (#225) |
+| Lists with a length in their type (`[i64 × 9]`) | Partial | #226 (E0217 when checking), #265 (a list longer than 16 checked where it is bound). Left: a sized list longer than 16 lives on the heap, not the stack (gaps row on sized lists) |
+| `random::at(seed, i)` | Done | #222 |
+| `g[r][c] = v`, `s.pos.x = v` | Done | #225 |
+| Map types `[K: V]` | Done | #227, #264 (`map_of` of typed lists). A function taking a map parameter still stays outside the IR (with the unboxed maps, below) |
+| The gap rows moved from 0.4.3, each closed or measured | Partial | The second table: 5 closed, 7 partial (`qoi`'s speed among them, moved to 0.4.5), 1 open and not measured again |
+| Inlining in the Mimic IR | Partial | A loop step's calls lowered in place (#251); small functions a fused `¨` calls put inside its loop (#330). Left: a general inlining pass over the IR |
+| A record stepped by a loop kept as its fields across the step's calls (`paths`) | Done | #251, #258 (`sift` a loop over the record's registers), #304; `paths` within 1.3× C |
+| Escape analysis (a list that stays in its function on the stack) | Not started | Nothing general; single cases only (`sort` of a few numbers on the stack, #333; `text::distance`'s rows, #362) |
+| Hash maps with unboxed keys and values | Partial | Maps of whole numbers read and written with numbers (#305), a probe comparing the key in its slot (#307), `mapcount` added (#306): 5.9× C on one core. Left: entries stored unboxed (gaps row on the language's own map) |
+| Lists of text and records made by `¨` compiled for their type | Done | #278, #244 (`join` as it goes), #309. `translit` 3.4× C: one call per character appended |
+| Text read as bytes where it is ASCII | Partial | Views for functions that only look into their texts (#308), `f(chars(s), …)` read in place when `f` only indexes (#346), one-letter texts a table in the program (#371), comparison with a one-letter literal (#337). Left: text that does more than this still goes through a list of one-letter texts |
+| A warning where code falls back to dynamic types | Done | #261: `mimic why`, the editors' labels, `mimic audit` (Q09) |
+| Lists of lists, lists out of tuples, `[]` typed from use | Partial | `[]` and short list fields (#299), `xs[i]` on lists of records, texts and lists in the IR (#312), a list stored into after a self-call keeps its type (#323). Left: the gaps row on lists of lists (`vm`'s program, `tokenize`'s counts, `brainf`'s jump table) is still open |
+| Narrow integers in machine code (8, 16, 32 bits) | Partial | A map writing bytes runs in 32-bit code where the bytes are the same (#303); bytes stored a vector at a time (#268); a 32-bit rotate one instruction (#296). Left: 8- and 16-bit arithmetic, and narrow code outside byte maps (gaps row on `bytes::from`) |
+| Range analysis removes the checks it can prove unneeded | Done | #267 (checks proven away or made once before the loop; `knapsack` 0.80 → 0.38 s), #291 (each list's range for the whole program; `gauss`), #296 (parameters' ranges), #317 (`lo ‥ hi`), #366 and #367 (a neighbour map's middle without edge tests) |
+| A dynamic-programming row written into the one the step before let go | Partial | #270 (two spare lists per loop), #281 (`push` takes a spare), #271, #277, #362 (`text::distance`). `tools/rc-count.py`: `knapsack`, `sandpile`, `gauss`, `catalan`, `lcs`, `floyd` and `bwt` make nothing a step. Left: `traffic` (2 values a step at #271) |
+| Errors when checking (a user's image program) | Done | #254 (indexing a number, E0401), #253 (`bytes::try_from`, `bytes::clamped`, a literal out of range), #252 (`mimic run` on a project's file) |
+| From a user's game | Done | #234, #235, #236, #237, #238, #239, #240, #241, #255; every row of that gaps section ✅ |
+| Constants (`const`, `≝`) | Done | #233 |
+| E0214 suggests free names | Not started | The message says the word is reserved and names no free one (`crates/mimic-syntax/src/parser.rs`) |
+| Done when: the hot loops of `scale` and `filters` carry no checks | Partial | `scale`: its index checked once before the loop (#267), its divisions on whole vectors (#268). `filters` is faster (#267), but nothing records its loop as free of checks |
+| Done when: twice the SIMD lanes where narrow | Partial | 32-bit code for byte maps (#303). Lanes not measured as doubled, and nothing narrower than 32 bits |
+| Done when: `qoi`'s steps in the IR, copying nothing | Done | #273, #275 (gaps row on `qoi`) |
+| Done when: `paths` within 1.3× | Done | Met (the 0.4.4 row) |
+| Done when: no loop of the corpus making values in its steady state | Partial | The dynamic-programming row above; `huffman` no longer listed (#229). No full `tools/rc-count.py` run of the corpus recorded since; `traffic` was still listed |
+| Done when: `qoi` within 1.5× of C | Moved | To 0.4.5, approved by the owner 2026-12-01 (#276) |
+| A value marked unchanging only where it is (`llvm.invariant.start`/`end`), to win back what 0.4.3's correctness fixes cost `lcs` and `regex` | Not started | Gaps row on speed given back |
+| `fenwick` on Zen 5 | Not started | Gaps row: a profile on Zen 5 to find what made the heavier loop fast |
+| A pass over an array without checks (`crc32`, `adler32`, …) | Partial | Its tuple in registers since 0.4.1; the gaps row does not record whether range analysis took the reads' checks away |
+| `flatten` of any list typed | Partial | Lists of numbers and of bytes (#284, #285); anything else untyped |
+| The other 0.4.4 gap rows | Done | `test` a keyword only before a test's name (#288), a lambda's `let` named like a prelude function (#355), a training loop's tapes released (#289), `mimic why` on `⊠` (#266), `math::pi` without `()` (#263), runtime-range checks (#267), `¨` making text (#278), lists of records in the IR (#289), rows and columns from an index (#287), each list's range (#291), `lz77` copying nothing |
+
+The rows of [gaps.md](gaps.md) moved from 0.4.3 to 0.4.4 (2026-11-27, with the owner's approval; the plan counted 15, these are the 13 the rows mark or the 0.4.4 row names):
+
+| Row | Status | Evidence, and what is left |
+|---|---|---|
+| Numeric library code in the IR (records holding lists, unions, lists of records) | Partial | Tuples holding lists or records (#295), `match` on `Option` and `Result` (#300), lists of records (#289, #312). Left: the program's own unions; function values (0.4.10) |
+| `xs ¨ f` with `f` a function parameter | Partial | A function given a function it only calls is compiled for it (#283; `tokenize` 0.44 → 0.15 s, C 0.17 s). Left: a function value from a variable or from another module, and `¨` with a function parameter itself |
+| A `settle` over a tuple state taken apart | Partial | Typed, no longer dynamic (#229, #248); the step stays on the old path until the IR takes tuple states (0.4.10, as the row says) |
+| `push` of strings, floats and records in a recursion | Done | Grown in place (100,000 pushes in 0.02 s) |
+| `sort_by` descending, stable | Done | #262 |
+| A pass over a string's characters (`tokenize`) | Done | 0.15 s against C's 0.17 s on one core (#283); the row is not yet marked ✅ |
+| A `settle` step written as a lambda changes its state in place | Done | `huffman`'s encoder 0.09 s |
+| A list made by `flatten` of many small lists | Open | Not measured again since 0.4.3 |
+| A `settle` over a tuple as fast as a recursion (`collatz`) | Done | Both at C's speed (#286) |
+| An interpreter's loop (`brainf`, `vm`, `regex`) | Partial | A list in registers read at a running index is one load (#282). Left: writes through a stack slot; `vm` 2.8× and `brainf` 1.75× C on one core (macOS) |
+| Many small lists (`rle`) | Partial | #280: 16× → 4× C. Left: a list grown for each run's pairs |
+| A small fixed list as working state (`chacha20`) | Partial | 32-bit rotates (#296), blocks written as bytes as they are made (#285, #302). Left: each block through the generic map, its start list built by three `concat`s |
+| `qoi` and `huffman` | Partial | `qoi` copies nothing; its speed moved to 0.4.5 (approved 2026-12-01). `huffman`: still to profile |
+
 ## 0.5 — One GPU layer, and Vulkan
 
 GPU code written once for every backend, then the first backend for every vendor.

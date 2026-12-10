@@ -1518,6 +1518,23 @@ impl Walk<'_, '_> {
                                     None => Ty::Unit,
                                 };
                             }
+                            // `[]` given to a parameter declared a list of
+                            // numbers (`merge(a, b, 0, 0, [])`) is that list:
+                            // the shared empty one, not a list of unknown type
+                            // converted at every call
+                            if let FnKind::User(d) = &self.inf.p.fns[f].kind {
+                                let m = self.inf.p.fns[f].module;
+                                for (i, prm) in d.params.iter().enumerate() {
+                                    if let (Some(t), Some(a)) = (&prm.ty, args.get(i))
+                                        && is_empty_list(a)
+                                        && matches!(argt[i], Ty::Arr(El::Dyn, _))
+                                        && let Some(nt) = ann_in(self.inf.p, m, t).and_then(empty_branch_as)
+                                    {
+                                        self.out.exprs.insert(id(a), nt);
+                                        argt[i] = nt;
+                                    }
+                                }
+                            }
                             self.check_args_at_call(e, path, f, args, &mut argt);
                             // a lambda passed where the callee declares the
                             // function's parameter types (`more: fn(i64) -> bool`):

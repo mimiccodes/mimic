@@ -1,0 +1,23 @@
+module main
+
+// A countdown pushing onto a list it keeps in registers, started from a
+// list held elsewhere (a `[]` made once, a named list): the list copied,
+// then its whole result reserved, its first elements kept.
+
+fn ints(n: i64, x: i64, acc: [i64]) -> [i64] {
+    if n == 0 { acc } else { ints(n - 1, x * 7 % 1000, push(acc, x)) }
+}
+
+fn main() {
+    for k in 0 ‥ 3 {
+        let a = ints(100, 3, [])
+        print(a ↑ 4)
+    }
+    let start = [5, 6]
+    let b = ints(200, 1, start)
+    print(b ↑ 4)
+    print(≢ b)
+    print(start)
+    let c = ints(100000, 3, [])
+    print(c ▷ +/)
+}
