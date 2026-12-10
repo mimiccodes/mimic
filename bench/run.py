@@ -29,7 +29,8 @@ and writes results.md with each time as a ratio to C.
     bench/run.py --heldout       # the held-out set (bench/heldout/):
                                  # programs nobody tunes on, Mimic and C
                                  # only, into results-heldout.md, kept out
-                                 # of the history
+                                 # of the history; its versions timed in
+                                 # turns, as the gate times (time_turns)
     bench/run.py --gate OLD      # the speed gate: Mimic as built here
                                  # against the mimic at OLD (the code it
                                  # changes), on this machine, in turns
@@ -182,7 +183,7 @@ def time_runs(exe: Path, env: dict, runs: int, expected: str, limit: float | Non
     """Best wall-clock time in seconds, after one warm-up that also checks
     the output; infinite when a run takes longer than `limit` seconds. With
     `max_mb`, a run over that much memory is stopped (RuntimeError)."""
-    go = (lambda: run_capped([str(exe)], {**os.environ, **env}, limit, max_mb)) if max_mb else (lambda: run([str(exe)], env={**os.environ, **env}, timeout=limit).stdout)
+    go = runner(exe, env, limit, max_mb)
     try:
         got = go().strip()
     except subprocess.TimeoutExpired:
@@ -215,6 +216,57 @@ def wait_port(port: int, proc, seconds: float = 10.0) -> None:
         except OSError:
             time.sleep(0.05)
     raise RuntimeError("the server did not start listening")
+
+
+def runner(exe: Path, env: dict, limit: float | None = None, max_mb: float | None = None):
+    """A function that runs `exe` once and returns what it printed (see
+    time_runs)."""
+    if max_mb:
+        return lambda: run_capped([str(exe)], {**os.environ, **env}, limit, max_mb)
+    return lambda: run([str(exe)], env={**os.environ, **env}, timeout=limit).stdout
+
+
+def check_run(exe: Path, env: dict, expected: str, limit: float | None = None, max_mb: float | None = None) -> bool:
+    """One run of `exe` (a warm-up) that must print `expected` (else
+    RuntimeError); False when it takes longer than `limit` seconds."""
+    try:
+        got = runner(exe, env, limit, max_mb)().strip()
+    except subprocess.TimeoutExpired:
+        return False
+    if got != expected:
+        raise RuntimeError(f"{exe.name}: printed {got!r}, expected {expected!r}")
+    return True
+
+
+def time_turns(sides: dict, runs: int, limit: float | None = None, max_mb: float | None = None) -> dict:
+    """{key: (exe, env)}, each already checked, timed in turns (one run of
+    each, the order turning each round, so every side meets the same
+    machine and the same moments) until each has run for SPAN seconds (at
+    least `runs` rounds, at most MOST_RUNS): {key: best seconds}, infinite
+    for a side whose run went over `limit` seconds. Timed side by side, as
+    the gate times; one after the other, the best of 3 runs of 30 to 60 ms
+    moved 20 to 40% between runs on the shared macOS runners, C and Mimic
+    each catching a different slow moment."""
+    keys = list(sides)
+    gos = {k: runner(exe, env, limit, max_mb) for k, (exe, env) in sides.items()}
+    best = {k: float("inf") for k in keys}
+    done, want = 0, runs
+    while done < want:
+        turn = keys[done % len(keys):] + keys[:done % len(keys)]
+        for k in turn:
+            if best[k] == float("inf") and done > 0:
+                continue
+            t0 = time.perf_counter()
+            try:
+                gos[k]()
+            except subprocess.TimeoutExpired:
+                continue
+            best[k] = min(best[k], time.perf_counter() - t0)
+        done += 1
+        if done == runs:
+            shortest = min((t for t in best.values() if t != float("inf")), default=SPAN)
+            want = max(runs, min(MOST_RUNS, math.ceil(SPAN / max(shortest, 1e-3))))
+    return best
 
 
 def time_server(exe: Path, load: Path, env: dict, runs: int, expected: str, limit: float | None = None) -> float:
@@ -299,6 +351,10 @@ def measure(benches, runs: int, failures: list | None = None):
         limit = 300 if failures is not None else None
         cap = MAX_MB if failures is not None else None
         timed = (lambda exe, env: time_server(exe, load, env, runs, expected)) if load else (lambda exe, env: time_runs(exe, env, runs, expected, limit, cap))
+        # the held-out set: each version checked here (its warm-up), then
+        # all timed in turns (time_turns)
+        turns = failures is not None and load is None
+        sides = {}
         for lang, file in [("c", "main.c"), ("rust", "main.rs"), ("rayon", "rayon"), ("mimic", "main.mim")]:
             src = b / file
             if lang == "rust" and (b / "rust" / "Cargo.toml").exists():
@@ -313,6 +369,15 @@ def measure(benches, runs: int, failures: list | None = None):
                 if exe is None:
                     continue
                 print(f"  {b.name:<16} {lang:<6}", end="", flush=True)
+                if turns:
+                    env = {} if lang == "rayon" else one
+                    if not check_run(exe, env, expected, limit, cap):
+                        raise RuntimeError(f"{b.name} ({lang}): a run took over {limit} s")
+                    sides[lang] = (exe, env)
+                    if lang == "mimic":
+                        sides["mimic-all"] = (exe, {})
+                    print(" checked")
+                    continue
                 # Rayon is the parallel version: all cores
                 times[lang] = timed(exe, {} if lang == "rayon" else one)
                 if lang == "mimic":
@@ -330,6 +395,16 @@ def measure(benches, runs: int, failures: list | None = None):
                 print(f"  {b.name:<16} {lang:<6} FAILED")
                 failures.append((b.name, lang, str(e).strip().splitlines()[0][:300]))
                 times = {k: v for k, v in times.items() if v != float("inf") and not k.startswith(lang)}
+        if sides:
+            got = time_turns(sides, runs, limit, cap)
+            for k, t in got.items():
+                if t == float("inf"):
+                    lang = "mimic" if k.startswith("mimic") else k
+                    print(f"  {b.name:<16} {lang:<6} FAILED")
+                    failures.append((b.name, lang, f"{b.name} ({lang}): a run took over {limit} s"))
+                else:
+                    times[k] = t
+            print(f"  {b.name:<16} " + ", ".join(f"{k} {t:.3f} s" for k, t in got.items()))
         rows.append((b.name, times))
     return rows
 
@@ -435,7 +510,7 @@ def report(rows, runs: int, history: str, json_out: str, out: str = "results.md"
         "# Benchmark results",
         "",
         f"{cpu}, {platform.system()} {platform.release()}, {os.cpu_count()} cores, load average {load:.1f} at the end.",
-        f"Best of {runs} runs after a warm-up; the ratio is to C (below 1.0 is faster than C).",
+        (f"Best of at least {runs} runs after a warm-up, the versions timed in turns until each has run {SPAN:.0f} s; the ratio is to C (below 1.0 is faster than C)." if heldout else f"Best of {runs} runs after a warm-up; the ratio is to C (below 1.0 is faster than C)."),
         "C and Rust run their straightforward (sequential) versions on one core; Rust + Rayon is the parallel Rust version on all cores.",
         "",
         "| Benchmark | C | Rust | Mimic, 1 core | Rust + Rayon, all cores | Mimic, all cores |",

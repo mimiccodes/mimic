@@ -19,7 +19,10 @@ The rules (docs/versions.md, stage 0.4):
   0.4 step that closes it.
 * **Measured at every 0.4 release** on Linux, macOS and Windows:
   `bench/run.py --heldout`. Stage 0.4 closes when Mimic is within 1.5× of
-  C on one core (geometric mean), with no program above 3×.
+  C on one core (geometric mean), with no program above 3×. C and Mimic
+  are timed in turns (C, Mimic, C, …) until each has run for a second,
+  best of: timed one after the other, three runs of a 50 ms program moved
+  20 to 40% between runs on the shared macOS runners.
 
 ## Tasks
 
