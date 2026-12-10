@@ -1,0 +1,22 @@
+module main
+
+// `[]` passed to a parameter declared a list of numbers is that list (the
+// shared empty one): pushing onto it, joining to it, and passing it again
+// must each start from nothing
+
+fn grow(n: i64, out: [i64]) -> [i64] { if n == 0 { out } else { grow(n - 1, push(out, n * n)) } }
+
+fn halves(xs: [f64], k: i64, out: [f64]) -> [f64] { if k == ≢ xs { out } else { halves(xs, k + 1, push(out, xs[k] / 2.0)) } }
+
+fn joined(a: [i64], out: [i64]) -> [i64] { concat(out, a) }
+
+fn count(xs: [i64]) -> i64 { ≢ xs }
+
+fn main() {
+    print(grow(5, []))
+    print(grow(3, []))
+    print(halves([1.0, 3.0, 5.0], 0, []))
+    print(joined([7, 8], []))
+    print(count([]))
+    print(grow(0, []))
+}
