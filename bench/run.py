@@ -30,7 +30,13 @@ and writes results.md with each time as a ratio to C.
                                  # programs nobody tunes on, Mimic and C
                                  # only, into results-heldout.md, kept out
                                  # of the history; its versions timed in
-                                 # turns, as the gate times (time_turns)
+                                 # turns, as the gate times (time_turns),
+                                 # with each program's median and 95%
+                                 # confidence interval over the rounds
+    bench/run.py --heldout --system-cc   # also C built by the system's
+                                 # compiler, against the baseline
+    bench/run.py --heldout --runs 10 --span 5 --most-runs 60
+                                 # a release measurement (aws-heldout.yml)
     bench/run.py --gate OLD      # the speed gate: Mimic as built here
                                  # against the mimic at OLD (the code it
                                  # changes), on this machine, in turns
@@ -100,11 +106,12 @@ def build(lang: str, src: Path, name: str) -> Path | None:
     if lang == "mimic":
         r = run([mimic_exe(), "build", str(src), "--emit-json"])
         return Path(json.loads(r.stdout)["artifacts"][0]["path"])
-    if lang == "c":
+    if lang in ("c", "c-system"):
         # this CPU's features: x86 names the CPU with -march, arm64 with -mcpu
         cpu = "-march=native" if platform.machine() in ("x86_64", "AMD64") else "-mcpu=native"
         libs = ["-lm"] if sys.platform.startswith("linux") else []  # glibc keeps maths apart
-        run([mimic_exe(), "cc", "-O3", cpu, str(src), "-o", str(exe)] + libs)
+        cc = [mimic_exe(), "cc"] if lang == "c" else [system_cc()]
+        run(cc + ["-O3", cpu, str(src), "-o", str(exe)] + libs)
     elif lang in ("rust", "rayon") and src.is_dir():
         # a cargo project (crates such as serde_json, from the local cache)
         if not shutil.which("cargo"):
@@ -120,6 +127,95 @@ def build(lang: str, src: Path, name: str) -> Path | None:
             return None
         run(["rustc", "-C", "opt-level=3", "-C", "target-cpu=native", "--edition", "2021", str(src), "-o", str(exe)])
     return exe
+
+
+def system_cc() -> str:
+    """The system's own C compiler, for --system-cc: $CC, else the first of
+    cc, gcc and clang found (a check that the C baseline, built by the
+    Clang inside mimic, is not a weak one)."""
+    for c in [os.environ.get("CC", "")] + ["cc", "gcc", "clang"]:
+        if c and shutil.which(c):
+            return shutil.which(c)
+    raise RuntimeError("--system-cc: no C compiler found ($CC, cc, gcc or clang)")
+
+
+def first_line(cmd) -> str:
+    """The first line a command prints (its version), or '' when it cannot run."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        return ((r.stdout or r.stderr).strip().splitlines() or [""])[0].strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def setup(runs: int, heldout: bool, with_system_cc: bool) -> dict:
+    """What a result was measured with, published next to it (as SPEC's run
+    rules ask): the machine, the software and the method."""
+    cpu, _ = machine()
+    mem = 0.0
+    try:
+        if Path("/proc/meminfo").exists():
+            mem = int(Path("/proc/meminfo").read_text().split()[1]) / 1024 / 1024
+        elif sys.platform == "darwin":
+            mem = int(first_line(["sysctl", "-n", "hw.memsize"]) or 0) / 1024**3
+    except (OSError, ValueError):
+        pass
+    cpu_flag = "-march=native" if platform.machine() in ("x86_64", "AMD64") else "-mcpu=native"
+    commit = os.environ.get("GITHUB_SHA", "") or first_line(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
+    d = {
+        "date": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()),
+        "cpu": cpu,
+        "cores": os.cpu_count(),
+        "memory_gb": round(mem, 1),
+        "os": f"{platform.system()} {platform.release()} ({platform.version()[:80]})",
+        "runner": os.environ.get("BENCH_MACHINE", "") or ("GitHub-hosted runner (shared)" if os.environ.get("GITHUB_ACTIONS") else "local"),
+        "commit": commit[:12],
+        "mimic": first_line([mimic_exe(), "--version"]),
+        "c": f"{first_line([mimic_exe(), 'cc', '--version'])}, -O3 {cpu_flag}",
+        "python": platform.python_version(),
+        "method": (f"each program checked once (the warm-up), then its versions timed in turns, at least {runs} rounds and until each has run {SPAN:g} s (at most {MOST_RUNS} rounds); one core is MIMIC_THREADS=1"
+                   if heldout else f"best of {runs} runs after a warm-up"),
+    }
+    if not heldout:
+        d["rust"] = first_line(["rustc", "--version"]) + ", -C opt-level=3 -C target-cpu=native"
+    if with_system_cc:
+        d["system_c"] = f"{first_line([system_cc(), '--version'])}, -O3 {cpu_flag}"
+    return d
+
+
+def median(xs: list) -> float:
+    xs = sorted(xs)
+    n = len(xs)
+    return xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2
+
+
+# bootstrap resamples behind each confidence interval, from a fixed seed so
+# the same times always give the same interval
+RESAMPLES = 2000
+
+
+def stats(rounds: dict, num: str, den: str) -> tuple[dict, tuple | None]:
+    """The ratio num/den taken round by round (both timed in the same round,
+    seconds apart): for each program its rounds, median and 95% confidence
+    interval of the median (percentile bootstrap), and the geometric mean of
+    the medians with its own 95% interval (each program's rounds resampled
+    together): ({name: (n, median, lo, hi)}, (gm, lo, hi) or None)."""
+    import random
+    rng = random.Random(0)
+    ratios = {}
+    for name, rs in rounds.items():
+        r = [x[num] / x[den] for x in rs if num in x and den in x and x[den] > 0]
+        if r:
+            ratios[name] = r
+    per = {}
+    for name, r in ratios.items():
+        meds = sorted(median(rng.choices(r, k=len(r))) for _ in range(RESAMPLES))
+        per[name] = (len(r), median(r), meds[int(0.025 * RESAMPLES)], meds[int(0.975 * RESAMPLES) - 1])
+    if not ratios:
+        return per, None
+    gm = lambda ms: math.exp(sum(math.log(m) for m in ms) / len(ms))
+    gms = sorted(gm([median(rng.choices(r, k=len(r))) for r in ratios.values()]) for _ in range(RESAMPLES))
+    return per, (gm([median(r) for r in ratios.values()]), gms[int(0.025 * RESAMPLES)], gms[int(0.975 * RESAMPLES) - 1])
 
 
 def platform_id() -> str:
@@ -238,7 +334,7 @@ def check_run(exe: Path, env: dict, expected: str, limit: float | None = None, m
     return True
 
 
-def time_turns(sides: dict, runs: int, limit: float | None = None, max_mb: float | None = None) -> dict:
+def time_turns(sides: dict, runs: int, limit: float | None = None, max_mb: float | None = None, rounds: list | None = None) -> dict:
     """{key: (exe, env)}, each already checked, timed in turns (one run of
     each, the order turning each round, so every side meets the same
     machine and the same moments) until each has run for SPAN seconds (at
@@ -246,13 +342,16 @@ def time_turns(sides: dict, runs: int, limit: float | None = None, max_mb: float
     for a side whose run went over `limit` seconds. Timed side by side, as
     the gate times; one after the other, the best of 3 runs of 30 to 60 ms
     moved 20 to 40% between runs on the shared macOS runners, C and Mimic
-    each catching a different slow moment."""
+    each catching a different slow moment. With `rounds`, each round's
+    times ({key: seconds}) are appended to it: the medians and confidence
+    intervals of the held-out report come from them (stats)."""
     keys = list(sides)
     gos = {k: runner(exe, env, limit, max_mb) for k, (exe, env) in sides.items()}
     best = {k: float("inf") for k in keys}
     done, want = 0, runs
     while done < want:
         turn = keys[done % len(keys):] + keys[:done % len(keys)]
+        got = {}
         for k in turn:
             if best[k] == float("inf") and done > 0:
                 continue
@@ -261,7 +360,10 @@ def time_turns(sides: dict, runs: int, limit: float | None = None, max_mb: float
                 gos[k]()
             except subprocess.TimeoutExpired:
                 continue
-            best[k] = min(best[k], time.perf_counter() - t0)
+            got[k] = time.perf_counter() - t0
+            best[k] = min(best[k], got[k])
+        if rounds is not None:
+            rounds.append(got)
         done += 1
         if done == runs:
             shortest = min((t for t in best.values() if t != float("inf")), default=SPAN)
@@ -291,6 +393,7 @@ def time_server(exe: Path, load: Path, env: dict, runs: int, expected: str, limi
 
 
 def main() -> int:
+    global SPAN, MOST_RUNS
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("names", nargs="*", help="benchmarks to run (default: all)")
     ap.add_argument("--runs", type=int, default=5)
@@ -302,7 +405,18 @@ def main() -> int:
     ap.add_argument("--inject", action="store_true", help="with --gate: build the new side without LLVM's optimizer (the gate must fail)")
     ap.add_argument("--shard", default="", metavar="I/N", help="only every N-th benchmark, starting with the I-th (from 0): CI splits the gate across machines")
     ap.add_argument("--heldout", action="store_true", help="the held-out set (bench/heldout/) instead of the corpus: never used for tuning, measured at every 0.4 release")
+    ap.add_argument("--system-cc", action="store_true", help="with --heldout: also build C with the system's compiler ($CC, cc, gcc or clang) and report Mimic against it")
+    ap.add_argument("--span", type=float, default=0.0, metavar="S", help=f"time each benchmark in turns until each side has run S seconds (default {SPAN:g}); a release measurement uses more")
+    ap.add_argument("--most-runs", type=int, default=0, metavar="N", help=f"at most N rounds per benchmark (default {MOST_RUNS})")
     a = ap.parse_args()
+    SPAN = a.span or SPAN
+    MOST_RUNS = a.most_runs or MOST_RUNS
+    if a.system_cc:
+        try:
+            system_cc()
+        except RuntimeError as e:
+            print(f"{e}; measuring without it")
+            a.system_cc = False
     OUT.mkdir(exist_ok=True)
     if a.machine:
         limits(fresh=True)
@@ -322,20 +436,23 @@ def main() -> int:
         return gate(benches, Path(a.gate), a.runs, a.inject)
     if a.heldout:
         failures: list = []
-        rows = measure(benches, a.runs, failures)
+        rounds: dict = {}
+        rows = measure(benches, a.runs, failures, rounds, a.system_cc)
         # (names shared with the corpus: kept out of its history and results)
-        report(rows, a.runs, "", a.json, "results-heldout.md", heldout=True, failures=failures)
+        report(rows, a.runs, "", a.json, "results-heldout.md", heldout=True, failures=failures, rounds=rounds, with_system_cc=a.system_cc)
         return 1 if failures else 0
     rows = measure(benches, a.runs)
     report(rows, a.runs, a.history, a.json)
     return 0
 
 
-def measure(benches, runs: int, failures: list | None = None):
+def measure(benches, runs: int, failures: list | None = None, rounds: dict | None = None, with_system_cc: bool = False):
     """Build, check and time every version of each benchmark: [(name, {lang: seconds})].
     With `failures` (the held-out set), a version that does not build, prints
     the wrong output or runs over 5 minutes is listed there and the run goes
-    on; otherwise it stops the run."""
+    on; otherwise it stops the run. With `rounds`, each held-out program's
+    rounds of times go into it ({name: [{key: seconds}]}); with
+    `with_system_cc`, C is also built by the system's compiler ("c-system")."""
     one = {"MIMIC_THREADS": "1", "TOKIO_WORKER_THREADS": "1"}
     rows = []
     for b in benches:
@@ -355,7 +472,8 @@ def measure(benches, runs: int, failures: list | None = None):
         # all timed in turns (time_turns)
         turns = failures is not None and load is None
         sides = {}
-        for lang, file in [("c", "main.c"), ("rust", "main.rs"), ("rayon", "rayon"), ("mimic", "main.mim")]:
+        langs = [("c", "main.c")] + ([("c-system", "main.c")] if with_system_cc and turns else []) + [("rust", "main.rs"), ("rayon", "rayon"), ("mimic", "main.mim")]
+        for lang, file in langs:
             src = b / file
             if lang == "rust" and (b / "rust" / "Cargo.toml").exists():
                 src = b / "rust"
@@ -368,7 +486,7 @@ def measure(benches, runs: int, failures: list | None = None):
                 exe = build(lang, src, b.name)
                 if exe is None:
                     continue
-                print(f"  {b.name:<16} {lang:<6}", end="", flush=True)
+                print(f"  {b.name:<16} {lang:<8}", end="", flush=True)
                 if turns:
                     env = {} if lang == "rayon" else one
                     if not check_run(exe, env, expected, limit, cap):
@@ -390,13 +508,21 @@ def measure(benches, runs: int, failures: list | None = None):
                 if failures is not None and any(t == float("inf") for t in times.values()):
                     raise RuntimeError(f"{b.name} ({lang}): a run took over {limit} s")
             except RuntimeError as e:
+                if lang == "c-system":
+                    # a comparison, not part of the measure: left out
+                    print(f"  {b.name:<16} {lang:<8} left out: {str(e).strip().splitlines()[0][:200]}")
+                    sides.pop(lang, None)
+                    continue
                 if failures is None:
                     raise
                 print(f"  {b.name:<16} {lang:<6} FAILED")
                 failures.append((b.name, lang, str(e).strip().splitlines()[0][:300]))
                 times = {k: v for k, v in times.items() if v != float("inf") and not k.startswith(lang)}
         if sides:
-            got = time_turns(sides, runs, limit, cap)
+            rs: list = []
+            got = time_turns(sides, runs, limit, cap, rs)
+            if rounds is not None:
+                rounds[b.name] = rs
             for k, t in got.items():
                 if t == float("inf"):
                     lang = "mimic" if k.startswith("mimic") else k
@@ -502,10 +628,11 @@ def shares(rows) -> list:
     return out
 
 
-def report(rows, runs: int, history: str, json_out: str, out: str = "results.md", heldout: bool = False, failures: list | None = None) -> None:
+def report(rows, runs: int, history: str, json_out: str, out: str = "results.md", heldout: bool = False, failures: list | None = None, rounds: dict | None = None, with_system_cc: bool = False) -> None:
     """results.md, the table on the terminal, the history, and JSON if asked."""
     c = lambda t, k: f"{t[k]:.3f} s ({t[k] / t['c']:.2f}×)" if k in t and "c" in t else (f"{t[k]:.3f} s" if k in t else "—")
     cpu, load = machine()
+    setup_d = setup(runs, heldout, with_system_cc)
     lines = [
         "# Benchmark results",
         "",
@@ -526,6 +653,24 @@ def report(rows, runs: int, history: str, json_out: str, out: str = "results.md"
         if rs:
             gm = math.exp(sum(math.log(r) for r, _ in rs) / len(rs))
             lines += ["", f"Held-out set, Mimic on one core against C: geometric mean {gm:.2f}× over {len(rs)} programs; slowest {', '.join(f'{n} {r:.2f}×' for r, n in rs[:5])}."]
+        if rounds:
+            # the same measure from every round, not only the best: the
+            # ratio taken in each round (C and Mimic seconds apart), its
+            # median and a 95% confidence interval
+            per, g = stats(rounds, "mimic", "c")
+            if g:
+                lines += ["", f"Every round, not only the best: the geometric mean of each program's median ratio is {g[0]:.2f}× (95% confidence interval {g[1]:.2f}–{g[2]:.2f}×, bootstrap over the rounds)."]
+            sys_per, sys_g = stats(rounds, "mimic", "c-system") if with_system_cc else ({}, None)
+            base_per, base_g = stats(rounds, "c", "c-system") if with_system_cc else ({}, None)
+            if sys_g and base_g:
+                lines += ["", f"Against the system's C compiler ({setup_d.get('system_c', '')}): Mimic {sys_g[0]:.2f}× (95% CI {sys_g[1]:.2f}–{sys_g[2]:.2f}×); the baseline C against it {base_g[0]:.2f}× (95% CI {base_g[1]:.2f}–{base_g[2]:.2f}×; below 1 means the baseline C is the faster)."]
+            head = "| Program | Rounds | Best ratio | Median ratio | 95% CI |" + (" Against the system's C (median) |" if sys_per else "")
+            lines += ["", "### Each program, every round", "", head, "|---|---|---|---|---|" + ("---|" if sys_per else "")]
+            best = {n: t["mimic"] / t["c"] for n, t in rows if "mimic" in t and "c" in t}
+            for name, (n, med, lo, hi) in sorted(per.items()):
+                extra = f" {sys_per[name][1]:.2f}× |" if name in sys_per else (" — |" if sys_per else "")
+                b = f"{best[name]:.2f}×" if name in best else "—"
+                lines.append(f"| {name} | {n} | {b} | {med:.2f}× | {lo:.2f}–{hi:.2f}× |{extra}")
         if failures:
             lines += ["", f"Failed ({len(failures)}):", ""] + [f"* `{n}` ({lang}): {why}" for n, lang, why in failures]
     sh = [] if heldout else shares(rows)
@@ -543,10 +688,13 @@ def report(rows, runs: int, history: str, json_out: str, out: str = "results.md"
         ]
         for name, bound, d in sh:
             lines.append(f"| {name} | {bound} | {pct(d, 'c')} | {pct(d, 'rust')} | {pct(d, 'mimic')} | {pct(d, 'rayon')} | {pct(d, 'mimic-all')} |")
+    labels = {"date": "Date", "runner": "Machine", "cpu": "CPU", "cores": "Cores", "memory_gb": "Memory (GB)", "os": "Operating system", "commit": "Commit",
+              "mimic": "Mimic", "c": "C (the baseline)", "system_c": "The system's C", "rust": "Rust", "python": "Python (the runner)", "method": "Method"}
+    lines += ["", "## How this was measured", "", "| | |", "|---|---|"] + [f"| {labels[k]} | {str(v).replace('|', '/')} |" for k, v in setup_d.items()]
     (HERE / out).write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines[6:]))
     if json_out:
-        Path(json_out).write_text(json.dumps({"platform": platform_id(), "cpu": cpu, "cores": os.cpu_count(), "runs": runs, "results": {n: t for n, t in rows}, "machine": limits() if sh else None, "shares": {n: {"bound": b, **d} for n, b, d in sh}}, indent=1) + "\n", encoding="utf-8")
+        Path(json_out).write_text(json.dumps({"platform": platform_id(), "cpu": cpu, "cores": os.cpu_count(), "runs": runs, "setup": setup_d, "results": {n: t for n, t in rows}, "rounds": rounds or None, "machine": limits() if sh else None, "shares": {n: {"bound": b, **d} for n, b, d in sh}}, indent=1) + "\n", encoding="utf-8")
     if history:
         record(Path(history), cpu, runs, load, rows)
 
