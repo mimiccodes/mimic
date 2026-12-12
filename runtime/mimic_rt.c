@@ -1663,6 +1663,9 @@ static mim_val *alloc(int dtype, int rank, int64_t len) {
 void mim_release(mim_val *v);
 
 static void map_dealloc_meta(mim_val *m);
+static void map_forget_words(mim_val *m);               /* (mimic_std.c) */
+static mim_val *map_key_box(const mim_val *m, int64_t e); /* owned */
+static mim_val *map_val_box(const mim_val *m, int64_t e); /* owned */
 
 static void dealloc_in(heap_state *h, mim_val *v);
 
@@ -1778,7 +1781,12 @@ static void release_all(mim_val **items, int64_t n) {
     while (top > 0) {
         mim_val *v = st[--top];
         mim_val **hs = (mim_val **)v->data;
-        uint64_t raw = v->dtype == MIM_OBJ && v->desc ? v->desc->raw : 0;
+        uint64_t raw = 0;
+        if (v->dtype == MIM_OBJ) {
+            if (v->desc) raw = v->desc->raw;
+        } else if (__builtin_expect(v->dtype == MIM_MAP, 0)) {
+            map_forget_words(v); /* (keys or values kept as numbers: cleared, no handles) */
+        }
         for (int64_t i = 0; i < v->len; i++) {
             if (i < 64 && (raw >> i) & 1) continue; /* a number, not a handle */
             mim_val *c = hs[i];
@@ -2742,14 +2750,16 @@ static void fmt_val(sbuf *b, const mim_val *v, int quoted) {
     if (!v) { sb_str(b, "()"); return; }
     if (v->dtype == MIM_MAP) {
         int64_t n = ((const int64_t *)(const void *)v->desc)[0]; /* map_meta.count */
-        mim_val **h = (mim_val **)v->data;
         if (n == 0) { sb_str(b, "[:]"); return; }
         sb_str(b, "[");
         for (int64_t e = 0; e < n; e++) {
             if (e) sb_str(b, ", ");
-            fmt_val(b, h[2 * e], 1);
+            mim_val *k = map_key_box(v, e), *x = map_val_box(v, e);
+            fmt_val(b, k, 1);
             sb_str(b, ": ");
-            fmt_val(b, h[2 * e + 1], 1);
+            fmt_val(b, x, 1);
+            mim_release(k);
+            mim_release(x);
         }
         sb_str(b, "]");
         return;

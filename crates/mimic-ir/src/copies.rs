@@ -112,6 +112,7 @@ fn walk(p: &Program, fid: FnId, f: &Function, r: &Region, step: Option<&BTreeSet
         let lent = |v: Val| why(f, r, j, v, step);
         let at = |what: String| note(p, fid, i.span, what);
         match &i.op {
+            Op::Put { list, moved: false, .. } if matches!(i.ty, crate::Ty::Rec(_)) => out.push(at(format!("`{}` copies the map: {}", source(p, fid, i.span), lent(*list)))),
             Op::Put { list, moved: false, .. } => out.push(at(format!("`{}` copies the list: {}", source(p, fid, i.span), lent(*list)))),
             Op::Push { list, moved: false, .. } | Op::Concat { list, moved: false, .. } => out.push(at(format!("`{}` copies the list: {}", source(p, fid, i.span), lent(*list)))),
             Op::With { base, moved: false, .. } => out.push(at(format!("`{}` copies the record: {}", source(p, fid, i.span), lent(*base)))),
