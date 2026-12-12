@@ -2576,7 +2576,11 @@ impl<'ctx> Cg<'ctx, '_> {
     /// variable or a literal of its key type, and the branch reading
     /// `m[k]` while changing neither (no assignment or new binding of
     /// either, no lambda): the map, the key, the key's class, the value's
-    /// kind and the reads.
+    /// kind and the reads. (The branch reads through a pointer into the
+    /// map's entries taken at the condition: right only while nothing in it
+    /// can change, grow or free the map, which `block_keeps` rejecting
+    /// assignments, new bindings, lambdas and `match` ensures; widen it only
+    /// with that in mind.)
     fn has_then_reads<'e>(&self, cond: &'e Expr, then: &'e Block) -> Option<(&'e Expr, &'e Expr, char, u64, Vec<usize>)> {
         let ExprKind::Call { callee, args } = &cond.kind else { return None };
         let ExprKind::Path(path) = &callee.kind else { return None };
