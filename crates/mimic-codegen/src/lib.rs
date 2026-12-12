@@ -402,6 +402,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         pending_iota: None,
         hdr_pre: HashMap::new(),
         hdr_use: None,
+        iv32: false,
         rt_skip: false,
         narrow_bytes: false,
         pending_split: None,
@@ -959,6 +960,9 @@ struct Cg<'ctx, 'p> {
     hdr_pre: HashMap<PointerValue<'ctx>, (IntValue<'ctx>, IntValue<'ctx>)>,
     /// those of the list the next `index_fast` reads
     hdr_use: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
+    /// a kernel's copy counting its index in 32 bits is being made
+    /// (fuse.rs, `index32_pays`)
+    iv32: bool,
     /// the next lambda's loop has a few steps: no runtime ranges in it
     rt_skip: bool,
     /// a kernel writing bytes is being made: a map's function in it runs

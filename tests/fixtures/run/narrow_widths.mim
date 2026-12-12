@@ -1,0 +1,81 @@
+module main
+
+// maps writing bytes in 16- or 32-bit machine code (narrow.rs): the same
+// bytes as in 64 bits at the edges of 8 and 16 bits (255, 256, 32767,
+// 32768, 65535), with negative numbers read as signed and large ones as
+// unsigned, products past 16 and 32 bits kept for their low bits, shifts
+// of low bits (`(i × k >> 13) & 255`), divisions, comparisons, `∣ ⌊ ⌈`
+
+// over bytes: every step fits in 16 bits
+fn tone(img: [u8]) -> [u8] {
+    bytes::from(img ¨ (p => {
+        let lift = (p * 77 + 128) >> 8
+        let gamma = p * p div 255
+        let inv = 255 - p
+        let edge = if p > 127 { p - 128 } else { 127 - p }
+        (lift + gamma + inv * 3 div 4 + edge) % 256
+    }))
+}
+
+// over bytes: up to 65535 and past it (32 bits then)
+fn wide(img: [u8]) -> [u8] {
+    bytes::from(img ¨ (p => {
+        let top = p * 257
+        let past = p * 258 + 3
+        let neg = p - 255 - 32513
+        (top div 256 + past % 251 + (∣ neg) % 7 + (neg ⌈ ¯32768) div 256 + 128) % 256
+    }))
+}
+
+// over bytes: signed and unsigned comparisons, max and min
+fn compare(img: [u8]) -> [u8] {
+    bytes::from(img ¨ (p => {
+        let a = p - 128
+        let b = 127 - p
+        let c = if a < b { 1 } else { 0 }
+        let d = if p * 128 >= 16384 { 2 } else { 0 }
+        let e = (a ⌈ b) + 128
+        let f = (a ⌊ ¯100) + 228
+        (c + d + e + f) % 256
+    }))
+}
+
+// over a short ⍳ (16 bits) and a long one (32)
+fn short(n: i64) -> [u8] {
+    bytes::from(⍳ n ¨ (i => {
+        let x = i % 181
+        let y = i div 181
+        (x * y + (i * 31 >> 2) + (x - y) % 17 + 32767 - i) % 256
+    }))
+}
+
+fn hashed(n: i64, k: i64) -> [u8] {
+    bytes::from(⍳ n ¨ (i => ((i * 2654435761 + k) >> 13) & 255))
+}
+
+fn low(n: i64) -> [u8] {
+    bytes::from(⍳ n ¨ (i => ((i * 40503 >> 3) ^ (i << 5) | (¬ i)) % 128 + ((i * 7) & 64)))
+}
+
+fn weigh(bs: [u8]) -> str {
+    let check = ⍳ (≢ bs) ¨ (i => bs[i] * (i % 7 + 1)) ▷ +/
+    "{≢ bs} {bs ▷ +/} {check} {bs ↑ 6}"
+}
+
+fn main() {
+    let img = bytes::from(⍳ 100000 ¨ (i => (i * 37 + i div 256) % 256))
+    let all = bytes::from(⍳ 256 ¨ (v => v))
+    print(weigh(tone(img)))
+    print(weigh(tone(all)))
+    print(weigh(wide(img)))
+    print(weigh(wide(all)))
+    print(weigh(compare(img)))
+    print(weigh(compare(all)))
+    print(weigh(short(32768)))
+    print(weigh(short(30000)))
+    print(weigh(short(100000)))
+    print(weigh(hashed(100000, 12345)))
+    print(weigh(hashed(100000, ¯987654321)))
+    print(weigh(low(32767)))
+    print(weigh(low(100000)))
+}
