@@ -72,8 +72,8 @@ pub(crate) enum Node {
     /// `simd`: its vector version (simd.rs), when there is one.
     /// `split`: a version of `f` taking the row and column (`p div w`,
     /// `p % w`, `w` > 0 in the slot) as two more arguments (pending_split)
-    /// `narrow`: a version of `f` in 32-bit machine code with the same
-    /// result (narrow.rs), for a kernel writing bytes
+    /// `narrow`: a version of `f` in 16- or 32-bit machine code with the
+    /// same result (narrow.rs), for a kernel writing bytes
     /// `total`: a truth value of a byte that cannot stop the program for
     /// any byte (it has a GPU version with nothing to guard), so it may be
     /// worked out for all 256 bytes ahead (`count` over bytes)
@@ -586,14 +586,18 @@ impl<'ctx> Cg<'ctx, '_> {
                         if simd.is_some() {
                             self.note(args[1].span, "simd", format!("SIMD across elements: the function runs on {} elements at once (vector instructions)", crate::simd::lanes()));
                         }
-                        // in 32-bit machine code, over `⍳ n` with n's range known
-                        let narrow = match &args[0].kind {
-                            ExprKind::Prim { prim: Prim::Iota, args: ia } if !heavy && self.opt_level >= 2 => match self.range_of(&ia[0]) {
-                                Some((_, hi)) if hi >= 1 && hi <= i32::MAX as i64 => self.narrow_lambda(&args[1], &caps, (0, hi - 1), f).map(|g| g.get_name().to_str().unwrap().to_string()),
+                        // in 16- or 32-bit machine code, over `⍳ n` with n's
+                        // range known, or over bytes
+                        let narrow_param = match &args[0].kind {
+                            _ if heavy || self.opt_level < 2 => None,
+                            ExprKind::Prim { prim: Prim::Iota, args: ia } => match self.range_of(&ia[0]) {
+                                Some((_, hi)) if hi >= 1 && hi <= i32::MAX as i64 => Some((0, hi - 1)),
                                 _ => None,
                             },
+                            _ if matches!(*arg, Node::Leaf(_, El::U8)) => Some((0, 255)),
                             _ => None,
                         };
+                        let narrow = narrow_param.and_then(|r| self.narrow_lambda(&args[1], &caps, r, f)).map(|g| g.get_name().to_str().unwrap().to_string());
                         // its result's range: a byte map's check left out
                         let param = match &args[0].kind {
                             ExprKind::Prim { prim: Prim::Iota, args: ia } => self.range_of(&ia[0]).filter(|r| r.1 >= 1).map(|(_, hi)| (0, hi - 1)),
@@ -1199,14 +1203,97 @@ impl<'ctx> Cg<'ctx, '_> {
     /// Generate `void kernel(ptr ctx, i64 lo, i64 hi)`.
     fn emit_kernel(&mut self, root: &Node, plan: &Plan<'ctx>, mode: Mode) -> R<FunctionValue<'ctx>> {
         // a kernel writing bytes: a map's function as its narrow version,
-        // which LLVM runs in vectors of 32-bit lanes (narrow.rs)
+        // which LLVM runs in vectors of 16- or 32-bit lanes (narrow.rs)
         let saved = std::mem::replace(&mut self.narrow_bytes, matches!(mode, Mode::Map(El::U8)));
         // (and one whose function's result is proven a byte: stored as it is)
         let known = std::mem::replace(&mut self.bytes_known, matches!(mode, Mode::Map(El::U8)) && matches!(root, Node::Apply { bytes: true, .. }));
         let k = self.emit_kernel_(root, plan, mode);
+        // its index in 32 bits where its end allows (a second copy, chosen
+        // when the kernel starts)
+        let k = match k {
+            Ok(k64) if self.index32_pays(root, plan, mode) => {
+                self.iv32 = true;
+                let k32 = self.emit_kernel_(root, plan, mode);
+                self.iv32 = false;
+                k32.and_then(|k32| self.kernel_pick(k32, k64))
+            }
+            k => k,
+        };
         self.narrow_bytes = saved;
         self.bytes_known = known;
         k
+    }
+
+    /// Whether a kernel whose length is not known when compiling gains a
+    /// copy counting in 32 bits: its function divides by a constant (`i %
+    /// 251`, `i div w()`), which vector units do on 32-bit lanes (a high
+    /// multiply), and on 64-bit ones not at all. A known length already counts so (below);
+    /// a map with a vector version has its own loop.
+    fn index32_pays(&self, root: &Node, plan: &Plan<'ctx>, mode: Mode) -> bool {
+        if self.opt_level < 2 || self.iv32 || plan.lens.iter().any(|l| l.get_zero_extended_constant().is_some()) || split_of(root).is_some() {
+            return false;
+        }
+        let Node::Apply { f, simd, heavy, .. } = root else { return false };
+        if *heavy || matches!(mode, Mode::Scan(..)) || (matches!(mode, Mode::Map(_)) && simd.is_some()) {
+            return false;
+        }
+        let Some(fv) = self.module.get_function(f) else { return false };
+        // (a function calling others, which loop or may: no vector loop
+        // either way, and the copy only grew `hashmap`'s probes, +23%)
+        let calls = fv.get_basic_blocks().iter().any(|b| {
+            let mut i = b.get_first_instruction();
+            while let Some(x) = i {
+                // (intrinsics, and the failures that end the program, aside)
+                let callee = x.get_operand(x.get_num_operands() - 1).and_then(|o| o.value()).filter(|v| v.is_pointer_value()).map(|v| v.into_pointer_value().get_name().to_bytes().to_vec());
+                let quiet = callee.as_deref().is_some_and(|n| n.starts_with(b"llvm.") || n.ends_with(b"_fail") || n == b"mim_panic");
+                if x.get_opcode() == inkwell::values::InstructionOpcode::Call && !quiet {
+                    return true;
+                }
+                i = x.get_next_instruction();
+            }
+            false
+        });
+        !calls && fv.get_basic_blocks().iter().any(|b| {
+            let mut i = b.get_first_instruction();
+            while let Some(x) = i {
+                // (by a number written in the program, not a power of two:
+                // a multiply by its inverse; a runtime divisor stays a
+                // division in either width, and a power of two a shift)
+                let divides = { use inkwell::values::InstructionOpcode as O; matches!(x.get_opcode(), O::SRem | O::URem | O::SDiv | O::UDiv) };
+                let k = x.get_operand(1).and_then(|o| o.value()).filter(|v| v.is_int_value()).and_then(|v| v.into_int_value().get_sign_extended_constant());
+                if divides && k.is_some_and(|k| k.unsigned_abs() > 1 && !k.unsigned_abs().is_power_of_two()) {
+                    return true;
+                }
+                i = x.get_next_instruction();
+            }
+            false
+        })
+    }
+
+    /// A kernel running `k32` (its index counted in 32 bits) when its chunk
+    /// ends at or below 2^32 - 1, else `k64`: both put in it.
+    fn kernel_pick(&mut self, k32: FunctionValue<'ctx>, k64: FunctionValue<'ctx>) -> R<FunctionValue<'ctx>> {
+        self.lambdas += 1;
+        let f = self.module.add_function(&self.kernel_name(), k64.get_type(), Some(Linkage::Internal));
+        self.kernels.push(f.get_name().to_string_lossy().into_owned());
+        let inline = self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0);
+        for k in [k32, k64] {
+            k.add_attribute(inkwell::attributes::AttributeLoc::Function, inline);
+        }
+        self.in_new_fn(f, |cg| {
+            let args: Vec<BasicMetadataValueEnum<'ctx>> = f.get_param_iter().map(|p| p.into()).collect();
+            let hi = f.get_nth_param(2).unwrap().into_int_value();
+            let small = cg.b.build_int_compare(IntPredicate::ULE, hi, cg.ctx.i64_type().const_int(u32::MAX as u64, false), "").s()?;
+            let (a, b) = (cg.ctx.append_basic_block(f, "i32"), cg.ctx.append_basic_block(f, "i64"));
+            cg.b.build_conditional_branch(small, a, b).s()?;
+            for (bb, k) in [(a, k32), (b, k64)] {
+                cg.b.position_at_end(bb);
+                cg.b.build_call(k, &args, "").s()?;
+                cg.b.build_return(None).s()?;
+            }
+            Ok(())
+        })?;
+        Ok(f)
     }
 
     fn emit_kernel_(&mut self, root: &Node, plan: &Plan<'ctx>, mode: Mode) -> R<FunctionValue<'ctx>> {
@@ -1236,7 +1323,8 @@ impl<'ctx> Cg<'ctx, '_> {
         let root = root.clone();
         let live = plan.live.clone();
         // the length, when the program says it (⍳ 100000000): a known bound
-        let known_len = plan.lens.iter().find_map(|l| l.get_zero_extended_constant());
+        // (or, in the copy `index32_pays` asks for, one that fits in 32 bits)
+        let known_len = if self.iv32 { Some(u32::MAX as u64) } else { plan.lens.iter().find_map(|l| l.get_zero_extended_constant()) };
         self.in_new_fn(f, |cg| {
             let ctxp = f.get_nth_param(0).unwrap().into_pointer_value();
             let lo = f.get_nth_param(1).unwrap().into_int_value();
@@ -1598,6 +1686,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// The list of the elements `root` computes (of a length the program
     /// states: on the stack, in registers).
     fn map_root(&mut self, root: Node, plan: Plan<'ctx>, el: El, fixed: Option<u32>, over: Option<PointerValue<'ctx>>) -> R<V<'ctx>> {
+        let stack = self.stack_out.take();
         let n = self.plan_len(&plan)?;
         // elements that may each be much work: timed, then shared out
         if heavy(&root) {
@@ -1613,7 +1702,10 @@ impl<'ctx> Cg<'ctx, '_> {
                     V::A(a, el)
                 }
                 None => {
-                    let out = self.out_vec(el, n, over)?;
+                    let out = match stack {
+                        Some((buf, cap)) => self.stack_vec(buf, cap, el, n)?,
+                        None => self.out_vec(el, n, over)?,
+                    };
                     let data = self.data_of(out)?;
                     self.gpu_or(&root, &plan, el, n, data, |cg| {
                         let ctx = cg.pack_ctx(&plan, &[data, cg.ctx.i64_type().const_zero().into()])?;
@@ -1636,7 +1728,10 @@ impl<'ctx> Cg<'ctx, '_> {
             let a = self.b.build_load(at, buf, "").s()?.into_array_value();
             return Ok(V::A(a, el));
         }
-        let out = self.out_vec(el, n, over)?;
+        let out = match stack {
+            Some((buf, cap)) => self.stack_vec(buf, cap, el, n)?,
+            None => self.out_vec(el, n, over)?,
+        };
         let data = self.data_of(out)?;
         let mode = Mode::Map(el);
         self.small_or_kernel(&root, &plan, n, mode, data, |cg| {
@@ -1649,6 +1744,94 @@ impl<'ctx> Cg<'ctx, '_> {
         })?;
         self.release_plan(&plan)?;
         Ok(out)
+    }
+
+    /// A list of `n` elements of `el` in the stack block `buf` (room for
+    /// `cap`, see Cg::stack_block) when it fits, else on the heap: laid out
+    /// as a list on the heap, its count immortal (never counted, never
+    /// freed), so whatever holds it treats it as any list. A length known
+    /// here decides now; else `_mimic_stack_vec` decides, a call whose
+    /// result LLVM knows aliases nothing, as a new list's does (chosen
+    /// inline, the pointer was a phi of two: a loop reading such a list
+    /// next to one it writes, huffman's encoder, was 13% slower).
+    pub(crate) fn stack_vec(&mut self, buf: PointerValue<'ctx>, cap: u64, el: El, n: IntValue<'ctx>) -> R<V<'ctx>> {
+        let dt = dtype_of(el);
+        match n.get_zero_extended_constant() {
+            Some(k) if k <= cap => {
+                self.stack_header(&self.b, buf, dt, n)?;
+                Ok(V::P(buf, true))
+            }
+            Some(_) => self.alloc_vec(dt, n),
+            None => {
+                let h = self.heap()?;
+                let f = self.stack_vec_fn(h.is_some());
+                let i64t = self.ctx.i64_type();
+                let mut args: Vec<inkwell::values::BasicMetadataValueEnum> = vec![buf.into(), i64t.const_int(cap, false).into(), self.i32c(dt), n.into()];
+                if let Some(h) = h {
+                    args.push(h.into());
+                }
+                let r = self.b.build_call(f, &args, "list").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                Ok(V::P(r, true))
+            }
+        }
+    }
+
+    /// The header of a list of `n` elements of kind `dt` written at `buf`,
+    /// its count immortal.
+    fn stack_header(&self, b: &inkwell::builder::Builder<'ctx>, buf: PointerValue<'ctx>, dt: i32, n: IntValue<'ctx>) -> R<()> {
+        let (i64t, i32t, vt) = (self.ctx.i64_type(), self.ctx.i32_type(), self.val_ty());
+        b.build_store(b.build_struct_gep(vt, buf, 0, "").s()?, i64t.const_int(1 << 62, false)).s()?; // MIM_IMMORTAL
+        b.build_store(b.build_struct_gep(vt, buf, 1, "").s()?, i32t.const_int(dt as u64, false)).s()?;
+        b.build_store(b.build_struct_gep(vt, buf, 2, "").s()?, i32t.const_int(1, false)).s()?;
+        b.build_store(b.build_struct_gep(vt, buf, 3, "").s()?, n).s()?;
+        b.build_store(b.build_struct_gep(vt, buf, 4, "").s()?, self.ptr.const_null()).s()?;
+        Ok(())
+    }
+
+    /// `_mimic_stack_vec(buf, cap, dt, n[, heap])`: the list in `buf` when
+    /// `n <= cap`, else a new one on the heap. Not inlined, its result
+    /// marked as aliasing nothing.
+    fn stack_vec_fn(&self, with_heap: bool) -> inkwell::values::FunctionValue<'ctx> {
+        let name = if with_heap { "_mimic_stack_vec_h" } else { "_mimic_stack_vec" };
+        if let Some(f) = self.module.get_function(name) {
+            return f;
+        }
+        let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let mut params: Vec<inkwell::types::BasicMetadataTypeEnum> = vec![self.ptr.into(), i64t.into(), i32t.into(), i64t.into()];
+        if with_heap {
+            params.push(self.ptr.into());
+        }
+        let f = self.module.add_function(name, self.ptr.fn_type(&params, false), Some(inkwell::module::Linkage::Internal));
+        let kind = |n: &str| inkwell::attributes::Attribute::get_named_enum_kind_id(n);
+        f.add_attribute(inkwell::attributes::AttributeLoc::Return, self.ctx.create_enum_attribute(kind("noalias"), 0));
+        f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(kind("noinline"), 0));
+        let build = || -> R<()> {
+            let b = self.ctx.create_builder();
+            let (entry, on, off) = (self.ctx.append_basic_block(f, "entry"), self.ctx.append_basic_block(f, "on_stack"), self.ctx.append_basic_block(f, "on_heap"));
+            let p = |k: u32| f.get_nth_param(k).unwrap();
+            let (buf, cap, dt, n) = (p(0).into_pointer_value(), p(1).into_int_value(), p(2).into_int_value(), p(3).into_int_value());
+            b.position_at_end(entry);
+            let fits = b.build_int_compare(IntPredicate::ULE, n, cap, "fits").s()?;
+            b.build_conditional_branch(fits, on, off).s()?;
+            b.position_at_end(on);
+            let (i64t, i32t, vt) = (self.ctx.i64_type(), self.ctx.i32_type(), self.val_ty());
+            b.build_store(b.build_struct_gep(vt, buf, 0, "").s()?, i64t.const_int(1 << 62, false)).s()?; // MIM_IMMORTAL
+            b.build_store(b.build_struct_gep(vt, buf, 1, "").s()?, dt).s()?;
+            b.build_store(b.build_struct_gep(vt, buf, 2, "").s()?, i32t.const_int(1, false)).s()?;
+            b.build_store(b.build_struct_gep(vt, buf, 3, "").s()?, n).s()?;
+            b.build_store(b.build_struct_gep(vt, buf, 4, "").s()?, self.ptr.const_null()).s()?;
+            b.build_return(Some(&buf)).s()?;
+            b.position_at_end(off);
+            let r = if with_heap {
+                b.build_call(self.alloc_vec_fn(), &[p(4).into(), dt.into(), n.into()], "").s()?
+            } else {
+                b.build_call(self.rt("mim_alloc_vec"), &[dt.into(), n.into()], "").s()?
+            };
+            b.build_return(Some(&r.try_as_basic_value().basic().unwrap())).s()?;
+            Ok(())
+        };
+        build().expect("building _mimic_stack_vec");
+        f
     }
 
     /// The list an elementwise map writes: `over` itself when it is held
@@ -1716,7 +1899,7 @@ impl<'ctx> Cg<'ctx, '_> {
             T::Un(op, a) => Node::Un(*op, Box::new(self.ir_node(a, val, plan)?)),
             // the engine's own computation of the syntax, its variables
             // the IR's values (lent, in slots of their own)
-            T::Ast { expr, uses, lazies } => {
+            T::Ast { expr, uses, lazies, ctx } => {
                 let mut locals = Vec::new();
                 for (name, v, t) in uses {
                     let ct = super::ir::checker_ty(*t);
@@ -1731,8 +1914,22 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.scopes.push(locals);
                 let mark = self.lazies.len();
                 self.lazies.extend(lazies.iter().cloned());
+                // (in a body inlined in the IR: with that function's types)
+                let saved = match *ctx {
+                    0 => None,
+                    k => {
+                        let (fid, spec) = self.ir_inlined.get(k as usize - 1).cloned().ok_or("internal compiler error: an IR map in a body not inlined")?;
+                        let s = (self.cur_spec.replace(spec), self.cur_mod, self.cur_fid);
+                        self.cur_mod = self.p.fns[fid].module;
+                        self.cur_fid = Some(fid);
+                        Some(s)
+                    }
+                };
                 // SAFETY: the syntax tree outlives the compile
                 let node = self.build(unsafe { &**expr }, plan);
+                if let Some((spec, m, f)) = saved {
+                    (self.cur_spec, self.cur_mod, self.cur_fid) = (spec, m, f);
+                }
                 self.lazies.truncate(mark);
                 self.scopes.pop();
                 node?
@@ -1743,7 +1940,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// The IR's map: the list of the elements `t` computes, in one loop.
     pub(crate) fn map_tree(&mut self, t: &mimic_ir::Tree, val: &dyn Fn(mimic_ir::Val) -> R<V<'ctx>>, el: El, span: mimic_syntax::Span, over: Option<PointerValue<'ctx>>) -> R<V<'ctx>> {
         // `⍳ k ¨ (b => +/ (xs == b))`: counted in one pass (count_each)
-        if let mimic_ir::Tree::Ast { expr, uses, lazies } = t
+        if let mimic_ir::Tree::Ast { expr, uses, lazies, ctx: 0 } = t
             && lazies.is_empty()
             && el == El::I64
             && over.is_none()
@@ -1766,9 +1963,15 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         self.fused_at.set(Some(span));
         self.note(span, "fused", "the whole chain of array operations is one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
+        // (a stack block for this map's list: taken here, so nothing the
+        // tree's own computation makes can land in it)
+        let stack = self.stack_out.take();
         let mut plan = Plan::default();
         let root = self.ir_node(t, val, &mut plan)?;
-        self.map_root(root, plan, el, None, over)
+        self.stack_out = stack;
+        let r = self.map_root(root, plan, el, None, over);
+        self.stack_out = None;
+        r
     }
 
     /// A fusible list of a length the program states (`⍳ 9 ¨ f`): its

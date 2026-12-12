@@ -1,0 +1,49 @@
+module main
+
+// a function that calls itself (or another that calls it back) keeps its
+// lists on the heap: on the stack, every frame would hold them, and a deep
+// recursion inside a parallel `¨` (each worker's stack is 32 MB) ran out
+
+// a length known only when running, 20,000 deep
+fn deep(d: i64, n: i64) -> i64 {
+    let xs = ⍳ n ¨ (i => (i * d + 7) % 97)
+    if d == 0 { xs ▷ +/ } else {
+        let r = deep(d - 1, n)
+        (r + xs[d % n] + (xs ▷ +/)) % 1000003
+    }
+}
+
+// a known length, 64 KB a frame, 700 deep
+fn wide(d: i64) -> i64 {
+    let xs = ⍳ 8000 ¨ (i => (i + d) % 89)
+    if d == 0 { xs[7999] } else { (wide(d - 1) + xs[d % 8000] + (xs ▷ +/)) % 1000003 }
+}
+
+// two functions calling each other, 3,000 deep, eight lists a frame
+fn ping(d: i64, n: i64) -> i64 {
+    let a = ⍳ n ¨ (i => i + d)
+    let b = ⍳ n ¨ (i => i * 2 + d)
+    let c = ⍳ n ¨ (i => i * 3 + d)
+    let e = ⍳ n ¨ (i => i * 5 + d)
+    let s = (a ▷ +/) + (b ▷ +/) + (c ▷ +/) + (e ▷ +/)
+    if d == 0 { s } else { (s + pong(d - 1, n)) % 1000003 }
+}
+
+fn pong(d: i64, n: i64) -> i64 {
+    let a = ⍳ n ¨ (i => i - d)
+    let b = ⍳ n ¨ (i => i * 7 - d)
+    let c = ⍳ n ¨ (i => i * 11 - d)
+    let e = ⍳ n ¨ (i => i * 13 - d)
+    let s = (a ▷ +/) + (b ▷ +/) + (c ▷ +/) + (e ▷ +/)
+    if d == 0 { s } else { (s + ping(d - 1, n)) % 1000003 }
+}
+
+fn main() {
+    let n = parse_int("200") else { 0 }
+    let one = parse_int("1") else { 0 }
+    let d = parse_int("20000") else { 0 }
+    print(⍳ 4 ¨ (k => deep(d + k, n)))
+    print(⍳ 4 ¨ (k => deep(d + k, one)))
+    print(⍳ 4 ¨ (k => wide(700 + k)))
+    print(⍳ 4 ¨ (k => ping(3000 + k, 3)))
+}

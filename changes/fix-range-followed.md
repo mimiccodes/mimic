@@ -1,0 +1,2 @@
+Fixed
+- Range analysis inside a function it follows into (`at(img, x, y)`) no longer relies on that function's expressions having no types: it marks the function as followed, reads no list's numbers by a caller's variable of the same name (a `[u8]` parameter included), and follows no call with arguments there. A `mut` capture gives a map's function no range. No program's result changed: these held by accident before.
