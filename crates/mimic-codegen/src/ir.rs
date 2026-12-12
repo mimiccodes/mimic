@@ -13,6 +13,9 @@ use inkwell::values::{BasicValueEnum, IntValue, PointerValue};
 use mimic_check::types::{El, Ty};
 use mimic_ir::{Function, Op, Region};
 
+/// A list of i64 kept in registers: its data's pointer, length and room.
+type RegList<'ctx> = (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>);
+
 /// Whether `MIMIC_IR` asks for the IR (read once).
 pub(crate) fn wanted() -> (bool, bool) {
     static MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
@@ -664,6 +667,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.ir_index = *index;
                     self.loop_ranges(i.ty, *init, *var, *count, *index, done.as_ref(), step);
                     let ex = extra.iter().map(|x| get(vals, *x)).collect::<R<Vec<_>>>()?;
+                    let init_v = *init;
                     let (init, count) = (get(vals, *init)?, count.map(|c| get(vals, c)).transpose()?);
                     // a state on the heap: the loop holds a reference of its
                     // own (the first state handed over, or retained)
@@ -682,7 +686,14 @@ impl<'ctx> Cg<'ctx, '_> {
                     } else if !extra.is_empty() {
                         return Err("internal compiler error: a loop carrying numbers not kept in registers".into());
                     } else if self.in_place_ok() && mimic_ir::reg_loops().0 && mimic_ir::list_in_registers(*var, i.ty, done.as_ref(), step) {
-                        self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals)?
+                        // (inside a loop keeping the list in registers
+                        // itself: handed those, giving them back)
+                        let from = self.reg_lists.get(&init_v.0).copied().filter(|_| *moved);
+                        let (v, regs) = self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals, from)?;
+                        if from.is_some() {
+                            self.reg_lists.insert(i.dst.0, regs);
+                        }
+                        v
                     } else {
                         self.ir_loop(f, ty, matches!(i.ty, mimic_ir::Ty::Parts(_)), init, *var, count, done.as_ref(), step, vals)?
                     };
@@ -1171,6 +1182,12 @@ impl<'ctx> Cg<'ctx, '_> {
                         }
                         V::P(r, true)
                     }
+                }
+                // a check that stops the program (`⍳` of a negative count)
+                Op::Check(c, msg) => {
+                    let c = self.truth(get(vals, *c)?)?;
+                    self.panic_if(c, msg)?;
+                    self.null()
                 }
                 // an owned list's last use is past: released now
                 // a list read off a record kept in registers: the record keeps it
@@ -2156,11 +2173,17 @@ impl<'ctx> Cg<'ctx, '_> {
     /// step reads no header and checks no count; the length written back
     /// into the header when the loop ends.
     #[allow(clippy::too_many_arguments)]
-    fn ir_loop_regs(&mut self, f: &Function, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+    fn ir_loop_regs(&mut self, f: &Function, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>, from: Option<RegList<'ctx>>) -> R<(V<'ctx>, RegList<'ctx>)> {
         let i64t = self.ctx.i64_type();
-        let V::P(x0, _) = self.boxed(init)? else { return Err("internal compiler error: a list loop's state not on the heap".into()) };
-        let x0 = self.rt_list_fn("mim_own_i64", &[x0.into()])?;
-        let (len0, room0) = self.reg_header(x0)?;
+        let (x0, len0, room0) = match from {
+            Some(t) => t,
+            None => {
+                let V::P(x0, _) = self.boxed(init)? else { return Err("internal compiler error: a list loop's state not on the heap".into()) };
+                let x0 = self.rt_list_fn("mim_own_i64", &[x0.into()])?;
+                let (len0, room0) = self.reg_header(x0)?;
+                (x0, len0, room0)
+            }
+        };
         let count_flag = self.count_loop()?;
         let n = match count {
             Some(c) => {
@@ -2229,9 +2252,13 @@ impl<'ctx> Cg<'ctx, '_> {
             out.move_after(last).map_err(|_| "internal compiler error: loop exit")?;
         }
         self.b.position_at_end(out);
-        self.reg_sync(p, len)?;
+        // (registers handed in go back to the loop that keeps them; else
+        // the length is written back)
+        if from.is_none() {
+            self.reg_sync(p, len)?;
+        }
         self.reg_lists.retain(|k, _| before.contains(k));
-        Ok(V::P(p, true))
+        Ok((V::P(p, true), (p, len, rp.as_basic_value().into_int_value())))
     }
 
     /// The fields of record `tid` when each can be a loop variable of its
