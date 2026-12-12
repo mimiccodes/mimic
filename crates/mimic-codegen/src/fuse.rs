@@ -1650,31 +1650,89 @@ impl<'ctx> Cg<'ctx, '_> {
     /// A list of `n` elements of `el` in the stack block `buf` (room for
     /// `cap`, see Cg::stack_block) when it fits, else on the heap: laid out
     /// as a list on the heap, its count immortal (never counted, never
-    /// freed), so whatever holds it treats it as any list.
+    /// freed), so whatever holds it treats it as any list. A length known
+    /// here decides now; else `_mimic_stack_vec` decides, a call whose
+    /// result LLVM knows aliases nothing, as a new list's does (chosen
+    /// inline, the pointer was a phi of two: a loop reading such a list
+    /// next to one it writes, huffman's encoder, was 13% slower).
     pub(crate) fn stack_vec(&mut self, buf: PointerValue<'ctx>, cap: u64, el: El, n: IntValue<'ctx>) -> R<V<'ctx>> {
+        let dt = dtype_of(el);
+        match n.get_zero_extended_constant() {
+            Some(k) if k <= cap => {
+                self.stack_header(&self.b, buf, dt, n)?;
+                Ok(V::P(buf, true))
+            }
+            Some(_) => self.alloc_vec(dt, n),
+            None => {
+                let h = self.heap()?;
+                let f = self.stack_vec_fn(h.is_some());
+                let i64t = self.ctx.i64_type();
+                let mut args: Vec<inkwell::values::BasicMetadataValueEnum> = vec![buf.into(), i64t.const_int(cap, false).into(), self.i32c(dt), n.into()];
+                if let Some(h) = h {
+                    args.push(h.into());
+                }
+                let r = self.b.build_call(f, &args, "list").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                Ok(V::P(r, true))
+            }
+        }
+    }
+
+    /// The header of a list of `n` elements of kind `dt` written at `buf`,
+    /// its count immortal.
+    fn stack_header(&self, b: &inkwell::builder::Builder<'ctx>, buf: PointerValue<'ctx>, dt: i32, n: IntValue<'ctx>) -> R<()> {
+        let (i64t, i32t, vt) = (self.ctx.i64_type(), self.ctx.i32_type(), self.val_ty());
+        b.build_store(b.build_struct_gep(vt, buf, 0, "").s()?, i64t.const_int(1 << 62, false)).s()?; // MIM_IMMORTAL
+        b.build_store(b.build_struct_gep(vt, buf, 1, "").s()?, i32t.const_int(dt as u64, false)).s()?;
+        b.build_store(b.build_struct_gep(vt, buf, 2, "").s()?, i32t.const_int(1, false)).s()?;
+        b.build_store(b.build_struct_gep(vt, buf, 3, "").s()?, n).s()?;
+        b.build_store(b.build_struct_gep(vt, buf, 4, "").s()?, self.ptr.const_null()).s()?;
+        Ok(())
+    }
+
+    /// `_mimic_stack_vec(buf, cap, dt, n[, heap])`: the list in `buf` when
+    /// `n <= cap`, else a new one on the heap. Not inlined, its result
+    /// marked as aliasing nothing.
+    fn stack_vec_fn(&self, with_heap: bool) -> inkwell::values::FunctionValue<'ctx> {
+        let name = if with_heap { "_mimic_stack_vec_h" } else { "_mimic_stack_vec" };
+        if let Some(f) = self.module.get_function(name) {
+            return f;
+        }
         let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
-        let f = self.cur_fn.ok_or("internal compiler error: a map outside a function")?;
-        let (on, off, done) = (self.ctx.append_basic_block(f, "on_stack"), self.ctx.append_basic_block(f, "on_heap"), self.ctx.append_basic_block(f, "list_made"));
-        let fits = self.b.build_int_compare(IntPredicate::ULE, n, i64t.const_int(cap, false), "fits").s()?;
-        self.b.build_conditional_branch(fits, on, off).s()?;
-        self.b.position_at_end(on);
-        let vt = self.val_ty();
-        self.b.build_store(self.b.build_struct_gep(vt, buf, 0, "").s()?, i64t.const_int(1 << 62, false)).s()?; // MIM_IMMORTAL
-        self.b.build_store(self.b.build_struct_gep(vt, buf, 1, "").s()?, i32t.const_int(dtype_of(el) as u64, false)).s()?;
-        self.b.build_store(self.b.build_struct_gep(vt, buf, 2, "").s()?, i32t.const_int(1, false)).s()?;
-        self.b.build_store(self.b.build_struct_gep(vt, buf, 3, "").s()?, n).s()?;
-        self.b.build_store(self.b.build_struct_gep(vt, buf, 4, "").s()?, self.ptr.const_null()).s()?;
-        let on_end = self.b.get_insert_block().unwrap();
-        self.b.build_unconditional_branch(done).s()?;
-        self.b.position_at_end(off);
-        let q = self.alloc_vec(dtype_of(el), n)?;
-        let qp = self.basic(q).into_pointer_value();
-        let off_end = self.b.get_insert_block().unwrap();
-        self.b.build_unconditional_branch(done).s()?;
-        self.b.position_at_end(done);
-        let phi = self.b.build_phi(self.ptr, "list").s()?;
-        phi.add_incoming(&[(&buf, on_end), (&qp, off_end)]);
-        Ok(V::P(phi.as_basic_value().into_pointer_value(), true))
+        let mut params: Vec<inkwell::types::BasicMetadataTypeEnum> = vec![self.ptr.into(), i64t.into(), i32t.into(), i64t.into()];
+        if with_heap {
+            params.push(self.ptr.into());
+        }
+        let f = self.module.add_function(name, self.ptr.fn_type(&params, false), Some(inkwell::module::Linkage::Internal));
+        let kind = |n: &str| inkwell::attributes::Attribute::get_named_enum_kind_id(n);
+        f.add_attribute(inkwell::attributes::AttributeLoc::Return, self.ctx.create_enum_attribute(kind("noalias"), 0));
+        f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(kind("noinline"), 0));
+        let build = || -> R<()> {
+            let b = self.ctx.create_builder();
+            let (entry, on, off) = (self.ctx.append_basic_block(f, "entry"), self.ctx.append_basic_block(f, "on_stack"), self.ctx.append_basic_block(f, "on_heap"));
+            let p = |k: u32| f.get_nth_param(k).unwrap();
+            let (buf, cap, dt, n) = (p(0).into_pointer_value(), p(1).into_int_value(), p(2).into_int_value(), p(3).into_int_value());
+            b.position_at_end(entry);
+            let fits = b.build_int_compare(IntPredicate::ULE, n, cap, "fits").s()?;
+            b.build_conditional_branch(fits, on, off).s()?;
+            b.position_at_end(on);
+            let (i64t, i32t, vt) = (self.ctx.i64_type(), self.ctx.i32_type(), self.val_ty());
+            b.build_store(b.build_struct_gep(vt, buf, 0, "").s()?, i64t.const_int(1 << 62, false)).s()?; // MIM_IMMORTAL
+            b.build_store(b.build_struct_gep(vt, buf, 1, "").s()?, dt).s()?;
+            b.build_store(b.build_struct_gep(vt, buf, 2, "").s()?, i32t.const_int(1, false)).s()?;
+            b.build_store(b.build_struct_gep(vt, buf, 3, "").s()?, n).s()?;
+            b.build_store(b.build_struct_gep(vt, buf, 4, "").s()?, self.ptr.const_null()).s()?;
+            b.build_return(Some(&buf)).s()?;
+            b.position_at_end(off);
+            let r = if with_heap {
+                b.build_call(self.alloc_vec_fn(), &[p(4).into(), dt.into(), n.into()], "").s()?
+            } else {
+                b.build_call(self.rt("mim_alloc_vec"), &[dt.into(), n.into()], "").s()?
+            };
+            b.build_return(Some(&r.try_as_basic_value().basic().unwrap())).s()?;
+            Ok(())
+        };
+        build().expect("building _mimic_stack_vec");
+        f
     }
 
     /// The list an elementwise map writes: `over` itself when it is held
