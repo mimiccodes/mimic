@@ -1735,7 +1735,7 @@ static mim_val *map_alloc_k(int64_t cap, int64_t kinds) {
     int64_t ns = 8;
     while (ns < 2 * cap) ns *= 2;
     mim_val *m = alloc(MIM_MAP, 0, 2 * cap);
-    memset(m->data, 0, sizeof(mim_val *) * (size_t)(2 * cap));
+    memset(m->data, 0, sizeof(uint64_t) * (size_t)(2 * cap));
     map_meta *meta = (map_meta *)calloc(1, sizeof(map_meta) + 2 * sizeof(int64_t) * (size_t)ns);
     if (!meta) mim_panic("out of memory");
     meta->cap = cap;
@@ -1747,16 +1747,24 @@ static mim_val *map_alloc_k(int64_t cap, int64_t kinds) {
 
 static mim_val *map_alloc(int64_t cap) { return map_alloc_k(cap, 0); }
 
-/* a map being freed: the words it keeps numbers in cleared, so that only
- * its handles are released */
+/* a map being freed, for the release walk, which reads `len` handles of a
+ * pointer's size: its handles (the words of the sides it keeps as values,
+ * not numbers) moved to the front as pointers, the rest cleared. A map's
+ * words are 8 bytes on every target, so with 4-byte pointers this packs
+ * them (each written at or before where it was read) */
 static void map_forget_words(mim_val *m) {
     map_meta *meta = MAP_META(m);
-    if (!meta->kinds) return;
     uint64_t *ew = MAP_WORDS(m);
-    for (int64_t e = 0; e < meta->count; e++) {
-        if (MAP_KK(meta)) ew[2 * e] = 0;
-        if (MAP_VK(meta)) ew[2 * e + 1] = 0;
+    mim_val **hs = (mim_val **)m->data;
+    int kk = MAP_KK(meta), vk = MAP_VK(meta);
+    if (!kk && !vk && sizeof(mim_val *) == sizeof(uint64_t)) return; /* (already so) */
+    int64_t j = 0;
+    for (int64_t i = 0; i < 2 * meta->count; i++) {
+        uint64_t w = ew[i];
+        if ((i & 1) ? vk : kk) continue;
+        hs[j++] = (mim_val *)(uintptr_t)w;
     }
+    for (int64_t i = j; i < m->len; i++) hs[i] = NULL;
 }
 
 /* a word of a map's entry as a value (owned): a number of its kind boxed,
@@ -1812,6 +1820,9 @@ static uint64_t box_word_as(int kind, mim_val *v) {
     default: return (uint64_t)(uintptr_t)v;
     }
 }
+
+/* word i of a map that keeps it as a value (a handle), lent */
+static inline mim_val *map_handle_at(const mim_val *m, int64_t i) { return (mim_val *)(uintptr_t)MAP_WORDS(m)[i]; }
 
 static mim_val *map_key_box(const mim_val *m, int64_t e) { return word_box(MAP_KK(MAP_META(m)), MAP_WORDS(m)[2 * e]); }
 static mim_val *map_val_box(const mim_val *m, int64_t e) { return word_box(MAP_VK(MAP_META(m)), MAP_WORDS(m)[2 * e + 1]); }
@@ -2112,11 +2123,42 @@ mim_val *mim_map_typed(mim_val *m, int64_t kinds) {
     return m;
 }
 
+/* the bits of entry e's key when it is a float NaN (kept as a number, or a
+ * box), else 0 */
+static uint64_t map_nan_bits(const mim_val *m, int64_t e) {
+    uint64_t w = MAP_WORDS(m)[2 * e];
+    int kk = MAP_KK(MAP_META(m));
+    if (kk == MK_BOXED) {
+        const mim_val *k = (const mim_val *)(uintptr_t)w;
+        if (!k || k->rank != 0 || k->dtype != MIM_F64) return 0;
+        memcpy(&w, k->data, sizeof w);
+    } else if (kk != MK_F64) {
+        return 0;
+    }
+    double d;
+    memcpy(&d, &w, sizeof d);
+    return d != d ? w : 0;
+}
+
+/* entry e of a, a NaN key with these bits: the entry of b it stands for,
+ * the one with the same bits and the same place among them (a NaN key is
+ * equal only to itself: a map and its copy kept the same box for it, so
+ * their keys matched; one kept as a number matches by its bits), or -1 */
+static int64_t map_nan_match(const mim_val *a, int64_t e, const mim_val *b, uint64_t bits) {
+    int64_t rank = 0;
+    for (int64_t i = 0; i < e; i++) rank += map_nan_bits(a, i) == bits;
+    for (int64_t f = 0; f < MAP_META(b)->count; f++)
+        if (map_nan_bits(b, f) == bits && rank-- == 0) return f;
+    return -1;
+}
+
 static int map_equal(const mim_val *a, const mim_val *b) {
     if (MAP_META(a)->count != MAP_META(b)->count) return 0;
+    int nan_bits = MAP_KK(MAP_META(a)) == MK_F64 || MAP_KK(MAP_META(b)) == MK_F64;
     for (int64_t e = 0; e < MAP_META(a)->count; e++) {
+        uint64_t nb = nan_bits ? map_nan_bits(a, e) : 0;
         mim_val *k = map_key_box(a, e);
-        int64_t f = map_find(b, k, NULL);
+        int64_t f = nb ? map_nan_match(a, e, b, nb) : map_find(b, k, NULL);
         mim_release(k);
         if (f < 0) return 0;
         mim_val *x = map_val_box(a, e), *y = map_val_box(b, f);
@@ -3099,7 +3141,7 @@ mim_val *mim_std_group(mim_val *keys, mim_val *xs) {
             map_put_raw(ids, k, mim_int(groups));
             gid[i] = groups++;
         } else {
-            gid[i] = geti(((mim_val **)ids->data)[2 * e + 1], 0);
+            gid[i] = geti(map_handle_at(ids, 2 * e + 1), 0);
             mim_release(k);
         }
         count[gid[i]]++;
