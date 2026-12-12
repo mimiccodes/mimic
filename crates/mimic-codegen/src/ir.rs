@@ -909,6 +909,28 @@ impl<'ctx> Cg<'ctx, '_> {
                     let l = self.list_arg(get(vals, *list)?, *moved)?;
                     V::P(self.ir_change(l, Ch::PushU8(x))?, true)
                 }
+                // a record or a list onto a list of them: the list takes a
+                // reference of its own (one in registers is put on the heap
+                // first, that value handed over), in place when held once
+                Op::Push { list, value, moved } if matches!(i.ty, mimic_ir::Ty::List(Ty::Arr(El::Obj(_) | El::Rows(_), _))) => {
+                    let (x, x_owned) = match get(vals, *value)? {
+                        v @ V::P(..) => (self.basic(v).into_pointer_value(), false),
+                        v => {
+                            let V::P(x, _) = self.boxed(v)? else { return Err("internal compiler error: a value pushed onto a list put on the heap".into()) };
+                            (x, true)
+                        }
+                    };
+                    let l = self.list_arg(get(vals, *list)?, *moved)?;
+                    if self.heap_ok() && self.size.get_bit_width() == 64 {
+                        self.push_handle_inline(l, x, x_owned)?
+                    } else {
+                        let r = self.call_rt_ptr("mim_take_push", &[l.into(), x.into()])?;
+                        if x_owned {
+                            self.release(x)?;
+                        }
+                        r
+                    }
+                }
                 Op::Push { list, value, moved } => {
                     let x = self.to_i64(get(vals, *value)?)?;
                     if *moved {

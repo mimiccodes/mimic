@@ -1181,6 +1181,12 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                     return Err(format!("{}: put {} is not of a list of i64 or bytes", f.name, i.dst));
                 }
             }
+            // (a record or a list onto a list of them)
+            Op::Push { list, value, .. } if matches!(i.ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Obj(_) | mimic_check::types::El::Rows(_), 0))) => {
+                if ty(*list, types)? != i.ty || !matches!(ty(*value, types)?, Ty::Rec(_) | Ty::List(_) | Ty::Agg(_)) {
+                    return Err(format!("{}: push {} of a value not on the heap or in registers", f.name, i.dst));
+                }
+            }
             Op::Push { list, value, .. } => {
                 if ty(*list, types)? != i.ty || ty(*value, types)? != Ty::I64 || !int_list(i.ty) {
                     return Err(format!("{}: push {} is not of a list of i64 or bytes", f.name, i.dst));
