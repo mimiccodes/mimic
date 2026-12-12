@@ -141,6 +141,33 @@ pub(crate) fn checker_ty(t: mimic_ir::Ty) -> Ty {
     }
 }
 
+/// What is known of the IR loops being compiled (see Cg::loop_ranges and
+/// Cg::loop_check).
+#[derive(Default)]
+pub(crate) struct LoopFacts<'ctx> {
+    /// the ranges of a tuple's parts made in registers, by value, without
+    /// what calls give parameters (as `ir_ranges0`)
+    tuples0: std::collections::HashMap<u32, Vec<Option<crate::range::Range>>>,
+    /// a loop state's part (the state's value, the part): its range
+    /// wherever it is read
+    parts: std::collections::HashMap<(u32, u32), crate::range::Range>,
+    /// narrower in the step: a counter stops before it is read there
+    /// (`settle(s => … xs[s.0] …, s => s.0 == n)`); `u32::MAX` the state
+    /// itself, a number
+    in_step: std::collections::HashMap<(u32, u32), crate::range::Range>,
+    /// the loops being compiled, the innermost last
+    open: Vec<OpenLoop<'ctx>>,
+}
+
+/// An IR loop being compiled: the block before it, the values made inside
+/// it, and the checks of a list made before it already made in that block
+/// (by the list's value and kind: the largest index checked, its result).
+pub(crate) struct OpenLoop<'ctx> {
+    pre: inkwell::basic_block::BasicBlock<'ctx>,
+    inside: std::collections::HashSet<u32>,
+    checks: std::collections::HashMap<(u32, u64), (i64, IntValue<'ctx>)>,
+}
+
 /// A record a loop keeps as loop variables (see
 /// mimic_ir::record_in_registers): the record itself, held once by the
 /// loop, its slots for lists emptied (it is only put back together when the
@@ -200,6 +227,8 @@ impl<'ctx> Cg<'ctx, '_> {
         let get = |v: &mimic_ir::Val| map.get(&v.0).copied();
         match op {
             Op::Int(n) => Some((*n, *n)),
+            // a loop state's part whose range is known (loop_ranges)
+            Op::Get(v, k) if self.ir_loops.parts.contains_key(&(v.0, *k)) => self.ir_loops.parts.get(&(v.0, *k)).copied(),
             // a parameter: what every call gives it (elems.rs)
             Op::Param(n) | Op::Take(n) if params => self.elems.get(crate::elems::FKey::Num(self.cur_fid?, *n as usize)),
             Op::Get(v, k) if params => *self.ir_tuples.get(&v.0)?.get(*k as usize)?,
@@ -242,6 +271,50 @@ impl<'ctx> Cg<'ctx, '_> {
             Op::Field { tid, .. } if *tid == usize::MAX => None,
             Op::Field { tid, k, .. } => self.elems.get(FKey::Field(mimic_check::types::obj_tid(*tid as u32) as u32, *k as usize)),
             Op::Call { callee, .. } => self.elems.get(FKey::Ret(*callee)),
+            // a map: the range of what it computes for each element
+            Op::Map(t) => self.tree_range(t),
+            _ => None,
+        }
+    }
+
+    /// The range of every element a map's tree computes, when known: of
+    /// numbers, indices (`⍳ n`), elements of lists whose numbers' range is
+    /// known, and operators on them; a map the old path builds, `⍳ n ¨ (i
+    /// => …)`, by its function's body, `i` in 0 … n - 1.
+    fn tree_range(&self, t: &mimic_ir::Tree) -> Option<crate::range::Range> {
+        use mimic_ir::Tree;
+        use mimic_syntax::ast::ExprKind;
+        let r0 = |v: &mimic_ir::Val| self.ir_ranges0.get(&v.0).copied();
+        match t {
+            Tree::Int(n) => Some((*n, *n)),
+            Tree::Scalar(v) => r0(v),
+            Tree::Iota(n) => r0(n).filter(|r| r.1 >= 1).map(|(_, hi)| (0, hi - 1)),
+            Tree::Leaf(v, El::I64) => self.ir_elems.get(&v.0).copied(),
+            Tree::Bin(op, a, b) => crate::range::binary(*op, self.tree_range(a), self.tree_range(b)),
+            Tree::Un(mimic_syntax::ast::UnOp::Neg, a) => {
+                let (lo, hi) = self.tree_range(a)?;
+                Some((hi.checked_neg()?, lo.checked_neg()?))
+            }
+            Tree::Ast { expr, uses, .. } => {
+                // SAFETY: the syntax tree outlives the compile
+                let e: &mimic_syntax::ast::Expr = unsafe { &**expr };
+                let ExprKind::Prim { prim: mimic_syntax::glyphs::Prim::Each, args } = &e.kind else { return None };
+                let ExprKind::Lambda { params, body } = &args.get(1)?.kind else { return None };
+                if params.len() != 1 {
+                    return None;
+                }
+                // the index's range, when the map is over `⍳ n`
+                let count = match &args[0].kind {
+                    ExprKind::Prim { prim: mimic_syntax::glyphs::Prim::Iota, args: ia } if ia.len() == 1 => match &ia[0].kind {
+                        ExprKind::Int(n) => Some((*n, *n)),
+                        ExprKind::Path(p) if p.len() == 1 => uses.iter().find(|(n, ..)| *n == p[0]).and_then(|(_, v, _)| r0(v)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let at = count.filter(|r| r.1 >= 1).map(|(_, hi)| (0, hi - 1));
+                self.range_in(body, &[(params[0].clone(), at)], crate::range::DEPTH)
+            }
             _ => None,
         }
     }
@@ -252,6 +325,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems), std::mem::take(&mut self.ir_ranges0), std::mem::take(&mut self.ir_chars));
         let saved_regs = (std::mem::take(&mut self.reg_lists), std::mem::take(&mut self.regs_vals), self.regs_param.take());
         let saved_inl = std::mem::replace(&mut self.ir_inlined, f.inlined.clone());
+        let saved_loops = std::mem::take(&mut self.ir_loops);
         // a list parameter kept in registers through calls of itself (regs.rs)
         let r = (|| {
             self.regs_param = self.cur_key.clone().and_then(|k| self.regs_choose(f, &k));
@@ -270,6 +344,7 @@ impl<'ctx> Cg<'ctx, '_> {
         })();
         (self.reg_lists, self.regs_vals, self.regs_param) = saved_regs;
         self.ir_inlined = saved_inl;
+        self.ir_loops = saved_loops;
         (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0, self.ir_chars) = saved;
         r
     }
@@ -355,6 +430,8 @@ impl<'ctx> Cg<'ctx, '_> {
             if let Op::Make(xs) = &i.op {
                 let rs = xs.iter().map(|x| self.ir_ranges.get(&x.0).copied()).collect();
                 self.ir_tuples.insert(i.dst.0, rs);
+                let rs = xs.iter().map(|x| self.ir_ranges0.get(&x.0).copied()).collect();
+                self.ir_loops.tuples0.insert(i.dst.0, rs);
             }
             if i.ty == mimic_ir::Ty::I64 {
                 if let Some(rg) = self.ir_range(&i.op, true) {
@@ -548,6 +625,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 // record its step keeps in registers: from those registers
                 // to new ones
                 Op::Loop { init, var, count, index, done, step, extra, .. } if !extra.is_empty() && self.reg_recs.contains_key(&init.0) => {
+                    self.loop_open(*var, *index, done.as_ref(), step)?;
                     self.ir_index = *index;
                     let mimic_ir::Ty::Rec(Ty::Obj(t)) = i.ty else { return Err("internal compiler error: a loop carrying numbers not over a record".into()) };
                     let kinds = self.reg_fields(t as usize).ok_or("internal compiler error: a record loop's fields not kept in registers")?;
@@ -556,11 +634,13 @@ impl<'ctx> Cg<'ctx, '_> {
                     let count = count.map(|c| get(vals, c)).transpose()?;
                     let (v, rr) = self.ir_loop_rec(f, t as usize, kinds, V::P(from.shell, true), Some(from), &ex, *var, count, done.as_ref(), step, vals)?;
                     self.reg_recs.insert(i.dst.0, rr);
+                    self.loop_close();
                     v
                 }
                 Op::Loop { init, var, count, index, done, step, moved, extra } => {
+                    self.loop_open(*var, *index, done.as_ref(), step)?;
                     self.ir_index = *index;
-                    self.loop_ranges(i.ty, *init, *var, *count, *index, step);
+                    self.loop_ranges(i.ty, *init, *var, *count, *index, done.as_ref(), step);
                     let ex = extra.iter().map(|x| get(vals, *x)).collect::<R<Vec<_>>>()?;
                     let (init, count) = (get(vals, *init)?, count.map(|c| get(vals, c)).transpose()?);
                     // a state on the heap: the loop holds a reference of its
@@ -574,7 +654,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         mimic_ir::Ty::Rec(Ty::Obj(t)) if self.in_place_ok() && mimic_ir::reg_loops().1 && mimic_ir::record_in_registers(*var, i.ty, done.as_ref(), step) => self.reg_fields(t as usize),
                         _ => None,
                     };
-                    if let Some(kinds) = rec {
+                    let v = if let Some(kinds) = rec {
                         let mimic_ir::Ty::Rec(Ty::Obj(t)) = i.ty else { unreachable!() };
                         self.ir_loop_rec(f, t as usize, kinds, init, None, &ex, *var, count, done.as_ref(), step, vals)?.0
                     } else if !extra.is_empty() {
@@ -583,7 +663,9 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals)?
                     } else {
                         self.ir_loop(f, ty, matches!(i.ty, mimic_ir::Ty::Parts(_)), init, *var, count, done.as_ref(), step, vals)?
-                    }
+                    };
+                    self.loop_close();
+                    v
                 }
                 // parts made one value (a loop's state): each value on the
                 // heap owned by it, handed over or with a reference of its own
@@ -1106,7 +1188,12 @@ impl<'ctx> Cg<'ctx, '_> {
                     let b = self.boxed(get(vals, *v)?)?;
                     let ix = self.to_i64(get(vals, *k)?)?;
                     let bound = match self.ir_ranges0.get(&k.0) {
-                        Some(&(lo, hi)) if lo >= 0 && hi < i64::MAX => crate::range::Bound::Max(hi),
+                        // (a list made before the loop: checked there)
+                        Some(&(lo, hi)) if lo >= 0 && hi < i64::MAX => match get(vals, *v)? {
+                            // (the list itself, not a copy made here)
+                            V::P(p, _) => self.loop_check(*v, p, hi, *el)?.map_or(crate::range::Bound::Max(hi), crate::range::Bound::Pre),
+                            _ => crate::range::Bound::Max(hi),
+                        },
                         _ => crate::range::Bound::Unknown,
                     };
                     let x = if matches!(el, El::Obj(_) | El::Str | El::Rows(_)) { self.handle_at(b, ix)? } else { self.index_fast(b, ix, bound, *el, ty)? };
@@ -1980,6 +2067,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.build_conditional_branch(stop, out, body).s()?;
         self.b.position_at_end(body);
         vals[var.0 as usize] = Some(cur);
+        self.step_ranges(var);
         let counted = self.count_step(count_flag)?;
         let next = self.ir_region(f, step, vals)?;
         let next = if parts_state { next } else { self.as_ty(next, ty, "loop state")? };
@@ -2608,7 +2696,9 @@ impl<'ctx> Cg<'ctx, '_> {
     /// step only keeps or adds a number not negative to (`d += 1`), at
     /// least what it starts as (so `n % d` of a `d` from 2 up is a plain
     /// remainder, as on the old path, which knew it of the variable).
-    fn loop_ranges(&mut self, ty: mimic_ir::Ty, init: mimic_ir::Val, var: mimic_ir::Val, count: Option<mimic_ir::Val>, index: Option<mimic_ir::Val>, step: &Region) {
+    #[allow(clippy::too_many_arguments)]
+    fn loop_ranges(&mut self, ty: mimic_ir::Ty, init: mimic_ir::Val, var: mimic_ir::Val, count: Option<mimic_ir::Val>, index: Option<mimic_ir::Val>, done: Option<&Region>, step: &Region) {
+        self.state_ranges(ty, init, var, done, step);
         // (a count of no known limit: none, else a bounds check is made
         // against an i64's limit)
         if let (Some(k), Some(c)) = (index, count)
@@ -2633,6 +2723,198 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             _ => {}
         }
+    }
+
+    /// The ranges of a loop's state of numbers (the state itself, or each
+    /// part of a tuple of them), from what it starts as and what its step
+    /// can make, for the bounds checks and divisions reading it:
+    /// - a counter: a part the step adds 1 to, the loop ending when it
+    ///   equals a number made before the loop, starting at or below it
+    ///   (`s => s.0 == n`): between its start and that number, and below the
+    ///   number in the step; ending when it reaches it (`s.0 >= n`), the
+    ///   step adding nothing negative: below it in the step;
+    /// - a part the step makes in a range whatever the state is (`% m`):
+    ///   that range and its start's.
+    fn state_ranges(&mut self, ty: mimic_ir::Ty, init: mimic_ir::Val, var: mimic_ir::Val, done: Option<&Region>, step: &Region) {
+        let parts: Vec<(Option<u32>, Option<crate::range::Range>)> = match ty {
+            mimic_ir::Ty::I64 => vec![(None, self.ir_ranges0.get(&init.0).copied())],
+            mimic_ir::Ty::Agg(_) => match self.ir_loops.tuples0.get(&init.0) {
+                Some(rs) => rs.iter().enumerate().map(|(k, r)| (Some(k as u32), *r)).collect(),
+                None => return,
+            },
+            _ => return,
+        };
+        let made = |k: Option<u32>| -> Option<mimic_ir::Val> {
+            match k {
+                None => step.result,
+                Some(k) => match def_in(step, step.result?).map(|d| &d.op) {
+                    Some(Op::Make(xs)) => xs.get(k as usize).copied(),
+                    _ => None,
+                },
+            }
+        };
+        for (k, start) in parts {
+            let Some((lo, hi)) = start else { continue };
+            let key = (var.0, k.unwrap_or(u32::MAX));
+            let (mut whole, mut inner) = (None, None);
+            if let Some((n, how)) = done.and_then(|d| counter_end(d, step, var, k)) {
+                let nr = self.ir_ranges0.get(&n.0).copied();
+                let grows_ok = match k {
+                    None => grows(step, step.result, var, None),
+                    Some(k) => grows_part(step, step.result, var, k),
+                };
+                match (how, nr) {
+                    // (from at or below the end, one at a time: it meets it)
+                    (Cmp::Eq, Some((nlo, nhi))) if hi <= nlo && made(k).is_some_and(|m| adds_one(step, m, var, k)) => {
+                        whole = Some((lo, nhi));
+                        inner = (nhi > lo).then(|| (lo, nhi - 1));
+                    }
+                    (Cmp::Ge, Some((_, nhi))) if grows_ok && nhi > lo => inner = Some((lo, nhi - 1)),
+                    (Cmp::Gt, Some((_, nhi))) if grows_ok && nhi >= lo => inner = Some((lo, nhi)),
+                    _ => {}
+                }
+            }
+            if whole.is_none()
+                && let Some(m) = made(k)
+                && let Some((ml, mh)) = self.free_range(step, m, var)
+            {
+                whole = Some((lo.min(ml), hi.max(mh)));
+            }
+            if inner.is_none() {
+                inner = whole;
+            }
+            match k {
+                None => {
+                    if let Some(r) = whole {
+                        self.ir_ranges0.insert(var.0, r);
+                        let r1 = match self.ir_ranges.get(&var.0) {
+                            Some(&(a, b)) => (a.max(r.0), b.min(r.1)),
+                            None => r,
+                        };
+                        self.ir_ranges.insert(var.0, r1);
+                    }
+                }
+                Some(_) => {
+                    if let Some(r) = whole {
+                        self.ir_loops.parts.insert(key, r);
+                    }
+                }
+            }
+            if let Some(r) = inner {
+                self.ir_loops.in_step.insert(key, r);
+            }
+        }
+    }
+
+    /// The step of the loop over `var` starts: what is known of the state
+    /// there (state_ranges).
+    fn step_ranges(&mut self, var: mimic_ir::Val) {
+        let mine: Vec<((u32, u32), crate::range::Range)> = self.ir_loops.in_step.iter().filter(|(k, _)| k.0 == var.0).map(|(k, r)| (*k, *r)).collect();
+        for (key, r) in mine {
+            self.ir_loops.in_step.remove(&key);
+            if key.1 == u32::MAX {
+                self.ir_ranges0.insert(var.0, r);
+                let r1 = match self.ir_ranges.get(&var.0) {
+                    Some(&(a, b)) => (a.max(r.0), b.min(r.1)),
+                    None => r,
+                };
+                self.ir_ranges.insert(var.0, r1);
+            } else {
+                self.ir_loops.parts.insert(key, r);
+            }
+        }
+    }
+
+    /// The range of `v`, made in the step `r` of the loop over `var`,
+    /// whatever the state is: from numbers, values made before the loop,
+    /// elements of lists whose numbers are known and operators on them.
+    fn free_range(&self, r: &Region, v: mimic_ir::Val, var: mimic_ir::Val) -> Option<crate::range::Range> {
+        if v == var {
+            return None;
+        }
+        let Some(d) = def_in(r, v) else { return self.ir_ranges0.get(&v.0).copied() };
+        match &d.op {
+            Op::Int(n) => Some((*n, *n)),
+            Op::Bin(op, a, b) => crate::range::binary(*op, self.free_range(r, *a, var), self.free_range(r, *b, var)),
+            Op::Index(l, _, El::I64, _) if def_in(r, *l).is_none() => self.ir_elems.get(&l.0).copied(),
+            Op::If { then, els, .. } => {
+                let (a, b) = (self.free_range(r, then.result?, var)?, self.free_range(r, els.result?, var)?);
+                Some((a.0.min(b.0), a.1.max(b.1)))
+            }
+            _ => None,
+        }
+    }
+
+    /// A loop over `done` and `step` starts here: an index of a list made
+    /// before it, whose range is known, is checked in the block before it
+    /// (loop_check).
+    fn loop_open(&mut self, var: mimic_ir::Val, index: Option<mimic_ir::Val>, done: Option<&Region>, step: &Region) -> R<()> {
+        // (every value made inside, the states and indices of loops inside
+        // it among them)
+        fn defs(r: &Region, out: &mut std::collections::HashSet<u32>) {
+            for i in &r.insts {
+                out.insert(i.dst.0);
+                if let Op::Loop { var, index, .. } = &i.op {
+                    out.insert(var.0);
+                    out.extend(index.map(|x| x.0));
+                }
+                for g in i.op.regions() {
+                    defs(g, out);
+                }
+            }
+        }
+        let mut inside: std::collections::HashSet<u32> = std::iter::once(var.0).chain(index.map(|x| x.0)).collect();
+        if let Some(d) = done {
+            defs(d, &mut inside);
+        }
+        defs(step, &mut inside);
+        let f = self.cur_fn.ok_or("internal compiler error: a loop outside a function")?;
+        let pre = self.ctx.append_basic_block(f, "loop_pre");
+        self.b.build_unconditional_branch(pre).s()?;
+        self.b.position_at_end(pre);
+        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new() });
+        Ok(())
+    }
+
+    fn loop_close(&mut self) {
+        self.ir_loops.open.pop();
+    }
+
+    /// `xs[i]`, `xs` (the IR value `list`, at `p`) made before the loop
+    /// being compiled and `i` at most `hi`: `hi < ≢ xs` and the list's
+    /// kind checked once, in the block before the loop (where the list is
+    /// already made); that check's result. None: not such an index.
+    fn loop_check(&mut self, list: mimic_ir::Val, p: PointerValue<'ctx>, hi: i64, el: El) -> R<Option<IntValue<'ctx>>> {
+        let Some(top) = self.ir_loops.open.last() else { return Ok(None) };
+        if top.inside.contains(&list.0) || self.reg_lists.contains_key(&list.0) || matches!(el, El::Obj(_) | El::Str | El::Rows(_)) {
+            return Ok(None);
+        }
+        let want = self.kind_want(el);
+        if let Some(&(h, ok)) = top.checks.get(&(list.0, want))
+            && h >= hi
+        {
+            return Ok(Some(ok));
+        }
+        let pre = top.pre;
+        let here = self.b.get_insert_block().ok_or("internal compiler error: no block")?;
+        match pre.get_terminator() {
+            Some(t) => self.b.position_before(&t),
+            None => self.b.position_at_end(pre),
+        }
+        let i64t = self.ctx.i64_type();
+        let vt = self.val_ty();
+        let kind = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 1, "").s()?, "kind").s()?;
+        self.tbaa(kind, "header")?;
+        let len = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 3, "").s()?, "len").s()?;
+        self.tbaa(len, "header")?;
+        let ok_k = self.b.build_int_compare(inkwell::IntPredicate::EQ, kind.into_int_value(), i64t.const_int(want, false), "").s()?;
+        let ok_h = self.b.build_int_compare(inkwell::IntPredicate::ULT, i64t.const_int(hi as u64, false), len.into_int_value(), "").s()?;
+        let ok = self.b.build_and(ok_k, ok_h, "pre_ok").s()?;
+        self.b.position_at_end(here);
+        if let Some(top) = self.ir_loops.open.last_mut() {
+            top.checks.insert((list.0, want), (hi, ok));
+        }
+        Ok(Some(ok))
     }
 
     /// Part `k` of the struct `v`, read at the end of block `b` (before its
@@ -2814,6 +3096,50 @@ fn grows(r: &Region, v: Option<mimic_ir::Val>, var: mimic_ir::Val, k: Option<u32
         Some(Op::If { then, els, .. }) => grows(r, then.result, var, k) && grows(r, els.result, var, k),
         _ => false,
     }
+}
+
+/// How a loop's `done` compares a counter with where it ends.
+#[derive(Clone, Copy)]
+enum Cmp {
+    /// `c == n`
+    Eq,
+    /// `c >= n`
+    Ge,
+    /// `c > n`
+    Gt,
+}
+
+/// A loop's `done` asking whether its state (`k` None) or the state's part
+/// `k` has reached a number made before the loop: that number, and how.
+fn counter_end(d: &Region, step: &Region, var: mimic_ir::Val, k: Option<u32>) -> Option<(mimic_ir::Val, Cmp)> {
+    use mimic_syntax::ast::BinOp;
+    let is_c = |x: mimic_ir::Val| match k {
+        None => x == var,
+        Some(k) => matches!(def_in(d, x).map(|i| &i.op), Some(Op::Get(w, j)) if *w == var && *j == k),
+    };
+    let (n, how) = match &def_in(d, d.result?)?.op {
+        Op::Bin(BinOp::Eq, a, b) if is_c(*a) => (*b, Cmp::Eq),
+        Op::Bin(BinOp::Eq, a, b) if is_c(*b) => (*a, Cmp::Eq),
+        Op::Bin(BinOp::Ge, a, b) if is_c(*a) => (*b, Cmp::Ge),
+        Op::Bin(BinOp::Le, a, b) if is_c(*b) => (*a, Cmp::Ge),
+        Op::Bin(BinOp::Gt, a, b) if is_c(*a) => (*b, Cmp::Gt),
+        Op::Bin(BinOp::Lt, a, b) if is_c(*b) => (*a, Cmp::Gt),
+        _ => return None,
+    };
+    // (made before the loop: the same at every step)
+    (n != var && def_in(d, n).is_none() && def_in(step, n).is_none()).then_some((n, how))
+}
+
+/// Whether `m`, made in the step `r`, is the state (`k` None) or its part
+/// `k` plus 1.
+fn adds_one(r: &Region, m: mimic_ir::Val, var: mimic_ir::Val, k: Option<u32>) -> bool {
+    use mimic_syntax::ast::BinOp;
+    let is_c = |x: mimic_ir::Val| match k {
+        None => x == var,
+        Some(k) => matches!(def_in(r, x).map(|i| &i.op), Some(Op::Get(w, j)) if *w == var && *j == k),
+    };
+    let one = |x: mimic_ir::Val| matches!(def_in(r, x).map(|i| &i.op), Some(Op::Int(1)));
+    matches!(def_in(r, m).map(|i| &i.op), Some(Op::Bin(BinOp::Add, a, b)) if (is_c(*a) && one(*b)) || (is_c(*b) && one(*a)))
 }
 
 /// Whether part `k` of the tuple `v` (of a loop's step `r`) grows from

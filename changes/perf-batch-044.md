@@ -1,0 +1,2 @@
+Changed
+- A pass over a list in a loop runs without its checks where they can be proven: a loop's counter is known to stay below the number the loop ends at, a state part made in a range (`% m`) keeps it, a map's elements have the range its body gives (`& 255`), and an index into a list made before the loop is checked once, before it. `crc32` runs 30% fewer instructions and `adler32` 7% fewer, with no check left in their loops.
