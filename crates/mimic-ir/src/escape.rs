@@ -19,6 +19,9 @@
 //! the length of another such list); the length is checked when running,
 //! and a longer list is made on the heap as before. So the placement only
 //! needs the list not to escape; the length is a guess.
+//!
+//! A function in a cycle of the call graph (`Hints::in_cycle`) keeps none:
+//! each of its frames would hold its blocks.
 
 use crate::{Function, Op, Region, Tree, Ty, Val};
 use mimic_check::types::{El, Ty as C};

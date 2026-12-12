@@ -240,7 +240,8 @@ fn escape(f: &mut Function, fid: FnId, spec: std::rc::Rc<Spec>, hints: &mut dyn 
         }
     }
     let budget = hints.stack_budget();
-    if budget == 0 {
+    // (a recursive function: every frame would hold its blocks)
+    if budget == 0 || hints.in_cycle(fid) {
         return;
     }
     let at = std::iter::once((fid, spec)).chain(f.inlined.iter().cloned()).collect();

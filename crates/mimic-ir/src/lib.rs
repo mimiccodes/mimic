@@ -102,6 +102,14 @@ pub trait Hints {
         false
     }
 
+    /// Whether a call of function `f` may lead to another call of it before
+    /// it returns (recursion, direct or through others, or through a
+    /// function value): its frames would each hold their stack lists
+    /// ([`escape`]). Yes by default.
+    fn in_cycle(&mut self, _f: mimic_check::FnId) -> bool {
+        true
+    }
+
     /// The bytes of lists a function may keep on its stack on this target
     /// ([`escape`]); none by default.
     fn stack_budget(&mut self) -> u64 {
