@@ -624,8 +624,12 @@ impl Lower<'_> {
         self.inside.push(f);
         // (a `return` in the body leaves the callee, not this function)
         let tops = (std::mem::replace(&mut self.top, false), std::mem::replace(&mut self.tail_top, std::ptr::null()));
+        // (what lowering asks the code generator about the body, it asks
+        // with the body's own types: a `¨` there fused, not embedded)
+        self.hints.enter(Some((f, self.spec.clone())));
         let body_mark = r.insts.len();
         let out = self.block(r, &d.body);
+        self.hints.enter(None);
         self.body_at = body_mark;
         (self.top, self.tail_top) = tops;
         self.inside.pop();
