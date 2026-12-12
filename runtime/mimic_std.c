@@ -2135,7 +2135,7 @@ static __attribute__((noinline, cold)) void map_missing(mim_val *k) {
     mim_panic(b.p);
 }
 
-static mim_val *map_get(mim_val *m, mim_val *k) {
+static __attribute__((noinline)) mim_val *map_get(mim_val *m, mim_val *k) {
     int64_t e = map_find(m, k, NULL);
     if (e < 0) map_missing(k);
     return map_val_box(m, e);
