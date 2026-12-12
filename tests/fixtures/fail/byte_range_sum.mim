@@ -1,0 +1,19 @@
+// expect-panic: bytes::from: 286 at index 45150 is not a byte (0 … 255)
+module main
+
+// a sum of 9 bytes divided by 8 may pass 255: still checked, and the one
+// pixel that does (the middle of a 3×3 white square) stops the program
+fn at(img: [u8], x: i64, y: i64) -> i64 {
+    img[clamp(y, 0, 299) * 300 + clamp(x, 0, 299)]
+}
+fn main() {
+    let img = bytes::from(⍳ 90000 ¨ (i => {
+        let (x, y) = (i % 300, i div 300)
+        if x >= 149 and x <= 151 and y >= 149 and y <= 151 { 255 } else { 0 }
+    }))
+    let out = bytes::from(⍳ 90000 ¨ (i => {
+        let (x, y) = (i % 300, i div 300)
+        (⍳ 9 ¨ (j => at(img, x + j % 3 - 1, y + j div 3 - 1)) ▷ +/) div 8
+    }))
+    print(out ▷ +/)
+}

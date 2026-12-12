@@ -1305,9 +1305,21 @@ fn wasi_fixtures() {
          process.exitCode = wasi.start(await WebAssembly.instantiate(m, wasi.getImportObject()));\n",
     )
     .unwrap();
+    // programs that recurse deeper than a WebAssembly engine's call stack
+    // allows (Node's is far smaller than a native thread's), one name a line
+    let skip: Vec<String> = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run/not-yet-wasi.txt"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect();
     let mut failures = Vec::new();
     for f in fixtures("run") {
         let stem = f.file_stem().unwrap().to_string_lossy().to_string();
+        if skip.contains(&stem) {
+            continue;
+        }
         let out = mimic().arg("build").arg(&f).args(["--target", "wasm32-wasi", "--emit-json"]).output().unwrap();
         let v: serde_json::Value = match serde_json::from_slice(&out.stdout) {
             Ok(v) => v,

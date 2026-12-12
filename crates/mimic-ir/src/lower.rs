@@ -174,11 +174,12 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
             && !l.bail
         {
             body.result = Some(r);
-            let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined };
+            let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined, stack: Vec::new() };
             crate::fuse::function(&mut f);
             crate::sink::function(&mut f);
             crate::fold::function(&mut f);
             crate::own::function(&mut f);
+            escape(&mut f, fid, spec.clone(), l.hints);
             if !crate::tail_loops_ok(&f, &mut |tid| l.hints.reg_record(tid)) {
                 return Err(());
             }
@@ -203,11 +204,12 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
         return Ok(miss("its body gives another type than it returns"));
     }
     body.result = Some(r);
-    let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined };
+    let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined, stack: Vec::new() };
     crate::fuse::function(&mut f);
     crate::sink::function(&mut f);
     crate::fold::function(&mut f);
     crate::own::function(&mut f);
+    escape(&mut f, fid, spec.clone(), l.hints);
     if tail_loops && !crate::tail_loops_ok(&f, &mut |tid| l.hints.reg_record(tid)) {
         return Err(());
     }
@@ -218,6 +220,32 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
         crate::copies::scan(p, fid, &f);
     }
     Ok(Some(f))
+}
+
+/// The lists of `f` (function `fid`) that live on its stack
+/// ([`crate::escape`]), the purity of what they are lent to asked of the
+/// code generator.
+fn escape(f: &mut Function, fid: FnId, spec: std::rc::Rc<Spec>, hints: &mut dyn crate::Hints) {
+    struct Fx<'a> {
+        hints: &'a mut dyn crate::Hints,
+        at: Vec<(FnId, std::rc::Rc<Spec>)>,
+    }
+    impl crate::escape::Effects for Fx<'_> {
+        fn pure_fn(&mut self, f: FnId) -> bool {
+            self.hints.pure_fn(f)
+        }
+        fn pure_expr(&mut self, ctx: u32, e: &Expr) -> bool {
+            let Some((at, spec)) = self.at.get(ctx as usize) else { return false };
+            self.hints.pure_expr(*at, spec, e)
+        }
+    }
+    let budget = hints.stack_budget();
+    // (a recursive function: every frame would hold its blocks)
+    if budget == 0 || hints.in_cycle(fid) {
+        return;
+    }
+    let at = std::iter::once((fid, spec)).chain(f.inlined.iter().cloned()).collect();
+    crate::escape::function(f, budget, &mut Fx { hints, at });
 }
 
 /// Whether the old path runs some statements of a block of `body` apart
@@ -1057,8 +1085,12 @@ impl Lower<'_> {
                         return None;
                     }
                     // a sized list longer than registers hold: its length is
-                    // checked by the old path's `let`
-                    if matches!(ty, Some(mimic_syntax::ast::Type::Sized(..))) && matches!(vt, Ty::List(_)) {
+                    // checked by the old path's `let`, unless written in the
+                    // value itself (`⍳ 81 ¨ f` bound to a `[i64 × 81]`)
+                    if let Some(mimic_syntax::ast::Type::Sized(_, n, _)) = ty
+                        && matches!(vt, Ty::List(_))
+                        && crate::escape::expr_len(value) != Some(*n)
+                    {
                         return None;
                     }
                     self.env.push((name.clone(), v, vt));
@@ -1541,16 +1573,24 @@ impl Lower<'_> {
         }
         let mut names: Vec<String> = d.params.iter().map(|q| q.name.clone()).collect();
         d.body.bound_names(&mut names);
+        // (its own context: what the old path compiles of the body, embedded
+        // or a map's elements, is compiled with the callee's types)
+        self.inlined.push((f, cs.clone()));
+        let ctx = self.inlined.len() as u32;
+        self.hints.enter(Some((f, cs.clone())));
         let saved = (
             std::mem::replace(&mut self.spec, cs),
             std::mem::replace(&mut self.module, self.p.fns[f].module),
             std::mem::replace(&mut self.env, binds),
             std::mem::replace(&mut self.local_names, names),
+            std::mem::replace(&mut self.ctx, ctx),
+            std::mem::take(&mut self.lazies),
         );
         self.inline_depth += 1;
         let body_mark = r.insts.len();
         let t = d.body.tail.as_deref().and_then(|tail| self.tree(r, tail));
         self.inline_depth -= 1;
+        self.hints.enter(None);
         // what the body computes once is at the call, for debug information
         // (the callee's places are in its own file)
         fn at(r: &mut Region, span: mimic_syntax::Span) {
@@ -1574,7 +1614,7 @@ impl Lower<'_> {
         let mut body = Region { insts: r.insts.split_off(body_mark), result: None };
         at(&mut body, e.span);
         r.insts.append(&mut body.insts);
-        (self.spec, self.module, self.env, self.local_names) = saved;
+        (self.spec, self.module, self.env, self.local_names, self.ctx, self.lazies) = saved;
         t
     }
 
@@ -1619,7 +1659,7 @@ impl Lower<'_> {
             }
             // `xs ¨ f` the old path computes element by element (a pure
             // `f` on numbers): built by its engine inside this loop
-            ExprKind::Prim { prim: Prim::Each, .. } if self.inline_depth == 0 => {
+            ExprKind::Prim { prim: Prim::Each, .. } => {
                 let scope: Vec<(String, Ty)> = self.env.iter().filter(|(_, v, _)| v.0 < LAZY).map(|(n, _, t)| (n.clone(), *t)).collect();
                 let lazies: Vec<(String, *const Expr)> =
                     self.env.iter().filter(|(_, v, _)| v.0 >= LAZY).map(|(n, v, _)| (n.clone(), self.lazies[(v.0 - LAZY) as usize].expr)).collect();
@@ -1627,7 +1667,7 @@ impl Lower<'_> {
                     return None;
                 }
                 let (uses, lazies) = self.reads(e)?;
-                Some(Tree::Ast { expr: e as *const Expr, uses, lazies })
+                Some(Tree::Ast { expr: e as *const Expr, uses, lazies, ctx: self.ctx })
             }
             // a lazy let: its computation here (read with the variables
             // as they were where it was bound), as the old path does where
@@ -1649,7 +1689,7 @@ impl Lower<'_> {
             }
             // a computation this tree cannot hold: not a list to read
             // either (lowering it as a value would come back here)
-            ExprKind::Prim { prim: Prim::Iota | Prim::Each, .. } | ExprKind::Binary { .. } => None,
+            ExprKind::Prim { prim: Prim::Iota, .. } | ExprKind::Binary { .. } => None,
             _ => Some(Tree::Leaf(self.direct(r, e)?, el)),
         }
     }
@@ -1718,11 +1758,6 @@ impl Lower<'_> {
     /// `e` kept whole for the old path, its value converted to `ty` (a
     /// short list in registers put on the heap).
     fn embed_as(&mut self, r: &mut Region, e: &Expr, ty: Ty) -> Option<Val> {
-        // (inside an inlined body the code generator's types are the
-        // caller's: the old path could not compile the callee's syntax)
-        if self.inline_depth > 0 {
-            return None;
-        }
         // (a lambda on its own is a function value: not an IR type anyway)
         if matches!(e.kind, ExprKind::Lambda { .. }) {
             return None;

@@ -1,0 +1,15 @@
+// expect-panic: bytes::from: 297 at index 69899 is not a byte (0 … 255)
+module main
+
+// a blend whose weight passes k is not proven a byte: still checked, and
+// the one number past 255 stops the program at its index
+fn main() {
+    let n = 100000
+    let a = bytes::from(⍳ n ¨ (_ => 0))
+    let b = bytes::from(⍳ n ¨ (i => if i == 69899 { 255 } else { 0 }))
+    let out = bytes::from(⍳ n ¨ (i => {
+        let f = i % 300
+        (a[i] * (256 - f) + b[i] * f) >> 8
+    }))
+    print(out ▷ +/)
+}

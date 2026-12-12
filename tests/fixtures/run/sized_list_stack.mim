@@ -1,0 +1,14 @@
+module main
+
+// a sized list longer than 16, its length written in its value: bound
+// without a check, kept on the stack of the function that makes it
+
+fn board(k: i64) -> i64 {
+    let b: [i64 × 81] = ⍳ 81 ¨ (i => (i * 7 + k) % 9 + 1)
+    let rows = ⍳ 9 ¨ (r => b[r * 9] + b[r * 9 + 8])
+    (b ▷ +/) + (rows ▷ +/) + ≢ b
+}
+
+fn main() {
+    print(⍳ 100 ¨ (k => board(k)) ▷ +/)
+}
