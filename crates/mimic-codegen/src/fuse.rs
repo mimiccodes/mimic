@@ -72,8 +72,8 @@ pub(crate) enum Node {
     /// `simd`: its vector version (simd.rs), when there is one.
     /// `split`: a version of `f` taking the row and column (`p div w`,
     /// `p % w`, `w` > 0 in the slot) as two more arguments (pending_split)
-    /// `narrow`: a version of `f` in 32-bit machine code with the same
-    /// result (narrow.rs), for a kernel writing bytes
+    /// `narrow`: a version of `f` in 16- or 32-bit machine code with the
+    /// same result (narrow.rs), for a kernel writing bytes
     /// `total`: a truth value of a byte that cannot stop the program for
     /// any byte (it has a GPU version with nothing to guard), so it may be
     /// worked out for all 256 bytes ahead (`count` over bytes)
@@ -586,14 +586,18 @@ impl<'ctx> Cg<'ctx, '_> {
                         if simd.is_some() {
                             self.note(args[1].span, "simd", format!("SIMD across elements: the function runs on {} elements at once (vector instructions)", crate::simd::lanes()));
                         }
-                        // in 32-bit machine code, over `⍳ n` with n's range known
-                        let narrow = match &args[0].kind {
-                            ExprKind::Prim { prim: Prim::Iota, args: ia } if !heavy && self.opt_level >= 2 => match self.range_of(&ia[0]) {
-                                Some((_, hi)) if hi >= 1 && hi <= i32::MAX as i64 => self.narrow_lambda(&args[1], &caps, (0, hi - 1), f).map(|g| g.get_name().to_str().unwrap().to_string()),
+                        // in 16- or 32-bit machine code, over `⍳ n` with n's
+                        // range known, or over bytes
+                        let narrow_param = match &args[0].kind {
+                            _ if heavy || self.opt_level < 2 => None,
+                            ExprKind::Prim { prim: Prim::Iota, args: ia } => match self.range_of(&ia[0]) {
+                                Some((_, hi)) if hi >= 1 && hi <= i32::MAX as i64 => Some((0, hi - 1)),
                                 _ => None,
                             },
+                            _ if matches!(*arg, Node::Leaf(_, El::U8)) => Some((0, 255)),
                             _ => None,
                         };
+                        let narrow = narrow_param.and_then(|r| self.narrow_lambda(&args[1], &caps, r, f)).map(|g| g.get_name().to_str().unwrap().to_string());
                         // its result's range: a byte map's check left out
                         let param = match &args[0].kind {
                             ExprKind::Prim { prim: Prim::Iota, args: ia } => self.range_of(&ia[0]).filter(|r| r.1 >= 1).map(|(_, hi)| (0, hi - 1)),
@@ -1199,14 +1203,97 @@ impl<'ctx> Cg<'ctx, '_> {
     /// Generate `void kernel(ptr ctx, i64 lo, i64 hi)`.
     fn emit_kernel(&mut self, root: &Node, plan: &Plan<'ctx>, mode: Mode) -> R<FunctionValue<'ctx>> {
         // a kernel writing bytes: a map's function as its narrow version,
-        // which LLVM runs in vectors of 32-bit lanes (narrow.rs)
+        // which LLVM runs in vectors of 16- or 32-bit lanes (narrow.rs)
         let saved = std::mem::replace(&mut self.narrow_bytes, matches!(mode, Mode::Map(El::U8)));
         // (and one whose function's result is proven a byte: stored as it is)
         let known = std::mem::replace(&mut self.bytes_known, matches!(mode, Mode::Map(El::U8)) && matches!(root, Node::Apply { bytes: true, .. }));
         let k = self.emit_kernel_(root, plan, mode);
+        // its index in 32 bits where its end allows (a second copy, chosen
+        // when the kernel starts)
+        let k = match k {
+            Ok(k64) if self.index32_pays(root, plan, mode) => {
+                self.iv32 = true;
+                let k32 = self.emit_kernel_(root, plan, mode);
+                self.iv32 = false;
+                k32.and_then(|k32| self.kernel_pick(k32, k64))
+            }
+            k => k,
+        };
         self.narrow_bytes = saved;
         self.bytes_known = known;
         k
+    }
+
+    /// Whether a kernel whose length is not known when compiling gains a
+    /// copy counting in 32 bits: its function divides by a constant (`i %
+    /// 251`, `i div w()`), which vector units do on 32-bit lanes (a high
+    /// multiply), and on 64-bit ones not at all. A known length already counts so (below);
+    /// a map with a vector version has its own loop.
+    fn index32_pays(&self, root: &Node, plan: &Plan<'ctx>, mode: Mode) -> bool {
+        if self.opt_level < 2 || self.iv32 || plan.lens.iter().any(|l| l.get_zero_extended_constant().is_some()) || split_of(root).is_some() {
+            return false;
+        }
+        let Node::Apply { f, simd, heavy, .. } = root else { return false };
+        if *heavy || matches!(mode, Mode::Scan(..)) || (matches!(mode, Mode::Map(_)) && simd.is_some()) {
+            return false;
+        }
+        let Some(fv) = self.module.get_function(f) else { return false };
+        // (a function calling others, which loop or may: no vector loop
+        // either way, and the copy only grew `hashmap`'s probes, +23%)
+        let calls = fv.get_basic_blocks().iter().any(|b| {
+            let mut i = b.get_first_instruction();
+            while let Some(x) = i {
+                // (intrinsics, and the failures that end the program, aside)
+                let callee = x.get_operand(x.get_num_operands() - 1).and_then(|o| o.value()).filter(|v| v.is_pointer_value()).map(|v| v.into_pointer_value().get_name().to_bytes().to_vec());
+                let quiet = callee.as_deref().is_some_and(|n| n.starts_with(b"llvm.") || n.ends_with(b"_fail") || n == b"mim_panic");
+                if x.get_opcode() == inkwell::values::InstructionOpcode::Call && !quiet {
+                    return true;
+                }
+                i = x.get_next_instruction();
+            }
+            false
+        });
+        !calls && fv.get_basic_blocks().iter().any(|b| {
+            let mut i = b.get_first_instruction();
+            while let Some(x) = i {
+                // (by a number written in the program, not a power of two:
+                // a multiply by its inverse; a runtime divisor stays a
+                // division in either width, and a power of two a shift)
+                let divides = { use inkwell::values::InstructionOpcode as O; matches!(x.get_opcode(), O::SRem | O::URem | O::SDiv | O::UDiv) };
+                let k = x.get_operand(1).and_then(|o| o.value()).filter(|v| v.is_int_value()).and_then(|v| v.into_int_value().get_sign_extended_constant());
+                if divides && k.is_some_and(|k| k.unsigned_abs() > 1 && !k.unsigned_abs().is_power_of_two()) {
+                    return true;
+                }
+                i = x.get_next_instruction();
+            }
+            false
+        })
+    }
+
+    /// A kernel running `k32` (its index counted in 32 bits) when its chunk
+    /// ends at or below 2^32 - 1, else `k64`: both put in it.
+    fn kernel_pick(&mut self, k32: FunctionValue<'ctx>, k64: FunctionValue<'ctx>) -> R<FunctionValue<'ctx>> {
+        self.lambdas += 1;
+        let f = self.module.add_function(&self.kernel_name(), k64.get_type(), Some(Linkage::Internal));
+        self.kernels.push(f.get_name().to_string_lossy().into_owned());
+        let inline = self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0);
+        for k in [k32, k64] {
+            k.add_attribute(inkwell::attributes::AttributeLoc::Function, inline);
+        }
+        self.in_new_fn(f, |cg| {
+            let args: Vec<BasicMetadataValueEnum<'ctx>> = f.get_param_iter().map(|p| p.into()).collect();
+            let hi = f.get_nth_param(2).unwrap().into_int_value();
+            let small = cg.b.build_int_compare(IntPredicate::ULE, hi, cg.ctx.i64_type().const_int(u32::MAX as u64, false), "").s()?;
+            let (a, b) = (cg.ctx.append_basic_block(f, "i32"), cg.ctx.append_basic_block(f, "i64"));
+            cg.b.build_conditional_branch(small, a, b).s()?;
+            for (bb, k) in [(a, k32), (b, k64)] {
+                cg.b.position_at_end(bb);
+                cg.b.build_call(k, &args, "").s()?;
+                cg.b.build_return(None).s()?;
+            }
+            Ok(())
+        })?;
+        Ok(f)
     }
 
     fn emit_kernel_(&mut self, root: &Node, plan: &Plan<'ctx>, mode: Mode) -> R<FunctionValue<'ctx>> {
@@ -1236,7 +1323,8 @@ impl<'ctx> Cg<'ctx, '_> {
         let root = root.clone();
         let live = plan.live.clone();
         // the length, when the program says it (⍳ 100000000): a known bound
-        let known_len = plan.lens.iter().find_map(|l| l.get_zero_extended_constant());
+        // (or, in the copy `index32_pays` asks for, one that fits in 32 bits)
+        let known_len = if self.iv32 { Some(u32::MAX as u64) } else { plan.lens.iter().find_map(|l| l.get_zero_extended_constant()) };
         self.in_new_fn(f, |cg| {
             let ctxp = f.get_nth_param(0).unwrap().into_pointer_value();
             let lo = f.get_nth_param(1).unwrap().into_int_value();
