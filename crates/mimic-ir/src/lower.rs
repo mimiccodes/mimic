@@ -179,7 +179,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
             crate::sink::function(&mut f);
             crate::fold::function(&mut f);
             crate::own::function(&mut f);
-            escape(&mut f, fid, l.hints);
+            escape(&mut f, fid, spec.clone(), l.hints);
             if !crate::tail_loops_ok(&f, &mut |tid| l.hints.reg_record(tid)) {
                 return Err(());
             }
@@ -209,7 +209,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     crate::sink::function(&mut f);
     crate::fold::function(&mut f);
     crate::own::function(&mut f);
-    escape(&mut f, fid, l.hints);
+    escape(&mut f, fid, spec.clone(), l.hints);
     if tail_loops && !crate::tail_loops_ok(&f, &mut |tid| l.hints.reg_record(tid)) {
         return Err(());
     }
@@ -225,25 +225,25 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
 /// The lists of `f` (function `fid`) that live on its stack
 /// ([`crate::escape`]), the purity of what they are lent to asked of the
 /// code generator.
-fn escape(f: &mut Function, fid: FnId, hints: &mut dyn crate::Hints) {
+fn escape(f: &mut Function, fid: FnId, spec: std::rc::Rc<Spec>, hints: &mut dyn crate::Hints) {
     struct Fx<'a> {
         hints: &'a mut dyn crate::Hints,
-        at: Vec<FnId>,
+        at: Vec<(FnId, std::rc::Rc<Spec>)>,
     }
     impl crate::escape::Effects for Fx<'_> {
         fn pure_fn(&mut self, f: FnId) -> bool {
             self.hints.pure_fn(f)
         }
         fn pure_expr(&mut self, ctx: u32, e: &Expr) -> bool {
-            let Some(&at) = self.at.get(ctx as usize) else { return false };
-            self.hints.pure_expr(at, e)
+            let Some((at, spec)) = self.at.get(ctx as usize) else { return false };
+            self.hints.pure_expr(*at, spec, e)
         }
     }
     let budget = hints.stack_budget();
     if budget == 0 {
         return;
     }
-    let at = std::iter::once(fid).chain(f.inlined.iter().map(|x| x.0)).collect();
+    let at = std::iter::once((fid, spec)).chain(f.inlined.iter().cloned()).collect();
     crate::escape::function(f, budget, &mut Fx { hints, at });
 }
 

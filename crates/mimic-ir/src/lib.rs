@@ -90,13 +90,15 @@ pub trait Hints {
     fn enter(&mut self, _at: Option<(mimic_check::FnId, std::rc::Rc<mimic_check::types::Spec>)>) {}
 
     /// Whether a function of the program, or an expression (in the body of
-    /// function `at`), is free of effects: nothing it does can keep a list
-    /// it is lent (a channel's send, a task), so a list lent to it may live
-    /// on the caller's stack ([`escape`]). No by default.
+    /// function `at`, of types `spec`), is free of effects and keeps
+    /// nothing: nothing it does can hold a list it is lent past its end (a
+    /// channel's send, a task, a screen's rows kept for the next frame), so
+    /// a list lent to it may live on the caller's stack ([`escape`]). No by
+    /// default.
     fn pure_fn(&mut self, _f: mimic_check::FnId) -> bool {
         false
     }
-    fn pure_expr(&mut self, _at: mimic_check::FnId, _e: &mimic_syntax::ast::Expr) -> bool {
+    fn pure_expr(&mut self, _at: mimic_check::FnId, _spec: &std::rc::Rc<mimic_check::types::Spec>, _e: &mimic_syntax::ast::Expr) -> bool {
         false
     }
 

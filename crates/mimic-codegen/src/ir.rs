@@ -113,8 +113,16 @@ impl mimic_ir::Hints for Cg<'_, '_> {
         self.purity.fns.get(f).copied().unwrap_or(false)
     }
 
-    fn pure_expr(&mut self, at: mimic_check::FnId, e: &mimic_syntax::ast::Expr) -> bool {
-        self.purity.expr_is_pure(self.p, self.p.fns[at].module, Some(at), e)
+    fn pure_expr(&mut self, at: mimic_check::FnId, spec: &std::rc::Rc<crate::types::Spec>, e: &mimic_syntax::ast::Expr) -> bool {
+        // (`¨` building a screen's rows keeps its function, and what that
+        // captures, for the next frame: mim_each_memo)
+        let mut rows = false;
+        e.walk(&mut |x| {
+            if let mimic_syntax::ast::ExprKind::Prim { prim: mimic_syntax::glyphs::Prim::Each, .. } = x.kind {
+                rows |= spec.exprs.get(&mimic_check::types::id(x)).is_none_or(|t| self.screen_rows(*t));
+            }
+        });
+        !rows && self.purity.expr_is_pure(self.p, self.p.fns[at].module, Some(at), e)
     }
 
     fn stack_budget(&mut self) -> u64 {
