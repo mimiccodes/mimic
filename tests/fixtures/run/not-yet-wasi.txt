@@ -1,0 +1,4 @@
+# Run fixtures not run as WebAssembly (crates/mimic-cli/tests/golden.rs, wasi_fixtures):
+# they recurse deeper than the engine's call stack allows (Node's is far
+# smaller than a native thread's); the same output is checked natively.
+stack_list_recursion

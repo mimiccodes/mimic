@@ -363,6 +363,10 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         cur_fn: None,
         cur_mod: 0,
         cur_fid: None,
+        stack_out: None,
+        cycles: None,
+        ir_inlined: Vec::new(),
+        hint_saved: Vec::new(),
         cur_spec: None,
         cur_ret: Ty::Unit,
         ret_what: String::new(),
@@ -403,8 +407,10 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         pending_iota: None,
         hdr_pre: HashMap::new(),
         hdr_use: None,
+        iv32: false,
         rt_skip: false,
         narrow_bytes: false,
+        bytes_known: false,
         pending_split: None,
         split: None,
         split_ij: None,
@@ -561,10 +567,30 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                 // answers to them simplified first: one copy of the loop
                 // without them)
                 cg.run_on(f, "instcombine<no-verify-fixpoint>", &tm)?;
-                cg.merge_checks(f)?;
+                cg.merge_checks(f, 2)?;
                 cg.run_on(f, KERNEL_SPLIT, &tm)?;
             } else {
                 cg.run_on(f, "simplifycfg,instcombine<no-verify-fixpoint>", &tm)?;
+                // (tests the loop does not change still in it: LLVM copies a
+                // loop for them only while it is small, and `filters`' 5×5
+                // window kept 25 index checks in its loop, its median one;
+                // one copy without them, as above)
+                if cg.merge_checks(f, 1)? {
+                    cg.run_on(f, KERNEL_SPLIT, &tm)?;
+                    // (its selects kept as selects on arm64: with the tests
+                    // gone, the select optimisation of generic and Neoverse
+                    // models made `ising`'s Metropolis test, random, a
+                    // branch, 2.7× slower; off for the whole program, it
+                    // cost `hull` 46%, whose branches it predicts)
+                    if triple.as_str().to_string_lossy().starts_with("aarch64") || triple.as_str().to_string_lossy().starts_with("arm64") {
+                        let old = f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, "target-features");
+                        let feats = match old.as_ref().map(|a| a.get_string_value().to_string_lossy().into_owned()) {
+                            Some(o) if !o.is_empty() => format!("{o},-enable-select-opt"),
+                            _ => "-enable-select-opt".to_string(),
+                        };
+                        f.add_attribute(inkwell::attributes::AttributeLoc::Function, cg.ctx.create_string_attribute("target-features", &feats));
+                    }
+                }
             }
         }
     } else {
@@ -875,6 +901,17 @@ struct Cg<'ctx, 'p> {
     cur_mod: ModId,
     /// the function being compiled (its parameters count in purity questions)
     cur_fid: Option<usize>,
+    /// The stack block (and the elements it holds) the IR's next map writes
+    /// its list into when it fits (escape.rs; fuse.rs stack_vec).
+    stack_out: Option<(PointerValue<'ctx>, u64)>,
+    /// For each function, whether it may call itself again before it
+    /// returns (ir.rs `in_cycle`), worked out once.
+    cycles: Option<Vec<bool>>,
+    /// The bodies inlined in the IR function being compiled (its
+    /// `Function::inlined`): a map's elements in one compiled with its types.
+    ir_inlined: Vec<(usize, Rc<Spec>)>,
+    /// What lowering's `enter` replaced (the function, its module and types).
+    hint_saved: Vec<(Option<Rc<Spec>>, ModId, Option<usize>)>,
     cur_spec: Option<Rc<Spec>>,
     cur_ret: Ty,
     ret_what: String,
@@ -963,11 +1000,17 @@ struct Cg<'ctx, 'p> {
     hdr_pre: HashMap<PointerValue<'ctx>, (IntValue<'ctx>, IntValue<'ctx>)>,
     /// those of the list the next `index_fast` reads
     hdr_use: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
+    /// a kernel's copy counting its index in 32 bits is being made
+    /// (fuse.rs, `index32_pays`)
+    iv32: bool,
     /// the next lambda's loop has a few steps: no runtime ranges in it
     rt_skip: bool,
     /// a kernel writing bytes is being made: a map's function in it runs
     /// as its narrow version where it has one (narrow.rs)
     narrow_bytes: bool,
+    /// in a kernel writing bytes, its function's result proven 0 … 255
+    /// (range.rs): stored without a check
+    bytes_known: bool,
     /// `⍳ m ¨ (p => … p div w … p % w …)`, `w` a capture: `w`, for the
     /// lambda compiled next, which then takes `p div w` and `p % w` as two
     /// more arguments (its kernel runs rows and columns as two loops)
@@ -3175,6 +3218,17 @@ impl<'ctx> Cg<'ctx, '_> {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nounwind"));
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("willreturn"));
         }
+        // a few numbers sorted where they lie (`sort(⍳ 9 ¨ f)[4]`): it
+        // touches only them, memory(argmem: readwrite), so a list's header
+        // read in the loop around it leaves the loop, and with it the
+        // checks made on it (`filters`' median)
+        if matches!(name, "mim_sort_i64_small" | "mim_sort_f64_small") {
+            let argmem = self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("memory"), 3);
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, argmem);
+            for n in ["nounwind", "willreturn", "nofree", "nosync"] {
+                f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr(n));
+            }
+        }
         // (a failure never returns: it reports and exits, or parks when
         // another thread already reports, so the values stay readable)
         if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_text_index_fail" | "mim_bounds_fail" | "mim_byte_fail" | "mim_panic" | "mim_vec_len") {
@@ -3580,6 +3634,50 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// A stack slot of an arbitrary LLVM type, in the entry block.
+    /// Whether code for this target may keep lists on the stack past a
+    /// page: Windows probes big frames itself (`__chkstk`); x86-64,
+    /// AArch64 and RISC-V elsewhere are told to (`probe-stack`). Others
+    /// keep a page at most.
+    fn stack_probed(&self) -> bool {
+        let t = self.module.get_triple().as_str().to_string_lossy().to_string();
+        t.contains("windows") || ["x86_64", "aarch64", "arm64", "riscv64"].iter().any(|a| t.starts_with(a))
+    }
+
+    /// The bytes of lists a function may keep on its stack (escape.rs).
+    pub(crate) fn stack_budget_bytes(&self) -> u64 {
+        let t = self.module.get_triple().as_str().to_string_lossy().to_string();
+        if t.starts_with("bpf") || t.starts_with("nvptx") || t.starts_with("amdgcn") || t.starts_with("spirv") {
+            0
+        } else if self.stack_probed() {
+            64 << 10
+        } else {
+            4 << 10
+        }
+    }
+
+    /// A stack block for a list of up to `cap` numbers (header and
+    /// elements, laid out as a list on the heap), in the function's entry
+    /// block. A function holding any probes its stack as it grows past a
+    /// page (LLVM probes only a frame larger than that, whatever its blocks
+    /// add up to; Windows does so on its own).
+    pub(crate) fn stack_block(&self, cap: u64) -> R<PointerValue<'ctx>> {
+        let words = (mimic_ir::escape::HEADER / 8 + cap) as u32;
+        let at = self.ctx.i64_type().array_type(words);
+        let buf = self.entry_alloca_ty(at.into(), "stack_list")?;
+        // (on a cache line of its own: where it fell decided whether vector
+        // loads of its elements split across lines, and so the speed)
+        if let Some(i) = buf.as_instruction()
+            && i.get_opcode() == inkwell::values::InstructionOpcode::Alloca
+        {
+            i.set_alignment(64).map_err(|e| e.to_string())?;
+        }
+        let t = self.module.get_triple().as_str().to_string_lossy().to_string();
+        if self.stack_probed() && !t.contains("windows") && let Some(f) = self.cur_fn {
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_string_attribute("probe-stack", "inline-asm"));
+        }
+        Ok(buf)
+    }
+
     fn entry_alloca_ty(&self, t: BasicTypeEnum<'ctx>, name: &str) -> R<PointerValue<'ctx>> {
         let f = self.cur_fn.unwrap();
         let entry = f.get_first_basic_block().unwrap();
@@ -5993,7 +6091,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// A list of screen parts (`[ui::Node[M]]`): what `xs ¨ row` makes in
     /// a `view`.
-    fn screen_rows(&self, t: Ty) -> bool {
+    pub(crate) fn screen_rows(&self, t: Ty) -> bool {
         let Ty::Arr(El::Obj(id), _) = t else { return false };
         let td = &self.p.types[types::obj_tid(id)];
         let m = &self.p.mods[td.module];
