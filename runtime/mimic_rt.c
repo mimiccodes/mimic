@@ -820,7 +820,7 @@ static size_t elsize(int dt) {
     case MIM_BOXED:
     case MIM_OBJ:
     case MIM_FN:
-    case MIM_MAP: return sizeof(void *);
+    case MIM_MAP: return sizeof(uint64_t); /* (a map's words: 8 bytes on every target, mimic_std.c) */
     default: return 1;
     }
 }
@@ -1785,7 +1785,7 @@ static void release_all(mim_val **items, int64_t n) {
         if (v->dtype == MIM_OBJ) {
             if (v->desc) raw = v->desc->raw;
         } else if (__builtin_expect(v->dtype == MIM_MAP, 0)) {
-            map_forget_words(v); /* (keys or values kept as numbers: cleared, no handles) */
+            map_forget_words(v); /* (its handles laid out as the walk reads them) */
         }
         for (int64_t i = 0; i < v->len; i++) {
             if (i < 64 && (raw >> i) & 1) continue; /* a number, not a handle */
