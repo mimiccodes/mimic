@@ -191,6 +191,15 @@ Valid programs written at random and run five ways (release and debug, with the 
 | ✅ A sized list longer than 16 (`[i64 × 81]`) is checked when written out and for constant indices (E0217), but a list of unknown length bound to one is not checked when running, and it lives on the heap | lists of up to 16 (`[i64 × 9]` rows) | 0.4.4 (the length carried for any size, the list on the stack); ✅ 0.4.4: its length checked where it is bound, as a shorter one's (still on the heap) |
 | Speed given back for two correctness fixes (0.4.3): list headers and record fields read as memory that never changes (`invariant.load`) let LLVM move a read past the release of its value, or past an in-place change, and give a wrong answer; the reads are plain now, told apart from the numbers a loop writes (TBAA). `lcs` is up to 20% slower (Windows and Linux runners), `regex` 5–6% on one core (Windows and macOS) (accepted by the owner) | none | 0.4.4 (a value marked unchanging only over the code where it is alive and not changed: `llvm.invariant.start`/`end`, or scoped alias information, per loop) |
 
+## Found by reviews of compiler changes
+
+Before a change that could give a wrong answer is merged, a separate review writes programs meant to break it and runs them with the compiler before and after. These are bugs it found that were already there.
+
+| Gap | Workaround now | Version |
+|---|---|---|
+| A record whose list field is taken as a list of a fixed length from its uses (`Box { xs: ⍳ 3 }` and later `{ b with xs: … }` with 15 elements) does not build: E0905 (LLVM rejects the generated `insertvalue`), or the program stops with "record: expected a list of 15 integers". Found reviewing escape analysis (#385), 2026-12-12 | give the field its type in the record (`xs: [i64]`) | 0.4.4 |
+| A program stopped by `bytes::from` on a value outside 0 … 255, on several cores, names a different index from run to run (the first one some chunk reached, not the lowest: 65536 or 81920 for a bad byte at 60000); on one core it names the right one. Found reviewing narrow integers (#389, #391), 2026-12-12 | `MIMIC_THREADS=1` to find the first bad index | 0.4.4 |
+
 ## Found by the held-out set
 
 The held-out set (`bench/heldout/`) is 40 programs written plainly from the tutorial alone, never used for tuning (BENCHMARK.md has its numbers). Its first measurement (2026-11-24, 0.4.3-dev): 15 of the 40 run in Mimic, all with the right output, at 8.5–10× C on one core (geometric mean); 25 fail. Each slow spot here gets a corpus program of its own to tune on; the held-out programs are never changed for speed.
