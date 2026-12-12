@@ -363,6 +363,10 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         cur_fn: None,
         cur_mod: 0,
         cur_fid: None,
+        stack_out: None,
+        cycles: None,
+        ir_inlined: Vec::new(),
+        hint_saved: Vec::new(),
         cur_spec: None,
         cur_ret: Ty::Unit,
         ret_what: String::new(),
@@ -896,6 +900,17 @@ struct Cg<'ctx, 'p> {
     cur_mod: ModId,
     /// the function being compiled (its parameters count in purity questions)
     cur_fid: Option<usize>,
+    /// The stack block (and the elements it holds) the IR's next map writes
+    /// its list into when it fits (escape.rs; fuse.rs stack_vec).
+    stack_out: Option<(PointerValue<'ctx>, u64)>,
+    /// For each function, whether it may call itself again before it
+    /// returns (ir.rs `in_cycle`), worked out once.
+    cycles: Option<Vec<bool>>,
+    /// The bodies inlined in the IR function being compiled (its
+    /// `Function::inlined`): a map's elements in one compiled with its types.
+    ir_inlined: Vec<(usize, Rc<Spec>)>,
+    /// What lowering's `enter` replaced (the function, its module and types).
+    hint_saved: Vec<(Option<Rc<Spec>>, ModId, Option<usize>)>,
     cur_spec: Option<Rc<Spec>>,
     cur_ret: Ty,
     ret_what: String,
@@ -3373,6 +3388,50 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// A stack slot of an arbitrary LLVM type, in the entry block.
+    /// Whether code for this target may keep lists on the stack past a
+    /// page: Windows probes big frames itself (`__chkstk`); x86-64,
+    /// AArch64 and RISC-V elsewhere are told to (`probe-stack`). Others
+    /// keep a page at most.
+    fn stack_probed(&self) -> bool {
+        let t = self.module.get_triple().as_str().to_string_lossy().to_string();
+        t.contains("windows") || ["x86_64", "aarch64", "arm64", "riscv64"].iter().any(|a| t.starts_with(a))
+    }
+
+    /// The bytes of lists a function may keep on its stack (escape.rs).
+    pub(crate) fn stack_budget_bytes(&self) -> u64 {
+        let t = self.module.get_triple().as_str().to_string_lossy().to_string();
+        if t.starts_with("bpf") || t.starts_with("nvptx") || t.starts_with("amdgcn") || t.starts_with("spirv") {
+            0
+        } else if self.stack_probed() {
+            64 << 10
+        } else {
+            4 << 10
+        }
+    }
+
+    /// A stack block for a list of up to `cap` numbers (header and
+    /// elements, laid out as a list on the heap), in the function's entry
+    /// block. A function holding any probes its stack as it grows past a
+    /// page (LLVM probes only a frame larger than that, whatever its blocks
+    /// add up to; Windows does so on its own).
+    pub(crate) fn stack_block(&self, cap: u64) -> R<PointerValue<'ctx>> {
+        let words = (mimic_ir::escape::HEADER / 8 + cap) as u32;
+        let at = self.ctx.i64_type().array_type(words);
+        let buf = self.entry_alloca_ty(at.into(), "stack_list")?;
+        // (on a cache line of its own: where it fell decided whether vector
+        // loads of its elements split across lines, and so the speed)
+        if let Some(i) = buf.as_instruction()
+            && i.get_opcode() == inkwell::values::InstructionOpcode::Alloca
+        {
+            i.set_alignment(64).map_err(|e| e.to_string())?;
+        }
+        let t = self.module.get_triple().as_str().to_string_lossy().to_string();
+        if self.stack_probed() && !t.contains("windows") && let Some(f) = self.cur_fn {
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_string_attribute("probe-stack", "inline-asm"));
+        }
+        Ok(buf)
+    }
+
     fn entry_alloca_ty(&self, t: BasicTypeEnum<'ctx>, name: &str) -> R<PointerValue<'ctx>> {
         let f = self.cur_fn.unwrap();
         let entry = f.get_first_basic_block().unwrap();
@@ -5737,7 +5796,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// A list of screen parts (`[ui::Node[M]]`): what `xs ¨ row` makes in
     /// a `view`.
-    fn screen_rows(&self, t: Ty) -> bool {
+    pub(crate) fn screen_rows(&self, t: Ty) -> bool {
         let Ty::Arr(El::Obj(id), _) = t else { return false };
         let td = &self.p.types[types::obj_tid(id)];
         let m = &self.p.mods[td.module];
