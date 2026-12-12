@@ -74,7 +74,8 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         let mut ranges = vec![(params[0].clone(), Some(param))];
         for (n, _) in caps {
-            ranges.push((n.clone(), self.lookup(n).and_then(|l| l.range)));
+            // (a `mut` capture's range is not its value's for certain)
+            ranges.push((n.clone(), self.lookup(n).filter(|l| !l.mutable).and_then(|l| l.range)));
         }
         for w in [16, 32] {
             let name = format!("{}.narrow{w}", like.get_name().to_string_lossy());
@@ -296,8 +297,11 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             // by another number above 0, of a number not negative: the
             // unsigned instructions, as floored division is then
+            // (by the constant itself: the right operand's narrow value is
+            // only known to be exact where its range says so)
             BinOp::Mod | BinOp::IntDiv if nonneg(ex) && kb.is_some_and(|k| k > 0 && k < (1i64 << w)) => {
-                let v = if op == BinOp::Mod { b_.build_int_unsigned_rem(x, y, "").ok()? } else { b_.build_int_unsigned_div(x, y, "").ok()? };
+                let k = konst(kb?);
+                let v = if op == BinOp::Mod { b_.build_int_unsigned_rem(x, k, "").ok()? } else { b_.build_int_unsigned_div(x, k, "").ok()? };
                 self.nw_settle(v, w, range, w)
             }
             BinOp::Max | BinOp::Min => {
