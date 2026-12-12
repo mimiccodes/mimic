@@ -58,10 +58,20 @@ fn insts(b: BasicBlock<'_>) -> Vec<InstructionValue<'_>> {
 
 impl<'ctx> Cg<'ctx, '_> {
     /// `f`'s own loops (headers `body`, `row`, `col`) testing values from
-    /// outside them two or more times: each copied once, the copy, with
+    /// outside them `least` times or more: each copied once, the copy, with
     /// every such test answered, run when all of them hold. Whether any was.
-    pub(crate) fn merge_checks(&self, f: FunctionValue<'ctx>) -> R<bool> {
+    pub(crate) fn merge_checks(&self, f: FunctionValue<'ctx>, least: usize) -> R<bool> {
         let b = self.ctx.create_builder();
+        let lo = f.get_nth_param(1);
+        let starts_at_lo = |h: BasicBlock<'ctx>| {
+            insts(h).into_iter().take_while(|i| i.get_opcode() == InstructionOpcode::Phi).any(|i| {
+                // (`lo` itself, or frozen)
+                let is_lo = |v: inkwell::values::BasicValueEnum<'ctx>| {
+                    Some(v) == lo || v.as_instruction_value().is_some_and(|x| x.get_opcode() == InstructionOpcode::Freeze && x.get_operand(0).and_then(|o| o.value()) == lo)
+                };
+                inkwell::values::PhiValue::try_from(i).is_ok_and(|p| p.get_incomings().any(|(v, _)| is_lo(v)))
+            })
+        };
         let mut any = false;
         let mut done: HashSet<usize> = HashSet::new();
         // (one loop at a time, the blocks read again after each: a copy
@@ -83,7 +93,9 @@ impl<'ctx> Cg<'ctx, '_> {
                 let Some(t) = b.get_terminator() else { continue };
                 for h in succs(t) {
                     let n = h.get_name().to_bytes();
-                    let own = n.split(|&c| c == b'.').next().is_some_and(|n| matches!(n, b"body" | b"col" | b"row"));
+                    // (or a header LLVM merged into a block of the body, as
+                    // `div_done7.i`: its phi starts at the kernel's `lo`)
+                    let own = n.split(|&c| c == b'.').next().is_some_and(|n| matches!(n, b"body" | b"col" | b"row")) || starts_at_lo(h);
                     let phi = h.get_first_instruction().is_some_and(|i| i.get_opcode() == InstructionOpcode::Phi);
                     let side = n.ends_with(b"preloop") || n.ends_with(b"postloop") || n.windows(5).any(|w| w == b".fast");
                     if own && phi && !side && !done.contains(&id(h)) && at.get(&id(h)).is_some_and(|&j| j <= i) {
@@ -132,7 +144,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 };
                 tests.push((t, c.into_int_value(), way));
             }
-            if tests.len() < 2 {
+            if tests.len() < least.max(1) {
                 continue;
             }
             // (what the loop makes is used after it only by the phis of the
