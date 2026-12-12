@@ -567,7 +567,7 @@ impl Lower<'_> {
             self.tail_self.last_mut()?.3.push(next);
             return Some(next);
         }
-        if f == self.fid || self.inside.contains(&f) || d.params.len() != args.len() || self.inline_depth > 0 {
+        if f == self.fid || self.inside.contains(&f) || d.params.len() != args.len() || self.inline_depth > 0 || returns(&d.body) {
             return None;
         }
         let key = self.spec.calls.get(&id(e))?.clone();
@@ -1606,7 +1606,7 @@ impl Lower<'_> {
         }
         let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return None };
         let FnKind::User(d) = &self.p.fns[f].kind else { return None };
-        if f == self.fid || !d.body.stmts.is_empty() || d.body.tail.is_none() || d.params.len() != args.len() {
+        if f == self.fid || !d.body.stmts.is_empty() || d.body.tail.is_none() || d.params.len() != args.len() || returns(&d.body) {
             return None;
         }
         let key = self.spec.calls.get(&id(e))?.clone();
@@ -1818,6 +1818,13 @@ impl Lower<'_> {
     fn embed_as(&mut self, r: &mut Region, e: &Expr, ty: Ty) -> Option<Val> {
         // (a lambda on its own is a function value: not an IR type anyway)
         if matches!(e.kind, ExprKind::Lambda { .. }) {
+            return None;
+        }
+        // (a `return` in it: the old path would leave the function there,
+        // past the releases of what the IR holds (a parameter taken over
+        // leaked), and, in a body lowered in place, leave the caller)
+        if has_stmt(e, &|s| matches!(s, Stmt::Return(..))) {
+            self.why_not(format!("line {}:{}: a `return` inside an expression left to the old path", e.span.line, e.span.col));
             return None;
         }
         if self.takes_var(e) {
@@ -2865,6 +2872,42 @@ fn block_of(x: &Expr) -> Option<&Block> {
 
 /// Whether a block inside `e` (`e`'s own included, loops' bodies too, not
 /// one inside a lambda) has a statement `pred` holds for.
+/// Whether a function's body holds a `return` anywhere (a lambda's
+/// included, to be safe). Such a body is never lowered in place: an
+/// expression holding it may be left to the old path (embedded), which
+/// compiles `return` as leaving the function it is compiled in, which
+/// would then be the caller.
+fn returns(b: &Block) -> bool {
+    let is_ret = |s: &Stmt| matches!(s, Stmt::Return(..));
+    fn top(b: &Block, is_ret: &dyn Fn(&Stmt) -> bool) -> bool {
+        b.stmts.iter().any(|s| {
+            is_ret(s)
+                || match s {
+                    Stmt::While { body, .. } => top(body, is_ret),
+                    Stmt::LetElse { els, .. } => top(els, is_ret),
+                    _ => false,
+                }
+        })
+    }
+    if top(b, &is_ret) {
+        return true;
+    }
+    let mut found = false;
+    b.walk(&mut |x| {
+        if let Some(inner) = block_of(x)
+            && top(inner, &is_ret)
+        {
+            found = true;
+        }
+        if let ExprKind::Lambda { body, .. } = &x.kind
+            && has_stmt(body, &is_ret)
+        {
+            found = true;
+        }
+    });
+    found
+}
+
 fn has_stmt(e: &Expr, pred: &dyn Fn(&Stmt) -> bool) -> bool {
     fn scan(b: &Block, pred: &dyn Fn(&Stmt) -> bool) -> bool {
         b.stmts.iter().any(|s| {

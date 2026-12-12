@@ -39,7 +39,11 @@ fn region(r: &mut Region, uses: &[u32]) {
     }
     let mut k = 0;
     while k < r.insts.len() {
-        if !append_one(r, k, uses) {
+        if append_one(r, k, uses) {
+            // (the concat and the empty list before it are gone: what
+            // followed the concat is now at k - 1)
+            k -= 1;
+        } else {
             k += 1;
         }
     }
