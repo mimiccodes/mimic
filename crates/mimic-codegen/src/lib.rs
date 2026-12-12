@@ -406,6 +406,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         pending_below: None,
         pending_iota: None,
         hdr_pre: HashMap::new(),
+        fld_pre: HashMap::new(),
         hdr_use: None,
         iv32: false,
         rt_skip: false,
@@ -997,6 +998,13 @@ struct Cg<'ctx, 'p> {
     /// starts (keyed by its slot): read there, before anything that may
     /// leave the loop, the reads leave the loop the lambda runs in
     hdr_pre: HashMap<PointerValue<'ctx>, (IntValue<'ctx>, IntValue<'ctx>)>,
+    /// a captured record's list fields a lambda indexes, each read once
+    /// where the lambda starts with its kind and length (keyed by the
+    /// record's slot and the field's name): the record is borrowed for the
+    /// whole lambda, so its fields cannot change or be released there, and
+    /// read before anything that may leave the loop, the field's pointer is
+    /// known readable before the loop and its reads leave the loop with it
+    fld_pre: HashMap<(PointerValue<'ctx>, String), (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)>,
     /// those of the list the next `index_fast` reads
     hdr_use: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
     /// a kernel's copy counting its index in 32 bits is being made
@@ -2642,6 +2650,39 @@ impl<'ctx> Cg<'ctx, '_> {
             });
         }
         self.fixed_from(el, &elems)
+    }
+
+    /// The list fields of the captured record `rec` (type `t`, named `name`
+    /// in the lambda, in `slot`) that `body` indexes (`name.f[i]`), read
+    /// here where the lambda starts, with their kind and length
+    /// ([`Cg::fld_pre`]).
+    fn pre_read_fields(&mut self, rec: PointerValue<'ctx>, t: u32, name: &str, slot: PointerValue<'ctx>, body: &Expr) -> R<()> {
+        let (p, tid) = (self.p, types::obj_tid(t));
+        let mimic_syntax::ast::TypeKind::Record(fs) = &p.types[tid].decl.kind else { return Ok(()) };
+        let mut used: Vec<String> = Vec::new();
+        body.walk(&mut |x| {
+            if let ExprKind::Index { base, .. } = &x.kind
+                && let ExprKind::Field { base: rb, name: f } = &base.kind
+                && matches!(&rb.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name)
+                && !used.contains(f)
+            {
+                used.push(f.clone());
+            }
+        });
+        let i64t = self.ctx.i64_type();
+        for (k, (fname, ft, _)) in fs.iter().enumerate() {
+            let fty = types::field_type(p, tid, Ty::Obj(t), ft);
+            if !used.contains(fname) || fuse::index_el(fty).is_none() || fixed(fty).is_some() || self.raw_field(tid, None, k).is_some() {
+                continue;
+            }
+            let fv = self.field_ptr(V::P(rec, false), t, fname, fty)?;
+            let kind = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), fv, 1, "").s()?, "kind").s()?;
+            self.tbaa(kind, "header")?;
+            let len = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), fv, 3, "").s()?, "len").s()?;
+            self.tbaa(len, "header")?;
+            self.fld_pre.insert((slot, fname.clone()), (fv, kind.into_int_value(), len.into_int_value()));
+        }
+        Ok(())
     }
 
     /// The field `name` of record `b` (of type `t`, boxed), read straight
@@ -5012,7 +5053,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let iota = self.pending_iota.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64));
         let rt_skip = std::mem::take(&mut self.rt_skip);
         let facts = (std::mem::take(&mut self.below), std::mem::take(&mut self.ge), std::mem::take(&mut self.kinded));
-        let rt_facts = (self.iota_param.take(), std::mem::take(&mut self.rt_caps), std::mem::take(&mut self.hdr_pre));
+        let rt_facts = (self.iota_param.take(), std::mem::take(&mut self.rt_caps), std::mem::take(&mut self.hdr_pre), std::mem::take(&mut self.fld_pre));
         let outer_split = self.split.take();
         let r = self.in_new_fn(f, |cg| {
             cg.cur_ret = rt;
@@ -5074,6 +5115,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     cg.tbaa(len, "header")?;
                     cg.hdr_pre.insert(locals[i].slot, (kind.into_int_value(), len.into_int_value()));
                 }
+                if let (Ty::Obj(t), true) = (*pt, p.is_pointer_value()) {
+                    cg.pre_read_fields(p.into_pointer_value(), t, &names[i], locals[i].slot, body)?;
+                }
             }
             if !own_first && !rt_skip {
                 cg.rt_caps = locals[params.len()..].iter().map(|l| l.slot).collect();
@@ -5093,7 +5137,7 @@ impl<'ctx> Cg<'ctx, '_> {
         });
         self.split = outer_split;
         (self.below, self.ge, self.kinded) = facts;
-        (self.iota_param, self.rt_caps, self.hdr_pre) = rt_facts;
+        (self.iota_param, self.rt_caps, self.hdr_pre, self.fld_pre) = rt_facts;
         r?;
         Ok((f, pts, rt))
     }
@@ -9371,12 +9415,21 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     _ => None,
                 };
-                let b = match lent {
-                    Some((slot, lt)) => {
+                // a captured record's list field, read where the lambda starts
+                let pre = match &base.kind {
+                    ExprKind::Field { base: rb, name: fname } => match &rb.kind {
+                        ExprKind::Path(p) if p.len() == 1 => self.lookup(&p[0]).and_then(|l| self.fld_pre.get(&(l.slot, fname.clone())).copied()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let b = match (lent, pre) {
+                    (_, Some((fv, _, _))) => V::P(fv, false),
+                    (Some((slot, lt)), None) => {
                         let bv = self.b.build_load(self.repr(lt), slot, "").s()?;
                         self.val_of(bv, lt, false)
                     }
-                    None => self.expr(base)?,
+                    (None, None) => self.expr(base)?,
                 };
                 let b = self.boxed(b)?;
                 let i = self.expr(index)?;
@@ -9384,6 +9437,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let bound = self.bound_of(base, index)?;
                 self.elem_hint = self.elems_of(base);
                 self.hdr_use = match &base.kind {
+                    _ if pre.is_some() => pre.map(|(_, k, n)| (k, n)),
                     ExprKind::Path(p) if p.len() == 1 && lent.is_none() => self.lookup(&p[0]).and_then(|l| self.hdr_pre.get(&l.slot).copied()),
                     _ => None,
                 };
