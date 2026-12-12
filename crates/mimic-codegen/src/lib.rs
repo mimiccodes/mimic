@@ -233,11 +233,8 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // a branch before it, for an arm thought costly to compute: a
         // fact turning `(s - 1) ⌈ 0` into a saturating subtract made
         // traffic's select on a hash a branch mispredicted one time in
-        // four (+30% on Zen 5). And on arm64 the same: the select
-        // optimisation of generic and Neoverse models turned `ising`'s
-        // Metropolis test, random, into a branch once its loop lost its
-        // index checks (2.7× slower; Apple's models keep `csel`)
-        let args = [c"mimic".as_ptr(), c"-x86-cmov-converter=false".as_ptr(), c"-disable-cgp-select2branch".as_ptr(), c"-aarch64-select-opt=false".as_ptr()];
+        // four (+30% on Zen 5)
+        let args = [c"mimic".as_ptr(), c"-x86-cmov-converter=false".as_ptr(), c"-disable-cgp-select2branch".as_ptr()];
         unsafe { inkwell::llvm_sys::support::LLVMParseCommandLineOptions(args.len() as i32, args.as_ptr(), std::ptr::null()) };
     });
     let triple = match &settings.triple {
@@ -573,6 +570,19 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                 // one copy without them, as above)
                 if cg.merge_checks(f, 1)? {
                     cg.run_on(f, KERNEL_SPLIT, &tm)?;
+                    // (its selects kept as selects on arm64: with the tests
+                    // gone, the select optimisation of generic and Neoverse
+                    // models made `ising`'s Metropolis test, random, a
+                    // branch, 2.7× slower; off for the whole program, it
+                    // cost `hull` 46%, whose branches it predicts)
+                    if triple.as_str().to_string_lossy().starts_with("aarch64") || triple.as_str().to_string_lossy().starts_with("arm64") {
+                        let old = f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, "target-features");
+                        let feats = match old.as_ref().map(|a| a.get_string_value().to_string_lossy().into_owned()) {
+                            Some(o) if !o.is_empty() => format!("{o},-enable-select-opt"),
+                            _ => "-enable-select-opt".to_string(),
+                        };
+                        f.add_attribute(inkwell::attributes::AttributeLoc::Function, cg.ctx.create_string_attribute("target-features", &feats));
+                    }
                 }
             }
         }
