@@ -162,9 +162,11 @@ pub fn worth(f: &Function) -> bool {
     // from one embedded expression to the next: the old path, compiling the
     // body whole, fuses and vectorizes across them (`nbody`'s `step`)
     let regs = f.params.iter().map(|p| p.1).chain([f.ret]).any(|t| matches!(t, Ty::Agg(_)));
-    // (a list made on the stack, not the heap: what the old path cannot do,
-    // `nbody`'s 25 pulls a step)
-    !embeds || work || (regs && !chained) || !f.stack.is_empty()
+    // (a list made on the stack, not the heap: what the old path cannot do.
+    // Not where the body hands lists from one embedded expression to the
+    // next either: `nbody`'s step, its 25 pulls on the stack but split into
+    // embeddings, was 16% slower on an Intel Xeon, 5-14% faster elsewhere)
+    !embeds || work || ((regs || !f.stack.is_empty()) && !chained)
 }
 
 pub mod copies;
