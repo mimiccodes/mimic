@@ -1663,7 +1663,7 @@ static mim_val *alloc(int dtype, int rank, int64_t len) {
 void mim_release(mim_val *v);
 
 static void map_dealloc_meta(mim_val *m);
-static int64_t map_kinds(const mim_val *m);              /* (mimic_std.c) */
+static void map_forget_words(mim_val *m);               /* (mimic_std.c) */
 static mim_val *map_key_box(const mim_val *m, int64_t e); /* owned */
 static mim_val *map_val_box(const mim_val *m, int64_t e); /* owned */
 
@@ -1782,17 +1782,9 @@ static void release_all(mim_val **items, int64_t n) {
         mim_val *v = st[--top];
         mim_val **hs = (mim_val **)v->data;
         uint64_t raw = v->dtype == MIM_OBJ && v->desc ? v->desc->raw : 0;
-        /* a map's keys or values kept as numbers: no handles on that side */
-        int64_t mk = v->dtype == MIM_MAP ? map_kinds(v) : 0, step = 1, from = 0;
-        if (mk) {
-            if ((mk & 0xff) && (mk >> 8)) { /* numbers both sides */
-                free_block(h, v);
-                continue;
-            }
-            step = 2;
-            from = (mk & 0xff) ? 1 : 0;
-        }
-        for (int64_t i = from; i < v->len; i += step) {
+        /* (a map's keys or values kept as numbers: cleared, no handles) */
+        if (__builtin_expect(v->dtype == MIM_MAP, 0)) map_forget_words(v);
+        for (int64_t i = 0; i < v->len; i++) {
             if (i < 64 && (raw >> i) & 1) continue; /* a number, not a handle */
             mim_val *c = hs[i];
             if (!drop_ref(c)) continue;

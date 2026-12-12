@@ -1747,7 +1747,17 @@ static mim_val *map_alloc_k(int64_t cap, int64_t kinds) {
 
 static mim_val *map_alloc(int64_t cap) { return map_alloc_k(cap, 0); }
 
-static int64_t map_kinds(const mim_val *m) { return MAP_META(m)->kinds; }
+/* a map being freed: the words it keeps numbers in cleared, so that only
+ * its handles are released */
+static void map_forget_words(mim_val *m) {
+    map_meta *meta = MAP_META(m);
+    if (!meta->kinds) return;
+    uint64_t *ew = MAP_WORDS(m);
+    for (int64_t e = 0; e < meta->count; e++) {
+        if (MAP_KK(meta)) ew[2 * e] = 0;
+        if (MAP_VK(meta)) ew[2 * e + 1] = 0;
+    }
+}
 
 /* a word of a map's entry as a value (owned): a number of its kind boxed,
  * a handle retained */
