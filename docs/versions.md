@@ -163,7 +163,7 @@ Alongside these, each in the release where it is ready, with no new syntax:
 
 ### 0.4.4 audit (2026-12-10)
 
-Everything planned for 0.4.4 (its row above, and the rows of [gaps.md](gaps.md) whose version names 0.4.4), checked against `dev` at 4edcb29: the commits since the `v0.4.3` tag (#212 to #374), their tests and the gap rows. **Done** means the plan's words are met; **Partial** says what is left; **Moved** only where the owner approved the move. In all: 14 done, 14 partial, 4 not started, 1 moved.
+Everything planned for 0.4.4 (its row above, and the rows of [gaps.md](gaps.md) whose version names 0.4.4), checked against `dev` at 4edcb29: the commits since the `v0.4.3` tag (#212 to #374), their tests and the gap rows. **Done** means the plan's words are met; **Partial** says what is left; **Moved** only where the owner approved the move. In all: 15 done, 13 partial, 4 not started, 1 moved.
 
 **The speed goal.** The held-out set on one core, `dev` 4edcb29 (2026-12-10): geometric mean 1.42× C on Linux, 1.40–1.41× on macOS, 1.41× on Windows; the slowest program 2.87× (`brackets` on Linux, `sudokucheck` on macOS). That is within the stage's closing target (1.5× geometric mean, no program above 3×, on every system), from 3.61× at 0.4.3. The margin is thin: the slowest program is 0.13× under the line, and held-out programs that run 30 to 60 ms moved 20 to 40% between runs on the shared macOS runners (#374 now times C and Mimic in turns). The target belongs to the stage's close (0.4.13), so it has to hold until then.
 
@@ -199,7 +199,7 @@ Everything planned for 0.4.4 (its row above, and the rows of [gaps.md](gaps.md) 
 | Done when: `qoi` within 1.5× of C | Moved | To 0.4.5, approved by the owner 2026-12-01 (#276) |
 | A value marked unchanging only where it is (`llvm.invariant.start`/`end`), to win back what 0.4.3's correctness fixes cost `lcs` and `regex` | Not started | Gaps row on speed given back |
 | `fenwick` on Zen 5 | Not started | Gaps row: a profile on Zen 5 to find what made the heavier loop fast |
-| A pass over an array without checks (`crc32`, `adler32`, …) | Partial | Its tuple in registers since 0.4.1; the gaps row does not record whether range analysis took the reads' checks away |
+| A pass over an array without checks (`crc32`, `adler32`, …) | Done | Its tuple in registers since 0.4.1; checks proven away in 0.4.4: a loop's counter below where it ends, a state part's range from its step, a map's elements' range from its body, and an index into a list made before the loop checked once before it. The hot loops of `crc32` and `adler32` carry no check (`crc32` −30% instructions, `adler32` −7%; gaps row) |
 | `flatten` of any list typed | Partial | Lists of numbers and of bytes (#284, #285); anything else untyped |
 | The other 0.4.4 gap rows | Done | `test` a keyword only before a test's name (#288), a lambda's `let` named like a prelude function (#355), a training loop's tapes released (#289), `mimic why` on `⊠` (#266), `math::pi` without `()` (#263), runtime-range checks (#267), `¨` making text (#278), lists of records in the IR (#289), rows and columns from an index (#287), each list's range (#291), `lz77` copying nothing |
 
