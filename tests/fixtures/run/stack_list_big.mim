@@ -1,0 +1,19 @@
+module main
+
+// a list the stack holds (up to 64 KB) and one too big for it (made on the
+// heap), each made many times
+
+fn fits(k: i64) -> i64 {
+    let xs = ⍳ 8000 ¨ (i => (i * k) % 97)
+    (xs ▷ +/) + xs[7999]
+}
+
+fn too_big(k: i64) -> i64 {
+    let xs = ⍳ 20000 ¨ (i => (i + k) % 89)
+    (xs ▷ +/) + xs[19999]
+}
+
+fn main() {
+    print(⍳ 50 ¨ (k => fits(k)) ▷ +/)
+    print(⍳ 50 ¨ (k => too_big(k)) ▷ +/)
+}
