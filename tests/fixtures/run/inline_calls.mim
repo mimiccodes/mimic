@@ -1,0 +1,97 @@
+module main
+
+// Small functions handed a list, or giving one, are lowered in place where
+// they are called (the IR's general inlining): what the passes after it do
+// across the call (fusion, reuse in place) must not change any result.
+
+type Stats = { lo: i64, hi: i64, sum: i64 }
+
+// a helper of several statements: the caller's map fused into its sum
+fn energy(xs: [f64]) -> f64 {
+    let sq = xs × xs
+    let s = +/ sq
+    s / 2.0
+}
+
+// giving a list: read by the caller's reduction
+fn scaled(xs: [i64], k: i64) -> [i64] {
+    let ys = xs × k
+    ys + 1
+}
+
+// giving a record made from a list
+fn stats(xs: [i64]) -> Stats {
+    Stats { lo: ⌊/ xs, hi: ⌈/ xs, sum: +/ xs }
+}
+
+// giving a tuple of numbers
+fn ends(xs: [i64]) -> (i64, i64) {
+    (xs[0], xs[≢ xs - 1])
+}
+
+// giving an Option
+fn first_big(xs: [i64], t: i64) -> Option[i64] {
+    let big = xs ⌿ (xs ¨ (x => x > t))
+    if ≢ big == 0 { None } else { Some(big[0]) }
+}
+
+// handed a lambda
+fn apply_sum(xs: [i64], f: fn(i64) -> i64) -> i64 {
+    xs ¨ f ▷ +/
+}
+
+// generic: one body, two specialisations
+fn twice(xs) { xs + xs }
+
+// a `return` leaves the helper, not its caller
+fn clamp_len(xs: [i64], n: i64) -> [i64] {
+    if ≢ xs <= n { return xs }
+    xs ↑ n
+}
+
+// changes the list it is handed: in place only where the caller's list dies
+fn bump(xs: [i64], i: i64) -> [i64] {
+    let ys = put(xs, i, xs[i] + 100)
+    push(ys, 7)
+}
+
+// recursion stays a call
+fn halve(xs: [i64]) -> [i64] {
+    if ≢ xs <= 1 { xs } else { halve(xs ↑ (≢ xs div 2)) }
+}
+
+fn both(a: [i64], b: [i64]) -> [i64] { a + b }
+
+fn main() {
+    let v = ⍳ 1000
+    let f = v × 0.5
+    print(energy(f × 2.0))
+    print(scaled(v, 3) ▷ +/)
+    let s = stats(v - 500)
+    print("{s.lo} {s.hi} {s.sum}")
+    let (a, b) = ends(scaled(v, 2))
+    print("{a} {b}")
+    print(first_big(v, 990))
+    print(first_big(v, 5000))
+    print(apply_sum(v, x => x * x % 7))
+    print(twice(v) ▷ +/)
+    print(twice(f) ▷ +/)
+    print(clamp_len(v, 5))
+    print(≢ clamp_len(v, 5000))
+    // the caller's list is read again after: the helper must copy it
+    let w = ⍳ 6
+    let w2 = bump(w, 2)
+    print("{w} {w2}")
+    // the caller's list dies at the call: changed in place
+    print(bump(⍳ 6 × 2, 3))
+    print(halve(v))
+    // called in a loop
+    let mut t = 0
+    for i in 0 ‥ 50 {
+        t = t + (scaled(v, i) ▷ +/) + (both(v, v ↓ 0) ▷ ⌈/)
+    }
+    print(t)
+    // called inside a parallel map's function
+    print(⍳ 8 ¨ (k => scaled(v, k) ▷ +/))
+    print(⍳ 4 ¨ (k => energy(f × 1.5) + 0.0 * energy(f)))
+}

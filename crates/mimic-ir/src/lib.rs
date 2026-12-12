@@ -29,6 +29,15 @@ pub fn inline_steps() -> bool {
     *ON.get_or_init(|| std::env::var("MIMIC_INLINE_STEPS").as_deref() != Ok("0"))
 }
 
+/// Whether a call handing a list to a small user function, or given one by
+/// it, has the function's body lowered in place, so the passes after
+/// lowering (fusion, ownership, escape, ranges) see through the call
+/// (`MIMIC_INLINE=0`: not, to compare).
+pub fn inline_calls() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_INLINE").as_deref() != Ok("0"))
+}
+
 /// Whether loops may keep a record's fields or a list's length in
 /// registers (`MIMIC_REG_LOOPS=0`: not, to compare; `rec=0`: lists only).
 pub fn reg_loops() -> (bool, bool) {
@@ -141,6 +150,7 @@ pub fn worth(f: &Function) -> bool {
     !embeds || work || (regs && !chained)
 }
 
+pub mod append;
 pub mod copies;
 pub mod fold;
 pub mod fuse;
@@ -156,6 +166,44 @@ use std::fmt::{self, Write as _};
 /// `settle`), a scan, a matrix product, a gather, or recursion. A plain `¨`
 /// or `⍳` is not: `rle`'s pairs map a run of one or two. Used to keep such
 /// a function's map parallel (`flatten(⍳ n ¨ f)`: chacha20's blocks).
+/// Whether the user function `f` may call itself, directly or through
+/// other user functions (a call, or a function named as a value: `xs ¨ g`).
+/// Lowering such a function in place would not end; a chain deeper than 16
+/// counts as one.
+pub fn calls_back(p: &mimic_check::Program, f: mimic_check::FnId) -> bool {
+    use mimic_check::{FnKind, Resolved};
+    use mimic_syntax::ast::ExprKind;
+    let mut seen = vec![f];
+    let mut todo = vec![(f, 0u32)];
+    while let Some((g, depth)) = todo.pop() {
+        let FnKind::User(d) = &p.fns[g].kind else { continue };
+        let module = p.fns[g].module;
+        let mut found = false;
+        let mut next = Vec::new();
+        d.body.walk(&mut |x| {
+            if let ExprKind::Path(path) = &x.kind
+                && let Some(Resolved::Fn(h)) = p.lookup(module, path)
+                && matches!(p.fns[h].kind, FnKind::User(_))
+            {
+                if h == f {
+                    found = true;
+                }
+                next.push(h);
+            }
+        });
+        if found || depth > 16 {
+            return true;
+        }
+        for h in next {
+            if !seen.contains(&h) {
+                seen.push(h);
+                todo.push((h, depth + 1));
+            }
+        }
+    }
+    false
+}
+
 pub fn heavy_body(p: &mimic_check::Program, module: mimic_check::ModId, body: &mimic_syntax::ast::Expr) -> bool {
     use mimic_check::{FnKind, Resolved};
     use mimic_syntax::ast::ExprKind;
@@ -512,6 +560,9 @@ pub enum Op {
     /// step, the number of steps run before this one (0 ‥ count - 1): a
     /// `for i in a ‥ b` loop's counter, `a` added to it.
     Loop { init: Val, var: Val, count: Option<Val>, index: Option<Val>, done: Option<Region>, step: Region, moved: bool, extra: Vec<Val> },
+    /// Stops the program with this message when the truth value is true
+    /// (gives nothing): `⍳ n` of a negative `n` where a loop counts to it.
+    Check(Val, &'static str),
 }
 
 /// One change of a list of i64 (in a [`Op::With`]'s `changes`).
@@ -657,7 +708,7 @@ impl Op {
             Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Param(_) | Op::Take(_) => vec![],
             Op::Bin(_, a, b) | Op::Index(a, b, _, _) | Op::Set(a, _, b) | Op::GetAt(a, b) => vec![*a, *b],
             Op::SetAt(a, b, c) => vec![*a, *b, *c],
-            Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::IsOk(a) | Op::Payload(a) => vec![*a],
+            Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::IsOk(a) | Op::Payload(a) | Op::Check(a, _) => vec![*a],
             Op::Record { fields, .. } => fields.clone(),
             Op::With { base, fields, changes, .. } => std::iter::once(*base).chain(fields.iter().map(|f| f.1)).chain(changes.iter().flat_map(|(_, cs)| cs.iter().flat_map(|c| c.vals()))).collect(),
             Op::Put { list, index, value, .. } => vec![*list, *index, *value],
@@ -724,6 +775,11 @@ pub fn list_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Reg
             Op::Index(_, k, _, _) if *k != cur => {}
             Op::Push { list, value, moved: true } if *list == cur && *value != cur => cur = i.dst,
             Op::Put { list, index, value, moved: true } if *list == cur && *index != cur && *value != cur => cur = i.dst,
+            Op::Concat { list, value, moved: true } if *list == cur && *value != cur => cur = i.dst,
+            // a loop of its own over the list, kept in registers too (an
+            // inner flatten appending onto it: see `append`): handed the
+            // registers, it gives them back
+            Op::Loop { init, var: v2, count: Some(c), done: None, step: s2, moved: true, extra, .. } if *init == cur && *c != cur && extra.is_empty() && !s2.mentions(cur) && list_in_registers(*v2, i.ty, None, s2) => cur = i.dst,
             op => {
                 if op.operands().contains(&cur) || op.regions().iter().any(|r| r.mentions(cur)) {
                     return false;
@@ -959,6 +1015,9 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             Op::Concat { list, value, moved } => {
                 let _ = writeln!(out, "concat {}{list}, {value}: {}", if *moved { "move " } else { "" }, i.ty.name());
             }
+            Op::Check(c, msg) => {
+                let _ = writeln!(out, "check {c}: {msg:?}");
+            }
             Op::Join(ps) => {
                 let a: Vec<String> = ps
                     .iter()
@@ -1102,6 +1161,11 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
             Op::Bin(_, a, b) => {
                 ty(*a, types)?;
                 ty(*b, types)?;
+            }
+            Op::Check(c, _) => {
+                if ty(*c, types)? != Ty::Bool {
+                    return Err(format!("{}: a check of {c}, not a truth value", f.name));
+                }
             }
             Op::Un(_, a) => {
                 ty(*a, types)?;

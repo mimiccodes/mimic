@@ -1,0 +1,44 @@
+module main
+
+// `flatten(⍳ n ¨ (k => …))` of lists of i64 as a loop in the IR, each piece
+// appended to the list; a piece that is a helper's own flatten (lowered in
+// place) appends its numbers straight into the outer list.
+
+fn pairs(count: i64, v: i64) -> [i64] {
+    flatten(⍳ ((count + 254) div 255) ¨ (k => [count - k * 255 ⌊ 255, v]))
+}
+
+// a helper of several statements giving the piece
+fn ramp(k: i64) -> [i64] {
+    let base = k * 10
+    flatten(⍳ k ¨ (j => [base + j]))
+}
+
+// the inner list read before it is appended: made on its own
+fn sized(k: i64) -> [i64] {
+    let xs = flatten(⍳ k ¨ (j => [j, j]))
+    push(xs, ≢ xs)
+}
+
+// a list handed in, its pieces appended after it
+fn more(acc: [i64], k: i64) -> [i64] {
+    concat(acc, flatten(⍳ k ¨ (j => [j * j])))
+}
+
+fn main() {
+    let lens = [3 300 0 255 256 1 600]
+    let enc = flatten(⍳ (≢ lens) ¨ (r => pairs(lens[r], r + 10)))
+    print(enc)
+    print(flatten(⍳ 5 ¨ (k => ramp(k))))
+    print(flatten(⍳ 4 ¨ (k => sized(k))))
+    print(flatten(⍳ 0 ¨ (k => pairs(k, k))))
+    print(flatten(⍳ 3 ¨ (k => pairs(0, k))))
+    let start = [100 200]
+    let grown = more(start, 4)
+    print("{start} {grown}")
+    print(more(⍳ 3, 3))
+    let big = flatten(⍳ 200000 ¨ (r => pairs(r % 600, r % 7)))
+    print("{≢ big} {+/ big} {big[≢ big - 1]}")
+    let tri = flatten(⍳ 6 ¨ (k => ⍳ k))
+    print(tri)
+}

@@ -1,0 +1,3 @@
+Changed
+- The compiler's IR lowers a small function in place at a call that hands it a list or gets one from it (never a function that can call itself), so fusion and ownership work across the call: a caller's map read by a helper's sum is one loop with no list in between. `MIMIC_INLINE=0` turns it off, to compare.
+- `flatten(⍳ n ¨ (k => …))` of lists of numbers is a loop in the IR that appends each piece in place, and a piece that is itself such a `flatten` in a helper appends straight into the outer list: `rle` runs 35% fewer instructions and makes 15 lists where it made a million; `utf8` 41% and `diff` 12% fewer instructions.
