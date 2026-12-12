@@ -77,7 +77,9 @@ pub(crate) enum Node {
     /// `total`: a truth value of a byte that cannot stop the program for
     /// any byte (it has a GPU version with nothing to guard), so it may be
     /// worked out for all 256 bytes ahead (`count` over bytes)
-    Apply { f: String, arg: Box<Node>, caps: Vec<usize>, pt: Ty, rt: Ty, depth: bool, heavy: bool, msl: Option<std::rc::Rc<super::gpufn::MslFn>>, simd: Option<(String, Vec<usize>)>, split: Option<(String, usize)>, narrow: Option<String>, total: bool },
+    /// `bytes`: its result proven 0 … 255 (range.rs), so a kernel writing
+    /// bytes stores it without a check
+    Apply { f: String, arg: Box<Node>, caps: Vec<usize>, pt: Ty, rt: Ty, depth: bool, heavy: bool, msl: Option<std::rc::Rc<super::gpufn::MslFn>>, simd: Option<(String, Vec<usize>)>, split: Option<(String, usize)>, narrow: Option<String>, total: bool, bytes: bool },
     /// `⌽ xs`: element `last - index` of the inner computation (slot: last)
     Rev(usize, Box<Node>),
     /// `xs ↑ n`, `xs ↓ n`: element `index + offset` (slot: offset)
@@ -592,7 +594,13 @@ impl<'ctx> Cg<'ctx, '_> {
                             },
                             _ => None,
                         };
-                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: slots, pt: pts[0], rt, depth: false, heavy, msl, simd, split, narrow, total })
+                        // its result's range: a byte map's check left out
+                        let param = match &args[0].kind {
+                            ExprKind::Prim { prim: Prim::Iota, args: ia } => self.range_of(&ia[0]).filter(|r| r.1 >= 1).map(|(_, hi)| (0, hi - 1)),
+                            _ => None,
+                        };
+                        let bytes = rt == Ty::I64 && self.lambda_range(&args[1], &caps, param).is_some_and(|(lo, hi)| lo >= 0 && hi <= 255);
+                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: slots, pt: pts[0], rt, depth: false, heavy, msl, simd, split, narrow, total, bytes })
                     }
                     ExprKind::Path(path) => {
                         let fid = self.resolve_fn(path)?;
@@ -606,7 +614,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         if simd.is_some() {
                             self.note(args[1].span, "simd", format!("SIMD across elements: the function runs on {} elements at once (vector instructions)", crate::simd::lanes()));
                         }
-                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: vec![], pt: spec.params[0], rt: spec.ret, depth: kind == Kind::Native, heavy, msl, simd, split: None, narrow: None, total: false })
+                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: vec![], pt: spec.params[0], rt: spec.ret, depth: kind == Kind::Native, heavy, msl, simd, split: None, narrow: None, total: false, bytes: false })
                     }
                     _ => Err("internal compiler error: not a fusible ¨".into()),
                 }
@@ -1193,8 +1201,11 @@ impl<'ctx> Cg<'ctx, '_> {
         // a kernel writing bytes: a map's function as its narrow version,
         // which LLVM runs in vectors of 32-bit lanes (narrow.rs)
         let saved = std::mem::replace(&mut self.narrow_bytes, matches!(mode, Mode::Map(El::U8)));
+        // (and one whose function's result is proven a byte: stored as it is)
+        let known = std::mem::replace(&mut self.bytes_known, matches!(mode, Mode::Map(El::U8)) && matches!(root, Node::Apply { bytes: true, .. }));
         let k = self.emit_kernel_(root, plan, mode);
         self.narrow_bytes = saved;
+        self.bytes_known = known;
         k
     }
 
@@ -2085,6 +2096,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.tbaa(st, "elem")?;
             }
             // a byte (bytes::from): 0 … 255, else the program stops
+            // (proven so: stored as it is)
+            El::U8 if self.bytes_known => {
+                let n = self.to_i64(v)?;
+                let p = unsafe { self.b.build_in_bounds_gep(self.ctx.i8_type(), base, &[i], "").s()? };
+                let st = self.b.build_store(p, self.b.build_int_truncate(n, self.ctx.i8_type(), "").s()?).s()?;
+                self.tbaa(st, "elem")?;
+            }
             El::U8 => {
                 let n = self.to_i64(v)?;
                 let bad = self.b.build_int_compare(IntPredicate::UGT, n, i64t.const_int(255, false), "").s()?;

@@ -1,0 +1,15 @@
+// expect-panic: index 48 out of bounds for length 48
+module main
+// the clamps allow index 63 and the image has 48 bytes: the loop with its
+// checks runs, and stops at the index past the end (row 6, column 0)
+fn at(img: [u8], x: i64, y: i64) -> i64 {
+    img[clamp(y, 0, 7) * 8 + clamp(x, 0, 7)]
+}
+fn main() {
+    let img = bytes::from(⍳ 48 ¨ (i => i * 5 % 256))
+    let out = bytes::from(⍳ 100000 ¨ (i => {
+        let (x, y) = (i % 8, i div 8 % 8)
+        (at(img, x, y - 1) + at(img, x + 1, y) + at(img, 0, y + 1)) div 3
+    }))
+    print(out ▷ +/)
+}

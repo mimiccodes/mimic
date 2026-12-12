@@ -404,6 +404,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         hdr_use: None,
         rt_skip: false,
         narrow_bytes: false,
+        bytes_known: false,
         pending_split: None,
         split: None,
         split_ij: None,
@@ -559,10 +560,17 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                 // answers to them simplified first: one copy of the loop
                 // without them)
                 cg.run_on(f, "instcombine<no-verify-fixpoint>", &tm)?;
-                cg.merge_checks(f)?;
+                cg.merge_checks(f, 2)?;
                 cg.run_on(f, KERNEL_SPLIT, &tm)?;
             } else {
                 cg.run_on(f, "simplifycfg,instcombine<no-verify-fixpoint>", &tm)?;
+                // (tests the loop does not change still in it: LLVM copies a
+                // loop for them only while it is small, and `filters`' 5×5
+                // window kept 25 index checks in its loop, its median one;
+                // one copy without them, as above)
+                if cg.merge_checks(f, 1)? {
+                    cg.run_on(f, KERNEL_SPLIT, &tm)?;
+                }
             }
         }
     } else {
@@ -964,6 +972,9 @@ struct Cg<'ctx, 'p> {
     /// a kernel writing bytes is being made: a map's function in it runs
     /// as its narrow version where it has one (narrow.rs)
     narrow_bytes: bool,
+    /// in a kernel writing bytes, its function's result proven 0 … 255
+    /// (range.rs): stored without a check
+    bytes_known: bool,
     /// `⍳ m ¨ (p => … p div w … p % w …)`, `w` a capture: `w`, for the
     /// lambda compiled next, which then takes `p div w` and `p % w` as two
     /// more arguments (its kernel runs rows and columns as two loops)
@@ -2925,6 +2936,17 @@ impl<'ctx> Cg<'ctx, '_> {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, none);
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nounwind"));
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("willreturn"));
+        }
+        // a few numbers sorted where they lie (`sort(⍳ 9 ¨ f)[4]`): it
+        // touches only them, memory(argmem: readwrite), so a list's header
+        // read in the loop around it leaves the loop, and with it the
+        // checks made on it (`filters`' median)
+        if matches!(name, "mim_sort_i64_small" | "mim_sort_f64_small") {
+            let argmem = self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("memory"), 3);
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, argmem);
+            for n in ["nounwind", "willreturn", "nofree", "nosync"] {
+                f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr(n));
+            }
         }
         // (a failure never returns: it reports and exits, or parks when
         // another thread already reports, so the values stay readable)
