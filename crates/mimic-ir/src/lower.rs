@@ -3047,6 +3047,9 @@ impl Lower<'_> {
     /// None, nothing emitted: not that shape. (The runtime adds a missing
     /// key with `d` before the value is computed: right only while nothing
     /// in the value can see the map or stop the program first, which these
+    /// limits keep; widen them only with that in mind.) (The runtime adds a missing
+    /// key with `d` before the value is computed: right only while nothing
+    /// in the value can see the map or stop the program first, which these
     /// limits keep; widen them only with that in mind.)
     #[allow(clippy::too_many_arguments)]
     fn map_cell(&mut self, r: &mut Region, name: &str, cur: Val, t: Ty, k: &Expr, value: &Expr, span: mimic_syntax::Span) -> Option<Val> {
