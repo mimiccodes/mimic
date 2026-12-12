@@ -1,0 +1,35 @@
+module main
+
+// a map's entries are 8-byte words on every target (32-bit WebAssembly
+// included): maps of numbers and maps of texts grown past a few hundred
+// entries, copied, compared and freed; a NaN key equal to itself when a
+// map is compared with its copy, kept as a number or boxed
+
+fn main() {
+    let mut m: [i64: i64] = [:]
+    for i in 0 ‥ 600 {
+        m[i] = i × 3
+    }
+    print("{≢ m} {m[150]} {m[599]} {values(m) ▷ +/}")
+    let mut b = map_of(["a"], [1])
+    for i in 0 ‥ 400 {
+        b["k{i}"] = i
+    }
+    print("{≢ b} {b["k150"]} {b["a"]}")
+    let mut t: [str: f64] = [:]
+    for i in 0 ‥ 300 {
+        t["w{i % 250}"] = 0.5 × i
+    }
+    let t2 = put(t, "x", 1.0)
+    print("{≢ t} {≢ t2} {t["w10"]} {remove(t2, "x") == t}")
+    let mut nested: [i64: [str]] = [:]
+    for i in 0 ‥ 300 {
+        nested[i % 50] = ["n{i}"]
+    }
+    print("{≢ nested} {nested[7]}")
+    let nan = 0.0 / 0.0
+    let g: [f64: i64] = [nan: 1]
+    print(remove(put(g, 2.0, 2), 2.0) == g)
+    let h = map_of([nan], [1])
+    print(remove(put(h, 2.0, 2), 2.0) == h)
+}

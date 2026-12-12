@@ -2504,7 +2504,10 @@ impl<'ctx> Cg<'ctx, '_> {
     /// all), inside arithmetic on numbers, variables and literals (nothing
     /// that could change or read the map otherwise, nor stop the program
     /// before the read): the key's class, the value's kind, the reads and
-    /// `d` (none: the key must be there).
+    /// `d` (none: the key must be there). (The runtime adds a missing key
+    /// with `d` before the value is computed: right only while nothing in
+    /// the value can see the map or stop the program first, which these
+    /// limits keep; widen them only with that in mind.)
     fn map_cells_plan<'e>(&self, name: &str, t: Ty, k: &'e Expr, value: &'e Expr) -> Option<(char, u64, Vec<usize>, Option<&'e Expr>)> {
         let class = map_key_class(t).filter(|c| key_fits(*c, self.ty_of(k)))?;
         let (vt, vk) = map_val_word(t)?;

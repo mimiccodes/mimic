@@ -1,0 +1,72 @@
+module main
+
+// A helper with a `return` inside an `if` is never lowered in place: the
+// `return` leaves the helper, not its caller (one level, nested, after a
+// `let`, several returns, called twice in a row).
+
+fn pick(xs: [i64]) -> [i64] {
+    if xs[0] > 5 { return xs × 2 }
+    push(xs, 0)
+}
+
+fn nested(xs: [i64]) -> [i64] {
+    if xs[0] > 5 {
+        if xs[0] > 6 { return [1] }
+    }
+    push(xs, 0)
+}
+
+fn after_let(xs: [i64]) -> [i64] {
+    if xs[0] > 5 {
+        let ys = xs × 2
+        if ys[0] > 10 { return ys }
+    }
+    push(xs, 0)
+}
+
+fn several(xs: [i64], m: i64) -> [i64] {
+    if ≢ xs > 0 {
+        if xs[0] == m { return [m, m] }
+        if xs[0] > m {
+            let ys = xs × 2
+            if ys[0] > 100 { return ys ↑ 1 }
+        }
+    }
+    push(xs, m)
+}
+
+fn twice(xs: [i64]) -> [i64] {
+    let a = pick(xs)
+    let b = pick(a)
+    concat(a, b)
+}
+
+fn twice_let(xs: [i64]) -> [i64] {
+    let a = after_let(xs)
+    let b = after_let(a)
+    concat(a, b)
+}
+
+fn twice_several(xs: [i64]) -> [i64] {
+    let a = several(xs, 3)
+    let b = several(a, 50)
+    concat(a, b)
+}
+
+fn once(xs: [i64]) -> [i64] {
+    let a = nested(xs)
+    concat(a, [9])
+}
+
+fn main() {
+    print(twice([7]))
+    print(twice([1]))
+    print(once([7]))
+    print(once([6]))
+    print(twice_let([7]))
+    print(twice_let([1]))
+    print(twice_several([3 1]))
+    print(twice_several([60 1]))
+    print(twice_several([10]))
+    print(twice_several([]))
+}
