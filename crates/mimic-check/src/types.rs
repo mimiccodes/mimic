@@ -1390,9 +1390,9 @@ impl Walk<'_, '_> {
     }
 
     /// `flatten(xs ¨ (x => …))` with the prelude's `flatten`, the lambda's
-    /// result (already typed) a list of i64, f64 or bytes: that element
-    /// type.
-    fn flatten_of_numbers(&self, f: FnId, args: &[Expr]) -> Option<El> {
+    /// result (already typed) a list of i64, f64 or bytes, of texts, of
+    /// records or of lists of a known type: that element type.
+    fn flatten_of_lists(&self, f: FnId, args: &[Expr]) -> Option<El> {
         let p = self.inf.p;
         let m = &p.mods[p.fns[f].module];
         if p.fns[f].name != "flatten" || m.name != "prelude" || m.package != "std" || args.len() != 1 {
@@ -1401,7 +1401,7 @@ impl Walk<'_, '_> {
         let ExprKind::Prim { prim: Prim::Each, args: each } = &args[0].kind else { return None };
         let lam = each.get(1).filter(|x| matches!(x.kind, ExprKind::Lambda { .. }))?;
         match self.out.lambdas.get(&id(lam))?.1 {
-            Ty::Arr(el @ (El::I64 | El::F64 | El::U8), _) => Some(el),
+            Ty::Arr(el @ (El::I64 | El::F64 | El::U8 | El::Str | El::Obj(_) | El::Rows(_)), _) => Some(el),
             _ => None,
         }
     }
@@ -1653,10 +1653,10 @@ impl Walk<'_, '_> {
                                 return t;
                             }
                             // the prelude's `flatten(xs ¨ (x => …))` whose lambda gives a
-                            // list of numbers: a list of those numbers (the result is
-                            // checked and made typed once, here; everything after it
-                            // then runs typed instead of on values of unknown type)
-                            if let Some(el) = self.flatten_of_numbers(f, args)
+                            // list of numbers, texts, records or lists: a list of those
+                            // (the result is made typed once, here; everything after
+                            // it then runs typed instead of on values of unknown type)
+                            if let Some(el) = self.flatten_of_lists(f, args)
                                 && matches!(r, Ty::Dyn | Ty::Arr(El::Dyn, _))
                             {
                                 return Ty::Arr(el, 0);

@@ -200,7 +200,7 @@ Everything planned for 0.4.4 (its row above, and the rows of [gaps.md](gaps.md) 
 | A value marked unchanging only where it is (`llvm.invariant.start`/`end`), to win back what 0.4.3's correctness fixes cost `lcs` and `regex` | Not started | Gaps row on speed given back |
 | `fenwick` on Zen 5 | Not started | Gaps row: a profile on Zen 5 to find what made the heavier loop fast |
 | A pass over an array without checks (`crc32`, `adler32`, …) | Partial | Its tuple in registers since 0.4.1; the gaps row does not record whether range analysis took the reads' checks away |
-| `flatten` of any list typed | Partial | Lists of numbers and of bytes (#284, #285); anything else untyped |
+| `flatten` of any list typed | Done | Lists of numbers and of bytes (#284, #285); of texts, records and lists of a known type in 0.4.4, their references appended in place (a million lists of words: 2.57 G → 0.48 G instructions) |
 | The other 0.4.4 gap rows | Done | `test` a keyword only before a test's name (#288), a lambda's `let` named like a prelude function (#355), a training loop's tapes released (#289), `mimic why` on `⊠` (#266), `math::pi` without `()` (#263), runtime-range checks (#267), `¨` making text (#278), lists of records in the IR (#289), rows and columns from an index (#287), each list's range (#291), `lz77` copying nothing |
 
 The rows of [gaps.md](gaps.md) moved from 0.4.3 to 0.4.4 (2026-11-27, with the owner's approval; the plan counted 15, these are the 13 the rows mark or the 0.4.4 row names):
@@ -214,10 +214,10 @@ The rows of [gaps.md](gaps.md) moved from 0.4.3 to 0.4.4 (2026-11-27, with the o
 | `sort_by` descending, stable | Done | #262 |
 | A pass over a string's characters (`tokenize`) | Done | 0.15 s against C's 0.17 s on one core (#283); the row is not yet marked ✅ |
 | A `settle` step written as a lambda changes its state in place | Done | `huffman`'s encoder 0.09 s |
-| A list made by `flatten` of many small lists | Open | Not measured again since 0.4.3 |
+| A list made by `flatten` of many small lists | Done | Measured again (2026-12-12, a proxy of 3 million pieces): 0.18 s built and read three times (10.7 s to build in 0.4.3); of texts 0.90 → 0.13 s |
 | A `settle` over a tuple as fast as a recursion (`collatz`) | Done | Both at C's speed (#286) |
 | An interpreter's loop (`brainf`, `vm`, `regex`) | Partial | A list in registers read at a running index is one load (#282). Left: writes through a stack slot; `vm` 2.8× and `brainf` 1.75× C on one core (macOS) |
-| Many small lists (`rle`) | Partial | #280: 16× → 4× C. Left: a list grown for each run's pairs |
+| Many small lists (`rle`) | Partial | #280: 16× → 4× C. 0.4.4: pieces of a known length written in place, no list grown per run (−11% instructions). Left, measured in the gaps row: each run's list made, freed and appended by a call (needs inlining across `pairs`) |
 | A small fixed list as working state (`chacha20`) | Partial | 32-bit rotates (#296), blocks written as bytes as they are made (#285, #302). Left: each block through the generic map, its start list built by three `concat`s |
 | `qoi` and `huffman` | Partial | `qoi` copies nothing; its speed moved to 0.4.5 (approved 2026-12-01). `huffman`: still to profile |
 

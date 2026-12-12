@@ -1100,28 +1100,46 @@ mim_val *mim_std_push(mim_val *xs, mim_val *x) {
 }
 
 /* flatten's fast way: a list of lists that all hold one plain element type
- * (numbers, bytes, booleans; not strings, records or lists) */
-mim_val *mim_std_flat_plain(mim_val *xss) {
-    if (!xss || xss->rank != 1 || xss->dtype != MIM_BOXED || xss->len == 0) return mim_bool(0);
+ * (numbers, bytes, booleans), or all hold values by reference (texts,
+ * records, lists: the references copied, each counted once more), with
+ * empty lists of any type among them. By reference only when the first
+ * element is a reference, so the result is the list the general way makes
+ * (which gives a list of numbers when every element is a number). The
+ * element type, or -1: the general way. */
+static int flat_kind(mim_val *xss) {
+    if (!xss || xss->rank != 1 || xss->dtype != MIM_BOXED || xss->len == 0) return -1;
     mim_val **xs = (mim_val **)xss->data;
-    int dt = xs[0]->dtype;
-    if (IS_HANDLES(xs[0]) || is_str(xs[0])) return mim_bool(0);
+    int64_t first = 0;
+    while (first < xss->len && xs[first]->rank == 1 && xs[first]->len == 0) first++;
+    if (first == xss->len) first = 0; /* all empty: the first one's type */
+    mim_val *f = xs[first];
+    int dt = f->dtype;
+    if (f->rank != 1 || dt == MIM_CHAR || (IS_HANDLES(f) && dt != MIM_BOXED)) return -1;
+    if (dt == MIM_BOXED && f->len > 0) {
+        mim_val *e = ((mim_val **)f->data)[0];
+        if (!e || (e->rank == 0 && !IS_HANDLES(e))) return -1;
+    }
     for (int64_t i = 0; i < xss->len; i++)
-        if (xs[i]->rank != 1 || xs[i]->dtype != dt) return mim_bool(0);
-    return mim_bool(1);
+        if (xs[i]->rank != 1 || (xs[i]->dtype != dt && xs[i]->len != 0)) return -1;
+    return dt;
 }
+
+mim_val *mim_std_flat_plain(mim_val *xss) { return mim_bool(flat_kind(xss) >= 0); }
 
 /* the lists flat_plain accepted, joined: one allocation, one copy each */
 mim_val *mim_std_concat_plain(mim_val *xss) {
     mim_val **xs = (mim_val **)xss->data;
-    int dt = xs[0]->dtype;
+    int dt = flat_kind(xss);
     size_t es = elsize(dt);
     int64_t n = 0;
     for (int64_t i = 0; i < xss->len; i++) n += xs[i]->len;
     mim_val *r = alloc(dt, 1, n);
     char *at = (char *)r->data;
     for (int64_t i = 0; i < xss->len; i++) {
+        if (xs[i]->len == 0) continue;
         memcpy(at, xs[i]->data, (size_t)xs[i]->len * es);
+        if (dt == MIM_BOXED)
+            for (int64_t j = 0; j < xs[i]->len; j++) mim_retain(((mim_val **)at)[j]);
         at += (size_t)xs[i]->len * es;
     }
     return r;
