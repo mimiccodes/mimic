@@ -1,0 +1,37 @@
+module main
+
+// A list a small helper makes and its caller only reads: with the helper's
+// body lowered in place, the list may live on the caller's stack. Lists
+// that escape (returned, kept in a record, pushed onto) stay on the heap.
+
+type Box = { xs: [f64] }
+
+fn weights(s: f64, xs: [f64]) -> [f64] {
+    let k = s * 0.5
+    ⍳ 25 ¨ (j => k * xs[j % 5] + 1.0)
+}
+
+fn kept(s: f64, xs: [f64]) -> Box {
+    Box { xs: weights(s, xs) }
+}
+
+fn grown(s: f64, xs: [f64]) -> [f64] {
+    concat(weights(s, xs), [9.0])
+}
+
+fn main() {
+    let xs = ⍳ 20 × 0.5
+    let mut t = 0.0
+    let mut s = 0.0
+    for r in 0 ‥ 1000 {
+        let w = weights(s, xs)
+        t = t + w[r % 25] + (w ▷ +/)
+        s = s + 0.001
+    }
+    print(t)
+    let b = kept(2.0, xs)
+    print(b.xs ▷ +/)
+    let g = grown(1.0, xs)
+    print("{≢ g} {g[25]}")
+    print(weights(3.0, xs))
+}

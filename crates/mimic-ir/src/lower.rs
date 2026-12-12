@@ -75,6 +75,9 @@ struct Lower<'a> {
     /// function, its record's own field count, and the next states made
     /// where it calls itself.
     tail_self: Vec<(FnId, u32, usize, Vec<Val>, TailShape)>,
+    /// Where the last body lowered in place starts in its region (after
+    /// its arguments).
+    body_at: usize,
     /// the statements being lowered are the rest of the function's own
     /// body (a `return` in a `let … else` leaves the function from here)
     top: bool,
@@ -140,7 +143,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null() };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0 };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     for (i, (name, t)) in params.iter().enumerate() {
@@ -176,6 +179,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
             body.result = Some(r);
             let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined, stack: Vec::new() };
             crate::fuse::function(&mut f);
+            crate::append::function(&mut f);
             crate::sink::function(&mut f);
             crate::fold::function(&mut f);
             crate::own::function(&mut f);
@@ -206,6 +210,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     body.result = Some(r);
     let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined, stack: Vec::new() };
     crate::fuse::function(&mut f);
+    crate::append::function(&mut f);
     crate::sink::function(&mut f);
     crate::fold::function(&mut f);
     crate::own::function(&mut f);
@@ -578,6 +583,10 @@ impl Lower<'_> {
             l.inlined.truncate(n_inl);
         };
         let mut binds = Vec::new();
+        // (each argument of an IR type: else nothing is emitted)
+        if args.iter().any(|a| self.ty(a).is_none()) {
+            return None;
+        }
         for (k, (prm, a)) in d.params.iter().zip(args).enumerate() {
             let t = self.ty(a)?;
             // the callee specialised on exactly these types
@@ -613,8 +622,26 @@ impl Lower<'_> {
             self.miss.take(),
         );
         self.inside.push(f);
+        // (a `return` in the body leaves the callee, not this function)
+        let tops = (std::mem::replace(&mut self.top, false), std::mem::replace(&mut self.tail_top, std::ptr::null()));
+        // (what lowering asks the code generator about the body, it asks
+        // with the body's own types, as where the function is compiled on
+        // its own: a `¨` there fused, not embedded. Not in a loop's step,
+        // whose inlined calls keep the old path's embedding: there it
+        // writes the next row into the one the step lets go, its index
+        // checks proven or hoisted, which an IR map does not yet do
+        // (`knapsack`'s row 3× slower))
+        let enter = self.in_step == 0;
+        if enter {
+            self.hints.enter(Some((f, self.spec.clone())));
+        }
         let body_mark = r.insts.len();
         let out = self.block(r, &d.body);
+        if enter {
+            self.hints.enter(None);
+        }
+        self.body_at = body_mark;
+        (self.top, self.tail_top) = tops;
         self.inside.pop();
         let bailed = self.bail;
         let (spec, module, env, names, lazies, bail, ctx, miss) = saved;
@@ -672,6 +699,12 @@ fn tail_tid(t: mimic_check::types::Ty) -> Option<usize> {
         _ => None,
     }
 }
+
+/// The most expressions a function's body may have to be lowered in place
+/// at a call ([`Lower::worth_inlining`]), and the most bodies lowered in
+/// place in one function (code size and compile time stay bounded).
+const INLINE_SIZE: usize = 64;
+const INLINE_MAX: usize = 16;
 
 /// Where to cut back to when an inlining gives up.
 #[derive(Clone, Copy)]
@@ -1411,6 +1444,35 @@ impl Lower<'_> {
         {
             return Some(v);
         }
+        // a small function handed a list or giving one: its body in place,
+        // so fusion, ownership and escape analysis see through the call
+        let (mark, n_inl) = (r.insts.len(), self.inlined.len());
+        if self.inline_depth == 0
+            && self.tail_self.is_empty()
+            && !matches!(ty, Ty::Parts(_))
+            && crate::inline_calls()
+            && self.worth_inlining(e, ty)
+            && let Some(v) = self.inline_call(r, e)
+        {
+            // (a body that is only left to the old path gives the passes
+            // nothing to work on: the call stays)
+            if !r.insts[self.body_at.max(mark)..].iter().any(|i| ir_work(&i.op)) {
+                r.insts.truncate(mark);
+                self.inlined.truncate(n_inl);
+                return self.call_as_is(r, e, ty);
+            }
+            if crate::why() {
+                eprintln!("mimic: IR: `{}` lowered in place in `{}`", path.join("::"), self.p.fn_path(self.fid).join("::"));
+            }
+            return Some(v);
+        }
+        self.call_as_is(r, e, ty)
+    }
+
+    /// A call of a user function as a call (not lowered in place).
+    fn call_as_is(&mut self, r: &mut Region, e: &Expr, ty: Ty) -> Option<Val> {
+        let ExprKind::Call { callee, args } = &e.kind else { return None };
+        let ExprKind::Path(path) = &callee.kind else { return None };
         let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return None };
         // (a call's specialisation is looked up in the caller's types by
         // the code generator: none inside an inlined body)
@@ -1428,6 +1490,30 @@ impl Lower<'_> {
         let moves = vec![false; vals.len()];
         let ctx = self.ctx;
         Some(self.emit(r, ty, Op::Call { site: id(e), callee: f, args: vals, takes, moves, ctx }, e.span))
+    }
+
+    /// Whether the call `e` (giving `ty`) is worth lowering in place
+    /// outside a loop's step: a user function (not this one, nor one that
+    /// calls itself, directly or through others) of at most
+    /// [`INLINE_SIZE`] expressions, handed a list or giving one (where a
+    /// pass after lowering may then fuse, reuse or place a list on the
+    /// stack across the call: a call of numbers alone LLVM inlines as well
+    /// on its own), and at most [`INLINE_MAX`] bodies in the function.
+    fn worth_inlining(&mut self, e: &Expr, ty: Ty) -> bool {
+        let ExprKind::Call { callee, args } = &e.kind else { return false };
+        let ExprKind::Path(path) = &callee.kind else { return false };
+        let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return false };
+        let FnKind::User(d) = &self.p.fns[f].kind else { return false };
+        if f == self.fid || self.inlined.len() >= INLINE_MAX {
+            return false;
+        }
+        let list = |t: Option<Ty>| matches!(t, Some(Ty::List(_)));
+        if !list(Some(ty)) && !args.iter().any(|a| list(self.ty(a))) {
+            return false;
+        }
+        let mut size = 0usize;
+        d.body.walk(&mut |_| size += 1);
+        size <= INLINE_SIZE && !crate::calls_back(self.p, f)
     }
 
     /// One change of a list field, its values computed in `r`:
@@ -1918,6 +2004,69 @@ impl Lower<'_> {
             && matches!(&each[0].kind, ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1)
             && matches!(&each[1].kind, ExprKind::Lambda { params, body } if params.len() == 1 && !crate::heavy_body(self.p, self.module, body))
             && matches!(self.ty(e), Some(Ty::List(T::Arr(El::I64 | El::F64 | El::Str | El::Obj(_) | El::Rows(_), 0))))
+    }
+
+    /// `flatten(⍳ n ¨ (k => piece))` (see [`Self::flatten_of_iota_map`])
+    /// giving a list of i64, each piece a list of i64 or a short one in
+    /// registers: a counted loop whose state is the list, started empty,
+    /// each step appending its piece (`concat`). The piece is then the IR's
+    /// own computation: a call in it may be lowered in place, and a piece
+    /// that is itself such a flatten appends straight into this list
+    /// ([`crate::append`]). Nothing is emitted when the piece is not
+    /// covered (the old path's flatten_iota_map, embedded, as before).
+    fn flatten_loop(&mut self, r: &mut Region, e: &Expr) -> Option<Val> {
+        use mimic_check::types::{El, Ty as T};
+        let ExprKind::Call { args, .. } = &e.kind else { return None };
+        let ExprKind::Prim { args: each, .. } = &args[0].kind else { return None };
+        let ExprKind::Prim { args: ia, .. } = &each[0].kind else { return None };
+        let ExprKind::Lambda { params, body } = &each[1].kind else { return None };
+        let list = Ty::List(T::Arr(El::I64, 0));
+        if self.ty(e)? != list || self.ty(&ia[0])? != Ty::I64 {
+            return None;
+        }
+        if !self.ty(body).is_some_and(i64_piece) {
+            return None;
+        }
+        let (mark, env_mark, n_inl) = (r.insts.len(), self.env.len(), self.inlined.len());
+        let bail = std::mem::replace(&mut self.bail, false);
+        let out = self.flatten_loop_in(r, e, &ia[0], &params[0], body, list);
+        if out.is_none() || self.bail {
+            r.insts.truncate(mark);
+            self.env.truncate(env_mark);
+            self.inlined.truncate(n_inl);
+            self.bail = bail;
+            return None;
+        }
+        self.bail = bail;
+        out
+    }
+
+    /// [`Self::flatten_loop`]'s loop, emitted in `r` (`n` the count, `k` the
+    /// piece's parameter, `body` the piece).
+    fn flatten_loop_in(&mut self, r: &mut Region, e: &Expr, n: &Expr, k: &str, body: &Expr, list: Ty) -> Option<Val> {
+        let n = self.expr(r, n)?;
+        // (as `⍳` itself: a negative count stops the program)
+        let zero = self.emit(r, Ty::I64, Op::Int(0), e.span);
+        let neg = self.emit(r, Ty::Bool, Op::Bin(BinOp::Lt, n, zero), e.span);
+        self.emit(r, Ty::Unit, Op::Check(neg, "⍳ (iota) of a negative number"), e.span);
+        let init = self.emit(r, list, Op::Join(Vec::new()), e.span);
+        let var = Val(self.next);
+        self.next += 1;
+        self.types.push(list);
+        let index = Val(self.next);
+        self.next += 1;
+        self.types.push(Ty::I64);
+        let mut g = Region::default();
+        self.env.push((k.to_string(), index, Ty::I64));
+        let p = self.expr(&mut g, body);
+        self.env.pop();
+        let p = p?;
+        if !i64_piece(self.types[p.0 as usize]) || self.bail {
+            return None;
+        }
+        let next = self.emit(&mut g, list, Op::Concat { list: var, value: p, moved: false }, e.span);
+        g.result = Some(next);
+        Some(self.emit(r, list, Op::Loop { init, var, count: Some(n), index: Some(index), done: None, step: g, moved: false, extra: Vec::new() }, e.span))
     }
 
     /// `bytes::from(xs)` (the standard library's), `xs` a list of i64
@@ -2451,7 +2600,10 @@ impl Lower<'_> {
             // `flatten(⍳ n ¨ (k => …list…))`: embedded whole, so the old
             // path appends each list as it is made (its flatten_iota_map),
             // where the map's list of lists was made here and flattened
-            ExprKind::Call { .. } if self.flatten_of_iota_map(e) => self.embed(r, e),
+            ExprKind::Call { .. } if self.flatten_of_iota_map(e) => match self.flatten_loop(r, e) {
+                Some(v) => Some(v),
+                None => self.embed(r, e),
+            },
             // `bytes::from(⍳ 64 ¨ (j => …))`: the map's loop writes the
             // bytes, each checked (0 … 255), no list of i64 in between; the
             // computation's values stay the IR's (embedded, the old path
@@ -2640,6 +2792,27 @@ impl Lower<'_> {
 
 /// A list of i64 or f64 on the heap: what a computation element by element
 /// makes (`⍳ n`, `xs × 2`).
+/// Whether an operation (its regions included) is work the passes after
+/// lowering can act on across a call: a list made, changed, reduced or
+/// looped over (fused, reused, placed on the stack, appended through). Not
+/// reading elements or lengths, arithmetic, a record's fields, or an
+/// expression left to the old path: LLVM inlines such a helper as well on
+/// its own, and taking its caller onto the IR for it only changes the code
+/// (`xxhash32`'s `word`, four indexings: +8% on Linux).
+fn ir_work(op: &Op) -> bool {
+    match op {
+        Op::Map(_) | Op::Reduce(..) | Op::Push { .. } | Op::Put { .. } | Op::Concat { .. } | Op::Join(_) | Op::With { .. } | Op::Loop { .. } => true,
+        op => op.regions().iter().any(|g| g.insts.iter().any(|i| ir_work(&i.op))),
+    }
+}
+
+/// A piece a flatten loop appends: a list of i64, or a short one in
+/// registers.
+fn i64_piece(t: Ty) -> bool {
+    use mimic_check::types::{El, Ty as T};
+    t == Ty::List(T::Arr(El::I64, 0)) || matches!(t, Ty::Agg(a) if crate::short_list(a).is_some_and(|(el, _)| el == El::I64))
+}
+
 fn elementwise_list(t: Ty) -> bool {
     matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64, 0)))
 }
