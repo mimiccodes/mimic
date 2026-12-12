@@ -82,49 +82,6 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo clippy --release --workspace --all-targets -- -D warnings
 
-      # Windows programs are cross-built here and run by the windows job
-      - name: Windows programs (cross-built)
-        if: runner.os == 'Linux'
-        run: tools/build-fixtures.sh x86_64-windows winfix
-
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Linux'
-        with:
-          name: windows-x86_64-fixtures
-          path: winfix
-          retention-days: 3
-
-      # and for Windows on Arm, run by the windows-arm64 job
-      - name: Windows on Arm programs (cross-built)
-        if: runner.os == 'Linux'
-        run: tools/build-fixtures.sh aarch64-windows winarmfix
-
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Linux'
-        with:
-          name: windows-arm64-fixtures
-          path: winarmfix
-          retention-days: 3
-
-      # the static Linux programs `--target x86_64-linux` makes, run here;
-      # the arm64 ones are cross-built here and run by the linux-arm64 job
-      - name: Static Linux programs (x86_64-linux-musl)
-        if: runner.os == 'Linux'
-        run: |
-          tools/build-fixtures.sh x86_64-linux-musl muslfix
-          tools/run-fixtures.sh muslfix
-
-      - name: Static Linux programs (aarch64-linux-musl, cross-built)
-        if: runner.os == 'Linux'
-        run: tools/build-fixtures.sh aarch64-linux-musl armfix
-
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Linux'
-        with:
-          name: linux-arm64-fixtures
-          path: armfix
-          retention-days: 3
-
       - name: Test
         run: cargo test --release --no-fail-fast
 
@@ -149,12 +106,6 @@ jobs:
 
       - name: Tutorial
         run: python3 tools/check-tutorial.py --mimic target/release/mimic
-
-      # the Mimic IR is on by default: every fixture must give the same
-      # output on the old path too, while it remains (docs/design/ir.md)
-      - name: Without the Mimic IR
-        if: runner.os == 'Linux'
-        run: MIMIC_IR=0 cargo test --release --test golden run_fixtures -- --exact
 
       # ui::run in a native window, driven through the real controls: GTK 3
       # under a virtual display on Linux, AppKit on macOS
@@ -191,11 +142,76 @@ jobs:
           done
           true
 
-  # The golden programs, cross-built for Windows by the Linux job, run on
+  # The golden programs built for other targets on Linux, one job per target
+  # beside the test job (in it, one after another, they took 44 of its 105
+  # minutes): run here for static x86_64 Linux, uploaded for the jobs below
+  # that run them on Windows, Windows on Arm and arm64 Linux.
+  fixtures:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-windows, dir: winfix, artifact: windows-x86_64-fixtures }
+          - { target: aarch64-windows, dir: winarmfix, artifact: windows-arm64-fixtures }
+          - { target: x86_64-linux-musl, dir: muslfix, artifact: "" }
+          - { target: aarch64-linux-musl, dir: armfix, artifact: linux-arm64-fixtures }
+    name: fixtures (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: ./.github/actions/setup
+        with:
+          platform: linux-x86_64
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Build the programs
+        run: tools/build-fixtures.sh ${{ matrix.target }} ${{ matrix.dir }}
+
+      # the static x86_64 Linux programs run on this machine
+      - name: Run the programs
+        if: matrix.target == 'x86_64-linux-musl'
+        run: tools/run-fixtures.sh ${{ matrix.dir }}
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.artifact != ''
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.dir }}
+          retention-days: 3
+
+  # The Mimic IR is on by default: every fixture must give the same output on
+  # the old path too, while it remains (docs/design/ir.md). Its own job, beside
+  # the test job.
+  without-ir:
+    name: test (linux-x86_64, without the Mimic IR)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: ./.github/actions/setup
+        with:
+          platform: linux-x86_64
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Every fixture on the old path
+        run: MIMIC_IR=0 cargo test --release --test golden run_fixtures -- --exact
+
+  # The golden programs, cross-built for Windows by the fixtures job, run on
   # Windows with the same expected output.
   windows:
     name: run (windows-x86_64, built on Linux)
-    needs: test
+    needs: fixtures
     if: ${{ !cancelled() }}
     runs-on: windows-2025
     timeout-minutes: 60
@@ -211,10 +227,10 @@ jobs:
         shell: bash
         run: tools/run-fixtures.sh winfix
 
-  # The Windows on Arm programs, cross-built by the Linux job, on Arm.
+  # The Windows on Arm programs, cross-built by the fixtures job, on Arm.
   windows-arm64:
     name: run (windows-arm64, built on Linux)
-    needs: test
+    needs: fixtures
     if: ${{ !cancelled() }}
     runs-on: windows-11-arm
     timeout-minutes: 60
@@ -230,10 +246,10 @@ jobs:
         shell: bash
         run: tools/run-fixtures.sh winarmfix
 
-  # The static arm64 Linux programs, cross-built by the Linux job, on Arm.
+  # The static arm64 Linux programs, cross-built by the fixtures job, on Arm.
   linux-arm64:
     name: run (linux-arm64, built on x86_64)
-    needs: test
+    needs: fixtures
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60

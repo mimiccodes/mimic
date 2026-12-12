@@ -394,6 +394,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         ir_index: None,
         ir_ranges: std::collections::HashMap::new(),
         ir_ranges0: std::collections::HashMap::new(),
+        ir_loops: Default::default(),
         ir_tuples: std::collections::HashMap::new(),
         below: Vec::new(),
         ge: Vec::new(),
@@ -405,6 +406,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         iv32: false,
         rt_skip: false,
         narrow_bytes: false,
+        bytes_known: false,
         pending_split: None,
         split: None,
         split_ij: None,
@@ -560,10 +562,30 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                 // answers to them simplified first: one copy of the loop
                 // without them)
                 cg.run_on(f, "instcombine<no-verify-fixpoint>", &tm)?;
-                cg.merge_checks(f)?;
+                cg.merge_checks(f, 2)?;
                 cg.run_on(f, KERNEL_SPLIT, &tm)?;
             } else {
                 cg.run_on(f, "simplifycfg,instcombine<no-verify-fixpoint>", &tm)?;
+                // (tests the loop does not change still in it: LLVM copies a
+                // loop for them only while it is small, and `filters`' 5×5
+                // window kept 25 index checks in its loop, its median one;
+                // one copy without them, as above)
+                if cg.merge_checks(f, 1)? {
+                    cg.run_on(f, KERNEL_SPLIT, &tm)?;
+                    // (its selects kept as selects on arm64: with the tests
+                    // gone, the select optimisation of generic and Neoverse
+                    // models made `ising`'s Metropolis test, random, a
+                    // branch, 2.7× slower; off for the whole program, it
+                    // cost `hull` 46%, whose branches it predicts)
+                    if triple.as_str().to_string_lossy().starts_with("aarch64") || triple.as_str().to_string_lossy().starts_with("arm64") {
+                        let old = f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, "target-features");
+                        let feats = match old.as_ref().map(|a| a.get_string_value().to_string_lossy().into_owned()) {
+                            Some(o) if !o.is_empty() => format!("{o},-enable-select-opt"),
+                            _ => "-enable-select-opt".to_string(),
+                        };
+                        f.add_attribute(inkwell::attributes::AttributeLoc::Function, cg.ctx.create_string_attribute("target-features", &feats));
+                    }
+                }
             }
         }
     } else {
@@ -940,6 +962,8 @@ struct Cg<'ctx, 'p> {
     ir_ranges: std::collections::HashMap<u32, range::Range>,
     /// the same without what calls give parameters (for bounds checks)
     ir_ranges0: std::collections::HashMap<u32, range::Range>,
+    /// what is known of the IR loops being compiled (ir.rs)
+    ir_loops: ir::LoopFacts<'ctx>,
     /// the ranges of a tuple's parts made in registers, by value
     ir_tuples: std::collections::HashMap<u32, Vec<Option<range::Range>>>,
     /// Facts on variables, by slot (see range.rs): (c, xs), `c` below
@@ -968,6 +992,9 @@ struct Cg<'ctx, 'p> {
     /// a kernel writing bytes is being made: a map's function in it runs
     /// as its narrow version where it has one (narrow.rs)
     narrow_bytes: bool,
+    /// in a kernel writing bytes, its function's result proven 0 … 255
+    /// (range.rs): stored without a check
+    bytes_known: bool,
     /// `⍳ m ¨ (p => … p div w … p % w …)`, `w` a capture: `w`, for the
     /// lambda compiled next, which then takes `p div w` and `p % w` as two
     /// more arguments (its kernel runs rows and columns as two loops)
@@ -2929,6 +2956,17 @@ impl<'ctx> Cg<'ctx, '_> {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, none);
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nounwind"));
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("willreturn"));
+        }
+        // a few numbers sorted where they lie (`sort(⍳ 9 ¨ f)[4]`): it
+        // touches only them, memory(argmem: readwrite), so a list's header
+        // read in the loop around it leaves the loop, and with it the
+        // checks made on it (`filters`' median)
+        if matches!(name, "mim_sort_i64_small" | "mim_sort_f64_small") {
+            let argmem = self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("memory"), 3);
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, argmem);
+            for n in ["nounwind", "willreturn", "nofree", "nosync"] {
+                f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr(n));
+            }
         }
         // (a failure never returns: it reports and exits, or parks when
         // another thread already reports, so the values stay readable)
@@ -8028,11 +8066,29 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(())
     }
 
-    fn index_fast(&mut self, arr: V<'ctx>, i: IntValue<'ctx>, bound: range::Bound<'ctx>, el: El, ty: Ty) -> R<V<'ctx>> {
+    fn index_fast(&mut self, arr: V<'ctx>, i: IntValue<'ctx>, mut bound: range::Bound<'ctx>, el: El, ty: Ty) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
         let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
         let p = self.basic(arr).into_pointer_value();
+        // a value's elements always follow its header (alloc in mimic_rt.c)
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+        // checked before the loop: that check's result tested, the header
+        // read (and the exact check made) only when it failed
+        let mut pre_ok = None;
+        if let range::Bound::Pre(ok) = bound {
+            let f = self.cur_fn.ok_or("internal compiler error: index outside a function")?;
+            let (skip, exact) = (self.ctx.append_basic_block(f, "idx_pre"), self.ctx.append_basic_block(f, "idx_exact"));
+            let expect = self.module.get_function("llvm.expect.i1").unwrap_or_else(|| {
+                let bt = self.ctx.bool_type();
+                self.module.add_function("llvm.expect.i1", bt.fn_type(&[bt.into(), bt.into()], false), None)
+            });
+            let ok = self.b.build_call(expect, &[ok.into(), self.ctx.bool_type().const_int(1, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value();
+            self.b.build_conditional_branch(ok, skip, exact).s()?;
+            self.b.position_at_end(exact);
+            pre_ok = Some(skip);
+            bound = range::Bound::Unknown;
+        }
         // (the header's loads are plain: a list's length changes when it
         // grows in place, and a list's memory is used again once it is
         // freed; marked invariant, a length read was moved past the release
@@ -8054,8 +8110,6 @@ impl<'ctx> Cg<'ctx, '_> {
                 (kind.into_int_value(), field(self, 3, i64t.into())?.into_int_value())
             }
         };
-        // a value's elements always follow its header (alloc in mimic_rt.c)
-        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
         let want = self.kind_want(el);
         let b = &self.b;
         let ok_k = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
@@ -8138,7 +8192,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 };
                 self.b.build_conditional_branch(go, fast, bad).s()?;
             }
-            range::Bound::Unknown => {
+            range::Bound::Unknown | range::Bound::Pre(_) => {
                 let go = likely(self, go)?;
                 self.b.build_conditional_branch(go, fast, bad).s()?;
             }
@@ -8148,6 +8202,10 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(bad);
         self.call_rt("mim_index_fail", &[p.into(), i.into()])?;
         self.b.build_unreachable().s()?;
+        if let Some(skip) = pre_ok {
+            self.b.position_at_end(skip);
+            self.b.build_unconditional_branch(fast).s()?;
+        }
         // fast: the element itself
         self.b.position_at_end(fast);
         let fv: V<'ctx> = match el {
@@ -8386,6 +8444,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 return self.fused_trail(prim, &args[0]);
             }
             ExprKind::Path(p) if p.len() == 1 && self.lazies.iter().any(|(n, _)| *n == p[0]) => return self.fused_map(e),
+            // `⍳ k ¨ (b => +/ (xs == b))`: counted in one pass
+            ExprKind::Prim { prim: Prim::Each, .. } if self.count_each_of(e).is_some() => {
+                let r = self.count_each(e)?.ok_or("internal compiler error: counts")?;
+                return self.as_ty(r, self.ty_of(e), "counts");
+            }
             _ if self.fusible_root(e) => return self.fused_map(e),
             // numbers into records: one fused pass
             ExprKind::Prim { prim: Prim::Each, .. } if self.each_obj_fusible(e) && !self.heavy_text_each(e) => return self.fused_each_obj(e),
@@ -10884,11 +10947,14 @@ impl<'ctx> Cg<'ctx, '_> {
             return Ok(None);
         }
         let Some((pts, rt)) = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&args[1])).cloned()) else { return Ok(None) };
-        // (the runtime's MIM_I64 and MIM_F64; a short list of i64 of a
-        // length known when compiling, `[a, b]`, comes back as its numbers)
+        // (the runtime's MIM_I64, MIM_F64 and MIM_BOXED, for lists of
+        // texts, records and lists, their references appended; a short list
+        // of i64 of a length known when compiling, `[a, b]`, comes back as
+        // its numbers)
         let (dt, short): (u64, Option<u32>) = match rt {
             Ty::Arr(El::I64, 0) => (0, None),
             Ty::Arr(El::F64, 0) => (1, None),
+            Ty::Arr(El::Str | El::Obj(_) | El::Rows(_), 0) => (4, None),
             _ => match fixed(rt) {
                 Some((El::I64, k)) => (0, Some(k)),
                 _ => return Ok(None),
@@ -10924,8 +10990,20 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         let decl = |cg: &Self, name: &str, ft: inkwell::types::FunctionType<'ctx>| cg.module.get_function(name).unwrap_or_else(|| cg.module.add_function(name, ft, Some(Linkage::External)));
         let mk = decl(self, "mim_alloc_vec", self.ptr.fn_type(&[i32t.into(), i64t.into()], false));
-        let add = decl(self, "mim_std_concat_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false));
-        let acc0 = self.b.build_call(mk, &[i32t.const_int(dt, false).into(), i64t.const_zero().into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        let add = decl(self, if dt == 4 { "mim_take_concat" } else { "mim_std_concat_own" }, self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false));
+        // pieces of k numbers each: the whole list made at once, n × k
+        // long, each piece's numbers stored at their place (no list grown
+        // piece by piece)
+        let total = match short {
+            Some(k) => {
+                let big = self.b.build_int_compare(IntPredicate::SGT, n, i64t.const_int((i64::MAX / k as i64) as u64, false), "").s()?;
+                self.panic_if(big, "flatten: too many elements")?;
+                self.b.build_int_mul(n, i64t.const_int(k as u64, false), "").s()?
+            }
+            None => i64t.const_zero(),
+        };
+        let acc0 = self.b.build_call(mk, &[i32t.const_int(dt, false).into(), total.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        let acc_data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), acc0, &[i32t.const_int(1, false)], "data").s()? };
         let pre = self.b.get_insert_block().unwrap();
         let head = self.ctx.append_basic_block(fun, "iota_flat");
         let body_bb = self.ctx.append_basic_block(fun, "iota_flat_step");
@@ -10944,11 +11022,16 @@ impl<'ctx> Cg<'ctx, '_> {
         let r = self.b.build_call(f, &fargs, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the function gave nothing")?;
         let a1 = match short {
             Some(k) => {
-                // the numbers stored where the runtime copies them from
-                let buf = self.entry_alloca_ty(r.get_type(), "flat_piece")?;
-                self.b.build_store(buf, r).s()?;
-                let addk = decl(self, "mim_concat_i64_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), i64t.into()], false));
-                self.b.build_call(addk, &[acc.into(), buf.into(), i64t.const_int(k as u64, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value()
+                let r = r.into_array_value();
+                let at = self.b.build_int_mul(i, i64t.const_int(k as u64, false), "").s()?;
+                for j in 0..k {
+                    let x = self.b.build_extract_value(r, j, "").s()?;
+                    let ix = self.b.build_int_add(at, i64t.const_int(j as u64, false), "").s()?;
+                    let ep = unsafe { self.b.build_in_bounds_gep(i64t, acc_data, &[ix], "").s()? };
+                    let st = self.b.build_store(ep, x).s()?;
+                    self.tbaa(st, "elem")?;
+                }
+                acc
             }
             None => {
                 let r = r.into_pointer_value();
@@ -10964,6 +11047,48 @@ impl<'ctx> Cg<'ctx, '_> {
         accp.add_incoming(&[(&acc0, pre), (&a1, latch)]);
         self.b.position_at_end(done);
         Ok(Some(V::P(acc, true)))
+    }
+
+    /// `⍳ k ¨ (b => +/ (xs == b))` (or `b == xs`), `xs` a variable's list
+    /// of integers: how many times each of 0 … k - 1 is in it, counted in
+    /// one pass over it (mim_count_values) where the map made k passes.
+    /// Anything else: `None`, nothing emitted.
+    pub(crate) fn count_each(&mut self, e: &Expr) -> R<Option<V<'ctx>>> {
+        let Some((k, xs)) = self.count_each_of(e) else { return Ok(None) };
+        let kv = self.expr(k)?;
+        let k = self.to_i64(kv)?;
+        let x = self.expr(xs)?;
+        let x = self.boxed(x)?;
+        let i64t = self.ctx.i64_type();
+        let f = self.module.get_function("mim_count_values").unwrap_or_else(|| self.module.add_function("mim_count_values", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(Linkage::External)));
+        let r = self.b.build_call(f, &[self.basic(x).into(), k.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        self.drop_tmp(x)?;
+        Ok(Some(V::P(r, true)))
+    }
+
+    /// count_each's shape: its `k` and `xs`.
+    fn count_each_of<'e>(&self, e: &'e Expr) -> Option<(&'e Expr, &'e Expr)> {
+        let ExprKind::Prim { prim: Prim::Each, args } = &e.kind else { return None };
+        if args.len() != 2 || !matches!(self.ty_of(e), Ty::Arr(El::I64, _)) {
+            return None;
+        }
+        let ExprKind::Prim { prim: Prim::Iota, args: ia } = &args[0].kind else { return None };
+        let ExprKind::Lambda { params, body } = &args[1].kind else { return None };
+        if ia.len() != 1 || self.ty_of(&ia[0]) != Ty::I64 || params.len() != 1 {
+            return None;
+        }
+        let ExprKind::Prim { prim: Prim::Sum, args: sa } = &body.kind else { return None };
+        let Some(ExprKind::Binary { op: BinOp::Eq, lhs, rhs }) = sa.first().map(|x| &x.kind) else { return None };
+        let is_b = |x: &Expr| matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == params[0]);
+        let xs: &Expr = if is_b(rhs) {
+            lhs
+        } else if is_b(lhs) {
+            rhs
+        } else {
+            return None;
+        };
+        let ExprKind::Path(xp) = &xs.kind else { return None };
+        (sa.len() == 1 && xp.len() == 1 && xp[0] != params[0] && self.lookup(&xp[0]).is_some() && matches!(self.ty_of(xs), Ty::Arr(El::I64 | El::U8 | El::I32, _))).then_some((&ia[0], xs))
     }
 
     /// `all(xs ¨ f)` / `any(xs ¨ f)`, `xs` a list of lists of numbers and

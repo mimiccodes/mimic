@@ -8,6 +8,7 @@ use crate::{Cg, OrStr, R};
 use inkwell::IntPredicate;
 use inkwell::values::{IntValue, PointerValue};
 use mimic_syntax::ast::{BinOp, Block, Expr, ExprKind, Type, UnOp};
+use mimic_syntax::glyphs::Prim;
 
 /// The smallest and largest value an expression can take.
 pub type Range = (i64, i64);
@@ -36,6 +37,10 @@ pub(crate) enum Bound<'ctx> {
     /// the list's kind checked, and not that when it was checked before
     /// the kernel
     Proven { kinded: bool },
+    /// checked by its largest value before the loop it is read in (the
+    /// list made before the loop): that check's result, so a step tests
+    /// a register, and the exact check only when it failed
+    Pre(IntValue<'ctx>),
 }
 
 /// How deep calls are followed (`at` calling `clamp` calling nothing).
@@ -80,13 +85,43 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => {
+                if *op == BinOp::Add
+                    && let Some(r) = self.lerp_range(lhs, rhs, env, depth)
+                {
+                    return Some(r);
+                }
                 let a = self.range_in(lhs, env, depth);
                 let b = self.range_in(rhs, env, depth);
                 binary(*op, a, b)
             }
             ExprKind::Block(b) => self.block_range(b, env, depth),
-            // an element: the range of the numbers its list holds (elems.rs)
-            ExprKind::Index { base, .. } if env.is_empty() => self.elems_of(base),
+            // a byte of a list of bytes (of this function's own
+            // expressions: a function followed into has no types here, but
+            // its parameters of type `[u8]` are marked in `env`)
+            ExprKind::Index { base, .. } if self.ty_of(e) == crate::Ty::I64 && matches!(self.ty_of(base), crate::Ty::Arr(mimic_check::types::El::U8, _)) => Some((0, 255)),
+            ExprKind::Index { base, index } if byte_param(base, env) && self.range_in(index, env, depth).is_some() => Some((0, 255)),
+            // an element: the range of the numbers its list holds (elems.rs;
+            // a list of this function's own, not one `env` names)
+            ExprKind::Index { base, .. } if env.is_empty() || matches!(&base.kind, ExprKind::Path(p) if p.len() == 1 && !env.iter().any(|(n, _)| *n == p[0])) => self.elems_of(base),
+            // `⍳ n ¨ (j => e) ▷ +/`: n times e's range, at most
+            ExprKind::Prim { prim: Prim::Sum, args } if args.len() == 1 => {
+                let ExprKind::Prim { prim: Prim::Each, args: each } = &args[0].kind else { return None };
+                let (ExprKind::Prim { prim: Prim::Iota, args: n }, ExprKind::Lambda { params, body }) = (&each[0].kind, &each.get(1)?.kind) else { return None };
+                let ([n], [j]) = (&n[..], &params[..]) else { return None };
+                let (nl, nh) = self.range_in(n, env, depth)?;
+                if nl < 0 {
+                    return None;
+                }
+                if nh == 0 {
+                    return Some((0, 0));
+                }
+                let mut inner = env.to_vec();
+                inner.push((j.clone(), Some((0, nh - 1))));
+                let (lo, hi) = self.range_in(body, &inner, depth)?;
+                let lo = if lo < 0 { lo.checked_mul(nh)? } else { lo.checked_mul(nl)? };
+                let hi = if hi > 0 { hi.checked_mul(nh)? } else { hi.checked_mul(nl)? };
+                Some((lo, hi))
+            }
             ExprKind::Call { callee, args } if depth > 0 => {
                 let ExprKind::Path(path) = &callee.kind else { return None };
                 if path.len() == 1 && (env.iter().any(|(n, _)| *n == path[0]) || self.lookup(&path[0]).is_some()) {
@@ -94,12 +129,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 let Ok(mimic_check::Resolved::Fn(f)) = self.p.resolve(self.cur_mod, path) else { return None };
                 // inside a function followed into, only calls of no
-                // arguments (the types of the others are not known there)
-                if !args.is_empty() && (!env.is_empty() || args.iter().any(|a| self.ty_of(a) != crate::Ty::I64)) {
+                // arguments (the types of the others are not known there:
+                // its expressions have none here); numbers and lists of
+                // bytes
+                let bytes = |a: &Expr| matches!(self.ty_of(a), crate::Ty::Arr(mimic_check::types::El::U8, _));
+                if args.iter().any(|a| self.ty_of(a) != crate::Ty::I64 && !bytes(a)) {
                     return None;
                 }
-                let rs: Vec<Option<Range>> = args.iter().map(|a| self.range_in(a, env, depth)).collect();
-                self.call_range(f, &rs, depth - 1)
+                let rs: Vec<Arg> = args.iter().map(|a| if bytes(a) { Arg::Bytes } else { Arg::Int(self.range_in(a, env, depth)) }).collect();
+                self.call_range_of(f, &rs, depth - 1)
             }
             _ => None,
         }
@@ -379,16 +417,36 @@ impl<'ctx> Cg<'ctx, '_> {
     /// (numbers): followed into when it takes and returns only numbers, so
     /// nothing wraps as a narrower type would.
     pub(crate) fn call_range(&self, f: mimic_check::FnId, args: &[Option<Range>], depth: u32) -> Option<Range> {
+        let args: Vec<Arg> = args.iter().map(|r| Arg::Int(*r)).collect();
+        self.call_range_of(f, &args, depth)
+    }
+
+    /// As `call_range`, its arguments numbers or lists of bytes (a
+    /// parameter `[u8]`: its elements 0 … 255, `img[k]` in `at`).
+    fn call_range_of(&self, f: mimic_check::FnId, args: &[Arg], depth: u32) -> Option<Range> {
         let mimic_check::FnKind::User(d) = &self.p.fns[f].kind else { return None };
         let int = |t: &Option<Type>| match t {
             None => true,
             Some(Type::Named(n, _)) => n == "i64",
             _ => false,
         };
-        if d.params.len() != args.len() || !d.type_params.is_empty() || !int(&d.ret) || !d.params.iter().all(|p| int(&p.ty)) {
+        let bytes = |t: &Option<Type>| matches!(t, Some(Type::Array(e, _)) if matches!(&**e, Type::Named(n, _) if n == "u8"));
+        let fits = |t: &Option<Type>, a: &Arg| match a {
+            Arg::Int(_) => int(t),
+            Arg::Bytes => bytes(t),
+        };
+        if d.params.len() != args.len() || !d.type_params.is_empty() || !int(&d.ret) || !d.params.iter().zip(args).all(|(p, a)| fits(&p.ty, a)) {
             return None;
         }
-        let env: Vec<(String, Option<Range>)> = d.params.iter().zip(args).map(|(p, r)| (p.name.clone(), *r)).collect();
+        let env: Vec<(String, Option<Range>)> = d
+            .params
+            .iter()
+            .zip(args)
+            .map(|(p, a)| match a {
+                Arg::Int(r) => (p.name.clone(), *r),
+                Arg::Bytes => (format!("{}{BYTES}", p.name), None),
+            })
+            .collect();
         if env.is_empty() {
             // no parameters: its body names nothing of the caller's
             return self.block_range(&d.body, &[(String::new(), None)], depth);
@@ -417,18 +475,107 @@ impl<'ctx> Cg<'ctx, '_> {
         }
     }
 
+    /// `a × (k - f) + b × f` with `f` in 0 … k (a blend of `a` and `b`, as
+    /// bilinear scaling weighs neighbouring pixels): between the smaller
+    /// of `a`'s and `b`'s least values times k and the larger of their
+    /// largest times k, where the sides' ranges alone give twice that.
+    fn lerp_range(&self, lhs: &Expr, rhs: &Expr, env: &[(String, Option<Range>)], depth: u32) -> Option<Range> {
+        fn factors(e: &Expr) -> Option<[(&Expr, &Expr); 2]> {
+            match &e.kind {
+                ExprKind::Binary { op: BinOp::Mul, lhs, rhs } => Some([(&**lhs, &**rhs), (&**rhs, &**lhs)]),
+                _ => None,
+            }
+        }
+        let name = |e: &Expr| match &e.kind {
+            ExprKind::Path(p) if p.len() == 1 => Some(p[0].clone()),
+            _ => None,
+        };
+        let (fl, fr) = (factors(lhs)?, factors(rhs)?);
+        for (w1, a) in fl {
+            for (w2, b) in fr {
+                // one weight `k - f`, the other `f`, either way round
+                for (kf, f) in [(w1, w2), (w2, w1)] {
+                    let ExprKind::Binary { op: BinOp::Sub, lhs: k, rhs: f2 } = &kf.kind else { continue };
+                    let ExprKind::Int(k) = k.kind else { continue };
+                    let Some(n) = name(f) else { continue };
+                    if name(f2).as_ref() != Some(&n) {
+                        continue;
+                    }
+                    let Some((lo, hi)) = self.range_in(f, env, depth) else { continue };
+                    if lo < 0 || hi > k {
+                        continue;
+                    }
+                    let (Some((al, ah)), Some((bl, bh))) = (self.range_in(a, env, depth), self.range_in(b, env, depth)) else { continue };
+                    return Some((al.min(bl).checked_mul(k)?, ah.max(bh).checked_mul(k)?));
+                }
+            }
+        }
+        None
+    }
+
+    /// The range of a map's function `lambda` (its one parameter in
+    /// `param`, its captures `caps`), when known.
+    pub(crate) fn lambda_range(&self, lambda: &Expr, caps: &[(String, crate::Ty)], param: Option<Range>) -> Option<Range> {
+        let ExprKind::Lambda { params, body } = &lambda.kind else { return None };
+        let [p] = &params[..] else { return None };
+        // (its number captures; a list it captures is read through the
+        // enclosing function's variable, `elems_of`)
+        let mut env = vec![(p.clone(), param)];
+        for (n, t) in caps {
+            if *t == crate::Ty::I64 {
+                env.push((n.clone(), self.lookup(n).and_then(|l| l.range)));
+            }
+        }
+        self.range_in(body, &env, DEPTH)
+    }
+
     /// A block of nothing but `let`s of numbers and a value.
     fn block_range(&self, b: &Block, env: &[(String, Option<Range>)], depth: u32) -> Option<Range> {
         let mut env = env.to_vec();
         for s in &b.stmts {
-            let mimic_syntax::ast::Stmt::Let { name, mutable: false, value, .. } = s else { return None };
-            let r = self.range_in(value, &env, depth);
-            env.push((name.clone(), r));
+            match s {
+                mimic_syntax::ast::Stmt::Let { name, mutable: false, value, .. } => {
+                    let r = self.range_in(value, &env, depth);
+                    env.push((name.clone(), r));
+                }
+                // `let (x, y) = (i % w, i div w)`
+                mimic_syntax::ast::Stmt::LetTuple { names, value, .. } => {
+                    let ExprKind::Tuple(xs) = &value.kind else { return None };
+                    if xs.len() != names.len() {
+                        return None;
+                    }
+                    let rs: Vec<Option<Range>> = xs.iter().map(|x| self.range_in(x, &env, depth)).collect();
+                    env.extend(names.iter().cloned().zip(rs));
+                }
+                _ => return None,
+            }
         }
         // (with `let`s, the caller's variables are no longer looked up: a
         // range unknown, never a wrong one)
         self.range_in(b.tail.as_ref()?, &env, depth)
     }
+}
+
+/// An argument of a call followed into: a number (its range, when known)
+/// or a list of bytes.
+enum Arg {
+    Int(Option<Range>),
+    Bytes,
+}
+
+/// Marks a parameter `[u8]` in an environment of ranges (`img` is there as
+/// `img` followed by this): no name has it.
+const BYTES: &str = "\u{0}[u8]";
+
+/// Whether `base` names a parameter `[u8]` of a function followed into
+/// (the last of `env`'s entries for its name is the mark).
+fn byte_param(base: &Expr, env: &[(String, Option<Range>)]) -> bool {
+    let ExprKind::Path(p) = &base.kind else { return false };
+    if p.len() != 1 {
+        return false;
+    }
+    let marked = format!("{}{BYTES}", p[0]);
+    env.iter().rev().find(|(n, _)| *n == p[0] || *n == marked).is_some_and(|(n, _)| *n == marked)
 }
 
 /// The range of `a op b`, when both are known (or the operator bounds it

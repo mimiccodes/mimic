@@ -163,7 +163,7 @@ Alongside these, each in the release where it is ready, with no new syntax:
 
 ### 0.4.4 audit (2026-12-10)
 
-Everything planned for 0.4.4 (its row above, and the rows of [gaps.md](gaps.md) whose version names 0.4.4), checked against `dev` at 4edcb29: the commits since the `v0.4.3` tag (#212 to #374), their tests and the gap rows. **Done** means the plan's words are met; **Partial** says what is left; **Moved** only where the owner approved the move. In all: 14 done, 14 partial, 4 not started, 1 moved.
+Everything planned for 0.4.4 (its row above, and the rows of [gaps.md](gaps.md) whose version names 0.4.4), checked against `dev` at 4edcb29: the commits since the `v0.4.3` tag (#212 to #374), their tests and the gap rows. **Done** means the plan's words are met; **Partial** says what is left; **Moved** only where the owner approved the move. In all: 16 done, 12 partial, 4 not started, 1 moved.
 
 **The speed goal.** The held-out set on one core, `dev` 4edcb29 (2026-12-10): geometric mean 1.42× C on Linux, 1.40–1.41× on macOS, 1.41× on Windows; the slowest program 2.87× (`brackets` on Linux, `sudokucheck` on macOS). That is within the stage's closing target (1.5× geometric mean, no program above 3×, on every system), from 3.61× at 0.4.3. The margin is thin: the slowest program is 0.13× under the line, and held-out programs that run 30 to 60 ms moved 20 to 40% between runs on the shared macOS runners (#374 now times C and Mimic in turns). The target belongs to the stage's close (0.4.13), so it has to hold until then.
 
@@ -191,7 +191,7 @@ Everything planned for 0.4.4 (its row above, and the rows of [gaps.md](gaps.md) 
 | From a user's game | Done | #234, #235, #236, #237, #238, #239, #240, #241, #255; every row of that gaps section ✅ |
 | Constants (`const`, `≝`) | Done | #233 |
 | E0214 suggests free names | Done | A help line offers the word with a trailing `_` and its plural, whichever are free (`sum_`, `sums`) |
-| Done when: the hot loops of `scale` and `filters` carry no checks | Partial | `scale`: its index checked once before the loop (#267), its divisions on whole vectors (#268). `filters` is faster (#267), but nothing records its loop as free of checks |
+| Done when: the hot loops of `scale` and `filters` carry no checks | Partial | `scale`: its index checked once before the loop (#267), its divisions on whole vectors (#268); since #389 its loop over a row's columns carries no check (the index and division tests made once before it, its bytes proven 0 … 255 by the blend rule): 3.69 → 2.59 G instructions. `filters` (2.26 → 2.09 G): no index check in any of its five loops (the box's, Gaussian's, Sobel's and median's tests made once before the loop; the bilateral's list of 9 made per pixel keeps its header reads in the loop), the box's output check proven away. Left: the output's byte check in the Gaussian, Sobel (weights from a list literal, whose numbers range analysis does not know), median (a sorted element) and bilateral (a division by a sum of weights) |
 | Done when: twice the SIMD lanes where narrow | Partial | 32-bit code for byte maps (#303). Measured in the `.ll` of the corpus (#391): a map over bytes 8 × i64 → 16 × i16 lanes; the checksum loops of `histeq`, `rotate`, `base32`, `filters` (`i % 251`) scalar → 16 × i32; image generators 16 × i32 (#303). Not narrowed: `scale`'s and `filters`' own loops (reads by index at clamped places, a division by a runtime width: not vectorised in either width), `qoi` (one pixel after another), `base64` (lists of `i64`, table lookups: 2 × i64) |
 | Done when: `qoi`'s steps in the IR, copying nothing | Done | #273, #275 (gaps row on `qoi`) |
 | Done when: `paths` within 1.3× | Done | Met (the 0.4.4 row) |
@@ -199,8 +199,8 @@ Everything planned for 0.4.4 (its row above, and the rows of [gaps.md](gaps.md) 
 | Done when: `qoi` within 1.5× of C | Moved | To 0.4.5, approved by the owner 2026-12-01 (#276) |
 | A value marked unchanging only where it is (`llvm.invariant.start`/`end`), to win back what 0.4.3's correctness fixes cost `lcs` and `regex` | Not started | Gaps row on speed given back |
 | `fenwick` on Zen 5 | Not started | Gaps row: a profile on Zen 5 to find what made the heavier loop fast |
-| A pass over an array without checks (`crc32`, `adler32`, …) | Partial | Its tuple in registers since 0.4.1; the gaps row does not record whether range analysis took the reads' checks away |
-| `flatten` of any list typed | Partial | Lists of numbers and of bytes (#284, #285); anything else untyped |
+| A pass over an array without checks (`crc32`, `adler32`, …) | Done | Its tuple in registers since 0.4.1; checks proven away in 0.4.4: a loop's counter below where it ends, a state part's range from its step, a map's elements' range from its body, and an index into a list made before the loop checked once before it. The hot loops of `crc32` and `adler32` carry no check (`crc32` −30% instructions, `adler32` −7%; gaps row) |
+| `flatten` of any list typed | Done | Lists of numbers and of bytes (#284, #285); of texts, records and lists of a known type in 0.4.4, their references appended in place (a million lists of words: 2.57 G → 0.48 G instructions) |
 | The other 0.4.4 gap rows | Done | `test` a keyword only before a test's name (#288), a lambda's `let` named like a prelude function (#355), a training loop's tapes released (#289), `mimic why` on `⊠` (#266), `math::pi` without `()` (#263), runtime-range checks (#267), `¨` making text (#278), lists of records in the IR (#289), rows and columns from an index (#287), each list's range (#291), `lz77` copying nothing |
 
 The rows of [gaps.md](gaps.md) moved from 0.4.3 to 0.4.4 (2026-11-27, with the owner's approval; the plan counted 15, these are the 13 the rows mark or the 0.4.4 row names):
@@ -214,12 +214,12 @@ The rows of [gaps.md](gaps.md) moved from 0.4.3 to 0.4.4 (2026-11-27, with the o
 | `sort_by` descending, stable | Done | #262 |
 | A pass over a string's characters (`tokenize`) | Done | 0.15 s against C's 0.17 s on one core (#283); the row is not yet marked ✅ |
 | A `settle` step written as a lambda changes its state in place | Done | `huffman`'s encoder 0.09 s |
-| A list made by `flatten` of many small lists | Open | Not measured again since 0.4.3 |
+| A list made by `flatten` of many small lists | Done | Measured again (2026-12-12, a proxy of 3 million pieces): 0.18 s built and read three times (10.7 s to build in 0.4.3); of texts 0.90 → 0.13 s |
 | A `settle` over a tuple as fast as a recursion (`collatz`) | Done | Both at C's speed (#286) |
 | An interpreter's loop (`brainf`, `vm`, `regex`) | Partial | A list in registers read at a running index is one load (#282). Left: writes through a stack slot; `vm` 2.8× and `brainf` 1.75× C on one core (macOS) |
-| Many small lists (`rle`) | Partial | #280: 16× → 4× C. Left: a list grown for each run's pairs |
+| Many small lists (`rle`) | Partial | #280: 16× → 4× C. 0.4.4: pieces of a known length written in place, no list grown per run (−11% instructions). Left, measured in the gaps row: each run's list made, freed and appended by a call (needs inlining across `pairs`) |
 | A small fixed list as working state (`chacha20`) | Partial | 32-bit rotates (#296), blocks written as bytes as they are made (#285, #302). Left: each block through the generic map, its start list built by three `concat`s |
-| `qoi` and `huffman` | Partial | `qoi` copies nothing; its speed moved to 0.4.5 (approved 2026-12-01). `huffman`: still to profile |
+| `qoi` and `huffman` | Partial | `qoi` copies nothing; its speed moved to 0.4.5 (approved 2026-12-01). `huffman` profiled: its byte counts (48%) counted in one pass, 225 M → 126 M instructions (C 36 M); what is left is recorded in the gaps row |
 
 ## 0.5 — One GPU layer, and Vulkan
 
