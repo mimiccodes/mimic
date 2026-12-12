@@ -625,11 +625,21 @@ impl Lower<'_> {
         // (a `return` in the body leaves the callee, not this function)
         let tops = (std::mem::replace(&mut self.top, false), std::mem::replace(&mut self.tail_top, std::ptr::null()));
         // (what lowering asks the code generator about the body, it asks
-        // with the body's own types: a `¨` there fused, not embedded)
-        self.hints.enter(Some((f, self.spec.clone())));
+        // with the body's own types, as where the function is compiled on
+        // its own: a `¨` there fused, not embedded. Not in a loop's step,
+        // whose inlined calls keep the old path's embedding: there it
+        // writes the next row into the one the step lets go, its index
+        // checks proven or hoisted, which an IR map does not yet do
+        // (`knapsack`'s row 3× slower))
+        let enter = self.in_step == 0;
+        if enter {
+            self.hints.enter(Some((f, self.spec.clone())));
+        }
         let body_mark = r.insts.len();
         let out = self.block(r, &d.body);
-        self.hints.enter(None);
+        if enter {
+            self.hints.enter(None);
+        }
         self.body_at = body_mark;
         (self.top, self.tail_top) = tops;
         self.inside.pop();
@@ -2783,11 +2793,15 @@ impl Lower<'_> {
 /// A list of i64 or f64 on the heap: what a computation element by element
 /// makes (`⍳ n`, `xs × 2`).
 /// Whether an operation (its regions included) is work the passes after
-/// lowering can act on: a list made, read, changed or looped over, a record
-/// made or read (not an expression left to the old path, nor a constant).
+/// lowering can act on across a call: a list made, changed, reduced or
+/// looped over (fused, reused, placed on the stack, appended through). Not
+/// reading elements or lengths, arithmetic, a record's fields, or an
+/// expression left to the old path: LLVM inlines such a helper as well on
+/// its own, and taking its caller onto the IR for it only changes the code
+/// (`xxhash32`'s `word`, four indexings: +8% on Linux).
 fn ir_work(op: &Op) -> bool {
     match op {
-        Op::Map(_) | Op::Reduce(..) | Op::Index(..) | Op::Len(_) | Op::Push { .. } | Op::Put { .. } | Op::Concat { .. } | Op::Join(_) | Op::Record { .. } | Op::Field { .. } | Op::With { .. } | Op::Loop { .. } | Op::GetAt(..) | Op::SetAt(..) => true,
+        Op::Map(_) | Op::Reduce(..) | Op::Push { .. } | Op::Put { .. } | Op::Concat { .. } | Op::Join(_) | Op::With { .. } | Op::Loop { .. } => true,
         op => op.regions().iter().any(|g| g.insts.iter().any(|i| ir_work(&i.op))),
     }
 }
