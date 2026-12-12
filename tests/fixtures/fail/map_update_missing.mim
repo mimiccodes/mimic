@@ -1,0 +1,12 @@
+// expect-panic: key not found: 9
+module main
+
+// `m[k] += 1` on a key the map does not have stops the program, as `m[k]`
+// does
+
+fn main() {
+    let mut m: [i64: i64] = [1: 10, 2: 20]
+    let k = 9
+    m[k] += 1
+    print(m)
+}

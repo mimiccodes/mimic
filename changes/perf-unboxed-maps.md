@@ -1,0 +1,4 @@
+Changed
+- A map whose key or value type is `i64`, `f64` or `bool` (`[i64: i64]`, `[str: f64]`, `[i64: bool]`, …) keeps those numbers unboxed in its entries, made so by a typed literal or `let m: [K: V] = [:]`; generic code reading it gets them boxed, and a value of another kind put in turns the map back to boxes, so results are unchanged.
+- `has(m, k)`, `m[k]` and `m[k] = v` on maps with `i64`, `f64` or text keys are direct calls with the key and the value as themselves; `if has(m, k) { m[k] } else { d }` looks the key up once, and `m[k] = … m[k] …` (a count: `m[k] = (if has(m, k) { m[k] } else { 0 }) + 1`, `m[k] += v`) is computed in the value's place with one lookup: `mapcount` 1.34 → 0.39 billion instructions (2.1× C on one core, from 5.9×), a count of text keys −73%.
+- Float map keys are hashed with their bits mixed: small whole or half floats all fell into one probe chain (100,000 updates over 3,001 keys took 11 s, now 0.01 s).
