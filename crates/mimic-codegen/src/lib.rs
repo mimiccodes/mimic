@@ -3371,6 +3371,13 @@ impl<'ctx> Cg<'ctx, '_> {
         let words = (mimic_ir::escape::HEADER / 8 + cap) as u32;
         let at = self.ctx.i64_type().array_type(words);
         let buf = self.entry_alloca_ty(at.into(), "stack_list")?;
+        // (on a cache line of its own: where it fell decided whether vector
+        // loads of its elements split across lines, and so the speed)
+        if let Some(i) = buf.as_instruction()
+            && i.get_opcode() == inkwell::values::InstructionOpcode::Alloca
+        {
+            i.set_alignment(64).map_err(|e| e.to_string())?;
+        }
         let t = self.module.get_triple().as_str().to_string_lossy().to_string();
         if words as u64 * 8 > 4096 && !t.contains("windows") && let Some(f) = self.cur_fn {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_string_attribute("probe-stack", "inline-asm"));
@@ -5742,7 +5749,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// A list of screen parts (`[ui::Node[M]]`): what `xs ¨ row` makes in
     /// a `view`.
-    fn screen_rows(&self, t: Ty) -> bool {
+    pub(crate) fn screen_rows(&self, t: Ty) -> bool {
         let Ty::Arr(El::Obj(id), _) = t else { return false };
         let td = &self.p.types[types::obj_tid(id)];
         let m = &self.p.mods[td.module];
