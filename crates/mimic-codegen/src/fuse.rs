@@ -1222,12 +1222,27 @@ impl<'ctx> Cg<'ctx, '_> {
         if self.opt_level < 2 || self.iv32 || plan.lens.iter().any(|l| l.get_zero_extended_constant().is_some()) || split_of(root).is_some() {
             return false;
         }
-        let Node::Apply { f, simd, .. } = root else { return false };
-        if matches!(mode, Mode::Scan(..)) || (matches!(mode, Mode::Map(_)) && simd.is_some()) {
+        let Node::Apply { f, simd, heavy, .. } = root else { return false };
+        if *heavy || matches!(mode, Mode::Scan(..)) || (matches!(mode, Mode::Map(_)) && simd.is_some()) {
             return false;
         }
         let Some(fv) = self.module.get_function(f) else { return false };
-        fv.get_basic_blocks().iter().any(|b| {
+        // (a function calling others, which loop or may: no vector loop
+        // either way, and the copy only grew `hashmap`'s probes, +23%)
+        let calls = fv.get_basic_blocks().iter().any(|b| {
+            let mut i = b.get_first_instruction();
+            while let Some(x) = i {
+                // (intrinsics, and the failures that end the program, aside)
+                let callee = x.get_operand(x.get_num_operands() - 1).and_then(|o| o.value()).filter(|v| v.is_pointer_value()).map(|v| v.into_pointer_value().get_name().to_bytes().to_vec());
+                let quiet = callee.as_deref().is_some_and(|n| n.starts_with(b"llvm.") || n.ends_with(b"_fail") || n == b"mim_panic");
+                if x.get_opcode() == inkwell::values::InstructionOpcode::Call && !quiet {
+                    return true;
+                }
+                i = x.get_next_instruction();
+            }
+            false
+        });
+        !calls && fv.get_basic_blocks().iter().any(|b| {
             let mut i = b.get_first_instruction();
             while let Some(x) = i {
                 // (by a number written in the program, not a power of two:
