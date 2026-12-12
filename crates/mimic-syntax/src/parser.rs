@@ -21,7 +21,7 @@
 use crate::ast::*;
 use crate::glyphs::Prim;
 use crate::codes as C;
-use crate::lexer::{StrPart, Tok, Token, lex};
+use crate::lexer::{StrPart, Tok, Token, keyword, lex};
 use crate::{Diag, Span};
 
 /// Type and variant names start with an uppercase letter; that one rule keeps
@@ -416,7 +416,8 @@ impl Parser {
         let t = self.next();
         match t.tok {
             Tok::Ident(s) => Ok((s, t.span)),
-            Tok::Prim(p) => Err(Diag::new(&C::PRIMITIVE_AS_NAME, 
+            Tok::Prim(p) => Err(prim_as_name(
+                p.info().word,
                 format!("`{}` is a built-in primitive ({}) and cannot be used as a name", p.info().word, p.info().glyph),
                 t.span,
             )),
@@ -429,7 +430,7 @@ impl Parser {
     fn decl_ident(&mut self) -> PResult<(String, Span)> {
         let (name, span) = self.ident()?;
         if let Some(p) = Prim::from_word(&name) {
-            return Err(Diag::new(&C::PRIMITIVE_AS_NAME, format!("`{name}` is a built-in primitive ({}) and cannot be used as a name", p.info().glyph), span));
+            return Err(prim_as_name(&name, format!("`{name}` is a built-in primitive ({}) and cannot be used as a name", p.info().glyph), span));
         }
         Ok((name, span))
     }
@@ -794,8 +795,8 @@ impl Parser {
         // everywhere else the word is the primitive, so the function could
         // never be called. C functions keep such names under `c::`.)
         if let Some(p) = Prim::from_word(&name) {
-            return Err(Diag::new(
-                &C::PRIMITIVE_AS_NAME,
+            return Err(prim_as_name(
+                &name,
                 format!("`{name}` is a built-in primitive ({}): a function with this name could never be called, since `{name}(…)` is always the primitive; rename the function", p.info().glyph),
                 name_span,
             ));
@@ -2329,6 +2330,21 @@ fn with_path(target: Expr, mut segs: Vec<WithSeg>, value: Expr, tmp: &str, depth
     }
 }
 
+/// E0214: a primitive's word declared as a name, with one or two free
+/// names made from the word (`sum_`, `sums`) offered instead.
+fn prim_as_name(word: &str, msg: String, span: Span) -> Diag {
+    let names: Vec<String> = free_names(word).into_iter().map(|n| format!("`{n}`")).collect();
+    let d = Diag::new(&C::PRIMITIVE_AS_NAME, msg, span);
+    if names.is_empty() { d } else { d.help(format!("try a free name: {}", names.join(" or "))) }
+}
+
+/// Names close to a reserved word that are not reserved themselves: the
+/// word with a trailing `_`, and its plural (`sums`, `lens`, `maxes`).
+fn free_names(word: &str) -> Vec<String> {
+    let plural = if word.ends_with(['s', 'x']) || word.ends_with("ch") || word.ends_with("sh") { format!("{word}es") } else { format!("{word}s") };
+    [format!("{word}_"), plural].into_iter().filter(|n| Prim::from_word(n).is_none() && keyword(n).is_none()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2420,6 +2436,25 @@ mod tests {
         let f = parse_file("§ main\nƒ main() {\n  mut x ← 1\n  x ↩ x + 1\n  print(x)\n}\n").unwrap();
         assert_eq!(f.module.name, "main");
         assert_eq!(f.module.items.len(), 1);
+    }
+
+    #[test]
+    fn primitive_as_name_suggests_free_names() {
+        for (src, word, names) in [
+            ("module main\nfn main() { let sum = 3 }", "sum", "`sum_` or `sums`"),
+            ("module main\nfn f(max: i64) -> i64 { max }", "max", "`max_` or `maxes`"),
+            ("module main\nfn matmul(a: i64) -> i64 { a }", "matmul", "`matmul_` or `matmuls`"),
+        ] {
+            let d = parse_file(src).expect_err(src);
+            assert_eq!(d.code.id, "E0214", "{src}");
+            assert!(d.msg.starts_with(&format!("`{word}` is a built-in primitive")), "{}", d.msg);
+            assert_eq!(d.help, [format!("try a free name: {names}")], "{src}");
+        }
+        for p in crate::glyphs::PRIMS {
+            for n in free_names(p.word) {
+                assert!(Prim::from_word(&n).is_none() && keyword(&n).is_none(), "{n}");
+            }
+        }
     }
 
     #[test]
