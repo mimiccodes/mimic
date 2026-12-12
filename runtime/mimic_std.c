@@ -2306,6 +2306,32 @@ mim_val *mim_map_set_sw(mim_val *m, mim_val *k, uint64_t w, int64_t vk) {
     return map_store_boxed(m, k, w, (int)vk);
 }
 
+/* `if has(m, k) { … m[k] … }`: where k's value is, as a word of kind vk
+ * (in `tmp` when the map keeps it another way), or NULL: k is not there */
+uint64_t *mim_map_at_iw(mim_val *m, int64_t k, int64_t vk, uint64_t *tmp) {
+    int64_t e = map_find_i(map_check(m, "has"), k, NULL);
+    if (e < 0) return NULL;
+    if (MAP_VK(MAP_META(m)) == vk) return &MAP_WORDS(m)[2 * e + 1];
+    *tmp = val_word_as(m, e, (int)vk);
+    return tmp;
+}
+
+uint64_t *mim_map_at_fw(mim_val *m, double k, int64_t vk, uint64_t *tmp) {
+    int64_t e = map_find_f(map_check(m, "has"), k, NULL);
+    if (e < 0) return NULL;
+    if (MAP_VK(MAP_META(m)) == vk) return &MAP_WORDS(m)[2 * e + 1];
+    *tmp = val_word_as(m, e, (int)vk);
+    return tmp;
+}
+
+uint64_t *mim_map_at_sw(mim_val *m, mim_val *k, int64_t vk, uint64_t *tmp) {
+    int64_t e = map_find_s(map_check(m, "has"), k, NULL, NULL);
+    if (e < 0) return NULL;
+    if (MAP_VK(MAP_META(m)) == vk) return &MAP_WORDS(m)[2 * e + 1];
+    *tmp = val_word_as(m, e, (int)vk);
+    return tmp;
+}
+
 /* `m[k] = … m[k] …` and `m[k] = … (if has(m, k) { m[k] } else { d }) …`
  * on a `let mut` map whose values are kept as words of kind vk: the place
  * of k's value, the map made held once first (a copy where shared) and k
