@@ -75,6 +75,9 @@ struct Lower<'a> {
     /// function, its record's own field count, and the next states made
     /// where it calls itself.
     tail_self: Vec<(FnId, u32, usize, Vec<Val>, TailShape)>,
+    /// Where the last body lowered in place starts in its region (after
+    /// its arguments).
+    body_at: usize,
     /// the statements being lowered are the rest of the function's own
     /// body (a `return` in a `let … else` leaves the function from here)
     top: bool,
@@ -140,7 +143,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null() };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0 };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     for (i, (name, t)) in params.iter().enumerate() {
@@ -595,6 +598,7 @@ impl Lower<'_> {
         let tops = (std::mem::replace(&mut self.top, false), std::mem::replace(&mut self.tail_top, std::ptr::null()));
         let body_mark = r.insts.len();
         let out = self.block(r, &d.body);
+        self.body_at = body_mark;
         (self.top, self.tail_top) = tops;
         self.inside.pop();
         let bailed = self.bail;
@@ -1396,6 +1400,7 @@ impl Lower<'_> {
         }
         // a small function handed a list or giving one: its body in place,
         // so fusion, ownership and escape analysis see through the call
+        let (mark, n_inl) = (r.insts.len(), self.inlined.len());
         if self.inline_depth == 0
             && self.tail_self.is_empty()
             && !matches!(ty, Ty::Parts(_))
@@ -1403,11 +1408,25 @@ impl Lower<'_> {
             && self.worth_inlining(e, ty)
             && let Some(v) = self.inline_call(r, e)
         {
+            // (a body that is only left to the old path gives the passes
+            // nothing to work on: the call stays)
+            if !r.insts[self.body_at.max(mark)..].iter().any(|i| ir_work(&i.op)) {
+                r.insts.truncate(mark);
+                self.inlined.truncate(n_inl);
+                return self.call_as_is(r, e, ty);
+            }
             if crate::why() {
                 eprintln!("mimic: IR: `{}` lowered in place in `{}`", path.join("::"), self.p.fn_path(self.fid).join("::"));
             }
             return Some(v);
         }
+        self.call_as_is(r, e, ty)
+    }
+
+    /// A call of a user function as a call (not lowered in place).
+    fn call_as_is(&mut self, r: &mut Region, e: &Expr, ty: Ty) -> Option<Val> {
+        let ExprKind::Call { callee, args } = &e.kind else { return None };
+        let ExprKind::Path(path) = &callee.kind else { return None };
         let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return None };
         // (a call's specialisation is looked up in the caller's types by
         // the code generator: none inside an inlined body)
@@ -2724,6 +2743,16 @@ impl Lower<'_> {
 
 /// A list of i64 or f64 on the heap: what a computation element by element
 /// makes (`⍳ n`, `xs × 2`).
+/// Whether an operation (its regions included) is work the passes after
+/// lowering can act on: a list made, read, changed or looped over, a record
+/// made or read (not an expression left to the old path, nor a constant).
+fn ir_work(op: &Op) -> bool {
+    match op {
+        Op::Map(_) | Op::Reduce(..) | Op::Index(..) | Op::Len(_) | Op::Push { .. } | Op::Put { .. } | Op::Concat { .. } | Op::Join(_) | Op::Record { .. } | Op::Field { .. } | Op::With { .. } | Op::Loop { .. } | Op::GetAt(..) | Op::SetAt(..) => true,
+        op => op.regions().iter().any(|g| g.insts.iter().any(|i| ir_work(&i.op))),
+    }
+}
+
 /// A piece a flatten loop appends: a list of i64, or a short one in
 /// registers.
 fn i64_piece(t: Ty) -> bool {
