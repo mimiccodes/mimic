@@ -98,11 +98,12 @@ impl<'ctx> Cg<'ctx, '_> {
             // a byte of a list of bytes (of this function's own
             // expressions: a function followed into has no types here, but
             // its parameters of type `[u8]` are marked in `env`)
-            ExprKind::Index { base, .. } if self.ty_of(e) == crate::Ty::I64 && matches!(self.ty_of(base), crate::Ty::Arr(mimic_check::types::El::U8, _)) => Some((0, 255)),
+            ExprKind::Index { base, .. } if !followed(env) && self.ty_of(e) == crate::Ty::I64 && matches!(self.ty_of(base), crate::Ty::Arr(mimic_check::types::El::U8, _)) => Some((0, 255)),
             ExprKind::Index { base, index } if byte_param(base, env) && self.range_in(index, env, depth).is_some() => Some((0, 255)),
             // an element: the range of the numbers its list holds (elems.rs;
-            // a list of this function's own, not one `env` names)
-            ExprKind::Index { base, .. } if env.is_empty() || matches!(&base.kind, ExprKind::Path(p) if p.len() == 1 && !env.iter().any(|(n, _)| *n == p[0])) => self.elems_of(base),
+            // a list of this function's own, not one `env` names; never in
+            // a function followed into, whose names are not the caller's)
+            ExprKind::Index { base, .. } if !followed(env) && (env.is_empty() || matches!(&base.kind, ExprKind::Path(p) if p.len() == 1 && !env.iter().any(|(n, _)| *n == p[0] || *n == format!("{}{BYTES}", p[0])))) => self.elems_of(base),
             // `⍳ n ¨ (j => e) ▷ +/`: n times e's range, at most
             ExprKind::Prim { prim: Prim::Sum, args } if args.len() == 1 => {
                 let ExprKind::Prim { prim: Prim::Each, args: each } = &args[0].kind else { return None };
@@ -129,9 +130,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 let Ok(mimic_check::Resolved::Fn(f)) = self.p.resolve(self.cur_mod, path) else { return None };
                 // inside a function followed into, only calls of no
-                // arguments (the types of the others are not known there:
-                // its expressions have none here); numbers and lists of
-                // bytes
+                // arguments (the types of the others are not known there);
+                // elsewhere numbers and lists of bytes
+                if !args.is_empty() && followed(env) {
+                    return None;
+                }
                 let bytes = |a: &Expr| matches!(self.ty_of(a), crate::Ty::Arr(mimic_check::types::El::U8, _));
                 if args.iter().any(|a| self.ty_of(a) != crate::Ty::I64 && !bytes(a)) {
                     return None;
@@ -438,19 +441,15 @@ impl<'ctx> Cg<'ctx, '_> {
         if d.params.len() != args.len() || !d.type_params.is_empty() || !int(&d.ret) || !d.params.iter().zip(args).all(|(p, a)| fits(&p.ty, a)) {
             return None;
         }
-        let env: Vec<(String, Option<Range>)> = d
-            .params
-            .iter()
-            .zip(args)
-            .map(|(p, a)| match a {
+        // (marked as followed into: its names are its own)
+        let env: Vec<(String, Option<Range>)> = std::iter::once((FOLLOWED.to_string(), None))
+            .chain(d.params.iter().zip(args).map(|(p, a)| match a {
                 Arg::Int(r) => (p.name.clone(), *r),
                 Arg::Bytes => (format!("{}{BYTES}", p.name), None),
-            })
+            }))
             .collect();
-        if env.is_empty() {
-            // no parameters: its body names nothing of the caller's
-            return self.block_range(&d.body, &[(String::new(), None)], depth);
-        }
+        // (never empty: with no parameters its body still names nothing
+        // of the caller's)
         self.block_range(&d.body, &env, depth)
     }
 
@@ -523,7 +522,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let mut env = vec![(p.clone(), param)];
         for (n, t) in caps {
             if *t == crate::Ty::I64 {
-                env.push((n.clone(), self.lookup(n).and_then(|l| l.range)));
+                env.push((n.clone(), self.lookup(n).filter(|l| !l.mutable).and_then(|l| l.range)));
             }
         }
         self.range_in(body, &env, DEPTH)
@@ -566,6 +565,15 @@ enum Arg {
 /// Marks a parameter `[u8]` in an environment of ranges (`img` is there as
 /// `img` followed by this): no name has it.
 const BYTES: &str = "\u{0}[u8]";
+
+/// Marks an environment of ranges as a function's followed into (no name
+/// has it): its expressions have no types here, and a name not in it is
+/// not the caller's variable.
+const FOLLOWED: &str = "\u{0}followed";
+
+fn followed(env: &[(String, Option<Range>)]) -> bool {
+    env.iter().any(|(n, _)| n == FOLLOWED)
+}
 
 /// Whether `base` names a parameter `[u8]` of a function followed into
 /// (the last of `env`'s entries for its name is the mark).
