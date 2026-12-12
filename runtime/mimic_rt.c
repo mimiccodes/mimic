@@ -1781,9 +1781,12 @@ static void release_all(mim_val **items, int64_t n) {
     while (top > 0) {
         mim_val *v = st[--top];
         mim_val **hs = (mim_val **)v->data;
-        uint64_t raw = v->dtype == MIM_OBJ && v->desc ? v->desc->raw : 0;
-        /* (a map's keys or values kept as numbers: cleared, no handles) */
-        if (__builtin_expect(v->dtype == MIM_MAP, 0)) map_forget_words(v);
+        uint64_t raw = 0;
+        if (v->dtype == MIM_OBJ) {
+            if (v->desc) raw = v->desc->raw;
+        } else if (__builtin_expect(v->dtype == MIM_MAP, 0)) {
+            map_forget_words(v); /* (keys or values kept as numbers: cleared, no handles) */
+        }
         for (int64_t i = 0; i < v->len; i++) {
             if (i < 64 && (raw >> i) & 1) continue; /* a number, not a handle */
             mim_val *c = hs[i];
