@@ -1,0 +1,24 @@
+module main
+
+// `⍳ k ¨ (b => +/ (xs == b))`: how many times each of 0 … k - 1 is in a
+// list, counted in one pass; numbers outside 0 … k - 1 counted nowhere,
+// whatever the list holds (bytes, integers, negative ones, none)
+
+fn counts(xs: [i64], k: i64) -> [i64] { ⍳ k ¨ (b => +/ (xs == b)) }
+
+fn main() {
+    let d = ⍳ 1000 ¨ (i => (i * 2654435761 >> 13) & 15)
+    let c = ⍳ 16 ¨ (b => +/ (d == b))
+    print("{c} {+/ c}")
+    let few = ⍳ 4 ¨ (b => +/ (b == d))
+    print(few)
+    let mixed = [-3 0 5 2 2 -1 9 0 2 700]
+    print(counts(mixed, 6))
+    print(counts(mixed, 0))
+    print(counts([], 3))
+    let bs = bytes::of_text("hello, world")
+    let bc = ⍳ 256 ¨ (b => +/ (bs == b))
+    print("{bc[108]} {bc[111]} {bc[32]} {+/ bc}")
+    let small = ⍳ 100 ¨ (b => +/ (bs == b))
+    print("{+/ small} {small[44]}")
+}

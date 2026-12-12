@@ -613,3 +613,43 @@ static void mim_grow_stack(void) {
 #else
 static void mim_grow_stack(void) {}
 #endif
+
+/* ⍳ k ¨ (b => +/ (xs == b)): how many times each of 0 … k - 1 is in xs,
+ * in one pass over xs, where the map made k passes (huffman's 256 byte
+ * counts over 256 KiB: 67 million comparisons for 262,144 elements).
+ * A list of other numbers: each count as the map makes it. */
+mim_val *mim_count_values(mim_val *xs, int64_t k) {
+    if (k < 0) mim_panic("⍳ (iota) of a negative number");
+    if (!xs || xs->rank != 1 || (xs->dtype != MIM_I64 && xs->dtype != MIM_U8 && xs->dtype != MIM_I32)) {
+        mim_val *r = alloc(MIM_I64, 1, k);
+        for (int64_t b = 0; b < k; b++) {
+            mim_val *bv = mim_int(b), *eq = mim_binop(OP_EQ, xs, bv), *s = mim_prim1(P_SUM, eq);
+            ((int64_t *)r->data)[b] = mim_as_i64(s);
+            mim_release(bv);
+            mim_release(eq);
+            mim_release(s);
+        }
+        return r;
+    }
+    mim_val *r = alloc(MIM_I64, 1, k);
+    int64_t *c = (int64_t *)r->data, n = xs->len;
+    memset(c, 0, sizeof(int64_t) * (size_t)k);
+    if (xs->dtype == MIM_U8) {
+        const uint8_t *d = (const uint8_t *)xs->data;
+        if (k >= 256) {
+            for (int64_t i = 0; i < n; i++) c[d[i]]++;
+        } else {
+            for (int64_t i = 0; i < n; i++)
+                if (d[i] < k) c[d[i]]++;
+        }
+    } else if (xs->dtype == MIM_I32) {
+        const int32_t *d = (const int32_t *)xs->data;
+        for (int64_t i = 0; i < n; i++)
+            if ((uint64_t)(int64_t)d[i] < (uint64_t)k) c[d[i]]++;
+    } else {
+        const int64_t *d = (const int64_t *)xs->data;
+        for (int64_t i = 0; i < n; i++)
+            if ((uint64_t)d[i] < (uint64_t)k) c[d[i]]++;
+    }
+    return r;
+}

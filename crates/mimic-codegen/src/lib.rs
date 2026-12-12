@@ -8382,6 +8382,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 return self.fused_trail(prim, &args[0]);
             }
             ExprKind::Path(p) if p.len() == 1 && self.lazies.iter().any(|(n, _)| *n == p[0]) => return self.fused_map(e),
+            // `⍳ k ¨ (b => +/ (xs == b))`: counted in one pass
+            ExprKind::Prim { prim: Prim::Each, .. } if self.count_each_of(e).is_some() => {
+                let r = self.count_each(e)?.ok_or("internal compiler error: counts")?;
+                return self.as_ty(r, self.ty_of(e), "counts");
+            }
             _ if self.fusible_root(e) => return self.fused_map(e),
             // numbers into records: one fused pass
             ExprKind::Prim { prim: Prim::Each, .. } if self.each_obj_fusible(e) && !self.heavy_text_each(e) => return self.fused_each_obj(e),
@@ -10960,6 +10965,48 @@ impl<'ctx> Cg<'ctx, '_> {
         accp.add_incoming(&[(&acc0, pre), (&a1, latch)]);
         self.b.position_at_end(done);
         Ok(Some(V::P(acc, true)))
+    }
+
+    /// `⍳ k ¨ (b => +/ (xs == b))` (or `b == xs`), `xs` a variable's list
+    /// of integers: how many times each of 0 … k - 1 is in it, counted in
+    /// one pass over it (mim_count_values) where the map made k passes.
+    /// Anything else: `None`, nothing emitted.
+    pub(crate) fn count_each(&mut self, e: &Expr) -> R<Option<V<'ctx>>> {
+        let Some((k, xs)) = self.count_each_of(e) else { return Ok(None) };
+        let kv = self.expr(k)?;
+        let k = self.to_i64(kv)?;
+        let x = self.expr(xs)?;
+        let x = self.boxed(x)?;
+        let i64t = self.ctx.i64_type();
+        let f = self.module.get_function("mim_count_values").unwrap_or_else(|| self.module.add_function("mim_count_values", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(Linkage::External)));
+        let r = self.b.build_call(f, &[self.basic(x).into(), k.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        self.drop_tmp(x)?;
+        Ok(Some(V::P(r, true)))
+    }
+
+    /// count_each's shape: its `k` and `xs`.
+    fn count_each_of<'e>(&self, e: &'e Expr) -> Option<(&'e Expr, &'e Expr)> {
+        let ExprKind::Prim { prim: Prim::Each, args } = &e.kind else { return None };
+        if args.len() != 2 || !matches!(self.ty_of(e), Ty::Arr(El::I64, _)) {
+            return None;
+        }
+        let ExprKind::Prim { prim: Prim::Iota, args: ia } = &args[0].kind else { return None };
+        let ExprKind::Lambda { params, body } = &args[1].kind else { return None };
+        if ia.len() != 1 || self.ty_of(&ia[0]) != Ty::I64 || params.len() != 1 {
+            return None;
+        }
+        let ExprKind::Prim { prim: Prim::Sum, args: sa } = &body.kind else { return None };
+        let Some(ExprKind::Binary { op: BinOp::Eq, lhs, rhs }) = sa.first().map(|x| &x.kind) else { return None };
+        let is_b = |x: &Expr| matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == params[0]);
+        let xs: &Expr = if is_b(rhs) {
+            lhs
+        } else if is_b(lhs) {
+            rhs
+        } else {
+            return None;
+        };
+        let ExprKind::Path(xp) = &xs.kind else { return None };
+        (sa.len() == 1 && xp.len() == 1 && xp[0] != params[0] && self.lookup(&xp[0]).is_some() && matches!(self.ty_of(xs), Ty::Arr(El::I64 | El::U8 | El::I32, _))).then_some((&ia[0], xs))
     }
 
     /// `all(xs ¨ f)` / `any(xs ¨ f)`, `xs` a list of lists of numbers and
