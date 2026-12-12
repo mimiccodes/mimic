@@ -110,19 +110,41 @@ impl mimic_ir::Hints for Cg<'_, '_> {
     }
 
     fn pure_fn(&mut self, f: mimic_check::FnId) -> bool {
-        self.purity.fns.get(f).copied().unwrap_or(false)
+        // (a function calling one of its parameters is as pure as what it
+        // is given, which is checked where it is called, not here: what it
+        // does with a list is unknown)
+        self.purity.fns.get(f).copied().unwrap_or(false) && !self.purity.fn_params.get(f).is_some_and(|ps| ps.iter().any(|x| *x))
+    }
+
+    fn in_cycle(&mut self, f: mimic_check::FnId) -> bool {
+        if self.cycles.is_none() {
+            self.cycles = Some(cycles(self.p));
+        }
+        self.cycles.as_ref().and_then(|c| c.get(f).copied()).unwrap_or(true)
     }
 
     fn pure_expr(&mut self, at: mimic_check::FnId, spec: &std::rc::Rc<crate::types::Spec>, e: &mimic_syntax::ast::Expr) -> bool {
         // (`¨` building a screen's rows keeps its function, and what that
-        // captures, for the next frame: mim_each_memo)
-        let mut rows = false;
-        e.walk(&mut |x| {
-            if let mimic_syntax::ast::ExprKind::Prim { prim: mimic_syntax::glyphs::Prim::Each, .. } = x.kind {
-                rows |= spec.exprs.get(&mimic_check::types::id(x)).is_none_or(|t| self.screen_rows(*t));
+        // captures, for the next frame: mim_each_memo. A function value not
+        // known when compiling, a parameter or a closure held in a
+        // variable, may do anything with a list: its purity is checked
+        // where it is made, not what it keeps)
+        use mimic_syntax::ast::ExprKind;
+        let module = self.p.fns[at].module;
+        let mut bad = false;
+        e.walk(&mut |x| match &x.kind {
+            ExprKind::Prim { prim: mimic_syntax::glyphs::Prim::Each, .. } => {
+                bad |= spec.exprs.get(&mimic_check::types::id(x)).is_none_or(|t| self.screen_rows(*t));
             }
+            ExprKind::Path(path) => match self.p.lookup(module, path) {
+                Some(mimic_check::Resolved::Fn(g)) => bad |= self.purity.fn_params.get(g).is_some_and(|ps| ps.iter().any(|x| *x)),
+                Some(_) => {}
+                None => bad |= spec.exprs.get(&mimic_check::types::id(x)).is_none_or(|t| *t == Ty::Dyn),
+            },
+            ExprKind::Call { callee, .. } => bad |= !matches!(callee.kind, ExprKind::Path(_) | ExprKind::Lambda { .. }),
+            _ => {}
         });
-        !rows && self.purity.expr_is_pure(self.p, self.p.fns[at].module, Some(at), e)
+        !bad && self.purity.expr_is_pure(self.p, module, Some(at), e)
     }
 
     fn stack_budget(&mut self) -> u64 {
@@ -3170,3 +3192,118 @@ fn breaks_as(d: &Region, var: mimic_ir::Val, k: u32) -> Option<&Region> {
     }
 }
 
+
+/// For each function of the program, whether a call of it may lead to
+/// another call of it before it returns: it is in a cycle of the call
+/// graph (calling itself, or another function that comes back to it). A
+/// function's lambdas count as its own code; a function named as a value
+/// (`xs ¨ f`) counts as called where it is named; a call of a function
+/// value not known when compiling (a parameter, a closure in a variable or
+/// a field) may reach any function named as a value or holding a lambda
+/// (a node of its own, below). Such a function keeps no list on its stack:
+/// each frame would hold its blocks, and a deep recursion (in a worker's
+/// 32 MB stack, or Linux's main thread) ran out.
+fn cycles(p: &mimic_check::Program) -> Vec<bool> {
+    use mimic_check::{FnKind, Resolved};
+    use mimic_syntax::ast::ExprKind;
+    let n = p.fns.len();
+    // node n: whatever a function value not known when compiling may be
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    let mut values: Vec<usize> = Vec::new();
+    for (fid, f) in p.fns.iter().enumerate() {
+        let FnKind::User(d) = &f.kind else { continue };
+        let mut unknown = false;
+        let mut lambda = false;
+        let mut edges = Vec::new();
+        let mut named = Vec::new();
+        let mut callees: std::collections::HashSet<*const mimic_syntax::ast::Expr> = std::collections::HashSet::new();
+        d.body.walk(&mut |x| match &x.kind {
+            ExprKind::Call { callee, .. } => match callee.kind {
+                ExprKind::Path(_) => {
+                    callees.insert(&**callee as *const _);
+                }
+                ExprKind::Lambda { .. } => {}
+                _ => unknown = true,
+            },
+            ExprKind::Lambda { .. } => lambda = true,
+            ExprKind::Path(path) => match p.lookup(f.module, path) {
+                Some(Resolved::Fn(g)) => {
+                    if matches!(p.fns[g].kind, FnKind::User(_)) {
+                        edges.push(g);
+                        if !callees.contains(&(x as *const _)) {
+                            named.push(g);
+                        }
+                    }
+                }
+                Some(_) => {}
+                // (a local called as a function: a parameter or a closure)
+                None => {
+                    if callees.contains(&(x as *const _)) {
+                        unknown = true;
+                    }
+                }
+            },
+            _ => {}
+        });
+        if unknown {
+            edges.push(n);
+        }
+        if lambda {
+            values.push(fid);
+        }
+        values.extend(named);
+        adj[fid] = edges;
+    }
+    values.sort_unstable();
+    values.dedup();
+    adj[n] = values;
+    // strongly connected components (Kosaraju, without recursion)
+    let mut order = Vec::with_capacity(n + 1);
+    let mut seen = vec![false; n + 1];
+    for s in 0..=n {
+        if seen[s] {
+            continue;
+        }
+        seen[s] = true;
+        let mut st = vec![(s, 0usize)];
+        while let Some(&mut (v, ref mut k)) = st.last_mut() {
+            if let Some(&w) = adj[v].get(*k) {
+                *k += 1;
+                if !seen[w] {
+                    seen[w] = true;
+                    st.push((w, 0));
+                }
+            } else {
+                order.push(v);
+                st.pop();
+            }
+        }
+    }
+    let mut radj: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    for (v, ws) in adj.iter().enumerate() {
+        for &w in ws {
+            radj[w].push(v);
+        }
+    }
+    let mut comp = vec![usize::MAX; n + 1];
+    let mut size = Vec::new();
+    for &s in order.iter().rev() {
+        if comp[s] != usize::MAX {
+            continue;
+        }
+        let c = size.len();
+        size.push(0usize);
+        comp[s] = c;
+        let mut st = vec![s];
+        while let Some(v) = st.pop() {
+            size[c] += 1;
+            for &w in &radj[v] {
+                if comp[w] == usize::MAX {
+                    comp[w] = c;
+                    st.push(w);
+                }
+            }
+        }
+    }
+    (0..n).map(|v| size[comp[v]] > 1 || adj[v].contains(&v)).collect()
+}

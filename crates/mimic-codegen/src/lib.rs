@@ -364,6 +364,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         cur_mod: 0,
         cur_fid: None,
         stack_out: None,
+        cycles: None,
         ir_inlined: Vec::new(),
         hint_saved: Vec::new(),
         cur_spec: None,
@@ -880,6 +881,9 @@ struct Cg<'ctx, 'p> {
     /// The stack block (and the elements it holds) the IR's next map writes
     /// its list into when it fits (escape.rs; fuse.rs stack_vec).
     stack_out: Option<(PointerValue<'ctx>, u64)>,
+    /// For each function, whether it may call itself again before it
+    /// returns (ir.rs `in_cycle`), worked out once.
+    cycles: Option<Vec<bool>>,
     /// The bodies inlined in the IR function being compiled (its
     /// `Function::inlined`): a map's elements in one compiled with its types.
     ir_inlined: Vec<(usize, Rc<Spec>)>,
@@ -3368,8 +3372,9 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// A stack block for a list of up to `cap` numbers (header and
     /// elements, laid out as a list on the heap), in the function's entry
-    /// block; a function whose frame passes a page this way probes its
-    /// stack as it grows (Windows does on its own).
+    /// block. A function holding any probes its stack as it grows past a
+    /// page (LLVM probes only a frame larger than that, whatever its blocks
+    /// add up to; Windows does so on its own).
     pub(crate) fn stack_block(&self, cap: u64) -> R<PointerValue<'ctx>> {
         let words = (mimic_ir::escape::HEADER / 8 + cap) as u32;
         let at = self.ctx.i64_type().array_type(words);
@@ -3382,7 +3387,7 @@ impl<'ctx> Cg<'ctx, '_> {
             i.set_alignment(64).map_err(|e| e.to_string())?;
         }
         let t = self.module.get_triple().as_str().to_string_lossy().to_string();
-        if words as u64 * 8 > 4096 && !t.contains("windows") && let Some(f) = self.cur_fn {
+        if self.stack_probed() && !t.contains("windows") && let Some(f) = self.cur_fn {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_string_attribute("probe-stack", "inline-asm"));
         }
         Ok(buf)
