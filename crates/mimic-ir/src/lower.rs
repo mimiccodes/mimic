@@ -939,6 +939,16 @@ impl Lower<'_> {
                 // latest binding is the variable). Only where every
                 // assignment is in this block (see Stmt::Assign) and no
                 // lambda reads it (which would see it as when it was made).
+                // `let m: [i64: i64] = [:]`, `let mut m: [str: f64] = …`: the
+                // map its declaration says (an empty literal made typed by
+                // the old path)
+                Stmt::Let { name, mutable, ty: Some(_), value, .. }
+                    if matches!(self.spec.lets.get(&id(s)), Some(mimic_check::types::Ty::Map(_))) && (!*mutable || (!read_in_lambda(name, &stmts[i + 1..], tail) && !self.lent_to_c(name, &stmts[i + 1..], tail))) =>
+                {
+                    let lt = Ty::of(self.p, *self.spec.lets.get(&id(s))?)?;
+                    let v = if self.ty(value) == Some(lt) { self.expr(r, value)? } else { self.embed_as(r, value, lt)? };
+                    self.env.push((name.clone(), v, lt));
+                }
                 Stmt::Let { name, mutable: true, ty: None, value, .. } if !read_in_lambda(name, &stmts[i + 1..], tail) && !self.lent_to_c(name, &stmts[i + 1..], tail) => {
                     let vt = self.ty(value)?;
                     let lt = self.spec.lets.get(&id(s)).and_then(|t| Ty::of(self.p, *t));
@@ -1003,6 +1013,24 @@ impl Lower<'_> {
                             let iv = self.expr(r, ix)?;
                             let x = self.expr(r, value)?;
                             self.emit(r, t, Op::Put { list: cur, index: iv, value: x, moved: false }, *asp)
+                        }
+                        // `m[k] = v` of a map whose values are numbers or
+                        // truth values: a put, in place where the map is
+                        // held once
+                        Some(ix) if matches!(t, Ty::Rec(mimic_check::types::Ty::Map(_))) => {
+                            let Ty::Rec(m) = t else { return None };
+                            if !crate::map_put_ok(m, self.ty(ix)?, self.ty(value)?) {
+                                self.why_not(format!("line {}:{}: `{name}[…] = …` on a `{}` of other kinds (not covered yet)", asp.line, asp.col, mimic_check::types::show(self.p, m)));
+                                return None;
+                            }
+                            match self.map_cell(r, name, cur, t, ix, value, *asp) {
+                                Some(v) => v,
+                                None => {
+                                    let iv = self.expr(r, ix)?;
+                                    let x = self.expr(r, value)?;
+                                    self.emit(r, t, Op::Put { list: cur, index: iv, value: x, moved: false }, *asp)
+                                }
+                            }
                         }
                         // `xs[i] = x` of a list of i64 or of bytes on the
                         // heap: a put
@@ -2761,6 +2789,95 @@ fn for_counter<'e>(cond: &'e Expr, body: &Block) -> Option<(&'e str, &'e Expr)> 
 
 impl Lower<'_> {
     /// Records why the function stays on the old path (the first reason).
+    /// `name[k] = value` (a map, the value a number or a truth value)
+    /// whose value reads `name[k]` only as `name[k]` or as `if has(name, k)
+    /// { name[k] } else { d }` (one literal `d` for all), inside arithmetic
+    /// on numbers, variables and literals: an [`Op::MapCell`], one lookup.
+    /// None, nothing emitted: not that shape.
+    #[allow(clippy::too_many_arguments)]
+    fn map_cell(&mut self, r: &mut Region, name: &str, cur: Val, t: Ty, k: &Expr, value: &Expr, span: mimic_syntax::Span) -> Option<Val> {
+        match &k.kind {
+            ExprKind::Path(p) if p.len() == 1 && p[0] != name => {}
+            ExprKind::Int(_) | ExprKind::Str(_) => {}
+            _ => return None,
+        }
+        let same_k = |x: &Expr| match (&x.kind, &k.kind) {
+            (ExprKind::Path(a), ExprKind::Path(b)) => a == b,
+            (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
+            (ExprKind::Str(a), ExprKind::Str(b)) => a == b,
+            _ => false,
+        };
+        let is_m = |x: &Expr| matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name);
+        let lit = |x: &Expr| matches!(x.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_));
+        let mut cells = Vec::new();
+        let mut default: Option<Option<&Expr>> = None;
+        let mut names: Vec<String> = Vec::new();
+        if let ExprKind::Path(p) = &k.kind {
+            names.push(p[0].clone());
+        }
+        let mut stack = vec![value];
+        while let Some(x) = stack.pop() {
+            match &x.kind {
+                ExprKind::Index { base, index } if is_m(base) && same_k(index) => {
+                    if default.replace(None).is_some_and(|d| d.is_some()) {
+                        return None;
+                    }
+                    cells.push(id(x));
+                }
+                ExprKind::If { cond, then, els: Some(els) } => {
+                    let (m, kk, d) = has_then_index_parts(cond, then, els)?;
+                    if !is_m(m) || !same_k(kk) || !lit(d) {
+                        return None;
+                    }
+                    // (one default: the same literal each time)
+                    if let Some(prev) = default.replace(Some(d)) {
+                        let same = match (prev.map(|p| &p.kind), &d.kind) {
+                            (Some(ExprKind::Int(a)), ExprKind::Int(b)) => a == b,
+                            (Some(ExprKind::Float(a)), ExprKind::Float(b)) => a == b,
+                            (Some(ExprKind::Bool(a)), ExprKind::Bool(b)) => a == b,
+                            _ => false,
+                        };
+                        if !same {
+                            return None;
+                        }
+                    }
+                    cells.push(id(x));
+                }
+                // (not `and`/`or`: a read their left side skips)
+                ExprKind::Binary { op, lhs, rhs } if !matches!(op, BinOp::And | BinOp::Or) => {
+                    stack.push(lhs);
+                    stack.push(rhs);
+                }
+                ExprKind::Unary { expr, .. } => stack.push(expr),
+                ExprKind::Block(b) if b.stmts.is_empty() && b.tail.is_some() => stack.push(b.tail.as_deref()?),
+                _ if lit(x) => {}
+                ExprKind::Path(p) if p.len() == 1 && p[0] != name => {
+                    if !names.contains(&p[0]) {
+                        names.push(p[0].clone());
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if cells.is_empty() {
+            return None;
+        }
+        let mut uses = Vec::new();
+        for n in names {
+            let (_, v, vt) = self.env.iter().rev().find(|(x, ..)| *x == n)?.clone();
+            if v.0 >= LAZY || !matches!(vt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, _))) {
+                return None;
+            }
+            uses.push((n, v, vt));
+        }
+        let key = self.expr(r, k)?;
+        let default = match default.flatten() {
+            Some(d) => Some(self.expr(r, d)?),
+            None => None,
+        };
+        Some(self.emit(r, t, Op::MapCell { map: cur, name: name.to_string(), key, default, expr: value as *const Expr, uses, cells, moved: false }, span))
+    }
+
     fn why_not(&mut self, m: String) -> Option<()> {
         if self.miss.is_none() && self.inline_depth == 0 {
             self.miss = Some(m);
@@ -3180,6 +3297,18 @@ fn stmt_span(s: &Stmt) -> mimic_syntax::Span {
         Stmt::Let { span, .. } | Stmt::Assign { span, .. } | Stmt::LetTuple { span, .. } | Stmt::LetElse { span, .. } | Stmt::Return(_, span) | Stmt::While { span, .. } | Stmt::Break(span) => *span,
         Stmt::Expr(e) => e.span,
     }
+}
+
+/// `if has(m, k) { m[k] } else { d }`: `m`, `k` and `d` (as
+/// [`has_then_index`] takes them).
+fn has_then_index_parts<'e>(cond: &'e Expr, then: &'e Block, els: &'e Expr) -> Option<(&'e Expr, &'e Expr, &'e Expr)> {
+    let m = has_then_index(cond, then, els)?;
+    let ExprKind::Call { args, .. } = &cond.kind else { return None };
+    let d = match &els.kind {
+        ExprKind::Block(b) if b.stmts.is_empty() => b.tail.as_deref()?,
+        _ => els,
+    };
+    Some((m, &args[1], d))
 }
 
 /// `if has(m, k) { m[k] } else { d }`, `m` and `k` the same variables (or

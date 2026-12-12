@@ -281,8 +281,33 @@ impl Ty {
             // (an `Option` or `Result` on the heap, as the old path makes
             // one: read by `IsOk` and `Payload`, made by the old path)
             C::Obj(id) if option_or_result(p, t) => Ty::Rec(C::Obj(id)),
+            // (a map: moved and released as a record is; read by the old
+            // path, changed by `Op::Put` when its key and value are of the
+            // kinds [`map_put_ok`] takes)
+            C::Map(_) => Ty::Rec(t),
             _ => return None,
         })
+    }
+}
+
+/// Whether `m[k] = v` on a map of the checker's type `map` can be an
+/// [`Op::Put`]: a key of its key type, a whole number, a float or a text,
+/// and a value of its value type, a number or a truth value.
+pub fn map_put_ok(map: mimic_check::types::Ty, k: Ty, v: Ty) -> bool {
+    use mimic_check::types::{El, Ty as C};
+    let C::Map(id) = map else { return false };
+    let (kt, vt) = mimic_check::types::map_kv(id);
+    let key = match kt {
+        C::I64 => k == Ty::I64,
+        C::F64 => k == Ty::F64,
+        C::Arr(El::Char, _) => matches!(k, Ty::List(C::Arr(El::Char, _))),
+        _ => false,
+    };
+    key && match vt {
+        C::I64 => v == Ty::I64,
+        C::F64 => v == Ty::F64,
+        C::Bool => v == Ty::Bool,
+        _ => false,
     }
 }
 
@@ -492,6 +517,16 @@ pub enum Op {
     /// that grows it in place) or release after it.
     /// `ctx`: the body it is in, as [`Op::Call`]'s.
     Embed { expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, lazies: Vec<(String, *const mimic_syntax::ast::Expr)>, moves: Vec<bool>, ctx: u32 },
+    /// `name[k] = expr` on a map whose values are numbers or truth values,
+    /// `expr` reading `name[k]` only at `cells` (expression ids: `name[k]`,
+    /// or `if has(name, k) { name[k] } else { d }`, `default` then `d`) and
+    /// otherwise the variables `uses` (numbers, borrowed): the map with k's
+    /// value computed where it is kept, k looked up once (added with
+    /// `default` where missing; without one a missing key stops the
+    /// program). `map` owned and changed in place when `moved` (set by
+    /// [`own`]) and held once, else a copy is. The expression is compiled
+    /// by the old path, as [`Op::Embed`]'s is.
+    MapCell { map: Val, name: String, key: Val, default: Option<Val>, expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, cells: Vec<usize>, moved: bool },
     /// A loop over a state (`x ▷ evolve(n, s => …)`, `x ▷ settle(s => …,
     /// s => …)`): `var` is the state, defined by the loop and seen by its
     /// regions; it starts as `init`; `step` yields the next state. With
@@ -671,6 +706,7 @@ impl Op {
             Op::Call { args, .. } => args.clone(),
             Op::Make(xs) | Op::Pack { parts: xs, .. } => xs.clone(),
             Op::Embed { uses, .. } => uses.iter().map(|(_, v, _)| *v).collect(),
+            Op::MapCell { map, key, default, uses, .. } => [*map, *key].into_iter().chain(*default).chain(uses.iter().map(|(_, v, _)| *v)).collect(),
             Op::If { cond, .. } => vec![*cond],
             Op::Loop { init, count, extra, .. } => std::iter::once(*init).chain(*count).chain(extra.iter().copied()).collect(),
         }
@@ -859,7 +895,7 @@ pub fn tail_loops_ok(f: &Function, reg: &mut dyn FnMut(usize) -> bool) -> bool {
 /// record): a call's, an `if`'s (both branches then yield owned values), a
 /// record made or changed, a parameter taken over, …
 pub fn owns(i: &Inst) -> bool {
-    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Embed { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Loop { .. } | Op::Part(..) | Op::Share(_) | Op::Payload(_) | Op::Index(_, _, _, false))
+    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Embed { .. } | Op::MapCell { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Loop { .. } | Op::Part(..) | Op::Share(_) | Op::Payload(_) | Op::Index(_, _, _, false))
 }
 
 // ---- printing ---------------------------------------------------------------
@@ -986,6 +1022,11 @@ fn region(out: &mut String, r: &Region, depth: usize) {
                     a.push(format!(".{k} changed by {}", c.join(", ")));
                 }
                 let _ = writeln!(out, "{}{base} with {}: {}", if *moved { "move " } else { "" }, a.join(", "), i.ty.name());
+            }
+            Op::MapCell { map, key, default, uses, moved, .. } => {
+                let a: Vec<String> = uses.iter().map(|(n, v, _)| format!("{n}={v}")).collect();
+                let d = default.map(|d| format!(" or {d}")).unwrap_or_default();
+                let _ = writeln!(out, "{}{map} with [{key}]{d} = embed({}): {}", if *moved { "move " } else { "" }, a.join(", "), i.ty.name());
             }
             Op::Embed { uses, lazies, moves, .. } => {
                 let mut a: Vec<String> = uses.iter().zip(moves).map(|((n, v, _), m)| format!("{}{n}={v}", if *m { "move " } else { "" })).collect();
@@ -1174,6 +1215,34 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
             Op::Put { list, index, value, .. } if matches!(i.ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Obj(_) | mimic_check::types::El::Str | mimic_check::types::El::Rows(_), 0))) => {
                 if ty(*list, types)? != i.ty || ty(*index, types)? != Ty::I64 || !matches!(ty(*value, types)?, Ty::Rec(_) | Ty::List(_) | Ty::Agg(_)) {
                     return Err(format!("{}: put {} of a value not on the heap or in registers", f.name, i.dst));
+                }
+            }
+            Op::MapCell { map, key, default, uses, .. } => {
+                let Ty::Rec(m) = i.ty else { return Err(format!("{}: a map cell {} not of a map", f.name, i.dst)) };
+                let vt = match m {
+                    mimic_check::types::Ty::Map(id) => match mimic_check::types::map_kv(id).1 {
+                        mimic_check::types::Ty::I64 => Some(Ty::I64),
+                        mimic_check::types::Ty::F64 => Some(Ty::F64),
+                        mimic_check::types::Ty::Bool => Some(Ty::Bool),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(vt) = vt else { return Err(format!("{}: a map cell {} not of a map", f.name, i.dst)) };
+                if ty(*map, types)? != i.ty || !map_put_ok(m, ty(*key, types)?, vt) || default.is_some_and(|d| ty(d, types).ok() != Some(vt)) {
+                    return Err(format!("{}: a map cell {} of other kinds", f.name, i.dst));
+                }
+                for (_, v, t) in uses {
+                    if ty(*v, types)? != *t || !matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::List(_)) {
+                        return Err(format!("{}: a map cell {} reads {v}, not a number", f.name, i.dst));
+                    }
+                }
+            }
+            // (a number or a truth value into a map)
+            Op::Put { list, index, value, .. } if matches!(i.ty, Ty::Rec(mimic_check::types::Ty::Map(_))) => {
+                let Ty::Rec(m) = i.ty else { unreachable!() };
+                if ty(*list, types)? != i.ty || !map_put_ok(m, ty(*index, types)?, ty(*value, types)?) {
+                    return Err(format!("{}: put {} into a map of other kinds", f.name, i.dst));
                 }
             }
             Op::Put { list, index, value, .. } => {
