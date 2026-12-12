@@ -1072,15 +1072,18 @@ impl<'ctx> Cg<'ctx, '_> {
                 Op::Map(t) => {
                     let Ty::Arr(el, _) = ty else { return Err("internal compiler error: an IR map that is not a list".into()) };
                     let vals: &Vec<Option<V<'ctx>>> = vals;
-                    // a list that stays in the function: on its stack (escape.rs)
-                    if let Some(&(_, cap)) = f.stack.iter().find(|s| s.0 == i.dst) {
+                    // a list that stays in the function: on its stack (escape.rs),
+                    // unless it can be written over a list that dies here
+                    let over = self.map_over(r, i, t, el, vals);
+                    if over.is_none()
+                        && let Some(&(_, cap)) = f.stack.iter().find(|s| s.0 == i.dst)
+                    {
                         let buf = self.stack_block(cap)?;
                         self.stack_out = Some((buf, cap));
                         let v = self.map_tree(t, &|v| get(vals, v), el, i.span, None);
                         self.stack_out = None;
                         v?
                     } else {
-                        let over = self.map_over(r, i, t, el, vals);
                         self.map_tree(t, &|v| get(vals, v), el, i.span, over)?
                     }
                 }

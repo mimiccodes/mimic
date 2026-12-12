@@ -16,9 +16,10 @@
 //! header, its count "immortal": never counted, never freed), so every
 //! other rule (moves, drops, retains) stays as it is and costs nothing on
 //! it. The block holds a number of elements known when compiling (`⍳ 25`,
-//! the length of another such list); the length is checked when running,
-//! and a longer list is made on the heap as before. So the placement only
-//! needs the list not to escape; the length is a guess.
+//! the length of another such list; [`SHORT`] when the length is known
+//! only when running); the length is checked when running, and a longer
+//! list is made on the heap as before. So the placement only needs the
+//! list not to escape; the length is a guess.
 
 use crate::{Function, Op, Region, Tree, Ty, Val};
 use mimic_check::types::{El, Ty as C};
@@ -28,6 +29,11 @@ use std::collections::HashMap;
 
 /// The header of a list (count, kind, rank, length, descriptor), in bytes.
 pub const HEADER: u64 = 32;
+
+/// The elements a stack block holds for a list whose length is known only
+/// when running (`⍳ n ¨ f`): a short one lives there, a longer one on the
+/// heap.
+pub const SHORT: u64 = 256;
 
 /// What [`function`] asks of the code generator.
 pub trait Effects {
@@ -59,8 +65,9 @@ pub fn function(f: &mut Function, budget: u64, fx: &mut dyn Effects) {
     f.stack = stack;
 }
 
-/// The maps of numbers with a length known when compiling, in order (a
-/// later one may read an earlier one: its length is the earlier one's).
+/// The maps of numbers, in order, each with the elements its block would
+/// hold: its length when known when compiling (a later one may read an
+/// earlier one: its length is the earlier one's), else [`SHORT`].
 fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>) {
     for i in &r.insts {
         match &i.op {
@@ -69,9 +76,7 @@ fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>
             }
             Op::Map(t) if matches!(i.ty, Ty::List(C::Arr(El::I64 | El::F64, 0))) => {
                 let known: HashMap<Val, u64> = out.iter().copied().collect();
-                if let Some(n) = tree_len(t, consts, &known) {
-                    out.push((i.dst, n));
-                }
+                out.push((i.dst, tree_len(t, consts, &known).unwrap_or(SHORT)));
             }
             _ => {}
         }
