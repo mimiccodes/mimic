@@ -1,0 +1,160 @@
+module main
+
+// maps whose key and value types are numbers, truth values or texts keep
+// them unboxed: growth, collisions, negative and zero keys, float keys (NaN
+// never found again, −0.0 the same key as 0.0), text keys, removal, maps
+// passed to functions and given back, maps of maps and of lists, the order
+// of keys and values, and generic code reading a typed map
+
+fn count(n: i64, m0: i64) -> [i64: i64] {
+    let mut m: [i64: i64] = [:]
+    for i in 0 ‥ n {
+        let k = (i * 7919) % m0 - m0 div 2
+        m[k] = (if has(m, k) { m[k] } else { 0 }) + i
+    }
+    m
+}
+
+fn bump(m: [i64: i64], k: i64) -> [i64: i64] {
+    let mut r = m
+    r[k] = (if has(r, k) { r[k] } else { 0 }) + 1
+    r
+}
+
+fn sum_at(m: [i64: i64], ks: [i64]) -> i64 {
+    ks ¨ (k => if has(m, k) { m[k] } else { 0 }) ▷ +/
+}
+
+fn show(m) { "{≢ m} {keys(m)} {values(m)}" }
+
+fn main() {
+    // growth from empty past many doublings; every key found again
+    let big = count(5000, 1021)
+    print("{≢ big} {values(big) ▷ +/} {big[0]} {big[¯510]} {big[510]} {has(big, 511)}")
+    print(keys(big) ▷ take(8))
+    print(sum_at(big, ⍳ 1100 ¨ (i => i - 550)))
+    // keys whose low bits are equal (collisions in the index)
+    let mut col: [i64: i64] = [:]
+    for i in 0 ‥ 300 {
+        col[i × 4096] = i
+        col[0 - i × 4096] = 0 - i
+    }
+    print("{≢ col} {col[4096 × 299]} {col[¯4096 × 7]} {col[0]} {has(col, 4095)}")
+    // a map passed and given back; the one before keeps its contents
+    let a = count(20, 7)
+    let mut b = a
+    for k in [0 1 2 99 ¯3] {
+        b = bump(b, k)
+    }
+    print(show(a))
+    print(show(b))
+    print(a == b)
+    print(a == count(20, 7))
+    // removal, and put on a typed map
+    let c = remove(b, 99)
+    print(show(c))
+    print(show(put(c, 42, 1)))
+    print(c)
+    // floats as keys and values
+    let mut f: [f64: f64] = [:]
+    for i in 0 ‥ 2000 {
+        let k = 0.25 × (i % 613)
+        f[k] = (if has(f, k) { f[k] } else { 0.5 }) + 1.5
+    }
+    print("{≢ f} {values(f) ▷ +/} {f[0.25]} {f[152.75]} {has(f, 0.3)}")
+    let nan = 0.0 / 0.0
+    let negz = 0.0 × ¯1.0
+    let mut g: [f64: i64] = [:]
+    g[nan] = 1
+    g[nan] = 2
+    g[0.0] = 3
+    g[negz] = 4
+    g[1.5] = 5
+    print("{≢ g} {has(g, nan)} {g[0.0]} {g[negz]} {has(g, negz)} {values(g)}")
+    // truth values
+    let mut t: [i64: bool] = [:]
+    for i in 0 ‥ 50 {
+        t[i % 9] = i % 2 == 0
+    }
+    print(t)
+    let flags: [bool: i64] = [true: 1, false: 0]
+    print("{flags[true]} {flags[false]} {flags}")
+    // text keys
+    let mut w: [str: i64] = [:]
+    for s in split("the cat and the dog and the bird", " ") {
+        w[s] = (if has(w, s) { w[s] } else { 0 }) + 1
+    }
+    print(w)
+    let mut wf: [str: f64] = ["x": 1.0]
+    wf["y"] = wf["x"] / 4.0
+    print("{wf} {has(wf, "z")} {wf["y"]}")
+    let mut many: [str: i64] = [:]
+    for i in 0 ‥ 3000 {
+        many["k{i % 1500}"] = i
+    }
+    print("{≢ many} {many["k0"]} {many["k1499"]} {values(many) ▷ +/}")
+    // numbers to texts, lists and maps: the values stay handles
+    let mut names: [i64: str] = [:]
+    for i in 0 ‥ 6 {
+        names[i - 2] = "n{i}"
+    }
+    print(names)
+    let mut rows: [i64: [i64]] = [:]
+    for i in 0 ‥ 4 {
+        rows[i] = ⍳ i
+    }
+    print(rows)
+    let mut nest: [i64: [i64: i64]] = [:]
+    for i in 0 ‥ 3 {
+        let mut inner: [i64: i64] = [:]
+        for j in 0 ‥ i + 1 {
+            inner[j] = i × 10 + j
+        }
+        nest[i] = inner
+    }
+    print(nest)
+    print(nest[2][1])
+    // literals, typed: and read by generic code
+    let lit: [i64: f64] = [3: 1.5, ¯1: 2.5]
+    print("{lit} {lit[3]} {show(lit)}")
+    print(json::encode(w))
+    // a float key given to a map declared with whole-number keys: kept
+    // as before (the map turns to boxed keys)
+    let mut odd: [i64: i64] = [:]
+    for i in 0 ‥ 6 {
+        let k = i / 2
+        odd[k] = i
+    }
+    print("{odd} {≢ odd}")
+    // a value changed where it is: `+=`, a count from a default, on a map
+    // held twice (the other keeps its values), on float and text keys, on
+    // truth values, and on a map whose values are not unboxed
+    let mut h: [i64: i64] = [1: 10, 2: 20]
+    let h0 = h
+    h[1] += 5
+    h[2] = h[2] × 2 - h[1]
+    let step = 3
+    for i in 0 ‥ 10 {
+        let k = i % 4
+        h[k] = (if has(h, k) { h[k] } else { 100 }) + step
+    }
+    print("{h} {h0}")
+    let mut hf: [f64: f64] = [:]
+    for i in 0 ‥ 7 {
+        let k = 0.5 × (i % 3)
+        hf[k] = (if has(hf, k) { hf[k] } else { 1.0 }) × 2.0
+    }
+    print(hf)
+    let mut hs: [str: i64] = [:]
+    for s in split("b a b c b", " ") {
+        hs[s] = (if has(hs, s) { hs[s] } else { 0 }) + 1
+        hs[s] += 10
+    }
+    print(hs)
+    let mut hb: [str: bool] = ["on": false]
+    hb["on"] = not hb["on"]
+    print(hb)
+    let mut hg = map_of(["p" "q"], [1 2])
+    hg["p"] += 1
+    print(hg)
+}

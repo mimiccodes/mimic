@@ -794,7 +794,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     };
                     self.lazies.truncate(lazy_mark);
                     self.scopes.pop();
-                    let out = out?;
+                    // (`[:]` given a typed map's type: made typed)
+                    let out = self.typed_map_lit(out?, e, ty)?;
                     // (it may have ended the block: a return, a panic)
                     if self.terminated() {
                         self.dead_block();
@@ -1023,6 +1024,90 @@ impl<'ctx> Cg<'ctx, '_> {
                     let r = self.b.build_call(f, &[l.into(), ix.into(), x.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
                     V::P(r, true)
                     }
+                }
+                // `m[k] = … m[k] …`: k looked up once, its value computed
+                // and stored where the map keeps it (the old path's
+                // `map_cells`); a map that keeps its values another way
+                // takes the expression and a put
+                Op::MapCell { map, name, key, default, expr, uses, cells, moved } => {
+                    // SAFETY: the syntax tree outlives the compile
+                    let e: &mimic_syntax::ast::Expr = unsafe { &**expr };
+                    let t = checker_ty(i.ty);
+                    let (Some(class), Some((_, vk))) = (crate::map_key_class(t), crate::map_val_word(t)) else {
+                        return Err("internal compiler error: a map cell of other kinds".into());
+                    };
+                    let i64t = self.ctx.i64_type();
+                    let kv = get(vals, *key)?;
+                    let k: inkwell::values::BasicMetadataValueEnum = match class {
+                        'i' => self.to_i64(kv)?.into(),
+                        'f' => self.to_f64(kv)?.into(),
+                        _ => {
+                            let b = self.boxed(kv)?;
+                            self.basic(b).into()
+                        }
+                    };
+                    let dw = match default {
+                        Some(d) => self.to_word(get(vals, *d)?, vk)?,
+                        None => i64t.const_zero(),
+                    };
+                    let m = self.list_arg(get(vals, *map)?, *moved)?;
+                    let slot = self.entry_alloca(t, name)?;
+                    self.b.build_store(slot, m).s()?;
+                    let mut locals = vec![crate::Local { name: name.clone(), slot, ty: t, owned: false, mutable: false, moves: false, range: None }];
+                    for (n, v, ut) in uses {
+                        let ct = checker_ty(*ut);
+                        let s = self.entry_alloca(ct, n)?;
+                        self.b.build_store(s, self.basic(get(vals, *v)?)).s()?;
+                        locals.push(crate::Local { name: n.clone(), slot: s, ty: ct, owned: false, mutable: false, moves: false, range: None });
+                    }
+                    self.scopes.push(locals);
+                    let vkc = i64t.const_int(vk, false);
+                    let must = i64t.const_int(default.is_none() as u64, false);
+                    let p = self.call_rt(&format!("mim_map_ref_{class}w"), &[slot.into(), k, vkc.into(), dw.into(), must.into()])?.ok_or("internal compiler error: mim_map_ref gave nothing")?.into_pointer_value();
+                    let fun = self.cur_fn.ok_or("internal compiler error: a map cell outside a function")?;
+                    let fast_bb = self.ctx.append_basic_block(fun, "cell");
+                    let slow_bb = self.ctx.append_basic_block(fun, "cell_slow");
+                    let done_bb = self.ctx.append_basic_block(fun, "cell_done");
+                    let none = self.b.build_is_null(p, "").s()?;
+                    self.b.build_conditional_branch(none, slow_bb, fast_bb).s()?;
+                    self.b.position_at_end(fast_bb);
+                    self.map_cells.push((cells.clone(), p, vk));
+                    let v = self.expr(e);
+                    self.map_cells.pop();
+                    let w = self.to_word(v?, vk)?;
+                    self.b.build_store(p, w).s()?;
+                    self.b.build_unconditional_branch(done_bb).s()?;
+                    self.b.position_at_end(slow_bb);
+                    let v = self.expr(e)?;
+                    let w = self.to_word(v, vk)?;
+                    let cur = self.b.build_load(self.ptr, slot, "").s()?;
+                    let out = self.call_rt_ptr(&format!("mim_map_set_{class}w"), &[cur.into(), k, w.into(), vkc.into()])?;
+                    self.b.build_store(slot, self.basic(out)).s()?;
+                    self.b.build_unconditional_branch(done_bb).s()?;
+                    self.b.position_at_end(done_bb);
+                    self.scopes.pop();
+                    let r = self.b.build_load(self.ptr, slot, "").s()?.into_pointer_value();
+                    V::P(r, true)
+                }
+                // a number or a truth value into a map: the key and the value
+                // as themselves, in place where the IR hands the map over
+                Op::Put { list, index, value, moved } if matches!(i.ty, mimic_ir::Ty::Rec(Ty::Map(_))) => {
+                    let t = checker_ty(i.ty);
+                    let (Some(class), Some((_, vk))) = (crate::map_key_class(t), crate::map_val_word(t)) else {
+                        return Err("internal compiler error: a put into a map of other kinds".into());
+                    };
+                    let k: inkwell::values::BasicMetadataValueEnum = match class {
+                        'i' => self.to_i64(get(vals, *index)?)?.into(),
+                        'f' => self.to_f64(get(vals, *index)?)?.into(),
+                        _ => {
+                            let b = self.boxed(get(vals, *index)?)?;
+                            self.basic(b).into()
+                        }
+                    };
+                    let w = self.to_word(get(vals, *value)?, vk)?;
+                    let m = self.list_arg(get(vals, *list)?, *moved)?;
+                    let vkc = self.ctx.i64_type().const_int(vk, false);
+                    self.call_rt_ptr(&format!("mim_map_set_{class}w"), &[m.into(), k, w.into(), vkc.into()])?
                 }
                 Op::Put { list, index, value, moved } if i.ty == bytes_ty() => {
                     let (ix, x) = (self.to_i64(get(vals, *index)?)?, self.to_i64(get(vals, *value)?)?);
@@ -2708,8 +2793,9 @@ impl<'ctx> Cg<'ctx, '_> {
         for (v, b) in &incoming {
             phi.add_incoming(&[(v, *b)]);
         }
-        // (a list, a record or a tuple on the heap: owned from either branch)
-        let owned = matches!(ty, Ty::Arr(..) | Ty::Obj(_) | Ty::Tup(_)) && matches!(self.val_of(phi.as_basic_value(), ty, false), V::P(..));
+        // (a list, a record, a tuple or a map on the heap: owned from either
+        // branch)
+        let owned = matches!(ty, Ty::Arr(..) | Ty::Obj(_) | Ty::Tup(_) | Ty::Map(_)) && matches!(self.val_of(phi.as_basic_value(), ty, false), V::P(..));
         Ok(self.val_of(phi.as_basic_value(), ty, owned))
     }
 

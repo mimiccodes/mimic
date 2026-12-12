@@ -463,6 +463,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         take_fields: Vec::new(),
         no_iota_join: false,
         took_var: false,
+        map_cells: Vec::new(),
         move_at: Default::default(),
         reuse_obj: false,
         fj: Default::default(),
@@ -1130,6 +1131,10 @@ struct Cg<'ctx, 'p> {
     /// compiling the parallel way of a join that has a fused one too
     no_iota_join: bool,
     took_var: bool,
+    /// `m[k] = … m[k] …` compiled on the place of k's value (`map_cells`),
+    /// and `if has(m, k) { … m[k] … }` reading it there: the expressions
+    /// reading it (ids), the place and the value's kind, innermost last
+    map_cells: Vec<(Vec<usize>, PointerValue<'ctx>, u64)>,
     /// The variable uses (expression ids) where a value moves (owned.rs).
     move_at: std::collections::HashSet<usize>,
     /// a map's kernel writing records over those of the list it reads (held
@@ -2437,6 +2442,233 @@ impl<'ctx> Cg<'ctx, '_> {
         })
     }
 
+    /// A key for the typed map entry points (class `'i'`, `'f'` or `'s'`):
+    /// the number, or the text's handle, with the handle to drop after.
+    fn map_key(&mut self, class: char, k: &Expr) -> R<(BasicMetadataValueEnum<'ctx>, Option<V<'ctx>>)> {
+        let v = self.expr(k)?;
+        Ok(match class {
+            'i' => (self.to_i64(v)?.into(), None),
+            'f' => (self.to_f64(v)?.into(), None),
+            _ => {
+                let b = self.boxed(v)?;
+                (self.basic(b).into(), Some(b))
+            }
+        })
+    }
+
+    /// `if has(m, k) { m[k] } else { d }` with `m` a variable holding a typed
+    /// map, `k` a variable or a literal of its key type and `d` one of its
+    /// value type (nothing computed twice or skipped that has an effect):
+    /// the map, the key, `d`, the key's class and the value's kind.
+    fn map_get_or<'e>(&self, cond: &'e Expr, then: &'e Block, els: &'e Expr, ty: Ty) -> Option<(&'e Expr, &'e Expr, &'e Expr, char, u64)> {
+        let ExprKind::Call { callee, args } = &cond.kind else { return None };
+        let ExprKind::Path(path) = &callee.kind else { return None };
+        let [m, k] = args.as_slice() else { return None };
+        let fid = self.resolve_fn(path).ok()?;
+        let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind else { return None };
+        if !decl.intrinsic || decl.name != "has" || self.p.mods[self.p.fns[fid].module].name != "prelude" || !then.stmts.is_empty() {
+            return None;
+        }
+        let ExprKind::Index { base, index } = &then.tail.as_ref()?.kind else { return None };
+        let same = |a: &Expr, b: &Expr| match (&a.kind, &b.kind) {
+            (ExprKind::Path(x), ExprKind::Path(y)) => x.len() == 1 && x == y,
+            (ExprKind::Int(x), ExprKind::Int(y)) => x == y,
+            _ => false,
+        };
+        // (`else { d }`: the block's value)
+        let els = match &els.kind {
+            ExprKind::Block(b) if b.stmts.is_empty() => b.tail.as_deref()?,
+            _ => els,
+        };
+        let simple = |a: &Expr| matches!(&a.kind, ExprKind::Path(x) if x.len() == 1) || matches!(a.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_));
+        if !same(m, base) || !same(k, index) || !simple(els) || !matches!(&m.kind, ExprKind::Path(_)) {
+            return None;
+        }
+        let mt = self.ty_of(m);
+        let class = map_key_class(mt).filter(|c| key_fits(*c, self.ty_of(k)))?;
+        let (vt, vk) = map_val_word(mt).filter(|(vt, _)| *vt == ty)?;
+        (self.ty_of(els) == vt).then_some((m, k, els, class, vk))
+    }
+
+    /// A map literal whose own type leaves its keys or values unknown (`[:]`)
+    /// given the type it is declared with (`let m: [i64: i64] = [:]`): its
+    /// numbers kept unboxed from the start.
+    fn typed_map_lit(&self, v: V<'ctx>, value: &Expr, t: Ty) -> R<V<'ctx>> {
+        match (&value.kind, map_kinds(t), v) {
+            (ExprKind::Map(_), Some(kinds), V::P(p, _)) if map_kinds(self.ty_of(value)).is_none() => self.call_rt_ptr("mim_map_typed", &[p.into(), self.ctx.i64_type().const_int(kinds, false).into()]),
+            _ => Ok(v),
+        }
+    }
+
+    /// `name[k] = value` on a typed map whose value reads `name[k]` only as
+    /// `name[k]` or as `if has(name, k) { name[k] } else { d }` (one `d` for
+    /// all), inside arithmetic on numbers, variables and literals (nothing
+    /// that could change or read the map otherwise, nor stop the program
+    /// before the read): the key's class, the value's kind, the reads and
+    /// `d` (none: the key must be there).
+    fn map_cells_plan<'e>(&self, name: &str, t: Ty, k: &'e Expr, value: &'e Expr) -> Option<(char, u64, Vec<usize>, Option<&'e Expr>)> {
+        let class = map_key_class(t).filter(|c| key_fits(*c, self.ty_of(k)))?;
+        let (vt, vk) = map_val_word(t)?;
+        if self.ty_of(value) != vt {
+            return None;
+        }
+        match &k.kind {
+            ExprKind::Path(p) if p.len() == 1 && p[0] != name => {}
+            ExprKind::Int(_) | ExprKind::Str(_) => {}
+            _ => return None,
+        }
+        let same_k = |x: &Expr| match (&x.kind, &k.kind) {
+            (ExprKind::Path(a), ExprKind::Path(b)) => a == b,
+            (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
+            (ExprKind::Str(a), ExprKind::Str(b)) => a == b,
+            _ => false,
+        };
+        let is_m = |x: &Expr| matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name);
+        let mut cells = Vec::new();
+        let mut default: Option<Option<&'e Expr>> = None;
+        let mut stack = vec![value];
+        while let Some(x) = stack.pop() {
+            match &x.kind {
+                ExprKind::Index { base, index } if is_m(base) && same_k(index) => {
+                    if default.replace(None).is_some_and(|d| d.is_some()) {
+                        return None;
+                    }
+                    cells.push(id(x));
+                }
+                ExprKind::If { cond, then, els: Some(els) } => {
+                    let (m, kk, d, _, _) = self.map_get_or(cond, then, els, vt)?;
+                    if !is_m(m) || !same_k(kk) || !matches!(d.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_)) {
+                        return None;
+                    }
+                    if let Some(prev) = default.replace(Some(d)) {
+                        // (one default: the same literal each time)
+                        let same = match (prev.map(|p| &p.kind), &d.kind) {
+                            (Some(ExprKind::Int(a)), ExprKind::Int(b)) => a == b,
+                            (Some(ExprKind::Float(a)), ExprKind::Float(b)) => a == b,
+                            (Some(ExprKind::Bool(a)), ExprKind::Bool(b)) => a == b,
+                            _ => false,
+                        };
+                        if !same {
+                            return None;
+                        }
+                    }
+                    cells.push(id(x));
+                }
+                // (not `and`/`or`: a read their left side skips)
+                ExprKind::Binary { op, lhs, rhs } if !matches!(op, BinOp::And | BinOp::Or) => {
+                    stack.push(lhs);
+                    stack.push(rhs);
+                }
+                ExprKind::Unary { expr, .. } => stack.push(expr),
+                ExprKind::Block(b) if b.stmts.is_empty() && b.tail.is_some() => stack.push(b.tail.as_deref().unwrap()),
+                ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => {}
+                ExprKind::Path(p) if p.len() == 1 && p[0] != name && self.lookup(&p[0]).is_some() => {}
+                _ => return None,
+            }
+        }
+        (!cells.is_empty()).then(|| (class, vk, cells, default.flatten()))
+    }
+
+    /// `if has(m, k) { … }` with `m` a variable holding a typed map, `k` a
+    /// variable or a literal of its key type, and the branch reading
+    /// `m[k]` while changing neither (no assignment or new binding of
+    /// either, no lambda): the map, the key, the key's class, the value's
+    /// kind and the reads.
+    fn has_then_reads<'e>(&self, cond: &'e Expr, then: &'e Block) -> Option<(&'e Expr, &'e Expr, char, u64, Vec<usize>)> {
+        let ExprKind::Call { callee, args } = &cond.kind else { return None };
+        let ExprKind::Path(path) = &callee.kind else { return None };
+        let [m, k] = args.as_slice() else { return None };
+        let ExprKind::Path(mp) = &m.kind else { return None };
+        if mp.len() != 1 || self.lookup(&mp[0]).is_none() {
+            return None;
+        }
+        let kname = match &k.kind {
+            ExprKind::Path(p) if p.len() == 1 && p != mp => Some(p[0].as_str()),
+            ExprKind::Int(_) | ExprKind::Str(_) => None,
+            _ => return None,
+        };
+        let fid = self.resolve_fn(path).ok()?;
+        let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind else { return None };
+        if !decl.intrinsic || decl.name != "has" || self.p.mods[self.p.fns[fid].module].name != "prelude" {
+            return None;
+        }
+        let mt = self.ty_of(m);
+        let class = map_key_class(mt).filter(|c| key_fits(*c, self.ty_of(k)))?;
+        let (_, vk) = map_val_word(mt)?;
+        let names: Vec<&str> = std::iter::once(mp[0].as_str()).chain(kname).collect();
+        if !block_keeps(then, &names) {
+            return None;
+        }
+        let same_k = |x: &Expr| match (&x.kind, &k.kind) {
+            (ExprKind::Path(a), ExprKind::Path(b)) => a == b,
+            (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
+            (ExprKind::Str(a), ExprKind::Str(b)) => a == b,
+            _ => false,
+        };
+        let mut cells = Vec::new();
+        let mut visit = |x: &Expr| {
+            if let ExprKind::Index { base, index } = &x.kind
+                && matches!(&base.kind, ExprKind::Path(p) if p == mp)
+                && same_k(index)
+            {
+                cells.push(id(x));
+            }
+        };
+        for st in &then.stmts {
+            stmt_exprs(st).into_iter().for_each(|x| x.walk(&mut visit));
+        }
+        if let Some(t) = &then.tail {
+            t.walk(&mut visit);
+        }
+        (!cells.is_empty()).then_some((m, k, class, vk, cells))
+    }
+
+    /// The map and the key for a typed map entry point: a map in a variable
+    /// read in place after the key (not retained for the call and released
+    /// after it), else in order; the map, the key and the key's handle to
+    /// drop after.
+    fn map_and_key(&mut self, m: &Expr, class: char, k: &Expr) -> R<(V<'ctx>, BasicMetadataValueEnum<'ctx>, Option<V<'ctx>>)> {
+        if let ExprKind::Path(p) = &m.kind
+            && p.len() == 1
+            && let Some(l) = self.lookup(&p[0])
+            && !(l.owned && l.moves && self.move_at.contains(&id(m)))
+        {
+            let (slot, lt) = (l.slot, l.ty);
+            let (kv, held) = self.map_key(class, k)?;
+            let bv = self.b.build_load(self.repr(lt), slot, &p[0]).s()?;
+            let mv = self.val_of(bv, lt, false);
+            return Ok((mv, kv, held));
+        }
+        let mv = self.expr(m)?;
+        let mv = self.boxed(mv)?;
+        let (kv, held) = self.map_key(class, k)?;
+        Ok((mv, kv, held))
+    }
+
+    /// A number as the word a map keeps it in (its kind: see `word_kind`).
+    fn to_word(&self, v: V<'ctx>, kind: u64) -> R<IntValue<'ctx>> {
+        Ok(match kind {
+            1 => self.to_i64(v)?,
+            2 => {
+                let f = self.to_f64(v)?;
+                self.b.build_bit_cast(f, self.ctx.i64_type(), "").s()?.into_int_value()
+            }
+            _ => {
+                let t = self.truth(v)?;
+                self.b.build_int_z_extend(t, self.ctx.i64_type(), "").s()?
+            }
+        })
+    }
+
+    /// The number a map's word holds.
+    fn of_word(&self, w: IntValue<'ctx>, kind: u64) -> R<V<'ctx>> {
+        Ok(match kind {
+            1 => V::I(w),
+            2 => V::F(self.b.build_bit_cast(w, self.ctx.f64_type(), "").s()?.into_float_value()),
+            _ => V::B(self.b.build_int_compare(IntPredicate::NE, w, self.ctx.i64_type().const_zero(), "").s()?),
+        })
+    }
+
     fn to_i64(&self, v: V<'ctx>) -> R<IntValue<'ctx>> {
         Ok(match v {
             V::I(i) => i,
@@ -2879,6 +3111,20 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_set_index_v" => ptr.fn_type(&[p, p, p], false),
             "mim_map_has_i" | "mim_map_get_ii" => self.ctx.i64_type().fn_type(&[p, i64t], false),
             "mim_map_set_ii" => ptr.fn_type(&[p, i64t, i64t], false),
+            "mim_map_has_f" => self.ctx.i64_type().fn_type(&[p, f64t], false),
+            "mim_map_has_s" => self.ctx.i64_type().fn_type(&[p, p], false),
+            "mim_map_get_iw" | "mim_map_get_sw" => self.ctx.i64_type().fn_type(&[p, if name == "mim_map_get_iw" { i64t } else { p }, i64t], false),
+            "mim_map_get_fw" => self.ctx.i64_type().fn_type(&[p, f64t, i64t], false),
+            "mim_map_get_or_iw" | "mim_map_get_or_sw" => self.ctx.i64_type().fn_type(&[p, if name == "mim_map_get_or_iw" { i64t } else { p }, i64t, i64t], false),
+            "mim_map_get_or_fw" => self.ctx.i64_type().fn_type(&[p, f64t, i64t, i64t], false),
+            "mim_map_set_iw" | "mim_map_set_sw" => ptr.fn_type(&[p, if name == "mim_map_set_iw" { i64t } else { p }, i64t, i64t], false),
+            "mim_map_set_fw" => ptr.fn_type(&[p, f64t, i64t, i64t], false),
+            "mim_map_new_k" => ptr.fn_type(&[i64t], false),
+            "mim_map_at_iw" | "mim_map_at_sw" => ptr.fn_type(&[p, if name == "mim_map_at_iw" { i64t } else { p }, i64t, p], false),
+            "mim_map_at_fw" => ptr.fn_type(&[p, f64t, i64t, p], false),
+            "mim_map_ref_iw" | "mim_map_ref_sw" => ptr.fn_type(&[p, if name == "mim_map_ref_iw" { i64t } else { p }, i64t, i64t, i64t], false),
+            "mim_map_ref_fw" => ptr.fn_type(&[p, f64t, i64t, i64t, i64t], false),
+            "mim_map_typed" => ptr.fn_type(&[p, i64t], false),
             "mim_std_io_flush" => ptr.fn_type(&[], false),
             "mim_thread_count" => self.ctx.i64_type().fn_type(&[], false),
             "mim_set_in_v" => ptr.fn_type(&[p, i64t, p, p], false),
@@ -4549,6 +4795,7 @@ impl<'ctx> Cg<'ctx, '_> {
             Stmt::Let { name, mutable, value, span, .. } => {
                 let v = self.expr(value)?;
                 let t = self.cur_spec.as_ref().and_then(|sp| sp.lets.get(&id(s)).copied()).unwrap_or(Ty::Dyn);
+                let v = self.typed_map_lit(v, value, t)?;
                 let what = if matches!(&value.kind, ExprKind::Path(p) if p.len() == 1 && p[0].contains('·')) { format!("parameter `{name}`") } else { format!("`let {name}`") };
                 let v = self.as_ty(v, t, &what)?;
                 // a sized list longer than registers hold (`[i64 × 81]`): its
@@ -4597,6 +4844,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         let v = self.expr(value);
                         self.take_var = None;
                         let v = v?;
+                        let v = self.typed_map_lit(v, value, t)?;
                         let v = self.as_ty(v, t, &format!("`{name}`"))?;
                         let v = self.own(v)?;
                         if std::mem::take(&mut self.took_var) {
@@ -4726,16 +4974,63 @@ impl<'ctx> Cg<'ctx, '_> {
                         })?;
                         self.b.build_store(slot, out).s()?;
                     }
-                    // into a map of whole numbers to whole numbers: numbers,
-                    // a value already there changed in place
-                    Some(i) if int_keyed_map(t) == Some(Ty::I64) && self.ty_of(i) == Ty::I64 && self.ty_of(value) == Ty::I64 && self.cur_fn.is_some() => {
-                        let k = self.expr(i)?;
-                        let k = self.to_i64(k)?;
+                    // `m[k] = … m[k] …`, `m[k] = … (if has(m, k) { m[k] }
+                    // else { d }) …`: one probe, the value computed and
+                    // stored in its place
+                    Some(i) if self.cur_fn.is_some() && self.map_cells_plan(name, t, i, value).is_some() => {
+                        let (class, vk, cells, d) = self.map_cells_plan(name, t, i, value).unwrap();
+                        let i64t = self.ctx.i64_type();
+                        let (k, held) = self.map_key(class, i)?;
+                        let dw = match d {
+                            Some(d) => {
+                                let dv = self.expr(d)?;
+                                self.to_word(dv, vk)?
+                            }
+                            None => i64t.const_zero(),
+                        };
+                        let vkc = i64t.const_int(vk, false);
+                        let p = self.call_rt(&format!("mim_map_ref_{class}w"), &[slot.into(), k, vkc.into(), dw.into(), i64t.const_int(d.is_none() as u64, false).into()])?.ok_or("internal compiler error: mim_map_ref gave nothing")?.into_pointer_value();
+                        let f = self.cur_fn.unwrap();
+                        let fast_bb = self.ctx.append_basic_block(f, "cell");
+                        let slow_bb = self.ctx.append_basic_block(f, "cell_slow");
+                        let done_bb = self.ctx.append_basic_block(f, "cell_done");
+                        let none = self.b.build_is_null(p, "").s()?;
+                        self.b.build_conditional_branch(none, slow_bb, fast_bb).s()?;
+                        self.b.position_at_end(fast_bb);
+                        self.map_cells.push((cells, p, vk));
+                        let v = self.expr(value);
+                        self.map_cells.pop();
+                        let w = self.to_word(v?, vk)?;
+                        self.b.build_store(p, w).s()?;
+                        self.b.build_unconditional_branch(done_bb).s()?;
+                        self.b.position_at_end(slow_bb);
                         let v = self.expr(value)?;
-                        let x = self.to_i64(v)?;
+                        let w = self.to_word(v, vk)?;
                         let cur = self.b.build_load(self.ptr, slot, "").s()?;
-                        let out = self.call_rt_ptr("mim_map_set_ii", &[cur.into(), k.into(), x.into()])?;
+                        let out = self.call_rt_ptr(&format!("mim_map_set_{class}w"), &[cur.into(), k, w.into(), vkc.into()])?;
                         self.b.build_store(slot, self.basic(out)).s()?;
+                        self.b.build_unconditional_branch(done_bb).s()?;
+                        self.b.position_at_end(done_bb);
+                        if let Some(h) = held {
+                            self.drop_tmp(h)?;
+                        }
+                    }
+                    // into a map keyed by numbers or texts, of numbers or
+                    // truth values: the key and the value as themselves, a
+                    // value already there changed in place, a new one added
+                    // unboxed where the map keeps it so
+                    Some(i) if map_key_class(t).is_some_and(|c| key_fits(c, self.ty_of(i))) && map_val_word(t).is_some_and(|(vt, _)| self.ty_of(value) == vt) && self.cur_fn.is_some() => {
+                        let class = map_key_class(t).unwrap();
+                        let (_, vk) = map_val_word(t).unwrap();
+                        let (k, held) = self.map_key(class, i)?;
+                        let v = self.expr(value)?;
+                        let w = self.to_word(v, vk)?;
+                        let cur = self.b.build_load(self.ptr, slot, "").s()?;
+                        let out = self.call_rt_ptr(&format!("mim_map_set_{class}w"), &[cur.into(), k, w.into(), self.ctx.i64_type().const_int(vk, false).into()])?;
+                        self.b.build_store(slot, self.basic(out)).s()?;
+                        if let Some(h) = held {
+                            self.drop_tmp(h)?;
+                        }
                     }
                     Some(i) => {
                         let iv = self.expr(i)?;
@@ -8353,6 +8648,12 @@ impl<'ctx> Cg<'ctx, '_> {
     /// length in registers (V::A), any other list as a pointer.
     fn expr(&mut self, e: &Expr) -> R<V<'ctx>> {
         self.dbg_at(e.span);
+        // `m[k]` where `m[k] = …` keeps its place (map_cells)
+        if let Some((_, p, vk)) = self.map_cells.iter().rev().find(|c| c.0.contains(&id(e))) {
+            let (p, vk) = (*p, *vk);
+            let w = self.b.build_load(self.ctx.i64_type(), p, "").s()?.into_int_value();
+            return self.of_word(w, vk);
+        }
         // computed ahead, in parallel with its siblings (forkjoin.rs)
         if let Some(v) = self.fj.pre.remove(&id(e)) {
             return Ok(v);
@@ -8904,14 +9205,14 @@ impl<'ctx> Cg<'ctx, '_> {
                     && decl.name == "has"
                     && self.p.mods[self.p.fns[fid].module].name == "prelude"
                     && args.len() == 2
-                    && int_keyed_map(self.ty_of(&args[0])).is_some()
-                    && self.ty_of(&args[1]) == Ty::I64
+                    && map_key_class(self.ty_of(&args[0])).is_some_and(|c| key_fits(c, self.ty_of(&args[1])))
                 {
-                    let m = self.expr(&args[0])?;
-                    let m = self.boxed(m)?;
-                    let k = self.expr(&args[1])?;
-                    let k = self.to_i64(k)?;
-                    let r = self.call_rt("mim_map_has_i", &[self.basic(m).into(), k.into()])?.ok_or("internal compiler error: mim_map_has_i gave nothing")?.into_int_value();
+                    let class = map_key_class(self.ty_of(&args[0])).unwrap();
+                    let (m, k, held) = self.map_and_key(&args[0], class, &args[1])?;
+                    let r = self.call_rt(&format!("mim_map_has_{class}"), &[self.basic(m).into(), k])?.ok_or("internal compiler error: mim_map_has gave nothing")?.into_int_value();
+                    if let Some(h) = held {
+                        self.drop_tmp(h)?;
+                    }
                     self.drop_tmp(m)?;
                     let b = self.b.build_int_compare(IntPredicate::NE, r, self.ctx.i64_type().const_zero(), "").s()?;
                     return self.as_ty(V::B(b), ty, "result of `has`");
@@ -9461,14 +9762,16 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             // m[k] of a map of whole numbers to whole numbers: numbers in
             // and out
-            ExprKind::Index { base, index } if int_keyed_map(self.ty_of(base)) == Some(Ty::I64) && self.ty_of(index) == Ty::I64 && ty == Ty::I64 => {
-                let b = self.expr(base)?;
-                let b = self.boxed(b)?;
-                let k = self.expr(index)?;
-                let k = self.to_i64(k)?;
-                let r = self.call_rt("mim_map_get_ii", &[self.basic(b).into(), k.into()])?.ok_or("internal compiler error: mim_map_get_ii gave nothing")?.into_int_value();
+            ExprKind::Index { base, index } if map_key_class(self.ty_of(base)).is_some_and(|c| key_fits(c, self.ty_of(index))) && map_val_word(self.ty_of(base)).is_some_and(|(vt, _)| vt == ty) => {
+                let class = map_key_class(self.ty_of(base)).unwrap();
+                let (_, vk) = map_val_word(self.ty_of(base)).unwrap();
+                let (b, k, held) = self.map_and_key(base, class, index)?;
+                let r = self.call_rt(&format!("mim_map_get_{class}w"), &[self.basic(b).into(), k, self.ctx.i64_type().const_int(vk, false).into()])?.ok_or("internal compiler error: mim_map_get gave nothing")?.into_int_value();
+                if let Some(h) = held {
+                    self.drop_tmp(h)?;
+                }
                 self.drop_tmp(b)?;
-                Ok(V::I(r))
+                self.of_word(r, vk)
             }
             ExprKind::Index { base, index } => {
                 let b = self.expr(base)?;
@@ -9788,7 +10091,18 @@ impl<'ctx> Cg<'ctx, '_> {
                         held.push(xv);
                     }
                 }
-                let r = self.call_rt_ptr("mim_map_lit", &[i64t.const_int(n as u64, false).into(), karr.into(), varr.into()])?;
+                // (a map whose key or value type is a number or a truth
+                // value keeps them unboxed)
+                let r = match map_kinds(ty) {
+                    Some(kinds) if n == 0 => self.call_rt_ptr("mim_map_new_k", &[i64t.const_int(kinds, false).into()])?,
+                    kinds => {
+                        let r = self.call_rt_ptr("mim_map_lit", &[i64t.const_int(n as u64, false).into(), karr.into(), varr.into()])?;
+                        match kinds {
+                            Some(kinds) => self.call_rt_ptr("mim_map_typed", &[self.basic(r).into(), i64t.const_int(kinds, false).into()])?,
+                            None => r,
+                        }
+                    }
+                };
                 for x in held {
                     self.drop_tmp(x)?;
                 }
@@ -10501,9 +10815,43 @@ impl<'ctx> Cg<'ctx, '_> {
                 Ok(self.val_of(phi.as_basic_value(), rt, true))
             }
             ExprKind::Block(b) | ExprKind::Unsafe(b) => self.block(b),
+            // `if has(m, k) { m[k] } else { d }` on a typed map: one probe
+            ExprKind::If { cond, then, els: Some(els) } if self.map_get_or(cond, then, els, ty).is_some() => {
+                let (m, k, d, class, vk) = self.map_get_or(cond, then, els, ty).unwrap();
+                let (mv, kv, held) = self.map_and_key(m, class, k)?;
+                let d = self.expr(d)?;
+                let dw = self.to_word(d, vk)?;
+                let i64t = self.ctx.i64_type();
+                let r = self
+                    .call_rt(&format!("mim_map_get_or_{class}w"), &[self.basic(mv).into(), kv, i64t.const_int(vk, false).into(), dw.into()])?
+                    .ok_or("internal compiler error: mim_map_get_or gave nothing")?
+                    .into_int_value();
+                if let Some(h) = held {
+                    self.drop_tmp(h)?;
+                }
+                self.drop_tmp(mv)?;
+                self.of_word(r, vk)
+            }
             ExprKind::If { cond, then, els } => {
-                let c = self.expr(cond)?;
-                let bit = self.truth(c)?;
+                // `if has(m, k) { … m[k] … }`: k looked up once, the branch
+                // reading its value where it was found
+                let (bit, cell) = match self.has_then_reads(cond, then) {
+                    Some((m, k, class, vk, cells)) => {
+                        let tmp = self.entry_alloca_ty(self.ctx.i64_type().into(), "cell")?;
+                        let (mv, kv, held) = self.map_and_key(m, class, k)?;
+                        let vkc = self.ctx.i64_type().const_int(vk, false);
+                        let p = self.call_rt(&format!("mim_map_at_{class}w"), &[self.basic(mv).into(), kv, vkc.into(), tmp.into()])?.ok_or("internal compiler error: mim_map_at gave nothing")?.into_pointer_value();
+                        if let Some(h) = held {
+                            self.drop_tmp(h)?;
+                        }
+                        self.drop_tmp(mv)?;
+                        (self.b.build_is_not_null(p, "").s()?, Some((cells, p, vk)))
+                    }
+                    None => {
+                        let c = self.expr(cond)?;
+                        (self.truth(c)?, None)
+                    }
+                };
                 let f = self.cur_fn.unwrap();
                 let then_bb = self.ctx.append_basic_block(f, "then");
                 let else_bb = self.ctx.append_basic_block(f, "else");
@@ -10515,7 +10863,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.b.position_at_end(then_bb);
                 let fact = self.ge_fact(cond);
                 self.ge.extend(fact);
+                let cells = cell.is_some();
+                self.map_cells.extend(cell);
                 let tv = self.block(then);
+                if cells {
+                    self.map_cells.pop();
+                }
                 if fact.is_some() {
                     self.ge.pop();
                 }
@@ -11340,14 +11693,97 @@ fn counting_rc() -> bool {
 }
 
 
-/// The value type of a map whose keys are whole numbers (`[i64: V]`).
-fn int_keyed_map(t: Ty) -> Option<Ty> {
+/// A map whose key the typed entry points take as itself: `'i'` a whole
+/// number, `'f'` a float, `'s'` a text (`mim_map_*_{i,f,s}…`).
+fn map_key_class(t: Ty) -> Option<char> {
     match t {
-        Ty::Map(id) => match mimic_check::types::map_kv(id) {
-            (Ty::I64, v) => Some(v),
+        Ty::Map(id) => match mimic_check::types::map_kv(id).0 {
+            Ty::I64 => Some('i'),
+            Ty::F64 => Some('f'),
+            Ty::Arr(El::Char, _) => Some('s'),
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The kind of a number kept unboxed in a map (the runtime's MK_…): 1 an
+/// i64, 2 an f64, 3 a bool.
+fn word_kind(t: Ty) -> Option<u64> {
+    match t {
+        Ty::I64 => Some(1),
+        Ty::F64 => Some(2),
+        Ty::Bool => Some(3),
+        _ => None,
+    }
+}
+
+/// The kinds a map of this type keeps (key | value << 8), when it keeps
+/// either side unboxed.
+fn map_kinds(t: Ty) -> Option<u64> {
+    let Ty::Map(id) = t else { return None };
+    let (k, v) = mimic_check::types::map_kv(id);
+    let kinds = word_kind(k).unwrap_or(0) | word_kind(v).unwrap_or(0) << 8;
+    (kinds != 0).then_some(kinds)
+}
+
+/// A map's value type and its word kind, when its values are numbers or
+/// truth values.
+fn map_val_word(t: Ty) -> Option<(Ty, u64)> {
+    let Ty::Map(id) = t else { return None };
+    let v = mimic_check::types::map_kv(id).1;
+    word_kind(v).map(|k| (v, k))
+}
+
+/// The expressions a statement holds directly.
+fn stmt_exprs(s: &Stmt) -> Vec<&Expr> {
+    match s {
+        Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } | Stmt::LetElse { value, .. } | Stmt::Expr(value) => vec![value],
+        Stmt::Assign { index, value, .. } => index.iter().chain(std::iter::once(value)).collect(),
+        Stmt::Return(x, _) => x.iter().collect(),
+        Stmt::While { cond, .. } => vec![cond],
+        Stmt::Break(_) => vec![],
+    }
+}
+
+/// Whether nothing in `b` assigns or binds again any of `names`, and no
+/// lambda (which could read them later) or `match` is there.
+fn block_keeps(b: &Block, names: &[&str]) -> bool {
+    let binds = |n: &str| names.contains(&n);
+    for s in &b.stmts {
+        let ok = match s {
+            Stmt::Assign { name, .. } => !binds(name),
+            Stmt::Let { name, .. } => !binds(name),
+            Stmt::LetElse { name, els, .. } => !binds(name) && block_keeps(els, names),
+            Stmt::LetTuple { names: ns, .. } => !ns.iter().any(|n| binds(n)),
+            Stmt::While { body, .. } => block_keeps(body, names),
+            Stmt::Return(..) | Stmt::Expr(_) | Stmt::Break(_) => true,
+        };
+        if !ok || !stmt_exprs(s).into_iter().all(|x| expr_keeps(x, names)) {
+            return false;
+        }
+    }
+    b.tail.as_deref().is_none_or(|t| expr_keeps(t, names))
+}
+
+fn expr_keeps(e: &Expr, names: &[&str]) -> bool {
+    let mut ok = true;
+    e.walk(&mut |x| match &x.kind {
+        ExprKind::Lambda { .. } => ok = false,
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::If { then: b, .. } => ok &= block_keeps(b, names),
+        // (a match's patterns bind names of their own)
+        ExprKind::Match { .. } => ok = false,
+        _ => {}
+    });
+    ok
+}
+
+/// Whether `k`'s type is the one the map's key class takes.
+fn key_fits(class: char, k: Ty) -> bool {
+    match class {
+        'i' => k == Ty::I64,
+        'f' => k == Ty::F64,
+        _ => matches!(k, Ty::Arr(El::Char, _)),
     }
 }
 
