@@ -979,13 +979,12 @@ static void jenc(sbuf *b, const mim_val *v, int indent, int depth) {
     switch (v->dtype) {
     case MIM_FN: mim_panic("json::encode: functions cannot be encoded"); return;
     case MIM_MAP: {
-        mim_val **h = (mim_val **)v->data;
         int64_t count = MAP_META(v)->count;
         sb_put(b, "{", 1);
         for (int64_t k = 0; k < count; k++) {
             if (k) sb_put(b, ",", 1);
             json_newline(b, indent, depth + 1);
-            mim_val *key = h[2 * k];
+            mim_val *key = map_key_box(v, k), *val = map_val_box(v, k);
             if (key->dtype == MIM_CHAR && key->rank == 1) {
                 jenc_str(b, (const char *)key->data, (size_t)key->len);
             } else {
@@ -995,7 +994,9 @@ static void jenc(sbuf *b, const mim_val *v, int indent, int depth) {
                 free(kb.p);
             }
             sb_put(b, indent > 0 ? ": " : ":", indent > 0 ? 2 : 1);
-            jenc(b, h[2 * k + 1], indent, depth + 1);
+            jenc(b, val, indent, depth + 1);
+            mim_release(key);
+            mim_release(val);
         }
         if (count) json_newline(b, indent, depth);
         sb_put(b, "}", 1);

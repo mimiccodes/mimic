@@ -2466,6 +2466,9 @@ impl Lower<'_> {
             ExprKind::Call { .. } => self.call(r, e, ty),
             // (on a number, a truth value or a value in registers: below)
             ExprKind::Match { scrut, arms } if !matches!(self.ty(scrut), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_))) => self.match_ok(r, e, scrut, arms, ty),
+            // `if has(m, k) { m[k] } else { d }` on a map: kept whole for the
+            // old path, which looks the key up once
+            ExprKind::If { cond, then, els: Some(els) } if has_then_index(cond, then, els).is_some_and(|m| matches!(self.spec.exprs.get(&id(m)), Some(mimic_check::types::Ty::Map(_)))) => self.embed(r, e),
             ExprKind::If { cond, then, els } => {
                 let top = self.at_top(e);
                 if self.ty(cond)? != Ty::Bool {
@@ -3212,4 +3215,27 @@ fn stmt_span(s: &Stmt) -> mimic_syntax::Span {
         Stmt::Let { span, .. } | Stmt::Assign { span, .. } | Stmt::LetTuple { span, .. } | Stmt::LetElse { span, .. } | Stmt::Return(_, span) | Stmt::While { span, .. } | Stmt::Break(span) => *span,
         Stmt::Expr(e) => e.span,
     }
+}
+
+/// `if has(m, k) { m[k] } else { d }`, `m` and `k` the same variables (or
+/// `k` the same whole number) both times and `d` a variable or a literal:
+/// `m`.
+fn has_then_index<'e>(cond: &'e Expr, then: &'e Block, els: &'e Expr) -> Option<&'e Expr> {
+    let ExprKind::Call { callee, args } = &cond.kind else { return None };
+    let [m, k] = args.as_slice() else { return None };
+    if !matches!(&callee.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == "has") || !then.stmts.is_empty() {
+        return None;
+    }
+    let ExprKind::Index { base, index } = &then.tail.as_ref()?.kind else { return None };
+    let same = |a: &Expr, b: &Expr| match (&a.kind, &b.kind) {
+        (ExprKind::Path(x), ExprKind::Path(y)) => x.len() == 1 && x == y,
+        (ExprKind::Int(x), ExprKind::Int(y)) => x == y,
+        _ => false,
+    };
+    let els = match &els.kind {
+        ExprKind::Block(b) if b.stmts.is_empty() => b.tail.as_deref()?,
+        _ => els,
+    };
+    let simple = matches!(&els.kind, ExprKind::Path(x) if x.len() == 1) || matches!(els.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_));
+    (matches!(&m.kind, ExprKind::Path(_)) && same(m, base) && same(k, index) && simple).then_some(m)
 }
