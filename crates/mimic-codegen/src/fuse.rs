@@ -1841,7 +1841,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// The IR's map: the list of the elements `t` computes, in one loop.
     pub(crate) fn map_tree(&mut self, t: &mimic_ir::Tree, val: &dyn Fn(mimic_ir::Val) -> R<V<'ctx>>, el: El, span: mimic_syntax::Span, over: Option<PointerValue<'ctx>>) -> R<V<'ctx>> {
         // `⍳ k ¨ (b => +/ (xs == b))`: counted in one pass (count_each)
-        if let mimic_ir::Tree::Ast { expr, uses, lazies } = t
+        if let mimic_ir::Tree::Ast { expr, uses, lazies, ctx: 0 } = t
             && lazies.is_empty()
             && el == El::I64
             && over.is_none()
