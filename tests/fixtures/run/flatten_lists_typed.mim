@@ -1,0 +1,46 @@
+module main
+
+// flatten(xs ¨ (x => …)) whose lambda gives a list of texts, of records or
+// of lists is typed as that list: what reads it runs typed. Same values as
+// before, whatever the pieces' lengths, none of them, or all empty.
+
+type P = { x: i64, name: str }
+
+fn words(i: i64) -> [str] {
+    if i % 3 == 0 { [] } else { ⍳ i ¨ (k => "w{k}-{i}") }
+}
+
+fn pts(i: i64) -> [P] { ⍳ (i % 4) ¨ (k => P { x: k * i, name: "p{i}" }) }
+
+fn rows(i: i64) -> [[i64]] { ⍳ (i % 3) ¨ (k => ⍳ (k + 1) ¨ (j => j + i)) }
+
+fn total(ps: [P]) -> i64 { +/ (ps ¨ (p => p.x)) }
+
+fn main() {
+    let ws = flatten(⍳ 6 ¨ (i => words(i)))
+    print("{≢ ws} {join(ws, ",")}")
+    print(ws ¨ (w => ≢ w) ▷ +/)
+    let none = flatten(⍳ 0 ¨ (i => words(i)))
+    print("{≢ none} [{join(none, ",")}]")
+    let empty = flatten(⍳ 4 ¨ (i => words(0)))
+    print("{≢ empty} [{join(push(empty, "z"), ",")}]")
+    let ps = flatten(⍳ 7 ¨ (i => pts(i)))
+    print("{≢ ps} {total(ps)} {ps[3].name} {ps ¨ (p => p.name) ▷ join(" ")}")
+    let rs = flatten(⍳ 6 ¨ (i => rows(i)))
+    print("{≢ rs} {rs ¨ (r => ≢ r)} {rs[2]} {rs ¨ (r => +/ r) ▷ +/}")
+    let grown = push(rs, [7 8 9])
+    print("{≢ grown} {grown[≢ grown - 1][2]}")
+    let lits = flatten(⍳ 3 ¨ (i => [[i i] [i + 1 i + 1]]))
+    print("{≢ lits} {lits[3]} {lits ¨ (r => r[0] + r[1]) ▷ +/}")
+    let names = ["ada" "alan" "grace"]
+    let both = flatten(names ¨ (w => [w, w + "!"]))
+    print("{≢ both} {join(both, " ")}")
+    let some = flatten(names ¨ (w => if ≢ w > 3 { [P { x: ≢ w, name: w }] } else { [] }))
+    print("{≢ some} {some ¨ (p => p.name) ▷ join(",")} {total(some)}")
+    let nested = [["a" "b"] [] ["c"]]
+    print(flatten(nested) ▷ join("-"))
+    let mixed = flatten([[1 2] [] [3]])
+    print("{mixed} {+/ mixed}")
+    let many = flatten(⍳ 20000 ¨ (i => words(i % 5)))
+    print("{≢ many} {many[12345]} {many ¨ (w => ≢ w) ▷ +/}")
+}

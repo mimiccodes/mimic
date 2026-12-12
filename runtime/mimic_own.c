@@ -47,8 +47,21 @@ mim_val *mim_take_put(mim_val *xs, mim_val *k, mim_val *v) {
     return mim_std_put_own(xs, k, v);
 }
 
-/* concat(xs, ys), xs owned */
+/* concat(xs, ys), xs owned: a list of references held once grows in place
+ * by ys's references (a list of texts, records or lists put together piece
+ * by piece, as `flatten(⍳ n ¨ f)` does, was copied whole for each piece) */
 mim_val *mim_take_concat(mim_val *xs, mim_val *ys) {
+    if (own_handles(xs) && ys && ys != xs && ys->rank == 1 && (ys->dtype == MIM_BOXED || ys->len == 0)) {
+        int64_t n = xs->len, m = ys->len;
+        if (m == 0) return xs;
+        xs = grow_owned(xs, n + m);
+        mim_val **d = (mim_val **)xs->data + n, **s = (mim_val **)ys->data;
+        for (int64_t j = 0; j < m; j++) {
+            mim_retain(s[j]);
+            d[j] = s[j];
+        }
+        return xs;
+    }
     return mim_std_concat_own(xs, ys);
 }
 

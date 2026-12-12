@@ -10908,11 +10908,14 @@ impl<'ctx> Cg<'ctx, '_> {
             return Ok(None);
         }
         let Some((pts, rt)) = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&args[1])).cloned()) else { return Ok(None) };
-        // (the runtime's MIM_I64 and MIM_F64; a short list of i64 of a
-        // length known when compiling, `[a, b]`, comes back as its numbers)
+        // (the runtime's MIM_I64, MIM_F64 and MIM_BOXED, for lists of
+        // texts, records and lists, their references appended; a short list
+        // of i64 of a length known when compiling, `[a, b]`, comes back as
+        // its numbers)
         let (dt, short): (u64, Option<u32>) = match rt {
             Ty::Arr(El::I64, 0) => (0, None),
             Ty::Arr(El::F64, 0) => (1, None),
+            Ty::Arr(El::Str | El::Obj(_) | El::Rows(_), 0) => (4, None),
             _ => match fixed(rt) {
                 Some((El::I64, k)) => (0, Some(k)),
                 _ => return Ok(None),
@@ -10948,8 +10951,20 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         let decl = |cg: &Self, name: &str, ft: inkwell::types::FunctionType<'ctx>| cg.module.get_function(name).unwrap_or_else(|| cg.module.add_function(name, ft, Some(Linkage::External)));
         let mk = decl(self, "mim_alloc_vec", self.ptr.fn_type(&[i32t.into(), i64t.into()], false));
-        let add = decl(self, "mim_std_concat_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false));
-        let acc0 = self.b.build_call(mk, &[i32t.const_int(dt, false).into(), i64t.const_zero().into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        let add = decl(self, if dt == 4 { "mim_take_concat" } else { "mim_std_concat_own" }, self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false));
+        // pieces of k numbers each: the whole list made at once, n × k
+        // long, each piece's numbers stored at their place (no list grown
+        // piece by piece)
+        let total = match short {
+            Some(k) => {
+                let big = self.b.build_int_compare(IntPredicate::SGT, n, i64t.const_int((i64::MAX / k as i64) as u64, false), "").s()?;
+                self.panic_if(big, "flatten: too many elements")?;
+                self.b.build_int_mul(n, i64t.const_int(k as u64, false), "").s()?
+            }
+            None => i64t.const_zero(),
+        };
+        let acc0 = self.b.build_call(mk, &[i32t.const_int(dt, false).into(), total.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        let acc_data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), acc0, &[i32t.const_int(1, false)], "data").s()? };
         let pre = self.b.get_insert_block().unwrap();
         let head = self.ctx.append_basic_block(fun, "iota_flat");
         let body_bb = self.ctx.append_basic_block(fun, "iota_flat_step");
@@ -10968,11 +10983,16 @@ impl<'ctx> Cg<'ctx, '_> {
         let r = self.b.build_call(f, &fargs, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the function gave nothing")?;
         let a1 = match short {
             Some(k) => {
-                // the numbers stored where the runtime copies them from
-                let buf = self.entry_alloca_ty(r.get_type(), "flat_piece")?;
-                self.b.build_store(buf, r).s()?;
-                let addk = decl(self, "mim_concat_i64_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), i64t.into()], false));
-                self.b.build_call(addk, &[acc.into(), buf.into(), i64t.const_int(k as u64, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value()
+                let r = r.into_array_value();
+                let at = self.b.build_int_mul(i, i64t.const_int(k as u64, false), "").s()?;
+                for j in 0..k {
+                    let x = self.b.build_extract_value(r, j, "").s()?;
+                    let ix = self.b.build_int_add(at, i64t.const_int(j as u64, false), "").s()?;
+                    let ep = unsafe { self.b.build_in_bounds_gep(i64t, acc_data, &[ix], "").s()? };
+                    let st = self.b.build_store(ep, x).s()?;
+                    self.tbaa(st, "elem")?;
+                }
+                acc
             }
             None => {
                 let r = r.into_pointer_value();
