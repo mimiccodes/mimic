@@ -1840,6 +1840,28 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// The IR's map: the list of the elements `t` computes, in one loop.
     pub(crate) fn map_tree(&mut self, t: &mimic_ir::Tree, val: &dyn Fn(mimic_ir::Val) -> R<V<'ctx>>, el: El, span: mimic_syntax::Span, over: Option<PointerValue<'ctx>>) -> R<V<'ctx>> {
+        // `⍳ k ¨ (b => +/ (xs == b))`: counted in one pass (count_each)
+        if let mimic_ir::Tree::Ast { expr, uses, lazies } = t
+            && lazies.is_empty()
+            && el == El::I64
+            && over.is_none()
+        {
+            let mut locals = Vec::new();
+            for (name, v, t) in uses {
+                let ct = super::ir::checker_ty(*t);
+                let x = val(*v)?;
+                let slot = self.entry_alloca(ct, name)?;
+                self.b.build_store(slot, self.basic(x)).s()?;
+                locals.push(super::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false, range: None });
+            }
+            self.scopes.push(locals);
+            // SAFETY: the syntax tree outlives the compile
+            let r = self.count_each(unsafe { &**expr });
+            self.scopes.pop();
+            if let Some(r) = r? {
+                return Ok(r);
+            }
+        }
         self.fused_at.set(Some(span));
         self.note(span, "fused", "the whole chain of array operations is one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
         // (a stack block for this map's list: taken here, so nothing the
