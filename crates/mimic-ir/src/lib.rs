@@ -83,6 +83,28 @@ pub trait Hints {
     /// effects as a task): the IR runs everything in order, so it leaves
     /// such a function to the old path.
     fn runs_apart(&mut self, stmts: &[mimic_syntax::ast::Stmt]) -> bool;
+
+    /// Lowering enters (`Some`) or leaves (`None`) the body of a function
+    /// inlined as a computation: until it leaves, the questions above are
+    /// about that body's syntax, with its types.
+    fn enter(&mut self, _at: Option<(mimic_check::FnId, std::rc::Rc<mimic_check::types::Spec>)>) {}
+
+    /// Whether a function of the program, or an expression (in the body of
+    /// function `at`), is free of effects: nothing it does can keep a list
+    /// it is lent (a channel's send, a task), so a list lent to it may live
+    /// on the caller's stack ([`escape`]). No by default.
+    fn pure_fn(&mut self, _f: mimic_check::FnId) -> bool {
+        false
+    }
+    fn pure_expr(&mut self, _at: mimic_check::FnId, _e: &mimic_syntax::ast::Expr) -> bool {
+        false
+    }
+
+    /// The bytes of lists a function may keep on its stack on this target
+    /// ([`escape`]); none by default.
+    fn stack_budget(&mut self) -> u64 {
+        0
+    }
 }
 /// Whether compiling `f` from its IR gains anything over the old path. A
 /// function the IR covers whole always does (it may sink work into
@@ -138,10 +160,13 @@ pub fn worth(f: &Function) -> bool {
     // from one embedded expression to the next: the old path, compiling the
     // body whole, fuses and vectorizes across them (`nbody`'s `step`)
     let regs = f.params.iter().map(|p| p.1).chain([f.ret]).any(|t| matches!(t, Ty::Agg(_)));
-    !embeds || work || (regs && !chained)
+    // (a list made on the stack, not the heap: what the old path cannot do,
+    // `nbody`'s 25 pulls a step)
+    !embeds || work || (regs && !chained) || !f.stack.is_empty()
 }
 
 pub mod copies;
+pub mod escape;
 pub mod fold;
 pub mod fuse;
 pub mod own;
@@ -555,7 +580,9 @@ pub enum Tree {
     /// A list the old path's engine computes element by element (`xs ¨ f`),
     /// built inside the loop from its syntax: `uses` the variables it reads,
     /// `lazies` the lazy lets (as for [`Op::Embed`]).
-    Ast { expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, lazies: Vec<(String, *const mimic_syntax::ast::Expr)> },
+    /// `ctx`: the body it is in, as [`Op::Embed`]'s (a small helper's
+    /// body inlined: `nbody`'s `pulls`).
+    Ast { expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, lazies: Vec<(String, *const mimic_syntax::ast::Expr)>, ctx: u32 },
 }
 
 impl Tree {
@@ -625,6 +652,10 @@ pub struct Function {
     /// loop's step), each as specialised there: the types a call or an
     /// embedding inside such a body is compiled with (see [`Op::Call`]).
     pub inlined: Vec<(mimic_check::FnId, std::rc::Rc<mimic_check::types::Spec>)>,
+    /// The lists made here that live on the function's stack (see
+    /// [`escape`]): each map's value, with the most elements its stack
+    /// block holds (a longer list is made on the heap, as any other).
+    pub stack: Vec<(Val, u64)>,
 }
 
 /// A piece of an [`Op::Join`].
@@ -871,6 +902,9 @@ impl fmt::Display for Function {
         let mut s = String::new();
         region(&mut s, &self.body, 1);
         f.write_str(&s)?;
+        for (v, n) in &self.stack {
+            writeln!(f, "    // {v} on the stack (up to {n} elements)")?;
+        }
         writeln!(f, "}}")
     }
 }
@@ -1371,7 +1405,7 @@ mod tests {
     }
 
     fn func(insts: Vec<Inst>, result: u32, values: u32) -> Function {
-        Function { name: "f".into(), params: vec![("a".into(), Ty::I64)], ret: Ty::I64, body: Region { insts, result: Some(Val(result)) }, values, inlined: Vec::new() }
+        Function { name: "f".into(), params: vec![("a".into(), Ty::I64)], ret: Ty::I64, body: Region { insts, result: Some(Val(result)) }, values, inlined: Vec::new(), stack: Vec::new() }
     }
 
     #[test]

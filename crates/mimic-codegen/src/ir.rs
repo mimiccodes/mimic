@@ -93,6 +93,34 @@ impl mimic_ir::Hints for Cg<'_, '_> {
     fn runs_apart(&mut self, stmts: &[mimic_syntax::ast::Stmt]) -> bool {
         Cg::runs_apart(self, stmts)
     }
+
+    fn enter(&mut self, at: Option<(mimic_check::FnId, std::rc::Rc<crate::types::Spec>)>) {
+        match at {
+            Some((f, spec)) => {
+                self.hint_saved.push((self.cur_spec.replace(spec), self.cur_mod, self.cur_fid));
+                self.cur_mod = self.p.fns[f].module;
+                self.cur_fid = Some(f);
+            }
+            None => {
+                if let Some((spec, m, f)) = self.hint_saved.pop() {
+                    (self.cur_spec, self.cur_mod, self.cur_fid) = (spec, m, f);
+                }
+            }
+        }
+    }
+
+    fn pure_fn(&mut self, f: mimic_check::FnId) -> bool {
+        self.purity.fns.get(f).copied().unwrap_or(false)
+    }
+
+    fn pure_expr(&mut self, at: mimic_check::FnId, e: &mimic_syntax::ast::Expr) -> bool {
+        self.purity.expr_is_pure(self.p, self.p.fns[at].module, Some(at), e)
+    }
+
+    fn stack_budget(&mut self) -> u64 {
+        // (asked while lowering, before the function is being compiled)
+        self.stack_budget_bytes()
+    }
 }
 
 pub(crate) fn checker_ty(t: mimic_ir::Ty) -> Ty {
@@ -215,6 +243,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // them is the function's own)
         let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems), std::mem::take(&mut self.ir_ranges0), std::mem::take(&mut self.ir_chars));
         let saved_regs = (std::mem::take(&mut self.reg_lists), std::mem::take(&mut self.regs_vals), self.regs_param.take());
+        let saved_inl = std::mem::replace(&mut self.ir_inlined, f.inlined.clone());
         // a list parameter kept in registers through calls of itself (regs.rs)
         let r = (|| {
             self.regs_param = self.cur_key.clone().and_then(|k| self.regs_choose(f, &k));
@@ -232,6 +261,7 @@ impl<'ctx> Cg<'ctx, '_> {
             self.ir_body_in(f)
         })();
         (self.reg_lists, self.regs_vals, self.regs_param) = saved_regs;
+        self.ir_inlined = saved_inl;
         (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0, self.ir_chars) = saved;
         r
     }
@@ -1042,8 +1072,17 @@ impl<'ctx> Cg<'ctx, '_> {
                 Op::Map(t) => {
                     let Ty::Arr(el, _) = ty else { return Err("internal compiler error: an IR map that is not a list".into()) };
                     let vals: &Vec<Option<V<'ctx>>> = vals;
-                    let over = self.map_over(r, i, t, el, vals);
-                    self.map_tree(t, &|v| get(vals, v), el, i.span, over)?
+                    // a list that stays in the function: on its stack (escape.rs)
+                    if let Some(&(_, cap)) = f.stack.iter().find(|s| s.0 == i.dst) {
+                        let buf = self.stack_block(cap)?;
+                        self.stack_out = Some((buf, cap));
+                        let v = self.map_tree(t, &|v| get(vals, v), el, i.span, None);
+                        self.stack_out = None;
+                        v?
+                    } else {
+                        let over = self.map_over(r, i, t, el, vals);
+                        self.map_tree(t, &|v| get(vals, v), el, i.span, over)?
+                    }
                 }
                 // an element, as the code generator reads a typed list (its
                 // kind checked, one bounds check)

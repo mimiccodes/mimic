@@ -1587,6 +1587,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// The list of the elements `root` computes (of a length the program
     /// states: on the stack, in registers).
     fn map_root(&mut self, root: Node, plan: Plan<'ctx>, el: El, fixed: Option<u32>, over: Option<PointerValue<'ctx>>) -> R<V<'ctx>> {
+        let stack = self.stack_out.take();
         let n = self.plan_len(&plan)?;
         // elements that may each be much work: timed, then shared out
         if heavy(&root) {
@@ -1602,7 +1603,10 @@ impl<'ctx> Cg<'ctx, '_> {
                     V::A(a, el)
                 }
                 None => {
-                    let out = self.out_vec(el, n, over)?;
+                    let out = match stack {
+                        Some((buf, cap)) => self.stack_vec(buf, cap, el, n)?,
+                        None => self.out_vec(el, n, over)?,
+                    };
                     let data = self.data_of(out)?;
                     self.gpu_or(&root, &plan, el, n, data, |cg| {
                         let ctx = cg.pack_ctx(&plan, &[data, cg.ctx.i64_type().const_zero().into()])?;
@@ -1625,7 +1629,10 @@ impl<'ctx> Cg<'ctx, '_> {
             let a = self.b.build_load(at, buf, "").s()?.into_array_value();
             return Ok(V::A(a, el));
         }
-        let out = self.out_vec(el, n, over)?;
+        let out = match stack {
+            Some((buf, cap)) => self.stack_vec(buf, cap, el, n)?,
+            None => self.out_vec(el, n, over)?,
+        };
         let data = self.data_of(out)?;
         let mode = Mode::Map(el);
         self.small_or_kernel(&root, &plan, n, mode, data, |cg| {
@@ -1638,6 +1645,36 @@ impl<'ctx> Cg<'ctx, '_> {
         })?;
         self.release_plan(&plan)?;
         Ok(out)
+    }
+
+    /// A list of `n` elements of `el` in the stack block `buf` (room for
+    /// `cap`, see Cg::stack_block) when it fits, else on the heap: laid out
+    /// as a list on the heap, its count immortal (never counted, never
+    /// freed), so whatever holds it treats it as any list.
+    pub(crate) fn stack_vec(&mut self, buf: PointerValue<'ctx>, cap: u64, el: El, n: IntValue<'ctx>) -> R<V<'ctx>> {
+        let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let f = self.cur_fn.ok_or("internal compiler error: a map outside a function")?;
+        let (on, off, done) = (self.ctx.append_basic_block(f, "on_stack"), self.ctx.append_basic_block(f, "on_heap"), self.ctx.append_basic_block(f, "list_made"));
+        let fits = self.b.build_int_compare(IntPredicate::ULE, n, i64t.const_int(cap, false), "fits").s()?;
+        self.b.build_conditional_branch(fits, on, off).s()?;
+        self.b.position_at_end(on);
+        let vt = self.val_ty();
+        self.b.build_store(self.b.build_struct_gep(vt, buf, 0, "").s()?, i64t.const_int(1 << 62, false)).s()?; // MIM_IMMORTAL
+        self.b.build_store(self.b.build_struct_gep(vt, buf, 1, "").s()?, i32t.const_int(dtype_of(el) as u64, false)).s()?;
+        self.b.build_store(self.b.build_struct_gep(vt, buf, 2, "").s()?, i32t.const_int(1, false)).s()?;
+        self.b.build_store(self.b.build_struct_gep(vt, buf, 3, "").s()?, n).s()?;
+        self.b.build_store(self.b.build_struct_gep(vt, buf, 4, "").s()?, self.ptr.const_null()).s()?;
+        let on_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(off);
+        let q = self.alloc_vec(dtype_of(el), n)?;
+        let qp = self.basic(q).into_pointer_value();
+        let off_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let phi = self.b.build_phi(self.ptr, "list").s()?;
+        phi.add_incoming(&[(&buf, on_end), (&qp, off_end)]);
+        Ok(V::P(phi.as_basic_value().into_pointer_value(), true))
     }
 
     /// The list an elementwise map writes: `over` itself when it is held
@@ -1705,7 +1742,7 @@ impl<'ctx> Cg<'ctx, '_> {
             T::Un(op, a) => Node::Un(*op, Box::new(self.ir_node(a, val, plan)?)),
             // the engine's own computation of the syntax, its variables
             // the IR's values (lent, in slots of their own)
-            T::Ast { expr, uses, lazies } => {
+            T::Ast { expr, uses, lazies, ctx } => {
                 let mut locals = Vec::new();
                 for (name, v, t) in uses {
                     let ct = super::ir::checker_ty(*t);
@@ -1720,8 +1757,22 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.scopes.push(locals);
                 let mark = self.lazies.len();
                 self.lazies.extend(lazies.iter().cloned());
+                // (in a body inlined in the IR: with that function's types)
+                let saved = match *ctx {
+                    0 => None,
+                    k => {
+                        let (fid, spec) = self.ir_inlined.get(k as usize - 1).cloned().ok_or("internal compiler error: an IR map in a body not inlined")?;
+                        let s = (self.cur_spec.replace(spec), self.cur_mod, self.cur_fid);
+                        self.cur_mod = self.p.fns[fid].module;
+                        self.cur_fid = Some(fid);
+                        Some(s)
+                    }
+                };
                 // SAFETY: the syntax tree outlives the compile
                 let node = self.build(unsafe { &**expr }, plan);
+                if let Some((spec, m, f)) = saved {
+                    (self.cur_spec, self.cur_mod, self.cur_fid) = (spec, m, f);
+                }
                 self.lazies.truncate(mark);
                 self.scopes.pop();
                 node?
@@ -1733,9 +1784,15 @@ impl<'ctx> Cg<'ctx, '_> {
     pub(crate) fn map_tree(&mut self, t: &mimic_ir::Tree, val: &dyn Fn(mimic_ir::Val) -> R<V<'ctx>>, el: El, span: mimic_syntax::Span, over: Option<PointerValue<'ctx>>) -> R<V<'ctx>> {
         self.fused_at.set(Some(span));
         self.note(span, "fused", "the whole chain of array operations is one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
+        // (a stack block for this map's list: taken here, so nothing the
+        // tree's own computation makes can land in it)
+        let stack = self.stack_out.take();
         let mut plan = Plan::default();
         let root = self.ir_node(t, val, &mut plan)?;
-        self.map_root(root, plan, el, None, over)
+        self.stack_out = stack;
+        let r = self.map_root(root, plan, el, None, over);
+        self.stack_out = None;
+        r
     }
 
     /// A fusible list of a length the program states (`⍳ 9 ¨ f`): its

@@ -363,6 +363,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         cur_fn: None,
         cur_mod: 0,
         cur_fid: None,
+        stack_out: None,
+        ir_inlined: Vec::new(),
+        hint_saved: Vec::new(),
         cur_spec: None,
         cur_ret: Ty::Unit,
         ret_what: String::new(),
@@ -873,6 +876,14 @@ struct Cg<'ctx, 'p> {
     cur_mod: ModId,
     /// the function being compiled (its parameters count in purity questions)
     cur_fid: Option<usize>,
+    /// The stack block (and the elements it holds) the IR's next map writes
+    /// its list into when it fits (escape.rs; fuse.rs stack_vec).
+    stack_out: Option<(PointerValue<'ctx>, u64)>,
+    /// The bodies inlined in the IR function being compiled (its
+    /// `Function::inlined`): a map's elements in one compiled with its types.
+    ir_inlined: Vec<(usize, Rc<Spec>)>,
+    /// What lowering's `enter` replaced (the function, its module and types).
+    hint_saved: Vec<(Option<Rc<Spec>>, ModId, Option<usize>)>,
     cur_spec: Option<Rc<Spec>>,
     cur_ret: Ty,
     ret_what: String,
@@ -3331,6 +3342,42 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// A stack slot of an arbitrary LLVM type, in the entry block.
+    /// Whether code for this target may keep lists on the stack past a
+    /// page: Windows probes big frames itself (`__chkstk`); x86-64,
+    /// AArch64 and RISC-V elsewhere are told to (`probe-stack`). Others
+    /// keep a page at most.
+    fn stack_probed(&self) -> bool {
+        let t = self.module.get_triple().as_str().to_string_lossy().to_string();
+        t.contains("windows") || ["x86_64", "aarch64", "arm64", "riscv64"].iter().any(|a| t.starts_with(a))
+    }
+
+    /// The bytes of lists a function may keep on its stack (escape.rs).
+    pub(crate) fn stack_budget_bytes(&self) -> u64 {
+        let t = self.module.get_triple().as_str().to_string_lossy().to_string();
+        if t.starts_with("bpf") || t.starts_with("nvptx") || t.starts_with("amdgcn") || t.starts_with("spirv") {
+            0
+        } else if self.stack_probed() {
+            64 << 10
+        } else {
+            4 << 10
+        }
+    }
+
+    /// A stack block for a list of up to `cap` numbers (header and
+    /// elements, laid out as a list on the heap), in the function's entry
+    /// block; a function whose frame passes a page this way probes its
+    /// stack as it grows (Windows does on its own).
+    pub(crate) fn stack_block(&self, cap: u64) -> R<PointerValue<'ctx>> {
+        let words = (mimic_ir::escape::HEADER / 8 + cap) as u32;
+        let at = self.ctx.i64_type().array_type(words);
+        let buf = self.entry_alloca_ty(at.into(), "stack_list")?;
+        let t = self.module.get_triple().as_str().to_string_lossy().to_string();
+        if words as u64 * 8 > 4096 && !t.contains("windows") && let Some(f) = self.cur_fn {
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_string_attribute("probe-stack", "inline-asm"));
+        }
+        Ok(buf)
+    }
+
     fn entry_alloca_ty(&self, t: BasicTypeEnum<'ctx>, name: &str) -> R<PointerValue<'ctx>> {
         let f = self.cur_fn.unwrap();
         let entry = f.get_first_basic_block().unwrap();

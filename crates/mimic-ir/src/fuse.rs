@@ -161,7 +161,7 @@ mod tests {
     }
 
     fn func(insts: Vec<Inst>, result: u32) -> Function {
-        Function { name: "t".into(), params: vec![("n".into(), Ty::I64)], ret: Ty::I64, body: Region { insts, result: Some(Val(result)) }, values: 10, inlined: Vec::new() }
+        Function { name: "t".into(), params: vec![("n".into(), Ty::I64)], ret: Ty::I64, body: Region { insts, result: Some(Val(result)) }, values: 10, inlined: Vec::new(), stack: Vec::new() }
     }
 
     #[test]
