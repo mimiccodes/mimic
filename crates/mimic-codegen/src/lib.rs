@@ -394,6 +394,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         ir_index: None,
         ir_ranges: std::collections::HashMap::new(),
         ir_ranges0: std::collections::HashMap::new(),
+        ir_loops: Default::default(),
         ir_tuples: std::collections::HashMap::new(),
         below: Vec::new(),
         ge: Vec::new(),
@@ -939,6 +940,8 @@ struct Cg<'ctx, 'p> {
     ir_ranges: std::collections::HashMap<u32, range::Range>,
     /// the same without what calls give parameters (for bounds checks)
     ir_ranges0: std::collections::HashMap<u32, range::Range>,
+    /// what is known of the IR loops being compiled (ir.rs)
+    ir_loops: ir::LoopFacts<'ctx>,
     /// the ranges of a tuple's parts made in registers, by value
     ir_tuples: std::collections::HashMap<u32, Vec<Option<range::Range>>>,
     /// Facts on variables, by slot (see range.rs): (c, xs), `c` below
@@ -8024,11 +8027,29 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(())
     }
 
-    fn index_fast(&mut self, arr: V<'ctx>, i: IntValue<'ctx>, bound: range::Bound<'ctx>, el: El, ty: Ty) -> R<V<'ctx>> {
+    fn index_fast(&mut self, arr: V<'ctx>, i: IntValue<'ctx>, mut bound: range::Bound<'ctx>, el: El, ty: Ty) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
         let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
         let p = self.basic(arr).into_pointer_value();
+        // a value's elements always follow its header (alloc in mimic_rt.c)
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+        // checked before the loop: that check's result tested, the header
+        // read (and the exact check made) only when it failed
+        let mut pre_ok = None;
+        if let range::Bound::Pre(ok) = bound {
+            let f = self.cur_fn.ok_or("internal compiler error: index outside a function")?;
+            let (skip, exact) = (self.ctx.append_basic_block(f, "idx_pre"), self.ctx.append_basic_block(f, "idx_exact"));
+            let expect = self.module.get_function("llvm.expect.i1").unwrap_or_else(|| {
+                let bt = self.ctx.bool_type();
+                self.module.add_function("llvm.expect.i1", bt.fn_type(&[bt.into(), bt.into()], false), None)
+            });
+            let ok = self.b.build_call(expect, &[ok.into(), self.ctx.bool_type().const_int(1, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value();
+            self.b.build_conditional_branch(ok, skip, exact).s()?;
+            self.b.position_at_end(exact);
+            pre_ok = Some(skip);
+            bound = range::Bound::Unknown;
+        }
         // (the header's loads are plain: a list's length changes when it
         // grows in place, and a list's memory is used again once it is
         // freed; marked invariant, a length read was moved past the release
@@ -8050,8 +8071,6 @@ impl<'ctx> Cg<'ctx, '_> {
                 (kind.into_int_value(), field(self, 3, i64t.into())?.into_int_value())
             }
         };
-        // a value's elements always follow its header (alloc in mimic_rt.c)
-        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
         let want = self.kind_want(el);
         let b = &self.b;
         let ok_k = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
@@ -8134,7 +8153,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 };
                 self.b.build_conditional_branch(go, fast, bad).s()?;
             }
-            range::Bound::Unknown => {
+            range::Bound::Unknown | range::Bound::Pre(_) => {
                 let go = likely(self, go)?;
                 self.b.build_conditional_branch(go, fast, bad).s()?;
             }
@@ -8144,6 +8163,10 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(bad);
         self.call_rt("mim_index_fail", &[p.into(), i.into()])?;
         self.b.build_unreachable().s()?;
+        if let Some(skip) = pre_ok {
+            self.b.position_at_end(skip);
+            self.b.build_unconditional_branch(fast).s()?;
+        }
         // fast: the element itself
         self.b.position_at_end(fast);
         let fv: V<'ctx> = match el {

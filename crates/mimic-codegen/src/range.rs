@@ -36,6 +36,10 @@ pub(crate) enum Bound<'ctx> {
     /// the list's kind checked, and not that when it was checked before
     /// the kernel
     Proven { kinded: bool },
+    /// checked by its largest value before the loop it is read in (the
+    /// list made before the loop): that check's result, so a step tests
+    /// a register, and the exact check only when it failed
+    Pre(IntValue<'ctx>),
 }
 
 /// How deep calls are followed (`at` calling `clamp` calling nothing).
