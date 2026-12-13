@@ -3018,7 +3018,10 @@ impl Lower<'_> {
                 }
                 // a tuple on the heap: kept as its parts if it can be
                 if it == ty && matches!(ty, Ty::Rec(mimic_check::types::Ty::Tup(_))) && crate::parts_states() {
-                    let marks = (r.insts.len(), self.env.len(), self.inlined.len(), self.miss.clone(), self.bail);
+                    // (everything the attempt may have added taken back: the
+                    // code generator's hints are questions, their `enter`s
+                    // paired inside `inline_call`)
+                    let marks = (r.insts.len(), self.env.len(), self.inlined.len(), self.miss.clone(), self.bail, self.lazies.len(), self.virt.len(), self.in_step);
                     if let Some(v) = self.parts_loop(r, e, args, evolve, ty) {
                         return Some(v);
                     }
@@ -3026,6 +3029,9 @@ impl Lower<'_> {
                     self.env.truncate(marks.1);
                     self.inlined.truncate(marks.2);
                     (self.miss, self.bail) = (marks.3, marks.4);
+                    self.lazies.truncate(marks.5);
+                    self.virt.truncate(marks.6);
+                    self.in_step = marks.7;
                 }
                 let init = if grows {
                     self.embed_as(r, &args[0], ty)?
