@@ -321,6 +321,18 @@ fn shape_len(declared: Ty, given: Option<Ty>) -> u8 {
     }
 }
 
+/// `t` with no list lengths in it: `[i64 × 3]` is `[i64]`, in tuples, rows
+/// and type arguments too (a record's shape is dropped).
+pub fn no_lens(t: Ty) -> Ty {
+    match t {
+        Ty::Arr(El::Rows(r), _) => Ty::Arr(El::Rows(rows_id(no_lens(rows_of(r)))), 0),
+        Ty::Arr(el, _) => Ty::Arr(el, 0),
+        Ty::Tup(id) => Ty::Tup(tuple_id(&tuple_elems(id).into_iter().map(no_lens).collect::<Vec<_>>())),
+        Ty::Obj(id) if id & INST != 0 => obj(obj_tid(id), &obj_args(id).into_iter().map(no_lens).collect::<Vec<_>>()),
+        _ => t,
+    }
+}
+
 /// The length an elementwise operation on `a` and `b` gives, when known.
 fn same_len(a: Ty, b: Ty) -> u32 {
     match (a, b) {
@@ -1940,6 +1952,13 @@ impl Walk<'_, '_> {
                     {
                         self.err(Diag::new(&C::TYPE_MISMATCH, format!("field `{n}` of `{}`: {m}", td.name), *sp));
                     }
+                }
+                // a type argument taken from a value is the general type (no
+                // list lengths): `{ b with xs: … }` may give a field of type
+                // `T` a list of another length. The lengths of this value's
+                // list fields are its shape (below), which `with` updates
+                for (_, t) in env.iter_mut() {
+                    *t = no_lens(*t);
                 }
                 let targs: Vec<Ty> =
                     td.decl.params.iter().map(|n| env.iter().find(|(m, _)| m == n).map(|(_, t)| *t).unwrap_or(Ty::Never)).collect();

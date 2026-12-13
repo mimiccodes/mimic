@@ -1,0 +1,52 @@
+module main
+
+// a record's list field given a list of one length when made and of another
+// by `with` (or an assignment): the field is a general list, so both build
+// and run as with a field declared `[i64]` (a generic field of type `T`
+// took the first length as part of its type: E0905, a stop, or the old list)
+type Box[T] = { xs: T, n: i64 }
+type Plain = { xs: [i64] }
+type Pt = { xs: [f64], k: i64 }
+type Named[T] = { xs: T, name: str }
+
+fn grow(b: Box[[i64]]) -> Box[[i64]] { { b with xs: ⍳ 15 ¨ (i => i * 2) } }
+fn shrink(p: Pt) -> Pt { { p with xs: [1.0, 2.0], k: p.k + 1 } }
+
+fn main() {
+    let b = Box { xs: ⍳ 3, n: 1 }
+    let c = { b with xs: ⍳ 15 }
+    print(b.xs)
+    print(c.xs)
+    print(grow(b).xs ▷ +/)
+    let p = Plain { xs: ⍳ 3 }
+    let q = { p with xs: ⍳ 15 }
+    print(p.xs)
+    print(q.xs)
+    let mut m = Box { xs: [1.5, 2.5], n: 2 }
+    m.xs = ⍳ 20 ¨ (i => i * 0.5)
+    print(m.xs ▷ +/)
+    let t = Box { xs: (⍳ 3, 1), n: 0 }
+    print({ t with xs: (⍳ 15, 2) }.xs)
+    let w = Pt { xs: ⍳ 15 ¨ (i => i * 1.0), k: 0 }
+    print(shrink(w).xs)
+    print(w.xs ▷ +/)
+    let r = Pt { xs: [1.0], k: 0 } ▷ settle(s => { s with xs: ⍳ (s.k + 2) ¨ (i => i * 1.0), k: s.k + 1 }, s => s.k == 20)
+    print(r.xs ▷ +/)
+    let nm = Named { xs: ⍳ 3, name: "a" }
+    print({ nm with xs: ⍳ 17 }.xs ▷ +/)
+    // a base on the heap (a list of unknown length, or longer than 16)
+    // given a short list: the kept fields read one by one
+    let k = parse_int("4") else { 0 }
+    let l = Box { xs: ⍳ k, n: 5 }
+    let s = { l with xs: [7, 8] }
+    print(s.xs)
+    print(s.n)
+    let l2 = Box { xs: ⍳ 40, n: 6 }
+    let s2 = { l2 with xs: [7] }
+    print(s2.xs)
+    print(s2.n)
+    let w2 = Pt { xs: ⍳ k ¨ (i => i * 1.5), k: 9 }
+    let v2 = { w2 with xs: [0.5, 0.25] }
+    print(v2.xs)
+    print(v2.k)
+}

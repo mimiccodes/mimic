@@ -66,6 +66,22 @@ jobs:
           ln -sfn ~/.mimic/deps/llvm-$LLVM_VERSION .llvm
           .llvm/bin/llvm-config --version
 
+      # the source tarballs tools/deps.sh downloads (musl from musl.libc.org, the
+      # wasi sysroot), kept between runs: a site that cannot be reached failed
+      # whole CI runs (Windows runners, 2026-12-13); deps.sh checks each one's
+      # sha256 either way
+      - name: Dependency downloads (cached)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.mimic/deps/musl-*.tar.gz
+            ~/.mimic/deps/wasi-sysroot-*.tar.gz
+          key: deps-downloads-${{ hashFiles('tools/deps.sh') }}
+          restore-keys: deps-downloads-
+          # the tarballs are the same on every system: Windows runners, which
+          # could not reach musl.libc.org, read what Linux and macOS saved
+          enableCrossOsArchive: true
+
       - name: Other dependencies (tools/deps.sh)
         run: LLVM_PREFIX=$HOME/.mimic/deps/llvm-$LLVM_VERSION tools/deps.sh
 
@@ -303,6 +319,22 @@ jobs:
           "$deps/llvm-$LLVM_VERSION/bin/llvm-config" --version
           echo "LLVM_SYS_231_PREFIX=$(cygpath -w "$deps/llvm-$LLVM_VERSION")" >> $GITHUB_ENV
           echo "MIMIC_DEPS=$(cygpath -w "$deps")" >> $GITHUB_ENV
+
+      # the source tarballs tools/deps.sh downloads (musl from musl.libc.org, the
+      # wasi sysroot), kept between runs: a site that cannot be reached failed
+      # whole CI runs (Windows runners, 2026-12-13); deps.sh checks each one's
+      # sha256 either way
+      - name: Dependency downloads (cached)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.mimic/deps/musl-*.tar.gz
+            ~/.mimic/deps/wasi-sysroot-*.tar.gz
+          key: deps-downloads-${{ hashFiles('tools/deps.sh') }}
+          restore-keys: deps-downloads-
+          # the tarballs are the same on every system: Windows runners, which
+          # could not reach musl.libc.org, read what Linux and macOS saved
+          enableCrossOsArchive: true
 
       - name: Other dependencies (tools/deps.sh)
         run: LLVM_PREFIX="$HOME/.mimic/deps/llvm-$LLVM_VERSION" MIMIC_DEPS="$HOME/.mimic/deps" tools/deps.sh

@@ -1,0 +1,68 @@
+module main
+
+// functions taking maps, changing their own copy and giving it back, and
+// loops whose state is a map: the map held once moves on and changes in
+// place; one still held elsewhere keeps its contents
+
+fn bump(m: [i64: i64], k: i64) -> [i64: i64] {
+    let mut r = m
+    r[k] = (if has(r, k) { r[k] } else { 0 }) + 1
+    r
+}
+
+fn total(m: [i64: i64], n: i64) -> i64 {
+    let mut s = 0
+    for k in 0 ‥ n {
+        if has(m, k) {
+            s += m[k]
+        }
+    }
+    s
+}
+
+fn scaled(m: [str: f64], by: f64) -> [str: f64] {
+    let mut r: [str: f64] = [:]
+    for k in keys(m) {
+        r[k] = m[k] × by
+    }
+    r
+}
+
+fn count(ws: [str]) -> [str: i64] {
+    let mut c: [str: i64] = [:]
+    for w in ws {
+        c[w] = (if has(c, w) { c[w] } else { 0 }) + 1
+    }
+    c
+}
+
+fn flip(m: [i64: bool]) -> [i64: bool] {
+    let mut r = m
+    for k in keys(m) {
+        r[k] = not m[k]
+    }
+    r
+}
+
+fn main() {
+    let mut m: [i64: i64] = [:]
+    for i in 0 ‥ 20000 {
+        m = bump(m, i × 31 % 503)
+    }
+    print("{≢ m} {total(m, 600)} {m[0]} {m[502]}")
+    let before = m
+    let after = bump(m, 9999)
+    print("{≢ before} {≢ after} {has(before, 9999)} {after[9999]}")
+    let prices: [str: f64] = ["tea": 2.5, "cake": 4.0]
+    let dear = scaled(prices, 1.5)
+    print("{prices} {dear}")
+    let c = count(split("a b a c b a", " "))
+    print(c)
+    let f: [i64: bool] = [1: true, 2: false]
+    print("{flip(f)} {f}")
+    let mut g: [f64: i64] = [:]
+    for i in 0 ‥ 10 {
+        g[0.5 × (i % 4)] = i
+    }
+    print(g)
+}
