@@ -239,7 +239,11 @@ jobs:
           set -euo pipefail
           read -r type az launched lifecycle state < <(aws ec2 describe-instances --instance-ids "$INSTANCE" \
             --query 'Reservations[0].Instances[0].[InstanceType,Placement.AvailabilityZone,LaunchTime,InstanceLifecycle,State.Name]' --output text)
-          minutes=$(( ($(date -u +%s) - $(date -u -d "$launched" +%s)) / 60 ))
+          # AWS bills by the second with a minute at least: whole minutes,
+          # rounded up (a machine of 54 seconds is 1 minute, not 0)
+          seconds=$(( $(date -u +%s) - $(date -u -d "$launched" +%s) ))
+          [ "$seconds" -ge 60 ] || seconds=60
+          minutes=$(( (seconds + 59) / 60 ))
           if [ "$lifecycle" = spot ]; then
             price=$(aws ec2 describe-spot-price-history --instance-types "$type" --availability-zone "$az" \
               --product-descriptions Linux/UNIX --max-items 1 --query 'SpotPriceHistory[0].SpotPrice' --output text | head -1)
@@ -249,7 +253,7 @@ jobs:
             # pricing pages are the authority; the bill is exact)
             case "$type" in
               c7a.large) price=0.10264 ;; c7a.xlarge) price=0.20528 ;; c7a.2xlarge) price=0.41056 ;; c7a.4xlarge) price=0.82112 ;; c7a.8xlarge) price=1.64224 ;;
-              c8a.metal-24xl) price=5.17296 ;;
+              c8a.xlarge) price=0.21554 ;; c8a.metal-24xl) price=5.17296 ;;
               c8g.large) price=0.07976 ;; c8g.xlarge) price=0.15952 ;; c8g.2xlarge) price=0.31904 ;; c8g.4xlarge) price=0.63808 ;; c8g.8xlarge) price=1.27616 ;;
               *) price="" ;;
             esac
@@ -258,7 +262,7 @@ jobs:
           # the disk (gp3, about \$0.08 a GB-month) and the public address (\$0.005/h) on top
           # (a price that is not a number counts as unknown, never fails the step)
           case "$price" in ''|*[!0-9.]*) price="" ;; esac
-          cost=$(python3 -c "m=$minutes; p=float('${price:-0}' or 0); print(f'{m/60*(p+0.005+0.0066):.3f}')")
+          cost=$(python3 -c "s=$seconds; p=float('${price:-0}' or 0); print(f'{s/3600*(p+0.005+0.0066):.3f}')")
           line="- AWS machine \`$INSTANCE\` ($type, $kind): ran about $minutes min, now $state; estimated cost \$$cost (the billed amount shows in AWS billing about a day later)"
           echo "$line"
           echo "$line" >> "$GITHUB_STEP_SUMMARY"

@@ -127,7 +127,16 @@ GROUPS = [
 
 
 def sh(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    except OSError as e:  # the tool itself is missing
+        return subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]}: {e}")
+
+
+def failed(name, output):
+    # loud: an error annotation on the run, and the compiler's words
+    print(f"::error::{name}: build failed", flush=True)
+    print(output, flush=True)
 
 
 def zen5():
@@ -159,7 +168,8 @@ def perf_stat(exe, events, pin, reps, log):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mimic", required=True, help="the mimic executable (builds Mimic and, with `mimic cc`, C)")
+    ap.add_argument("--mimic", required=True, help="the mimic executable (builds Mimic's fenwick, natively)")
+    ap.add_argument("--cc", default=os.environ.get("CC", "cc"), help="the C compiler (default: $CC or cc, the system's)")
     ap.add_argument("--out", default="profile")
     ap.add_argument("--cpu", default="2", help="the core every run is pinned to")
     ap.add_argument("--reps", type=int, default=3, help="perf stat runs per group (averaged)")
@@ -178,21 +188,25 @@ def main():
         c = src / f"{n}.c"
         c.write_text(HEAD % dict(name=n, desc=desc, body="            " + body, trees=trees))
         exe = bins / n
-        r = sh([a.mimic, "cc", "-O3", "-march=native", *flags, str(c), "-o", str(exe)])
+        r = sh([a.cc, "-O3", "-march=native", *flags, str(c), "-o", str(exe)])
         if r.returncode:
-            print(f"{n}: C build failed\n{r.stderr}", file=sys.stderr)
+            failed(n, r.stdout + r.stderr)
             continue
         progs[n] = (exe, desc)
     exe = bins / "fenwick-c"
-    r = sh([a.mimic, "cc", "-O3", "-march=native", str(ROOT / "bench/fenwick/main.c"), "-o", str(exe)])
+    r = sh([a.cc, "-O3", "-march=native", str(ROOT / "bench/fenwick/main.c"), "-o", str(exe)])
     if r.returncode == 0:
         progs["fenwick-c"] = (exe, "bench/fenwick in C (updates and prefix sums)")
+    else:
+        failed("fenwick-c", r.stdout + r.stderr)
     r = sh([a.mimic, "build", str(ROOT / "bench/fenwick/main.mim"), "--emit-json"])
     if r.returncode == 0:
         progs["fenwick-mimic"] = (Path(json.loads(r.stdout)["artifacts"][0]["path"]),
                                   "bench/fenwick in Mimic (updates and prefix sums)")
     else:
-        print(f"fenwick-mimic: build failed\n{r.stdout}{r.stderr}", file=sys.stderr)
+        failed("fenwick-mimic", r.stdout + r.stderr)
+    if not progs:
+        sys.exit("::error::no program built: nothing to measure")
 
     # the instructions of each update loop, for reading next to the counts
     with open(out / "disasm.txt", "w") as f:
@@ -266,6 +280,8 @@ def main():
     table = "\n".join(lines) + "\n"
     (out / "summary.md").write_text(table)
     print(table)
+    if not any(c.get("cycles") for c in counts.values()):
+        sys.exit("::error::perf counted nothing (see perf-stat.txt)")
 
     # where the cycles go in the update loops: the tight one, the one that
     # gains from extra work, and Mimic's
