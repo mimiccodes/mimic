@@ -1310,6 +1310,9 @@ impl<'ctx> Cg<'ctx, '_> {
     /// element `i` of (of the result's kind), made in this region and owned
     /// here, that nothing after the map reads (only its drop, if any: `main`
     /// keeps no drops). Whether it is held once is checked when running.
+    /// Also a map the old path's engine computes from its syntax
+    /// ([`ast_over`]): `xs ¨ (x => …)` not reading `xs` otherwise, or
+    /// `⍳ (≢ xs) ¨ (i => …)` reading `xs` only at `xs[i]`.
     fn map_over(&self, r: &Region, at: &mimic_ir::Inst, t: &mimic_ir::Tree, el: El, vals: &[Option<V<'ctx>>]) -> Option<PointerValue<'ctx>> {
         fn leaves(t: &mimic_ir::Tree, el: El, out: &mut Vec<mimic_ir::Val>) -> bool {
             use mimic_ir::Tree as T;
@@ -1330,7 +1333,20 @@ impl<'ctx> Cg<'ctx, '_> {
             return None;
         }
         let mut cands = Vec::new();
-        if !leaves(t, el, &mut cands) {
+        if let mimic_ir::Tree::Ast { expr, uses, lazies, .. } = t {
+            // SAFETY: the syntax tree outlives the compile
+            let e: &mimic_syntax::ast::Expr = unsafe { &**expr };
+            let name = ast_over(e)?;
+            // (a lazy let may read the list under its own name)
+            if !lazies.is_empty() {
+                return None;
+            }
+            // (decided on the IR value, not the name: `let b = a`, or one
+            // list handed to a helper as two parameters, is one value under
+            // two names, held once; read under the other name, it would be
+            // read after it was written over)
+            cands.extend(uses.iter().filter(|(n, v, ty)| *n == name && matches!(ty, mimic_ir::Ty::List(Ty::Arr(e2, _)) if *e2 == el) && uses.iter().all(|(m, w, _)| m == n || w != v)).map(|u| u.1));
+        } else if !leaves(t, el, &mut cands) {
             return None;
         }
         let pos = r.insts.iter().position(|x| std::ptr::eq(x, at))?;
@@ -3427,4 +3443,59 @@ fn cycles(p: &mimic_check::Program) -> Vec<bool> {
         }
     }
     (0..n).map(|v| size[comp[v]] > 1 || adj[v].contains(&v)).collect()
+}
+
+/// The list a map computed from its syntax may be written over, element by
+/// element (each element read before its own is written, and no other):
+/// `xs ¨ (x => …)` whose function does not name `xs`, or `⍳ (≢ xs) ¨ (i =>
+/// …)` naming it only as `xs[i]`; neither name bound again inside.
+fn ast_over(e: &mimic_syntax::ast::Expr) -> Option<&str> {
+    use mimic_syntax::ast::ExprKind as K;
+    use mimic_syntax::glyphs::Prim;
+    let K::Prim { prim: Prim::Each, args } = &e.kind else { return None };
+    let [src, f] = args.as_slice() else { return None };
+    let K::Lambda { params, body } = &f.kind else { return None };
+    let [p] = params.as_slice() else { return None };
+    fn path1(x: &mimic_syntax::ast::Expr) -> Option<&str> {
+        match &x.kind {
+            mimic_syntax::ast::ExprKind::Path(v) if v.len() == 1 => Some(v[0].as_str()),
+            _ => None,
+        }
+    }
+    let (xs, by_index) = match &src.kind {
+        K::Path(_) => (path1(src)?, false),
+        K::Prim { prim: Prim::Iota, args } => match args.as_slice() {
+            [n] => match &n.kind {
+                K::Prim { prim: Prim::Len, args } if args.len() == 1 => (path1(&args[0])?, true),
+                _ => return None,
+            },
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if xs == p {
+        return None;
+    }
+    // (names bound inside: a name of either shadowed somewhere is not
+    // followed, so not written over)
+    let mut bound = Vec::new();
+    let mut ok = true;
+    body.walk(&mut |x| match &x.kind {
+        K::Lambda { params, .. } => bound.extend(params.iter().cloned()),
+        K::Arms { .. } | K::Match { .. } => ok = false,
+        K::Block(b) | K::Unsafe(b) => b.bound_names(&mut bound),
+        K::If { then, .. } => then.bound_names(&mut bound),
+        _ => {}
+    });
+    if !ok || bound.iter().any(|n| n == xs || n == p) {
+        return None;
+    }
+    // every mention of `xs`: none, or (by index) `xs[i]` alone
+    let (mut named, mut at_i) = (0usize, 0usize);
+    body.walk(&mut |x| match &x.kind {
+        K::Path(v) if v.len() == 1 && v[0] == xs => named += 1,
+        K::Index { base, index } if path1(base) == Some(xs) && path1(index) == Some(p.as_str()) => at_i += 1,
+        _ => {}
+    });
+    (named == if by_index { at_i } else { 0 }).then_some(xs)
 }
