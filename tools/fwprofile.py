@@ -112,18 +112,23 @@ ZEN5 = {
     "ls_mab_alloc.load_store_allocations": "event=0x41,umask=0x07",
     "ls_misal_loads.ma64": "event=0x47,umask=0x01",
 }
-GENERIC = [["cycles", "instructions", "branch-misses"]]
-GROUPS = [
-    ["cycles", "instructions", "branch-misses", "ls_stlf", "ls_bad_status2.stli_other", "bp_redirects.resync"],
-    ["cycles", "de_no_dispatch_per_slot.backend_stalls", "de_no_dispatch_per_slot.no_ops_from_frontend",
-     "de_src_op_disp.all", "ex_ret_ops", "de_dispatch_stall_cycle_dynamic_tokens_part2.ex_flush_recovery"],
-    ["cycles", "de_dispatch_stall_cycle_dynamic_tokens_part1.load_queue_rsrc_stall",
-     "de_dispatch_stall_cycle_dynamic_tokens_part1.store_queue_rsrc_stall",
-     "de_dispatch_stall_cycle_dynamic_tokens_part2.retq", "ex_no_retire.load_not_complete", "ex_no_retire.not_complete"],
-    ["ls_dispatch.ld_dispatch", "ls_dispatch.store_dispatch", "ls_dispatch.ld_st_dispatch",
-     "ls_dmnd_fills_from_sys.all", "ls_l1_d_tlb_miss.all", "ls_l1_d_tlb_miss.all_l2_miss"],
-    ["ls_mab_alloc.load_store_allocations", "ls_misal_loads.ma64"],
+GENERIC = ["cycles", "instructions", "branch-misses"]
+# in the order they matter most (the first ones fill the first groups)
+WANTED = GENERIC + [
+    "ls_stlf", "ls_bad_status2.stli_other", "bp_redirects.resync",
+    "de_dispatch_stall_cycle_dynamic_tokens_part1.load_queue_rsrc_stall",
+    "de_dispatch_stall_cycle_dynamic_tokens_part1.store_queue_rsrc_stall",
+    "de_dispatch_stall_cycle_dynamic_tokens_part2.ex_flush_recovery",
+    "de_dispatch_stall_cycle_dynamic_tokens_part2.retq",
+    "de_no_dispatch_per_slot.backend_stalls", "de_no_dispatch_per_slot.no_ops_from_frontend",
+    "de_src_op_disp.all", "ex_ret_ops", "ex_no_retire.load_not_complete", "ex_no_retire.not_complete",
+    "ls_dispatch.ld_dispatch", "ls_dispatch.store_dispatch", "ls_dispatch.ld_st_dispatch",
+    "ls_dmnd_fills_from_sys.all", "ls_l1_d_tlb_miss.all", "ls_l1_d_tlb_miss.all_l2_miss",
+    "ls_mab_alloc.load_store_allocations", "ls_misal_loads.ma64",
 ]
+# a group: cycles and instructions and two more, four counters in all (a
+# virtual machine may give fewer than the six Zen 5 has)
+PER_GROUP = 2
 
 
 def sh(cmd, **kw):
@@ -149,21 +154,42 @@ def spec(name):
     return f"cpu/{ZEN5[name]},name={name}/" if name in ZEN5 else name
 
 
-def perf_stat(exe, events, pin, reps, log):
-    cmd = ["perf", "stat", "-x", ",", "-r", str(reps), "-e", "{" + ",".join(spec(e) for e in events) + "}",
-           "--", *pin, str(exe)]
-    r = sh(cmd)
-    log.write(f"$ {' '.join(cmd)}\n{r.stderr}\n")
+def parse(stderr, log):
+    """perf stat -x , output: event -> count (missing when not counted)"""
     counts = {}
-    for line in r.stderr.splitlines():
+    for line in stderr.splitlines():
         f = line.split(",")
         if len(f) < 3:
             continue
         try:
             counts[f[2]] = float(f[0])
         except ValueError:
-            log.write(f"(no count: {line})\n")
+            if log:
+                log.write(f"(no count: {line})\n")
     return counts
+
+
+def usable(events):
+    """the events perf counts here, each tried alone; and the others, with why"""
+    ok, dropped = [], {}
+    for e in events:
+        r = sh(["perf", "stat", "-x", ",", "-e", spec(e), "--", "true"])
+        if e in parse(r.stderr, None):
+            ok.append(e)
+        else:
+            line = next((ln for ln in r.stderr.splitlines() if "<not" in ln), r.stderr.strip()[-200:])
+            m = re.search(r"<not [a-z]+>", line)
+            dropped[e] = m.group(0) if m else (line or "no output")
+    return ok, dropped
+
+
+def perf_stat(exe, events, pin, reps, log, grouped=True):
+    ev = ",".join(spec(e) for e in events)
+    cmd = ["perf", "stat", "-x", ",", "-r", str(reps), "-e", "{" + ev + "}" if grouped else ev,
+           "--", *pin, str(exe)]
+    r = sh(cmd)
+    log.write(f"$ {' '.join(cmd)}\n{r.stderr}\n")
+    return parse(r.stderr, log)
 
 
 def main():
@@ -227,13 +253,26 @@ def main():
             outputs[n] = r.stdout.strip()
 
     # count
-    groups = GROUPS if zen5() else GENERIC
+    ok, dropped = usable(WANTED if zen5() else GENERIC)
+    base = [e for e in ("cycles", "instructions") if e in ok]
+    rest = [e for e in ok if e not in base]
+    groups = [base + rest[i:i + PER_GROUP] for i in range(0, len(rest), PER_GROUP)] or [base]
+    events_note = (f"Counted: {', '.join(ok) or 'none'}.\n\n"
+                   f"Dropped (perf, alone): {', '.join(f'{e} {w}' for e, w in dropped.items()) or 'none'}.\n")
+    print(events_note)
     counts = {n: {} for n in progs}
     with open(out / "perf-stat.txt", "w") as log:
+        log.write(events_note + "\n")
         for n, (exe, _) in progs.items():
             log.write(f"#### {n}\n")
             for g in groups:
-                for ev, v in perf_stat(exe, g, pin, a.reps, log).items():
+                got = perf_stat(exe, g, pin, a.reps, log)
+                if any(e not in got for e in g):
+                    # a group is all or nothing: the same events, not grouped
+                    # (perf shares the counters out in time and scales)
+                    log.write("(not all counted as a group: again, ungrouped)\n")
+                    got = perf_stat(exe, g, pin, a.reps, log, grouped=False)
+                for ev, v in got.items():
                     counts[n].setdefault(ev, v)
     (out / "counts.json").write_text(json.dumps({"zen5": zen5(), "ms": {n: best[n] * 1000 for n in progs},
                                                  "outputs": outputs, "counts": counts}, indent=1))
@@ -277,7 +316,7 @@ def main():
         lines.append(f"- **{n}**: {progs[n][1]}; prints `{outputs.get(n, '')}`")
     if not zen5():
         lines.append("\nNot a Zen 5 CPU: only cycles, instructions and branch misses were counted.")
-    table = "\n".join(lines) + "\n"
+    table = "\n".join(lines) + "\n\n" + events_note
     (out / "summary.md").write_text(table)
     print(table)
     if not any(c.get("cycles") for c in counts.values()):
