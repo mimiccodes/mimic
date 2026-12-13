@@ -8,7 +8,7 @@
 //! `MIMIC_IR=0` turns it off (the old path for everything), and
 //! `MIMIC_IR=print` also prints each function's IR.
 
-use crate::{Cg, OrStr, R, V};
+use crate::{Cg, OrStr, R, SPEC_LOADS, SPEC_OPS, V};
 use inkwell::values::{BasicValueEnum, IntValue, PointerValue};
 use mimic_check::types::{El, Ty};
 use mimic_ir::{Function, Op, Region};
@@ -645,7 +645,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let v = self.regs_fold(f, get(vals, *cond)?, then, els, vals)?;
                     self.as_ty(v, ty, "value")?
                 }
-                Op::If { cond, then, els } => self.ir_if(f, ty, i.dst, get(vals, *cond)?, then, els, vals)?,
+                Op::If { cond, then, els } => self.ir_if(f, ty, i.dst, (*cond, get(vals, *cond)?), then, els, vals)?,
                 // a function calling itself, inlined as a loop over the
                 // record its step keeps in registers: from those registers
                 // to new ones
@@ -2608,8 +2608,75 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(RegRec { shell: first.shell, tid: first.tid, fields })
     }
 
+    /// Both arms of an `if` giving a number cheap enough to make both and
+    /// pick one, as the old path's `spec_arms`: numbers, arithmetic that
+    /// cannot stop the program, and a few elements of lists of numbers made
+    /// before the `if`, one at least.
+    fn ir_spec_arms(&self, then: &Region, els: &Region) -> bool {
+        use mimic_syntax::ast::{BinOp::*, UnOp};
+        let (mut ops, mut loads) = (0u32, 0u32);
+        for r in [then, els] {
+            if r.result.is_none() {
+                return false;
+            }
+            for i in &r.insts {
+                if !matches!(i.ty, mimic_ir::Ty::I64 | mimic_ir::Ty::F64 | mimic_ir::Ty::Bool) {
+                    return false;
+                }
+                match &i.op {
+                    Op::Int(_) | Op::Float(_) | Op::Bool(_) => {}
+                    Op::Bin(Add | Sub | Mul | Eq | Ne | Lt | Le | Gt | Ge | Max | Min | BitAnd | BitOr | BitXor | Shl | Shr | UShr, _, _) => ops += 1,
+                    Op::Un(UnOp::Neg | UnOp::Not | UnOp::Abs | UnOp::BitNot, _) => ops += 1,
+                    Op::Index(v, _, el, _) if !matches!(el, El::Obj(_) | El::Str | El::Rows(_) | El::Tup(_)) && !self.reg_lists.contains_key(&v.0) && def_in(r, *v).is_none() => loads += 1,
+                    _ => return false,
+                }
+            }
+        }
+        loads > 0 && loads <= SPEC_LOADS && ops <= SPEC_OPS
+    }
+
+    /// `if` of cheap arms (ir_spec_arms): both made, one picked; an element
+    /// out of bounds in either goes to the `if` made the usual way (see the
+    /// old path's `spec_if`).
+    fn ir_spec_if(&mut self, f: &Function, ty: Ty, bit: IntValue<'ctx>, then: &Region, els: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+        let fun = self.cur_fn.ok_or("internal compiler error: `if` outside a function")?;
+        let slow = self.ctx.append_basic_block(fun, "spec_slow");
+        let merge = self.ctx.append_basic_block(fun, "spec_merge");
+        self.spec_slow = Some(slow);
+        let both = (|| -> R<(V<'ctx>, V<'ctx>)> {
+            let tv = self.ir_region(f, then, vals)?;
+            let tv = self.as_ty(tv, ty, "branch value")?;
+            let ev = self.ir_region(f, els, vals)?;
+            let ev = self.as_ty(ev, ty, "branch value")?;
+            Ok((tv, ev))
+        })();
+        self.spec_slow = None;
+        let (tv, ev) = both?;
+        let picked = self.b.build_select(bit, self.basic(tv), self.basic(ev), "spec").s()?;
+        let mut incoming = vec![(picked, self.b.get_insert_block().unwrap())];
+        self.b.build_unconditional_branch(merge).s()?;
+        // the usual way
+        self.b.position_at_end(slow);
+        let then_bb = self.ctx.append_basic_block(fun, "then");
+        let else_bb = self.ctx.append_basic_block(fun, "else");
+        self.b.build_conditional_branch(bit, then_bb, else_bb).s()?;
+        for (bb, region) in [(then_bb, then), (else_bb, els)] {
+            self.b.position_at_end(bb);
+            let v = self.ir_region(f, region, vals)?;
+            let v = self.as_ty(v, ty, "branch value")?;
+            incoming.push((self.basic(v), self.b.get_insert_block().unwrap()));
+            self.b.build_unconditional_branch(merge).s()?;
+        }
+        self.b.position_at_end(merge);
+        let phi = self.b.build_phi(self.repr(ty), "ifv").s()?;
+        for (v, bb) in &incoming {
+            phi.add_incoming(&[(v, *bb)]);
+        }
+        Ok(self.val_of(phi.as_basic_value(), ty, true))
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn ir_if(&mut self, f: &Function, ty: Ty, dst: mimic_ir::Val, cond: V<'ctx>, then: &Region, els: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+    fn ir_if(&mut self, f: &Function, ty: Ty, dst: mimic_ir::Val, (cond_v, cond): (mimic_ir::Val, V<'ctx>), then: &Region, els: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
         // `a and b` / `a or b` (one branch the truth value the left side
         // decides): as the old path makes it, a branch past the right side
         // and a phi, not two arms; LLVM then keeps the branch and sinks
@@ -2643,6 +2710,9 @@ impl<'ctx> Cg<'ctx, '_> {
             return Ok(V::B(phi.as_basic_value().into_int_value()));
         }
         let bit = self.truth(cond)?;
+        if matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool) && self.spec_slow.is_none() && reads_elem(&f.body, cond_v, 0) && self.ir_spec_arms(then, els) {
+            return self.ir_spec_if(f, ty, bit, then, els, vals);
+        }
         let fun = self.cur_fn.ok_or("internal compiler error: `if` outside a function")?;
         let then_bb = self.ctx.append_basic_block(fun, "then");
         let else_bb = self.ctx.append_basic_block(fun, "else");
@@ -3115,6 +3185,23 @@ impl<'ctx> Cg<'ctx, '_> {
 }
 
 /// The instruction defining `v` anywhere in `r` (its regions included).
+/// Whether value `v` of a condition is made from a list's element (read
+/// directly, or through arithmetic on one): data a branch on it may not
+/// guess (`x == b[j - 1]`), unlike indices, lengths and values the same at
+/// every step (`c >= w`), which it guesses right. Only then are both arms
+/// of an `if` made ahead of its choice (ir_spec_if).
+fn reads_elem(body: &Region, v: mimic_ir::Val, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match def_in(body, v).map(|i| &i.op) {
+        Some(Op::Index(..) | Op::GetAt(..)) => true,
+        Some(Op::Bin(_, a, b)) => reads_elem(body, *a, depth + 1) || reads_elem(body, *b, depth + 1),
+        Some(Op::Un(_, a)) => reads_elem(body, *a, depth + 1),
+        _ => false,
+    }
+}
+
 fn def_in(r: &Region, v: mimic_ir::Val) -> Option<&mimic_ir::Inst> {
     for i in &r.insts {
         if i.dst == v {

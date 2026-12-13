@@ -1,0 +1,32 @@
+module main
+
+// Lengths and kinds read in loops where the value changes between reads
+// (header_after_release: marked as never-changing memory, such a read was
+// once moved past a release). A lambda reads a captured record's lists,
+// behind an `if`, while between the loop's steps the same lists grow in
+// place or are released and made again; lengths read before and after a
+// list grows in place, and before a list is released, in loops. Each read
+// must see the value as it is then.
+
+type S = { k: i64, xs: [i64], ys: [i64] }
+
+fn step(s: S) -> S {
+    let tot = ⍳ (≢ s.xs) ¨ (j => if s.ys[j % ≢ s.ys] > 2 { s.xs[j] * 2 } else { s.xs[j] + s.ys[0] }) ▷ +/
+    let ys = if s.k % 3 == 0 { [s.k 1 2 3] } else { push(s.ys, s.k % 5) }
+    { s with k: s.k + 1 + tot % 7, xs: push(s.xs, tot % 10), ys: ys }
+}
+
+fn main() {
+    let s = S { k: 0, xs: [1 2 3], ys: [5] } ▷ evolve(20, step)
+    print("{s.k} {≢ s.xs} {+/ s.xs} {≢ s.ys} {+/ s.ys}")
+    let mut xs = [1 2 3]
+    let mut total = 0
+    for i in 0 ‥ 50 {
+        let a = ≢ xs
+        xs = push(xs, i)
+        total += a * (≢ xs) + xs[≢ xs - 1]
+    }
+    print(total)
+    let ns = ⍳ 40 ¨ (i => (≢ (push(⍳ (i % 6), 8) + 7)) * 100 + (+/ ⍳ (i % 9)) % 1000)
+    print(+/ ns)
+}
