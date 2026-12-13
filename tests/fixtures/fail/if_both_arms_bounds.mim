@@ -1,0 +1,10 @@
+// expect-panic: index 4 out of bounds for length 4
+module main
+
+// both arms of the `if` made ahead of the choice (an element read in each):
+// the arm taken reading past the end still stops the program, at the index
+// it reads
+fn main() {
+    let xs = [10, 20, 30, 40]
+    print(⍳ 6 ¨ (k => if k % 2 == 0 { xs[k] } else { xs[k - 1] + 1 }))
+}
