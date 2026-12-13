@@ -1662,8 +1662,7 @@ static mim_val *alloc(int dtype, int rank, int64_t len) {
 
 void mim_release(mim_val *v);
 
-static void map_dealloc_meta(mim_val *m);
-static void map_forget_words(mim_val *m);               /* (mimic_std.c) */
+static void map_dealloc_meta(mim_val *m); /* (a map's own release: mimic_std.c) */
 static mim_val *map_key_box(const mim_val *m, int64_t e); /* owned */
 static mim_val *map_val_box(const mim_val *m, int64_t e); /* owned */
 
@@ -1712,8 +1711,10 @@ static inline int drop_ref(mim_val *v) {
     return rc == 1 || (rc < MIM_IMMORTAL && __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0);
 }
 
-/* Give one value's block back (what it holds is released already). */
-static void free_block(heap_state *h, mim_val *v) {
+/* Give one value's block back (what it holds is released already). Never
+ * inlined (as it was not: a map's release in it made it look small enough
+ * to inline into the release walk, which lists and records then paid for) */
+static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
     int dt = v->dtype;
     if (dt == MIM_MAP) map_dealloc_meta(v);
     if (v->rank >= 2 && dt != MIM_MAP) free((void *)v->desc); /* the shape of a matrix */
@@ -1781,12 +1782,7 @@ static void release_all(mim_val **items, int64_t n) {
     while (top > 0) {
         mim_val *v = st[--top];
         mim_val **hs = (mim_val **)v->data;
-        uint64_t raw = 0;
-        if (v->dtype == MIM_OBJ) {
-            if (v->desc) raw = v->desc->raw;
-        } else if (__builtin_expect(v->dtype == MIM_MAP, 0)) {
-            map_forget_words(v); /* (its handles laid out as the walk reads them) */
-        }
+        uint64_t raw = v->dtype == MIM_OBJ && v->desc ? v->desc->raw : 0;
         for (int64_t i = 0; i < v->len; i++) {
             if (i < 64 && (raw >> i) & 1) continue; /* a number, not a handle */
             mim_val *c = hs[i];

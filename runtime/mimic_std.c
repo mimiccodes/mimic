@@ -1736,6 +1736,10 @@ static mim_val *map_alloc_k(int64_t cap, int64_t kinds) {
     while (ns < 2 * cap) ns *= 2;
     mim_val *m = alloc(MIM_MAP, 0, 2 * cap);
     memset(m->data, 0, sizeof(uint64_t) * (size_t)(2 * cap));
+    /* (a map's `len` stays 0 while it lives, its room is meta->cap: the
+     * release walk then reads none of its words, which are not handles of a
+     * pointer's size, and map_dealloc_meta releases the ones that are) */
+    m->len = 0;
     map_meta *meta = (map_meta *)calloc(1, sizeof(map_meta) + 2 * sizeof(int64_t) * (size_t)ns);
     if (!meta) mim_panic("out of memory");
     meta->cap = cap;
@@ -1746,26 +1750,6 @@ static mim_val *map_alloc_k(int64_t cap, int64_t kinds) {
 }
 
 static mim_val *map_alloc(int64_t cap) { return map_alloc_k(cap, 0); }
-
-/* a map being freed, for the release walk, which reads `len` handles of a
- * pointer's size: its handles (the words of the sides it keeps as values,
- * not numbers) moved to the front as pointers, the rest cleared. A map's
- * words are 8 bytes on every target, so with 4-byte pointers this packs
- * them (each written at or before where it was read) */
-static void map_forget_words(mim_val *m) {
-    map_meta *meta = MAP_META(m);
-    uint64_t *ew = MAP_WORDS(m);
-    mim_val **hs = (mim_val **)m->data;
-    int kk = MAP_KK(meta), vk = MAP_VK(meta);
-    if (!kk && !vk && sizeof(mim_val *) == sizeof(uint64_t)) return; /* (already so) */
-    int64_t j = 0;
-    for (int64_t i = 0; i < 2 * meta->count; i++) {
-        uint64_t w = ew[i];
-        if ((i & 1) ? vk : kk) continue;
-        hs[j++] = (mim_val *)(uintptr_t)w;
-    }
-    for (int64_t i = j; i < m->len; i++) hs[i] = NULL;
-}
 
 /* a word of a map's entry as a value (owned): a number of its kind boxed,
  * a handle retained */
@@ -2078,7 +2062,20 @@ static mim_val *map_grow_owned(mim_val *m) {
     return r;
 }
 
-static void map_dealloc_meta(mim_val *m) { free(MAP_META(m)); }
+/* a map being freed (free_block): the keys and values it keeps as values
+ * released, its block's size put back in `len` for free_block, its index
+ * freed. Here rather than in the release walk, whose path every list and
+ * record takes, so that path stays as it was */
+static __attribute__((noinline, cold)) void map_dealloc_meta(mim_val *m) {
+    map_meta *meta = MAP_META(m);
+    int kk = MAP_KK(meta), vk = MAP_VK(meta);
+    for (int64_t e = 0; e < meta->count; e++) {
+        if (!kk) mim_release(map_handle_at(m, 2 * e));
+        if (!vk) mim_release(map_handle_at(m, 2 * e + 1));
+    }
+    m->len = 2 * meta->cap;
+    free(meta);
+}
 
 static __attribute__((noinline, cold)) void map_not(const mim_val *m, const char *fn) {
     char buf[160];
