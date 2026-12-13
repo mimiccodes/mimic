@@ -819,7 +819,7 @@ static size_t elsize(int dt) {
     case MIM_I32: return 4;
     case MIM_BOXED:
     case MIM_OBJ:
-    case MIM_FN:
+    case MIM_FN: return sizeof(void *);
     case MIM_MAP: return sizeof(uint64_t); /* (a map's words: 8 bytes on every target, mimic_std.c) */
     default: return 1;
     }
