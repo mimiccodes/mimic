@@ -89,6 +89,7 @@ Closed: `panic`, `assert`, `os::env_all`, `fs::walk`, `fs::modified`, `time::for
 | Gap | Today | Version |
 |---|---|---|
 | The prelude is parsed, resolved and checked again for every build, and the runtime linked from its parts: a one-line program takes about 0.35 s to build (warm, macOS arm64, release): front end 70 ms (prelude parse 25, resolve 15 to 20, check 17 to 21), code generation 100 ms (purity and net plans 25, emitting 14, LLVM passes 42, object 19), link 80 ms | Planned for 0.4.1, moved: saving the parsed prelude needs the whole syntax tree serializable, for 15 to 20% of a build; limiting the purity analysis to reachable functions risks code the generator calls implicitly being taken as impure (slower) for 20 ms | 0.4.9 |
+| On a machine without the system's C headers (a plain Ubuntu without build-essential), `mimic build` of any program fails while compiling the runtime (`'math.h' file not found`), and so does `mimic cc` of C code (`'stdio.h' file not found`): the runtime is compiled from source at the first build, against the system's libc headers. Found by the `fenwick` profile on a fresh AWS machine, 2026-12-13 | install build-essential (the installer says so) | 0.4.9 (the runtime linked as one prebuilt archive needs no headers to build a Mimic program; `mimic cc` of C code still needs them, or a bundled libc's) |
 
 ## Found by a user's machine-learning project
 
