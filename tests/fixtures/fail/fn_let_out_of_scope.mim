@@ -1,0 +1,16 @@
+// expect-error: E0303 cannot find variable `g` in this scope
+module main
+
+// a lambda bound in an inner block, passed to a function rewritten for it
+// there: the same name outside the block is still unknown
+
+fn apply(xs: [i64], f: fn(i64) -> i64) -> [i64] { xs ¨ f }
+
+fn main() {
+    let xs = ⍳ 3
+    if ≢ xs > 2 {
+        let g = x => x * 100
+        print(apply(xs, g))
+    }
+    print(apply(xs, g))
+}

@@ -427,7 +427,7 @@ pub fn heap_tuple(p: &mimic_check::Program, t: mimic_check::types::Ty) -> Option
 pub fn short_list(t: mimic_check::types::Ty) -> Option<(mimic_check::types::El, u32)> {
     use mimic_check::types::{El, Ty as C};
     match t {
-        C::Arr(el @ (El::I64 | El::F64 | El::Bool), n) if n > 0 => Some((el, n as u32)),
+        C::Arr(el @ (El::I64 | El::F64 | El::Bool), n) if n > 0 && n as usize <= mimic_check::types::MAX_FIXED => Some((el, n)),
         _ => None,
     }
 }

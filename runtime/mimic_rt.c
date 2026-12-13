@@ -4185,16 +4185,31 @@ typedef struct {
     int64_t base; /* the ranges count from here */
 } each_fn_ctx;
 
+/* xs[i] boxed to hand to a function, `last` (the box handed before, or
+ * NULL) used again when nothing kept it: a map over a list of numbers
+ * makes one box a range, not one an element (chacha20's blocks) */
+static mim_val *scalar_again(const mim_val *xs, int64_t i, mim_val *last) {
+    if (last && xs->dtype == MIM_I64 && last->dtype == MIM_I64 && last->rank == 0 && __atomic_load_n(&last->rc, __ATOMIC_ACQUIRE) == 1) {
+        int64_t x = geti(xs, i);
+        if (!(x >= SMALL_INT_MIN && x <= SMALL_INT_MAX && g_small_ints[0])) {
+            ((int64_t *)last->data)[0] = x;
+            return last;
+        }
+    }
+    if (last) mim_release(last);
+    return scalar_at(xs, i);
+}
+
 static void each_fn_range(void *vc, int64_t lo, int64_t hi) {
     each_fn_ctx *c = (each_fn_ctx *)vc;
     lo += c->base;
     hi += c->base;
+    mim_val *e = NULL;
     for (int64_t i = lo; i < hi; i++) {
-        mim_val *e = scalar_at(c->xs, i);
-        mim_val *r = mim_call(c->f, 1, &e);
-        mim_release(e);
-        c->out[i] = r;
+        e = scalar_again(c->xs, i, e);
+        c->out[i] = mim_call(c->f, 1, &e);
     }
+    if (e) mim_release(e);
 }
 
 /* `xs ¨ f` with a function value: parallel when the function is pure. */
@@ -4276,10 +4291,10 @@ static void bytes_each_range(void *vc, int64_t lo, int64_t hi) {
     int64_t cap = 64 * (hi - lo) + 64, len = 0;
     mim_val *r = alloc(MIM_U8, 1, cap);
     int64_t bad = -1, badv = 0;
+    mim_val *e = NULL;
     for (int64_t i = lo; i < hi && bad < 0; i++) {
-        mim_val *e = scalar_at(c->xs, i);
+        e = scalar_again(c->xs, i, e);
         mim_val *x = mim_call(c->f, 1, &e);
-        mim_release(e);
         if (!x || x->rank != 1 || IS_HANDLES(x) || IS_FLOAT(x->dtype)) mim_panic("bytes::from: expected a list of integers");
         int64_t n = x->len;
         if (len + n > cap) {
@@ -4319,6 +4334,7 @@ static void bytes_each_range(void *vc, int64_t lo, int64_t hi) {
         }
         mim_release(x);
     }
+    if (e) mim_release(e);
     c->buf[lo] = mim_shrink_own(r, len, 0); /* (in place within its size class) */
     c->end[lo] = hi;
     c->bad[lo] = bad;

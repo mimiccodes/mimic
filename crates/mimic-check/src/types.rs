@@ -273,17 +273,50 @@ pub enum El {
 /// 3×3 kernel (9) or a 4×4 matrix stays in registers.
 pub const MAX_FIXED: usize = 16;
 
+thread_local! {
+    /// While [`infer`] runs: lengths of any size are carried (see [`fixed_len`]).
+    static LONG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The known length of a list of `el` with `n` elements: lists of numbers
 /// and truth values of 1..=MAX_FIXED elements; else 0 (not known).
-pub fn fixed_len(el: El, n: usize) -> u8 {
-    if matches!(el, El::I64 | El::F64 | El::Bool) && (1..=MAX_FIXED).contains(&n) { n as u8 } else { 0 }
+///
+/// While types are inferred, a longer list's length is carried too (a
+/// sized list `[i64 × 81]`, `⍳ 81`, what `¨` and elementwise operations
+/// make of them), so a list of another length bound to one, passed for
+/// one or returned as one is an error when checking, as for a short one.
+/// Those lengths stay inside a function: a call's arguments and the types
+/// the compiler is handed have them dropped ([`regs_only`]), so a list
+/// longer than 16 is never taken as one kept in registers.
+pub fn fixed_len(el: El, n: usize) -> u32 {
+    let most = if LONG.with(|l| l.get()) { u32::MAX as usize } else { MAX_FIXED };
+    if matches!(el, El::I64 | El::F64 | El::Bool) && (1..=most).contains(&n) { n as u32 } else { 0 }
+}
+
+/// `t` with the lengths of lists longer than [`MAX_FIXED`] dropped (in
+/// tuples, rows and type arguments too): the lengths the compiler keeps.
+pub fn regs_only(t: Ty) -> Ty {
+    match t {
+        Ty::Arr(El::Rows(r), n) => Ty::Arr(El::Rows(rows_id(regs_only(rows_of(r)))), if n as usize > MAX_FIXED { 0 } else { n }),
+        Ty::Arr(el, n) if n as usize > MAX_FIXED => Ty::Arr(el, 0),
+        Ty::Tup(id) => Ty::Tup(tuple_id(&tuple_elems(id).into_iter().map(regs_only).collect::<Vec<_>>())),
+        Ty::Map(id) => {
+            let (k, v) = map_kv(id);
+            map_ty(regs_only(k), regs_only(v))
+        }
+        Ty::Obj(id) if id & INST != 0 => obj_shaped(obj_tid(id), &obj_args(id).into_iter().map(regs_only).collect::<Vec<_>>(), &obj_lens(id)),
+        _ => t,
+    }
 }
 
 /// A record field's known length: declared as a list of numbers, given a
 /// list of known length (its elements are converted to the declared type).
+/// (At most [`MAX_FIXED`]: a record's shape is kept in registers.)
 fn shape_len(declared: Ty, given: Option<Ty>) -> u8 {
     match (declared, given) {
-        (Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), 0), Some(Ty::Arr(g, n))) if n > 0 && matches!(g, El::I64 | El::F64 | El::Bool) => fixed_len(el, n as usize),
+        (Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), 0), Some(Ty::Arr(g, n))) if n > 0 && n as usize <= MAX_FIXED && matches!(g, El::I64 | El::F64 | El::Bool) => {
+            fixed_len(el, n as usize) as u8
+        }
         _ => 0,
     }
 }
@@ -301,7 +334,7 @@ pub fn no_lens(t: Ty) -> Ty {
 }
 
 /// The length an elementwise operation on `a` and `b` gives, when known.
-fn same_len(a: Ty, b: Ty) -> u8 {
+fn same_len(a: Ty, b: Ty) -> u32 {
     match (a, b) {
         (Ty::Arr(_, n), Ty::Arr(_, m)) => if n == m { n } else { 0 },
         (Ty::Arr(_, n), _) | (_, Ty::Arr(_, n)) => n,
@@ -324,8 +357,9 @@ pub enum Ty {
     /// numbers whose length the compiler knows (a literal, `⍳ 5`, and what
     /// elementwise operations and `¨` make of them); 0 when it is not known.
     /// Functions are specialised on it like on any other type, so code for a
-    /// list of 5 numbers can keep them in registers.
-    Arr(El, u8),
+    /// list of 5 numbers can keep them in registers. (While types are
+    /// inferred, inside a function, any length: see [`fixed_len`].)
+    Arr(El, u32),
     /// A record or union value of a user-declared type.
     Obj(u32),
     /// A tuple (interned element types, see [`tuple_elems`]).
@@ -669,7 +703,16 @@ pub fn coerce_env(p: &Program, module: ModId, ann: Option<&Type>, got: Ty, env: 
         {
             return Err(format!("expected a list of {n}, found a list of {m}"));
         }
-        coerce_ty(Ty::Arr(el, 0), got)?;
+        let r = coerce_ty(Ty::Arr(el, 0), got)?;
+        // longer than registers hold: integers bound to `[f64 × n]` are
+        // not made floats (that conversion is the one of a list in
+        // registers); the list stays as it was given, with its length
+        if n as usize > MAX_FIXED {
+            return Ok(match r {
+                Ty::Arr(e, _) => Ty::Arr(e, fixed_len(e, n as usize)),
+                r => r,
+            });
+        }
         return Ok(a);
     }
     match ann_env(p, module, t, env) {
@@ -705,6 +748,14 @@ pub fn coerce_to(p: &Program, a: Ty, got: Ty) -> Result<Ty, String> {
         },
         _ => coerce_ty(a, got),
     }
+}
+
+/// The function and parameter a lambda lifted by desugar was given to
+/// (`apply·fn3·f`: `apply`, `f`).
+fn hidden_lambda(name: &str) -> Option<(String, String)> {
+    let mut it = name.split('·');
+    let (g, n, prm) = (it.next()?, it.next()?, it.next()?);
+    (n.starts_with("fn") && it.next().is_none()).then(|| (g.to_string(), prm.to_string()))
 }
 
 /// A type for messages, naming user types.
@@ -796,6 +847,36 @@ fn ctype_ty(t: Option<&Type>) -> Ty {
 
 /// Infer types for every specialisation reachable from `roots`.
 pub fn infer(p: &Program, roots: &[Key]) -> TypeInfo {
+    let long = LONG.with(|l| l.replace(true));
+    let mut info = infer_long(p, roots);
+    LONG.with(|l| l.set(long));
+    // the lengths the compiler keeps: none longer than MAX_FIXED
+    if !long {
+        for s in info.specs.values_mut() {
+            regs_only_spec(s);
+        }
+    }
+    info
+}
+
+/// The types of a specialisation with [`regs_only`] lengths. (Its key's
+/// arguments have them already: see `call_user`.)
+fn regs_only_spec(s: &mut Spec) {
+    let r = |t: &mut Ty| *t = regs_only(*t);
+    s.params.iter_mut().for_each(r);
+    r(&mut s.ret);
+    s.exprs.values_mut().for_each(r);
+    s.lets.values_mut().for_each(r);
+    s.binds.values_mut().for_each(r);
+    s.tuple_lets.values_mut().for_each(r);
+    s.route_binds.values_mut().for_each(r);
+    for (ps, t) in s.lambdas.values_mut() {
+        ps.iter_mut().for_each(r);
+        r(t);
+    }
+}
+
+fn infer_long(p: &Program, roots: &[Key]) -> TypeInfo {
     let mut inf = Infer { p, specs: HashMap::new(), order: Vec::new(), errors: Vec::new(), report: false };
     for r in roots {
         inf.ensure(r.clone());
@@ -888,7 +969,17 @@ impl Infer<'_> {
             let FnKind::User(d) = &p.fns[k.0].kind else { continue };
             let prev = self.specs[&k].clone();
             let (module, file) = (self.p.fns[k.0].module, self.p.fns[k.0].file);
-            let path = self.p.fn_path(k.0).join("::");
+            // (a copy desugar made for a function argument, `apply·spec3`,
+            // or a lambda it lifted, `apply·fn3·f`: named as the user's
+            // function in messages)
+            let mut fp = self.p.fn_path(k.0);
+            let lambda = hidden_lambda(&self.p.fns[k.0].name);
+            if let Some(last) = fp.last_mut()
+                && let Some((base, _)) = last.split_once('·')
+            {
+                *last = base.to_string();
+            }
+            let path = fp.join("::");
             let mut w = Walk {
                 inf: self,
                 module,
@@ -965,7 +1056,22 @@ impl Infer<'_> {
             if let Some(rt) = &d.ret {
                 match coerce_env(p, module, Some(rt), ret, &env) {
                     Ok(t) => ret = t,
-                    Err(m) => w.err(Diag::new(&C::TYPE_MISMATCH, format!("return value of `{path}`: {m}"), d.span)),
+                    Err(m) => {
+                        let msg = match &lambda {
+                            Some((g, prm)) => {
+                                let ps: Vec<String> = d.params.iter().filter_map(|q| q.ty.as_ref().map(|t| t.to_string())).collect();
+                                let m = format!("this lambda gives `{}` where `{g}`'s parameter `{prm}` expects `fn({}) -> {rt}`", show(p, ret), ps.join(", "));
+                                // (the declared type from here: the call of it
+                                // reports nothing more)
+                                if let Some(t) = ann_env(p, module, rt, &env) {
+                                    ret = t;
+                                }
+                                m
+                            }
+                            None => format!("return value of `{path}`: {m}"),
+                        };
+                        w.err(Diag::new(&C::TYPE_MISMATCH, msg, d.span))
+                    }
                 }
                 // `-> [i64]` (or `[f64]`) whose body gives a list of unknown
                 // type (`if … { [] } else { [x] }`): the declared list, the
@@ -1341,7 +1447,7 @@ impl Walk<'_, '_> {
             for (i, prm) in d.params.iter().enumerate() {
                 if i < args.len()
                     && matches!(args[i], Ty::Dyn | Ty::Arr(El::Dyn, _))
-                    && let Some(t) = prm.ty.as_ref().and_then(|t| ann_in(self.inf.p, m, t))
+                    && let Some(t) = prm.ty.as_ref().and_then(|t| ann_in(self.inf.p, m, t)).map(regs_only)
                     && matches!(t, Ty::Arr(El::I64 | El::F64 | El::Bool, 0))
                 {
                     args[i] = t;
@@ -1349,7 +1455,9 @@ impl Walk<'_, '_> {
                 }
             }
         }
-        let k: Key = (fid, args);
+        // (a function is not specialised on a length longer than MAX_FIXED:
+        // that length was checked against the parameter's at the call)
+        let k: Key = (fid, args.into_iter().map(regs_only).collect());
         self.inf.ensure(k.clone());
         self.out.calls.insert(at, k.clone());
         self.inf.specs[&k].ret
