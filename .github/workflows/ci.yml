@@ -76,8 +76,11 @@ jobs:
           path: |
             ~/.mimic/deps/musl-*.tar.gz
             ~/.mimic/deps/wasi-sysroot-*.tar.gz
-          key: deps-downloads-${{ runner.os }}-${{ hashFiles('tools/deps.sh') }}
-          restore-keys: deps-downloads-${{ runner.os }}-
+          key: deps-downloads-${{ hashFiles('tools/deps.sh') }}
+          restore-keys: deps-downloads-
+          # the tarballs are the same on every system: Windows runners, which
+          # could not reach musl.libc.org, read what Linux and macOS saved
+          enableCrossOsArchive: true
 
       - name: Other dependencies (tools/deps.sh)
         run: LLVM_PREFIX=$HOME/.mimic/deps/llvm-$LLVM_VERSION tools/deps.sh
@@ -327,8 +330,11 @@ jobs:
           path: |
             ~/.mimic/deps/musl-*.tar.gz
             ~/.mimic/deps/wasi-sysroot-*.tar.gz
-          key: deps-downloads-${{ runner.os }}-${{ hashFiles('tools/deps.sh') }}
-          restore-keys: deps-downloads-${{ runner.os }}-
+          key: deps-downloads-${{ hashFiles('tools/deps.sh') }}
+          restore-keys: deps-downloads-
+          # the tarballs are the same on every system: Windows runners, which
+          # could not reach musl.libc.org, read what Linux and macOS saved
+          enableCrossOsArchive: true
 
       - name: Other dependencies (tools/deps.sh)
         run: LLVM_PREFIX="$HOME/.mimic/deps/llvm-$LLVM_VERSION" MIMIC_DEPS="$HOME/.mimic/deps" tools/deps.sh

@@ -1,0 +1,25 @@
+module main
+
+// integers given to a sized list of floats longer than 16 (its length
+// checked, its integers kept: gaps row), passed, bound and returned
+fn ftot(b: [f64 × 81]) -> f64 { b ▷ +/ }
+fn ftot17(b: [f64 × 17]) -> f64 { b ▷ +/ }
+fn fl() -> [f64 × 20] { ⍳ 20 }
+fn half(b: [f64 × 20]) -> [f64] { b ¨ (x => x / 2) }
+
+fn main() {
+    print(ftot(⍳ 81))
+    print(ftot17(⍳ 17 ¨ (i => i * 2)))
+    let a = fl()
+    print(a ▷ +/)
+    print(a[3] / 2)
+    let k = parse_int("20") else { 0 }
+    print(half(⍳ k))
+    print(half(⍳ 20))
+    let b: [f64 × 40] = ⍳ 40
+    print(b[3] + 0.25)
+    print(b ¨ (x => x + 0.5) ▷ +/)
+    print(b * 1.5 ▷ +/)
+    let c: [f64 × 40] = ⍳ 40 ¨ (i => i * 1.0)
+    print(b + c ▷ +/)
+}

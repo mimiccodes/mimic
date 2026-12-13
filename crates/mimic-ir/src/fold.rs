@@ -92,11 +92,12 @@ fn count(r: &Region, uses: &mut HashMap<Val, usize>) {
     }
 }
 
-/// The puts and pushes on lists of records, texts or lists.
+/// The puts and pushes on lists of records, texts or lists (and the puts
+/// into maps: not a list's change at all).
 fn holds_handles(r: &Region, out: &mut Vec<Val>) {
     use mimic_check::types::{El, Ty as C};
     for i in &r.insts {
-        if matches!(i.op, Op::Put { .. } | Op::Push { .. }) && matches!(i.ty, crate::Ty::List(C::Arr(El::Obj(_) | El::Str | El::Rows(_) | El::Tup(_), _))) {
+        if matches!(i.op, Op::Put { .. } | Op::Push { .. }) && matches!(i.ty, crate::Ty::List(C::Arr(El::Obj(_) | El::Str | El::Rows(_) | El::Tup(_), _)) | crate::Ty::Rec(C::Map(_))) {
             out.push(i.dst);
         }
         for g in i.op.regions() {

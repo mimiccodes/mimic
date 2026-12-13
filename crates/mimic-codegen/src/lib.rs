@@ -57,6 +57,7 @@ mod chars;
 mod regs;
 mod hoist;
 mod guard;
+mod tape;
 pub mod tonet;
 
 pub struct Settings {
@@ -594,6 +595,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                 }
             }
         }
+        // reads and writes of lists in registers at running indices
+        // (tape.rs): their lists in a stack slot where they can be
+        cg.lower_tapes(true, "function(instcombine<no-verify-fixpoint>,simplifycfg)", &tm)?;
     } else {
         // (every other function is left as written: `optnone`, which these
         // passes skip, so the debugger finds its variables where they are)
@@ -1417,11 +1421,13 @@ fn tuple_takes(name: &str, body: &Expr) -> Vec<usize> {
 /// speed gate) vm was 8% slower than with the selects, so there only on
 /// ARM64. (A write the same way, the list stored and loaded back whole,
 /// was slower than its selects: brainf 0.31 s)
+/// In an optimised build for a CPU such reads and writes are made through
+/// tape.rs instead (the list kept in one stack slot where it can be).
 const DYN_IN_MEMORY: u32 = 8;
 
 fn fixed(t: Ty) -> Option<(El, u32)> {
     match t {
-        Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), n) if n > 0 => Some((el, n as u32)),
+        Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), n) if n > 0 && n as usize <= types::MAX_FIXED => Some((el, n)),
         _ => None,
     }
 }
@@ -3854,7 +3860,11 @@ impl<'ctx> Cg<'ctx, '_> {
         // which function an IR difference comes from)
         let only = std::env::var("MIMIC_IR_ONLY").ok();
         // (not in coverage builds: the IR counts no lines)
-        let lowered = if use_ir && self.cov.is_none() && matches!(kind, Kind::Plain | Kind::Seq | Kind::Native | Kind::NativeSeq) && self.fj.quiet() && only.as_ref().is_none_or(|o| path.contains(o.as_str())) {
+        // (in a build with debug info, a function taking a map stays on the
+        // old path, as it did before maps had an IR type: the IR gives its
+        // `let`s no debug variables yet, and the debugger showed them there)
+        let dbg_map = self.dbg.is_some() && spec.params.iter().any(|t| matches!(t, Ty::Map(_)));
+        let lowered = if use_ir && !dbg_map && self.cov.is_none() && matches!(kind, Kind::Plain | Kind::Seq | Kind::Native | Kind::NativeSeq) && self.fj.quiet() && only.as_ref().is_none_or(|o| path.contains(o.as_str())) {
             let takes = self.consumed(k);
             mimic_ir::lower::function(self.p, k.0, spec.clone(), &takes, self).filter(|f| match mimic_ir::verify(f) {
                 Ok(()) => true,
@@ -7935,6 +7945,9 @@ impl<'ctx> Cg<'ctx, '_> {
         self.call_rt("mim_index_fail", &[self.basic(bx).into(), i.into()])?;
         self.b.build_unreachable().s()?;
         self.b.position_at_end(good);
+        if n >= DYN_IN_MEMORY && self.tapes_on() {
+            return Ok(V::A(self.tape_put(arr, i, x)?, el));
+        }
         let mut out = arr;
         for k in 0..n {
             let is_k = self.b.build_int_compare(IntPredicate::EQ, i, i64t.const_int(k as u64, false), "").s()?;
@@ -7957,6 +7970,14 @@ impl<'ctx> Cg<'ctx, '_> {
     fn select_elem(&mut self, arr: inkwell::values::ArrayValue<'ctx>, el: El, i: IntValue<'ctx>) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
         let n = arr.get_type().len();
+        if n >= DYN_IN_MEMORY && self.tapes_on() {
+            let x = self.tape_get(arr, i)?;
+            return Ok(match el {
+                El::F64 => V::F(x.into_float_value()),
+                El::Bool => V::B(x.into_int_value()),
+                _ => V::I(x.into_int_value()),
+            });
+        }
         if n >= DYN_IN_MEMORY && self.arm64() {
             let slot = self.entry_alloca_ty(arr.get_type().into(), "dyn_list")?;
             self.b.build_store(slot, arr).s()?;
