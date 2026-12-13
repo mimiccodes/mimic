@@ -1,0 +1,9 @@
+// expect-error: E0401 `let c`: expected a list of 21, found a list of 20
+module main
+
+// what `¨` makes of a sized list keeps its length, at any size
+fn main() {
+    let b: [i64 × 20] = ⍳ 20
+    let c: [i64 × 21] = b ¨ (x => x + 1)
+    print(c ▷ +/)
+}

@@ -1,0 +1,10 @@
+// expect-error: E0401 argument `b` of `total`: expected a list of 81, found a list of 80
+module main
+
+// a sized list longer than 16 carries its length in its type, as a short
+// one does: a list of another known length passed for it is refused
+fn total(b: [i64 × 81]) -> i64 { b ▷ +/ }
+
+fn main() {
+    print(total(⍳ 80 ¨ (i => i * 2)))
+}

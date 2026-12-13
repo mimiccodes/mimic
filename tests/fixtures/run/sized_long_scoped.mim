@@ -1,0 +1,15 @@
+module main
+
+// a lambda's parameter named like a sized list hides it: a constant
+// index there is checked against the parameter's value, not the sized list
+fn board(k: i64) -> [i64 × 81] { ⍳ 81 ¨ (i => i + k) }
+
+fn main() {
+    let c = board(2)
+    let rows = ⍳ 3 ¨ (r => ⍳ 100 ¨ (j => r + j))
+    print(rows ¨ (c => c[95]))
+    print(c[5])
+    let d: [i64 × 81] = ⍳ 81
+    print(rows ¨ (d => d[90]))
+    print(d[80])
+}
