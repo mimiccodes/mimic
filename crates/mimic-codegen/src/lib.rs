@@ -10572,43 +10572,47 @@ impl<'ctx> Cg<'ctx, '_> {
     /// (`if a[i] == b[j - 1] { prev[j - 1] + 1 } else { prev[j] }` over
     /// random letters) costs more than both arms.
     fn spec_arms(&self, then: &Block, els: &Expr) -> bool {
-        let (mut nodes, mut loads) = (0u32, 0u32);
-        let arm = |cg: &Self, b: &Block, nodes: &mut u32, loads: &mut u32| b.stmts.is_empty() && b.tail.as_ref().is_some_and(|t| cg.spec_expr(t, nodes, loads));
-        arm(self, then, &mut nodes, &mut loads)
+        let (mut ops, mut loads) = (0u32, 0u32);
+        let arm = |cg: &Self, b: &Block, ops: &mut u32, loads: &mut u32| b.stmts.is_empty() && b.tail.as_ref().is_some_and(|t| cg.spec_expr(t, ops, loads));
+        arm(self, then, &mut ops, &mut loads)
             && match &els.kind {
-                ExprKind::Block(b) => arm(self, b, &mut nodes, &mut loads),
-                _ => self.spec_expr(els, &mut nodes, &mut loads),
+                ExprKind::Block(b) => arm(self, b, &mut ops, &mut loads),
+                _ => self.spec_expr(els, &mut ops, &mut loads),
             }
             && loads > 0
     }
 
-    fn spec_expr(&self, e: &Expr, nodes: &mut u32, loads: &mut u32) -> bool {
-        *nodes += 1;
+    /// `ops`: the operators both arms compute; `loads`: the elements they read.
+    fn spec_expr(&self, e: &Expr, ops: &mut u32, loads: &mut u32) -> bool {
         let scalar = |t: Ty| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool);
-        if *nodes > 16 || !scalar(self.ty_of(e)) {
+        if !scalar(self.ty_of(e)) {
             return false;
         }
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => true,
             ExprKind::Path(p) => p.len() == 1 && !self.move_at.contains(&id(e)),
-            ExprKind::Unary { op, expr } => matches!(op, UnOp::Neg | UnOp::Not | UnOp::Abs | UnOp::BitNot) && self.spec_expr(expr, nodes, loads),
+            ExprKind::Unary { op, expr } => {
+                *ops += 1;
+                *ops <= SPEC_OPS && matches!(op, UnOp::Neg | UnOp::Not | UnOp::Abs | UnOp::BitNot) && self.spec_expr(expr, ops, loads)
+            }
             ExprKind::Binary { op, lhs, rhs } => {
                 use BinOp::*;
-                matches!(op, Add | Sub | Mul | Eq | Ne | Lt | Le | Gt | Ge | Max | Min | BitAnd | BitOr | BitXor | Shl | Shr | UShr) && self.spec_expr(lhs, nodes, loads) && self.spec_expr(rhs, nodes, loads)
+                *ops += 1;
+                *ops <= SPEC_OPS && matches!(op, Add | Sub | Mul | Eq | Ne | Lt | Le | Gt | Ge | Max | Min | BitAnd | BitOr | BitXor | Shl | Shr | UShr) && self.spec_expr(lhs, ops, loads) && self.spec_expr(rhs, ops, loads)
             }
             // an element of a list variable lent here (one moved at its
             // last use is not read twice)
             ExprKind::Index { base, index } => {
                 let bt = self.ty_of(base);
                 *loads += 1;
-                *loads <= 4
+                *loads <= SPEC_LOADS
                     && matches!(&base.kind, ExprKind::Path(p) if p.len() == 1 && self.lookup(&p[0]).is_some())
                     && !self.move_at.contains(&id(base))
                     && fuse::index_el(bt).is_some()
                     && fixed(bt).is_none()
                     && !self.chars_view(base)
                     && self.ty_of(index) == Ty::I64
-                    && self.spec_expr(index, nodes, loads)
+                    && self.spec_expr(index, ops, loads)
             }
             _ => false,
         }
@@ -10667,6 +10671,13 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(self.val_of(phi.as_basic_value(), ty, true))
     }
 }
+
+/// The most elements and operators both arms of an `if` may read and
+/// compute together to be made ahead of its choice (spec_if): about what
+/// a branch guessed wrong costs, so a branch guessed right (a condition
+/// the same at every step) is not made much slower.
+pub(crate) const SPEC_LOADS: u32 = 3;
+pub(crate) const SPEC_OPS: u32 = 4;
 
 /// An expression with no effects and no calls, cheap to make where it is
 /// needed: a literal, a variable, a field of one, arithmetic of such, or

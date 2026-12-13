@@ -19,6 +19,20 @@ fn lcs(a: [i64], b: [i64]) -> i64 {
     prev[≢ b]
 }
 
+fn before(xs: [i64], i: i64) -> i64 {
+    if i > 0 { xs[i - 1] + 1 } else { 0 - xs[i] }
+}
+
+// in a loop of a function made from the IR: b[j - 1] read ahead at j = 0,
+// a[j + 1] past the end of a shorter a
+fn walk(a: [i64], b: [i64]) -> i64 {
+    let mut acc = 0
+    for j in 0 ‥ ≢ b {
+        acc = acc + (if a[j] > b[j] { b[j - 1] } else { a[j + 1] + 1 })
+    }
+    acc
+}
+
 fn main() {
     let a = ⍳ 300 ¨ (i => (i * 7 + i div 3) % 4)
     let b = ⍳ 250 ¨ (j => (j * 5 + j div 7) % 4)
@@ -40,4 +54,13 @@ fn main() {
         total = total + (if xs[i % 4] > 20 { xs[k % 4] + k } else { xs[(k + 1) % 4] })
     }
     print(total)
+    print(⍳ 4 ¨ (i => before(xs, i)))
+    let mut s = 0
+    for i in 0 ‥ 4 {
+        s = s * 100 + before(xs, i)
+    }
+    print(s)
+    let wa = ⍳ 1000 ¨ (i => (i * 7919) % 13)
+    let wb = ⍳ 999 ¨ (i => (i * 104729) % 11 + 1)
+    print(walk(wa, wb))
 }

@@ -1,0 +1,2 @@
+Changed
+- An `if` giving a number whose arms are cheap and read list elements (`if x == b[j - 1] { prev[j - 1] + 1 } else { prev[j] }`) makes both arms and picks one, with no branch: on data the processor cannot guess (random letters) a branch guessed wrong cost more than both arms. An element out of bounds in either arm falls back to the `if` made as before, so the arm not taken never stops the program and the arm taken stops it as before. `lcs` on one core: about 2.2× C on an AMD Zen 4 Linux runner before, faster on every system.
