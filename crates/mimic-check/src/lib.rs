@@ -1206,6 +1206,24 @@ impl Checker<'_> {
         self.scopes.pop();
     }
 
+    /// The length of a call's result, its function (not a local name)
+    /// declared to return a sized list.
+    fn sized_result(&self, e: &Expr) -> Option<u64> {
+        let ExprKind::Call { callee, .. } = &e.kind else { return None };
+        let ExprKind::Path(path) = &callee.kind else { return None };
+        if path.len() == 1 && self.lookup(&path[0]).is_some() {
+            return None;
+        }
+        let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return None };
+        match &self.p.fns[f].kind {
+            FnKind::User(d) => match &d.ret {
+                Some(Type::Sized(_, n, _)) => Some(*n),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn block(&mut self, b: &Block, new_scope: bool) {
         if new_scope {
             self.scopes.push(HashMap::new());
@@ -1228,6 +1246,12 @@ impl Checker<'_> {
                             );
                         }
                         self.sized.insert(name.clone(), *n);
+                    } else if let Some(n) = self.sized_result(value) {
+                        // the result of a function declared to return a
+                        // sized list (`-> [i64 × 81]`): that length too
+                        self.sized.insert(name.clone(), n);
+                    } else {
+                        self.sized.remove(name);
                     }
                     if self.is_matrix(value) {
                         self.matrices.insert(name.clone());

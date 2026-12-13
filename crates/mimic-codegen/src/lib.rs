@@ -1413,7 +1413,7 @@ const DYN_IN_MEMORY: u32 = 8;
 
 fn fixed(t: Ty) -> Option<(El, u32)> {
     match t {
-        Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), n) if n > 0 => Some((el, n as u32)),
+        Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), n) if n > 0 && n as usize <= types::MAX_FIXED => Some((el, n)),
         _ => None,
     }
 }

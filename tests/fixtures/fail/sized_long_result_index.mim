@@ -1,0 +1,11 @@
+// expect-error: E0217 index 81 is outside `b`, a list of 81 (indices 0 to 80)
+module main
+
+// a function declared to return a sized list: the length of what it gives,
+// so a constant index outside it is refused when checking
+fn board(k: i64) -> [i64 × 81] { ⍳ 81 ¨ (i => i + k) }
+
+fn main() {
+    let b = board(1)
+    print(b[81])
+}
