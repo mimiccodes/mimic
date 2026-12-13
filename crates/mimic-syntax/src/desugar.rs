@@ -1290,6 +1290,18 @@ fn specialise_fn_args(items: &mut Vec<Item>, counter: &mut usize) {
     // (rounds: a copy may itself have another such parameter, or call one)
     let mut made = 0usize;
     let mut by_name: Vec<((String, usize, String), String)> = Vec::new();
+    {
+        let fns: Vec<&FnDecl> = items.iter().filter_map(|it| if let Item::Fn(f) = it { Some(f) } else { None }).collect();
+        let names: Vec<String> = fns.iter().map(|f| f.name.clone()).collect();
+        let cands: Vec<(String, Vec<usize>, usize)> = fns.iter().map(|g| (g.name.clone(), fn_params_called(g), g.params.len())).filter(|(_, v, _)| !v.is_empty()).collect();
+        if !cands.is_empty() {
+            for item in items.iter_mut() {
+                if let Item::Fn(f) = item {
+                    inline_fn_lets(f, &cands, &names);
+                }
+            }
+        }
+    }
     for _ in 0..4 {
         let fns: Vec<FnDecl> = items.iter().filter_map(|it| if let Item::Fn(f) = it { Some(f.clone()) } else { None }).collect();
         let names: Vec<String> = fns.iter().map(|f| f.name.clone()).collect();
@@ -1303,7 +1315,6 @@ fn specialise_fn_args(items: &mut Vec<Item>, counter: &mut usize) {
             let mut locals: Vec<String> = f.params.iter().map(|q| q.name.clone()).collect();
             f.body.bound_names(&mut locals);
             let caller_tp = f.type_params.clone();
-            let aliases = fn_aliases(f, &locals, &names);
             f.body.walk_mut(&mut |e| {
                 if made >= 64 {
                     return;
@@ -1322,11 +1333,8 @@ fn specialise_fn_args(items: &mut Vec<Item>, counter: &mut usize) {
                 g.body.bound_names(&mut g_locals);
                 for &i in pos {
                     // what is passed: a function of this module, or a lambda
-                    // (written there, or bound once to the variable passed)
-                    let src: Expr = match &args[i].kind {
-                        ExprKind::Path(hp) if hp.len() == 1 && let Some((_, x)) = aliases.iter().find(|(n, _)| *n == hp[0]) => x.clone(),
-                        _ => args[i].clone(),
-                    };
+                    // (a variable bound to one: see inline_fn_lets)
+                    let src: Expr = args[i].clone();
                     let (target, caps): (Option<String>, Vec<String>) = match &src.kind {
                         ExprKind::Path(hp) if hp.len() == 1 && names.contains(&hp[0]) && !locals.contains(&hp[0]) && !g_locals.contains(&hp[0]) => (Some(hp[0].clone()), vec![]),
                         ExprKind::Lambda { params, body } => {
@@ -1374,11 +1382,22 @@ fn specialise_fn_args(items: &mut Vec<Item>, counter: &mut usize) {
                                 Some(h) => h.clone(),
                                 None => {
                                     let ExprKind::Lambda { params, body } = &src.kind else { unreachable!() };
-                                    let lifted = format!("{gname}·fn{counter}");
-                                    let mut fparams: Vec<Param> = params.iter().map(|n| Param { name: n.clone(), ty: None, default: None, span }).collect();
+                                    // (named for the parameter it is given to, for
+                                    // messages: `apply·fn3·f`; typed as that
+                                    // parameter declares, when it says so without
+                                    // the function's own type parameters, so a
+                                    // lambda giving another type is reported
+                                    // where it is written)
+                                    let pname = &g.params[i].name;
+                                    let lifted = format!("{gname}·fn{counter}·{pname}");
+                                    let (ptys, rty) = match &g.params[i].ty {
+                                        Some(t @ Type::Fn(ps, r, _)) if ps.len() == params.len() && !mentions_any(t, &g.type_params) => (ps.iter().cloned().map(Some).collect(), r.as_deref().cloned()),
+                                        _ => (vec![None; params.len()], None),
+                                    };
+                                    let mut fparams: Vec<Param> = params.iter().zip(ptys).map(|(n, ty)| Param { name: n.clone(), ty, default: None, span }).collect();
                                     fparams.extend(caps.iter().map(|c| Param { name: c.clone(), ty: None, default: None, span }));
-                                    let body_block = Block { stmts: vec![], tail: Some(body.clone()), span };
-                                    new_fns.push(FnDecl { is_const: false, name: lifted.clone(), type_params: caller_tp.clone(), is_pub: false, params: fparams, ret: None, body: body_block, export_c: false, requires: vec![], ensures: vec![], span });
+                                    let body_block = Block { stmts: vec![], tail: Some(body.clone()), span: src.span };
+                                    new_fns.push(FnDecl { is_const: false, name: lifted.clone(), type_params: caller_tp.clone(), is_pub: false, params: fparams, ret: rty, body: body_block, export_c: false, requires: vec![], ensures: vec![], span: src.span });
                                     lifted
                                 }
                             };
@@ -1436,18 +1455,6 @@ fn specialise_fn_args(items: &mut Vec<Item>, counter: &mut usize) {
                 }
             });
         }
-        // (a variable passed as the function it holds and used nowhere
-        // else now: its `let` gone, no function value made)
-        for item in items.iter_mut() {
-            let Item::Fn(f) = item else { continue };
-            let mut locals: Vec<String> = f.params.iter().map(|q| q.name.clone()).collect();
-            f.body.bound_names(&mut locals);
-            let gone: Vec<String> = fn_aliases(f, &locals, &names).into_iter().map(|(n, _)| n).filter(|n| !reads_name(&f.body, n)).collect();
-            if gone.is_empty() {
-                continue;
-            }
-            blocks_mut(&mut f.body, &mut |b| b.stmts.retain(|st| !matches!(st, Stmt::Let { name, mutable: false, .. } if gone.contains(name))));
-        }
         if new_fns.is_empty() {
             return;
         }
@@ -1455,52 +1462,36 @@ fn specialise_fn_args(items: &mut Vec<Item>, counter: &mut usize) {
     }
 }
 
-/// Whether `n` is read anywhere in `b` (as a name of its own).
-fn reads_name(b: &Block, n: &str) -> bool {
-    let mut found = false;
-    b.walk(&mut |x| {
-        if matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == n) {
-            found = true;
-        }
-    });
-    found
-}
-
-/// The variables of `f` bound once (`let`, never assigned) to a function of
-/// the module (`names`) or to a lambda whose captured variables are bound
-/// once and never assigned either: passing the variable passes that.
-fn fn_aliases(f: &FnDecl, locals: &[String], names: &[String]) -> Vec<(String, Expr)> {
-    let once = |n: &str| locals.iter().filter(|m| *m == n).count() == 1;
+/// `let g = x => x * k` (or `let g = sq`, a function of the module) read
+/// once, later in its own block, as the function argument of a call
+/// [`specialise_fn_args`] rewrites (`apply(xs, g)`): the lambda (or the
+/// function) written at the call instead and the `let` gone, so the call is
+/// rewritten as for a lambda written there. Only when that changes nothing:
+/// the name is no function of the module (that is an error the checker
+/// reports), bound nowhere else in the function and never assigned, and
+/// what the lambda captures neither (a lambda sees its captures' values
+/// when it is made). A use anywhere else (outside the block, a second
+/// one) leaves the `let` as it is, for the checker to see.
+fn inline_fn_lets(f: &mut FnDecl, cands: &[(String, Vec<usize>, usize)], names: &[String]) {
+    let mut locals: Vec<String> = f.params.iter().map(|q| q.name.clone()).collect();
+    f.body.bound_names(&mut locals);
     let mut changing = Vec::new();
     mutated_names(&f.body, &mut changing);
-    let mut lets: Vec<(String, Expr)> = Vec::new();
-    let mut scan = |b: &Block| {
-        for st in &b.stmts {
-            if let Stmt::Let { name, mutable: false, value, .. } = st {
-                lets.push((name.clone(), value.clone()));
-            }
-        }
-    };
-    scan(&f.body);
-    f.body.walk(&mut |x| {
-        if let ExprKind::Block(inner) | ExprKind::Unsafe(inner) | ExprKind::If { then: inner, .. } = &x.kind {
-            scan(inner);
-        }
-    });
-    lets.retain(|(n, v)| {
-        if !once(n) || changing.contains(n) {
+    let once = |n: &str| locals.iter().filter(|m| *m == n).count() == 1 && !changing.iter().any(|m| m == n);
+    let fits = |n: &str, v: &Expr| {
+        if names.iter().any(|m| m == n) || !once(n) {
             return false;
         }
         match &v.kind {
             ExprKind::Path(p) => p.len() == 1 && names.contains(&p[0]) && !locals.contains(&p[0]),
             ExprKind::Lambda { params, body } => {
-                let mut ok = true;
+                let mut ok = !params.iter().any(|q| q == n);
                 body.walk(&mut |x| {
                     if let ExprKind::Path(p) = &x.kind
                         && p.len() == 1
                         && locals.contains(&p[0])
                         && !params.contains(&p[0])
-                        && (!once(&p[0]) || changing.contains(&p[0]))
+                        && !once(&p[0])
                     {
                         ok = false;
                     }
@@ -1509,8 +1500,70 @@ fn fn_aliases(f: &FnDecl, locals: &[String], names: &[String]) -> Vec<(String, E
             }
             _ => false,
         }
+    };
+    // (the call `c(…, n, …)` of a function rewritten for its argument there)
+    let passes = |x: &Expr, n: &str| {
+        let ExprKind::Call { callee, args } = &x.kind else { return None };
+        let ExprKind::Path(cp) = &callee.kind else { return None };
+        if cp.len() != 1 || locals.contains(&cp[0]) || args.iter().any(|a| matches!(a.kind, ExprKind::Named { .. })) {
+            return None;
+        }
+        let (_, pos, np) = cands.iter().find(|(c, ..)| *c == cp[0])?;
+        if args.len() != *np {
+            return None;
+        }
+        pos.iter().copied().find(|&k| matches!(&args[k].kind, ExprKind::Path(p) if p.len() == 1 && p[0] == n))
+    };
+    blocks_mut(&mut f.body, &mut |b| {
+        let mut i = 0;
+        while i < b.stmts.len() {
+            let Stmt::Let { name, mutable: false, ty: None, value, .. } = &b.stmts[i] else {
+                i += 1;
+                continue;
+            };
+            if !fits(name, value) {
+                i += 1;
+                continue;
+            }
+            let (name, value) = (name.clone(), value.clone());
+            let mut rest = Block { stmts: b.stmts[i + 1..].to_vec(), tail: b.tail.clone(), span: b.span };
+            let (mut reads, mut calls) = (0usize, 0usize);
+            rest.walk(&mut |x| {
+                if matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name) {
+                    reads += 1;
+                }
+                if passes(x, &name).is_some() {
+                    calls += 1;
+                }
+            });
+            if reads != 1 || calls != 1 {
+                i += 1;
+                continue;
+            }
+            rest.walk_mut(&mut |x| {
+                if let Some(k) = passes(x, &name)
+                    && let ExprKind::Call { args, .. } = &mut x.kind
+                {
+                    args[k] = value.clone();
+                }
+            });
+            b.stmts.truncate(i);
+            b.stmts.extend(rest.stmts);
+            b.tail = rest.tail;
+        }
     });
-    lets
+}
+
+/// Whether type `t` names any of `names` (a function's type parameters).
+fn mentions_any(t: &Type, names: &[String]) -> bool {
+    match t {
+        Type::Named(n, _) => names.contains(n),
+        Type::App(n, ts, _) => names.contains(n) || ts.iter().any(|x| mentions_any(x, names)),
+        Type::Array(x, _) | Type::Sized(x, _, _) | Type::Ptr(x, _) => mentions_any(x, names),
+        Type::Map(a, b, _) => mentions_any(a, names) || mentions_any(b, names),
+        Type::Tuple(ts, _) => ts.iter().any(|x| mentions_any(x, names)),
+        Type::Fn(ps, r, _) => ps.iter().any(|x| mentions_any(x, names)) || r.as_deref().is_some_and(|x| mentions_any(x, names)),
+    }
 }
 
 /// The parameters of `g` (by position) it only calls, or hands on unchanged

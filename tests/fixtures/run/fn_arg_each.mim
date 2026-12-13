@@ -47,5 +47,22 @@ fn main() {
     let add_m = x => x + m
     m = 10
     print(apply(xs, add_m))
+    // bound in an inner block and passed there
+    if k > 2 {
+        let inner = x => x * 100 + k
+        print(apply(xs, inner))
+    }
+    // the same name bound in two blocks: each its own, as values
+    if k > 2 {
+        let twin = x => x + 1
+        print(apply(xs, twin))
+    } else {
+        let twin = x => x - 1
+        print(apply(xs, twin))
+    }
+    // passed twice: as a value both times
+    let both_ways = x => x * x - k
+    print(apply(xs, both_ways))
+    print(apply(⍳ 3, both_ways))
     print(⍳ 100000 ¨ (i => i % 97) ▷ (ys => apply(ys, g)) ▷ +/)
 }

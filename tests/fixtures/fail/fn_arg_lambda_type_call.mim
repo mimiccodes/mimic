@@ -1,0 +1,10 @@
+// expect-error: E0401 this lambda gives `f64` where `call1`'s parameter `f` expects `fn(i64) -> i64`
+module main
+
+// as fn_arg_lambda_type, the parameter called rather than mapped with
+
+fn call1(xs: [i64], f: fn(i64) -> i64) -> i64 { f(xs[1]) }
+
+fn main() {
+    print(call1(⍳ 4, x => x / 2))
+}

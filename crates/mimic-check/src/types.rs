@@ -707,6 +707,14 @@ pub fn coerce_to(p: &Program, a: Ty, got: Ty) -> Result<Ty, String> {
     }
 }
 
+/// The function and parameter a lambda lifted by desugar was given to
+/// (`apply·fn3·f`: `apply`, `f`).
+fn hidden_lambda(name: &str) -> Option<(String, String)> {
+    let mut it = name.split('·');
+    let (g, n, prm) = (it.next()?, it.next()?, it.next()?);
+    (n.starts_with("fn") && it.next().is_none()).then(|| (g.to_string(), prm.to_string()))
+}
+
 /// A type for messages, naming user types.
 pub fn show(p: &Program, t: Ty) -> String {
     match t {
@@ -888,7 +896,17 @@ impl Infer<'_> {
             let FnKind::User(d) = &p.fns[k.0].kind else { continue };
             let prev = self.specs[&k].clone();
             let (module, file) = (self.p.fns[k.0].module, self.p.fns[k.0].file);
-            let path = self.p.fn_path(k.0).join("::");
+            // (a copy desugar made for a function argument, `apply·spec3`,
+            // or a lambda it lifted, `apply·fn3·f`: named as the user's
+            // function in messages)
+            let mut fp = self.p.fn_path(k.0);
+            let lambda = hidden_lambda(&self.p.fns[k.0].name);
+            if let Some(last) = fp.last_mut()
+                && let Some((base, _)) = last.split_once('·')
+            {
+                *last = base.to_string();
+            }
+            let path = fp.join("::");
             let mut w = Walk {
                 inf: self,
                 module,
@@ -965,7 +983,22 @@ impl Infer<'_> {
             if let Some(rt) = &d.ret {
                 match coerce_env(p, module, Some(rt), ret, &env) {
                     Ok(t) => ret = t,
-                    Err(m) => w.err(Diag::new(&C::TYPE_MISMATCH, format!("return value of `{path}`: {m}"), d.span)),
+                    Err(m) => {
+                        let msg = match &lambda {
+                            Some((g, prm)) => {
+                                let ps: Vec<String> = d.params.iter().filter_map(|q| q.ty.as_ref().map(|t| t.to_string())).collect();
+                                let m = format!("this lambda gives `{}` where `{g}`'s parameter `{prm}` expects `fn({}) -> {rt}`", show(p, ret), ps.join(", "));
+                                // (the declared type from here: the call of it
+                                // reports nothing more)
+                                if let Some(t) = ann_env(p, module, rt, &env) {
+                                    ret = t;
+                                }
+                                m
+                            }
+                            None => format!("return value of `{path}`: {m}"),
+                        };
+                        w.err(Diag::new(&C::TYPE_MISMATCH, msg, d.span))
+                    }
                 }
                 // `-> [i64]` (or `[f64]`) whose body gives a list of unknown
                 // type (`if … { [] } else { [x] }`): the declared list, the
