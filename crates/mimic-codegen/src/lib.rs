@@ -3915,7 +3915,11 @@ impl<'ctx> Cg<'ctx, '_> {
         // which function an IR difference comes from)
         let only = std::env::var("MIMIC_IR_ONLY").ok();
         // (not in coverage builds: the IR counts no lines)
-        let lowered = if use_ir && self.cov.is_none() && matches!(kind, Kind::Plain | Kind::Seq | Kind::Native | Kind::NativeSeq) && self.fj.quiet() && only.as_ref().is_none_or(|o| path.contains(o.as_str())) {
+        // (in a build with debug info, a function taking a map stays on the
+        // old path, as it did before maps had an IR type: the IR gives its
+        // `let`s no debug variables yet, and the debugger showed them there)
+        let dbg_map = self.dbg.is_some() && spec.params.iter().any(|t| matches!(t, Ty::Map(_)));
+        let lowered = if use_ir && !dbg_map && self.cov.is_none() && matches!(kind, Kind::Plain | Kind::Seq | Kind::Native | Kind::NativeSeq) && self.fj.quiet() && only.as_ref().is_none_or(|o| path.contains(o.as_str())) {
             let takes = self.consumed(k);
             mimic_ir::lower::function(self.p, k.0, spec.clone(), &takes, self).filter(|f| match mimic_ir::verify(f) {
                 Ok(()) => true,
