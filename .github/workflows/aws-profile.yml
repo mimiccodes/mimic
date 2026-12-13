@@ -4,10 +4,16 @@
 # own loop makes it faster; this counts what the core does in each variant
 # (tools/fwprofile.py): store-to-load forwarding, pipeline restarts, load
 # and store queue stalls. The machine is ended when the job ends, whatever
-# happens. By hand, from dev or main.
+# happens. By hand from main; from dev by a push that changes
+# .github/aws-profile.request (its first line: the EC2 type, then `spot`
+# or `on-demand`): GitHub starts a workflow by hand only from the default
+# branch.
 name: aws-profile
 
 on:
+  push:
+    branches: [dev]
+    paths: [".github/aws-profile.request"]
   workflow_dispatch:
     inputs:
       instance_type:
@@ -22,19 +28,43 @@ permissions:
   contents: read
 
 jobs:
+  # the machine asked for: the inputs by hand, the request file on a push
+  want:
+    runs-on: ubuntu-24.04
+    outputs:
+      type: ${{ steps.w.outputs.type }}
+      spot: ${{ steps.w.outputs.spot }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: w
+        env:
+          TYPE: ${{ inputs.instance_type }}
+          SPOT: ${{ inputs.spot }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            read -r TYPE MODE < .github/aws-profile.request
+            SPOT=$([ "${MODE:-on-demand}" = spot ] && echo true || echo false)
+          fi
+          case "$TYPE" in c8a.*|m8a.*|r8a.*) ;; *) echo "::error::not a Zen 5 type: $TYPE"; exit 1 ;; esac
+          echo "type=$TYPE" >> "$GITHUB_OUTPUT"
+          echo "spot=${SPOT:-false}" >> "$GITHUB_OUTPUT"
+          echo "machine: $TYPE (spot: ${SPOT:-false})"
+
   machine:
+    needs: want
     uses: ./.github/workflows/aws-runner.yml
     with:
       action: start
-      instance_type: ${{ inputs.instance_type }}
+      instance_type: ${{ needs.want.outputs.type }}
       arch: x86_64
-      spot: ${{ inputs.spot }}
+      spot: ${{ needs.want.outputs.spot == 'true' }}
       # bare metal takes several minutes to boot; the work itself a few
       max_minutes: 40
     secrets: inherit
 
   profile:
-    needs: machine
+    needs: [want, machine]
     runs-on: [self-hosted, "${{ needs.machine.outputs.label }}"]
     timeout-minutes: 25
     steps:
@@ -43,7 +73,7 @@ jobs:
       - name: The machine
         run: |
           {
-            echo "### AWS ${{ inputs.instance_type }}: $(nproc) cores, kernel $(uname -r)"
+            echo "### AWS ${{ needs.want.outputs.type }}: $(nproc) cores, kernel $(uname -r)"
             lscpu | sed -n 's/^Model name: *//p'
             lscpu | grep -E '^(Vendor ID|CPU family|Model|Hypervisor vendor|Virtualization type):' | sed 's/^/    /'
           } | tee -a "$GITHUB_STEP_SUMMARY"
@@ -93,7 +123,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: fenwick-profile-${{ inputs.instance_type }}
+          name: fenwick-profile-${{ needs.want.outputs.type }}
           path: |
             profile/*.md
             profile/*.txt
