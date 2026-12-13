@@ -2087,6 +2087,50 @@ impl<'ctx> Cg<'ctx, '_> {
         self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false)
     }
 
+    /// A list of numbers in registers put on the heap in runs of 4 (then
+    /// 2, then 1): the pairs of 16-byte registers a test reading it next
+    /// loads them in on arm64, each load finding its numbers in one store
+    /// (gridcheck's boxes 4% fewer cycles than a number at a time).
+    fn boxed_in_runs(&self, a: inkwell::values::ArrayValue<'ctx>, el: El) -> R<V<'ctx>> {
+        if el == El::Bool {
+            return self.boxed(V::A(a, el));
+        }
+        let n = a.get_type().len();
+        let i64t = self.ctx.i64_type();
+        let r = self.alloc_vec(if el == El::F64 { 1 } else { 0 }, i64t.const_int(n as u64, false))?;
+        let V::P(p, _) = r else { unreachable!() };
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[self.ctx.i32_type().const_int(1, false)], "data").s()? };
+        let et = self.el_ty(el);
+        let mut k = 0;
+        for w in [4u32, 2, 1] {
+            while k + w <= n {
+                let ep = unsafe { self.b.build_in_bounds_gep(et, data, &[i64t.const_int(k as u64, false)], "").s()? };
+                if w == 1 {
+                    self.b.build_store(ep, self.b.build_extract_value(a, k, "").s()?).s()?;
+                } else {
+                    let mut vec = match et {
+                        BasicTypeEnum::FloatType(t) => t.vec_type(w).get_undef(),
+                        _ => i64t.vec_type(w).get_undef(),
+                    };
+                    for j in 0..w {
+                        let x = self.b.build_extract_value(a, k + j, "").s()?;
+                        vec = self.b.build_insert_element(vec, x, i64t.const_int(j as u64, false), "").s()?;
+                    }
+                    self.b.build_store(ep, vec).s()?.set_alignment(8).map_err(|e| e.to_string())?;
+                }
+                k += w;
+            }
+        }
+        Ok(r)
+    }
+
+    /// Code for an x86 machine (32 or 64 bits).
+    fn is_x86(&self) -> bool {
+        let t = self.module.get_triple();
+        let t = t.as_str().to_string_lossy();
+        t.starts_with("x86") || t.starts_with("i686") || t.starts_with("i386")
+    }
+
     fn heap_ty(&self) -> inkwell::types::StructType<'ctx> {
         let i32t = self.ctx.i32_type();
         self.ctx.struct_type(&[self.ptr.array_type(3).into(), i32t.array_type(3).into(), self.ptr.into()], false)
@@ -2435,33 +2479,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let V::P(p, _) = r else { unreachable!() };
                 let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[self.ctx.i32_type().const_int(1, false)], "data").s()? };
                 let et: BasicTypeEnum = if el == El::Bool { self.ctx.i8_type().into() } else { self.el_ty(el) };
-                // numbers in the widths a test reading the list next
-                // loads them in, so each load finds its numbers in one store
-                // (a load over several stores, or part of a wider one, may
-                // wait for memory): arm64 reads pairs of 16-byte registers,
-                // so runs of 4; x86 reads numbers one by one (see
-                // perm_range_all), so one at a time
-                let x86 = self.module.get_triple().as_str().to_string_lossy().starts_with("x86");
-                let widths: &[u32] = if x86 { &[] } else { &[4, 2] };
-                let mut k0 = 0;
-                if el != El::Bool {
-                    for &w in widths {
-                        while k0 + w <= n {
-                            let mut vec = match et {
-                                BasicTypeEnum::FloatType(t) => t.vec_type(w).get_undef(),
-                                _ => self.ctx.i64_type().vec_type(w).get_undef(),
-                            };
-                            for j in 0..w {
-                                let x = self.b.build_extract_value(a, k0 + j, "").s()?;
-                                vec = self.b.build_insert_element(vec, x, self.ctx.i64_type().const_int(j as u64, false), "").s()?;
-                            }
-                            let ep = unsafe { self.b.build_in_bounds_gep(et, data, &[self.ctx.i64_type().const_int(k0 as u64, false)], "").s()? };
-                            self.b.build_store(ep, vec).s()?.set_alignment(8).map_err(|e| e.to_string())?;
-                            k0 += w;
-                        }
-                    }
-                }
-                for k in k0..n {
+                for k in 0..n {
                     let x = self.b.build_extract_value(a, k, "").s()?;
                     let x: BasicValueEnum = if el == El::Bool { self.b.build_int_z_extend(x.into_int_value(), self.ctx.i8_type(), "").s()?.into() } else { x };
                     let ep = unsafe { self.b.build_in_bounds_gep(et, data, &[self.ctx.i64_type().const_int(k as u64, false)], "").s()? };
@@ -8318,23 +8336,6 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(step);
         let ep = unsafe { self.b.build_in_bounds_gep(i64t, data, &[i], "").s()? };
         let x = self.b.build_load(i64t, ep, "x").s()?.into_int_value();
-        // x86: each number read on its own, through an empty piece of
-        // assembly (nothing emitted). Unrolled, LLVM read a group of nine as
-        // one 64-byte load and the rest, and a group just written a number
-        // at a time (a column) cannot be forwarded to that load: it waited
-        // for memory, half of gridcheck's time on Zen 4. arm64 forwards
-        // these (and its wide reads measured faster there).
-        let x = if self.module.get_triple().as_str().to_string_lossy().starts_with("x86") {
-            let fty = i64t.fn_type(&[i64t.into()], false);
-            let asm = self.ctx.create_inline_asm(fty, String::new(), "=r,0".into(), false, false, None, false);
-            let call = self.b.build_indirect_call(fty, asm, &[x.into()], "").s()?;
-            for (name, v) in [("memory", 0), ("nounwind", 0), ("willreturn", 0), ("nofree", 0), ("nosync", 0)] {
-                call.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(name), v));
-            }
-            call.try_as_basic_value().basic().unwrap().into_int_value()
-        } else {
-            x
-        };
         let k = self.b.build_int_sub(x, c, "").s()?;
         let outside = self.b.build_int_compare(IntPredicate::UGE, k, n, "").s()?;
         let out1 = self.b.build_or(out, self.b.build_int_z_extend(outside, i64t, "").s()?, "").s()?;
@@ -11782,6 +11783,11 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         let Ty::Arr(El::Rows(rid), _) = self.ty_of(&args[0]) else { return Ok(None) };
         let row_t = types::rows_of(rid);
+        // rows of a stated length (`⍳ 9 ¨ …`) made one at a time too, and a
+        // list of rows held released inline: not on x86, where gridcheck
+        // measured 3-13% slower on Zen 3 (the rows stored just before the
+        // test's wide loads read them); arm64 7-17% faster
+        let sized_ok = !self.is_x86();
         // the test: its function, what it captures, and an i32 0 when it is
         // the native kind (a fresh native stack)
         let (test, tcaps, native): (FunctionValue<'ctx>, Vec<(String, Ty)>, bool) = match &args[1].kind {
@@ -11825,7 +11831,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 if ma.len() == 2
                     && matches!(&ma[0].kind, ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1 && self.ty_of(&ia[0]) == Ty::I64)
                     && matches!(&ma[1].kind, ExprKind::Lambda { params, body } if params.len() == 1 && !mimic_ir::heavy_body(self.p, self.cur_mod, body))
-                    && self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&ma[1]))).is_some_and(|(pts, rt)| pts.first() == Some(&Ty::I64) && same_rows(*rt, row_t)) =>
+                    && self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&ma[1]))).is_some_and(|(pts, rt)| pts.first() == Some(&Ty::I64) && (*rt == row_t || (sized_ok && same_rows(*rt, row_t)))) =>
             {
                 Some(ma)
             }
@@ -11893,8 +11899,10 @@ impl<'ctx> Cg<'ctx, '_> {
                 let r = self.b.build_call(*mf, &a, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the function gave nothing")?;
                 // (a row of a length the program states comes in registers:
                 // put on the heap for the test, released after it)
-                let r = self.val_of(r, *mt, true);
-                let r = self.boxed(r)?;
+                let r = match self.val_of(r, *mt, true) {
+                    V::A(a, el) => self.boxed_in_runs(a, el)?,
+                    v => self.boxed(v)?,
+                };
                 self.basic(r).into_pointer_value()
             }
             (None, Some((_, data))) => {
@@ -11927,10 +11935,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let ended = self.b.build_int_compare(IntPredicate::SGE, i, n, "").s()?;
         let res = if all { ended } else { self.b.build_not(ended, "").s()? };
         // (a list of rows made here: its rows and itself given back inline)
-        if let Some((v, _)) = held
-            && let V::P(p, true) = v
-        {
-            self.release_typed(p, self.ty_of(&args[0]))?;
+        if let Some((v, _)) = held {
+            match v {
+                V::P(p, true) if sized_ok => self.release_typed(p, self.ty_of(&args[0]))?,
+                _ => self.drop_tmp(v)?,
+            }
         }
         Ok(Some(V::B(res)))
     }
@@ -12064,15 +12073,15 @@ fn key_fits(class: char, k: Ty) -> bool {
     }
 }
 
-/// Where `e` reads `name`, through operators, calls, primitives and indexing
-/// only: `Some(true)` on the right of an `and` / `or` (computed only when the
-/// left side leaves it open), `Some(false)` elsewhere, `None` when not reached.
 /// Two list types holding the same kind of element, whatever lengths they
 /// state (`[i64 × 9]` made where `[i64]` is tested).
 fn same_rows(a: Ty, b: Ty) -> bool {
     matches!((a, b), (Ty::Arr(x, _), Ty::Arr(y, _)) if x == y)
 }
 
+/// Where `e` reads `name`, through operators, calls, primitives and indexing
+/// only: `Some(true)` on the right of an `and` / `or` (computed only when the
+/// left side leaves it open), `Some(false)` elsewhere, `None` when not reached.
 fn cond_use(e: &Expr, name: &str, cond: bool) -> Option<bool> {
     match &e.kind {
         ExprKind::Path(p) => (p.len() == 1 && p[0] == name).then_some(cond),
