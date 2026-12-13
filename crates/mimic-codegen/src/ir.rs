@@ -1286,7 +1286,16 @@ impl<'ctx> Cg<'ctx, '_> {
                 Op::Drop(v) if self.reg_lists.contains_key(&v.0) => self.null(),
                 Op::Drop(v) => {
                     let x = get(vals, *v)?;
-                    self.drop_tmp(x)?;
+                    // a list of lists of numbers: its rows and itself given
+                    // back without the runtime, as on the old path
+                    // (release_typed). A caller taken onto the IR by a
+                    // helper inlined there released a sudoku grid of nine
+                    // rows through mim_release, a row at a time.
+                    let rows = self.heap_ok().then(|| def_in(&f.body, *v).map(|d| checker_ty(d.ty))).flatten().filter(|t| self.rows_in(*t));
+                    match (x, rows) {
+                        (V::P(p, true), Some(t)) => self.release_typed(p, t)?,
+                        (x, _) => self.drop_tmp(x)?,
+                    }
                     self.null()
                 }
                 // a list computed element by element: one loop (owned)
