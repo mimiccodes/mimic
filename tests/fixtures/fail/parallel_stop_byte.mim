@@ -1,0 +1,10 @@
+// expect-panic: bytes::from: 60000 at index 60000 is not a byte (0 … 255)
+module main
+
+// every value from index 60,000 on is not a byte: on any number of cores
+// the stop names the first, as on one (each chunk of the parallel pass
+// stops at its own first; the lowest chunk's is the one reported)
+fn main() {
+    let n = 200000
+    print(⍳ n ¨ (i => if i >= 60000 { i } else { i % 256 }) ▷ bytes::from ▷ +/)
+}

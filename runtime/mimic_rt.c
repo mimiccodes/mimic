@@ -159,8 +159,11 @@ static int64_t floordiv(int64_t x, int64_t y) {
 enum { TY_INT = 1, TY_FLOAT, TY_BOOL, TY_CHAR, TY_STR, TY_INTVEC, TY_FLOATVEC, TY_BOOLVEC, TY_FN, TY_BYTES, TY_F32, TY_I32, TY_F32VEC, TY_I32VEC };
 
 static void park_forever(void);
+static void stop_in_order(void);
 
 void mim_panic(const char *msg) {
+    /* in a parallel pass: the stop of the lowest chunk is the one reported */
+    stop_in_order();
     /* Several worker threads may panic at once: only the first reports and
      * exits (exit() is not safe to call concurrently); the rest park. */
     static int panicking = 0;
@@ -315,18 +318,28 @@ typedef struct {
     int64_t active;    /* workers attached (guarded by g_mu) */
 } mim_job;
 
+/* The job and chunk this thread is running (job NULL outside a parallel
+ * pass): plain stores, read only by a stop on this thread (stop_in_order) */
+typedef struct {
+    mim_job *job;
+    int64_t chunk;
+} run_slot;
+static _Thread_local run_slot t_run;
+
 static mim_mutex g_mu;
 static mim_cond g_work, g_done;
 static mim_job *g_job = NULL;
 static uint64_t g_gen = 0;
 static int g_started = 0;
 
-static void run_chunks(mim_job *j) {
+static void run_chunks(mim_job *j, run_slot *slot) {
+    slot->job = j;
     for (;;) {
         int64_t c = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED);
-        if (c >= j->nchunks) return;
+        if (c >= j->nchunks) break;
         int64_t lo = c * j->grain, hi = lo + j->grain;
         if (hi > j->n) hi = j->n;
+        slot->chunk = c;
         j->fn(j->ctx, lo, hi);
         if (__atomic_sub_fetch(&j->remaining, 1, __ATOMIC_ACQ_REL) == 0) {
             mutex_lock(&g_mu);
@@ -334,6 +347,48 @@ static void run_chunks(mim_job *j) {
             mutex_unlock(&g_mu);
         }
     }
+    slot->job = NULL;
+}
+
+/* A stop (a panic) inside a chunk of a parallel pass names what the
+ * program met first in order, as on one core: an index out of bounds, a
+ * value not a byte. Chunks run their elements in order and are claimed in
+ * order, so the lowest chunk that stops has the first one, and every chunk
+ * before it has been claimed. The chunk records itself, takes the chunks
+ * nobody has claimed out of the pass (none of them starts), and waits for
+ * the chunks claimed before it to finish (or stop too); the lowest then
+ * reports, the others park. A pass that does not stop pays nothing for
+ * this beyond plain stores of its job and chunk: all the bookkeeping is
+ * here, and a stop always ends the program, so it is never reset. There
+ * is no time limit: a chunk before it that never finishes would keep one
+ * core from reaching the stop too, and the runtime holds no lock while it
+ * stops. (Fork-join's chunks are its workers, not elements in order: a
+ * stop there reports at once.) */
+static int64_t g_stop_chunk = INT64_MAX; /* atomic: the lowest chunk stopped */
+static int64_t g_stop_parked = 0;        /* atomic: chunks stopped, waiting here */
+static void fj_worker(void *ctx, int64_t lo, int64_t hi);
+
+static void stop_in_order(void) {
+    mim_job *j = t_run.job;
+    if (!j || j->fn == fj_worker) return;
+    t_run.job = NULL; /* a stop while stopping reports at once */
+    int64_t c = t_run.chunk;
+    int64_t s = __atomic_load_n(&g_stop_chunk, __ATOMIC_ACQUIRE);
+    while (c < s && !__atomic_compare_exchange_n(&g_stop_chunk, &s, c, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    }
+    __atomic_add_fetch(&g_stop_parked, 1, __ATOMIC_ACQ_REL);
+    /* the chunks nobody has claimed: never started, no longer waited for */
+    int64_t from = __atomic_exchange_n(&j->next, j->nchunks, __ATOMIC_ACQ_REL);
+    if (from < j->nchunks) __atomic_sub_fetch(&j->remaining, j->nchunks - from, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&j->remaining, __ATOMIC_ACQUIRE) > __atomic_load_n(&g_stop_parked, __ATOMIC_ACQUIRE)) {
+#ifdef _WIN32
+        Sleep(1);
+#else
+        struct timespec ms = {0, 1000000};
+        nanosleep(&ms, NULL);
+#endif
+    }
+    if (__atomic_load_n(&g_stop_chunk, __ATOMIC_ACQUIRE) != c) park_forever();
 }
 
 #ifdef _WIN32
@@ -345,6 +400,7 @@ static void *worker(void *arg)
     (void)arg;
     t_in_parallel = 1;
     prof_register("worker");
+    run_slot *slot = &t_run;
     uint64_t seen = 0;
     mutex_lock(&g_mu);
     for (;;) {
@@ -358,7 +414,7 @@ static void *worker(void *arg)
         mim_job *j = g_job;
         j->active++;
         mutex_unlock(&g_mu);
-        run_chunks(j);
+        run_chunks(j, slot);
         mutex_lock(&g_mu);
         if (--j->active == 0) cond_broadcast(&g_done);
     }
@@ -392,6 +448,7 @@ typedef int mim_mutex;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
 #define mutex_trylock(m) ((void)(m), 1)
+static void stop_in_order(void) {}
 #endif /* MIM_THREADS */
 
 /* Run fn over [0, n) in chunks of `grain`, in parallel when worthwhile.
@@ -412,7 +469,7 @@ static void parallel_for_grain(int64_t n, int64_t grain, mim_task fn, void *ctx)
         cond_broadcast(&g_work);
         mutex_unlock(&g_mu);
         t_in_parallel = 1;
-        run_chunks(&j);
+        run_chunks(&j, &t_run);
         t_in_parallel = 0;
         mutex_lock(&g_mu);
         PROF_IDLE(1);
@@ -781,7 +838,7 @@ int32_t mim_fj_enter(void) {
 void mim_fj_leave(void) {
 #if MIM_THREADS
     __atomic_store_n(&g_fj_done, 1, __ATOMIC_RELEASE);
-    run_chunks(&g_fj_job); /* workers that never came: their parts end at once */
+    run_chunks(&g_fj_job, &t_run); /* workers that never came: their parts end at once */
     mutex_lock(&g_mu);
     while (__atomic_load_n(&g_fj_job.remaining, __ATOMIC_ACQUIRE) > 0) cond_wait(&g_done, &g_mu);
     g_job = NULL;
@@ -5271,3 +5328,14 @@ void *mim_dataptr(mim_val *v) {
 /* lists and maps handed over by compiled code, changed in place (last, so
  * the code of everything above stays where it is) */
 #include "mimic_own.c"
+
+/* (last in the runtime, so that adding them moves no other function:
+ * programs that never call them keep their code where it was) */
+/* `if has(m, k) { … m[k] … }`: the index of k's entry, or -1; the branch
+ * then reads the value once (mim_map_word_at) */
+int64_t mim_map_entry_i(mim_val *m, int64_t k) { return map_find_i(map_check(m, "has"), k, NULL); }
+int64_t mim_map_entry_f(mim_val *m, double k) { return map_find_f(map_check(m, "has"), k, NULL); }
+int64_t mim_map_entry_s(mim_val *m, mim_val *k) { return map_find_s(map_check(m, "has"), k, NULL, NULL); }
+
+/* entry e's value as a word of kind vk */
+uint64_t mim_map_word_at(mim_val *m, int64_t e, int64_t vk) { return val_word_as(m, e, (int)vk); }
