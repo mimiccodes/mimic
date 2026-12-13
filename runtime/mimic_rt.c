@@ -316,14 +316,15 @@ typedef struct {
     int64_t next;      /* atomic: next chunk to claim */
     int64_t remaining; /* atomic: chunks not yet finished */
     int64_t active;    /* workers attached (guarded by g_mu) */
-    int64_t stop;      /* atomic: the lowest chunk that stopped the program (nchunks: none) */
-    int64_t parked;    /* atomic: chunks that stopped it, waiting in stop_in_order */
-    int64_t ordered;   /* chunks in the order of the elements (not fork-join's workers) */
 } mim_job;
 
-/* the job and chunk this thread is running (NULL outside a parallel pass) */
-static _Thread_local mim_job *t_job = NULL;
-static _Thread_local int64_t t_chunk = 0;
+/* The job and chunk this thread is running (job NULL outside a parallel
+ * pass): plain stores, read only by a stop on this thread (stop_in_order) */
+typedef struct {
+    mim_job *job;
+    int64_t chunk;
+} run_slot;
+static _Thread_local run_slot t_run;
 
 static mim_mutex g_mu;
 static mim_cond g_work, g_done;
@@ -331,51 +332,55 @@ static mim_job *g_job = NULL;
 static uint64_t g_gen = 0;
 static int g_started = 0;
 
-static void run_chunks(mim_job *j) {
-    t_job = j;
+static void run_chunks(mim_job *j, run_slot *slot) {
+    slot->job = j;
     for (;;) {
         int64_t c = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED);
         if (c >= j->nchunks) break;
-        /* (past a chunk that stopped the program: not run) */
-        if (c < __atomic_load_n(&j->stop, __ATOMIC_RELAXED)) {
-            int64_t lo = c * j->grain, hi = lo + j->grain;
-            if (hi > j->n) hi = j->n;
-            t_chunk = c;
-            j->fn(j->ctx, lo, hi);
-        }
+        int64_t lo = c * j->grain, hi = lo + j->grain;
+        if (hi > j->n) hi = j->n;
+        slot->chunk = c;
+        j->fn(j->ctx, lo, hi);
         if (__atomic_sub_fetch(&j->remaining, 1, __ATOMIC_ACQ_REL) == 0) {
             mutex_lock(&g_mu);
             cond_broadcast(&g_done);
             mutex_unlock(&g_mu);
         }
     }
-    t_job = NULL;
+    slot->job = NULL;
 }
 
 /* A stop (a panic) inside a chunk of a parallel pass names what the
  * program met first in order, as on one core: an index out of bounds, a
  * value not a byte. Chunks run their elements in order and are claimed in
  * order, so the lowest chunk that stops has the first one, and every chunk
- * before it has been claimed. The chunk records itself, the chunks not
- * claimed yet are taken out (none of them starts), and it waits for the
- * chunks claimed before it to finish (or stop too); the lowest then
- * reports, the others park. Nothing changes for a pass that does not stop:
- * one load per chunk. There is no time limit: a chunk before it that never
- * finishes would keep one core from reaching the stop too, and the runtime
- * holds no lock while it stops. */
+ * before it has been claimed. The chunk records itself, takes the chunks
+ * nobody has claimed out of the pass (none of them starts), and waits for
+ * the chunks claimed before it to finish (or stop too); the lowest then
+ * reports, the others park. A pass that does not stop pays nothing for
+ * this beyond plain stores of its job and chunk: all the bookkeeping is
+ * here, and a stop always ends the program, so it is never reset. There
+ * is no time limit: a chunk before it that never finishes would keep one
+ * core from reaching the stop too, and the runtime holds no lock while it
+ * stops. (Fork-join's chunks are its workers, not elements in order: a
+ * stop there reports at once.) */
+static int64_t g_stop_chunk = INT64_MAX; /* atomic: the lowest chunk stopped */
+static int64_t g_stop_parked = 0;        /* atomic: chunks stopped, waiting here */
+static void fj_worker(void *ctx, int64_t lo, int64_t hi);
+
 static void stop_in_order(void) {
-    mim_job *j = t_job;
-    if (!j || !j->ordered) return;
-    t_job = NULL; /* a stop while stopping reports at once */
-    int64_t c = t_chunk;
-    int64_t s = __atomic_load_n(&j->stop, __ATOMIC_ACQUIRE);
-    while (c < s && !__atomic_compare_exchange_n(&j->stop, &s, c, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    mim_job *j = t_run.job;
+    if (!j || j->fn == fj_worker) return;
+    t_run.job = NULL; /* a stop while stopping reports at once */
+    int64_t c = t_run.chunk;
+    int64_t s = __atomic_load_n(&g_stop_chunk, __ATOMIC_ACQUIRE);
+    while (c < s && !__atomic_compare_exchange_n(&g_stop_chunk, &s, c, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
     }
-    __atomic_add_fetch(&j->parked, 1, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&g_stop_parked, 1, __ATOMIC_ACQ_REL);
     /* the chunks nobody has claimed: never started, no longer waited for */
     int64_t from = __atomic_exchange_n(&j->next, j->nchunks, __ATOMIC_ACQ_REL);
     if (from < j->nchunks) __atomic_sub_fetch(&j->remaining, j->nchunks - from, __ATOMIC_ACQ_REL);
-    while (__atomic_load_n(&j->remaining, __ATOMIC_ACQUIRE) > __atomic_load_n(&j->parked, __ATOMIC_ACQUIRE)) {
+    while (__atomic_load_n(&j->remaining, __ATOMIC_ACQUIRE) > __atomic_load_n(&g_stop_parked, __ATOMIC_ACQUIRE)) {
 #ifdef _WIN32
         Sleep(1);
 #else
@@ -383,7 +388,7 @@ static void stop_in_order(void) {
         nanosleep(&ms, NULL);
 #endif
     }
-    if (__atomic_load_n(&j->stop, __ATOMIC_ACQUIRE) != c) park_forever();
+    if (__atomic_load_n(&g_stop_chunk, __ATOMIC_ACQUIRE) != c) park_forever();
 }
 
 #ifdef _WIN32
@@ -395,6 +400,7 @@ static void *worker(void *arg)
     (void)arg;
     t_in_parallel = 1;
     prof_register("worker");
+    run_slot *slot = &t_run;
     uint64_t seen = 0;
     mutex_lock(&g_mu);
     for (;;) {
@@ -408,7 +414,7 @@ static void *worker(void *arg)
         mim_job *j = g_job;
         j->active++;
         mutex_unlock(&g_mu);
-        run_chunks(j);
+        run_chunks(j, slot);
         mutex_lock(&g_mu);
         if (--j->active == 0) cond_broadcast(&g_done);
     }
@@ -454,7 +460,7 @@ static void parallel_for_grain(int64_t n, int64_t grain, mim_task fn, void *ctx)
 #if MIM_THREADS
     if (g_nthreads > 1 && nchunks > 1 && !t_in_parallel) {
         if (!g_started) start_pool();
-        mim_job j = {fn, ctx, n, nchunks, grain, 0, nchunks, 0, nchunks, 0, 1};
+        mim_job j = {fn, ctx, n, nchunks, grain, 0, nchunks, 0};
         prof_job();
         mutex_lock(&g_mu);
         __atomic_store_n(&mim_fj_open, 0, __ATOMIC_RELAXED); /* no regions inside */
@@ -463,7 +469,7 @@ static void parallel_for_grain(int64_t n, int64_t grain, mim_task fn, void *ctx)
         cond_broadcast(&g_work);
         mutex_unlock(&g_mu);
         t_in_parallel = 1;
-        run_chunks(&j);
+        run_chunks(&j, &t_run);
         t_in_parallel = 0;
         mutex_lock(&g_mu);
         PROF_IDLE(1);
@@ -813,7 +819,7 @@ int32_t mim_fj_enter(void) {
     __atomic_store_n(&mim_fj_open, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_fj_done, 0, __ATOMIC_RELAXED);
     int64_t w = g_nthreads - 1;
-    mim_job j = {fj_worker, NULL, w, w, 1, 0, w, 0, w, 0, 0};
+    mim_job j = {fj_worker, NULL, w, w, 1, 0, w, 0};
     prof_job();
     g_fj_job = j;
     g_job = &g_fj_job;
@@ -832,7 +838,7 @@ int32_t mim_fj_enter(void) {
 void mim_fj_leave(void) {
 #if MIM_THREADS
     __atomic_store_n(&g_fj_done, 1, __ATOMIC_RELEASE);
-    run_chunks(&g_fj_job); /* workers that never came: their parts end at once */
+    run_chunks(&g_fj_job, &t_run); /* workers that never came: their parts end at once */
     mutex_lock(&g_mu);
     while (__atomic_load_n(&g_fj_job.remaining, __ATOMIC_ACQUIRE) > 0) cond_wait(&g_done, &g_mu);
     g_job = NULL;
