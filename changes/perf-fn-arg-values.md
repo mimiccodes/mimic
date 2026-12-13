@@ -1,0 +1,3 @@
+Changed
+- A function mapping a list with its function parameter (`fn apply(xs: [f64], f: fn(f64) -> f64) { xs ¨ f }`) is copied for the function or lambda it is given, as one calling the parameter already was: each element a direct, typed call instead of a call through a boxed function value. 8,192 floats mapped 2,000 times: 24.4 G → 0.093 G instructions (M3 Pro).
+- A variable bound once to a function or a lambda (`let g = x => x * k`, neither it nor what the lambda captures changed later) passed to such a function is copied for as the function it holds; its `let` is gone when nothing else reads it, so the caller no longer holds a function value either.

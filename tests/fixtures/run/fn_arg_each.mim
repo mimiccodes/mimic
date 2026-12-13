@@ -1,0 +1,51 @@
+module main
+
+// A function mapping a list with a function parameter (`xs ¨ f`) is
+// copied for the function it is given, as one calling it is; a function
+// value bound once to a variable is passed as the function it holds.
+
+fn apply(xs: [i64], f: fn(i64) -> i64) -> [i64] { xs ¨ f }
+
+fn apply_f(xs: [f64], f: fn(f64) -> f64) -> f64 { xs ¨ f ▷ +/ }
+
+// mapped and called
+fn both(xs: [i64], f: fn(i64) -> i64) -> i64 { (xs ¨ f ▷ +/) + f(≢ xs) }
+
+// handed on to itself, mapping at the end
+fn deep(xs: [i64], f: fn(i64) -> i64, n: i64) -> [i64] {
+    if n == 0 { xs ¨ f } else { deep(xs ¨ (x => x + 1), f, n - 1) }
+}
+
+fn sq(x: i64) -> i64 { x * x }
+
+fn run(b: [i64], p: i64, more: fn(i64) -> bool) -> i64 {
+    p ▷ settle(q => q + 1, q => q == ≢ b or not more(b[q]))
+}
+
+fn main() {
+    let xs = ⍳ 8
+    print(apply(xs, sq))
+    print(apply(xs, x => x * 3 + 1))
+    let k = 5
+    print(apply(xs, x => x % k))
+    print(apply_f([1.5 2.5 4.0], x => x * x))
+    print(both(xs, x => x + k))
+    print(deep(xs, x => x * k, 3))
+    // variables bound once to a function or a lambda
+    let f = sq
+    print(apply(xs, f))
+    let g = x => x * k - 1
+    print(apply(xs, g))
+    print(both(xs, g))
+    let digit = c => c >= 48 and c <= 57
+    print(run([49 50 51 97 98], 0, digit))
+    // a variable bound to one of two: passed as a value, as before
+    let h = if k > 2 { sq } else { (x => x) }
+    print(apply(xs, h))
+    // a variable named again later: passed as a value, as before
+    let mut m = 2
+    let add_m = x => x + m
+    m = 10
+    print(apply(xs, add_m))
+    print(⍳ 100000 ¨ (i => i % 97) ▷ (ys => apply(ys, g)) ▷ +/)
+}
