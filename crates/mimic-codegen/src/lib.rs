@@ -2435,14 +2435,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 let V::P(p, _) = r else { unreachable!() };
                 let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[self.ctx.i32_type().const_int(1, false)], "data").s()? };
                 let et: BasicTypeEnum = if el == El::Bool { self.ctx.i8_type().into() } else { self.el_ty(el) };
-                // numbers in runs of 8 (x86), 4 and 2, the widths a test
-                // reading the list next loads them in (as LLVM vectorises
-                // it): each load then finds its numbers in one store (a wide
-                // load over several narrower stores waits for memory: x86,
-                // 64-byte loads with AVX-512). Elsewhere (arm64: pairs of
-                // 16-byte registers either way) runs of 4 measured faster.
+                // numbers in the widths a test reading the list next
+                // loads them in, so each load finds its numbers in one store
+                // (a load over several stores, or part of a wider one, may
+                // wait for memory): arm64 reads pairs of 16-byte registers,
+                // so runs of 4; x86 reads numbers one by one (see
+                // perm_range_all), so one at a time
                 let x86 = self.module.get_triple().as_str().to_string_lossy().starts_with("x86");
-                let widths: &[u32] = if x86 { &[8, 4, 2] } else { &[4, 2] };
+                let widths: &[u32] = if x86 { &[] } else { &[4, 2] };
                 let mut k0 = 0;
                 if el != El::Bool {
                     for &w in widths {
