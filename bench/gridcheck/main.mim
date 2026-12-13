@@ -1,0 +1,51 @@
+module main
+
+// gridcheck: 400,000 9 × 9 grids, each a sudoku pattern with its digits
+// turned by a random number of places, a third of them with two cells
+// (anywhere) traded, checked: every row, column and 3 × 3 box must hold
+// 1 … 9 once (sorted, it is 1 … 9). The grids are lists of rows, the
+// columns and boxes lists made from them, the trade a helper giving a new
+// grid. Prints how many grids are sudokus. The reference is
+// bench/gridcheck/ref.py.
+
+fn lcg(x: i64) -> i64 { (x * 6364136223846793005 + 1442695040888963407) >>> 1 }
+
+fn pattern(r: i64, c: i64, t: i64) -> i64 { (3 * (r % 3) + r div 3 + c + t) % 9 + 1 }
+
+fn once_each(xs: [i64]) -> bool { all(sort(xs) == ⍳ 9 + 1) }
+
+fn rows_ok(g: [[i64]]) -> bool { all(g ¨ once_each) }
+
+fn sudoku(g: [[i64]]) -> bool {
+    let cols = ⍳ 9 ¨ (c => g ¨ (row => row[c]))
+    let boxes = ⍳ 9 ¨ (b => ⍳ 9 ¨ (i => g[3 * (b div 3) + i div 3][3 * (b % 3) + i % 3]))
+    rows_ok(g) and all(cols ¨ once_each) and all(boxes ¨ once_each)
+}
+
+// cells p and q (0 … 80, in reading order) traded
+fn trade(g: [[i64]], p: i64, q: i64) -> [[i64]] {
+    let (r1, c1, r2, c2) = (p div 9, p % 9, q div 9, q % 9)
+    let mut h = g
+    h[r1] = put(h[r1], c1, g[r2][c2])
+    h[r2] = put(h[r2], c2, g[r1][c1])
+    h
+}
+
+fn tally(n: i64, x: i64, good: i64) -> i64 {
+    if n == 0 { good } else {
+        let x1 = lcg(x)
+        let t = x1 % 9
+        let g0 = ⍳ 9 ¨ (r => ⍳ 9 ¨ (c => pattern(r, c, t)))
+        let x2 = lcg(x1)
+        if x2 % 3 == 0 {
+            let g = trade(g0, (x2 >>> 8) % 81, (x2 >>> 20) % 81)
+            tally(n - 1, x2, good + if sudoku(g) { 1 } else { 0 })
+        } else {
+            tally(n - 1, x2, good + if sudoku(g0) { 1 } else { 0 })
+        }
+    }
+}
+
+fn main() {
+    print(tally(400000, 7, 0))
+}
