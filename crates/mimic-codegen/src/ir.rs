@@ -1334,7 +1334,11 @@ impl<'ctx> Cg<'ctx, '_> {
             if !lazies.is_empty() {
                 return None;
             }
-            cands.extend(uses.iter().filter(|(n, _, ty)| *n == name && matches!(ty, mimic_ir::Ty::List(Ty::Arr(e2, _)) if *e2 == el)).map(|u| u.1));
+            // (decided on the IR value, not the name: `let b = a`, or one
+            // list handed to a helper as two parameters, is one value under
+            // two names, held once; read under the other name, it would be
+            // read after it was written over)
+            cands.extend(uses.iter().filter(|(n, v, ty)| *n == name && matches!(ty, mimic_ir::Ty::List(Ty::Arr(e2, _)) if *e2 == el) && uses.iter().all(|(m, w, _)| m == n || w != v)).map(|u| u.1));
         } else if !leaves(t, el, &mut cands) {
             return None;
         }
