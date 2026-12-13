@@ -856,7 +856,6 @@ pub fn check(p: &Program, opts: &Options) -> Vec<FileDiag> {
                     scopes: Vec::new(),
                     lambda_floor: 0,
                     loops: 0,
-                    sized: HashMap::new(),
                     matrices: HashSet::new(),
                     unsafe_depth: 0,
                     type_params: d.type_params.clone(),
@@ -888,7 +887,6 @@ pub fn check(p: &Program, opts: &Options) -> Vec<FileDiag> {
             scopes: Vec::new(),
             lambda_floor: 0,
             loops: 0,
-            sized: HashMap::new(),
             matrices: HashSet::new(),
             unsafe_depth: 0,
             type_params: td.decl.params.clone(),
@@ -960,6 +958,11 @@ struct Var {
     mutable: bool,
     /// where it was declared (`let …`, a parameter, a pattern binding)
     span: Span,
+    /// declared with a sized list type (`[f64 × 3]`), or bound to a call of
+    /// a function declared to return one: its length (a constant index
+    /// outside it is refused, E0217). Scoped as the name is: a lambda's
+    /// parameter of the same name hides it
+    sized: Option<u64>,
 }
 
 struct Checker<'a> {
@@ -971,9 +974,6 @@ struct Checker<'a> {
     lambda_floor: usize,
     /// loops (`while`, `for`) around the statement, in this function
     loops: usize,
-    /// the function's names declared with a sized list type (`[f64 × 3]`)
-    /// and their lengths: a constant index outside one is refused (E0217)
-    sized: HashMap<String, u64>,
     /// the function's names bound to a matrix (`xs ▷ reshape([n 3])`,
     /// `⍉`, `⊠`): `m ¨ (px => px[0])` indexes a number (E0401)
     matrices: HashSet<String>,
@@ -1016,7 +1016,14 @@ impl Checker<'_> {
                 self.err(Diag::new(&C::DUPLICATE_DEFINITION, format!("variable `{name}` collides with a function of the same name"), span));
                 return;
             }
-        self.scopes.last_mut().unwrap().insert(name.into(), Var { mutable, span });
+        self.scopes.last_mut().unwrap().insert(name.into(), Var { mutable, span, sized: None });
+    }
+
+    /// The length of a sized list just declared by `name` in this scope.
+    fn set_sized(&mut self, name: &str, n: Option<u64>) {
+        if let Some(v) = self.scopes.last_mut().unwrap().get_mut(name) {
+            v.sized = n;
+        }
     }
 
     /// Annotations: built-in types, or record/union types in scope.
@@ -1196,7 +1203,7 @@ impl Checker<'_> {
             }
             self.declare(&prm.name, false, prm.span);
             if let Some(Type::Sized(_, n, _)) = &prm.ty {
-                self.sized.insert(prm.name.clone(), *n);
+                self.set_sized(&prm.name, Some(*n));
             }
         }
         if let Some(t) = &d.ret {
@@ -1236,7 +1243,7 @@ impl Checker<'_> {
                         && let Err(e) = self.ann_result(t) {
                             self.err(e);
                         }
-                    if let Some(Type::Sized(_, n, ts)) = ty {
+                    let sized = if let Some(Type::Sized(_, n, ts)) = ty {
                         if let ExprKind::Array(xs) = &value.kind
                             && xs.len() as u64 != *n
                         {
@@ -1245,20 +1252,19 @@ impl Checker<'_> {
                                     .label(*ts, format!("{n} elements")),
                             );
                         }
-                        self.sized.insert(name.clone(), *n);
-                    } else if let Some(n) = self.sized_result(value) {
+                        Some(*n)
+                    } else {
                         // the result of a function declared to return a
                         // sized list (`-> [i64 × 81]`): that length too
-                        self.sized.insert(name.clone(), n);
-                    } else {
-                        self.sized.remove(name);
-                    }
+                        self.sized_result(value)
+                    };
                     if self.is_matrix(value) {
                         self.matrices.insert(name.clone());
                     } else {
                         self.matrices.remove(name);
                     }
                     self.declare(name, *mutable, *span);
+                    self.set_sized(name, sized);
                 }
                 Stmt::Assign { name, index, value, span } => {
                     if let Some(i) = index {
@@ -1531,7 +1537,7 @@ impl Checker<'_> {
                 // a constant index outside a sized list
                 if let ExprKind::Path(p) = &base.kind
                     && p.len() == 1
-                    && let Some(&n) = self.sized.get(&p[0])
+                    && let Some(n) = self.lookup(&p[0]).and_then(|(_, v)| v.sized)
                 {
                     let k = match &index.kind {
                         ExprKind::Int(k) => Some(*k),
@@ -1764,7 +1770,7 @@ impl Checker<'_> {
         self.scopes.push(HashMap::new());
         // the enclosing function's variables stay visible: they are captured by value
         for p in params {
-            self.scopes.last_mut().unwrap().insert(p.to_string(), Var { mutable: false, span: body.span });
+            self.scopes.last_mut().unwrap().insert(p.to_string(), Var { mutable: false, span: body.span, sized: None });
         }
         self.expr(body);
         self.scopes.pop();

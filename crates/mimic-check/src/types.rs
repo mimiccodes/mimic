@@ -691,7 +691,16 @@ pub fn coerce_env(p: &Program, module: ModId, ann: Option<&Type>, got: Ty, env: 
         {
             return Err(format!("expected a list of {n}, found a list of {m}"));
         }
-        coerce_ty(Ty::Arr(el, 0), got)?;
+        let r = coerce_ty(Ty::Arr(el, 0), got)?;
+        // longer than registers hold: integers bound to `[f64 × n]` are
+        // not made floats (that conversion is the one of a list in
+        // registers); the list stays as it was given, with its length
+        if n as usize > MAX_FIXED {
+            return Ok(match r {
+                Ty::Arr(e, _) => Ty::Arr(e, fixed_len(e, n as usize)),
+                r => r,
+            });
+        }
         return Ok(a);
     }
     match ann_env(p, module, t, env) {
