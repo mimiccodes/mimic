@@ -1,0 +1,43 @@
+module main
+
+// an `if` giving a number whose arms are cheap and read list elements:
+// both arms made and one picked (no branch to guess). An element out of
+// bounds in the arm not taken changes nothing; in the arm taken it stops
+// the program (tests/fixtures/fail/if_both_arms_bounds.mim).
+
+// the longest common subsequence's row (bench/lcs): prev[j - 1] read only
+// where j > 0
+fn row(x: i64, b: [i64], prev: [i64]) -> [i64] {
+    ⍳ (≢ prev) ¨ (j => if j == 0 { 0 } else if x == b[j - 1] { prev[j - 1] + 1 } else { prev[j] }) ▷ trail(⌈)
+}
+
+fn lcs(a: [i64], b: [i64]) -> i64 {
+    let mut prev = ⍳ (≢ b + 1) ¨ (_ => 0)
+    for x in a {
+        prev = row(x, b, prev)
+    }
+    prev[≢ b]
+}
+
+fn main() {
+    let a = ⍳ 300 ¨ (i => (i * 7 + i div 3) % 4)
+    let b = ⍳ 250 ¨ (j => (j * 5 + j div 7) % 4)
+    print(lcs(a, b))
+    // the arm not taken reads past either end
+    let xs = [10, 20, 30, 40]
+    print(⍳ 6 ¨ (k => if k < ≢ xs { xs[k] } else { -1 }))
+    print(⍳ 5 ¨ (k => if k >= 1 { xs[k - 1] } else { 0 - xs[0] }))
+    print(⍳ 6 ¨ (k => if k > 3 { 7 } else { xs[3 - k] * 2 }))
+    // floats and truth values
+    let fs = [0.5, 1.5, 2.5]
+    print(⍳ 5 ¨ (k => if k % 2 == 0 { fs[k div 2] } else { -fs[(k + 1) % 3] }))
+    let bs = [true, false, true]
+    print(⍳ 4 ¨ (k => if k < 3 { bs[k] } else { false }))
+    // in a loop of a function
+    let mut total = 0
+    for i in 0 ‥ 1000 {
+        let k = i % 5
+        total = total + (if xs[i % 4] > 20 { xs[k % 4] + k } else { xs[(k + 1) % 4] })
+    }
+    print(total)
+}
