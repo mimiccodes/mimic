@@ -1,0 +1,11 @@
+// expect-panic: index 106 out of bounds for length 10
+module main
+
+fn fib(n: i64) -> i64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+
+// element 0 works a while before it stops; the others stop at once: the
+// first element's stop is the one reported, however long it takes
+fn main() {
+    let xs = ⍳ 10
+    print(⍳ 8 ¨ (i => if i == 0 { xs[fib(30) % 7 + 100] } else { xs[i + 200] }) ▷ +/)
+}

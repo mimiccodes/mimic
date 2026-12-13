@@ -354,13 +354,15 @@ static void run_chunks(mim_job *j) {
 
 /* A stop (a panic) inside a chunk of a parallel pass names what the
  * program met first in order, as on one core: an index out of bounds, a
- * value not a byte. Chunks run their elements in order, so the lowest
- * chunk that stops has the first one. The chunk records itself, no chunk
- * past the lowest starts, and it waits for the chunks before it to finish
- * (or stop too); the lowest then reports, the others park. Nothing changes
- * for a pass that does not stop: one load per chunk. (A chunk waited for
- * that makes no progress for 2 s, as one held up by a lock the stopping
- * thread holds would, is not waited for further.) */
+ * value not a byte. Chunks run their elements in order and are claimed in
+ * order, so the lowest chunk that stops has the first one, and every chunk
+ * before it has been claimed. The chunk records itself, the chunks not
+ * claimed yet are taken out (none of them starts), and it waits for the
+ * chunks claimed before it to finish (or stop too); the lowest then
+ * reports, the others park. Nothing changes for a pass that does not stop:
+ * one load per chunk. There is no time limit: a chunk before it that never
+ * finishes would keep one core from reaching the stop too, and the runtime
+ * holds no lock while it stops. */
 static void stop_in_order(void) {
     mim_job *j = t_job;
     if (!j || !j->ordered) return;
@@ -370,16 +372,10 @@ static void stop_in_order(void) {
     while (c < s && !__atomic_compare_exchange_n(&j->stop, &s, c, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
     }
     __atomic_add_fetch(&j->parked, 1, __ATOMIC_ACQ_REL);
-    int64_t last = -1, idle = 0;
-    for (;;) {
-        int64_t left = __atomic_load_n(&j->remaining, __ATOMIC_ACQUIRE);
-        if (left <= __atomic_load_n(&j->parked, __ATOMIC_ACQUIRE)) break;
-        if (left != last) {
-            last = left;
-            idle = 0;
-        } else if (++idle >= 2000) {
-            break;
-        }
+    /* the chunks nobody has claimed: never started, no longer waited for */
+    int64_t from = __atomic_exchange_n(&j->next, j->nchunks, __ATOMIC_ACQ_REL);
+    if (from < j->nchunks) __atomic_sub_fetch(&j->remaining, j->nchunks - from, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&j->remaining, __ATOMIC_ACQUIRE) > __atomic_load_n(&j->parked, __ATOMIC_ACQUIRE)) {
 #ifdef _WIN32
         Sleep(1);
 #else
