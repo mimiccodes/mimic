@@ -293,7 +293,7 @@ impl<'ctx> Cg<'ctx, '_> {
         match op {
             Op::Param(n) | Op::Take(n) => self.elems.get(FKey::Param(self.cur_fid?, *n as usize)),
             // (a tuple's part: nothing known)
-            Op::Field { tid, .. } if *tid == usize::MAX => None,
+            Op::Field { tid, var, .. } if *tid == usize::MAX || var.is_some() => None,
             Op::Field { tid, k, .. } => self.elems.get(FKey::Field(mimic_check::types::obj_tid(*tid as u32) as u32, *k as usize)),
             Op::Call { callee, .. } => self.elems.get(FKey::Ret(*callee)),
             // a map: the range of what it computes for each element
@@ -516,6 +516,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     let o = self.basic(get(vals, *v)?);
                     let ok = self.call_rt("mim_unwrap_ok", &[o.into()])?.ok_or("internal compiler error: mim_unwrap_ok gave nothing")?.into_int_value();
                     V::B(self.b.build_int_compare(inkwell::IntPredicate::NE, ok, self.ctx.i64_type().const_zero(), "").s()?)
+                }
+                // which variant a union's value is (read inline)
+                Op::Tag(v) => {
+                    let b = get(vals, *v)?;
+                    V::I(self.obj_tag(b)?)
                 }
                 Op::Payload(v) => {
                     let o = self.basic(get(vals, *v)?);
@@ -842,7 +847,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 // lent (the record takes a reference of its own)
                 // a tuple the function returns, in its version giving its
                 // parts: the parts themselves, each owned (no tuple made)
-                Op::Record { tid: usize::MAX, fields, moves } if self.parts_mode && std::ptr::eq(r, &f.body) && f.body.result == Some(i.dst) => {
+                Op::Record { tid: usize::MAX, fields, moves, .. } if self.parts_mode && std::ptr::eq(r, &f.body) && f.body.result == Some(i.dst) => {
                     let Ty::Tup(tt) = ty else { return Err("internal compiler error: a tuple of another type".into()) };
                     let es = mimic_check::types::tuple_elems(tt);
                     let mut out = self.parts_struct(&es).get_undef();
@@ -857,7 +862,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     V::R(out, ty)
                 }
-                Op::Record { tid, fields, moves } => {
+                // a variant without fields: the program's one constant
+                Op::Record { tid, var: Some(v), fields, .. } if fields.is_empty() => self.unit_variant(*tid, *v as usize)?,
+                Op::Record { tid, var, fields, moves } => {
                     let vs = fields
                         .iter()
                         .zip(moves)
@@ -868,7 +875,7 @@ impl<'ctx> Cg<'ctx, '_> {
                             })
                         })
                         .collect::<R<Vec<_>>>()?;
-                    self.construct(*tid, None, vs)?
+                    self.construct(*tid, var.map(|v| v as usize), vs)?
                 }
                 // a field read in place: a number stored raw loaded, else
                 // borrowed from a borrowed record, its own reference from an
@@ -880,12 +887,12 @@ impl<'ctx> Cg<'ctx, '_> {
                         V::P(p, false)
                     }
                 },
-                Op::Field { base: b, tid, k, borrow, take } => {
+                Op::Field { base: b, tid, var, k, borrow, take } => {
                     let base = get(vals, *b)?;
                     let tid = *tid;
                     let p = self.basic(base).into_pointer_value();
                     let fp = self.slot_ptr(p, *k as usize)?;
-                    if let Some(el) = self.raw_field(tid, None, *k as usize) {
+                    if let Some(el) = self.raw_field(tid, var.map(|v| v as usize), *k as usize) {
                         let x = self.load_raw(fp, el)?;
                         self.as_ty(x, ty, "field")?
                     } else {

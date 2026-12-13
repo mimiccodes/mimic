@@ -218,7 +218,7 @@ mod tests {
         let mut f = func(vec![], 1, list());
         function(&mut f, 64 << 10, &mut Pure);
         assert!(f.stack.is_empty());
-        let mut f = func(vec![inst(2, Ty::Rec(C::Obj(0)), Op::Record { tid: 0, fields: vec![Val(1)], moves: vec![true] })], 2, Ty::Rec(C::Obj(0)));
+        let mut f = func(vec![inst(2, Ty::Rec(C::Obj(0)), Op::Record { tid: 0, var: None, fields: vec![Val(1)], moves: vec![true] })], 2, Ty::Rec(C::Obj(0)));
         function(&mut f, 64 << 10, &mut Pure);
         assert!(f.stack.is_empty());
         let mut f = func(vec![inst(2, Ty::I64, Op::Int(7)), inst(3, list(), Op::Push { list: Val(1), value: Val(2), moved: true })], 3, list());

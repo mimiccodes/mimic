@@ -85,6 +85,22 @@ struct Lower<'a> {
     /// tail of statements that were `top`): an `if` or `match` there gives
     /// each branch's value as the function's, so its branches are `top` too
     tail_top: *const Expr,
+    /// The states of loops over a tuple on the heap kept as its parts
+    /// ([`Lower::parts_loop`]), innermost last: the lambda's name for the
+    /// state is read through these, never a value of its own.
+    virt: Vec<Virt>,
+}
+
+/// A loop's state, a tuple on the heap, kept as its parts (see
+/// [`Lower::parts_loop`]): `name` (bound at `mark` in the environment)
+/// reads them, taken in the step (`parts`), read in place in `done`.
+struct Virt {
+    name: String,
+    mark: usize,
+    var: Val,
+    tt: mimic_check::types::Ty,
+    tys: Vec<Ty>,
+    parts: Option<Vec<Val>>,
 }
 
 /// The IR of `fid` specialised as `spec`, if the IR covers all of it.
@@ -143,7 +159,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0 };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new() };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     for (i, (name, t)) in params.iter().enumerate() {
@@ -305,7 +321,9 @@ impl Lower<'_> {
     /// match gives `ty`.
     fn arms(&mut self, r: &mut Region, v: Val, vt: Ty, arms: &[Arm], ty: Ty, e: &Expr) -> Option<Val> {
         let arm = &arms[0];
-        let test = self.test(r, v, vt, &arm.pat)?;
+        // (the last arm of a match on a union: the checker has every case
+        // covered, so it matches whatever is left)
+        let test = if arms.len() == 1 && self.own_union_ty(vt) { None } else { self.test(r, v, vt, &arm.pat)? };
         let mark = self.env.len();
         let out = match test {
             // always matches: this arm, whatever follows
@@ -382,6 +400,36 @@ impl Lower<'_> {
                 }
                 self.all_parts(r, v, &parts, ps.iter().enumerate().collect())?
             }
+            // a variant of a union of the program's own: its tag, then the
+            // tests of its fields (read only once the tag is known)
+            Pattern::Variant { path, args, .. } => {
+                let (tid, vi) = self.variant_pat(vt, path)?;
+                let tag = self.emit(r, Ty::I64, Op::Tag(v), span);
+                let k = self.emit(r, Ty::I64, Op::Int(vi as i64), span);
+                let c = self.emit(r, Ty::Bool, Op::Bin(BinOp::Eq, tag, k), span);
+                if args.iter().all(|a| matches!(a, Pattern::Wild(_) | Pattern::Bind(..))) {
+                    return Some(Some(c));
+                }
+                let mut then = Region::default();
+                let mut acc: Option<Val> = None;
+                for (k, sub) in args.iter().enumerate() {
+                    if matches!(sub, Pattern::Wild(_) | Pattern::Bind(..)) {
+                        continue;
+                    }
+                    let (x, ft) = self.variant_field(&mut then, v, tid, vi, k)?;
+                    let Some(t) = self.test(&mut then, x, ft, sub)? else { continue };
+                    acc = Some(match acc {
+                        None => t,
+                        Some(a) => self.emit(&mut then, Ty::Bool, Op::Bin(BinOp::And, a, t), span),
+                    });
+                }
+                let Some(a) = acc else { return Some(Some(c)) };
+                then.result = Some(a);
+                let mut els = Region::default();
+                let no = self.emit(&mut els, Ty::Bool, Op::Bool(false), span);
+                els.result = Some(no);
+                Some(self.emit(r, Ty::Bool, Op::If { cond: c, then, els }, span))
+            }
             Pattern::Record { path, fields, .. } => {
                 let Ty::Agg(t @ mimic_check::types::Ty::Obj(id)) = vt else { return None };
                 let tid = mimic_check::types::obj_tid(id);
@@ -454,6 +502,19 @@ impl Lower<'_> {
                     self.bind(r, x, pt, sub)?;
                 }
             }
+            // (the value known to be of this variant: its fields read)
+            Pattern::Variant { path, args, .. } => {
+                let (tid, vi) = self.variant_pat(vt, path)?;
+                for (k, sub) in args.iter().enumerate() {
+                    let mut names = Vec::new();
+                    sub.bound_names(&mut names);
+                    if names.is_empty() {
+                        continue;
+                    }
+                    let (x, ft) = self.variant_field(r, v, tid, vi, k)?;
+                    self.bind(r, x, ft, sub)?;
+                }
+            }
             Pattern::Record { fields, .. } => {
                 let Ty::Agg(t @ mimic_check::types::Ty::Obj(id)) = vt else { return None };
                 let tid = mimic_check::types::obj_tid(id);
@@ -494,6 +555,197 @@ impl Lower<'_> {
     }
 
     /// A one-parameter lambda's body as a region, its parameter bound to `v`.
+    /// Whether `t` is a union of the program's own on the heap.
+    fn own_union_ty(&self, t: Ty) -> bool {
+        matches!(t, Ty::Rec(c @ mimic_check::types::Ty::Obj(_)) if crate::own_union(self.p, c))
+    }
+
+    /// The union (its type id) and variant a pattern's path names, for a
+    /// value of type `vt` (a union of the program's own).
+    fn variant_pat(&self, vt: Ty, path: &[String]) -> Option<(usize, usize)> {
+        let Ty::Rec(mimic_check::types::Ty::Obj(id)) = vt else { return None };
+        if !self.own_union_ty(vt) {
+            return None;
+        }
+        match self.p.lookup(self.module, path) {
+            Some(Resolved::Variant(t, vi)) if t == id as usize => Some((t, vi)),
+            _ => None,
+        }
+    }
+
+    /// Field `k` of variant `vi` of the union `tid`, read from `v` (of that
+    /// variant), and its type (one the IR has).
+    fn variant_field(&mut self, r: &mut Region, v: Val, tid: usize, vi: usize, k: usize) -> Option<(Val, Ty)> {
+        let td = &self.p.types[tid];
+        let f = td.variants().get(vi)?.fields.get(k)?;
+        let ft = Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, f)?)?;
+        let x = self.emit(r, ft, Op::Field { base: v, tid, var: Some(vi as u32), k: k as u32, borrow: false, take: false }, mimic_syntax::Span::default());
+        Some((x, ft))
+    }
+
+    /// The union and variant `callee` names (a path, not a variable), for a
+    /// value of type `ty`.
+    fn variant_named(&self, callee: &Expr, ty: Ty) -> Option<(usize, usize)> {
+        let ExprKind::Path(path) = &callee.kind else { return None };
+        if path.len() == 1 && self.env.iter().any(|(n, ..)| *n == path[0]) {
+            return None;
+        }
+        self.variant_pat(ty, path)
+    }
+
+    /// `Push(x)`, `Add`: a variant of a union of the program's own made on
+    /// the heap, each value of the type its field declares.
+    fn make_variant(&mut self, r: &mut Region, e: &Expr, tid: usize, vi: usize, args: &[Expr], ty: Ty) -> Option<Val> {
+        let td = &self.p.types[tid];
+        let decl = td.variants().get(vi)?.fields.clone();
+        let module = td.module;
+        if decl.len() != args.len() {
+            return None;
+        }
+        let mut fields = Vec::new();
+        for (x, f) in args.iter().zip(&decl) {
+            let ft = Ty::of(self.p, mimic_check::types::ann_in(self.p, module, f)?)?;
+            if matches!(x.kind, ExprKind::Named { .. }) || self.ty(x)? != ft {
+                return None;
+            }
+            fields.push(self.expr(r, x)?);
+        }
+        let moves = vec![false; fields.len()];
+        Some(self.emit(r, ty, Op::Record { tid, var: Some(vi as u32), fields, moves }, e.span))
+    }
+
+    /// The loop state kept as parts that `name` reads here (see
+    /// [`Lower::parts_loop`]), unless a name bound since hides it.
+    fn virt_named(&self, name: &str) -> Option<usize> {
+        let k = self.virt.iter().rposition(|v| v.name == name)?;
+        (!self.env.get(self.virt[k].mark..)?.iter().any(|(n, ..)| n == name)).then_some(k)
+    }
+
+    fn virt_of(&self, e: &Expr) -> Option<usize> {
+        match &e.kind {
+            ExprKind::Path(p) if p.len() == 1 => self.virt_named(&p[0]),
+            _ => None,
+        }
+    }
+
+    /// Part `k` of the loop state `v` (a [`Virt`]): the value taken in the
+    /// step, read in place in `done`.
+    fn virt_part(&mut self, r: &mut Region, v: usize, k: usize, span: mimic_syntax::Span) -> Option<Val> {
+        let t = *self.virt[v].tys.get(k)?;
+        Some(match &self.virt[v].parts {
+            Some(ps) => ps[k],
+            None => {
+                let var = self.virt[v].var;
+                self.emit(r, t, Op::Get(var, k as u32), span)
+            }
+        })
+    }
+
+    /// `x ▷ settle(s => …, s => …)` (or `evolve`) over a tuple on the heap
+    /// (`(0, ⍬)`): the state kept as its parts from step to step, as the
+    /// variables of a `while` loop are, no tuple made for each step. The
+    /// lambdas' state read only as its parts (`let (i, acc) = s`, `s.0`;
+    /// the whole of it, in the step, is a tuple made of them); each step's
+    /// tuple written out becomes the parts of the next state. The loop
+    /// gives a tuple again. None when it does not apply (nothing kept).
+    fn parts_loop(&mut self, r: &mut Region, e: &Expr, args: &[Expr], evolve: bool, ty: Ty) -> Option<Val> {
+        let Ty::Rec(tt @ mimic_check::types::Ty::Tup(_)) = ty else { return None };
+        let tys = crate::heap_tuple(self.p, tt)?;
+        let n = tys.len();
+        let (step, done) = if evolve { (&args[2], None) } else { (&args[1], Some(&args[2])) };
+        let ExprKind::Lambda { params: sp, body: sbody } = &step.kind else { return None };
+        let init = self.expr(r, &args[0])?;
+        let init = self.as_parts(r, init, tt, &tys, e.span)?;
+        let count = if evolve {
+            if self.ty(&args[1])? != Ty::I64 {
+                return None;
+            }
+            Some(self.expr(r, &args[1])?)
+        } else {
+            None
+        };
+        let pt = Ty::Parts(tt);
+        let var = Val(self.next);
+        self.next += 1;
+        self.types.push(pt);
+        let done = match done {
+            Some(d) => {
+                let ExprKind::Lambda { params, body } = &d.kind else { return None };
+                let mut reg = Region::default();
+                self.virt.push(Virt { name: params[0].clone(), mark: self.env.len(), var, tt, tys: tys.clone(), parts: None });
+                let out = self.expr(&mut reg, body);
+                self.virt.pop();
+                reg.result = Some(out?);
+                Some(reg)
+            }
+            None => None,
+        };
+        let mut reg = Region::default();
+        let parts: Vec<Val> = tys.iter().enumerate().map(|(k, t)| self.emit(&mut reg, *t, Op::Part(var, k as u32), e.span)).collect();
+        self.virt.push(Virt { name: sp[0].clone(), mark: self.env.len(), var, tt, tys: tys.clone(), parts: Some(parts) });
+        // (a step calling a function, `s => step(s, …)`: its body lowered
+        // here, as a step's is, the parameter reading the state's parts)
+        let inlined = if crate::inline_steps() && matches!(sbody.kind, ExprKind::Call { .. }) {
+            self.in_step += 1;
+            let v = self.inline_call(&mut reg, sbody);
+            self.in_step -= 1;
+            v
+        } else {
+            None
+        };
+        let out = inlined.or_else(|| self.expr(&mut reg, sbody));
+        self.virt.pop();
+        let out = out?;
+        if self.types[out.0 as usize] != ty {
+            return None;
+        }
+        let next = self.as_parts(&mut reg, out, tt, &tys, e.span)?;
+        reg.result = Some(next);
+        let lp = self.emit(r, pt, Op::Loop { init, var, count, index: None, done, step: reg, moved: false, extra: Vec::new() }, e.span);
+        // the last state a tuple again (every part taken)
+        let fields: Vec<Val> = tys.iter().enumerate().map(|(k, t)| self.emit(r, *t, Op::Part(lp, k as u32), e.span)).collect();
+        Some(self.emit(r, ty, Op::Record { tid: usize::MAX, var: None, moves: vec![false; n], fields }, e.span))
+    }
+
+    /// `v`, a tuple on the heap made in `r` (of type `tt`, parts `tys`), as
+    /// its parts ([`Ty::Parts`]): a tuple written out (in each branch of an
+    /// `if`) packs its parts instead, no tuple made; any other is read
+    /// part by part.
+    fn as_parts(&mut self, r: &mut Region, v: Val, tt: mimic_check::types::Ty, tys: &[Ty], span: mimic_syntax::Span) -> Option<Val> {
+        let pt = Ty::Parts(tt);
+        let used = r.insts.iter().any(|i| i.op.operands().contains(&v) || i.op.regions().iter().any(|g| g.mentions(v)));
+        if !used && let Some(j) = r.insts.iter().rposition(|i| i.dst == v) {
+            match &mut r.insts[j].op {
+                Op::Record { tid: usize::MAX, var: None, fields, moves } if fields.len() == tys.len() => {
+                    let (parts, moves) = (std::mem::take(fields), std::mem::take(moves));
+                    r.insts[j].op = Op::Pack { parts, moves };
+                    r.insts[j].ty = pt;
+                    self.types[v.0 as usize] = pt;
+                    return Some(v);
+                }
+                Op::If { then, els, .. } => {
+                    let (mut then, mut els) = (std::mem::take(then), std::mem::take(els));
+                    let (tv, ev) = (then.result?, els.result?);
+                    let tv = self.as_parts(&mut then, tv, tt, tys, span);
+                    let ev = self.as_parts(&mut els, ev, tt, tys, span);
+                    then.result = tv;
+                    els.result = ev;
+                    let Op::If { then: t0, els: e0, .. } = &mut r.insts[j].op else { return None };
+                    (*t0, *e0) = (then, els);
+                    tv?;
+                    ev?;
+                    r.insts[j].ty = pt;
+                    self.types[v.0 as usize] = pt;
+                    return Some(v);
+                }
+                _ => {}
+            }
+        }
+        let parts: Vec<Val> = tys.iter().enumerate().map(|(k, t)| self.emit(r, *t, Op::Field { base: v, tid: usize::MAX, var: None, k: k as u32, borrow: false, take: false }, span)).collect();
+        let moves = vec![false; parts.len()];
+        Some(self.emit(r, pt, Op::Pack { parts, moves }, span))
+    }
+
     fn lambda_region(&mut self, e: &Expr, v: Val, t: Ty) -> Option<Region> {
         let ExprKind::Lambda { params, body } = &e.kind else { return None };
         let mut reg = Region::default();
@@ -583,6 +835,9 @@ impl Lower<'_> {
             l.inlined.truncate(n_inl);
         };
         let mut binds = Vec::new();
+        // (a loop's state kept as its parts, handed on whole: the
+        // parameter reads the same parts)
+        let mut virts: Vec<Virt> = Vec::new();
         // (each argument of an IR type: else nothing is emitted)
         if args.iter().any(|a| self.ty(a).is_none()) {
             return None;
@@ -594,6 +849,13 @@ impl Lower<'_> {
                 undo(self, r);
                 return None;
             }
+            if let Some(v) = self.virt_of(a)
+                && self.virt[v].parts.is_some()
+            {
+                let o = &self.virt[v];
+                virts.push(Virt { name: prm.name.clone(), mark: 0, var: o.var, tt: o.tt, tys: o.tys.clone(), parts: o.parts.clone() });
+                continue;
+            }
             let Some(x) = self.expr(r, a) else {
                 undo(self, r);
                 return None;
@@ -603,7 +865,7 @@ impl Lower<'_> {
         // a function calling itself last (a heap's sift), its record first
         // and given back: lowered as a loop over the record, the other
         // parameters carried as numbers (Op::Loop's `extra`)
-        let tail = if self.tail_loops && self.in_step > 0 { self.tail_loop_shape(f, d, &binds, ret) } else { None };
+        let tail = if self.tail_loops && self.in_step > 0 && virts.is_empty() { self.tail_loop_shape(f, d, &binds, ret) } else { None };
         let mut names: Vec<String> = d.params.iter().map(|q| q.name.clone()).collect();
         d.body.bound_names(&mut names);
         if let Some(shape) = tail {
@@ -621,6 +883,11 @@ impl Lower<'_> {
             std::mem::replace(&mut self.ctx, ctx),
             self.miss.take(),
         );
+        // (the caller's loop states are not the callee's names)
+        let outer_virt = std::mem::replace(&mut self.virt, virts);
+        for v in self.virt.iter_mut() {
+            v.mark = self.env.len();
+        }
         self.inside.push(f);
         // (a `return` in the body leaves the callee, not this function)
         let tops = (std::mem::replace(&mut self.top, false), std::mem::replace(&mut self.tail_top, std::ptr::null()));
@@ -642,6 +909,7 @@ impl Lower<'_> {
         }
         self.body_at = body_mark;
         (self.top, self.tail_top) = tops;
+        self.virt = outer_virt;
         self.inside.pop();
         let bailed = self.bail;
         let (spec, module, env, names, lazies, bail, ctx, miss) = saved;
@@ -802,13 +1070,13 @@ impl Lower<'_> {
         self.next += 1;
         self.types.push(ret);
         let mut done = Region::default();
-        let flag = self.emit(&mut done, Ty::Bool, Op::Field { base: var, tid, k: n, borrow: true, take: false }, span);
+        let flag = self.emit(&mut done, Ty::Bool, Op::Field { base: var, tid, var: None, k: n, borrow: true, take: false }, span);
         done.result = Some(flag);
         let mut step = Region::default();
         let mut env = vec![(binds[shape.state].0.clone(), var, ret)];
         for (j, k) in shape.carried.iter().enumerate() {
             let (name, _, t) = &binds[*k];
-            let x = self.emit(&mut step, *t, Op::Field { base: var, tid, k: n + 1 + j as u32, borrow: true, take: false }, span);
+            let x = self.emit(&mut step, *t, Op::Field { base: var, tid, var: None, k: n + 1 + j as u32, borrow: true, take: false }, span);
             env.push((name.clone(), x, *t));
         }
         // (handed on as they are: the values from outside the loop)
@@ -1146,6 +1414,25 @@ impl Lower<'_> {
                     }
                     self.env.extend(bound);
                 }
+                // `let (a, b) = s` of a loop's state kept as its parts
+                Stmt::LetTuple { names, value, .. } if let Some(v) = self.virt_of(value) => {
+                    if names.len() > self.virt[v].tys.len() {
+                        return None;
+                    }
+                    let mut bound = Vec::new();
+                    for (k, n) in names.iter().enumerate() {
+                        if n == "_" {
+                            continue;
+                        }
+                        let pt = self.virt[v].tys[k];
+                        if self.spec.tuple_lets.get(&(id(s), k)).and_then(|t| Ty::of(self.p, *t)) != Some(pt) {
+                            return None;
+                        }
+                        let x = self.virt_part(r, v, k, value.span)?;
+                        bound.push((n.clone(), x, pt));
+                    }
+                    self.env.extend(bound);
+                }
                 // `let (a, b) = s` of a tuple on the heap: its parts read
                 Stmt::LetTuple { names, value, .. } if matches!(self.ty(value), Some(Ty::Rec(mimic_check::types::Ty::Tup(_)))) => {
                     let tt = self.ty(value)?;
@@ -1163,7 +1450,7 @@ impl Lower<'_> {
                         if self.spec.tuple_lets.get(&(id(s), k)).and_then(|t| Ty::of(self.p, *t)) != Some(pt) {
                             return None;
                         }
-                        let x = self.emit(r, pt, Op::Field { base: v, tid: usize::MAX, k: k as u32, borrow: false, take: false }, value.span);
+                        let x = self.emit(r, pt, Op::Field { base: v, tid: usize::MAX, var: None, k: k as u32, borrow: false, take: false }, value.span);
                         self.env.push((n.clone(), x, pt));
                     }
                 }
@@ -1399,6 +1686,9 @@ impl Lower<'_> {
             if let ExprKind::Path(p) = &x.kind
                 && p.len() == 1
             {
+                if self.virt_named(&p[0]).is_some() {
+                    ok = false;
+                }
                 match self.env.iter().rev().find(|(n, ..)| *n == p[0]) {
                     Some((_, v, _)) if v.0 >= LAZY => deps.push((v.0 - LAZY) as usize),
                     Some((n, v, t)) => {
@@ -1810,7 +2100,7 @@ impl Lower<'_> {
             vals[i] = Some(v);
         }
         let fields: Vec<Val> = vals.into_iter().collect::<Option<_>>()?;
-        Some(self.emit(r, ty, Op::Record { tid, moves: vec![false; fields.len()], fields }, e.span))
+        Some(self.emit(r, ty, Op::Record { tid, var: None, moves: vec![false; fields.len()], fields }, e.span))
     }
 
     /// `e` kept whole for the old path, its value converted to `ty` (a
@@ -2198,6 +2488,10 @@ impl Lower<'_> {
                 && !inside.contains(&p[0])
                 && !uses.iter().any(|(n, ..)| *n == p[0])
             {
+                if self.virt_named(&p[0]).is_some() {
+                    unknown = true;
+                    return;
+                }
                 match self.env.iter().rev().find(|(n, ..)| *n == p[0]) {
                     Some((_, v, _)) if v.0 >= LAZY => lazy_ks.push((v.0 - LAZY) as usize),
                     Some((n, v, t)) => uses.push((n.clone(), *v, *t)),
@@ -2255,13 +2549,24 @@ impl Lower<'_> {
                 fields.push(self.expr(r, x)?);
             }
             let moves = vec![false; fields.len()];
-            return Some(self.emit(r, Ty::Rec(tt), Op::Record { tid: usize::MAX, fields, moves }, e.span));
+            return Some(self.emit(r, Ty::Rec(tt), Op::Record { tid: usize::MAX, var: None, fields, moves }, e.span));
         }
         let ty = self.ty(e)?;
         match &e.kind {
             ExprKind::Int(n) if ty == Ty::I64 => Some(self.emit(r, ty, Op::Int(*n), e.span)),
             ExprKind::Float(x) if ty == Ty::F64 => Some(self.emit(r, ty, Op::Float(*x), e.span)),
             ExprKind::Bool(b) if ty == Ty::Bool => Some(self.emit(r, ty, Op::Bool(*b), e.span)),
+            // a variant without fields (`Add`)
+            ExprKind::Path(_) if let Some((tid, vi)) = self.variant_named(e, ty) => self.make_variant(r, e, tid, vi, &[], ty),
+            // the state of a loop kept as its parts, whole: a tuple of them
+            ExprKind::Path(_) if let Some(k) = self.virt_of(e) => {
+                let ps = self.virt[k].parts.clone()?;
+                if ty != Ty::Rec(self.virt[k].tt) {
+                    return None;
+                }
+                let moves = vec![false; ps.len()];
+                Some(self.emit(r, ty, Op::Record { tid: usize::MAX, var: None, fields: ps, moves }, e.span))
+            }
             ExprKind::Path(path) if path.len() == 1 => {
                 let (_, v, t) = self.env.iter().rev().find(|(n, ..)| *n == path[0])?.clone();
                 // (a lazy let has no value: what reads it is embedded)
@@ -2340,7 +2645,7 @@ impl Lower<'_> {
                     vals[i] = Some(v);
                 }
                 let fields: Vec<Val> = vals.into_iter().collect::<Option<_>>()?;
-                Some(self.emit(r, ty, Op::Record { tid, moves: vec![false; fields.len()], fields }, e.span))
+                Some(self.emit(r, ty, Op::Record { tid, var: None, moves: vec![false; fields.len()], fields }, e.span))
             }
             // a tuple on the heap, from its parts
             ExprKind::Tuple(xs) if matches!(ty, Ty::Rec(mimic_check::types::Ty::Tup(_))) => {
@@ -2357,7 +2662,15 @@ impl Lower<'_> {
                     }
                     fields.push(v);
                 }
-                Some(self.emit(r, ty, Op::Record { tid: usize::MAX, moves: vec![false; fields.len()], fields }, e.span))
+                Some(self.emit(r, ty, Op::Record { tid: usize::MAX, var: None, moves: vec![false; fields.len()], fields }, e.span))
+            }
+            // `s.k` of a loop's state kept as its parts
+            ExprKind::Field { base, name } if let Some(v) = self.virt_of(base) => {
+                let k: usize = name.parse().ok()?;
+                if *self.virt[v].tys.get(k)? != ty {
+                    return None;
+                }
+                self.virt_part(r, v, k, e.span)
             }
             // `s.k` of a tuple on the heap
             ExprKind::Field { base, name } if matches!(self.ty(base)?, Ty::Rec(mimic_check::types::Ty::Tup(_))) => {
@@ -2368,7 +2681,7 @@ impl Lower<'_> {
                     return None;
                 }
                 let b = self.expr(r, base)?;
-                Some(self.emit(r, ty, Op::Field { base: b, tid: usize::MAX, k: k as u32, borrow: false, take: false }, e.span))
+                Some(self.emit(r, ty, Op::Field { base: b, tid: usize::MAX, var: None, k: k as u32, borrow: false, take: false }, e.span))
             }
             // a field of a record on the heap, of the type it declares
             ExprKind::Field { base, name } if matches!(self.ty(base)?, Ty::Rec(_)) => {
@@ -2380,7 +2693,7 @@ impl Lower<'_> {
                     return None;
                 }
                 let b = self.expr(r, base)?;
-                Some(self.emit(r, ty, Op::Field { base: b, tid: id as usize, k: k as u32, borrow: false, take: false }, e.span))
+                Some(self.emit(r, ty, Op::Field { base: b, tid: id as usize, var: None, k: k as u32, borrow: false, take: false }, e.span))
             }
             // `{ r with f: x, … }` of a record on the heap, each new value of
             // the type its field declares. A list of i64 changed from its own
@@ -2622,9 +2935,10 @@ impl Lower<'_> {
                 }
                 Some(self.emit(r, ty, Op::Map(t), e.span))
             }
+            ExprKind::Call { callee, args } if let Some((tid, vi)) = self.variant_named(callee, ty) => self.make_variant(r, e, tid, vi, args, ty),
             ExprKind::Call { .. } => self.call(r, e, ty),
             // (on a number, a truth value or a value in registers: below)
-            ExprKind::Match { scrut, arms } if !matches!(self.ty(scrut), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_))) => self.match_ok(r, e, scrut, arms, ty),
+            ExprKind::Match { scrut, arms } if !matches!(self.ty(scrut), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_))) && !self.ty(scrut).is_some_and(|t| self.own_union_ty(t)) => self.match_ok(r, e, scrut, arms, ty),
             // `if has(m, k) { m[k] } else { d }` on a map: kept whole for the
             // old path, which looks the key up once
             ExprKind::If { cond, then, els: Some(els) } if has_then_index(cond, then, els).is_some_and(|m| matches!(self.spec.exprs.get(&id(m)), Some(mimic_check::types::Ty::Map(_)))) => self.embed(r, e),
@@ -2675,6 +2989,17 @@ impl Lower<'_> {
                 if (it != ty && !grows && !rec_start) || !self.lambda_is(step, ty, ty) || !done.is_none_or(|d| self.lambda_is(d, ty, Ty::Bool)) {
                     return None;
                 }
+                // a tuple on the heap: kept as its parts if it can be
+                if it == ty && matches!(ty, Ty::Rec(mimic_check::types::Ty::Tup(_))) && crate::parts_states() {
+                    let marks = (r.insts.len(), self.env.len(), self.inlined.len(), self.miss.clone(), self.bail);
+                    if let Some(v) = self.parts_loop(r, e, args, evolve, ty) {
+                        return Some(v);
+                    }
+                    r.insts.truncate(marks.0);
+                    self.env.truncate(marks.1);
+                    self.inlined.truncate(marks.2);
+                    (self.miss, self.bail) = (marks.3, marks.4);
+                }
                 let init = if grows {
                     self.embed_as(r, &args[0], ty)?
                 } else if rec_start {
@@ -2706,7 +3031,7 @@ impl Lower<'_> {
             // the last arm must always match (no guards yet)
             ExprKind::Match { scrut, arms } if !arms.is_empty() => {
                 let st = self.ty(scrut)?;
-                if !matches!(st, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_)) || arms.iter().any(|a| a.guard.is_some()) {
+                if !(matches!(st, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_)) || self.own_union_ty(st)) || arms.iter().any(|a| a.guard.is_some()) {
                     return None;
                 }
                 let v = self.expr(r, scrut)?;

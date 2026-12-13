@@ -1,0 +1,190 @@
+module main
+
+// The program's own unions compiled by the Mimic IR: `match` on one (its
+// variant's fields read in place, nested patterns, a `_` arm, the last arm
+// taken as is), variants made with numbers, lists, records and other
+// unions in them, unions in lists and records, recursive ones (an
+// expression tree), and a generic one (left to the old path).
+
+type Op = Push(i64) | Add | Mul | Dup | Swap | Pop | Load(i64) | Table([i64])
+
+type Acc = { st: [i64], seen: i64 }
+
+type E = Num(i64) | Var | Add2(E, E) | Mul2(E, E) | Neg(E)
+
+type Shape = Circle(f64) | Rect(f64, f64) | Poly([f64]) | Named(Acc, bool)
+
+type Tree[T] = Leaf | Node(Tree[T], T, Tree[T])
+
+fn step(st: [i64], op: Op, mem: [i64]) -> [i64] {
+    match op {
+        Push(x) => push(st, x),
+        Add => {
+            let n = ≢ st
+            push(st ↑ (n - 2), (st[n - 2] + st[n - 1]) % 1000003)
+        },
+        Mul => {
+            let n = ≢ st
+            push(st ↑ (n - 2), (st[n - 2] * st[n - 1]) % 1000003)
+        },
+        Dup => push(st, st[≢ st - 1]),
+        Swap => {
+            let n = ≢ st
+            put(put(st, n - 1, st[n - 2]), n - 2, st[n - 1])
+        },
+        Pop => st ↑ (≢ st - 1),
+        Load(k) => push(st, mem[k % ≢ mem]),
+        Table(t) => push(st, t[st[≢ st - 1] % ≢ t]),
+    }
+}
+
+fn run(prog: [Op], st: [i64], mem: [i64], k: i64) -> [i64] {
+    if k == ≢ prog { st } else { run(prog, step(st, prog[k], mem), mem, k + 1) }
+}
+
+// a record's list changed in an arm, a `_` arm
+fn tally(a: Acc, op: Op) -> Acc {
+    match op {
+        Push(x) => { a with st: push(a.st, x), seen: a.seen + 1 },
+        Table(t) => { a with st: push(a.st, +/ t) },
+        _ => { a with seen: a.seen + 1 },
+    }
+}
+
+fn weight(op: Op) -> i64 {
+    match op {
+        Push(x) => x,
+        Load(k) => k * 2,
+        Table(t) => +/ t,
+        _ => 1,
+    }
+}
+
+// variants made in the IR: numbers, a list
+fn ops_of(xs: [i64]) -> [Op] {
+    xs ¨ (x => if x % 5 == 0 { Table([x x + 1]) } else if x % 3 == 0 { Dup } else { Push(x) })
+}
+
+fn build(d: i64, s: i64) -> E {
+    if d == 0 {
+        if s % 3 == 0 { Var } else { Num(s % 7) }
+    } else if s % 5 == 0 {
+        Neg(build(d - 1, s * 7 + 1))
+    } else if s % 2 == 0 {
+        Add2(build(d - 1, s * 3 + 1), build(d - 1, s * 5 + 2))
+    } else {
+        Mul2(build(d - 1, s * 3 + 2), build(d - 1, s * 7 + 3))
+    }
+}
+
+fn eval(e: E, x: i64) -> i64 {
+    match e {
+        Num(n) => n,
+        Var => x,
+        Add2(a, b) => (eval(a, x) + eval(b, x)) % 1000003,
+        Mul2(a, b) => (eval(a, x) * eval(b, x)) % 1000003,
+        Neg(a) => 1000003 - eval(a, x),
+    }
+}
+
+// nested patterns: a variant inside a variant, a number in one
+fn simplify(e: E) -> E {
+    match e {
+        Neg(Neg(a)) => simplify(a),
+        Add2(Num(0), b) => simplify(b),
+        Mul2(Num(1), b) => simplify(b),
+        Add2(a, b) => Add2(simplify(a), simplify(b)),
+        Mul2(a, b) => Mul2(simplify(a), simplify(b)),
+        Neg(a) => Neg(simplify(a)),
+        _ => e,
+    }
+}
+
+fn size(e: E) -> i64 {
+    match e {
+        Add2(a, b) => 1 + size(a) + size(b),
+        Mul2(a, b) => 1 + size(a) + size(b),
+        Neg(a) => 1 + size(a),
+        _ => 1,
+    }
+}
+
+// floats, a list of floats, a record and a truth value in variants; a
+// match inside an arm
+fn area(s: Shape) -> f64 {
+    match s {
+        Circle(r) => 3.0 * r * r,
+        Rect(w, h) => w * h,
+        Poly(xs) => +/ xs,
+        Named(a, big) => match a.st {
+            [] => 0.0,
+            _ => if big { a.seen * 1.0 } else { -1.0 },
+        },
+    }
+}
+
+fn grow(s: Shape, k: f64) -> Shape {
+    match s {
+        Circle(r) => Circle(r * k),
+        Rect(w, h) => Rect(w * k, h),
+        Poly(xs) => Poly(push(xs, k)),
+        Named(a, b) => Named({ a with seen: a.seen + 1 }, not b),
+    }
+}
+
+fn insert(t: Tree[i64], x: i64) -> Tree[i64] {
+    match t {
+        Leaf => Node(Leaf, x, Leaf),
+        Node(l, v, r) => if x < v { Node(insert(l, x), v, r) } else { Node(l, v, insert(r, x)) },
+    }
+}
+
+fn walk(t: Tree[i64]) -> [i64] {
+    match t {
+        Leaf => [],
+        Node(l, v, r) => concat(push(walk(l), v), walk(r)),
+    }
+}
+
+// a union as a loop's state: a machine stepping until it is done
+type St = Idle(i64) | Run(i64, [i64]) | Done([i64])
+
+fn machine(n: i64) -> [i64] {
+    let last = Idle(0) ▷ settle(s => match s {
+        Idle(k) => Run(k, []),
+        Run(k, xs) => if k == n { Done(xs) } else { Run(k + 1, push(xs, k * k % 17)) },
+        Done(xs) => Done(xs),
+    }, s => match s {
+        Done(_) => true,
+        _ => false,
+    })
+    match last {
+        Done(xs) => xs,
+        _ => [],
+    }
+}
+
+fn main() {
+    let prog = [Push(3), Push(5), Add, Dup, Mul, Load(7), Add, Table([1 2 3 4 5]), Swap, Pop, Push(11), Mul]
+    let mem = ⍳ 16 ¨ (i => i * i)
+    print(run(prog, [2], mem, 0))
+    print(⍳ 2000 ¨ (i => run(prog, [i], mem, 0)) ¨ (s => s[≢ s - 1]) ▷ +/)
+    print(prog ¨ weight ▷ +/)
+    print(tally(tally(tally(Acc { st: [], seen: 0 }, Push(4)), Table([1 2])), Add))
+    let made = ops_of(⍳ 16)
+    print(made ¨ weight)
+    print(run(made, [1 2 3], mem, 0))
+    let e = build(12, 1)
+    print(size(e))
+    let s = simplify(Add2(Num(0), Neg(Neg(Mul2(Num(1), e)))))
+    print(size(s))
+    print(⍳ 50 ¨ (x => eval(s, x)) ▷ +/)
+    let shapes = [Circle(1.5), Rect(2.0, 3.0), Poly([1.0 2.0 3.5]), Named(Acc { st: [1], seen: 4 }, true), Named(Acc { st: [], seen: 1 }, false)]
+    print(shapes ¨ area)
+    print(shapes ¨ (x => grow(x, 2.0)) ¨ area)
+    print(grow(Named(Acc { st: [7], seen: 0 }, true), 1.0))
+    let tree = [5 2 8 1 9 3] ¨ (x => x) ▷ (xs => insert(insert(insert(insert(Leaf, xs[0]), xs[1]), xs[2]), xs[3]))
+    print(walk(tree))
+    print(machine(12))
+    print(machine(20000) ▷ +/)
+}

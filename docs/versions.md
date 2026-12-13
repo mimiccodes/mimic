@@ -207,9 +207,9 @@ The rows of [gaps.md](gaps.md) moved from 0.4.3 to 0.4.4 (2026-11-27, with the o
 
 | Row | Status | Evidence, and what is left |
 |---|---|---|
-| Numeric library code in the IR (records holding lists, unions, lists of records) | Partial | Tuples holding lists or records (#295), `match` on `Option` and `Result` (#300), lists of records (#289, #312). Left: the program's own unions; function values (0.4.10) |
+| Numeric library code in the IR (records holding lists, unions, lists of records) | Done | Tuples holding lists or records (#295), `match` on `Option` and `Result` (#300), lists of records (#289, #312), the program's own unions (`own_unions_ir`: `match`, nested patterns, variants made, lists, records and unions inside, recursive ones). Left for later: generic unions, guarded arms; function values (0.4.10) |
 | `xs ¨ f` with `f` a function parameter | Partial | A function given a function it only calls is compiled for it (#283; `tokenize` 0.44 → 0.15 s, C 0.17 s). Left: a function value from a variable or from another module, and `¨` with a function parameter itself |
-| A `settle` over a tuple state taken apart | Partial | Typed, no longer dynamic (#229, #248); the step stays on the old path until the IR takes tuple states (0.4.10, as the row says) |
+| A `settle` over a tuple state taken apart | Done | Typed, no longer dynamic (#229, #248); the step compiled by the IR, the state kept as its parts from step to step (`tuple_state_parts`: 915 M → 104 M instructions, the `while` loop's count) |
 | `push` of strings, floats and records in a recursion | Done | Grown in place (100,000 pushes in 0.02 s) |
 | `sort_by` descending, stable | Done | #262 |
 | A pass over a string's characters (`tokenize`) | Done | 0.15 s against C's 0.17 s on one core (#283); the row is not yet marked ✅ |
