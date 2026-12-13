@@ -626,20 +626,16 @@ impl Lower<'_> {
         let tops = (std::mem::replace(&mut self.top, false), std::mem::replace(&mut self.tail_top, std::ptr::null()));
         // (what lowering asks the code generator about the body, it asks
         // with the body's own types, as where the function is compiled on
-        // its own: a `¨` there fused, not embedded. Not in a loop's step,
-        // whose inlined calls keep the old path's embedding: there it
-        // writes the next row into the one the step lets go, its index
-        // checks proven or hoisted, which an IR map does not yet do
-        // (`knapsack`'s row 3× slower))
-        let enter = self.in_step == 0;
-        if enter {
-            self.hints.enter(Some((f, self.spec.clone())));
-        }
+        // its own: a `¨` there fused, not embedded, in a loop's step too.
+        // Its map then writes the next row into the one the step lets go,
+        // as the embedding did: over the row itself when it reads it at
+        // its own index only, else into the loop's spare; the ranges of
+        // the numbers it reads carried over, so its index checks are
+        // proven or hoisted as before (`knapsack`'s row))
+        self.hints.enter(Some((f, self.spec.clone())));
         let body_mark = r.insts.len();
         let out = self.block(r, &d.body);
-        if enter {
-            self.hints.enter(None);
-        }
+        self.hints.enter(None);
         self.body_at = body_mark;
         (self.top, self.tail_top) = tops;
         self.inside.pop();

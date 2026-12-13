@@ -1,0 +1,102 @@
+module main
+
+// A map whose list dies at it, held once, writes its result over that
+// list's memory (`xs ¨ (x => …)` not reading `xs` otherwise, `⍳ (≢ xs) ¨
+// (i => …)` reading it only at `xs[i]`); a list still read after, held
+// twice, read at another index, or read inside its own map's function, gets
+// a new list. None of it may change a result.
+
+type K = { i: i64, best: [i64] }
+
+fn collatz(x: i64) -> i64 {
+    if x % 2 == 0 { x div 2 } else { 3 * x + 1 }
+}
+
+// a loop's step, inlined: its row read at its own index only
+fn halve_odd(s: K) -> K {
+    let prev = s.best
+    { s with i: s.i + 1, best: ⍳ (≢ prev) ¨ (c => if prev[c] % 2 == 1 { prev[c] + c } else { prev[c] div 2 }) }
+}
+
+// a loop's step, inlined: the row read at another index (not in place)
+fn knap(s: K) -> K {
+    let w = 1 + s.i % 7
+    let prev = s.best
+    { s with i: s.i + 1, best: ⍳ (≢ prev) ¨ (c => if c >= w { prev[c] ⌈ (prev[c - w] + s.i) } else { prev[c] }) }
+}
+
+// a loop's step, inlined: its row element by element
+fn odd(s: K) -> K {
+    let xs = s.best
+    { s with i: s.i + 1, best: xs ¨ (x => if x % 2 == 0 { x div 2 } else { 3 * x + 1 }) }
+}
+
+// the row kept as well as mapped: not written over
+type T = { xs: [i64], old: [i64] }
+fn keep_old(s: T) -> T {
+    let xs = s.xs
+    T { xs: xs ¨ (x => if x > 3 { x - 3 } else { x * 2 }), old: xs }
+}
+
+fn total(xs: [i64]) -> i64 { +/ xs }
+
+fn main() {
+    let n = 1000
+
+    // dies at the map, element by element
+    let a = ⍳ n ¨ (i => i * 7 % 101)
+    let a2 = a ¨ (x => if x > 50 { x - 50 } else { x + 3 })
+    print("{total(a2)} {a2[0]} {a2[n - 1]}")
+
+    // dies at the map, by index
+    let b = ⍳ n ¨ (i => i * 13 % 97)
+    let b2 = ⍳ (≢ b) ¨ (i => if b[i] > 40 { b[i] * 2 } else { i })
+    print("{total(b2)} {b2[1]} {b2[n - 1]}")
+
+    // read after the map: a new list, the old one intact
+    let c = ⍳ n ¨ (i => i % 10)
+    let c2 = c ¨ (x => if x > 4 { x * 100 } else { x })
+    print("{total(c)} {total(c2)}")
+
+    // held twice (another name for it read after): a new list
+    let d = ⍳ n ¨ (i => i % 9)
+    let d1 = d
+    let d2 = d ¨ (x => if x == 0 { 99 } else { x })
+    print("{total(d1)} {total(d2)}")
+
+    // read at another index: a new list
+    let e = ⍳ n ¨ (i => i)
+    let e2 = ⍳ (≢ e) ¨ (i => if i > 0 { e[i - 1] + e[i] } else { e[i] })
+    print("{total(e2)} {e2[n - 1]}")
+
+    // the list read inside its own map's function (by an inner map): a new list
+    let g = ⍳ n ¨ (i => i % 5)
+    let g2 = g ¨ (x => +/ (⍳ 3 ¨ (j => g[j + x] * x)))
+    print("{total(g2)}")
+
+    // numbers with a fraction
+    let h = ⍳ n ¨ (i => i ÷ 4.0)
+    let h2 = h ¨ (x => if x > 100.0 { x - 100.0 } else { x * 2.0 })
+    print("{+/ h2}")
+
+    // in a loop: each step's list dies at the next step's map
+    let l = ⍳ n ¨ (i => i + 1) ▷ evolve(30, xs => xs ¨ collatz)
+    print("{total(l)} {l[0]} {l[n - 1]}")
+    let l2 = ⍳ n ¨ (i => i + 1) ▷ evolve(30, xs => xs ¨ (x => if x % 3 == 0 { x div 3 } else { x + 2 }))
+    print("{total(l2)} {l2[7]}")
+
+    // in a loop's step inlined from a function
+    let k = K { i: 0, best: ⍳ n ¨ (i => i * 31 % 1009) } ▷ evolve(40, halve_odd)
+    print("{total(k.best)} {k.best[3]}")
+    let o = K { i: 0, best: ⍳ n ¨ (i => i + 1) } ▷ evolve(25, odd)
+    print("{total(o.best)} {o.best[n - 1]}")
+    let t = T { xs: ⍳ n ¨ (i => i % 13), old: [] } ▷ evolve(6, keep_old)
+    print("{total(t.xs)} {total(t.old)}")
+    let q = K { i: 0, best: ⍳ n ¨ (_ => 0) } ▷ evolve(50, knap)
+    print("{total(q.best)} {q.best[n - 1]}")
+
+    // the start of a loop kept and read after it: not written over
+    let start = ⍳ n ¨ (i => i % 11)
+    let m = start ▷ evolve(5, xs => xs ¨ (x => if x > 5 { x - 5 } else { x + 5 }))
+    print("{total(start)} {total(m)}")
+}
