@@ -1,0 +1,33 @@
+module main
+
+// A concat of concats whose first list is made here (a short list first,
+// as `concat(concat(concat([a b c d], key), [n]), nonce)`): the whole
+// list made at once; a concat whose first list is a variable stays a
+// concat. And a map calling a function value over a list of numbers,
+// handing it each number boxed (the box used again when nothing kept it,
+// a new one when something did): the values the same either way.
+
+fn start(key: [i64], nonce: [i64], counter: i64) -> [i64] {
+    concat(concat(concat([1000 2000 3000 4000], key), [counter]), nonce)
+}
+
+fn grow(xs: [i64], ys: [i64]) -> [i64] { concat(concat(xs, ys), [7]) }
+
+fn main() {
+    let key = ⍳ 8 ¨ (k => k * 11)
+    let nonce = [5 6 7]
+    print(start(key, nonce, 9))
+    print(start([], [], 1))
+    print(start(key ↑ 3, nonce ↓ 1, 2))
+    print(grow([1 2], [3]))
+    let total = ⍳ 2000 ¨ (b => start(key, nonce, b) ▷ +/) ▷ +/
+    print(total)
+    // the function keeps what it is handed: each number its own box
+    let big = ⍳ 6 ¨ (k => 1000 + k * 1000)
+    let pairs = big ¨ (x => [x, x + key[1]])
+    print(pairs)
+    let same = big ¨ (x => [x])
+    print(same)
+    let bs = bytes::from(flatten(⍳ 300 ¨ (b => ⍳ 3 ¨ (j => (b * 7 + j + key[2]) % 256))))
+    print("{≢ bs} {bs ▷ +/}")
+}
