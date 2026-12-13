@@ -1,0 +1,14 @@
+// expect-panic: index 12 out of bounds for length 12
+module main
+
+// a list kept in registers written past its end at an index known only
+// when running stops the program, as any index out of range does (its
+// list kept in a stack slot by the loop)
+
+type M = { i: i64, tape: [i64] }
+
+fn main() {
+    let n = parse_int("20") else { 0 }
+    let m = M { i: 0, tape: ⍳ 12 ¨ (k => k) } ▷ settle(s => { s with i: s.i + 1, tape: put(s.tape, s.i, s.tape[s.i % 12] + 1) }, s => s.i == n)
+    print(m.tape)
+}
