@@ -10092,8 +10092,29 @@ impl<'ctx> Cg<'ctx, '_> {
                 let fs = self.flat(ty).unwrap();
                 let Ty::Obj(id) = ty else { unreachable!() };
                 let tid = types::obj_tid(id);
-                let cur = self.as_ty(b, ty, "record")?;
-                let V::R(mut r, _) = cur else { return Err("internal compiler error: flat record".into()) };
+                let bt = self.ty_of(base);
+                let r = if bt != ty
+                    && let Some(bs) = self.flat(bt)
+                {
+                    // the base has another shape (a list field of another
+                    // length, which this `with` replaces): the fields kept are
+                    // converted one by one, the replaced ones written below
+                    let V::R(br, _) = self.as_ty(b, bt, "record")? else { return Err("internal compiler error: flat record".into()) };
+                    let mut out = self.repr(ty).into_struct_type().get_undef();
+                    for (k, ft) in fs.iter().enumerate() {
+                        if fields.iter().any(|(n, _, _)| self.p.types[tid].field_index(n) == Some(k)) {
+                            continue;
+                        }
+                        let x = self.b.build_extract_value(br, k as u32, "").s()?;
+                        let x = self.as_ty(self.val_of(x, bs[k], false), *ft, "record")?;
+                        out = self.b.build_insert_value(out, self.basic(x), k as u32, "").s()?.into_struct_value();
+                    }
+                    out
+                } else {
+                    let V::R(r, _) = self.as_ty(b, ty, "record")? else { return Err("internal compiler error: flat record".into()) };
+                    r
+                };
+                let mut r = r;
                 for (n, x, _) in fields {
                     let k = self.p.types[tid].field_index(n).ok_or("unknown field")?;
                     let v = self.expr(x)?;
