@@ -870,8 +870,8 @@ static size_t elsize(int dt) {
     case MIM_I32: return 4;
     case MIM_BOXED:
     case MIM_OBJ:
-    case MIM_FN:
-    case MIM_MAP: return sizeof(void *);
+    case MIM_FN: return sizeof(void *);
+    case MIM_MAP: return sizeof(uint64_t); /* (a map's words: 8 bytes on every target, mimic_std.c) */
     default: return 1;
     }
 }
@@ -1713,7 +1713,9 @@ static mim_val *alloc(int dtype, int rank, int64_t len) {
 
 void mim_release(mim_val *v);
 
-static void map_dealloc_meta(mim_val *m);
+static void map_dealloc_meta(mim_val *m); /* (a map's own release: mimic_std.c) */
+static mim_val *map_key_box(const mim_val *m, int64_t e); /* owned */
+static mim_val *map_val_box(const mim_val *m, int64_t e); /* owned */
 
 static void dealloc_in(heap_state *h, mim_val *v);
 
@@ -1760,8 +1762,10 @@ static inline int drop_ref(mim_val *v) {
     return rc == 1 || (rc < MIM_IMMORTAL && __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0);
 }
 
-/* Give one value's block back (what it holds is released already). */
-static void free_block(heap_state *h, mim_val *v) {
+/* Give one value's block back (what it holds is released already). Never
+ * inlined (as it was not: a map's release in it made it look small enough
+ * to inline into the release walk, which lists and records then paid for) */
+static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
     int dt = v->dtype;
     if (dt == MIM_MAP) map_dealloc_meta(v);
     if (v->rank >= 2 && dt != MIM_MAP) free((void *)v->desc); /* the shape of a matrix */
@@ -2793,14 +2797,16 @@ static void fmt_val(sbuf *b, const mim_val *v, int quoted) {
     if (!v) { sb_str(b, "()"); return; }
     if (v->dtype == MIM_MAP) {
         int64_t n = ((const int64_t *)(const void *)v->desc)[0]; /* map_meta.count */
-        mim_val **h = (mim_val **)v->data;
         if (n == 0) { sb_str(b, "[:]"); return; }
         sb_str(b, "[");
         for (int64_t e = 0; e < n; e++) {
             if (e) sb_str(b, ", ");
-            fmt_val(b, h[2 * e], 1);
+            mim_val *k = map_key_box(v, e), *x = map_val_box(v, e);
+            fmt_val(b, k, 1);
             sb_str(b, ": ");
-            fmt_val(b, h[2 * e + 1], 1);
+            fmt_val(b, x, 1);
+            mim_release(k);
+            mim_release(x);
         }
         sb_str(b, "]");
         return;

@@ -8,7 +8,7 @@
 //! `MIMIC_IR=0` turns it off (the old path for everything), and
 //! `MIMIC_IR=print` also prints each function's IR.
 
-use crate::{Cg, OrStr, R, V};
+use crate::{Cg, OrStr, R, SPEC_LOADS, SPEC_OPS, V};
 use inkwell::values::{BasicValueEnum, IntValue, PointerValue};
 use mimic_check::types::{El, Ty};
 use mimic_ir::{Function, Op, Region};
@@ -645,7 +645,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let v = self.regs_fold(f, get(vals, *cond)?, then, els, vals)?;
                     self.as_ty(v, ty, "value")?
                 }
-                Op::If { cond, then, els } => self.ir_if(f, ty, i.dst, get(vals, *cond)?, then, els, vals)?,
+                Op::If { cond, then, els } => self.ir_if(f, ty, i.dst, (*cond, get(vals, *cond)?), then, els, vals)?,
                 // a function calling itself, inlined as a loop over the
                 // record its step keeps in registers: from those registers
                 // to new ones
@@ -805,7 +805,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     };
                     self.lazies.truncate(lazy_mark);
                     self.scopes.pop();
-                    let out = out?;
+                    // (`[:]` given a typed map's type: made typed)
+                    let out = self.typed_map_lit(out?, e, ty)?;
                     // (it may have ended the block: a return, a panic)
                     if self.terminated() {
                         self.dead_block();
@@ -1034,6 +1035,90 @@ impl<'ctx> Cg<'ctx, '_> {
                     let r = self.b.build_call(f, &[l.into(), ix.into(), x.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
                     V::P(r, true)
                     }
+                }
+                // `m[k] = … m[k] …`: k looked up once, its value computed
+                // and stored where the map keeps it (the old path's
+                // `map_cells`); a map that keeps its values another way
+                // takes the expression and a put
+                Op::MapCell { map, name, key, default, expr, uses, cells, moved } => {
+                    // SAFETY: the syntax tree outlives the compile
+                    let e: &mimic_syntax::ast::Expr = unsafe { &**expr };
+                    let t = checker_ty(i.ty);
+                    let (Some(class), Some((_, vk))) = (crate::map_key_class(t), crate::map_val_word(t)) else {
+                        return Err("internal compiler error: a map cell of other kinds".into());
+                    };
+                    let i64t = self.ctx.i64_type();
+                    let kv = get(vals, *key)?;
+                    let k: inkwell::values::BasicMetadataValueEnum = match class {
+                        'i' => self.to_i64(kv)?.into(),
+                        'f' => self.to_f64(kv)?.into(),
+                        _ => {
+                            let b = self.boxed(kv)?;
+                            self.basic(b).into()
+                        }
+                    };
+                    let dw = match default {
+                        Some(d) => self.to_word(get(vals, *d)?, vk)?,
+                        None => i64t.const_zero(),
+                    };
+                    let m = self.list_arg(get(vals, *map)?, *moved)?;
+                    let slot = self.entry_alloca(t, name)?;
+                    self.b.build_store(slot, m).s()?;
+                    let mut locals = vec![crate::Local { name: name.clone(), slot, ty: t, owned: false, mutable: false, moves: false, range: None }];
+                    for (n, v, ut) in uses {
+                        let ct = checker_ty(*ut);
+                        let s = self.entry_alloca(ct, n)?;
+                        self.b.build_store(s, self.basic(get(vals, *v)?)).s()?;
+                        locals.push(crate::Local { name: n.clone(), slot: s, ty: ct, owned: false, mutable: false, moves: false, range: None });
+                    }
+                    self.scopes.push(locals);
+                    let vkc = i64t.const_int(vk, false);
+                    let must = i64t.const_int(default.is_none() as u64, false);
+                    let p = self.call_rt(&format!("mim_map_ref_{class}w"), &[slot.into(), k, vkc.into(), dw.into(), must.into()])?.ok_or("internal compiler error: mim_map_ref gave nothing")?.into_pointer_value();
+                    let fun = self.cur_fn.ok_or("internal compiler error: a map cell outside a function")?;
+                    let fast_bb = self.ctx.append_basic_block(fun, "cell");
+                    let slow_bb = self.ctx.append_basic_block(fun, "cell_slow");
+                    let done_bb = self.ctx.append_basic_block(fun, "cell_done");
+                    let none = self.b.build_is_null(p, "").s()?;
+                    self.b.build_conditional_branch(none, slow_bb, fast_bb).s()?;
+                    self.b.position_at_end(fast_bb);
+                    self.map_cells = Some((cells.clone(), p, vk));
+                    let v = self.expr(e);
+                    self.map_cells = None;
+                    let w = self.to_word(v?, vk)?;
+                    self.b.build_store(p, w).s()?;
+                    self.b.build_unconditional_branch(done_bb).s()?;
+                    self.b.position_at_end(slow_bb);
+                    let v = self.expr(e)?;
+                    let w = self.to_word(v, vk)?;
+                    let cur = self.b.build_load(self.ptr, slot, "").s()?;
+                    let out = self.call_rt_ptr(&format!("mim_map_set_{class}w"), &[cur.into(), k, w.into(), vkc.into()])?;
+                    self.b.build_store(slot, self.basic(out)).s()?;
+                    self.b.build_unconditional_branch(done_bb).s()?;
+                    self.b.position_at_end(done_bb);
+                    self.scopes.pop();
+                    let r = self.b.build_load(self.ptr, slot, "").s()?.into_pointer_value();
+                    V::P(r, true)
+                }
+                // a number or a truth value into a map: the key and the value
+                // as themselves, in place where the IR hands the map over
+                Op::Put { list, index, value, moved } if matches!(i.ty, mimic_ir::Ty::Rec(Ty::Map(_))) => {
+                    let t = checker_ty(i.ty);
+                    let (Some(class), Some((_, vk))) = (crate::map_key_class(t), crate::map_val_word(t)) else {
+                        return Err("internal compiler error: a put into a map of other kinds".into());
+                    };
+                    let k: inkwell::values::BasicMetadataValueEnum = match class {
+                        'i' => self.to_i64(get(vals, *index)?)?.into(),
+                        'f' => self.to_f64(get(vals, *index)?)?.into(),
+                        _ => {
+                            let b = self.boxed(get(vals, *index)?)?;
+                            self.basic(b).into()
+                        }
+                    };
+                    let w = self.to_word(get(vals, *value)?, vk)?;
+                    let m = self.list_arg(get(vals, *list)?, *moved)?;
+                    let vkc = self.ctx.i64_type().const_int(vk, false);
+                    self.call_rt_ptr(&format!("mim_map_set_{class}w"), &[m.into(), k, w.into(), vkc.into()])?
                 }
                 Op::Put { list, index, value, moved } if i.ty == bytes_ty() => {
                     let (ix, x) = (self.to_i64(get(vals, *index)?)?, self.to_i64(get(vals, *value)?)?);
@@ -1303,6 +1388,9 @@ impl<'ctx> Cg<'ctx, '_> {
     /// element `i` of (of the result's kind), made in this region and owned
     /// here, that nothing after the map reads (only its drop, if any: `main`
     /// keeps no drops). Whether it is held once is checked when running.
+    /// Also a map the old path's engine computes from its syntax
+    /// ([`ast_over`]): `xs ¨ (x => …)` not reading `xs` otherwise, or
+    /// `⍳ (≢ xs) ¨ (i => …)` reading `xs` only at `xs[i]`.
     fn map_over(&self, r: &Region, at: &mimic_ir::Inst, t: &mimic_ir::Tree, el: El, vals: &[Option<V<'ctx>>]) -> Option<PointerValue<'ctx>> {
         fn leaves(t: &mimic_ir::Tree, el: El, out: &mut Vec<mimic_ir::Val>) -> bool {
             use mimic_ir::Tree as T;
@@ -1323,7 +1411,20 @@ impl<'ctx> Cg<'ctx, '_> {
             return None;
         }
         let mut cands = Vec::new();
-        if !leaves(t, el, &mut cands) {
+        if let mimic_ir::Tree::Ast { expr, uses, lazies, .. } = t {
+            // SAFETY: the syntax tree outlives the compile
+            let e: &mimic_syntax::ast::Expr = unsafe { &**expr };
+            let name = ast_over(e)?;
+            // (a lazy let may read the list under its own name)
+            if !lazies.is_empty() {
+                return None;
+            }
+            // (decided on the IR value, not the name: `let b = a`, or one
+            // list handed to a helper as two parameters, is one value under
+            // two names, held once; read under the other name, it would be
+            // read after it was written over)
+            cands.extend(uses.iter().filter(|(n, v, ty)| *n == name && matches!(ty, mimic_ir::Ty::List(Ty::Arr(e2, _)) if *e2 == el) && uses.iter().all(|(m, w, _)| m == n || w != v)).map(|u| u.1));
+        } else if !leaves(t, el, &mut cands) {
             return None;
         }
         let pos = r.insts.iter().position(|x| std::ptr::eq(x, at))?;
@@ -2608,8 +2709,75 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(RegRec { shell: first.shell, tid: first.tid, fields })
     }
 
+    /// Both arms of an `if` giving a number cheap enough to make both and
+    /// pick one, as the old path's `spec_arms`: numbers, arithmetic that
+    /// cannot stop the program, and a few elements of lists of numbers made
+    /// before the `if`, one at least.
+    fn ir_spec_arms(&self, then: &Region, els: &Region) -> bool {
+        use mimic_syntax::ast::{BinOp::*, UnOp};
+        let (mut ops, mut loads) = (0u32, 0u32);
+        for r in [then, els] {
+            if r.result.is_none() {
+                return false;
+            }
+            for i in &r.insts {
+                if !matches!(i.ty, mimic_ir::Ty::I64 | mimic_ir::Ty::F64 | mimic_ir::Ty::Bool) {
+                    return false;
+                }
+                match &i.op {
+                    Op::Int(_) | Op::Float(_) | Op::Bool(_) => {}
+                    Op::Bin(Add | Sub | Mul | Eq | Ne | Lt | Le | Gt | Ge | Max | Min | BitAnd | BitOr | BitXor | Shl | Shr | UShr, _, _) => ops += 1,
+                    Op::Un(UnOp::Neg | UnOp::Not | UnOp::Abs | UnOp::BitNot, _) => ops += 1,
+                    Op::Index(v, _, el, _) if !matches!(el, El::Obj(_) | El::Str | El::Rows(_) | El::Tup(_)) && !self.reg_lists.contains_key(&v.0) && def_in(r, *v).is_none() => loads += 1,
+                    _ => return false,
+                }
+            }
+        }
+        loads > 0 && loads <= SPEC_LOADS && ops <= SPEC_OPS
+    }
+
+    /// `if` of cheap arms (ir_spec_arms): both made, one picked; an element
+    /// out of bounds in either goes to the `if` made the usual way (see the
+    /// old path's `spec_if`).
+    fn ir_spec_if(&mut self, f: &Function, ty: Ty, bit: IntValue<'ctx>, then: &Region, els: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+        let fun = self.cur_fn.ok_or("internal compiler error: `if` outside a function")?;
+        let slow = self.ctx.append_basic_block(fun, "spec_slow");
+        let merge = self.ctx.append_basic_block(fun, "spec_merge");
+        self.spec_slow = Some(slow);
+        let both = (|| -> R<(V<'ctx>, V<'ctx>)> {
+            let tv = self.ir_region(f, then, vals)?;
+            let tv = self.as_ty(tv, ty, "branch value")?;
+            let ev = self.ir_region(f, els, vals)?;
+            let ev = self.as_ty(ev, ty, "branch value")?;
+            Ok((tv, ev))
+        })();
+        self.spec_slow = None;
+        let (tv, ev) = both?;
+        let picked = self.b.build_select(bit, self.basic(tv), self.basic(ev), "spec").s()?;
+        let mut incoming = vec![(picked, self.b.get_insert_block().unwrap())];
+        self.b.build_unconditional_branch(merge).s()?;
+        // the usual way
+        self.b.position_at_end(slow);
+        let then_bb = self.ctx.append_basic_block(fun, "then");
+        let else_bb = self.ctx.append_basic_block(fun, "else");
+        self.b.build_conditional_branch(bit, then_bb, else_bb).s()?;
+        for (bb, region) in [(then_bb, then), (else_bb, els)] {
+            self.b.position_at_end(bb);
+            let v = self.ir_region(f, region, vals)?;
+            let v = self.as_ty(v, ty, "branch value")?;
+            incoming.push((self.basic(v), self.b.get_insert_block().unwrap()));
+            self.b.build_unconditional_branch(merge).s()?;
+        }
+        self.b.position_at_end(merge);
+        let phi = self.b.build_phi(self.repr(ty), "ifv").s()?;
+        for (v, bb) in &incoming {
+            phi.add_incoming(&[(v, *bb)]);
+        }
+        Ok(self.val_of(phi.as_basic_value(), ty, true))
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn ir_if(&mut self, f: &Function, ty: Ty, dst: mimic_ir::Val, cond: V<'ctx>, then: &Region, els: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+    fn ir_if(&mut self, f: &Function, ty: Ty, dst: mimic_ir::Val, (cond_v, cond): (mimic_ir::Val, V<'ctx>), then: &Region, els: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
         // `a and b` / `a or b` (one branch the truth value the left side
         // decides): as the old path makes it, a branch past the right side
         // and a phi, not two arms; LLVM then keeps the branch and sinks
@@ -2643,6 +2811,9 @@ impl<'ctx> Cg<'ctx, '_> {
             return Ok(V::B(phi.as_basic_value().into_int_value()));
         }
         let bit = self.truth(cond)?;
+        if matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool) && self.spec_slow.is_none() && reads_elem(&f.body, cond_v, 0) && self.ir_spec_arms(then, els) {
+            return self.ir_spec_if(f, ty, bit, then, els, vals);
+        }
         let fun = self.cur_fn.ok_or("internal compiler error: `if` outside a function")?;
         let then_bb = self.ctx.append_basic_block(fun, "then");
         let else_bb = self.ctx.append_basic_block(fun, "else");
@@ -2735,8 +2906,9 @@ impl<'ctx> Cg<'ctx, '_> {
         for (v, b) in &incoming {
             phi.add_incoming(&[(v, *b)]);
         }
-        // (a list, a record or a tuple on the heap: owned from either branch)
-        let owned = matches!(ty, Ty::Arr(..) | Ty::Obj(_) | Ty::Tup(_)) && matches!(self.val_of(phi.as_basic_value(), ty, false), V::P(..));
+        // (a list, a record, a tuple or a map on the heap: owned from either
+        // branch)
+        let owned = matches!(ty, Ty::Arr(..) | Ty::Obj(_) | Ty::Tup(_) | Ty::Map(_)) && matches!(self.val_of(phi.as_basic_value(), ty, false), V::P(..));
         Ok(self.val_of(phi.as_basic_value(), ty, owned))
     }
 
@@ -3115,6 +3287,23 @@ impl<'ctx> Cg<'ctx, '_> {
 }
 
 /// The instruction defining `v` anywhere in `r` (its regions included).
+/// Whether value `v` of a condition is made from a list's element (read
+/// directly, or through arithmetic on one): data a branch on it may not
+/// guess (`x == b[j - 1]`), unlike indices, lengths and values the same at
+/// every step (`c >= w`), which it guesses right. Only then are both arms
+/// of an `if` made ahead of its choice (ir_spec_if).
+fn reads_elem(body: &Region, v: mimic_ir::Val, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match def_in(body, v).map(|i| &i.op) {
+        Some(Op::Index(..) | Op::GetAt(..)) => true,
+        Some(Op::Bin(_, a, b)) => reads_elem(body, *a, depth + 1) || reads_elem(body, *b, depth + 1),
+        Some(Op::Un(_, a)) => reads_elem(body, *a, depth + 1),
+        _ => false,
+    }
+}
+
 fn def_in(r: &Region, v: mimic_ir::Val) -> Option<&mimic_ir::Inst> {
     for i in &r.insts {
         if i.dst == v {
@@ -3333,4 +3522,59 @@ fn cycles(p: &mimic_check::Program) -> Vec<bool> {
         }
     }
     (0..n).map(|v| size[comp[v]] > 1 || adj[v].contains(&v)).collect()
+}
+
+/// The list a map computed from its syntax may be written over, element by
+/// element (each element read before its own is written, and no other):
+/// `xs ¨ (x => …)` whose function does not name `xs`, or `⍳ (≢ xs) ¨ (i =>
+/// …)` naming it only as `xs[i]`; neither name bound again inside.
+fn ast_over(e: &mimic_syntax::ast::Expr) -> Option<&str> {
+    use mimic_syntax::ast::ExprKind as K;
+    use mimic_syntax::glyphs::Prim;
+    let K::Prim { prim: Prim::Each, args } = &e.kind else { return None };
+    let [src, f] = args.as_slice() else { return None };
+    let K::Lambda { params, body } = &f.kind else { return None };
+    let [p] = params.as_slice() else { return None };
+    fn path1(x: &mimic_syntax::ast::Expr) -> Option<&str> {
+        match &x.kind {
+            mimic_syntax::ast::ExprKind::Path(v) if v.len() == 1 => Some(v[0].as_str()),
+            _ => None,
+        }
+    }
+    let (xs, by_index) = match &src.kind {
+        K::Path(_) => (path1(src)?, false),
+        K::Prim { prim: Prim::Iota, args } => match args.as_slice() {
+            [n] => match &n.kind {
+                K::Prim { prim: Prim::Len, args } if args.len() == 1 => (path1(&args[0])?, true),
+                _ => return None,
+            },
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if xs == p {
+        return None;
+    }
+    // (names bound inside: a name of either shadowed somewhere is not
+    // followed, so not written over)
+    let mut bound = Vec::new();
+    let mut ok = true;
+    body.walk(&mut |x| match &x.kind {
+        K::Lambda { params, .. } => bound.extend(params.iter().cloned()),
+        K::Arms { .. } | K::Match { .. } => ok = false,
+        K::Block(b) | K::Unsafe(b) => b.bound_names(&mut bound),
+        K::If { then, .. } => then.bound_names(&mut bound),
+        _ => {}
+    });
+    if !ok || bound.iter().any(|n| n == xs || n == p) {
+        return None;
+    }
+    // every mention of `xs`: none, or (by index) `xs[i]` alone
+    let (mut named, mut at_i) = (0usize, 0usize);
+    body.walk(&mut |x| match &x.kind {
+        K::Path(v) if v.len() == 1 && v[0] == xs => named += 1,
+        K::Index { base, index } if path1(base) == Some(xs) && path1(index) == Some(p.as_str()) => at_i += 1,
+        _ => {}
+    });
+    (named == if by_index { at_i } else { 0 }).then_some(xs)
 }

@@ -1,0 +1,82 @@
+module main
+
+// A map is written over its dying list only when nothing in it reads that
+// list but its own element: another name for the same list (`let b = a`,
+// one list handed to a helper as two parameters, a step's state under a
+// second name, a field of the record it came from, a closure, a record
+// made in the map) must see the list as it was. Found by review of the
+// in-place map (each printed the wrong sum).
+
+type K = { i: i64, best: [i64] }
+type R = { xs: [i64] }
+
+fn mix(xs: [i64], ys: [i64]) -> [i64] { ⍳ (≢ xs) ¨ (i => xs[i] + ys[≢ ys - 1 - i]) }
+fn add0(xs: [i64], ys: [i64]) -> [i64] { xs ¨ (x => x + ys[0]) }
+
+fn step(s: K) -> K {
+    let prev = s.best
+    { s with i: s.i + 1, best: ⍳ (≢ prev) ¨ (c => prev[c] + (if c > 0 { s.best[c - 1] } else { 0 }) % 1000) }
+}
+
+fn main() {
+    let n = 1000
+
+    // another name, read at another element
+    let a1 = ⍳ n ¨ (i => i + 1)
+    let b1 = a1
+    let c1 = a1 ¨ (x => x + b1[0])
+    print("{+/ c1} {c1[n - 1]}")
+
+    // another name, by index, the element before
+    let a2 = ⍳ n ¨ (i => i + 1)
+    let b2 = a2
+    let c2 = ⍳ (≢ a2) ¨ (i => a2[i] + (if i > 0 { b2[i - 1] } else { 0 }))
+    print("{+/ c2} {c2[n - 1]}")
+
+    // another name, by index, the mirrored element
+    let a3 = ⍳ n ¨ (i => i + 1)
+    let b3 = a3
+    let c3 = ⍳ (≢ a3) ¨ (i => a3[i] + b3[n - 1 - i])
+    print("{+/ c3} {c3[0]} {c3[n - 1]}")
+
+    // one list as two parameters of a helper lowered in place
+    let a4 = ⍳ n ¨ (i => i + 1)
+    let c4 = mix(a4, a4)
+    print("{+/ c4} {c4[0]} {c4[n - 1]}")
+    let a5 = ⍳ n ¨ (i => i + 1)
+    let c5 = add0(a5, a5)
+    print("{+/ c5} {c5[n - 1]}")
+
+    // a step's state under a second name
+    let r6 = ⍳ n ¨ (i => i % 10) ▷ evolve(3, xs => { let ys = xs
+        ⍳ (≢ xs) ¨ (c => xs[c] + (if c > 0 { ys[c - 1] } else { 0 })) })
+    print("{+/ r6} {r6[n - 1]}")
+
+    // the row read through the record it came from
+    let k7 = K { i: 0, best: ⍳ 1000 ¨ (i => i % 17) } ▷ evolve(3, step)
+    print("{+/ k7.best} {k7.best[999]}")
+
+    // read through a closure
+    let a8 = ⍳ n ¨ (i => i + 1)
+    let f8 = (j => a8[j])
+    let c8 = a8 ¨ (x => x + f8(0))
+    print("{+/ c8} {c8[n - 1]}")
+    let a9 = ⍳ n ¨ (i => i * 2)
+    let g9 = (j => a9[n - 1 - j])
+    let c9 = ⍳ (≢ a9) ¨ (i => a9[i] + g9(i))
+    print("{+/ c9} {c9[n - 1]}")
+
+    // read inside the map in other ways: a text, a record, another index
+    let a10 = ⍳ n ¨ (i => i + 1)
+    let c10 = a10 ¨ (x => x + ≢ "{a10[0]}")
+    print("{+/ c10}")
+    let a11 = ⍳ n ¨ (i => i + 1)
+    let c11 = a11 ¨ (x => { let r = R { xs: a11 }
+        x + r.xs[0] })
+    print("{+/ c11} {c11[n - 1]}")
+    let a12 = ⍳ n ¨ (i => i + 1)
+    let c12 = ⍳ (≢ a12) ¨ (i => { let mut j = i
+        j = (j + 1) % n
+        a12[i] + a12[j] })
+    print("{+/ c12} {c12[n - 1]}")
+}
