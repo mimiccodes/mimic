@@ -2435,23 +2435,30 @@ impl<'ctx> Cg<'ctx, '_> {
                 let V::P(p, _) = r else { unreachable!() };
                 let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[self.ctx.i32_type().const_int(1, false)], "data").s()? };
                 let et: BasicTypeEnum = if el == El::Bool { self.ctx.i8_type().into() } else { self.el_ty(el) };
-                // numbers four at a time: a test reading the list next with
-                // wide loads finds each in one store (several narrow stores
-                // under one wide load wait for memory on x86)
+                // numbers in runs of 8 (x86), 4 and 2, the widths a test
+                // reading the list next loads them in (as LLVM vectorises
+                // it): each load then finds its numbers in one store (a wide
+                // load over several narrower stores waits for memory: x86,
+                // 64-byte loads with AVX-512). Elsewhere (arm64: pairs of
+                // 16-byte registers either way) runs of 4 measured faster.
+                let x86 = self.module.get_triple().as_str().to_string_lossy().starts_with("x86");
+                let widths: &[u32] = if x86 { &[8, 4, 2] } else { &[4, 2] };
                 let mut k0 = 0;
                 if el != El::Bool {
-                    while k0 + 4 <= n {
-                        let mut vec = match et {
-                            BasicTypeEnum::FloatType(t) => t.vec_type(4).get_undef(),
-                            _ => self.ctx.i64_type().vec_type(4).get_undef(),
-                        };
-                        for j in 0..4 {
-                            let x = self.b.build_extract_value(a, k0 + j, "").s()?;
-                            vec = self.b.build_insert_element(vec, x, self.ctx.i64_type().const_int(j as u64, false), "").s()?;
+                    for &w in widths {
+                        while k0 + w <= n {
+                            let mut vec = match et {
+                                BasicTypeEnum::FloatType(t) => t.vec_type(w).get_undef(),
+                                _ => self.ctx.i64_type().vec_type(w).get_undef(),
+                            };
+                            for j in 0..w {
+                                let x = self.b.build_extract_value(a, k0 + j, "").s()?;
+                                vec = self.b.build_insert_element(vec, x, self.ctx.i64_type().const_int(j as u64, false), "").s()?;
+                            }
+                            let ep = unsafe { self.b.build_in_bounds_gep(et, data, &[self.ctx.i64_type().const_int(k0 as u64, false)], "").s()? };
+                            self.b.build_store(ep, vec).s()?.set_alignment(8).map_err(|e| e.to_string())?;
+                            k0 += w;
                         }
-                        let ep = unsafe { self.b.build_in_bounds_gep(et, data, &[self.ctx.i64_type().const_int(k0 as u64, false)], "").s()? };
-                        self.b.build_store(ep, vec).s()?.set_alignment(8).map_err(|e| e.to_string())?;
-                        k0 += 4;
                     }
                 }
                 for k in k0..n {

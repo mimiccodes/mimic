@@ -52,6 +52,11 @@ fn main() {
     // rows of one length tested against another
     print(all(⍳ 5 ¨ (k => ⍳ 3 ¨ (j => j * k)) ¨ long))
     print(any(⍳ 5 ¨ (k => ⍳ 4 ¨ (j => j * k)) ¨ long))
+    // longer rows: written in runs (8, then 2, then 1)
+    print(all(⍳ 4 ¨ (k => ⍳ 11 ¨ (j => j + k)) ¨ (r => +/ r == 55 + 11 * r[0] and r[10] == r[0] + 10)))
+    print(any(⍳ 4 ¨ (k => ⍳ 9 ¨ (j => 0.25 * j + k)) ¨ (r => r[8] == 5.0 and +/ r == 36.0)))
+    print(all(⍳ 3 ¨ (k => ⍳ 9 ¨ (j => j >= k)) ¨ (r => r[8] and +/ (r ¨ (b => if b { 1 } else { 0 })) >= 7)))
+    print(any(⍳ 3 ¨ (k => ⍳ 9 ¨ (j => j >= k)) ¨ (r => not r[1])))
     // rows of texts
     print(any(⍳ 3 ¨ (k => ⍳ 2 ¨ (j => string(k + j))) ¨ (r => r[1] == "3")))
     print(all(⍳ 3 ¨ (k => ⍳ 2 ¨ (j => string(k + j))) ¨ (r => r[1] == "3")))
