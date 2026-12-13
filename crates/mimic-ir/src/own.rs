@@ -536,7 +536,7 @@ mod tests {
         let mut body = Region {
             insts: vec![
                 inst(1, rec, Op::Take(0)),
-                inst(2, list(), Op::Field { base: Val(1), tid: 0, k: 0, borrow: false, take: false }),
+                inst(2, list(), Op::Field { base: Val(1), tid: 0, var: None, k: 0, borrow: false, take: false }),
                 inst(3, Ty::I64, Op::Len(Val(2))),
                 call(4, Ty::I64, vec![Val(1)], vec![true]),
                 inst(5, Ty::I64, Op::Len(Val(2))),

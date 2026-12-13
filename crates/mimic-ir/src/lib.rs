@@ -22,6 +22,13 @@ pub fn why() -> bool {
     *WHY.get_or_init(|| std::env::var("MIMIC_IR").as_deref() == Ok("why"))
 }
 
+/// Whether a loop over a tuple on the heap keeps it as its parts
+/// (`MIMIC_PARTS_STATES=0`: not, to compare).
+pub fn parts_states() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_PARTS_STATES").as_deref() != Ok("0"))
+}
+
 /// Whether a loop's step that calls a user function has its body lowered
 /// in place (`MIMIC_INLINE_STEPS=0`: not, to compare).
 pub fn inline_steps() -> bool {
@@ -366,6 +373,10 @@ impl Ty {
             // (an `Option` or `Result` on the heap, as the old path makes
             // one: read by `IsOk` and `Payload`, made by the old path)
             C::Obj(id) if option_or_result(p, t) => Ty::Rec(C::Obj(id)),
+            // (a union of the program's own, not generic: on the heap as the
+            // old path makes one, its variant read by `Tag`, its fields by
+            // `Field` with the variant)
+            C::Obj(id) if own_union(p, t) => Ty::Rec(C::Obj(if mimic_check::types::obj_args(id).is_empty() { mimic_check::types::obj_tid(id) as u32 } else { id })),
             // (a map: moved and released as a record is; read by the old
             // path, changed by `Op::Put` when its key and value are of the
             // kinds [`map_put_ok`] takes)
@@ -373,6 +384,21 @@ impl Ty {
             _ => return None,
         })
     }
+}
+
+/// Whether `t` is a union of the program's own (not the standard
+/// library's): `type Op = Push(i64) | Add | Table([i64])`, `Tree[i64]`.
+pub fn own_union(p: &mimic_check::Program, t: mimic_check::types::Ty) -> bool {
+    let mimic_check::types::Ty::Obj(id) = t else { return false };
+    let td = &p.types[mimic_check::types::obj_tid(id)];
+    matches!(td.decl.kind, mimic_syntax::ast::TypeKind::Union(_)) && p.mods[td.module].package != "std" && unions()
+}
+
+/// Whether the IR takes the program's own unions (`MIMIC_IR_UNIONS=0`:
+/// not, to compare).
+fn unions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_UNIONS").as_deref() != Ok("0"))
 }
 
 /// Whether `m[k] = v` on a map of the checker's type `map` can be an
@@ -545,7 +571,9 @@ pub enum Op {
     /// (owned). `moves`: the fields handed over as they are (owned values at
     /// their last use, set by [`own`]); the record takes a reference of its
     /// own to the others.
-    Record { tid: usize, fields: Vec<Val>, moves: Vec<bool> },
+    /// `var`: a variant of a union of the program's own (`Push(x)`, `Add`),
+    /// its fields as a record's.
+    Record { tid: usize, var: Option<u32>, fields: Vec<Val>, moves: Vec<bool> },
     /// Field `k` of a record on the heap: borrowed from a borrowed record,
     /// its own reference from an owned one, unless `borrow` (set by
     /// [`own`]: the record is kept until the field's last use). `take` (set
@@ -553,7 +581,12 @@ pub enum Op {
     /// `with` writes it again in: taken out of the record (its slot left
     /// empty) when the record is held once, so the list it gives is held
     /// once too and changes in place.
-    Field { base: Val, tid: usize, k: u32, borrow: bool, take: bool },
+    /// `var`: field `k` of that variant of a union of the program's own
+    /// (the value known to be of it: a `match` arm's).
+    Field { base: Val, tid: usize, var: Option<u32>, k: u32, borrow: bool, take: bool },
+    /// Which variant (0, 1, …) a value of a union of the program's own is
+    /// (borrowed).
+    Tag(Val),
     /// `{ base with … }` of a record on the heap: fields `k` replaced
     /// (owned). It changes the record in place when it is held once:
     /// `moved` (set by [`own`]) hands it the base, an owned value at its
@@ -786,7 +819,7 @@ impl Op {
             Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Param(_) | Op::Take(_) => vec![],
             Op::Bin(_, a, b) | Op::Index(a, b, _, _) | Op::Set(a, _, b) | Op::GetAt(a, b) => vec![*a, *b],
             Op::SetAt(a, b, c) => vec![*a, *b, *c],
-            Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::IsOk(a) | Op::Payload(a) | Op::Check(a, _) => vec![*a],
+            Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::Payload(a) | Op::Check(a, _) => vec![*a],
             Op::Record { fields, .. } => fields.clone(),
             Op::With { base, fields, changes, .. } => std::iter::once(*base).chain(fields.iter().map(|f| f.1)).chain(changes.iter().flat_map(|(_, cs)| cs.iter().flat_map(|c| c.vals()))).collect(),
             Op::Put { list, index, value, .. } => vec![*list, *index, *value],
@@ -979,7 +1012,7 @@ pub fn tail_loops_ok(f: &Function, reg: &mut dyn FnMut(usize) -> bool) -> bool {
     fn go(r: &Region, inside: bool, reg: &mut dyn FnMut(usize) -> bool) -> bool {
         r.insts.iter().all(|i| match &i.op {
             Op::Loop { var, done, step, extra, .. } => {
-                let regs = matches!(i.ty, Ty::Rec(mimic_check::types::Ty::Obj(t)) if reg(t as usize)) && reg_loops().1 && record_in_registers(*var, i.ty, done.as_ref(), step);
+                let regs = matches!(i.ty, Ty::Rec(mimic_check::types::Ty::Obj(t)) if reg(mimic_check::types::obj_tid(t))) && reg_loops().1 && record_in_registers(*var, i.ty, done.as_ref(), step);
                 // (numbers carried: where this loop's record, or the one
                 // around it, is kept in registers)
                 (extra.is_empty() || inside || regs) && done.as_ref().is_none_or(|d| go(d, inside || regs, reg)) && go(step, inside || regs, reg)
@@ -1026,6 +1059,9 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             }
             Op::IsOk(v) => {
                 let _ = writeln!(out, "is_ok {v}: bool");
+            }
+            Op::Tag(v) => {
+                let _ = writeln!(out, "tag {v}: i64");
             }
             Op::Payload(v) => {
                 let _ = writeln!(out, "payload {v}: {}", i.ty.name());
@@ -1256,6 +1292,11 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
             }
             Op::Un(_, a) => {
                 ty(*a, types)?;
+            }
+            Op::Tag(v) => {
+                if !matches!(ty(*v, types)?, Ty::Rec(mimic_check::types::Ty::Obj(_))) || i.ty != Ty::I64 {
+                    return Err(format!("{}: {} the variant of {v}, not a union on the heap", f.name, i.dst));
+                }
             }
             Op::IsOk(v) | Op::Payload(v) => {
                 if !matches!(ty(*v, types)?, Ty::Rec(mimic_check::types::Ty::Obj(_))) || (matches!(i.op, Op::IsOk(_)) && i.ty != Ty::Bool) {
