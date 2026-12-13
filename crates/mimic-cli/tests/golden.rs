@@ -87,10 +87,14 @@ fn fail_fixtures() {
         let src = std::fs::read_to_string(&f).unwrap();
         let first = src.lines().next().unwrap();
         if let Some(w) = first.strip_prefix("// expect-panic: ") {
-            let out = mimic().arg("run").arg(&f).output().unwrap();
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if out.status.success() || !stderr.contains(w) {
-                failures.push(format!("{}: expected a panic containing {w:?}, got status {:?}\n{stderr}", f.display(), out.status.code()));
+            // as built, and on 8 threads with one element per chunk: a stop
+            // in a parallel pass names what one core meets first
+            for env in [&[][..], &[("MIMIC_THREADS", "8"), ("MIMIC_PAR_GRAIN", "1")][..]] {
+                let out = mimic().arg("run").arg(&f).envs(env.iter().copied()).output().unwrap();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if out.status.success() || !stderr.contains(w) {
+                    failures.push(format!("{} {env:?}: expected a panic containing {w:?}, got status {:?}\n{stderr}", f.display(), out.status.code()));
+                }
             }
             continue;
         }
