@@ -1135,7 +1135,7 @@ struct Cg<'ctx, 'p> {
     /// `m[k] = … m[k] …` compiled on the place of k's value (`map_cells`),
     /// and `if has(m, k) { … m[k] … }` reading it there: the expressions
     /// reading it (ids), the place and the value's kind, innermost last
-    map_cells: Vec<(Vec<usize>, PointerValue<'ctx>, u64)>,
+    map_cells: Vec<(Vec<usize>, Cell<'ctx>, u64)>,
     /// The variable uses (expression ids) where a value moves (owned.rs).
     move_at: std::collections::HashSet<usize>,
     /// compiling both arms of an `if` ahead of its choice (spec_if): where
@@ -2580,11 +2580,10 @@ impl<'ctx> Cg<'ctx, '_> {
     /// variable or a literal of its key type, and the branch reading
     /// `m[k]` while changing neither (no assignment or new binding of
     /// either, no lambda): the map, the key, the key's class, the value's
-    /// kind and the reads. (The branch reads through a pointer into the
-    /// map's entries taken at the condition: right only while nothing in it
-    /// can change, grow or free the map, which `block_keeps` rejecting
-    /// assignments, new bindings, lambdas and `match` ensures; widen it only
-    /// with that in mind.)
+    /// kind and the reads. (The branch reads the value once, where it
+    /// starts: right only while nothing in it can change the map or the
+    /// key, which `block_keeps` rejecting assignments, new bindings, lambdas
+    /// and `match` ensures; widen it only with that in mind.)
     fn has_then_reads<'e>(&self, cond: &'e Expr, then: &'e Block) -> Option<(&'e Expr, &'e Expr, char, u64, Vec<usize>)> {
         let ExprKind::Call { callee, args } = &cond.kind else { return None };
         let ExprKind::Path(path) = &callee.kind else { return None };
@@ -3131,8 +3130,9 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_map_set_iw" | "mim_map_set_sw" => ptr.fn_type(&[p, if name == "mim_map_set_iw" { i64t } else { p }, i64t, i64t], false),
             "mim_map_set_fw" => ptr.fn_type(&[p, f64t, i64t, i64t], false),
             "mim_map_new_k" => ptr.fn_type(&[i64t], false),
-            "mim_map_at_iw" | "mim_map_at_sw" => ptr.fn_type(&[p, if name == "mim_map_at_iw" { i64t } else { p }, i64t, p], false),
-            "mim_map_at_fw" => ptr.fn_type(&[p, f64t, i64t, p], false),
+            "mim_map_entry_i" | "mim_map_entry_s" => self.ctx.i64_type().fn_type(&[p, if name == "mim_map_entry_i" { i64t } else { p }], false),
+            "mim_map_entry_f" => self.ctx.i64_type().fn_type(&[p, f64t], false),
+            "mim_map_word_at" => self.ctx.i64_type().fn_type(&[p, i64t, i64t], false),
             "mim_map_ref_iw" | "mim_map_ref_sw" => ptr.fn_type(&[p, if name == "mim_map_ref_iw" { i64t } else { p }, i64t, i64t, i64t], false),
             "mim_map_ref_fw" => ptr.fn_type(&[p, f64t, i64t, i64t, i64t], false),
             "mim_map_typed" => ptr.fn_type(&[p, i64t], false),
@@ -5012,7 +5012,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         let none = self.b.build_is_null(p, "").s()?;
                         self.b.build_conditional_branch(none, slow_bb, fast_bb).s()?;
                         self.b.position_at_end(fast_bb);
-                        self.map_cells.push((cells, p, vk));
+                        self.map_cells.push((cells, Cell::At(p), vk));
                         let v = self.expr(value);
                         self.map_cells.pop();
                         let w = self.to_word(v?, vk)?;
@@ -8669,9 +8669,12 @@ impl<'ctx> Cg<'ctx, '_> {
     fn expr(&mut self, e: &Expr) -> R<V<'ctx>> {
         self.dbg_at(e.span);
         // `m[k]` where `m[k] = …` keeps its place (map_cells)
-        if let Some((_, p, vk)) = self.map_cells.iter().rev().find(|c| c.0.contains(&id(e))) {
-            let (p, vk) = (*p, *vk);
-            let w = self.b.build_load(self.ctx.i64_type(), p, "").s()?.into_int_value();
+        if let Some((_, c, vk)) = self.map_cells.iter().rev().find(|c| c.0.contains(&id(e))) {
+            let (c, vk) = (*c, *vk);
+            let w = match c {
+                Cell::At(p) => self.b.build_load(self.ctx.i64_type(), p, "").s()?.into_int_value(),
+                Cell::Word(w) => w,
+            };
             return self.of_word(w, vk);
         }
         // computed ahead, in parallel with its siblings (forkjoin.rs)
@@ -10856,17 +10859,18 @@ impl<'ctx> Cg<'ctx, '_> {
             ExprKind::If { cond, then, els } => {
                 // `if has(m, k) { … m[k] … }`: k looked up once, the branch
                 // reading its value where it was found
+                // (the entry's index, then its value read once in the
+                // branch: no slot whose address the runtime is given, which
+                // kept LLVM from making a call after it a tail call)
                 let (bit, cell) = match self.has_then_reads(cond, then) {
                     Some((m, k, class, vk, cells)) => {
-                        let tmp = self.entry_alloca_ty(self.ctx.i64_type().into(), "cell")?;
                         let (mv, kv, held) = self.map_and_key(m, class, k)?;
-                        let vkc = self.ctx.i64_type().const_int(vk, false);
-                        let p = self.call_rt(&format!("mim_map_at_{class}w"), &[self.basic(mv).into(), kv, vkc.into(), tmp.into()])?.ok_or("internal compiler error: mim_map_at gave nothing")?.into_pointer_value();
+                        let e = self.call_rt(&format!("mim_map_entry_{class}"), &[self.basic(mv).into(), kv])?.ok_or("internal compiler error: mim_map_entry gave nothing")?.into_int_value();
                         if let Some(h) = held {
                             self.drop_tmp(h)?;
                         }
-                        self.drop_tmp(mv)?;
-                        (self.b.build_is_not_null(p, "").s()?, Some((cells, p, vk)))
+                        let found = self.b.build_int_compare(IntPredicate::SGE, e, self.ctx.i64_type().const_zero(), "").s()?;
+                        (found, Some((cells, mv, e, vk)))
                     }
                     None => {
                         let c = self.expr(cond)?;
@@ -10885,7 +10889,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 let fact = self.ge_fact(cond);
                 self.ge.extend(fact);
                 let cells = cell.is_some();
-                self.map_cells.extend(cell);
+                if let Some((ids, mv, e, vk)) = cell {
+                    let vkc = self.ctx.i64_type().const_int(vk, false);
+                    let w = self.call_rt("mim_map_word_at", &[self.basic(mv).into(), e.into(), vkc.into()])?.ok_or("internal compiler error: mim_map_word_at gave nothing")?.into_int_value();
+                    self.drop_tmp(mv)?;
+                    self.map_cells.push((ids, Cell::Word(w), vk));
+                }
                 let tv = self.block(then);
                 if cells {
                     self.map_cells.pop();
@@ -11885,6 +11894,15 @@ fn map_val_word(t: Ty) -> Option<(Ty, u64)> {
     let Ty::Map(id) = t else { return None };
     let v = mimic_check::types::map_kv(id).1;
     word_kind(v).map(|k| (v, k))
+}
+
+/// Where `m[k]` is read in place of a lookup (`map_cells`): the value's
+/// place in the map (an update computing it there), or the value itself
+/// (`if has(m, k) { … m[k] … }`, read once where the branch starts).
+#[derive(Clone, Copy)]
+enum Cell<'ctx> {
+    At(PointerValue<'ctx>),
+    Word(IntValue<'ctx>),
 }
 
 /// The expressions a statement holds directly.

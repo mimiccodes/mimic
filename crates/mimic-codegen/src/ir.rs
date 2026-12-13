@@ -1082,7 +1082,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let none = self.b.build_is_null(p, "").s()?;
                     self.b.build_conditional_branch(none, slow_bb, fast_bb).s()?;
                     self.b.position_at_end(fast_bb);
-                    self.map_cells.push((cells.clone(), p, vk));
+                    self.map_cells.push((cells.clone(), crate::Cell::At(p), vk));
                     let v = self.expr(e);
                     self.map_cells.pop();
                     let w = self.to_word(v?, vk)?;
