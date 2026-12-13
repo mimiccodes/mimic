@@ -1909,7 +1909,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     if let Some(r) = self.ir_elems.get(&v.0).copied() {
                         self.elem_slots.insert(slot, r);
                     }
-                    locals.push(super::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false, range: None });
+                    // a number keeps its range (range.rs), as an embedding's
+                    let range = if ct == Ty::I64 { self.ir_ranges0.get(&v.0).copied() } else { None };
+                    locals.push(super::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false, range });
                 }
                 self.scopes.push(locals);
                 let mark = self.lazies.len();
