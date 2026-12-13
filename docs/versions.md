@@ -218,7 +218,7 @@ The rows of [gaps.md](gaps.md) moved from 0.4.3 to 0.4.4 (2026-11-27, with the o
 | A `settle` over a tuple as fast as a recursion (`collatz`) | Done | Both at C's speed (#286) |
 | An interpreter's loop (`brainf`, `vm`, `regex`) | Partial | A list in registers read at a running index is one load (#282). Left: writes through a stack slot; `vm` 2.8× and `brainf` 1.75× C on one core (macOS) |
 | Many small lists (`rle`) | Partial | #280: 16× → 4× C. 0.4.4: pieces of a known length written in place, no list grown per run (−11% instructions). Left, measured in the gaps row: each run's list made, freed and appended by a call (needs inlining across `pairs`) |
-| A small fixed list as working state (`chacha20`) | Partial | 32-bit rotates (#296), blocks written as bytes as they are made (#285, #302). Left: each block through the generic map, its start list built by three `concat`s |
+| A small fixed list as working state (`chacha20`) | Partial | 32-bit rotates (#296), blocks written as bytes as they are made (#285, #302), its start list made at once and the map's number box used again (#409: 610 → 507 M instructions, −4 to −7% on one core on every OS). Left: each block still called through `mim_call`, its 64 numbers made as a list and then copied as bytes; 2.1–2.9× C on one core |
 | `qoi` and `huffman` | Partial | `qoi` copies nothing; its speed moved to 0.4.5 (approved 2026-12-01). `huffman` profiled: its byte counts (48%) counted in one pass, 225 M → 126 M instructions (C 36 M); what is left is recorded in the gaps row |
 
 ## 0.5 — One GPU layer, and Vulkan
