@@ -198,7 +198,7 @@ Before a change that could give a wrong answer is merged, a separate review writ
 
 | Gap | Workaround now | Version |
 |---|---|---|
-| A record whose list field is taken as a list of a fixed length from its uses (`Box { xs: ⍳ 3 }` and later `{ b with xs: … }` with 15 elements) does not build: E0905 (LLVM rejects the generated `insertvalue`), or the program stops with "record: expected a list of 15 integers". Found reviewing escape analysis (#385), 2026-12-12 | give the field its type in the record (`xs: [i64]`) | 0.4.4 |
+| A record whose list field is taken as a list of a fixed length from its uses (`Box { xs: ⍳ 3 }` and later `{ b with xs: … }` with 15 elements) does not build: E0905 (LLVM rejects the generated `insertvalue`), or the program stops with "record: expected a list of 15 integers". Found reviewing escape analysis (#385), 2026-12-12 | ✅ a type argument taken from a value is the general list type, its length kept as the record's shape, and `with` converts the fields it keeps one by one where the new shape differs (a base on the heap too, its list of unknown length or longer than 16): both build and run, a generic field and one declared `[i64]` alike (the latter failed the same way; `tests/fixtures/run/record_field_relength.mim`) | 0.4.4 |
 | A program stopped by `bytes::from` on a value outside 0 … 255, on several cores, names a different index from run to run (the first one some chunk reached, not the lowest: 65536 or 81920 for a bad byte at 60000); on one core it names the right one. Found reviewing narrow integers (#389, #391), 2026-12-12 | `MIMIC_THREADS=1` to find the first bad index | 0.4.4 |
 
 ## Found by the held-out set
