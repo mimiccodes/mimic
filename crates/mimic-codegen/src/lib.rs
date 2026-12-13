@@ -10510,7 +10510,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 Ok(self.val_of(phi.as_basic_value(), rt, true))
             }
             ExprKind::Block(b) | ExprKind::Unsafe(b) => self.block(b),
-            ExprKind::If { cond, then, els: Some(els) } if matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool) && self.spec_slow.is_none() && self.spec_arms(then, els) => self.spec_if(cond, then, els, ty),
+            ExprKind::If { cond, then, els: Some(els) } if matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool) && self.spec_slow.is_none() && cond_reads_elem(cond) && self.spec_arms(then, els) => self.spec_if(cond, then, els, ty),
             ExprKind::If { cond, then, els } => {
                 let c = self.expr(cond)?;
                 let bit = self.truth(c)?;
@@ -10669,6 +10669,21 @@ impl<'ctx> Cg<'ctx, '_> {
             phi.add_incoming(&[(v, *bb)]);
         }
         Ok(self.val_of(phi.as_basic_value(), ty, true))
+    }
+}
+
+/// Whether an `if`'s condition reads a list's element (directly, or
+/// through arithmetic on one): data a branch on it may not guess (`x ==
+/// b[j - 1]` over random letters), unlike indices, lengths and values the
+/// same at every step (`c >= w`), which it guesses right. Only then are both
+/// arms made ahead of the choice (spec_if).
+fn cond_reads_elem(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Index { .. } => true,
+        ExprKind::Binary { lhs, rhs, .. } => cond_reads_elem(lhs) || cond_reads_elem(rhs),
+        ExprKind::Unary { expr, .. } => cond_reads_elem(expr),
+        ExprKind::Block(b) => b.stmts.is_empty() && b.tail.as_ref().is_some_and(|t| cond_reads_elem(t)),
+        _ => false,
     }
 }
 

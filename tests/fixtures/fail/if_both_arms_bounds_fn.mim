@@ -2,11 +2,11 @@
 module main
 
 // as if_both_arms_bounds.mim, in a loop of a function made from the IR:
-// the arm taken at j = 5 reads a[6]
+// the arm taken at j = 5 (b[5] is 6) reads a[6]
 fn walk(a: [i64], b: [i64]) -> i64 {
     let mut acc = 0
     for j in 0 ‥ ≢ b {
-        acc = acc + (if j < 5 { b[j] } else { a[j + 1] + 1 })
+        acc = acc + (if b[j] < 6 { b[j] } else { a[j + 1] + 1 })
     }
     acc
 }

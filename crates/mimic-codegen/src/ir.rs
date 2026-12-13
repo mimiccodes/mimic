@@ -645,7 +645,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let v = self.regs_fold(f, get(vals, *cond)?, then, els, vals)?;
                     self.as_ty(v, ty, "value")?
                 }
-                Op::If { cond, then, els } => self.ir_if(f, ty, i.dst, get(vals, *cond)?, then, els, vals)?,
+                Op::If { cond, then, els } => self.ir_if(f, ty, i.dst, (*cond, get(vals, *cond)?), then, els, vals)?,
                 // a function calling itself, inlined as a loop over the
                 // record its step keeps in registers: from those registers
                 // to new ones
@@ -2676,7 +2676,7 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ir_if(&mut self, f: &Function, ty: Ty, dst: mimic_ir::Val, cond: V<'ctx>, then: &Region, els: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+    fn ir_if(&mut self, f: &Function, ty: Ty, dst: mimic_ir::Val, (cond_v, cond): (mimic_ir::Val, V<'ctx>), then: &Region, els: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
         // `a and b` / `a or b` (one branch the truth value the left side
         // decides): as the old path makes it, a branch past the right side
         // and a phi, not two arms; LLVM then keeps the branch and sinks
@@ -2710,7 +2710,7 @@ impl<'ctx> Cg<'ctx, '_> {
             return Ok(V::B(phi.as_basic_value().into_int_value()));
         }
         let bit = self.truth(cond)?;
-        if matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool) && self.spec_slow.is_none() && self.ir_spec_arms(then, els) {
+        if matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool) && self.spec_slow.is_none() && reads_elem(&f.body, cond_v, 0) && self.ir_spec_arms(then, els) {
             return self.ir_spec_if(f, ty, bit, then, els, vals);
         }
         let fun = self.cur_fn.ok_or("internal compiler error: `if` outside a function")?;
@@ -3185,6 +3185,23 @@ impl<'ctx> Cg<'ctx, '_> {
 }
 
 /// The instruction defining `v` anywhere in `r` (its regions included).
+/// Whether value `v` of a condition is made from a list's element (read
+/// directly, or through arithmetic on one): data a branch on it may not
+/// guess (`x == b[j - 1]`), unlike indices, lengths and values the same at
+/// every step (`c >= w`), which it guesses right. Only then are both arms
+/// of an `if` made ahead of its choice (ir_spec_if).
+fn reads_elem(body: &Region, v: mimic_ir::Val, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match def_in(body, v).map(|i| &i.op) {
+        Some(Op::Index(..) | Op::GetAt(..)) => true,
+        Some(Op::Bin(_, a, b)) => reads_elem(body, *a, depth + 1) || reads_elem(body, *b, depth + 1),
+        Some(Op::Un(_, a)) => reads_elem(body, *a, depth + 1),
+        _ => false,
+    }
+}
+
 fn def_in(r: &Region, v: mimic_ir::Val) -> Option<&mimic_ir::Inst> {
     for i in &r.insts {
         if i.dst == v {

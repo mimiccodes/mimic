@@ -33,6 +33,16 @@ fn walk(a: [i64], b: [i64]) -> i64 {
     acc
 }
 
+// the condition a value read from a list in the same step
+fn walk2(a: [i64], b: [i64]) -> i64 {
+    let mut acc = 0
+    for j in 0 ‥ ≢ b {
+        let v = a[j] * 2
+        acc = acc + (if v > 12 { b[j - 1] } else { a[j + 1] })
+    }
+    acc
+}
+
 fn main() {
     let a = ⍳ 300 ¨ (i => (i * 7 + i div 3) % 4)
     let b = ⍳ 250 ¨ (j => (j * 5 + j div 7) % 4)
@@ -63,4 +73,8 @@ fn main() {
     let wa = ⍳ 1000 ¨ (i => (i * 7919) % 13)
     let wb = ⍳ 999 ¨ (i => (i * 104729) % 11 + 1)
     print(walk(wa, wb))
+    print(walk2(wa, wb))
+    // a condition of indices only, guessed right: the branch kept
+    let w = 3
+    print(⍳ 6 ¨ (c => if c >= w { xs[c - w] + 1 } else { 0 }))
 }
