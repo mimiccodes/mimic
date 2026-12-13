@@ -8318,6 +8318,23 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(step);
         let ep = unsafe { self.b.build_in_bounds_gep(i64t, data, &[i], "").s()? };
         let x = self.b.build_load(i64t, ep, "x").s()?.into_int_value();
+        // x86: each number read on its own, through an empty piece of
+        // assembly (nothing emitted). Unrolled, LLVM read a group of nine as
+        // one 64-byte load and the rest, and a group just written a number
+        // at a time (a column) cannot be forwarded to that load: it waited
+        // for memory, half of gridcheck's time on Zen 4. arm64 forwards
+        // these (and its wide reads measured faster there).
+        let x = if self.module.get_triple().as_str().to_string_lossy().starts_with("x86") {
+            let fty = i64t.fn_type(&[i64t.into()], false);
+            let asm = self.ctx.create_inline_asm(fty, String::new(), "=r,0".into(), false, false, None, false);
+            let call = self.b.build_indirect_call(fty, asm, &[x.into()], "").s()?;
+            for (name, v) in [("memory", 0), ("nounwind", 0), ("willreturn", 0), ("nofree", 0), ("nosync", 0)] {
+                call.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(name), v));
+            }
+            call.try_as_basic_value().basic().unwrap().into_int_value()
+        } else {
+            x
+        };
         let k = self.b.build_int_sub(x, c, "").s()?;
         let outside = self.b.build_int_compare(IntPredicate::UGE, k, n, "").s()?;
         let out1 = self.b.build_or(out, self.b.build_int_z_extend(outside, i64t, "").s()?, "").s()?;
