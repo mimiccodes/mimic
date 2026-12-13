@@ -208,7 +208,7 @@ The rows of [gaps.md](gaps.md) moved from 0.4.3 to 0.4.4 (2026-11-27, with the o
 | Row | Status | Evidence, and what is left |
 |---|---|---|
 | Numeric library code in the IR (records holding lists, unions, lists of records) | Partial | Tuples holding lists or records (#295), `match` on `Option` and `Result` (#300), lists of records (#289, #312). Left: the program's own unions; function values (0.4.10) |
-| `xs ¨ f` with `f` a function parameter | Partial | A function given a function it only calls is compiled for it (#283; `tokenize` 0.44 → 0.15 s, C 0.17 s). Left: a function value from a variable or from another module, and `¨` with a function parameter itself |
+| `xs ¨ f` with `f` a function parameter | Partial | A function given a function it only calls is compiled for it (#283; `tokenize` 0.44 → 0.15 s, C 0.17 s); `¨` with the parameter itself and a function value from a variable bound once are too (`fn_arg_each`: 24.4 G → 0.093 G instructions). Left: a function of another module (each file is rewritten on its own) |
 | A `settle` over a tuple state taken apart | Partial | Typed, no longer dynamic (#229, #248); the step stays on the old path until the IR takes tuple states (0.4.10, as the row says) |
 | `push` of strings, floats and records in a recursion | Done | Grown in place (100,000 pushes in 0.02 s) |
 | `sort_by` descending, stable | Done | #262 |
