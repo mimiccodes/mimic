@@ -465,6 +465,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         took_var: false,
         map_cells: Vec::new(),
         move_at: Default::default(),
+        spec_slow: None,
         reuse_obj: false,
         fj: Default::default(),
         fused_at: std::cell::Cell::new(None),
@@ -1137,6 +1138,9 @@ struct Cg<'ctx, 'p> {
     map_cells: Vec<(Vec<usize>, PointerValue<'ctx>, u64)>,
     /// The variable uses (expression ids) where a value moves (owned.rs).
     move_at: std::collections::HashSet<usize>,
+    /// compiling both arms of an `if` ahead of its choice (spec_if): where
+    /// an element read out of bounds goes instead of stopping the program
+    spec_slow: Option<BasicBlock<'ctx>>,
     /// a map's kernel writing records over those of the list it reads (held
     /// once: see fused_each_obj)
     reuse_obj: bool,
@@ -8560,9 +8564,14 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         // anything else stops the program (out of bounds, or a matrix): a
         // value's type says how it is stored, so a [f64] always holds f64s
+        // (or, read ahead of an `if`'s choice, the `if` made the usual way)
         self.b.position_at_end(bad);
-        self.call_rt("mim_index_fail", &[p.into(), i.into()])?;
-        self.b.build_unreachable().s()?;
+        if let Some(slow) = self.spec_slow {
+            self.b.build_unconditional_branch(slow).s()?;
+        } else {
+            self.call_rt("mim_index_fail", &[p.into(), i.into()])?;
+            self.b.build_unreachable().s()?;
+        }
         if let Some(skip) = pre_ok {
             self.b.position_at_end(skip);
             self.b.build_unconditional_branch(fast).s()?;
@@ -10839,6 +10848,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.drop_tmp(mv)?;
                 self.of_word(r, vk)
             }
+            ExprKind::If { cond, then, els: Some(els) } if matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool) && self.spec_slow.is_none() && cond_reads_elem(cond) && self.spec_arms(then, els) => self.spec_if(cond, then, els, ty),
             ExprKind::If { cond, then, els } => {
                 // `if has(m, k) { … m[k] … }`: k looked up once, the branch
                 // reading its value where it was found
@@ -10912,6 +10922,137 @@ impl<'ctx> Cg<'ctx, '_> {
         }
     }
 }
+
+impl<'ctx> Cg<'ctx, '_> {
+    /// Whether both arms of an `if` giving a number are cheap enough to
+    /// make both and pick one (a select, no branch): numbers, variables,
+    /// arithmetic that cannot stop the program, and at most a few elements
+    /// of lists of numbers, one arm at least reading one (without one,
+    /// LLVM makes the select itself). A branch on data it cannot guess
+    /// (`if a[i] == b[j - 1] { prev[j - 1] + 1 } else { prev[j] }` over
+    /// random letters) costs more than both arms.
+    fn spec_arms(&self, then: &Block, els: &Expr) -> bool {
+        let (mut ops, mut loads) = (0u32, 0u32);
+        let arm = |cg: &Self, b: &Block, ops: &mut u32, loads: &mut u32| b.stmts.is_empty() && b.tail.as_ref().is_some_and(|t| cg.spec_expr(t, ops, loads));
+        arm(self, then, &mut ops, &mut loads)
+            && match &els.kind {
+                ExprKind::Block(b) => arm(self, b, &mut ops, &mut loads),
+                _ => self.spec_expr(els, &mut ops, &mut loads),
+            }
+            && loads > 0
+    }
+
+    /// `ops`: the operators both arms compute; `loads`: the elements they read.
+    fn spec_expr(&self, e: &Expr, ops: &mut u32, loads: &mut u32) -> bool {
+        let scalar = |t: Ty| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool);
+        if !scalar(self.ty_of(e)) {
+            return false;
+        }
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => true,
+            ExprKind::Path(p) => p.len() == 1 && !self.move_at.contains(&id(e)),
+            ExprKind::Unary { op, expr } => {
+                *ops += 1;
+                *ops <= SPEC_OPS && matches!(op, UnOp::Neg | UnOp::Not | UnOp::Abs | UnOp::BitNot) && self.spec_expr(expr, ops, loads)
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                use BinOp::*;
+                *ops += 1;
+                *ops <= SPEC_OPS && matches!(op, Add | Sub | Mul | Eq | Ne | Lt | Le | Gt | Ge | Max | Min | BitAnd | BitOr | BitXor | Shl | Shr | UShr) && self.spec_expr(lhs, ops, loads) && self.spec_expr(rhs, ops, loads)
+            }
+            // an element of a list variable lent here (one moved at its
+            // last use is not read twice)
+            ExprKind::Index { base, index } => {
+                let bt = self.ty_of(base);
+                *loads += 1;
+                *loads <= SPEC_LOADS
+                    && matches!(&base.kind, ExprKind::Path(p) if p.len() == 1 && self.lookup(&p[0]).is_some())
+                    && !self.move_at.contains(&id(base))
+                    && fuse::index_el(bt).is_some()
+                    && fixed(bt).is_none()
+                    && !self.chars_view(base)
+                    && self.ty_of(index) == Ty::I64
+                    && self.spec_expr(index, ops, loads)
+            }
+            _ => false,
+        }
+    }
+
+    /// `if c { a } else { b }` with both arms cheap (spec_arms): both made,
+    /// then one picked. An element read out of bounds in either goes to the
+    /// `if` made the usual way (where only the arm taken reads, and stops
+    /// the program if it must); that check is the kind LLVM takes out of a
+    /// loop (IRCE), so a loop's body is left without a branch.
+    fn spec_if(&mut self, cond: &Expr, then: &Block, els: &Expr, ty: Ty) -> R<V<'ctx>> {
+        let c = self.expr(cond)?;
+        let bit = self.truth(c)?;
+        let f = self.cur_fn.unwrap();
+        let slow = self.ctx.append_basic_block(f, "spec_slow");
+        let merge = self.ctx.append_basic_block(f, "spec_merge");
+        // (no fact from the condition: each arm is made whichever holds)
+        self.spec_slow = Some(slow);
+        let both = (|| -> R<(V<'ctx>, V<'ctx>)> {
+            let tv = self.block(then)?;
+            let tv = self.as_ty(tv, ty, "branch value")?;
+            let ev = self.expr(els)?;
+            let ev = self.as_ty(ev, ty, "branch value")?;
+            Ok((tv, ev))
+        })();
+        self.spec_slow = None;
+        let (tv, ev) = both?;
+        let picked = self.b.build_select(bit, self.basic(tv), self.basic(ev), "spec").s()?;
+        let mut incoming = vec![(picked, self.b.get_insert_block().unwrap())];
+        self.b.build_unconditional_branch(merge).s()?;
+        // the usual way
+        self.b.position_at_end(slow);
+        let then_bb = self.ctx.append_basic_block(f, "then");
+        let else_bb = self.ctx.append_basic_block(f, "else");
+        self.b.build_conditional_branch(bit, then_bb, else_bb).s()?;
+        self.b.position_at_end(then_bb);
+        let fact = self.ge_fact(cond);
+        self.ge.extend(fact);
+        let tv = self.block(then);
+        if fact.is_some() {
+            self.ge.pop();
+        }
+        let tv = self.as_ty(tv?, ty, "branch value")?;
+        incoming.push((self.basic(tv), self.b.get_insert_block().unwrap()));
+        self.b.build_unconditional_branch(merge).s()?;
+        self.b.position_at_end(else_bb);
+        let ev = self.expr(els)?;
+        let ev = self.as_ty(ev, ty, "branch value")?;
+        incoming.push((self.basic(ev), self.b.get_insert_block().unwrap()));
+        self.b.build_unconditional_branch(merge).s()?;
+        self.b.position_at_end(merge);
+        let phi = self.b.build_phi(self.repr(ty), "ifv").s()?;
+        for (v, bb) in &incoming {
+            phi.add_incoming(&[(v, *bb)]);
+        }
+        Ok(self.val_of(phi.as_basic_value(), ty, true))
+    }
+}
+
+/// Whether an `if`'s condition reads a list's element (directly, or
+/// through arithmetic on one): data a branch on it may not guess (`x ==
+/// b[j - 1]` over random letters), unlike indices, lengths and values the
+/// same at every step (`c >= w`), which it guesses right. Only then are both
+/// arms made ahead of the choice (spec_if).
+fn cond_reads_elem(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Index { .. } => true,
+        ExprKind::Binary { lhs, rhs, .. } => cond_reads_elem(lhs) || cond_reads_elem(rhs),
+        ExprKind::Unary { expr, .. } => cond_reads_elem(expr),
+        ExprKind::Block(b) => b.stmts.is_empty() && b.tail.as_ref().is_some_and(|t| cond_reads_elem(t)),
+        _ => false,
+    }
+}
+
+/// The most elements and operators both arms of an `if` may read and
+/// compute together to be made ahead of its choice (spec_if): about what
+/// a branch guessed wrong costs, so a branch guessed right (a condition
+/// the same at every step) is not made much slower.
+pub(crate) const SPEC_LOADS: u32 = 3;
+pub(crate) const SPEC_OPS: u32 = 4;
 
 /// An expression with no effects and no calls, cheap to make where it is
 /// needed: a literal, a variable, a field of one, arithmetic of such, or
