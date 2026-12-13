@@ -357,11 +357,11 @@ fn take(op: &mut Op, v: Val) -> bool {
             }
             _ => false,
         },
-        Op::With { base, moved, .. } | Op::Put { list: base, moved, .. } | Op::Push { list: base, moved, .. } | Op::Concat { list: base, moved, .. } if *base == v => {
+        Op::With { base, moved, .. } | Op::Put { list: base, moved, .. } | Op::Push { list: base, moved, .. } | Op::Concat { list: base, moved, .. } | Op::MapCell { map: base, moved, .. } if *base == v => {
             *moved = true;
             true
         }
-        Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) => false,
+        Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::MapCell { .. } => false,
         Op::With { fields, moves, .. } => match fields.iter().position(|f| f.1 == v) {
             Some(k) => {
                 moves[k] = true;

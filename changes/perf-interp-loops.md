@@ -1,0 +1,2 @@
+Changed
+- A list in registers read and written at indices known only when running (an interpreter's tape or operand stack in a `settle` loop) is kept in one stack slot, as C keeps its array: a write stores one number and a read loads one, where each was a compare and a select for every element. On one core (Apple M3 Pro) `vm` runs 0.14 s → 0.08 s (694 → 335 million instructions) and `brainf` 0.15 s → 0.10 s (606 → 300 million); `roman` 8% fewer instructions. A list known when compiling, read at such an index, is read from a constant of the program.

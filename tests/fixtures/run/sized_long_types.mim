@@ -1,0 +1,28 @@
+module main
+
+// sized lists longer than 16 carry their length in their type: what `¨`
+// and elementwise operations make of one, and a function's declared
+// result, bind to a list of that size without a check when running; a
+// list of unknown length is checked where it is bound
+fn board(k: i64) -> [i64 × 81] { ⍳ 81 ¨ (i => (i * 7 + k) % 9 + 1) }
+
+fn total(b: [i64 × 81]) -> i64 { b ▷ +/ }
+
+fn twice(b: [i64 × 81]) -> [i64 × 81] { b + b }
+
+fn row(b: [i64 × 81], r: i64) -> i64 { ⍳ 9 ¨ (c => b[r * 9 + c]) ▷ +/ }
+
+fn main() {
+    let b = board(3)
+    let c: [i64 × 81] = b ¨ (x => x * 10)
+    let d: [i64 × 81] = twice(c) - b
+    print(total(b))
+    print(total(c))
+    print(total(d))
+    print(b[0] + b[80])
+    print(⍳ 9 ¨ (r => row(d, r)))
+    let n = parse_int("81") else { 0 }
+    let e: [f64 × 81] = ⍳ n ¨ (i => i * 0.5)
+    print(e ▷ +/)
+    print(⍳ 100 ¨ (k => total(board(k))) ▷ +/)
+}
