@@ -1,0 +1,11 @@
+// expect-error: E0401 this lambda gives `f64` where `apply`'s parameter `f` expects `fn(i64) -> i64`
+module main
+
+// a lambda giving another type than the function parameter it is given to
+// declares: reported at the lambda, with the user's names
+
+fn apply(xs: [i64], f: fn(i64) -> i64) -> [i64] { xs ¨ f }
+
+fn main() {
+    print(apply(⍳ 4, x => x / 2))
+}

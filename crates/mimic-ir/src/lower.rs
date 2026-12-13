@@ -2260,7 +2260,12 @@ impl Lower<'_> {
     /// i64; with a take or drop, or a short list first (else a concat as
     /// any other is as good).
     fn join_pieces<'e>(&self, e: &'e Expr) -> Option<Vec<JoinPiece<'e>>> {
-        if self.list_change(e).is_some() {
+        // (one that changes its first list in place: only when that list
+        // is itself made here by a join, as `concat(concat([a b], xs), ys)`:
+        // the whole made at once, not grown twice)
+        if let Some((_, args)) = self.list_change(e)
+            && !matches!(self.prelude_change(&args[0]), Some(("concat", _)))
+        {
             return None;
         }
         let list = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0));
@@ -2905,7 +2910,7 @@ impl Lower<'_> {
             }
             // put/push/concat of a list of i64: in place where the IR owns the list
             // at its last use (own), else on a copy
-            ExprKind::Call { .. } if self.list_change(e).is_some() => {
+            ExprKind::Call { .. } if self.list_change(e).is_some() && self.join_pieces(e).is_none() => {
                 let (op, args) = self.list_change(e)?;
                 let list = self.expr(r, &args[0])?;
                 let a = self.expr(r, &args[1])?;
