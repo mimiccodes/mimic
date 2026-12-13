@@ -1,2 +1,0 @@
-Changed
-- A lambda reading a captured record's list fields by index (`n.lo[s]` in `⍳ ≢ n.kind ¨ (s => …)`) reads each field, with its kind and length, once where it starts: the record is borrowed for the whole lambda, so the reads leave the loop and the kind checks are made once before it, even where the reads sit behind an `and` or an `if` (`regex`'s step: 3% fewer instructions, the same as marking the reads unchanging everywhere, which 0.4.3 had to undo).

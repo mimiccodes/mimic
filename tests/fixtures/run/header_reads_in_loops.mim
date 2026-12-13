@@ -1,12 +1,12 @@
 module main
 
-// A captured record's list fields are read once where a lambda starts, with
-// their kind and length (the lambda borrows the record: they cannot change
-// there). Between the loop's steps the same lists grow in place or are
-// released and made again: each step must see them as they are then, not
-// as they were at the first step, nor a released list's memory used again.
-// Also lengths read before and after a list grows in place, and before a
-// list is released, in a loop (header_after_release: the reads once moved).
+// Lengths and kinds read in loops where the value changes between reads
+// (header_after_release: marked as never-changing memory, such a read was
+// once moved past a release). A lambda reads a captured record's lists,
+// behind an `if`, while between the loop's steps the same lists grow in
+// place or are released and made again; lengths read before and after a
+// list grows in place, and before a list is released, in loops. Each read
+// must see the value as it is then.
 
 type S = { k: i64, xs: [i64], ys: [i64] }
 
