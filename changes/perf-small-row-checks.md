@@ -1,0 +1,2 @@
+Changed
+- `all(rows ¨ test)` / `any(rows ¨ test)` over rows written `⍳ n ¨ (k => ⍳ 9 ¨ …)`, rows of a length the program states, makes and tests one row at a time and stops at the first that decides, as it already did for rows of any length: a sudoku's boxes were all made first, then released through the runtime a row at a time. A list of rows made by a call and tested so is given back inline too. Corpus `gridcheck` (M3 Pro, one core): 1,945 M instructions → 1,737 M (−11%).
