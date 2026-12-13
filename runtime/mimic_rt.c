@@ -5328,3 +5328,14 @@ void *mim_dataptr(mim_val *v) {
 /* lists and maps handed over by compiled code, changed in place (last, so
  * the code of everything above stays where it is) */
 #include "mimic_own.c"
+
+/* (last in the runtime, so that adding them moves no other function:
+ * programs that never call them keep their code where it was) */
+/* `if has(m, k) { … m[k] … }`: the index of k's entry, or -1; the branch
+ * then reads the value once (mim_map_word_at) */
+int64_t mim_map_entry_i(mim_val *m, int64_t k) { return map_find_i(map_check(m, "has"), k, NULL); }
+int64_t mim_map_entry_f(mim_val *m, double k) { return map_find_f(map_check(m, "has"), k, NULL); }
+int64_t mim_map_entry_s(mim_val *m, mim_val *k) { return map_find_s(map_check(m, "has"), k, NULL, NULL); }
+
+/* entry e's value as a word of kind vk */
+uint64_t mim_map_word_at(mim_val *m, int64_t e, int64_t vk) { return val_word_as(m, e, (int)vk); }
