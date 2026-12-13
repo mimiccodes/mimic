@@ -34,4 +34,19 @@ fn main() {
     print(r.xs ▷ +/)
     let nm = Named { xs: ⍳ 3, name: "a" }
     print({ nm with xs: ⍳ 17 }.xs ▷ +/)
+    // a base on the heap (a list of unknown length, or longer than 16)
+    // given a short list: the kept fields read one by one
+    let k = parse_int("4") else { 0 }
+    let l = Box { xs: ⍳ k, n: 5 }
+    let s = { l with xs: [7, 8] }
+    print(s.xs)
+    print(s.n)
+    let l2 = Box { xs: ⍳ 40, n: 6 }
+    let s2 = { l2 with xs: [7] }
+    print(s2.xs)
+    print(s2.n)
+    let w2 = Pt { xs: ⍳ k ¨ (i => i * 1.5), k: 9 }
+    let v2 = { w2 with xs: [0.5, 0.25] }
+    print(v2.xs)
+    print(v2.k)
 }

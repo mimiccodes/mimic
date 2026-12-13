@@ -10110,6 +10110,23 @@ impl<'ctx> Cg<'ctx, '_> {
                         out = self.b.build_insert_value(out, self.basic(x), k as u32, "").s()?.into_struct_value();
                     }
                     out
+                } else if bt != ty && !matches!(b, V::R(..)) {
+                    // a record on the heap of another shape (a list field of
+                    // unknown length, which this `with` replaces): the fields
+                    // kept read one by one and converted, as above
+                    let hb = self.boxed(b)?;
+                    let i64t = self.ctx.i64_type();
+                    let mut out = self.repr(ty).into_struct_type().get_undef();
+                    for (k, ft) in fs.iter().enumerate() {
+                        if fields.iter().any(|(n, _, _)| self.p.types[tid].field_index(n) == Some(k)) {
+                            continue;
+                        }
+                        let x = self.call_rt_ptr("mim_obj_get", &[self.basic(hb).into(), i64t.const_int(k as u64, false).into()])?;
+                        let x = self.as_ty(x, *ft, "record")?;
+                        out = self.b.build_insert_value(out, self.basic(x), k as u32, "").s()?.into_struct_value();
+                    }
+                    self.drop_tmp(hb)?;
+                    out
                 } else {
                     let V::R(r, _) = self.as_ty(b, ty, "record")? else { return Err("internal compiler error: flat record".into()) };
                     r
