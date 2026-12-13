@@ -1,0 +1,10 @@
+// expect-panic: index 60000 out of bounds for length 1000
+module main
+
+// every index from 60,000 on is out of bounds: on any number of cores the
+// stop names the first, as on one
+fn main() {
+    let n = 200000
+    let xs = ⍳ 1000
+    print(⍳ n ¨ (i => if i >= 60000 { xs[i] } else { xs[i % 1000] }) ▷ +/)
+}

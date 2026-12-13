@@ -87,10 +87,41 @@ fn fail_fixtures() {
         let src = std::fs::read_to_string(&f).unwrap();
         let first = src.lines().next().unwrap();
         if let Some(w) = first.strip_prefix("// expect-panic: ") {
-            let out = mimic().arg("run").arg(&f).output().unwrap();
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if out.status.success() || !stderr.contains(w) {
-                failures.push(format!("{}: expected a panic containing {w:?}, got status {:?}\n{stderr}", f.display(), out.status.code()));
+            // as built, and on 8 threads with one element per chunk: a stop
+            // in a parallel pass names what one core meets first
+            // (with a time limit: a stop waiting for chunks that will never
+            // finish hangs, it does not fail)
+            for (k, env) in [&[][..], &[("MIMIC_THREADS", "8"), ("MIMIC_PAR_GRAIN", "1")][..]].into_iter().enumerate() {
+                let errf = std::env::temp_dir().join(format!("mimic-golden-panic-{}-{k}-{}", std::process::id(), f.file_stem().unwrap().to_string_lossy()));
+                let mut child = mimic()
+                    .arg("run")
+                    .arg(&f)
+                    .envs(env.iter().copied())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::fs::File::create(&errf).unwrap())
+                    .spawn()
+                    .unwrap();
+                let start = std::time::Instant::now();
+                let status = loop {
+                    if let Some(s) = child.try_wait().unwrap() {
+                        break Some(s);
+                    }
+                    if start.elapsed() > std::time::Duration::from_secs(120) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                };
+                let stderr = std::fs::read_to_string(&errf).unwrap_or_default();
+                let _ = std::fs::remove_file(&errf);
+                match status {
+                    None => failures.push(format!("{} {env:?}: still running after 120 s (a stop that hangs)\n{stderr}", f.display())),
+                    Some(s) if s.success() || !stderr.contains(w) => {
+                        failures.push(format!("{} {env:?}: expected a panic containing {w:?}, got status {:?}\n{stderr}", f.display(), s.code()))
+                    }
+                    _ => {}
+                }
             }
             continue;
         }
