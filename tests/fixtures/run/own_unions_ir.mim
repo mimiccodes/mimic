@@ -16,6 +16,8 @@ type Shape = Circle(f64) | Rect(f64, f64) | Poly([f64]) | Named(Acc, bool)
 
 type Tree[T] = Leaf | Node(Tree[T], T, Tree[T])
 
+type Got[T] = Have(T, i64) | Miss(str)
+
 fn step(st: [i64], op: Op, mem: [i64]) -> [i64] {
     match op {
         Push(x) => push(st, x),
@@ -146,6 +148,18 @@ fn walk(t: Tree[i64]) -> [i64] {
     }
 }
 
+// a generic union holding a list of floats
+fn fetch(xs: [f64], k: i64) -> Got[[f64]] {
+    if k < ≢ xs { Have(xs ↑ k, k) } else { Miss("short") }
+}
+
+fn total(g: Got[[f64]]) -> f64 {
+    match g {
+        Have(ys, k) => (+/ ys) + k,
+        Miss(why) => -1.0 * ≢ why,
+    }
+}
+
 // a union as a loop's state: a machine stepping until it is done
 type St = Idle(i64) | Run(i64, [i64]) | Done([i64])
 
@@ -186,5 +200,6 @@ fn main() {
     let tree = [5 2 8 1 9 3] ¨ (x => x) ▷ (xs => insert(insert(insert(insert(Leaf, xs[0]), xs[1]), xs[2]), xs[3]))
     print(walk(tree))
     print(machine(12))
+    print((total(fetch([1.5 2.5 3.0], 2)), total(fetch([1.0], 4)), fetch([0.5 0.25], 1)))
     print(machine(20000) ▷ +/)
 }

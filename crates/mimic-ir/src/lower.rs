@@ -403,7 +403,7 @@ impl Lower<'_> {
             // a variant of a union of the program's own: its tag, then the
             // tests of its fields (read only once the tag is known)
             Pattern::Variant { path, args, .. } => {
-                let (tid, vi) = self.variant_pat(vt, path)?;
+                let (tid, vi, inst) = self.variant_pat(vt, path)?;
                 let tag = self.emit(r, Ty::I64, Op::Tag(v), span);
                 let k = self.emit(r, Ty::I64, Op::Int(vi as i64), span);
                 let c = self.emit(r, Ty::Bool, Op::Bin(BinOp::Eq, tag, k), span);
@@ -416,7 +416,7 @@ impl Lower<'_> {
                     if matches!(sub, Pattern::Wild(_) | Pattern::Bind(..)) {
                         continue;
                     }
-                    let (x, ft) = self.variant_field(&mut then, v, tid, vi, k)?;
+                    let (x, ft) = self.variant_field(&mut then, v, tid, inst, vi, k)?;
                     let Some(t) = self.test(&mut then, x, ft, sub)? else { continue };
                     acc = Some(match acc {
                         None => t,
@@ -504,14 +504,14 @@ impl Lower<'_> {
             }
             // (the value known to be of this variant: its fields read)
             Pattern::Variant { path, args, .. } => {
-                let (tid, vi) = self.variant_pat(vt, path)?;
+                let (tid, vi, inst) = self.variant_pat(vt, path)?;
                 for (k, sub) in args.iter().enumerate() {
                     let mut names = Vec::new();
                     sub.bound_names(&mut names);
                     if names.is_empty() {
                         continue;
                     }
-                    let (x, ft) = self.variant_field(r, v, tid, vi, k)?;
+                    let (x, ft) = self.variant_field(r, v, tid, inst, vi, k)?;
                     self.bind(r, x, ft, sub)?;
                 }
             }
@@ -561,31 +561,37 @@ impl Lower<'_> {
     }
 
     /// The union (its type id) and variant a pattern's path names, for a
-    /// value of type `vt` (a union of the program's own).
-    fn variant_pat(&self, vt: Ty, path: &[String]) -> Option<(usize, usize)> {
-        let Ty::Rec(mimic_check::types::Ty::Obj(id)) = vt else { return None };
+    /// value of type `vt` (a union of the program's own), and the value's
+    /// own type (a generic one's arguments in it).
+    fn variant_pat(&self, vt: Ty, path: &[String]) -> Option<(usize, usize, mimic_check::types::Ty)> {
+        let Ty::Rec(inst @ mimic_check::types::Ty::Obj(id)) = vt else { return None };
         if !self.own_union_ty(vt) {
             return None;
         }
         match self.p.lookup(self.module, path) {
-            Some(Resolved::Variant(t, vi)) if t == id as usize => Some((t, vi)),
+            Some(Resolved::Variant(t, vi)) if t == mimic_check::types::obj_tid(id) => Some((t, vi, inst)),
             _ => None,
         }
     }
 
+    /// The type of field `k` of variant `vi` of the union `tid`, a value of
+    /// type `inst` (one the IR has).
+    fn variant_field_ty(&self, tid: usize, inst: mimic_check::types::Ty, vi: usize, k: usize) -> Option<Ty> {
+        let f = self.p.types[tid].variants().get(vi)?.fields.get(k)?;
+        Ty::of(self.p, mimic_check::types::field_type(self.p, tid, inst, f))
+    }
+
     /// Field `k` of variant `vi` of the union `tid`, read from `v` (of that
-    /// variant), and its type (one the IR has).
-    fn variant_field(&mut self, r: &mut Region, v: Val, tid: usize, vi: usize, k: usize) -> Option<(Val, Ty)> {
-        let td = &self.p.types[tid];
-        let f = td.variants().get(vi)?.fields.get(k)?;
-        let ft = Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, f)?)?;
+    /// variant, of type `inst`), and its type.
+    fn variant_field(&mut self, r: &mut Region, v: Val, tid: usize, inst: mimic_check::types::Ty, vi: usize, k: usize) -> Option<(Val, Ty)> {
+        let ft = self.variant_field_ty(tid, inst, vi, k)?;
         let x = self.emit(r, ft, Op::Field { base: v, tid, var: Some(vi as u32), k: k as u32, borrow: false, take: false }, mimic_syntax::Span::default());
         Some((x, ft))
     }
 
     /// The union and variant `callee` names (a path, not a variable), for a
     /// value of type `ty`.
-    fn variant_named(&self, callee: &Expr, ty: Ty) -> Option<(usize, usize)> {
+    fn variant_named(&self, callee: &Expr, ty: Ty) -> Option<(usize, usize, mimic_check::types::Ty)> {
         let ExprKind::Path(path) = &callee.kind else { return None };
         if path.len() == 1 && self.env.iter().any(|(n, ..)| *n == path[0]) {
             return None;
@@ -594,17 +600,14 @@ impl Lower<'_> {
     }
 
     /// `Push(x)`, `Add`: a variant of a union of the program's own made on
-    /// the heap, each value of the type its field declares.
-    fn make_variant(&mut self, r: &mut Region, e: &Expr, tid: usize, vi: usize, args: &[Expr], ty: Ty) -> Option<Val> {
-        let td = &self.p.types[tid];
-        let decl = td.variants().get(vi)?.fields.clone();
-        let module = td.module;
-        if decl.len() != args.len() {
+    /// the heap, each value of the type its field has.
+    fn make_variant(&mut self, r: &mut Region, e: &Expr, (tid, vi, inst): (usize, usize, mimic_check::types::Ty), args: &[Expr], ty: Ty) -> Option<Val> {
+        if self.p.types[tid].variants().get(vi)?.fields.len() != args.len() {
             return None;
         }
         let mut fields = Vec::new();
-        for (x, f) in args.iter().zip(&decl) {
-            let ft = Ty::of(self.p, mimic_check::types::ann_in(self.p, module, f)?)?;
+        for (k, x) in args.iter().enumerate() {
+            let ft = self.variant_field_ty(tid, inst, vi, k)?;
             if matches!(x.kind, ExprKind::Named { .. }) || self.ty(x)? != ft {
                 return None;
             }
@@ -2557,7 +2560,7 @@ impl Lower<'_> {
             ExprKind::Float(x) if ty == Ty::F64 => Some(self.emit(r, ty, Op::Float(*x), e.span)),
             ExprKind::Bool(b) if ty == Ty::Bool => Some(self.emit(r, ty, Op::Bool(*b), e.span)),
             // a variant without fields (`Add`)
-            ExprKind::Path(_) if let Some((tid, vi)) = self.variant_named(e, ty) => self.make_variant(r, e, tid, vi, &[], ty),
+            ExprKind::Path(_) if let Some(var) = self.variant_named(e, ty) => self.make_variant(r, e, var, &[], ty),
             // the state of a loop kept as its parts, whole: a tuple of them
             ExprKind::Path(_) if let Some(k) = self.virt_of(e) => {
                 let ps = self.virt[k].parts.clone()?;
@@ -2935,7 +2938,7 @@ impl Lower<'_> {
                 }
                 Some(self.emit(r, ty, Op::Map(t), e.span))
             }
-            ExprKind::Call { callee, args } if let Some((tid, vi)) = self.variant_named(callee, ty) => self.make_variant(r, e, tid, vi, args, ty),
+            ExprKind::Call { callee, args } if let Some(var) = self.variant_named(callee, ty) => self.make_variant(r, e, var, args, ty),
             ExprKind::Call { .. } => self.call(r, e, ty),
             // (on a number, a truth value or a value in registers: below)
             ExprKind::Match { scrut, arms } if !matches!(self.ty(scrut), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_))) && !self.ty(scrut).is_some_and(|t| self.own_union_ty(t)) => self.match_ok(r, e, scrut, arms, ty),

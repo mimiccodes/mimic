@@ -376,18 +376,18 @@ impl Ty {
             // (a union of the program's own, not generic: on the heap as the
             // old path makes one, its variant read by `Tag`, its fields by
             // `Field` with the variant)
-            C::Obj(id) if own_union(p, t) => Ty::Rec(C::Obj(mimic_check::types::obj_tid(id) as u32)),
+            C::Obj(id) if own_union(p, t) => Ty::Rec(C::Obj(if mimic_check::types::obj_args(id).is_empty() { mimic_check::types::obj_tid(id) as u32 } else { id })),
             _ => return None,
         })
     }
 }
 
 /// Whether `t` is a union of the program's own (not the standard
-/// library's, not generic): `type Op = Push(i64) | Add | Table([i64])`.
+/// library's): `type Op = Push(i64) | Add | Table([i64])`, `Tree[i64]`.
 pub fn own_union(p: &mimic_check::Program, t: mimic_check::types::Ty) -> bool {
     let mimic_check::types::Ty::Obj(id) = t else { return false };
     let td = &p.types[mimic_check::types::obj_tid(id)];
-    matches!(td.decl.kind, mimic_syntax::ast::TypeKind::Union(_)) && mimic_check::types::obj_args(id).is_empty() && td.decl.params.is_empty() && p.mods[td.module].package != "std" && unions()
+    matches!(td.decl.kind, mimic_syntax::ast::TypeKind::Union(_)) && p.mods[td.module].package != "std" && unions()
 }
 
 /// Whether the IR takes the program's own unions (`MIMIC_IR_UNIONS=0`:
@@ -976,7 +976,7 @@ pub fn tail_loops_ok(f: &Function, reg: &mut dyn FnMut(usize) -> bool) -> bool {
     fn go(r: &Region, inside: bool, reg: &mut dyn FnMut(usize) -> bool) -> bool {
         r.insts.iter().all(|i| match &i.op {
             Op::Loop { var, done, step, extra, .. } => {
-                let regs = matches!(i.ty, Ty::Rec(mimic_check::types::Ty::Obj(t)) if reg(t as usize)) && reg_loops().1 && record_in_registers(*var, i.ty, done.as_ref(), step);
+                let regs = matches!(i.ty, Ty::Rec(mimic_check::types::Ty::Obj(t)) if reg(mimic_check::types::obj_tid(t))) && reg_loops().1 && record_in_registers(*var, i.ty, done.as_ref(), step);
                 // (numbers carried: where this loop's record, or the one
                 // around it, is kept in registers)
                 (extra.is_empty() || inside || regs) && done.as_ref().is_none_or(|d| go(d, inside || regs, reg)) && go(step, inside || regs, reg)
