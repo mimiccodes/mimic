@@ -249,6 +249,7 @@ jobs:
             # pricing pages are the authority; the bill is exact)
             case "$type" in
               c7a.large) price=0.10264 ;; c7a.xlarge) price=0.20528 ;; c7a.2xlarge) price=0.41056 ;; c7a.4xlarge) price=0.82112 ;; c7a.8xlarge) price=1.64224 ;;
+              c8a.metal-24xl) price=5.17296 ;;
               c8g.large) price=0.07976 ;; c8g.xlarge) price=0.15952 ;; c8g.2xlarge) price=0.31904 ;; c8g.4xlarge) price=0.63808 ;; c8g.8xlarge) price=1.27616 ;;
               *) price="" ;;
             esac
