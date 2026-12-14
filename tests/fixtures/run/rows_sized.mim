@@ -1,0 +1,63 @@
+module main
+
+// all / any of a test over rows made one at a time, each row of a length
+// the program states (`⍳ 9 ¨ …`: kept in registers, put on the heap for
+// the test); and a list of rows made by a call, tested and released.
+
+fn ok(cells: [i64]) -> bool { all(sort(cells) == ⍳ 9 + 1) }
+
+fn boxes_ok(g: [[i64]]) -> bool {
+    let boxes = ⍳ 9 ¨ (b => ⍳ 9 ¨ (i => g[3 * (b div 3) + i div 3][3 * (b % 3) + i % 3]))
+    all(g ¨ ok) and all(boxes ¨ ok)
+}
+
+fn some_box_bad(g: [[i64]]) -> bool {
+    let boxes = ⍳ 9 ¨ (b => ⍳ 9 ¨ (i => g[3 * (b div 3) + i div 3][3 * (b % 3) + i % 3]))
+    any(boxes ¨ (x => not ok(x)))
+}
+
+fn grid(t: i64) -> [[i64]] { ⍳ 9 ¨ (r => ⍳ 9 ¨ (c => (3 * (r % 3) + r div 3 + c + t) % 9 + 1)) }
+
+fn columns(g: [[i64]]) -> [[i64]] { ⍳ 9 ¨ (c => g ¨ (row => row[c])) }
+
+fn wide(row: [f64]) -> bool { +/ row > 2.5 }
+
+fn has_true(row: [bool]) -> bool { any(row) }
+
+fn long(row: [i64]) -> bool { ≢ row == 3 }
+
+fn main() {
+    let good = grid(4)
+    print(boxes_ok(good))
+    print(some_box_bad(good))
+    // rows that are permutations, boxes that are not
+    let striped = ⍳ 9 ¨ (r => ⍳ 9 ¨ (c => (r + c) % 9 + 1))
+    print(boxes_ok(striped))
+    print(some_box_bad(striped))
+    // columns made by a call: a list of rows held, then released
+    print(all(columns(good) ¨ ok))
+    print(all(columns(striped) ¨ ok))
+    let mut n = 0
+    for t in ⍳ 3000 {
+        if all(columns(grid(t)) ¨ ok) and boxes_ok(grid(t)) { n = n + 1 }
+    }
+    print(n)
+    // f64 and bool rows of stated length, and none at all
+    print(all(⍳ 4 ¨ (k => ⍳ 3 ¨ (j => 0.5 * (k + j))) ¨ wide))
+    print(any(⍳ 4 ¨ (k => ⍳ 3 ¨ (j => 0.5 * (k + j))) ¨ wide))
+    print(all(⍳ 3 ¨ (k => ⍳ 4 ¨ (j => j < k)) ¨ has_true))
+    print(any(⍳ 3 ¨ (k => ⍳ 4 ¨ (j => j < k)) ¨ has_true))
+    print(all(⍳ 0 ¨ (k => ⍳ 9 ¨ (j => j)) ¨ ok))
+    print(any(⍳ 0 ¨ (k => ⍳ 9 ¨ (j => j)) ¨ ok))
+    // rows of one length tested against another
+    print(all(⍳ 5 ¨ (k => ⍳ 3 ¨ (j => j * k)) ¨ long))
+    print(any(⍳ 5 ¨ (k => ⍳ 4 ¨ (j => j * k)) ¨ long))
+    // longer rows: written in runs (8, then 2, then 1)
+    print(all(⍳ 4 ¨ (k => ⍳ 11 ¨ (j => j + k)) ¨ (r => +/ r == 55 + 11 * r[0] and r[10] == r[0] + 10)))
+    print(any(⍳ 4 ¨ (k => ⍳ 9 ¨ (j => 0.25 * j + k)) ¨ (r => r[8] == 5.0 and +/ r == 36.0)))
+    print(all(⍳ 3 ¨ (k => ⍳ 9 ¨ (j => j >= k)) ¨ (r => r[8] and +/ (r ¨ (b => if b { 1 } else { 0 })) >= 7)))
+    print(any(⍳ 3 ¨ (k => ⍳ 9 ¨ (j => j >= k)) ¨ (r => not r[1])))
+    // rows of texts
+    print(any(⍳ 3 ¨ (k => ⍳ 2 ¨ (j => string(k + j))) ¨ (r => r[1] == "3")))
+    print(all(⍳ 3 ¨ (k => ⍳ 2 ¨ (j => string(k + j))) ¨ (r => r[1] == "3")))
+}
