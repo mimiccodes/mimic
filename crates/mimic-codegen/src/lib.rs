@@ -2376,7 +2376,11 @@ impl<'ctx> Cg<'ctx, '_> {
             let want = if little { (1u64 << 32) | 4 } else { (4u64 << 32) | 1 };
             let is_rows = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
             let len = b.build_load(i64t, b.build_struct_gep(vt, v, 3, "").s()?, "").s()?.into_int_value();
-            let bytes = b.build_int_mul(len, i64t.const_int(8, false), "").s()?;
+            // (a reference is as wide as a pointer: 4 bytes on wasm32, where
+            // counting 8 put a list's block on the free list of a larger
+            // size, and the block was later handed out at that size, over
+            // its neighbour)
+            let bytes = b.build_int_mul(len, i64t.const_int(self.size.get_bit_width() as u64 / 8, false), "").s()?;
             let c = self.size_class_of(&b, bytes)?;
             let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(3, false), "").s()?;
             let go = b.build_and(is_rows, fits, "").s()?;
