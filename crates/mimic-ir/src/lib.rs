@@ -857,6 +857,57 @@ impl Region {
     }
 }
 
+/// `xs[i] = put(xs[i], j, x)` (or `push(xs[i], x)`, `concat(xs[i], ys)`)
+/// of a list of lists of i64, after [`own`]: the pairs (the row's change,
+/// the put of its result back into the list) where the row can be taken
+/// out of the list and changed in place. The list is handed to the put back
+/// (its last use: nothing reads it, or a row borrowed from it, after); the
+/// row is read from it at the same index, borrowed, for that change alone;
+/// the changed row goes back there alone; between the change and the put
+/// back only drops of other values run. Without this the change copied the
+/// row every time (a change of a borrowed list makes a new one), and the
+/// put back took a reference of its own to the copy: a grid's two cells
+/// traded, or an adjacency list grown by `adj[u] = push(adj[u], v)`, copied
+/// a whole row per change.
+pub fn row_changes(r: &Region) -> Vec<(Val, Val)> {
+    use mimic_check::types::{El, Ty as C};
+    fn count(r: &Region, v: Val) -> usize {
+        let mut n = (r.result == Some(v)) as usize;
+        for i in &r.insts {
+            n += i.op.operands().iter().filter(|o| **o == v).count();
+            n += i.op.regions().iter().map(|g| count(g, v)).sum::<usize>();
+        }
+        n
+    }
+    let int_row = |t: Ty| matches!(t, Ty::List(C::Arr(El::I64, _)));
+    let def = |v: Val| r.insts.iter().position(|i| i.dst == v);
+    let mut out = Vec::new();
+    for (k, d) in r.insts.iter().enumerate() {
+        let Op::Put { list: h, index: at, value: b, moved: true } = d.op else { continue };
+        if !matches!(d.ty, Ty::List(C::Arr(El::Rows(_), 0))) {
+            continue;
+        }
+        let Some(kb) = def(b).filter(|&kb| kb < k) else { continue };
+        let bi = &r.insts[kb];
+        // (a concat of numbers in registers only: a list on the heap could
+        // be the row itself, read while it changes)
+        let a = match bi.op {
+            Op::Put { list, moved: false, .. } | Op::Push { list, moved: false, .. } if int_row(bi.ty) => list,
+            Op::Concat { list, value, moved: false } if int_row(bi.ty) && def(value).is_some_and(|kv| matches!(r.insts[kv].ty, Ty::Agg(_))) => list,
+            _ => continue,
+        };
+        let read = def(a).is_some_and(|ka| ka < kb && matches!(r.insts[ka].op, Op::Index(l, i, El::Rows(_), true) if l == h && i == at) && int_row(r.insts[ka].ty));
+        // (the row read for the change alone; the change put back alone,
+        // its drop after the put back the only other use)
+        let drops = r.insts[k + 1..].iter().filter(|i| matches!(i.op, Op::Drop(x) if x == b)).count();
+        let between = r.insts[kb + 1..k].iter().all(|i| matches!(i.op, Op::Drop(x) if x != h && x != a && x != b));
+        if read && between && drops <= 1 && count(r, a) == 1 && count(r, b) == 1 + drops {
+            out.push((b, d.dst));
+        }
+    }
+    out
+}
+
 /// Whether a loop over a list of i64 (`var`) may keep the list's length
 /// and room in registers from step to step: the list is only measured and
 /// read (`len`, an element) and changed by `push`/`put` handed it at its

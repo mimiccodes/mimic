@@ -219,6 +219,18 @@ pub(crate) enum RegKind {
     List,
 }
 
+/// A row of a list of lists changed where the list keeps it
+/// (`mimic_ir::row_changes`). At the change: the list, the index, and the
+/// put back (`From`); at the put back: the list the change already gave
+/// (`Back`); at the change's drop: nothing to do, the list holds it
+/// (`Kept`).
+#[derive(Clone, Copy)]
+pub(crate) enum RowCh<'ctx> {
+    From(mimic_ir::Val, mimic_ir::Val, mimic_ir::Val),
+    Back(V<'ctx>),
+    Kept,
+}
+
 /// One change of a list of i64, its numbers computed.
 #[derive(Clone)]
 enum Ch<'ctx> {
@@ -348,6 +360,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // (IR values are numbered afresh in each function: what is known of
         // them is the function's own)
         let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems), std::mem::take(&mut self.ir_ranges0), std::mem::take(&mut self.ir_chars));
+        let saved_rows = std::mem::take(&mut self.ir_rows);
         let saved_regs = (std::mem::take(&mut self.reg_lists), std::mem::take(&mut self.regs_vals), self.regs_param.take());
         let saved_inl = std::mem::replace(&mut self.ir_inlined, f.inlined.clone());
         let saved_loops = std::mem::take(&mut self.ir_loops);
@@ -371,6 +384,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.ir_inlined = saved_inl;
         self.ir_loops = saved_loops;
         (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0, self.ir_chars) = saved;
+        self.ir_rows = saved_rows;
         r
     }
 
@@ -393,8 +407,19 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn ir_region(&mut self, f: &Function, r: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+        let rows = if self.in_place_ok() { mimic_ir::row_changes(r) } else { Vec::new() };
+        for &(b, d) in &rows {
+            if let Some(Op::Put { list, index, .. }) = r.insts.iter().find(|i| i.dst == d).map(|i| &i.op) {
+                self.ir_rows.insert(b.0, RowCh::From(*list, *index, d));
+            }
+        }
         for i in &r.insts {
             self.ir_one(f, r, i, vals)?;
+        }
+        // (the region's own, all used by now)
+        for (b, d) in rows {
+            self.ir_rows.remove(&b.0);
+            self.ir_rows.remove(&d.0);
         }
         // a list kept in registers through calls, leaving: its length
         // written back into its header
@@ -504,6 +529,22 @@ impl<'ctx> Cg<'ctx, '_> {
     /// One instruction's value.
     fn ir_inst(&mut self, f: &Function, r: &Region, i: &mimic_ir::Inst, ty: Ty, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
         let get = |vals: &Vec<Option<V<'ctx>>>, v: mimic_ir::Val| vals[v.0 as usize].ok_or_else(|| format!("internal compiler error: IR value {v} has no LLVM value"));
+        // a row changed where its list keeps it (row_change)
+        match (self.ir_rows.get(&i.dst.0).copied(), &i.op) {
+            (Some(RowCh::From(l, at, d)), _) => {
+                self.ir_rows.remove(&i.dst.0);
+                return self.row_change(i, l, at, d, vals);
+            }
+            (Some(RowCh::Back(v)), _) => {
+                self.ir_rows.remove(&i.dst.0);
+                return Ok(v);
+            }
+            (_, Op::Drop(v)) if matches!(self.ir_rows.get(&v.0), Some(RowCh::Kept)) => {
+                self.ir_rows.remove(&v.0);
+                return Ok(self.null());
+            }
+            _ => {}
+        }
         {
             let v = match &i.op {
                 Op::Int(n) => V::I(self.ctx.i64_type().const_int(*n as u64, true)),
@@ -1528,6 +1569,79 @@ impl<'ctx> Cg<'ctx, '_> {
             self.b.build_store(fp, list).s()?;
         }
         Ok(V::P(rec, true))
+    }
+
+    /// `xs[i] = put(xs[i], j, x)` (push, a concat of numbers in registers)
+    /// of a list of lists of i64 handed over (`mimic_ir::row_changes`; `i`
+    /// the change, `l` the list, `at` the index, `d` the put back). When the
+    /// list is held once, its row is taken out of it (the slot left empty),
+    /// changed (in place when held once itself, else on a copy that
+    /// releases it) and stored back: no list made, no reference counted.
+    /// Else the row, a reference of its own, is changed (so copied) and put
+    /// into the list by the runtime, which copies the list. Gives the
+    /// change's value (read by nothing: the put back gives the list, and
+    /// the change's drop is left out, the list holding the row).
+    fn row_change(&mut self, i: &mimic_ir::Inst, l: mimic_ir::Val, at: mimic_ir::Val, d: mimic_ir::Val, vals: &mut [Option<V<'ctx>>]) -> R<V<'ctx>> {
+        let get = |vals: &[Option<V<'ctx>>], v: mimic_ir::Val| vals[v.0 as usize].ok_or_else(|| format!("internal compiler error: IR value {v} has no LLVM value"));
+        let ch = match &i.op {
+            Op::Put { index, value, .. } => Ch::Put(self.to_i64(get(vals, *index)?)?, self.to_i64(get(vals, *value)?)?),
+            Op::Push { value, .. } => Ch::Push(self.to_i64(get(vals, *value)?)?),
+            Op::Concat { value, .. } => {
+                let V::A(a, El::I64) = get(vals, *value)? else { return Err("internal compiler error: a row's concat not of numbers in registers".into()) };
+                let mut xs = Vec::new();
+                for k in 0..a.get_type().len() {
+                    xs.push(self.to_i64(self.elem_at(a, El::I64, k)?)?);
+                }
+                Ch::Append(xs)
+            }
+            _ => return Err("internal compiler error: a row change not a put, push or concat".into()),
+        };
+        let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
+        let p = self.list_arg(get(vals, l)?, true)?;
+        let ix = self.to_i64(get(vals, at)?)?;
+        let once = self.held_once(p)?;
+        let kind = self.list_header_kind(p)?;
+        let refs = self.b.build_int_compare(inkwell::IntPredicate::EQ, kind, i64t.const_int(self.list_kind(4), false), "").s()?; // MIM_BOXED, rank 1
+        let len = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?;
+        self.tbaa(len, "header")?;
+        let inside = self.b.build_int_compare(inkwell::IntPredicate::ULT, ix, len.into_int_value(), "").s()?;
+        let ok = self.b.build_and(self.b.build_and(once, refs, "").s()?, inside, "").s()?;
+        let fun = self.cur_fn.ok_or("internal compiler error: a row change outside a function")?;
+        let (take_bb, copy_bb, done) = (self.ctx.append_basic_block(fun, "row_take"), self.ctx.append_basic_block(fun, "row_copy"), self.ctx.append_basic_block(fun, "row_done"));
+        self.b.build_conditional_branch(ok, take_bb, copy_bb).s()?;
+        let slot = |cg: &Self| -> R<PointerValue<'ctx>> {
+            let data = unsafe { cg.b.build_in_bounds_gep(cg.val_ty(), p, &[i32t.const_int(1, false)], "rows").s()? };
+            Ok(unsafe { cg.b.build_in_bounds_gep(cg.ptr, data, &[ix], "").s()? })
+        };
+        // held once: taken out, changed, stored back
+        self.b.position_at_end(take_bb);
+        let sp = slot(self)?;
+        let row = self.b.build_load(self.ptr, sp, "row").s()?;
+        self.tbaa(row, "handle")?;
+        let st = self.b.build_store(sp, self.ptr.const_null()).s()?;
+        self.tbaa(st, "handle")?;
+        let changed = self.ir_change(row.into_pointer_value(), ch.clone())?;
+        let st = self.b.build_store(sp, changed).s()?;
+        self.tbaa(st, "handle")?;
+        let take_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        // shared: the row (a reference of its own) changed on a copy, put in
+        self.b.position_at_end(copy_bb);
+        let sp = slot(self)?;
+        let row = self.b.build_load(self.ptr, sp, "row").s()?.into_pointer_value();
+        self.call_rt("mim_retain", &[row.into()])?;
+        let changed = self.ir_change(row, ch)?;
+        let pf = self.module.get_function("mim_put_handle_own").unwrap_or_else(|| self.module.add_function("mim_put_handle_own", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), self.ptr.into()], false), Some(inkwell::module::Linkage::External)));
+        let nl = self.b.build_call(pf, &[p.into(), ix.into(), changed.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        let copy_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let phi = self.b.build_phi(self.ptr, "rows").s()?;
+        phi.add_incoming(&[(&p, take_end), (&nl, copy_end)]);
+        let out = phi.as_basic_value().into_pointer_value();
+        self.ir_rows.insert(d.0, RowCh::Back(V::P(out, true)));
+        self.ir_rows.insert(i.dst.0, RowCh::Kept);
+        Ok(V::P(out, false))
     }
 
     /// A list handed to put/push (which take it): as it is when moved

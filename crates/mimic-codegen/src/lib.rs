@@ -418,6 +418,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         elems,
         elem_slots: HashMap::new(),
         ir_elems: HashMap::new(),
+        ir_rows: HashMap::new(),
         elem_hint: None,
         iota_param: None,
         rt_caps: Vec::new(),
@@ -1031,6 +1032,9 @@ struct Cg<'ctx, 'p> {
     elem_slots: HashMap<PointerValue<'ctx>, range::Range>,
     /// an IR list value → the range of its numbers
     ir_elems: HashMap<u32, range::Range>,
+    /// rows of a list of lists changed in place (`mimic_ir::row_changes`),
+    /// by IR value: see ir::RowCh
+    ir_rows: HashMap<u32, ir::RowCh<'ctx>>,
     /// the range of the element the next `index_fast` reads
     elem_hint: Option<range::Range>,
     /// in a kernel's lambda: its index and the `n` of its `⍳`, and its
@@ -2372,7 +2376,11 @@ impl<'ctx> Cg<'ctx, '_> {
             let want = if little { (1u64 << 32) | 4 } else { (4u64 << 32) | 1 };
             let is_rows = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
             let len = b.build_load(i64t, b.build_struct_gep(vt, v, 3, "").s()?, "").s()?.into_int_value();
-            let bytes = b.build_int_mul(len, i64t.const_int(8, false), "").s()?;
+            // (a reference is as wide as a pointer: 4 bytes on wasm32, where
+            // counting 8 put a list's block on the free list of a larger
+            // size, and the block was later handed out at that size, over
+            // its neighbour)
+            let bytes = b.build_int_mul(len, i64t.const_int(self.size.get_bit_width() as u64 / 8, false), "").s()?;
             let c = self.size_class_of(&b, bytes)?;
             let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(3, false), "").s()?;
             let go = b.build_and(is_rows, fits, "").s()?;
