@@ -191,6 +191,9 @@ pub(crate) struct OpenLoop<'ctx> {
     pre: inkwell::basic_block::BasicBlock<'ctx>,
     inside: std::collections::HashSet<u32>,
     checks: std::collections::HashMap<(u32, u64), (i64, IntValue<'ctx>)>,
+    /// the kind and length of lists made before the loop and read by
+    /// index in it, read once in the block before it (loop_hdr)
+    hdrs: std::collections::HashMap<u32, (IntValue<'ctx>, IntValue<'ctx>)>,
 }
 
 /// A record a loop keeps as loop variables (see
@@ -1336,7 +1339,15 @@ impl<'ctx> Cg<'ctx, '_> {
                         },
                         _ => crate::range::Bound::Unknown,
                     };
-                    let x = if matches!(el, El::Obj(_) | El::Str | El::Rows(_)) { self.handle_at(b, ix)? } else { self.index_fast(b, ix, bound, *el, ty)? };
+                    let x = if matches!(el, El::Obj(_) | El::Str | El::Rows(_)) {
+                        self.handle_at(b, ix)?
+                    } else {
+                        // (a list made before the loop: its header read there)
+                        if let V::P(p, _) = get(vals, *v)? {
+                            self.hdr_use = self.loop_hdr(*v, p, *el)?;
+                        }
+                        self.index_fast(b, ix, bound, *el, ty)?
+                    };
                     // a record kept in registers: read into them
                     if matches!(i.ty, mimic_ir::Ty::Agg(_)) {
                         self.as_ty(x, ty, "element")?
@@ -3109,7 +3120,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let pre = self.ctx.append_basic_block(f, "loop_pre");
         self.b.build_unconditional_branch(pre).s()?;
         self.b.position_at_end(pre);
-        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new() });
+        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), hdrs: std::collections::HashMap::new() });
         Ok(())
     }
 
@@ -3152,6 +3163,41 @@ impl<'ctx> Cg<'ctx, '_> {
             top.checks.insert((list.0, want), (hi, ok));
         }
         Ok(Some(ok))
+    }
+
+    /// The kind and length of `list` (at `p`), a list made before the loop
+    /// being compiled that the loop reads by index: read once, in the
+    /// block before the loop (the list lives through the loop unchanged:
+    /// the loop cannot change in place what it does not hold). Read in the
+    /// loop, they are read again at every step after anything that may
+    /// write memory (a push growing the queue calls the runtime): `flood`'s
+    /// walls. None: not such a list.
+    fn loop_hdr(&mut self, list: mimic_ir::Val, p: PointerValue<'ctx>, el: El) -> R<Option<(IntValue<'ctx>, IntValue<'ctx>)>> {
+        let Some(top) = self.ir_loops.open.last() else { return Ok(None) };
+        if top.inside.contains(&list.0) || self.reg_lists.contains_key(&list.0) || matches!(el, El::Obj(_) | El::Str | El::Rows(_) | El::Tup(_)) {
+            return Ok(None);
+        }
+        if let Some(&kl) = top.hdrs.get(&list.0) {
+            return Ok(Some(kl));
+        }
+        let pre = top.pre;
+        let here = self.b.get_insert_block().ok_or("internal compiler error: no block")?;
+        match pre.get_terminator() {
+            Some(t) => self.b.position_before(&t),
+            None => self.b.position_at_end(pre),
+        }
+        let i64t = self.ctx.i64_type();
+        let vt = self.val_ty();
+        let kind = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 1, "").s()?, "kind").s()?;
+        self.tbaa(kind, "header")?;
+        let len = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 3, "").s()?, "len").s()?;
+        self.tbaa(len, "header")?;
+        self.b.position_at_end(here);
+        let kl = (kind.into_int_value(), len.into_int_value());
+        if let Some(top) = self.ir_loops.open.last_mut() {
+            top.hdrs.insert(list.0, kl);
+        }
+        Ok(Some(kl))
     }
 
     /// Part `k` of the struct `v`, read at the end of block `b` (before its
