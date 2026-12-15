@@ -407,15 +407,19 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn ir_region(&mut self, f: &Function, r: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
-        if self.in_place_ok() {
-            for (b, d) in mimic_ir::row_changes(r) {
-                if let Some(Op::Put { list, index, .. }) = r.insts.iter().find(|i| i.dst == d).map(|i| &i.op) {
-                    self.ir_rows.insert(b.0, RowCh::From(*list, *index, d));
-                }
+        let rows = if self.in_place_ok() { mimic_ir::row_changes(r) } else { Vec::new() };
+        for &(b, d) in &rows {
+            if let Some(Op::Put { list, index, .. }) = r.insts.iter().find(|i| i.dst == d).map(|i| &i.op) {
+                self.ir_rows.insert(b.0, RowCh::From(*list, *index, d));
             }
         }
         for i in &r.insts {
             self.ir_one(f, r, i, vals)?;
+        }
+        // (the region's own, all used by now)
+        for (b, d) in rows {
+            self.ir_rows.remove(&b.0);
+            self.ir_rows.remove(&d.0);
         }
         // a list kept in registers through calls, leaving: its length
         // written back into its header
