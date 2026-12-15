@@ -193,7 +193,10 @@ pub(crate) struct OpenLoop<'ctx> {
     checks: std::collections::HashMap<(u32, u64), (i64, IntValue<'ctx>)>,
     /// the kind and length of lists made before the loop and read by
     /// index in it, read once in the block before it (loop_hdr)
-    hdrs: std::collections::HashMap<u32, (IntValue<'ctx>, IntValue<'ctx>)>,
+    hdrs: std::collections::HashMap<(u32, u64), (IntValue<'ctx>, IntValue<'ctx>)>,
+    /// the step grows a list (push, concat): it may call the runtime and
+    /// come back, so LLVM reads headers again after it
+    grows: bool,
 }
 
 /// A record a loop keeps as loop variables (see
@@ -3116,11 +3119,19 @@ impl<'ctx> Cg<'ctx, '_> {
             defs(d, &mut inside);
         }
         defs(step, &mut inside);
+        fn grows(r: &Region) -> bool {
+            r.insts.iter().any(|i| match &i.op {
+                Op::Push { .. } | Op::Concat { .. } | Op::Join(_) => true,
+                Op::With { changes, .. } => changes.iter().any(|(_, cs)| cs.iter().any(|c| !matches!(c, mimic_ir::Change::Put(..)))),
+                op => op.regions().into_iter().any(grows),
+            })
+        }
+        let grows = grows(step);
         let f = self.cur_fn.ok_or("internal compiler error: a loop outside a function")?;
         let pre = self.ctx.append_basic_block(f, "loop_pre");
         self.b.build_unconditional_branch(pre).s()?;
         self.b.position_at_end(pre);
-        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), hdrs: std::collections::HashMap::new() });
+        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), hdrs: std::collections::HashMap::new(), grows });
         Ok(())
     }
 
@@ -3171,13 +3182,21 @@ impl<'ctx> Cg<'ctx, '_> {
     /// the loop cannot change in place what it does not hold). Read in the
     /// loop, they are read again at every step after anything that may
     /// write memory (a push growing the queue calls the runtime): `flood`'s
-    /// walls. None: not such a list.
+    /// walls. The kind is checked there too, into the length: a list of
+    /// another kind is given length 0, so every read of it fails and
+    /// mim_index_fail says why (a kind compare made before the loop and
+    /// tested in it is a condition LLVM may unswitch the loop on). Only in
+    /// a loop that grows a list: elsewhere LLVM reads the header once by
+    /// itself where it pays, and lengths known before the loop let it copy
+    /// the loop for each relation between them (`vm`'s dispatch loop over
+    /// `code` and `arg`: +57% instructions). None: not such a list or loop.
     fn loop_hdr(&mut self, list: mimic_ir::Val, p: PointerValue<'ctx>, el: El) -> R<Option<(IntValue<'ctx>, IntValue<'ctx>)>> {
         let Some(top) = self.ir_loops.open.last() else { return Ok(None) };
-        if top.inside.contains(&list.0) || self.reg_lists.contains_key(&list.0) || matches!(el, El::Obj(_) | El::Str | El::Rows(_) | El::Tup(_)) {
+        if !top.grows || top.inside.contains(&list.0) || self.reg_lists.contains_key(&list.0) || matches!(el, El::Obj(_) | El::Str | El::Rows(_) | El::Tup(_)) {
             return Ok(None);
         }
-        if let Some(&kl) = top.hdrs.get(&list.0) {
+        let want = self.kind_want(el);
+        if let Some(&kl) = top.hdrs.get(&(list.0, want)) {
             return Ok(Some(kl));
         }
         let pre = top.pre;
@@ -3192,10 +3211,13 @@ impl<'ctx> Cg<'ctx, '_> {
         self.tbaa(kind, "header")?;
         let len = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 3, "").s()?, "len").s()?;
         self.tbaa(len, "header")?;
+        let want_k = i64t.const_int(want, false);
+        let ok_k = self.b.build_int_compare(inkwell::IntPredicate::EQ, kind.into_int_value(), want_k, "").s()?;
+        let len = self.b.build_select(ok_k, len.into_int_value(), i64t.const_zero(), "len_ok").s()?.into_int_value();
         self.b.position_at_end(here);
-        let kl = (kind.into_int_value(), len.into_int_value());
+        let kl = (want_k, len);
         if let Some(top) = self.ir_loops.open.last_mut() {
-            top.hdrs.insert(list.0, kl);
+            top.hdrs.insert((list.0, want), kl);
         }
         Ok(Some(kl))
     }
