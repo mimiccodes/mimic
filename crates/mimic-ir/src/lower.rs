@@ -197,6 +197,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
             crate::fuse::function(&mut f);
             crate::append::function(&mut f);
             crate::sink::function(&mut f);
+            crate::reuse::function(&mut f, &mut |g| l.hints.pure_fn(g));
             crate::fold::function(&mut f);
             crate::own::function(&mut f);
             escape(&mut f, fid, spec.clone(), l.hints);
@@ -228,6 +229,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     crate::fuse::function(&mut f);
     crate::append::function(&mut f);
     crate::sink::function(&mut f);
+    crate::reuse::function(&mut f, &mut |g| l.hints.pure_fn(g));
     crate::fold::function(&mut f);
     crate::own::function(&mut f);
     escape(&mut f, fid, spec.clone(), l.hints);
