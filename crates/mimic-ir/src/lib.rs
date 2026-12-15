@@ -199,6 +199,7 @@ pub mod escape;
 pub mod fold;
 pub mod fuse;
 pub mod own;
+pub mod reuse;
 pub mod sink;
 
 use mimic_syntax::ast::{BinOp, UnOp};
