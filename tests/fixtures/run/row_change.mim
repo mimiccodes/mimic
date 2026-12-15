@@ -1,0 +1,92 @@
+module main
+
+// A row of a list of lists changed from its old value (`xs[i] = put(xs[i],
+// j, x)`, push, a concat of numbers): changed where the list keeps it when
+// both are held once, on copies otherwise. Whatever else holds the list or
+// the row sees them as they were.
+
+fn grid(t: i64) -> [[i64]] { ⍳ 3 ¨ (r => ⍳ 3 ¨ (c => 3 * r + c + t)) }
+
+// two cells traded on a copy of a grid the caller keeps
+fn trade(g: [[i64]], p: i64, q: i64) -> [[i64]] {
+    let (r1, c1, r2, c2) = (p div 3, p % 3, q div 3, q % 3)
+    let mut h = g
+    h[r1] = put(h[r1], c1, g[r2][c2])
+    h[r2] = put(h[r2], c2, g[r1][c1])
+    h
+}
+
+// a row read before the change, printed after it
+fn kept_row() -> [i64] {
+    let mut h = grid(0)
+    let old = h[1]
+    h[1] = put(h[1], 0, 99)
+    concat(old, h[1])
+}
+
+// one row in two places of a list: the change reaches one of them
+fn twice() -> [[i64]] {
+    let r = ⍳ 3 + 1
+    let mut a = [r, r, r]
+    a[0] = put(a[0], 0, 7)
+    a[2] = push(a[2], 4)
+    a
+}
+
+// lists grown row by row in a loop (an adjacency list)
+fn adjacency(n: i64, m: i64) -> [[i64]] {
+    let mut adj = ⍳ n ¨ (_ => ⍳ 0)
+    let mut k = 0
+    while k < m {
+        let u = (k * 7 + 3) % n
+        adj[u] = push(adj[u], k)
+        k = k + 1
+    }
+    adj
+}
+
+// a cell bumped many times, reading itself
+fn bumps(g: [[i64]], times: i64) -> [[i64]] {
+    let mut h = g
+    let mut k = 0
+    while k < times {
+        let r = k % 3
+        let c = (k div 3) % 3
+        h[r] = put(h[r], c, h[r][c] + k)
+        k = k + 1
+    }
+    h
+}
+
+// the same change written as a call, and a concat of numbers
+fn pushed(g: [[i64]], u: i64, v: i64) -> [[i64]] { put(g, u, push(g[u], v)) }
+
+fn appended(g: [[i64]]) -> [[i64]] {
+    let mut h = g
+    h[0] = concat(h[0], [70, 80])
+    h
+}
+
+fn main() {
+    let g = grid(1)
+    let h = trade(g, 1, 7)
+    print(g)
+    print(h)
+    let h2 = trade(h, 4, 4)
+    print(h2)
+    print(kept_row())
+    print(twice())
+    let adj = adjacency(4, 10)
+    print(adj)
+    print(bumps(g, 20))
+    print(g)
+    let p = pushed(g, 2, 50)
+    print(p)
+    print(g)
+    print(appended(p))
+    print(p)
+    let mut q = grid(10)
+    q = pushed(q, 0, 5)
+    q = pushed(q, 0, 6)
+    print(q)
+}

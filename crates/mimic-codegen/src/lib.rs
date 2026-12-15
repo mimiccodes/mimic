@@ -418,6 +418,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         elems,
         elem_slots: HashMap::new(),
         ir_elems: HashMap::new(),
+        ir_rows: HashMap::new(),
         elem_hint: None,
         iota_param: None,
         rt_caps: Vec::new(),
@@ -1031,6 +1032,9 @@ struct Cg<'ctx, 'p> {
     elem_slots: HashMap<PointerValue<'ctx>, range::Range>,
     /// an IR list value → the range of its numbers
     ir_elems: HashMap<u32, range::Range>,
+    /// rows of a list of lists changed in place (`mimic_ir::row_changes`),
+    /// by IR value: see ir::RowCh
+    ir_rows: HashMap<u32, ir::RowCh<'ctx>>,
     /// the range of the element the next `index_fast` reads
     elem_hint: Option<range::Range>,
     /// in a kernel's lambda: its index and the `n` of its `⍳`, and its
