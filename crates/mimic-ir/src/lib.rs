@@ -954,6 +954,86 @@ pub fn list_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Reg
     cur != var && step.result == Some(cur)
 }
 
+/// The lists of i64 in a loop's state of parts (`var`, of type `Ty::Parts`
+/// whose parts are `parts`) that only the loop holds as it runs: in its
+/// step, part `k` taken, then only read (`xs[i]`, `≢ xs`) or changed by
+/// `put`/`push` handed over (each a change of the last), the last change
+/// part `k` of the next state, made last; in `done`, only read. Made held
+/// once when the loop starts, nothing can share them while it runs, so
+/// their changes need not ask: each such part and its values in the step.
+pub fn parts_held_lists(var: Val, parts: &[mimic_check::types::Ty], done: Option<&Region>, step: &Region) -> Vec<(u32, Vec<Val>)> {
+    use mimic_check::types::{El, Ty as T};
+    // (`v` only read in `r`, a value `r` may also hand on)
+    fn only_read(r: &Region, v: Val) -> bool {
+        r.result != Some(v)
+            && r.insts.iter().all(|i| match &i.op {
+                Op::Len(_) => true,
+                Op::Index(_, k, _, _) => *k != v,
+                op => !op.operands().contains(&v) && op.regions().iter().all(|g| !g.mentions(v)),
+            })
+    }
+    let Some(Inst { op: Op::Pack { .. }, .. }) = step.result.and_then(|r| step.insts.last().filter(|i| i.dst == r)) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (k, t) in parts.iter().enumerate() {
+        if *t != T::Arr(El::I64, 0) {
+            continue;
+        }
+        let k = k as u32;
+        // (`done` reads the state through its parts)
+        if let Some(d) = done {
+            let mut ok = true;
+            for i in &d.insts {
+                if let Op::Get(v, kk) = i.op
+                    && v == var
+                    && kk == k
+                    && !only_read(d, i.dst)
+                {
+                    ok = false;
+                }
+            }
+            if !ok || d.result == Some(var) {
+                continue;
+            }
+        }
+        let mut chain: Vec<Val> = Vec::new();
+        let mut ok = true;
+        let n = step.insts.len();
+        for (at, i) in step.insts.iter().enumerate() {
+            let cur = chain.last().copied();
+            match &i.op {
+                Op::Part(v, kk) if *v == var && *kk == k && cur.is_none() => chain.push(i.dst),
+                // (the state's other parts)
+                Op::Part(v, kk) | Op::Get(v, kk) if *v == var && *kk != k => {}
+                Op::Len(_) => {}
+                Op::Index(_, x, _, _) if Some(*x) != cur => {}
+                Op::Put { list, index, value, moved: true } if Some(*list) == cur && Some(*index) != cur && Some(*value) != cur => chain.push(i.dst),
+                Op::Push { list, value, moved: true } if Some(*list) == cur && Some(*value) != cur => chain.push(i.dst),
+                // the next state, last: the list part `k` of it, alone
+                Op::Pack { parts: ps, .. } if at + 1 == n => {
+                    if cur.is_none() || ps.get(k as usize) != cur.as_ref() || ps.iter().filter(|x| Some(**x) == cur).count() != 1 {
+                        ok = false;
+                    }
+                }
+                op => {
+                    // (the state itself, read anew; or a value of the chain
+                    // used another way)
+                    let used = |x: Val| op.operands().contains(&x) || op.regions().iter().any(|g| g.mentions(x));
+                    if used(var) || chain.iter().any(|c| used(*c)) {
+                        ok = false;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok && !chain.is_empty() {
+            out.push((k, chain));
+        }
+    }
+    out
+}
+
 /// Whether a loop over a record (`var`) may keep the record's fields as
 /// loop variables of their own: its regions only read its fields (a list
 /// field only measured and read, `len` and an element), and the step makes
