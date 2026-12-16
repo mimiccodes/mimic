@@ -198,6 +198,7 @@ pub mod copies;
 pub mod escape;
 pub mod fold;
 pub mod fuse;
+pub mod join;
 pub mod own;
 pub mod reuse;
 pub mod sink;

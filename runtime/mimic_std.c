@@ -1208,7 +1208,7 @@ typedef struct {
     int64_t kind;
 } mim_piece;
 
-mim_val *mim_join_i64(const mim_piece *ps, int64_t np) {
+static int64_t join_len(const mim_piece *ps, int64_t np) {
     int64_t total = 0;
     for (int64_t p = 0; p < np; p++) {
         if (ps[p].kind == 3) {
@@ -1221,7 +1221,10 @@ mim_val *mim_join_i64(const mim_piece *ps, int64_t np) {
         if (k > len) k = len;
         total += ps[p].kind == 0 ? len : ps[p].kind == 1 ? k : len - k;
     }
-    mim_val *r = alloc(MIM_I64, 1, total);
+    return total;
+}
+
+static void join_fill(const mim_piece *ps, int64_t np, mim_val *r) {
     int64_t *out = (int64_t *)r->data, at = 0;
     for (int64_t p = 0; p < np; p++) {
         if (ps[p].kind == 3) {
@@ -1243,6 +1246,27 @@ mim_val *mim_join_i64(const mim_piece *ps, int64_t np) {
             for (int64_t j = 0; j < m; j++) out[at + j] = geti(xs, lo + j);
         at += m;
     }
+}
+
+mim_val *mim_join_i64(const mim_piece *ps, int64_t np) {
+    mim_val *r = alloc(MIM_I64, 1, join_len(ps, np));
+    join_fill(ps, np, r);
+    return r;
+}
+
+/* the same list made in `buf`, a stack block of `cap` numbers (escape
+ * analysis: a list that stays in its function), laid out as a list on the
+ * heap with its count immortal; a longer one is made on the heap */
+mim_val *mim_join_i64_into(const mim_piece *ps, int64_t np, void *buf, int64_t cap) {
+    int64_t total = join_len(ps, np);
+    if (total > cap) return mim_join_i64(ps, np);
+    mim_val *r = (mim_val *)buf;
+    r->rc = MIM_IMMORTAL;
+    r->dtype = MIM_I64;
+    r->rank = 1;
+    r->len = total;
+    r->desc = NULL;
+    join_fill(ps, np, r);
     return r;
 }
 

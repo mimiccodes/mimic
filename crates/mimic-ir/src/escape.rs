@@ -1,6 +1,8 @@
 //! Escape analysis: a list of numbers a function makes (a map, `⍳ n ¨ f`,
-//! `xs × 2`) that nothing keeps past the call lives on the function's
-//! stack, not the heap: no allocation, no reference count, no free.
+//! `xs × 2`; a list written out with numbers computed, `[x, y, x + y]`, or
+//! grown by a chain of pushes and concats, made whole: [`crate::join`])
+//! that nothing keeps past the call lives on the function's stack, not the
+//! heap: no allocation, no reference count, no free.
 //!
 //! The list escapes when anything could hold it after it is gone: it is
 //! what a region gives (returned, chosen by an `if`, a loop's next state),
@@ -24,7 +26,7 @@
 //! A function in a cycle of the call graph (`Hints::in_cycle`) keeps none:
 //! each of its frames would hold its blocks.
 
-use crate::{Function, Op, Region, Tree, Ty, Val};
+use crate::{Function, Op, Piece, Region, Tree, Ty, Val};
 use mimic_check::types::{El, Ty as C};
 use mimic_syntax::ast::{Expr, ExprKind};
 use mimic_syntax::glyphs::Prim;
@@ -80,6 +82,18 @@ fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>
             Op::Map(t) if matches!(i.ty, Ty::List(C::Arr(El::I64 | El::F64, 0))) => {
                 let known: HashMap<Val, u64> = out.iter().copied().collect();
                 out.push((i.dst, tree_len(t, consts, &known).unwrap_or(SHORT)));
+            }
+            // a list made whole of numbers and lists (written out, grown by
+            // a chain of pushes, concats): its length when every piece's is
+            // known when compiling
+            Op::Join(ps) if !ps.is_empty() && i.ty == Ty::List(C::Arr(El::I64, 0)) => {
+                let known: HashMap<Val, u64> = out.iter().copied().collect();
+                let len = ps.iter().try_fold(0u64, |n, p| match p {
+                    Piece::Num(_) => Some(n + 1),
+                    Piece::Whole(v) => known.get(v).map(|k| n + k),
+                    Piece::Take(..) | Piece::Drop(..) => None,
+                });
+                out.push((i.dst, len.unwrap_or(SHORT)));
             }
             _ => {}
         }
@@ -224,6 +238,21 @@ mod tests {
         let mut f = func(vec![inst(2, Ty::I64, Op::Int(7)), inst(3, list(), Op::Push { list: Val(1), value: Val(2), moved: true })], 3, list());
         function(&mut f, 64 << 10, &mut Pure);
         assert!(f.stack.is_empty());
+    }
+
+    #[test]
+    fn a_list_made_whole_of_numbers_lives_on_the_stack_unless_given_back() {
+        let join = |n: u32| Op::Join((0..n).map(|_| Piece::Num(Val(0))).collect());
+        let mut f = func(vec![inst(2, list(), join(3)), inst(3, Ty::I64, Op::Len(Val(2))), inst(4, Ty::Unit, Op::Drop(Val(2)))], 3, Ty::I64);
+        function(&mut f, 64 << 10, &mut Pure);
+        assert!(f.stack.contains(&(Val(2), 3)));
+        // (a list of the map's length and two numbers: 27)
+        let mut f = func(vec![inst(2, list(), Op::Join(vec![Piece::Whole(Val(1)), Piece::Num(Val(0)), Piece::Num(Val(0))])), inst(3, Ty::I64, Op::Len(Val(2)))], 3, Ty::I64);
+        function(&mut f, 64 << 10, &mut Pure);
+        assert!(f.stack.contains(&(Val(2), 27)));
+        let mut f = func(vec![inst(2, list(), join(3))], 2, list());
+        function(&mut f, 64 << 10, &mut Pure);
+        assert!(!f.stack.iter().any(|s| s.0 == Val(2)));
     }
 
     #[test]
