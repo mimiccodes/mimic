@@ -191,6 +191,18 @@ pub(crate) struct OpenLoop<'ctx> {
     pre: inkwell::basic_block::BasicBlock<'ctx>,
     inside: std::collections::HashSet<u32>,
     checks: std::collections::HashMap<(u32, u64), (i64, IntValue<'ctx>)>,
+    /// a counted loop (a `for` over a range, `evolve` n steps): its count
+    /// (made before it) and the values that are its index plus a number
+    /// made before it (the index itself: `None`), `i` of `for i in lo ‥ hi`
+    counted: Option<(mimic_ir::Val, Vec<(mimic_ir::Val, Option<mimic_ir::Val>)>)>,
+    /// checks of a list made before the loop against its count, made in
+    /// the block before it (by the list's value, its kind and the index)
+    count_checks: std::collections::HashMap<(u32, u64, u32), IntValue<'ctx>>,
+    /// a loop keeping its list in registers: the list's values in its step
+    /// (the state and each list a change of it makes), its length when the
+    /// loop starts (which the step can only make larger) and the block
+    /// that length is known at the end of
+    reg: Option<(std::collections::HashSet<u32>, IntValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)>,
 }
 
 /// A record a loop keeps as loop variables (see
@@ -696,7 +708,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 // record its step keeps in registers: from those registers
                 // to new ones
                 Op::Loop { init, var, count, index, done, step, extra, .. } if !extra.is_empty() && self.reg_recs.contains_key(&init.0) => {
-                    self.loop_open(*var, *index, done.as_ref(), step)?;
+                    self.loop_open(*var, *index, *count, done.as_ref(), step)?;
                     self.ir_index = *index;
                     let mimic_ir::Ty::Rec(Ty::Obj(t)) = i.ty else { return Err("internal compiler error: a loop carrying numbers not over a record".into()) };
                     let kinds = self.reg_fields(t as usize).ok_or("internal compiler error: a record loop's fields not kept in registers")?;
@@ -709,7 +721,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     v
                 }
                 Op::Loop { init, var, count, index, done, step, moved, extra } => {
-                    self.loop_open(*var, *index, done.as_ref(), step)?;
+                    self.loop_open(*var, *index, *count, done.as_ref(), step)?;
                     self.ir_index = *index;
                     self.loop_ranges(i.ty, *init, *var, *count, *index, done.as_ref(), step);
                     let ex = extra.iter().map(|x| get(vals, *x)).collect::<R<Vec<_>>>()?;
@@ -1051,7 +1063,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 // of its own (so a copy)
                 Op::Put { list, index, value, moved: true } if self.reg_lists.contains_key(&list.0) => {
                     let (ix, x) = (self.to_i64(get(vals, *index)?)?, self.to_i64(get(vals, *value)?)?);
-                    let r = self.reg_put(self.reg_lists[&list.0], ix, x)?;
+                    let pre = self.reg_count_check(*list, *index, vals)?;
+                    let r = self.reg_put(self.reg_lists[&list.0], ix, x, pre)?;
                     self.reg_lists.insert(i.dst.0, r);
                     V::P(r.0, true)
                 }
@@ -1363,7 +1376,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 Op::Index(v, k, _, _) if self.reg_lists.contains_key(&v.0) => {
                     let i = self.to_i64(get(vals, *k)?)?;
                     let (p, n, _) = self.reg_lists[&v.0];
-                    V::I(self.reg_index(p, n, i)?)
+                    let pre = self.reg_count_check(*v, *k, vals)?;
+                    V::I(self.reg_index(p, n, i, pre)?)
                 }
                 Op::Index(v, k, el, borrow) => {
                     let b = self.boxed(get(vals, *v)?)?;
@@ -1375,7 +1389,12 @@ impl<'ctx> Cg<'ctx, '_> {
                             V::P(p, _) => self.loop_check(*v, p, hi, *el)?.map_or(crate::range::Bound::Max(hi), crate::range::Bound::Pre),
                             _ => crate::range::Bound::Max(hi),
                         },
-                        _ => crate::range::Bound::Unknown,
+                        // (the index of a counted loop, the list made
+                        // before it: checked against its count there)
+                        _ => match get(vals, *v)? {
+                            V::P(p, _) => self.count_check(*v, p, *k, *el, vals)?.map_or(crate::range::Bound::Unknown, crate::range::Bound::Pre),
+                            _ => crate::range::Bound::Unknown,
+                        },
                     };
                     let x = if matches!(el, El::Obj(_) | El::Str | El::Rows(_)) { self.handle_at(b, ix)? } else { self.index_fast(b, ix, bound, *el, ty)? };
                     // a record kept in registers: read into them
@@ -2107,13 +2126,32 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// Element `i` of a list kept in registers (held once, of i64): one
     /// bounds check against the length in registers.
-    fn reg_index(&mut self, p: PointerValue<'ctx>, len: IntValue<'ctx>, i: IntValue<'ctx>) -> R<IntValue<'ctx>> {
+    /// A check made before the loop (`pre`): when it held, on to `fast`;
+    /// else on here, to a block of its own (for the exact check).
+    fn pre_checked(&mut self, pre: Option<IntValue<'ctx>>, fast: inkwell::basic_block::BasicBlock<'ctx>) -> R<()> {
+        let Some(ok) = pre else { return Ok(()) };
+        let f = self.cur_fn.ok_or("internal compiler error: a check outside a function")?;
+        let exact = self.ctx.append_basic_block(f, "idx_exact");
+        let expect = self.module.get_function("llvm.expect.i1").unwrap_or_else(|| {
+            let bt = self.ctx.bool_type();
+            self.module.add_function("llvm.expect.i1", bt.fn_type(&[bt.into(), bt.into()], false), None)
+        });
+        let ok = self.b.build_call(expect, &[ok.into(), self.ctx.bool_type().const_int(1, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value();
+        self.b.build_conditional_branch(ok, fast, exact).s()?;
+        self.b.position_at_end(exact);
+        Ok(())
+    }
+
+    /// `pre`: a check made before the loop that `i` is in range (the
+    /// exact check made only when it failed).
+    fn reg_index(&mut self, p: PointerValue<'ctx>, len: IntValue<'ctx>, i: IntValue<'ctx>, pre: Option<IntValue<'ctx>>) -> R<IntValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
-        let ok = self.b.build_int_compare(inkwell::IntPredicate::ULT, i, len, "").s()?;
         let f = self.cur_fn.ok_or("internal compiler error: index outside a function")?;
         let fast = self.ctx.append_basic_block(f, "idx_fast");
         let bad = self.ctx.append_basic_block(f, "idx_bad");
+        self.pre_checked(pre, fast)?;
+        let ok = self.b.build_int_compare(inkwell::IntPredicate::ULT, i, len, "").s()?;
         self.b.build_conditional_branch(ok, fast, bad).s()?;
         self.b.position_at_end(bad);
         self.reg_sync(p, len)?;
@@ -2219,13 +2257,15 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// `put(xs, i, x)` on a list kept in registers: stored in place when `i`
     /// is in range, else the runtime's (which stops the program).
-    fn reg_put(&mut self, (p, len, room): (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>), i: IntValue<'ctx>, x: IntValue<'ctx>) -> R<(PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)> {
+    /// `pre`: as reg_index's.
+    fn reg_put(&mut self, (p, len, room): (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>), i: IntValue<'ctx>, x: IntValue<'ctx>, pre: Option<IntValue<'ctx>>) -> R<(PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
-        let ok = self.b.build_int_compare(inkwell::IntPredicate::ULT, i, len, "").s()?;
         let f = self.cur_fn.ok_or("internal compiler error: put outside a function")?;
         let here = self.ctx.append_basic_block(f, "put_here");
         let bad = self.ctx.append_basic_block(f, "put_bad");
+        self.pre_checked(pre, here)?;
+        let ok = self.b.build_int_compare(inkwell::IntPredicate::ULT, i, len, "").s()?;
         self.b.build_conditional_branch(ok, here, bad).s()?;
         self.b.position_at_end(bad);
         self.reg_sync(p, len)?;
@@ -2427,6 +2467,22 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         let fun = self.cur_fn.ok_or("internal compiler error: a loop outside a function")?;
         let pre = self.b.get_insert_block().unwrap();
+        // (the list's values in the step, a change of the last each, as
+        // mimic_ir::list_in_registers walks them: checked against the
+        // loop's count by the length it starts with)
+        if let Some(top) = self.ir_loops.open.last_mut() {
+            let mut chain: std::collections::HashSet<u32> = std::iter::once(var.0).collect();
+            let mut cur = var;
+            for i in &step.insts {
+                match &i.op {
+                    Op::Push { list, .. } | Op::Put { list, .. } | Op::Concat { list, .. } if *list == cur => cur = i.dst,
+                    Op::Loop { init, .. } if *init == cur => cur = i.dst,
+                    _ => continue,
+                }
+                chain.insert(cur.0);
+            }
+            top.reg = Some((chain, len0, pre));
+        }
         let head = self.ctx.append_basic_block(fun, "loop");
         let body = self.ctx.append_basic_block(fun, "loop_step");
         let out = self.ctx.append_basic_block(fun, "loop_done");
@@ -2769,7 +2825,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 (p, n, room) = match c {
                     mimic_ir::Change::Put(i, x) => {
                         let (i, x) = (self.to_i64(get(*i)?)?, self.to_i64(get(*x)?)?);
-                        self.reg_put((p, n, room), i, x)?
+                        self.reg_put((p, n, room), i, x, None)?
                     }
                     mimic_ir::Change::Push(x) => {
                         let x = self.to_i64(get(*x)?)?;
@@ -3199,7 +3255,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// A loop over `done` and `step` starts here: an index of a list made
     /// before it, whose range is known, is checked in the block before it
     /// (loop_check).
-    fn loop_open(&mut self, var: mimic_ir::Val, index: Option<mimic_ir::Val>, done: Option<&Region>, step: &Region) -> R<()> {
+    fn loop_open(&mut self, var: mimic_ir::Val, index: Option<mimic_ir::Val>, count: Option<mimic_ir::Val>, done: Option<&Region>, step: &Region) -> R<()> {
         // (every value made inside, the states and indices of loops inside
         // it among them)
         fn defs(r: &Region, out: &mut std::collections::HashSet<u32>) {
@@ -3223,7 +3279,26 @@ impl<'ctx> Cg<'ctx, '_> {
         let pre = self.ctx.append_basic_block(f, "loop_pre");
         self.b.build_unconditional_branch(pre).s()?;
         self.b.position_at_end(pre);
-        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new() });
+        // (the index, and the index plus a number made before the loop,
+        // as a `for` over `lo ‥ hi` makes its variable first in its step)
+        let counted = match (index, count) {
+            (Some(k), Some(c)) => {
+                let mut ivs = vec![(k, None)];
+                for i in &step.insts {
+                    if let Op::Bin(mimic_syntax::ast::BinOp::Add, a, b) = &i.op
+                        && i.ty == mimic_ir::Ty::I64
+                    {
+                        let lo = if *b == k { *a } else if *a == k { *b } else { continue };
+                        if !inside.contains(&lo.0) {
+                            ivs.push((i.dst, Some(lo)));
+                        }
+                    }
+                }
+                Some((c, ivs))
+            }
+            _ => None,
+        };
+        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), counted, count_checks: std::collections::HashMap::new(), reg: None });
         Ok(())
     }
 
@@ -3265,6 +3340,114 @@ impl<'ctx> Cg<'ctx, '_> {
         if let Some(top) = self.ir_loops.open.last_mut() {
             top.checks.insert((list.0, want), (hi, ok));
         }
+        Ok(Some(ok))
+    }
+
+    /// The open counted loop whose index `k` is (or its index plus a
+    /// number made before it), innermost first: its place in the stack,
+    /// its count and that number.
+    fn counted_of(&self, k: mimic_ir::Val) -> Option<(usize, mimic_ir::Val, Option<mimic_ir::Val>)> {
+        self.ir_loops.open.iter().enumerate().rev().find_map(|(at, l)| {
+            let (c, ivs) = l.counted.as_ref()?;
+            ivs.iter().find(|(v, _)| *v == k).map(|(_, lo)| (at, *c, *lo))
+        })
+    }
+
+    /// `lo >= 0 and lo + count <= len`, made at the end of block `b`
+    /// (before its terminator), `count` and `lo` (absent: 0) values made
+    /// before the loop: every index `lo + i` of its steps below `len`.
+    /// (`lo + count` is `max(hi, lo)` for a range, so does not overflow;
+    /// a count below zero stops the program before the first step.)
+    fn count_fits(&mut self, b: inkwell::basic_block::BasicBlock<'ctx>, count: mimic_ir::Val, lo: Option<mimic_ir::Val>, len: impl FnOnce(&mut Self) -> R<IntValue<'ctx>>, vals: &[Option<V<'ctx>>]) -> R<IntValue<'ctx>> {
+        let here = self.b.get_insert_block().ok_or("internal compiler error: no block")?;
+        match b.get_terminator() {
+            Some(t) => self.b.position_before(&t),
+            None => self.b.position_at_end(b),
+        }
+        let get = |v: mimic_ir::Val| vals[v.0 as usize].ok_or_else(|| format!("internal compiler error: IR value {v} has no LLVM value"));
+        let i64t = self.ctx.i64_type();
+        let n = self.to_i64(get(count)?)?;
+        let len = len(self)?;
+        let ok = match lo {
+            Some(lo) => {
+                let lo = self.to_i64(get(lo)?)?;
+                let top = self.b.build_int_add(lo, n, "").s()?;
+                let pos = self.b.build_int_compare(inkwell::IntPredicate::SGE, lo, i64t.const_zero(), "").s()?;
+                let fits = self.b.build_int_compare(inkwell::IntPredicate::ULE, top, len, "").s()?;
+                self.b.build_and(pos, fits, "").s()?
+            }
+            None => self.b.build_int_compare(inkwell::IntPredicate::ULE, n, len, "").s()?,
+        };
+        self.b.position_at_end(here);
+        Ok(ok)
+    }
+
+    /// `xs[k]`, `xs` (the IR value `list`, at `p`) made before the counted
+    /// loop whose index `k` is (see counted_of): the list's kind and its
+    /// length against the loop's count checked once, in the block before
+    /// the loop; that check's result. None: not such an index.
+    fn count_check(&mut self, list: mimic_ir::Val, p: PointerValue<'ctx>, k: mimic_ir::Val, el: El, vals: &[Option<V<'ctx>>]) -> R<Option<IntValue<'ctx>>> {
+        if self.reg_lists.contains_key(&list.0) || matches!(el, El::Obj(_) | El::Str | El::Rows(_)) {
+            return Ok(None);
+        }
+        let Some((at, count, lo)) = self.counted_of(k) else { return Ok(None) };
+        let l = &self.ir_loops.open[at];
+        if l.inside.contains(&list.0) {
+            return Ok(None);
+        }
+        let want = self.kind_want(el);
+        if let Some(&ok) = l.count_checks.get(&(list.0, want, k.0)) {
+            return Ok(Some(ok));
+        }
+        let pre = l.pre;
+        let len_kind = std::cell::Cell::new(None);
+        let ok = self.count_fits(
+            pre,
+            count,
+            lo,
+            |cg| {
+                let i64t = cg.ctx.i64_type();
+                let vt = cg.val_ty();
+                let kind = cg.b.build_load(i64t, cg.b.build_struct_gep(vt, p, 1, "").s()?, "kind").s()?;
+                cg.tbaa(kind, "header")?;
+                let len = cg.b.build_load(i64t, cg.b.build_struct_gep(vt, p, 3, "").s()?, "len").s()?;
+                cg.tbaa(len, "header")?;
+                let ok_k = cg.b.build_int_compare(inkwell::IntPredicate::EQ, kind.into_int_value(), i64t.const_int(want, false), "").s()?;
+                len_kind.set(Some(ok_k));
+                Ok(len.into_int_value())
+            },
+            vals,
+        )?;
+        let ok_k = len_kind.get().ok_or("internal compiler error: a list's kind not checked")?;
+        let here = self.b.get_insert_block().ok_or("internal compiler error: no block")?;
+        match pre.get_terminator() {
+            Some(t) => self.b.position_before(&t),
+            None => self.b.position_at_end(pre),
+        }
+        let ok = self.b.build_and(ok_k, ok, "count_ok").s()?;
+        self.b.position_at_end(here);
+        self.ir_loops.open[at].count_checks.insert((list.0, want, k.0), ok);
+        Ok(Some(ok))
+    }
+
+    /// `xs[k]` read or `xs[k] = v`, `xs` a list kept in registers by the
+    /// counted loop whose index `k` is (the loop's own list, or a change
+    /// of it in its step): its length when the loop starts against the
+    /// loop's count, checked once, after it is read (the step can only
+    /// make the list longer). None: not such an index.
+    fn reg_count_check(&mut self, list: mimic_ir::Val, k: mimic_ir::Val, vals: &[Option<V<'ctx>>]) -> R<Option<IntValue<'ctx>>> {
+        let Some((at, count, lo)) = self.counted_of(k) else { return Ok(None) };
+        let Some((chain, len0, b)) = self.ir_loops.open[at].reg.clone() else { return Ok(None) };
+        if !chain.contains(&list.0) {
+            return Ok(None);
+        }
+        // (one per index: `u64::MAX` for the kind, a list in registers
+        // being of i64)
+        if let Some(&ok) = self.ir_loops.open[at].count_checks.get(&(u32::MAX, u64::MAX, k.0)) {
+            return Ok(Some(ok));
+        }
+        let ok = self.count_fits(b, count, lo, |_| Ok(len0), vals)?;
+        self.ir_loops.open[at].count_checks.insert((u32::MAX, u64::MAX, k.0), ok);
         Ok(Some(ok))
     }
 

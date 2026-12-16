@@ -1,0 +1,146 @@
+module main
+
+// a counted `for` indexing lists made before it: each list's length and
+// kind checked against the loop's count once, before the loop, the exact
+// check left for when that fails (a count past a list's end, a start
+// below zero); a list the loop keeps in registers checked by its length
+// when the loop starts
+
+fn sum_to(xs: [i64], n: i64) -> i64 {
+    let mut s = 0
+    for i in 0 ‥ n {
+        s += xs[i]
+    }
+    s
+}
+
+fn dot(a: [f64], b: [f64]) -> f64 {
+    let mut s = 0.0
+    for i in 0 ‥ ≢ a {
+        s += a[i] * b[i]
+    }
+    s
+}
+
+fn add(b: [i64], c: [i64]) -> [i64] {
+    let mut a = 0 ⥊ [≢ b]
+    for i in 0 ‥ ≢ b {
+        a[i] = b[i] + c[i]
+    }
+    a
+}
+
+fn from(xs: [i64], k: i64) -> i64 {
+    let mut s = 0
+    for i in k ‥ ≢ xs {
+        s += xs[i] * (i + 1)
+    }
+    s
+}
+
+// a start below zero: the exact check (the `if` keeps the reads in range)
+fn around(xs: [i64]) -> i64 {
+    let mut s = 0
+    for i in ¯3 ‥ 3 {
+        if i >= 0 {
+            s += xs[i]
+        }
+    }
+    s
+}
+
+fn prefix(xs: [i64]) -> [i64] {
+    let mut p = xs
+    for i in 1 ‥ ≢ p {
+        p[i] = p[i] + p[i - 1]
+    }
+    p
+}
+
+// a write past where it starts, the list grown first in the same step
+fn grow_put(n: i64) -> [i64] {
+    let mut xs = [7]
+    for i in 0 ‥ n {
+        xs = push(xs, i)
+        xs[i + 1] = xs[i] + i
+    }
+    xs
+}
+
+// some of the list only
+fn head_put(xs: [i64], n: i64) -> [i64] {
+    let mut out = xs
+    for i in 0 ‥ n {
+        out[i] = out[i] * 10
+    }
+    out
+}
+
+fn grid(g: [[i64]], h: i64, w: i64) -> i64 {
+    let mut s = 0
+    for r in 0 ‥ h {
+        let row = g[r]
+        for c in 0 ‥ w {
+            s += row[c] * (r + 1)
+        }
+    }
+    s
+}
+
+// rows of other lengths: each read inside its own row
+fn ragged(g: [[i64]]) -> i64 {
+    let mut s = 0
+    for r in 0 ‥ ≢ g {
+        for c in 0 ‥ ≢ g[r] {
+            s += g[r][c]
+        }
+    }
+    s
+}
+
+fn first_over(xs: [i64], lim: i64) -> i64 {
+    let mut at = ¯1
+    for i in 0 ‥ ≢ xs {
+        if at < 0 and xs[i] > lim {
+            at = i
+        }
+    }
+    at
+}
+
+fn main() {
+    let xs = ⍳ 10 ¨ (i => i * i)
+    print(sum_to(xs, 10))
+    print(sum_to(xs, 4))
+    print(sum_to(xs, 0))
+    print(sum_to(xs, ¯5))
+    print(sum_to([0], 0))
+    print(dot([1.5, 2.0, 3.0], [2.0, 4.0, 6.0, 8.0]))
+    print(dot([1.5], [2.0]))
+    print(add([1 2 3], [10 20 30]))
+    print(add([1 2], [10 20 30 40]))
+    print(from(xs, 0))
+    print(from(xs, 7))
+    print(from(xs, 10))
+    print(from(xs, 12))
+    print(around([5 6 7]))
+    print(prefix([1 2 3 4 5]))
+    print(prefix([9]))
+    print(grow_put(4))
+    print(grow_put(0))
+    print(head_put([1 2 3 4], 2))
+    print(head_put([1 2 3 4], 4))
+    print(head_put([1 2 3 4], 0))
+    // a list held elsewhere as well is copied, not changed
+    let shared = [1 2 3]
+    let changed = head_put(shared, 3)
+    print(shared)
+    print(changed)
+    let g = ⍳ 4 ¨ (r => ⍳ 5 ¨ (c => r * 10 + c))
+    print(grid(g, 4, 5))
+    print(grid(g, 2, 3))
+    print(grid(g, 0, 5))
+    print(ragged([[1 2 3], [4], [5 6]]))
+    print(first_over(xs, 30))
+    print(first_over(xs, 100))
+}

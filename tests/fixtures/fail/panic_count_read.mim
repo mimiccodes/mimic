@@ -1,0 +1,19 @@
+// expect-panic: index 4 out of bounds for length 4
+module main
+
+// a counted loop reading past the end of a list made before it: its
+// check before the loop fails, and the exact check stops the program at
+// the first index out of range, after the steps before it ran
+
+fn total(xs: [i64], n: i64) -> i64 {
+    let mut s = 0
+    for i in 0 ‥ n {
+        s += xs[i]
+    }
+    s
+}
+
+fn main() {
+    print(total([1 2 3 4], 4))
+    print(total([1 2 3 4], 6))
+}
