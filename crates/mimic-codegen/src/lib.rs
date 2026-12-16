@@ -12342,16 +12342,6 @@ fn cond_use(e: &Expr, name: &str, cond: bool) -> Option<bool> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn suffixes_are_distinct() {
-        use mimic_check::types::{El, Ty};
-        assert_ne!(super::ty_suffix(&[Ty::I64]), super::ty_suffix(&[Ty::F64]));
-        assert_ne!(super::ty_suffix(&[Ty::Arr(El::I64, 0)]), super::ty_suffix(&[Ty::Arr(El::F64, 0)]));
-    }
-}
-
 /// Whether a function's blocks form a loop (a block reaching itself).
 fn has_cycle(f: inkwell::values::FunctionValue) -> bool {
     use inkwell::basic_block::BasicBlock;
@@ -12384,4 +12374,14 @@ fn has_cycle(f: inkwell::values::FunctionValue) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn suffixes_are_distinct() {
+        use mimic_check::types::{El, Ty};
+        assert_ne!(super::ty_suffix(&[Ty::I64]), super::ty_suffix(&[Ty::F64]));
+        assert_ne!(super::ty_suffix(&[Ty::Arr(El::I64, 0)]), super::ty_suffix(&[Ty::Arr(El::F64, 0)]));
+    }
 }
