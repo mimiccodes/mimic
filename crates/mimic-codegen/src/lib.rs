@@ -541,6 +541,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     }
     cg.mark_arg_arrays();
     cg.inline_in_loops();
+    cg.heap_once_in_loops()?;
     cg.tag_header_loads()?;
     cg.module.verify().map_err(|e| format!("internal compiler error: invalid LLVM IR:\n{}", e.to_string()))?;
     if settings.opt_level > 0 {
@@ -1828,7 +1829,9 @@ impl<'ctx> Cg<'ctx, '_> {
     /// function): `mim_heap` reads no memory the program sees and may run
     /// anywhere, so LLVM merges the fetches one dominates and lifts them out
     /// of loops, while a path that neither makes nor frees a value (a
-    /// recursive call's way down, its base case) fetches nothing.
+    /// recursive call's way down, its base case) fetches nothing. (A
+    /// function with a loop gets one fetch at its top again:
+    /// `heap_once_in_loops`.)
     fn heap(&self) -> R<Option<PointerValue<'ctx>>> {
         if self.cur_fn.is_none() || !self.heap_ok() {
             return Ok(None);
@@ -1918,6 +1921,64 @@ impl<'ctx> Cg<'ctx, '_> {
                 mark(self.ctx, f);
             }
         }
+    }
+
+    /// A function with a loop fetches this thread's heap once, first thing,
+    /// and hands it to its releases (`_mimic_release_h`), as all functions
+    /// did before the fetch moved to each use (`heap`): the fetches LLVM
+    /// lifts out of a loop changed the layout of hot loops it did not
+    /// speed up (an interpreter's dispatch loop crossing a 64-byte line,
+    /// +9% on x86; a reduction's tail loop crossing one, +10% on Apple
+    /// cores). A function without a loop (a recursion's way down, its base
+    /// case) keeps them where values are made or freed.
+    fn heap_once_in_loops(&self) -> R<()> {
+        use inkwell::values::{BasicMetadataValueEnum, CallSiteValue, InstructionOpcode};
+        if self.module.get_function("mim_heap").is_none() {
+            return Ok(());
+        }
+        let names = |c: &CallSiteValue| c.get_called_fn_value().map(|g| g.get_name().to_string_lossy().to_string());
+        for f in self.module.get_functions().filter(|f| f.count_basic_blocks() > 0) {
+            let mut heaps = Vec::new();
+            let mut releases = Vec::new();
+            for bb in f.get_basic_blocks() {
+                for i in bb.get_instructions() {
+                    if i.get_opcode() != InstructionOpcode::Call {
+                        continue;
+                    }
+                    let Ok(c) = CallSiteValue::try_from(i) else { continue };
+                    match names(&c).as_deref() {
+                        Some("mim_heap") => heaps.push(i),
+                        Some("_mimic_release") => releases.push((i, false)),
+                        Some("_mimic_release_rows") => releases.push((i, true)),
+                        _ => {}
+                    }
+                }
+            }
+            if heaps.is_empty() || !has_cycle(f) {
+                continue;
+            }
+            let entry = f.get_first_basic_block().ok_or("function without a body")?;
+            let b = self.ctx.create_builder();
+            match entry.get_first_instruction() {
+                Some(i) => b.position_before(&i),
+                None => b.position_at_end(entry),
+            }
+            let h = b.build_call(self.rt("mim_heap"), &[], "heap").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+            let hi = h.as_instruction().ok_or("internal compiler error: the heap is no instruction")?;
+            for i in heaps {
+                i.replace_all_uses_with(&hi);
+                i.erase_from_basic_block();
+            }
+            for (i, rows) in releases {
+                let v = i.get_operand(0).and_then(|o| o.value()).ok_or("internal compiler error: a release without its value")?;
+                let g = if rows { self.release_rows_fn(true) } else { self.release_fn(true) };
+                b.position_before(&i);
+                let args: [BasicMetadataValueEnum; 2] = [h.into(), v.into()];
+                b.build_call(g, &args, "").s()?;
+                i.erase_from_basic_block();
+            }
+        }
+        Ok(())
     }
 
     /// Every load of a value's kind or length (a header's fields 1 and 3)
@@ -12286,4 +12347,38 @@ mod tests {
         assert_ne!(super::ty_suffix(&[Ty::I64]), super::ty_suffix(&[Ty::F64]));
         assert_ne!(super::ty_suffix(&[Ty::Arr(El::I64, 0)]), super::ty_suffix(&[Ty::Arr(El::F64, 0)]));
     }
+}
+
+/// Whether a function's blocks form a loop (a block reaching itself).
+fn has_cycle(f: inkwell::values::FunctionValue) -> bool {
+    use inkwell::basic_block::BasicBlock;
+    fn succs<'c>(b: BasicBlock<'c>) -> Vec<BasicBlock<'c>> {
+        let Some(t) = b.get_terminator() else { return Vec::new() };
+        (0..t.get_num_operands()).filter_map(|k| t.get_operand(k).and_then(|o| o.block())).collect()
+    }
+    // depth first, iteratively: 1 on the path, 2 done
+    let blocks = f.get_basic_blocks();
+    let mut state: std::collections::HashMap<BasicBlock, u8> = std::collections::HashMap::new();
+    let Some(entry) = blocks.first().copied() else { return false };
+    let mut stack = vec![(entry, succs(entry), 0usize)];
+    state.insert(entry, 1);
+    while let Some((b, ss, k)) = stack.last_mut() {
+        if *k == ss.len() {
+            state.insert(*b, 2);
+            stack.pop();
+            continue;
+        }
+        let n = ss[*k];
+        *k += 1;
+        match state.get(&n) {
+            Some(1) => return true,
+            Some(_) => {}
+            None => {
+                state.insert(n, 1);
+                let ns = succs(n);
+                stack.push((n, ns, 0));
+            }
+        }
+    }
+    false
 }
