@@ -2986,7 +2986,8 @@ mim_val *mim_std_format(mim_val *v, mim_val *specv) {
         int neg = signbit(x) && !isnan(x);
         double ax = fabs(x);
         char d[400];
-        if (t == 'e' || t == 'E') snprintf(d, sizeof d, t == 'e' ? "%.*e" : "%.*E", (int)(f.prec < 0 ? 6 : f.prec), ax);
+        if (!isfinite(ax)) snprintf(d, sizeof d, "%s", isnan(ax) ? "nan" : "inf"); /* (any C library) */
+        else if (t == 'e' || t == 'E') snprintf(d, sizeof d, t == 'e' ? "%.*e" : "%.*E", (int)(f.prec < 0 ? 6 : f.prec), ax);
         else if (t == 'f' || t == '%' || f.prec >= 0) snprintf(d, sizeof d, "%.*f", (int)(f.prec < 0 ? 6 : f.prec), ax);
         else { /* as print shows it */
             sbuf tmp = {0};

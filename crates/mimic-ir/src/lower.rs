@@ -368,6 +368,14 @@ impl Lower<'_> {
         if self.ty(g)? != Ty::Bool {
             return None;
         }
+        // (a guarded arm building again a value of the union it matches,
+        // `Bin(a, v, b) if k < v => Bin(add(a, k), v, b)`: the old path
+        // reuses the matched node for it in place, the IR has no such reuse
+        // yet and makes a node a step)
+        if self.own_union_ty(vt) && matches!(arm.body.kind, ExprKind::Call { .. }) && self.ty(&arm.body) == Some(vt) {
+            let sp = arm.body.span;
+            return self.why_not(format!("line {}:{}: a guarded `match` arm building again the union it matches (the old path reuses the matched node; not covered yet)", sp.line, sp.col)).map(|_| None);
+        }
         let mut gr = Region::default();
         let mark = self.env.len();
         let gv = self.bind(&mut gr, v, vt, &arm.pat).and_then(|_| self.expr(&mut gr, g));

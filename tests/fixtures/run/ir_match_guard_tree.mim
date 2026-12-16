@@ -1,0 +1,58 @@
+module main
+
+// a search tree's insert as a guarded `match` rebuilding the path (left to
+// the old path, which reuses the matched node in place) and as an unguarded
+// one; a tree held before an insert is left as it was
+
+type T = Nil | Bin(T, i64, T)
+
+fn add(t: T, k: i64) -> T {
+    match t {
+        Nil => Bin(Nil, k, Nil),
+        Bin(a, v, b) if k < v => Bin(add(a, k), v, b),
+        Bin(a, v, b) if k > v => Bin(a, v, add(b, k)),
+        _ => t,
+    }
+}
+
+fn add2(t: T, k: i64) -> T {
+    match t {
+        Nil => Bin(Nil, k, Nil),
+        Bin(a, v, b) => if k < v { Bin(add2(a, k), v, b) } else if k > v { Bin(a, v, add2(b, k)) } else { Bin(a, v, b) },
+    }
+}
+
+fn keys(t: T) -> [i64] {
+    match t {
+        Nil => [],
+        Bin(a, v, b) => concat(push(keys(a), v), keys(b)),
+    }
+}
+
+fn depth(t: T) -> i64 {
+    match t {
+        Nil => 0,
+        Bin(a, _, b) => 1 + max(depth(a), depth(b)),
+    }
+}
+
+fn main() {
+    let mut t = Nil
+    let mut u = Nil
+    for k in [5, 3, 8, 1, 4, 7, 9, 3, 5] {
+        t = add(t, k)
+        u = add2(u, k)
+    }
+    print(keys(t))
+    print(keys(u))
+    let before = t
+    let after = add(t, 6)
+    print(keys(before))
+    print(keys(after))
+    let before2 = u
+    let after2 = add2(u, 2)
+    print(keys(before2))
+    print(keys(after2))
+    print(depth(after))
+    print(keys(add(Nil, 1)))
+}

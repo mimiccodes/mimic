@@ -1,0 +1,19 @@
+module main
+
+// NaN prints as `nan` whatever its sign bit (some C libraries print `-nan`),
+// in every way a float becomes text; -0.0 keeps its sign
+
+fn main() {
+    let z = 0.0
+    let n = z / z
+    let m = -(z / z)
+    let i = 1.0 / z
+    print(n)
+    print(m)
+    print([n, m, -0.0, i, -i])
+    print("{n} {m} {-0.0} {i} {-i}")
+    print(string(m) + " " + string(n))
+    print(join([n, m, i] ¨ (x => string(x)), ","))
+    print(format(m, ".2f") + " " + format(m, "e") + " " + format(i, ".1f") + " " + format(-i, ".1f"))
+    print(m == m)
+}
