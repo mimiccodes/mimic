@@ -1,0 +1,81 @@
+module main
+
+// a list in a loop's state along with other variables, only changed by
+// `xs[i] = v` and `push` and read in the loop: made held once when the
+// loop starts (a copy if it is shared), then changed in place with no
+// question of who else holds it, its writes checked against the loop's
+// count once
+
+fn add_count(b: [i64], c: [i64]) -> [i64] {
+    let mut a = 0 ⥊ [≢ b]
+    let mut s = 0
+    for i in 0 ‥ ≢ b {
+        a[i] = b[i] + c[i]
+        s += c[i]
+    }
+    push(a, s)
+}
+
+fn evens(xs: [i64]) -> [i64] {
+    let mut out = [0]
+    let mut n = 0
+    for x in xs {
+        if x % 2 == 0 { n += 1 }
+        out = push(out, x * 2)
+    }
+    push(out, n)
+}
+
+fn running(xs: [i64]) -> [i64] {
+    let mut p = xs
+    let mut big = 0
+    for i in 1 ‥ ≢ p {
+        p[i] = p[i] + p[i - 1]
+        if p[i] > 10 { big += 1 }
+    }
+    push(p, big)
+}
+
+fn upto(n: i64) -> [i64] {
+    let mut out = [1]
+    let mut k = 1
+    while ≢ out < n {
+        k *= 3
+        out = push(out, k)
+    }
+    out
+}
+
+fn grow_write(n: i64) -> [i64] {
+    let mut xs = [5]
+    let mut t = 0
+    for i in 0 ‥ n {
+        xs = push(xs, i)
+        xs[i] = xs[i] + xs[i + 1]
+        t += xs[i]
+    }
+    push(xs, t)
+}
+
+fn main() {
+    print(add_count([1 2 3], [10 20 30]))
+    print(add_count([1 2], [10 20 30]))
+    print(add_count([0], [0]))
+    print(evens([1 2 3 4]))
+    print(evens([7]))
+    print(running([1 2 3 4 5]))
+    print(running([4]))
+    print(upto(5))
+    print(upto(1))
+    print(grow_write(4))
+    print(grow_write(0))
+    // a list held elsewhere too: copied when the loop starts, not changed
+    let shared = [1 2 3 4 5 6]
+    let r = running(shared)
+    print(shared)
+    print(r)
+    let z = 0 ⥊ [3]
+    let y = add_count([1 1 1], [2 2 2])
+    print(z)
+    print(y)
+}

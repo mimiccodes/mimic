@@ -1,0 +1,21 @@
+// expect-panic: index 3 out of bounds for length 3
+module main
+
+// a write past the end of a list a loop holds along with another variable:
+// stops the program at the first index out of range, after the steps
+// before it
+
+fn fill(n: i64) -> [i64] {
+    let mut xs = 0 ⥊ [3]
+    let mut s = 0
+    for i in 0 ‥ n {
+        xs[i] = i + 1
+        s += i
+    }
+    push(xs, s)
+}
+
+fn main() {
+    print(fill(3))
+    print(fill(5))
+}
