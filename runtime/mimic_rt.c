@@ -915,8 +915,9 @@ static padded_count *live_of(heap_state *h) {
 
 static padded_count *live_slot(void) { return live_of(&t_heap); }
 
-/* This thread's heap, for compiled code: a function fetches it once and
- * then allocates and frees short vectors inline (codegen: alloc_vec_fn and
+/* This thread's heap, for compiled code: a function fetches it where it
+ * allocates or frees (the compiler merges the fetches and lifts them out of
+ * loops), and then allocates and frees short vectors inline (codegen: alloc_vec_fn and
  * release_fn mirror alloc and dealloc below for that case). A coroutine
  * never moves between threads, so the pointer stays right for the whole
  * call. The layout is shared with the compiler: keep them in step. */
