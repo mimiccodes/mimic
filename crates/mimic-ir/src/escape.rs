@@ -58,16 +58,42 @@ pub fn function(f: &mut Function, budget: u64, fx: &mut dyn Effects) {
     let mut used = 0u64;
     let mut stack = Vec::new();
     for (v, n) in cands {
+        let line = def_of(&f.body, v).map_or(0, |i| i.span.line);
         let bytes = HEADER + n * 8;
         if n == 0 || used + bytes > budget {
             continue;
         }
-        if stays(&f.body, v, fx) {
-            used += bytes;
-            stack.push((v, n));
+        match stays(&f.body, v, fx) {
+            Ok(()) => {
+                used += bytes;
+                stack.push((v, n));
+                if crate::why() {
+                    eprintln!("mimic: IR: the list of line {line} in `{}` lives on its stack (room for {n})", f.name);
+                }
+            }
+            Err(why) => {
+                if crate::why() {
+                    eprintln!("mimic: IR: the list of line {line} in `{}` stays on the heap: {why}", f.name);
+                }
+            }
         }
     }
     f.stack = stack;
+}
+
+/// The instruction defining `v` in `r` (its regions included).
+fn def_of(r: &Region, v: Val) -> Option<&crate::Inst> {
+    for i in &r.insts {
+        if i.dst == v {
+            return Some(i);
+        }
+        for g in i.op.regions() {
+            if let Some(d) = def_of(g, v) {
+                return Some(d);
+            }
+        }
+    }
+    None
 }
 
 /// The maps of numbers, in order, each with the elements its block would
@@ -139,33 +165,36 @@ fn plain(t: Ty) -> bool {
     matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit | Ty::Agg(_))
 }
 
-/// Whether every use of `v` in `r` (its regions included) only reads it.
-fn stays(r: &Region, v: Val, fx: &mut dyn Effects) -> bool {
+/// Whether every use of `v` in `r` (its regions included) only reads it;
+/// else what may keep it.
+fn stays(r: &Region, v: Val, fx: &mut dyn Effects) -> Result<(), &'static str> {
     if r.result == Some(v) {
-        return false;
+        return Err("it is given back (returned, chosen by an `if`, a loop's state)");
     }
     for i in &r.insts {
         if i.op.operands().contains(&v) {
-            let ok = match &i.op {
-                Op::Len(_) | Op::Drop(_) | Op::Join(_) => true,
-                Op::Index(b, ..) => *b == v,
-                Op::Concat { list, .. } => *list != v,
-                Op::Map(t) | Op::Reduce(_, t, _) => tree_pure(t, v, fx),
-                Op::Embed { expr, ctx, .. } => plain(i.ty) && fx.pure_expr(*ctx, unsafe { &**expr }),
-                Op::Call { callee, .. } => plain(i.ty) && fx.pure_fn(*callee),
-                _ => false,
+            let why = match &i.op {
+                Op::Len(_) | Op::Drop(_) | Op::Join(_) => None,
+                Op::Index(b, ..) => (*b != v).then_some("it is used as an index"),
+                Op::Concat { list, .. } => (*list == v).then_some("it is grown by `concat`"),
+                Op::Map(t) | Op::Reduce(_, t, _) => (!tree_pure(t, v, fx)).then_some("a map over it has effects"),
+                Op::Embed { expr, ctx, .. } => (!(plain(i.ty) && fx.pure_expr(*ctx, unsafe { &**expr }))).then_some("it is lent to an expression the old path compiles that may keep it"),
+                Op::Call { callee, .. } => (!(plain(i.ty) && fx.pure_fn(*callee))).then_some(if plain(i.ty) { "it is lent to a call with effects" } else { "it is lent to a call giving a list or a record" }),
+                Op::Push { .. } => Some("it is grown by `push`"),
+                Op::Put { .. } => Some("it is changed by `put`"),
+                Op::Loop { .. } => Some("it starts a loop's state"),
+                Op::Record { .. } | Op::With { .. } | Op::Pack { .. } | Op::Make(_) => Some("it is stored"),
+                _ => Some("it is used where it may be kept"),
             };
-            if !ok {
-                return false;
+            if let Some(why) = why {
+                return Err(why);
             }
         }
         for g in i.op.regions() {
-            if !stays(g, v, fx) {
-                return false;
-            }
+            stays(g, v, fx)?;
         }
     }
-    true
+    Ok(())
 }
 
 /// A map's elements computed by the old path from syntax that reads `v`
