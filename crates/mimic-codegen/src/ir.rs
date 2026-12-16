@@ -1303,8 +1303,34 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.reg_lists.insert(i.dst.0, t);
                     V::P(t.0, true)
                 }
+                // numbers alone (a list written out, a chain of pushes): its
+                // header and its numbers written here, in its stack block
+                // when it stays in the function (escape.rs), else in a new
+                // list
+                Op::Join(ps) if !ps.is_empty() && ps.iter().all(|p| matches!(p, mimic_ir::Piece::Num(_))) => {
+                    let i64t = self.ctx.i64_type();
+                    let n = i64t.const_int(ps.len() as u64, false);
+                    let out = match f.stack.iter().find(|s| s.0 == i.dst) {
+                        Some(&(_, cap)) if ps.len() as u64 <= cap => {
+                            let buf = self.stack_block(cap)?;
+                            self.stack_header(&self.b, buf, 0, n)?;
+                            V::P(buf, true)
+                        }
+                        _ => self.alloc_vec(0, n)?,
+                    };
+                    let data = self.data_of(out)?.into_pointer_value();
+                    for (k, p) in ps.iter().enumerate() {
+                        let mimic_ir::Piece::Num(x) = *p else { unreachable!() };
+                        let x = self.to_i64(get(vals, x)?)?;
+                        let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[i64t.const_int(k as u64, false)], "").s()? };
+                        let st = self.b.build_store(at, x).s()?;
+                        self.tbaa(st, "elem")?;
+                    }
+                    out
+                }
                 // concats of lists, takes, drops and numbers: one list,
-                // made by the runtime from a table of the pieces
+                // made by the runtime from a table of the pieces (in its
+                // stack block when it stays in the function and fits)
                 Op::Join(ps) => {
                     let i64t = self.ctx.i64_type();
                     let piece = self.ctx.struct_type(&[self.ptr.into(), i64t.into(), i64t.into()], false);
@@ -1336,9 +1362,19 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.b.build_store(at(self, 1)?, n).s()?;
                         self.b.build_store(at(self, 2)?, i64t.const_int(kind, false)).s()?;
                     }
-                    let f = self.module.get_function("mim_join_i64").unwrap_or_else(|| self.module.add_function("mim_join_i64", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
-                    let r = self.b.build_call(f, &[table.into(), i64t.const_int(ps.len() as u64, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
-                    V::P(r, true)
+                    let np = i64t.const_int(ps.len() as u64, false);
+                    let r = match f.stack.iter().find(|s| s.0 == i.dst) {
+                        Some(&(_, cap)) => {
+                            let buf = self.stack_block(cap)?;
+                            let jf = self.module.get_function("mim_join_i64_into").unwrap_or_else(|| self.module.add_function("mim_join_i64_into", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+                            self.b.build_call(jf, &[table.into(), np.into(), buf.into(), i64t.const_int(cap, false).into()], "").s()?
+                        }
+                        None => {
+                            let jf = self.module.get_function("mim_join_i64").unwrap_or_else(|| self.module.add_function("mim_join_i64", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+                            self.b.build_call(jf, &[table.into(), np.into()], "").s()?
+                        }
+                    };
+                    V::P(r.try_as_basic_value().basic().unwrap().into_pointer_value(), true)
                 }
                 Op::Concat { list, value, moved } => {
                     let v = get(vals, *value)?;

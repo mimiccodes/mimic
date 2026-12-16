@@ -1,0 +1,74 @@
+module main
+
+// lists of numbers written out with numbers computed, and lists grown by a
+// short chain of pushes and concats, that stay in their function: made
+// whole at once, on its stack (escape analysis), the same results as on
+// the heap; made again and again, each call sees its own numbers
+
+fn total(xs: [i64]) -> i64 { +/ xs }
+
+// a `let mut` list grown by pushes, then only read
+fn pick(k: i64) -> i64 {
+    let mut xs = [k]
+    xs = push(xs, k * 2)
+    xs = push(xs, k % 7)
+    xs = push(xs, k % 3)
+    (xs ▷ +/) + xs[k % 4] + ≢ xs
+}
+
+// one started from numbers written alone, grown by pushes and a concat
+fn grown(k: i64) -> i64 {
+    let mut xs = [0 1]
+    xs = push(xs, k)
+    xs = concat(xs, [k + 1 k + 2 k + 3])
+    xs = push(xs, k * k)
+    (xs ▷ ⌈/) + xs[6] + total(xs) + ≢ xs
+}
+
+// a concat of short lists, read by a reduction and an index
+fn joined(k: i64) -> i64 {
+    let a = [k k + 1]
+    let b = concat(a, [k % 5 k % 9 k % 2])
+    (b ▷ ⌈/) + b[k % 5]
+}
+
+// more numbers than registers hold, computed, read by a map
+fn weights(k: i64) -> i64 {
+    let w = [k 1 2 k 3 4 k 5 6 k 7 8 k 9 10 k 11 12 k 13 14 k]
+    (w ▷ +/) + w[k % 22] + ≢ w + (w ¨ (x => x * 2) ▷ +/)
+}
+
+// a list concatenated with one of a length known only when running: on
+// the stack while short, on the heap when longer
+fn tail(k: i64, n: i64) -> i64 {
+    let xs = concat([k k + 1], ⍳ n)
+    (xs ▷ +/) + ≢ xs
+}
+
+// in a loop: the same block each step, each step its own numbers
+fn steps(n: i64) -> i64 {
+    0 ▷ evolve(n, acc => {
+        let mut p = [acc % 17]
+        p = push(p, acc % 5)
+        p = push(p, 3)
+        (p ▷ +/) + p[acc % 3] + acc % 1000
+    })
+}
+
+// a list grown in one branch only
+fn branchy(k: i64) -> i64 {
+    let xs = [k k * 3]
+    let ys = if k % 2 == 0 { push(xs, 7) } else { push(push(xs, 8), 9) }
+    (ys ▷ +/) * 10 + ≢ ys
+}
+
+fn main() {
+    print(⍳ 1000 ¨ pick ▷ +/)
+    print(⍳ 1000 ¨ grown ▷ +/)
+    print(⍳ 1000 ¨ joined ▷ +/)
+    print(⍳ 1000 ¨ weights ▷ +/)
+    print("{tail(5, 0)} {tail(5, 10)} {tail(5, 300)} {tail(-4, 254)} {tail(-4, 255)}")
+    print(steps(1000))
+    print(⍳ 10 ¨ branchy)
+    print(total([3 4 5]) + total([pick(3) grown(4)]))
+}

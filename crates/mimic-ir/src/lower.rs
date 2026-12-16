@@ -233,6 +233,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     crate::sink::function(&mut f);
     crate::reuse::function(&mut f, &mut |g| l.hints.pure_fn(g));
     crate::fold::function(&mut f);
+    crate::join::function(&mut f);
     crate::own::function(&mut f);
     escape(&mut f, fid, spec.clone(), l.hints);
     if tail_loops && !crate::tail_loops_ok(&f, &mut |tid| l.hints.reg_record(tid)) {
@@ -1362,7 +1363,12 @@ impl Lower<'_> {
                     if let Some(lt @ Ty::List(mimic_check::types::Ty::Arr(el, 0))) = lt
                         && matches!(vt, Ty::Agg(a) if crate::short_list(a).is_some_and(|(e, _)| e == el && e != mimic_check::types::El::Bool))
                     {
-                        let v = self.embed_as(r, value, lt)?;
+                        // (of i64: its numbers made a list whole, which the
+                        // pushes after it may join: crate::join)
+                        let v = match self.short_join(r, value, lt) {
+                            Some(v) => v,
+                            None => self.embed_as(r, value, lt)?,
+                        };
                         self.env.push((name.clone(), v, lt));
                         continue;
                     }
@@ -2391,6 +2397,32 @@ impl Lower<'_> {
         worth.then_some(out)
     }
 
+    /// The numbers of `e`, a short list of i64 kept in registers, as the
+    /// pieces of a join (each read out of it).
+    fn short_pieces(&mut self, r: &mut Region, e: &Expr) -> Option<Vec<crate::Piece>> {
+        let Ty::Agg(t) = self.ty(e)? else { return None };
+        let (mimic_check::types::El::I64, n) = crate::short_list(t)? else { return None };
+        let v = self.expr(r, e)?;
+        Some((0..n).map(|k| crate::Piece::Num(self.emit(r, Ty::I64, Op::Get(v, k), e.span))).collect())
+    }
+
+    /// `e`, a short list of i64 kept in registers, made a list of type
+    /// `lt` (`let mut xs = [k]`, grown later) whole: a join of its numbers.
+    fn short_join(&mut self, r: &mut Region, e: &Expr, lt: Ty) -> Option<Val> {
+        if lt != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) {
+            return None;
+        }
+        let (mark, env_mark) = (r.insts.len(), self.env.len());
+        match self.short_pieces(r, e) {
+            Some(ps) => Some(self.emit(r, lt, Op::Join(ps), e.span)),
+            None => {
+                r.insts.truncate(mark);
+                self.env.truncate(env_mark);
+                None
+            }
+        }
+    }
+
     /// The element kind of `e`, a short list of i64 or f64 kept in registers.
     fn short_numbers(&self, e: &Expr) -> Option<mimic_check::types::El> {
         let Ty::Agg(t) = self.ty(e)? else { return None };
@@ -2997,6 +3029,17 @@ impl Lower<'_> {
                 let i = self.expr(r, index)?;
                 Some(self.emit(r, ty, Op::Index(b, i, el, false), e.span))
             }
+            // push onto a short list of i64 kept in registers (`push([a, b],
+            // c)`): one list made whole of its numbers and the new one
+            ExprKind::Call { .. }
+                if ty == Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0))
+                    && self.prelude_change(e).is_some_and(|(op, args)| op == "push" && args.len() == 2 && self.short_numbers(&args[0]) == Some(mimic_check::types::El::I64) && self.ty(&args[1]) == Some(Ty::I64)) =>
+            {
+                let (_, args) = self.prelude_change(e)?;
+                let mut ps = self.short_pieces(r, &args[0])?;
+                ps.push(crate::Piece::Num(self.expr(r, &args[1])?));
+                Some(self.emit(r, ty, Op::Join(ps), e.span))
+            }
             // put/push/concat of a list of i64: in place where the IR owns the list
             // at its last use (own), else on a copy
             ExprKind::Call { .. } if self.list_change(e).is_some() && self.join_pieces(e).is_none() => {
@@ -3181,6 +3224,26 @@ impl Lower<'_> {
                     vals.push(self.expr(r, x)?);
                 }
                 Some(self.emit(r, ty, Op::Make(vals), e.span))
+            }
+            // a list of numbers written out with some computed (`[k, k + 1]`
+            // where its length is not kept in its type: a `let mut` grown
+            // later, more than 16 of them): made whole at once (Op::Join),
+            // each number computed here, where the old path boxed each one
+            // for the runtime. One of numbers written alone stays with the
+            // old path, made once for the whole program.
+            ExprKind::Array(xs)
+                if ty == Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0))
+                    && !xs.is_empty()
+                    && !xs.iter().all(|x| matches!(x.kind, ExprKind::Int(_))) =>
+            {
+                if xs.iter().any(|x| self.ty(x) != Some(Ty::I64)) {
+                    return None;
+                }
+                let mut ps = Vec::new();
+                for x in xs {
+                    ps.push(crate::Piece::Num(self.expr(r, x)?));
+                }
+                Some(self.emit(r, ty, Op::Join(ps), e.span))
             }
             ExprKind::Record { fields, .. } if matches!(ty, Ty::Agg(_)) => {
                 let Ty::Agg(t @ mimic_check::types::Ty::Obj(id)) = ty else { return None };
