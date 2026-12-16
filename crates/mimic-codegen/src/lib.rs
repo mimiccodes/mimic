@@ -1526,6 +1526,61 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// The LLVM type of one element of a list kept in registers.
+    /// `+/ ×/ ⌈/ ⌊/` of a list in registers (at least one element), as the
+    /// runtime's `mim_reduce_*` gives it: left to right from the first
+    /// element, integers wrapping, `⌈`/`⌊` keeping the earlier on a tie;
+    /// truth values as 0 and 1. `None` for a result of another type.
+    fn fold_regs(&self, prim: Prim, a: inkwell::values::ArrayValue<'ctx>, el: El, ty: Ty) -> R<Option<V<'ctx>>> {
+        let n = a.get_type().len();
+        let i64t = self.ctx.i64_type();
+        match (el, ty) {
+            (El::I64 | El::Bool, Ty::I64) => {
+                let get = |k: u32| -> R<IntValue<'ctx>> {
+                    let x = self.b.build_extract_value(a, k, "").s()?.into_int_value();
+                    Ok(if el == El::Bool { self.b.build_int_z_extend(x, i64t, "").s()? } else { x })
+                };
+                let mut acc = get(0)?;
+                for k in 1..n {
+                    let x = get(k)?;
+                    acc = match prim {
+                        Prim::Sum => self.b.build_int_add(acc, x, "").s()?,
+                        Prim::Product => self.b.build_int_mul(acc, x, "").s()?,
+                        Prim::Maximum => {
+                            let gt = self.b.build_int_compare(IntPredicate::SGT, x, acc, "").s()?;
+                            self.b.build_select(gt, x, acc, "").s()?.into_int_value()
+                        }
+                        _ => {
+                            let lt = self.b.build_int_compare(IntPredicate::SLT, x, acc, "").s()?;
+                            self.b.build_select(lt, x, acc, "").s()?.into_int_value()
+                        }
+                    };
+                }
+                Ok(Some(V::I(acc)))
+            }
+            (El::F64, Ty::F64) => {
+                let get = |k: u32| -> R<FloatValue<'ctx>> { Ok(self.b.build_extract_value(a, k, "").s()?.into_float_value()) };
+                let mut acc = get(0)?;
+                for k in 1..n {
+                    let x = get(k)?;
+                    acc = match prim {
+                        Prim::Sum => self.b.build_float_add(acc, x, "").s()?,
+                        Prim::Product => self.b.build_float_mul(acc, x, "").s()?,
+                        Prim::Maximum => {
+                            let gt = self.b.build_float_compare(FloatPredicate::OGT, x, acc, "").s()?;
+                            self.b.build_select(gt, x, acc, "").s()?.into_float_value()
+                        }
+                        _ => {
+                            let lt = self.b.build_float_compare(FloatPredicate::OLT, x, acc, "").s()?;
+                            self.b.build_select(lt, x, acc, "").s()?.into_float_value()
+                        }
+                    };
+                }
+                Ok(Some(V::F(acc)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn el_ty(&self, el: El) -> BasicTypeEnum<'ctx> {
         match el {
             El::F64 => self.ctx.f64_type().into(),
@@ -10208,6 +10263,17 @@ impl<'ctx> Cg<'ctx, '_> {
                     return Ok(r);
                 }
                 let a = self.expr(&args[0])?;
+                // +/ ×/ ⌈/ ⌊/ of a short list kept in registers: folded there,
+                // in the runtime's order (left to right, wrapping), not put
+                // on the heap for the runtime's reduction
+                if args.len() == 1
+                    && matches!(prim, Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum)
+                    && let V::A(arr, el) = a
+                    && !arr.get_type().is_empty()
+                    && let Some(r) = self.fold_regs(*prim, arr, el, ty)?
+                {
+                    return Ok(r);
+                }
                 let a = self.boxed(a)?;
                 // +/ ×/ ⌈/ ⌊/ of a list of integers or truth values to an
                 // integer: in a register, not boxed (`all(mask)` of a few)
