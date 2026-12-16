@@ -578,6 +578,20 @@ impl<'ctx> Cg<'ctx, '_> {
                     let ok = self.call_rt("mim_unwrap_ok", &[o.into()])?.ok_or("internal compiler error: mim_unwrap_ok gave nothing")?.into_int_value();
                     V::B(self.b.build_int_compare(inkwell::IntPredicate::NE, ok, self.ctx.i64_type().const_zero(), "").s()?)
                 }
+                // a `match` arm's text: its length, then its bytes (inline,
+                // as `==` on texts)
+                Op::TextIs(v, t) => {
+                    let p = self.basic(get(vals, *v)?).into_pointer_value();
+                    if t.is_empty() {
+                        // (the empty text: its length alone)
+                        let i64t = self.ctx.i64_type();
+                        let len = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "").s()?.into_int_value();
+                        V::B(self.b.build_int_compare(inkwell::IntPredicate::EQ, len, i64t.const_zero(), "").s()?)
+                    } else {
+                        let lit = self.lit_text(t);
+                        V::B(self.text_eq_inline(p, lit)?)
+                    }
+                }
                 // which variant a union's value is (read inline)
                 Op::Tag(v) => {
                     let b = get(vals, *v)?;
@@ -589,6 +603,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.as_ty(x, ty, "the value of `let … else`")?
                 }
                 Op::Unit => self.null(),
+                // (no list or record yet: a null reference, owned)
+                Op::Null => self.null(),
                 Op::Param(n) => {
                     let name = &f.params[*n as usize].0;
                     let l = self.scopes[0].iter().find(|l| l.name == *name).ok_or("internal compiler error: IR parameter without a slot")?;
@@ -2535,13 +2551,13 @@ impl<'ctx> Cg<'ctx, '_> {
             x => x,
         };
         vals[var.0 as usize] = Some(lent);
-        // a loop that can `break` (its state's last part set where it
-        // does, asked first by `done`): the step leaves the loop there and
-        // then, and `done` asks only the condition (as the old path made
-        // it: LLVM keeps the exit a branch of its own)
-        let brk = match (n, done, parts.len()) {
-            (None, Some(d), k) if k > 1 => breaks_as(d, var, k as u32 - 1),
-            _ => None,
+        // a loop that can `break` or `return` (a part of its state set
+        // where it does, asked first by `done`): the step leaves the loop
+        // there and then, and `done` asks only the condition (as the old
+        // path made it: LLVM keeps the exit a branch of its own)
+        let (brk, brk_at) = match (n, done, parts.len()) {
+            (None, Some(d), k) if k > 1 => breaks_as(d, var, k as u32).map_or((None, 0), |(r, j)| (Some(r), j)),
+            _ => (None, 0),
         };
         let stop = match (n, done) {
             (Some(n), _) => {
@@ -2589,7 +2605,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         if brk.is_some() {
             let b = self.basic(next).into_struct_value();
-            let broke = self.b.build_extract_value(b, parts.len() as u32 - 1, "broke").s()?.into_int_value();
+            let broke = self.b.build_extract_value(b, brk_at, "broke").s()?.into_int_value();
             self.b.build_conditional_branch(broke, out, head).s()?;
         } else {
             self.b.build_unconditional_branch(head).s()?;
@@ -3901,9 +3917,10 @@ fn grows_part(r: &Region, v: Option<mimic_ir::Val>, var: mimic_ir::Val, k: u32) 
     }
 }
 
-/// A loop's `done` asking first whether the state's part `k` is true (it
-/// broke: `if s.k { true } else { … }`): the region asked otherwise.
-fn breaks_as(d: &Region, var: mimic_ir::Val, k: u32) -> Option<&Region> {
+/// A loop's `done` asking first whether a part of the state (of `n`) is
+/// true (it broke or returned: `if s.k { true } else { … }`): the region
+/// asked otherwise, and `k`.
+fn breaks_as(d: &Region, var: mimic_ir::Val, n: u32) -> Option<(&Region, u32)> {
     let last = d.insts.last()?;
     if d.result != Some(last.dst) {
         return None;
@@ -3913,7 +3930,7 @@ fn breaks_as(d: &Region, var: mimic_ir::Val, k: u32) -> Option<&Region> {
         return None;
     }
     match d.insts.iter().find(|i| i.dst == *cond).map(|i| &i.op) {
-        Some(Op::Get(w, j)) if *w == var && *j == k => Some(els),
+        Some(Op::Get(w, j)) if *w == var && *j < n => Some((els, *j)),
         _ => None,
     }
 }

@@ -1,0 +1,27 @@
+[0 1 2 3]
+[-1]
+[0]
+[-1]
+[2 3 4]
+[[1] [2 3 4] [5 6]]
+[]
+[4 4]
+[0]
+[7]
+[1 0]
+[-1 -1]
+cc
+none
+none
+zero after 102
+sum 102
+zero after 0
+Hit { at: 1, label: "found 5", seen: [0 4 5] }
+[0 4 5]
+Hit { at: -1, label: "missing", seen: [0 4 5 6] }
+missing
+[0 1 2]
+[9]
+[0 1 2]
+[3 10 5]
+[3]

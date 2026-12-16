@@ -308,7 +308,7 @@ fn rename(op: &mut Op, m: &HashMap<Val, Val>) {
         }
     }
     match op {
-        Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Param(_) | Op::Take(_) => {}
+        Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Null | Op::Param(_) | Op::Take(_) => {}
         Op::Bin(_, a, b) | Op::Index(a, b, _, _) | Op::Set(a, _, b) | Op::GetAt(a, b) => {
             g(a);
             g(b);
@@ -318,7 +318,7 @@ fn rename(op: &mut Op, m: &HashMap<Val, Val>) {
             g(b);
             g(c);
         }
-        Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::Payload(a) | Op::Check(a, _) => g(a),
+        Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::TextIs(a, _) | Op::Payload(a) | Op::Check(a, _) => g(a),
         Op::Record { fields, .. } => fields.iter_mut().for_each(g),
         Op::With { base, fields, changes, .. } => {
             g(base);
