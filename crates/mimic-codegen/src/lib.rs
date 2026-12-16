@@ -1929,8 +1929,10 @@ impl<'ctx> Cg<'ctx, '_> {
     /// lifts out of a loop changed the layout of hot loops it did not
     /// speed up (an interpreter's dispatch loop crossing a 64-byte line,
     /// +9% on x86; a reduction's tail loop crossing one, +10% on Apple
-    /// cores). A function without a loop (a recursion's way down, its base
-    /// case) keeps them where values are made or freed.
+    /// cores). So does one that calls itself last (a loop after LLVM's
+    /// tail calls: `sudoku`'s search). A function without a loop (a
+    /// recursion's way down, its base case) keeps them where values are
+    /// made or freed.
     fn heap_once_in_loops(&self) -> R<()> {
         use inkwell::values::{BasicMetadataValueEnum, CallSiteValue, InstructionOpcode};
         if self.module.get_function("mim_heap").is_none() {
@@ -1954,7 +1956,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                 }
             }
-            if heaps.is_empty() || !has_cycle(f) {
+            // (a function calling itself last is a loop once LLVM is done)
+            if heaps.is_empty() || !(has_cycle(f) || self.tail_fns.contains(f.get_name().to_string_lossy().as_ref())) {
                 continue;
             }
             let entry = f.get_first_basic_block().ok_or("function without a body")?;
