@@ -1677,10 +1677,17 @@ impl<'ctx> Cg<'ctx, '_> {
         self.fused_at.set(Some(e.span));
         self.note(e.span, "fused", "the whole chain of array operations is one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
         let el = num_el(self.ty_of(e)).ok_or("internal compiler error: fused_map on a non-numeric array")?;
+        // (a stack block for this map's list: taken here, so nothing the
+        // tree's own computation makes can land in it)
+        let stack = self.stack_out.take();
         let mut plan = Plan::default();
-        let root = self.build(e, &mut plan)?;
+        let root = self.build(e, &mut plan);
+        self.stack_out = stack;
+        let root = root?;
         let fixed = super::fixed(self.ty_of(e)).map(|(_, len)| len);
-        self.map_root(root, plan, el, fixed, None)
+        let r = self.map_root(root, plan, el, fixed, None);
+        self.stack_out = None;
+        r
     }
 
     /// The list of the elements `root` computes (of a length the program
@@ -1778,7 +1785,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// The header of a list of `n` elements of kind `dt` written at `buf`,
     /// its count immortal.
-    fn stack_header(&self, b: &inkwell::builder::Builder<'ctx>, buf: PointerValue<'ctx>, dt: i32, n: IntValue<'ctx>) -> R<()> {
+    pub(crate) fn stack_header(&self, b: &inkwell::builder::Builder<'ctx>, buf: PointerValue<'ctx>, dt: i32, n: IntValue<'ctx>) -> R<()> {
         let (i64t, i32t, vt) = (self.ctx.i64_type(), self.ctx.i32_type(), self.val_ty());
         b.build_store(b.build_struct_gep(vt, buf, 0, "").s()?, i64t.const_int(1 << 62, false)).s()?; // MIM_IMMORTAL
         b.build_store(b.build_struct_gep(vt, buf, 1, "").s()?, i32t.const_int(dt as u64, false)).s()?;
