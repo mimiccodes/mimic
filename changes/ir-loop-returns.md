@@ -1,0 +1,3 @@
+Changed
+- Loops: `return` of a list, a text, a record or a short list from inside a `for` or `while` goes through the Mimic IR (it sent the whole function to the old code generator), and a loop that can `return` now leaves at the step that does, as one that can `break` (a search returning a number from a `for`: 186 M → 168 M instructions).
+- A `match` on text (`"go" | "run" => …`) goes through the Mimic IR, as a value and as a statement that changes variables, `break`s or `return`s; each arm's text is compared by its length and then its bytes inline, with no call (`expr` 3.60 G → 3.03 G instructions; a loop matching words 596 M → 106 M).

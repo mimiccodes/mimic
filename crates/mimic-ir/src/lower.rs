@@ -404,6 +404,12 @@ impl Lower<'_> {
         Some(match pat {
             Pattern::Wild(_) | Pattern::Bind(..) => None,
             Pattern::As(inner, ..) => self.test(r, v, vt, inner)?,
+            // a text: its length, then its bytes
+            Pattern::Lit(Expr { kind: ExprKind::Str(t), .. }) if is_text(vt) => Some(self.emit(r, Ty::Bool, Op::TextIs(v, t.clone()), span)),
+            Pattern::Route(_, sp) => {
+                self.why_not(format!("line {}:{}: a text pattern with captures (`{{name}}`) in a `match` (not covered yet)", sp.line, sp.col));
+                return None;
+            }
             Pattern::Lit(x) => {
                 let k = self.literal(r, x, vt)?;
                 Some(self.emit(r, Ty::Bool, Op::Bin(BinOp::Eq, v, k), span))
@@ -3102,7 +3108,7 @@ impl Lower<'_> {
             ExprKind::Call { callee, args } if let Some(var) = self.variant_named(callee, ty) => self.make_variant(r, e, var, args, ty),
             ExprKind::Call { .. } => self.call(r, e, ty),
             // (on a number, a truth value or a value in registers: below)
-            ExprKind::Match { scrut, arms } if !matches!(self.ty(scrut), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_))) && !self.ty(scrut).is_some_and(|t| self.own_union_ty(t)) => self.match_ok(r, e, scrut, arms, ty),
+            ExprKind::Match { scrut, arms } if !matches!(self.ty(scrut), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_))) && !self.ty(scrut).is_some_and(|t| self.own_union_ty(t) || is_text(t)) => self.match_ok(r, e, scrut, arms, ty),
             // `if has(m, k) { m[k] } else { d }` on a map: kept whole for the
             // old path, which looks the key up once
             ExprKind::If { cond, then, els: Some(els) } if has_then_index(cond, then, els).is_some_and(|m| matches!(self.spec.exprs.get(&id(m)), Some(mimic_check::types::Ty::Map(_)))) => self.embed(r, e),
@@ -3196,13 +3202,13 @@ impl Lower<'_> {
                 let step = self.step_region(step, var, ty)?;
                 Some(self.emit(r, ty, Op::Loop { init, var, count, index: None, done, step, moved: false, extra: Vec::new() }, e.span))
             }
-            // match on a number, a truth value or a value kept in registers:
-            // each arm's test, then the arm (its names bound) or the next;
-            // the last arm must always match (a guard is tested with the
-            // arm's names bound, where its pattern matched)
+            // match on a number, a truth value, a value kept in registers, a
+            // union or a text: each arm's test, then the arm (its names
+            // bound) or the next; the last arm must always match (a guard is
+            // tested with the arm's names bound, where its pattern matched)
             ExprKind::Match { scrut, arms } if !arms.is_empty() => {
                 let st = self.ty(scrut)?;
-                if !(matches!(st, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_)) || self.own_union_ty(st)) {
+                if !(matches!(st, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_)) || self.own_union_ty(st) || is_text(st)) {
                     return None;
                 }
                 let v = self.expr(r, scrut)?;
@@ -3352,6 +3358,11 @@ fn elementwise_list(t: Ty) -> bool {
 enum Item<'e> {
     Stmts(&'e [Stmt], Option<&'e Expr>, mimic_syntax::Span),
     Expr(&'e Expr),
+}
+
+/// Whether an IR type is text.
+fn is_text(t: Ty) -> bool {
+    matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, 0)))
 }
 
 /// A loop's state: the variables it carries, their types, and whether a
@@ -3896,11 +3907,11 @@ impl Lower<'_> {
     }
 
     /// The type of a `match`'s value when the IR tests its arms itself
-    /// (as `arms`: a number, a truth value, a value in registers or a
-    /// union, guards included).
+    /// (as `arms`: a number, a truth value, a value in registers, a union
+    /// or a text, guards included).
     fn match_on(&mut self, scrut: &Expr, arms: &[Arm], span: mimic_syntax::Span) -> Option<Ty> {
         let vt = self.ty(scrut)?;
-        if arms.is_empty() || !(matches!(vt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_)) || self.own_union_ty(vt)) {
+        if arms.is_empty() || !(matches!(vt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_)) || self.own_union_ty(vt) || is_text(vt)) {
             return self.why_not(format!("line {}:{}: a `match` changing variables or leaving a loop, on a value of another kind (not covered yet)", span.line, span.col)).map(|_| vt);
         }
         Some(vt)
@@ -3995,6 +4006,24 @@ impl Lower<'_> {
         Some(self.pack(g, vals, ty, span))
     }
 
+    /// `e` as a value of type `want`: itself when of that type; a short list
+    /// kept in registers (`[x y]`) made a list on the heap where `want` is
+    /// a list of its numbers, as the old path makes it.
+    fn value_as(&mut self, r: &mut Region, e: &Expr, want: Ty) -> Option<Val> {
+        // (`[]`, its element type left open: the empty list of `want`)
+        if matches!(&e.kind, ExprKind::Array(xs) if xs.is_empty()) && matches!(want, Ty::List(_)) && self.ty(e).is_none() {
+            return self.embed_as(r, e, want);
+        }
+        let t = self.ty(e)?;
+        if t == want {
+            return self.expr(r, e);
+        }
+        if matches!((t, want), (Ty::Agg(a), Ty::List(mimic_check::types::Ty::Arr(el, 0))) if crate::short_list(a).is_some_and(|(k, _)| k == el && k != mimic_check::types::El::Bool)) {
+            return self.embed_as(r, e, want);
+        }
+        None
+    }
+
     /// After a loop in the function's own body that can `return`: what it
     /// returned when it did (`returned`), else the rest of the body.
     #[allow(clippy::too_many_arguments)]
@@ -4004,11 +4033,24 @@ impl Lower<'_> {
         }
         let then = Region { result: Some(value), ..Default::default() };
         let mut els = Region::default();
-        self.top = true;
-        let ev = self.stmts_in(&mut els, rest, tail, span, floor, false);
-        self.top = false;
-        let mut ev = ev?;
         let ty = self.ret;
+        // (a last value of another type the function's can take, `[x]`
+        // where it returns a list: the rest, then that value as one)
+        let ev = match tail {
+            Some(t) if ty != Ty::Unit && self.ty(t).is_none_or(|tt| tt != ty) && matches!(t.kind, ExprKind::Array(_)) => {
+                let mark = self.env.len();
+                let v = self.stmts_in(&mut els, rest, None, span, floor, true).and_then(|_| self.value_as(&mut els, t, ty));
+                self.env.truncate(mark);
+                v
+            }
+            _ => {
+                self.top = true;
+                let ev = self.stmts_in(&mut els, rest, tail, span, floor, false);
+                self.top = false;
+                ev
+            }
+        };
+        let mut ev = ev?;
         if self.types[ev.0 as usize] != ty {
             if ty != Ty::Unit {
                 return None;
@@ -4058,10 +4100,11 @@ impl Lower<'_> {
             }
         }
         // (a `return` inside: the function's result a number, a truth
-        // value or nothing)
+        // value, nothing, a short list in registers, or a list or record on
+        // the heap, which the state holds as null until the `return` sets it)
         let ret = block_returns(body).then_some(self.ret);
         if let Some(t) = ret
-            && !matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit)
+            && !(matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit | Ty::List(_) | Ty::Rec(_)) || matches!(t, Ty::Agg(c) if crate::short_list(c).is_some()))
         {
             return self.why_not(format!("line {}:{}: a `return` of a `{}` inside a loop (not covered yet)", span.line, span.col, t.name())).map(|_| None);
         }
@@ -4130,7 +4173,12 @@ impl Lower<'_> {
             Some(t) => {
                 let k = (st.names.len() + st.broke as usize) as u32;
                 let returned = self.emit(r, Ty::Bool, Op::Get(v, k), span);
-                let value = if t == Ty::Unit { self.emit(r, Ty::Unit, Op::Unit, span) } else { self.emit(r, t, Op::Get(v, k + 1), span) };
+                // (a list or record: taken, owned; null unless it returned)
+                let value = match t {
+                    Ty::Unit => self.emit(r, Ty::Unit, Op::Unit, span),
+                    Ty::List(_) | Ty::Rec(_) => self.emit(r, t, Op::Part(v, k + 1), span),
+                    _ => self.emit(r, t, Op::Get(v, k + 1), span),
+                };
                 Some((returned, value))
             }
             None => None,
@@ -4139,13 +4187,24 @@ impl Lower<'_> {
         Some(out)
     }
 
-    /// A number, a truth value or nothing, as a loop's state starts what
-    /// it has not set yet.
+    /// A number, a truth value, nothing, a short list of zeros, or no list
+    /// or record yet (null), as a loop's state starts what it has not set
+    /// yet.
     fn zero(&mut self, r: &mut Region, t: Ty, span: mimic_syntax::Span) -> Val {
         match t {
             Ty::F64 => self.emit(r, t, Op::Float(0.0), span),
             Ty::Bool => self.emit(r, t, Op::Bool(false), span),
             Ty::I64 => self.emit(r, t, Op::Int(0), span),
+            Ty::List(_) | Ty::Rec(_) => self.emit(r, t, Op::Null, span),
+            Ty::Agg(c) if let Some((el, n)) = crate::short_list(c) => {
+                let et = match el {
+                    mimic_check::types::El::F64 => Ty::F64,
+                    mimic_check::types::El::Bool => Ty::Bool,
+                    _ => Ty::I64,
+                };
+                let xs = (0..n).map(|_| self.zero(r, et, span)).collect();
+                self.emit(r, t, Op::Make(xs), span)
+            }
             _ => self.emit(r, Ty::Unit, Op::Unit, span),
         }
     }
@@ -4216,12 +4275,7 @@ impl Lower<'_> {
                     Stmt::Return(e, rsp) => {
                         let t = st.ret?;
                         let v = match e {
-                            Some(e) => {
-                                if self.ty(e)? != t {
-                                    return None;
-                                }
-                                self.expr(g, e)?
-                            }
+                            Some(e) => self.value_as(g, e, t)?,
                             None if t == Ty::Unit => self.emit(g, Ty::Unit, Op::Unit, *rsp),
                             None => return None,
                         };

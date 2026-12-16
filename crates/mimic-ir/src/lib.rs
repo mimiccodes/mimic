@@ -165,7 +165,7 @@ pub fn worth(f: &Function) -> bool {
                 // a function the old path compiles gains nothing here, and
                 // the old path compiling it with the rest fuses across it,
                 // as `nbody`'s `main` showed)
-                Op::Take(_) | Op::With { .. } | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Record { .. } | Op::Field { .. } | Op::Map(_) | Op::Reduce(..) | Op::Index(..) => *work = true,
+                Op::Take(_) | Op::With { .. } | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Record { .. } | Op::Field { .. } | Op::Map(_) | Op::Reduce(..) | Op::Index(..) | Op::TextIs(..) => *work = true,
                 // (a short list in registers read or changed at an index:
                 // the old path does that in registers too; with nothing
                 // else left to it, the function is the IR's anyway. Counted
@@ -504,6 +504,10 @@ pub enum Op {
     Float(f64),
     Bool(bool),
     Unit,
+    /// No list or record yet (a null reference), owned: what a loop's state
+    /// holds in the place of the value it returns until its `return` sets
+    /// it (released as any owned value, which a null reference allows).
+    Null,
     /// The function's parameter number `n`.
     Param(u32),
     /// The function's parameter number `n`, which it takes over: the caller
@@ -601,6 +605,9 @@ pub enum Op {
     /// Whether an `Option` or `Result` on the heap (borrowed) is `Some`
     /// or `Ok` (`let x = v else { … }`).
     IsOk(Val),
+    /// Whether a text (borrowed) is this one, byte for byte: a `match` arm's
+    /// text pattern (`"go" => …`).
+    TextIs(Val, String),
     /// The value an `Option` or `Result` on the heap (borrowed) that is
     /// `Some` or `Ok` holds: a value of its own (owned when on the heap).
     Payload(Val),
@@ -818,10 +825,10 @@ impl Op {
     /// The values the operation reads itself (not inside its regions).
     pub fn operands(&self) -> Vec<Val> {
         match self {
-            Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Param(_) | Op::Take(_) => vec![],
+            Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Null | Op::Param(_) | Op::Take(_) => vec![],
             Op::Bin(_, a, b) | Op::Index(a, b, _, _) | Op::Set(a, _, b) | Op::GetAt(a, b) => vec![*a, *b],
             Op::SetAt(a, b, c) => vec![*a, *b, *c],
-            Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::Payload(a) | Op::Check(a, _) => vec![*a],
+            Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::TextIs(a, _) | Op::Payload(a) | Op::Check(a, _) => vec![*a],
             Op::Record { fields, .. } => fields.clone(),
             Op::With { base, fields, changes, .. } => std::iter::once(*base).chain(fields.iter().map(|f| f.1)).chain(changes.iter().flat_map(|(_, cs)| cs.iter().flat_map(|c| c.vals()))).collect(),
             Op::Put { list, index, value, .. } => vec![*list, *index, *value],
@@ -1199,7 +1206,7 @@ pub fn tail_loops_ok(f: &Function, reg: &mut dyn FnMut(usize) -> bool) -> bool {
 /// record): a call's, an `if`'s (both branches then yield owned values), a
 /// record made or changed, a parameter taken over, …
 pub fn owns(i: &Inst) -> bool {
-    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Embed { .. } | Op::MapCell { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Loop { .. } | Op::Part(..) | Op::Share(_) | Op::Payload(_) | Op::Index(_, _, _, false))
+    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Null | Op::Embed { .. } | Op::MapCell { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Loop { .. } | Op::Part(..) | Op::Share(_) | Op::Payload(_) | Op::Index(_, _, _, false))
 }
 
 // ---- printing ---------------------------------------------------------------
@@ -1232,6 +1239,9 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             Op::IsOk(v) => {
                 let _ = writeln!(out, "is_ok {v}: bool");
             }
+            Op::TextIs(v, t) => {
+                let _ = writeln!(out, "{v} is {t:?}: bool");
+            }
             Op::Tag(v) => {
                 let _ = writeln!(out, "tag {v}: i64");
             }
@@ -1243,6 +1253,9 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             }
             Op::Unit => {
                 let _ = writeln!(out, "()");
+            }
+            Op::Null => {
+                let _ = writeln!(out, "null: {}", i.ty.name());
             }
             Op::Param(n) => {
                 let _ = writeln!(out, "param {n}");
@@ -1447,6 +1460,11 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
         };
         match &i.op {
             Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit => {}
+            Op::Null => {
+                if !matches!(i.ty, Ty::List(_) | Ty::Rec(_)) {
+                    return Err(format!("{}: null {} is not a list or record", f.name, i.dst));
+                }
+            }
             Op::Param(n) | Op::Take(n) => {
                 let want = f.params.get(*n as usize).map(|p| p.1).ok_or_else(|| format!("{}: no parameter {n}", f.name))?;
                 if want != i.ty {
@@ -1468,6 +1486,11 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
             Op::Tag(v) => {
                 if !matches!(ty(*v, types)?, Ty::Rec(mimic_check::types::Ty::Obj(_))) || i.ty != Ty::I64 {
                     return Err(format!("{}: {} the variant of {v}, not a union on the heap", f.name, i.dst));
+                }
+            }
+            Op::TextIs(v, _) => {
+                if !matches!(ty(*v, types)?, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, _))) || i.ty != Ty::Bool {
+                    return Err(format!("{}: {} tests {v}, not a text, as a text", f.name, i.dst));
                 }
             }
             Op::IsOk(v) | Op::Payload(v) => {
