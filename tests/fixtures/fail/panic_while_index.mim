@@ -1,0 +1,20 @@
+// expect-panic: index 5 out of bounds for length 5
+module main
+
+// a `while` over an index read past the end of its list: stops the program
+// at the first index out of range, after the steps before it
+
+fn reads_past(xs: [i64], k: i64) -> i64 {
+    let mut s = 0
+    let mut i = 0
+    while i < k {
+        s += xs[i]
+        print(s)
+        i += 1
+    }
+    s
+}
+
+fn main() {
+    print(reads_past(⍳ 5, 7))
+}

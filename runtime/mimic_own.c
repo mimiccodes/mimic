@@ -427,6 +427,13 @@ mim_val *mim_std_bytes_to_f64s(mim_val *b) {
  * significant digits where those do, as before; 16 or 17 where they do not:
  * "{x}" then parses back to x, as in Rust, Go, JavaScript and Python) */
 static void fmt_f64(char *buf, size_t n, double x) {
+    /* NaN is `nan` whatever its sign bit and payload, and the infinities
+     * `inf` and `-inf`, on every C library (glibc prints `-nan`, Windows
+     * `-nan(ind)`) */
+    if (isnan(x) || isinf(x)) {
+        snprintf(buf, n, "%s", isnan(x) ? "nan" : x > 0 ? "inf" : "-inf");
+        return;
+    }
     for (int prec = 15; prec <= 17; prec++) {
         snprintf(buf, n, "%.*g", prec, x);
         if (!isfinite(x) || strtod(buf, NULL) == x) return;

@@ -995,6 +995,58 @@ mim_val *mim_push_i64(mim_val *xs, int64_t v) {
     return r;
 }
 
+/* The same three for a list of f64 and a raw float (the Mimic IR's puts
+ * and pushes on `[f64]`): in place when held once, of f64 and in range;
+ * anything else the general way (a copy, a conversion, or the message) */
+mim_val *mim_own_f64(mim_val *xs) {
+    if (own_plain(xs) && xs->dtype == MIM_F64) return xs;
+    int64_t n = xs ? xs->len : 0;
+    mim_val *r = mim_alloc_vec(MIM_F64, n);
+    for (int64_t k = 0; k < n; k++) ((double *)r->data)[k] = getf(xs, k);
+    mim_release(xs);
+    return r;
+}
+
+mim_val *mim_put_f64_own(mim_val *xs, int64_t i, double v) {
+    if (own_plain(xs) && xs->dtype == MIM_F64 && i >= 0 && i < xs->len) {
+        ((double *)xs->data)[i] = v;
+        return xs;
+    }
+    mim_val *k = mim_int(i), *x = mim_float(v);
+    mim_val *r = mim_std_put_own(xs, k, x);
+    mim_release(k);
+    mim_release(x);
+    return r;
+}
+
+mim_val *mim_put_f64(mim_val *xs, int64_t i, double v) {
+    if (xs && xs->rank == 1 && xs->dtype == MIM_F64 && i >= 0 && i < xs->len) {
+        mim_val *r = alloc(MIM_F64, 1, xs->len);
+        memcpy(r->data, xs->data, sizeof(double) * (size_t)xs->len);
+        ((double *)r->data)[i] = v;
+        return r;
+    }
+    mim_val *k = mim_int(i), *x = mim_float(v);
+    mim_val *r = mim_std_put(xs, k, x);
+    mim_release(k);
+    mim_release(x);
+    return r;
+}
+
+mim_val *mim_push_f64(mim_val *xs, double v) {
+    if (xs && xs->rank == 1 && xs->dtype == MIM_F64) {
+        int64_t n = xs->len;
+        mim_val *r = alloc(MIM_F64, 1, n + 1);
+        memcpy(r->data, xs->data, sizeof(double) * (size_t)n);
+        ((double *)r->data)[n] = v;
+        return r;
+    }
+    mim_val *x = mim_float(v);
+    mim_val *r = mim_std_push(xs, x);
+    mim_release(x);
+    return r;
+}
+
 /* put(xs, i, v) on a list of bytes held once, with raw numbers: no boxing;
  * anything else (shared, out of range, not a byte) goes the general way,
  * which copies, converts or stops with the same message */
@@ -2934,7 +2986,8 @@ mim_val *mim_std_format(mim_val *v, mim_val *specv) {
         int neg = signbit(x) && !isnan(x);
         double ax = fabs(x);
         char d[400];
-        if (t == 'e' || t == 'E') snprintf(d, sizeof d, t == 'e' ? "%.*e" : "%.*E", (int)(f.prec < 0 ? 6 : f.prec), ax);
+        if (!isfinite(ax)) snprintf(d, sizeof d, "%s", isnan(ax) ? "nan" : "inf"); /* (any C library) */
+        else if (t == 'e' || t == 'E') snprintf(d, sizeof d, t == 'e' ? "%.*e" : "%.*E", (int)(f.prec < 0 ? 6 : f.prec), ax);
         else if (t == 'f' || t == '%' || f.prec >= 0) snprintf(d, sizeof d, "%.*f", (int)(f.prec < 0 ? 6 : f.prec), ax);
         else { /* as print shows it */
             sbuf tmp = {0};

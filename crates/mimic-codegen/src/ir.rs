@@ -256,6 +256,9 @@ enum Ch<'ctx> {
     /// put and push on a list of bytes (the number checked to be one)
     PutU8(IntValue<'ctx>, IntValue<'ctx>),
     PushU8(IntValue<'ctx>),
+    /// put and push on a list of f64
+    PutF64(IntValue<'ctx>, inkwell::values::FloatValue<'ctx>),
+    PushF64(inkwell::values::FloatValue<'ctx>),
     /// appends a list of i64 (lent)
     Concat(PointerValue<'ctx>),
     /// appends these numbers (a short list of i64 kept in registers: no
@@ -1193,11 +1196,22 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 // into a list only the loop holds (parts_held_lists): its
                 // bounds checked, no question of who else holds it
-                Op::Put { list, index, value, moved: true } if self.ir_loops.held.contains(&list.0) && i.ty == mimic_ir::Ty::List(Ty::Arr(El::I64, 0)) => {
-                    let (ix, x) = (self.to_i64(get(vals, *index)?)?, self.to_i64(get(vals, *value)?)?);
+                Op::Put { list, index, value, moved: true } if self.ir_loops.held.contains(&list.0) && matches!(i.ty, mimic_ir::Ty::List(Ty::Arr(El::I64 | El::F64, 0))) => {
+                    let ix = self.to_i64(get(vals, *index)?)?;
+                    let x: BasicValueEnum = if i.ty == f64_list_ty() { self.to_f64(get(vals, *value)?)?.into() } else { self.to_i64(get(vals, *value)?)?.into() };
                     let l = self.list_arg(get(vals, *list)?, true)?;
                     let pre = self.reg_count_check(*list, *index, vals)?;
                     V::P(self.held_put(l, ix, x, pre)?, true)
+                }
+                Op::Put { list, index, value, moved } if i.ty == f64_list_ty() => {
+                    let (ix, x) = (self.to_i64(get(vals, *index)?)?, self.to_f64(get(vals, *value)?)?);
+                    if *moved {
+                        let l = self.list_arg(get(vals, *list)?, true)?;
+                        V::P(self.ir_change(l, Ch::PutF64(ix, x))?, true)
+                    } else {
+                        let l = self.borrowed_list(get(vals, *list)?)?;
+                        V::P(self.rt_f64_fn("mim_put_f64", l, Some(ix), x)?, true)
+                    }
                 }
                 Op::Put { list, index, value, moved } => {
                     let (i, x) = (self.to_i64(get(vals, *index)?)?, self.to_i64(get(vals, *value)?)?);
@@ -1243,10 +1257,20 @@ impl<'ctx> Cg<'ctx, '_> {
                         r
                     }
                 }
-                Op::Push { list, value, moved: true } if self.ir_loops.held.contains(&list.0) && i.ty == mimic_ir::Ty::List(Ty::Arr(El::I64, 0)) => {
-                    let x = self.to_i64(get(vals, *value)?)?;
+                Op::Push { list, value, moved: true } if self.ir_loops.held.contains(&list.0) && matches!(i.ty, mimic_ir::Ty::List(Ty::Arr(El::I64 | El::F64, 0))) => {
+                    let x: BasicValueEnum = if i.ty == f64_list_ty() { self.to_f64(get(vals, *value)?)?.into() } else { self.to_i64(get(vals, *value)?)?.into() };
                     let l = self.list_arg(get(vals, *list)?, true)?;
                     V::P(self.held_push(l, x)?, true)
+                }
+                Op::Push { list, value, moved } if i.ty == f64_list_ty() => {
+                    let x = self.to_f64(get(vals, *value)?)?;
+                    if *moved {
+                        let l = self.list_arg(get(vals, *list)?, true)?;
+                        V::P(self.ir_change(l, Ch::PushF64(x))?, true)
+                    } else {
+                        let l = self.borrowed_list(get(vals, *list)?)?;
+                        V::P(self.rt_f64_fn("mim_push_f64", l, None, x)?, true)
+                    }
                 }
                 Op::Push { list, value, moved } => {
                     let x = self.to_i64(get(vals, *value)?)?;
@@ -1412,7 +1436,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         _ => match get(vals, *v)? {
                             // (a list only the loop holds: of i64, checked
                             // by the length it starts with)
-                            V::P(..) if self.ir_loops.held.contains(&v.0) && *el == El::I64 => self.reg_count_check(*v, *k, vals)?.map_or(crate::range::Bound::Unknown, crate::range::Bound::Pre),
+                            V::P(..) if self.ir_loops.held.contains(&v.0) && matches!(el, El::I64 | El::F64) => self.reg_count_check(*v, *k, vals)?.map_or(crate::range::Bound::Unknown, crate::range::Bound::Pre),
                             V::P(p, _) => self.count_check(*v, p, *k, *el, vals)?.map_or(crate::range::Bound::Unknown, crate::range::Bound::Pre),
                             _ => crate::range::Bound::Unknown,
                         },
@@ -1823,6 +1847,20 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(self.b.build_call(f, args, "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value())
     }
 
+    /// The runtime's `name(list, [i,] x)` of a list of f64 and a float.
+    fn rt_f64_fn(&mut self, name: &str, list: PointerValue<'ctx>, i: Option<IntValue<'ctx>>, x: inkwell::values::FloatValue<'ctx>) -> R<PointerValue<'ctx>> {
+        let (i64t, f64t) = (self.ctx.i64_type(), self.ctx.f64_type());
+        let f = self.module.get_function(name).unwrap_or_else(|| {
+            let ps: Vec<inkwell::types::BasicMetadataTypeEnum> = if i.is_some() { vec![self.ptr.into(), i64t.into(), f64t.into()] } else { vec![self.ptr.into(), f64t.into()] };
+            self.module.add_function(name, self.ptr.fn_type(&ps, false), Some(inkwell::module::Linkage::External))
+        });
+        let args: Vec<inkwell::values::BasicMetadataValueEnum> = match i {
+            Some(i) => vec![list.into(), i.into(), x.into()],
+            None => vec![list.into(), x.into()],
+        };
+        Ok(self.b.build_call(f, &args, "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value())
+    }
+
     /// One change of the owned list of i64 `list` (taken): the list it gives.
     fn ir_change(&mut self, list: PointerValue<'ctx>, c: Ch<'ctx>) -> R<PointerValue<'ctx>> {
         let i64t = self.ctx.i64_type();
@@ -1830,6 +1868,8 @@ impl<'ctx> Cg<'ctx, '_> {
             Ch::Put(i, x) => self.put_i64_inline(list, i, x),
             Ch::PutU8(i, x) => self.put_u8_inline(list, i, x),
             Ch::PushU8(x) => self.rt_list_fn("mim_push_u8_own", &[list.into(), x.into()]),
+            Ch::PutF64(i, x) => self.put_num_inline_or(list, i, x.into(), El::F64, &mut |cg| cg.rt_f64_fn("mim_put_f64_own", list, Some(i), x)),
+            Ch::PushF64(x) => self.append_num_inline(list, &[x.into()], El::F64, &mut |cg| cg.rt_f64_fn("mim_push_f64_own", list, None, x)),
             Ch::Push(x) => self.append_i64_inline(list, &[x], &mut |cg| {
                 let f = cg.module.get_function("mim_push_i64_own").unwrap_or_else(|| cg.module.add_function("mim_push_i64_own", cg.ptr.fn_type(&[cg.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
                 Ok(cg.b.build_call(f, &[list.into(), x.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value())
@@ -2004,6 +2044,12 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// [`Self::put_i64_inline`] with the runtime's call given (`slow`).
     pub(crate) fn put_i64_inline_or(&mut self, list: PointerValue<'ctx>, i: IntValue<'ctx>, x: IntValue<'ctx>, slow: &mut dyn FnMut(&mut Self) -> R<PointerValue<'ctx>>) -> R<PointerValue<'ctx>> {
+        self.put_num_inline_or(list, i, x.into(), El::I64, slow)
+    }
+
+    /// [`Self::put_i64_inline_or`] on a list of `el` (i64 or f64), `x` of
+    /// its kind.
+    fn put_num_inline_or(&mut self, list: PointerValue<'ctx>, i: IntValue<'ctx>, x: BasicValueEnum<'ctx>, el: El, slow: &mut dyn FnMut(&mut Self) -> R<PointerValue<'ctx>>) -> R<PointerValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
         let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
@@ -2019,8 +2065,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let len = len.into_int_value();
         let rc = self.b.build_load(i64t, self.b.build_struct_gep(hdr, list, 0, "").s()?, "rc").s()?;
         inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
-        let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
-        let want = if little { 1u64 << 32 } else { 1 }; // MIM_I64, one dimension
+        let want = self.kind_want(el); // its kind, one dimension
         let once = self.b.build_int_compare(inkwell::IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
         let ints = self.b.build_int_compare(inkwell::IntPredicate::EQ, kind.into_int_value(), i64t.const_int(want, false), "").s()?;
         let inside = self.b.build_int_compare(inkwell::IntPredicate::ULT, i, len, "").s()?;
@@ -2032,7 +2077,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.build_conditional_branch(ok, here, slow_bb).s()?;
         self.b.position_at_end(here);
         let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), list, &[i32t.const_int(1, false)], "data").s()? };
-        let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[i], "").s()? };
+        let at = unsafe { self.b.build_in_bounds_gep(x.get_type(), data, &[i], "").s()? };
         let st = self.b.build_store(at, x).s()?;
         self.tbaa(st, "elem")?;
         let here_end = self.b.get_insert_block().unwrap();
@@ -2054,6 +2099,13 @@ impl<'ctx> Cg<'ctx, '_> {
     /// one that must grow, shared or of another type) is `slow`'s, the
     /// runtime's mim_push_i64_own or mim_concat_i64_own.
     pub(crate) fn append_i64_inline(&mut self, list: PointerValue<'ctx>, xs: &[IntValue<'ctx>], slow: &mut dyn FnMut(&mut Self) -> R<PointerValue<'ctx>>) -> R<PointerValue<'ctx>> {
+        let xs: Vec<BasicValueEnum<'ctx>> = xs.iter().map(|x| (*x).into()).collect();
+        self.append_num_inline(list, &xs, El::I64, slow)
+    }
+
+    /// [`Self::append_i64_inline`] onto a list of `el` (i64 or f64), the
+    /// numbers of its kind.
+    fn append_num_inline(&mut self, list: PointerValue<'ctx>, xs: &[BasicValueEnum<'ctx>], el: El, slow: &mut dyn FnMut(&mut Self) -> R<PointerValue<'ctx>>) -> R<PointerValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
         let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
@@ -2074,7 +2126,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let n = self.b.build_int_add(len, i64t.const_int(xs.len() as u64, false), "").s()?;
         let need = self.b.build_int_mul(n, i64t.const_int(8, false), "").s()?;
         let once = self.b.build_int_compare(inkwell::IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
-        let ints = self.b.build_int_compare(inkwell::IntPredicate::EQ, dtype, i32t.const_zero(), "").s()?;
+        let ints = self.b.build_int_compare(inkwell::IntPredicate::EQ, dtype, i32t.const_int(crate::fuse::dtype_of(el) as u64, false), "").s()?;
         let flat = self.b.build_int_compare(inkwell::IntPredicate::EQ, rank, i32t.const_int(1, false), "").s()?;
         let room = self.room_of(room, len)?;
         let fits = self.b.build_int_compare(inkwell::IntPredicate::ULE, need, room, "").s()?;
@@ -2088,7 +2140,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), list, &[i32t.const_int(1, false)], "data").s()? };
         for (k, x) in xs.iter().enumerate() {
             let at = self.b.build_int_add(len, i64t.const_int(k as u64, false), "").s()?;
-            let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[at], "").s()? };
+            let at = unsafe { self.b.build_in_bounds_gep(x.get_type(), data, &[at], "").s()? };
             let st = self.b.build_store(at, *x).s()?;
             self.tbaa(st, "elem")?;
         }
@@ -2279,7 +2331,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// `put(xs, i, x)` on a list of i64 only the loop holds
     /// (parts_held_lists): stored in place when `i` is in range (`pre`: as
     /// reg_index's), else the runtime's, which stops the program.
-    fn held_put(&mut self, p: PointerValue<'ctx>, i: IntValue<'ctx>, x: IntValue<'ctx>, pre: Option<IntValue<'ctx>>) -> R<PointerValue<'ctx>> {
+    fn held_put(&mut self, p: PointerValue<'ctx>, i: IntValue<'ctx>, x: BasicValueEnum<'ctx>, pre: Option<IntValue<'ctx>>) -> R<PointerValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
         let f = self.cur_fn.ok_or("internal compiler error: put outside a function")?;
@@ -2291,11 +2343,14 @@ impl<'ctx> Cg<'ctx, '_> {
         let ok = self.b.build_int_compare(inkwell::IntPredicate::ULT, i, len.into_int_value(), "").s()?;
         self.b.build_conditional_branch(ok, here, bad).s()?;
         self.b.position_at_end(bad);
-        self.rt_list_fn("mim_put_i64_own", &[p.into(), i.into(), x.into()])?;
+        match x {
+            BasicValueEnum::FloatValue(xf) => self.rt_f64_fn("mim_put_f64_own", p, Some(i), xf)?,
+            _ => self.rt_list_fn("mim_put_i64_own", &[p.into(), i.into(), x.into()])?,
+        };
         self.b.build_unreachable().s()?;
         self.b.position_at_end(here);
         let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
-        let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[i], "").s()? };
+        let at = unsafe { self.b.build_in_bounds_gep(x.get_type(), data, &[i], "").s()? };
         let st = self.b.build_store(at, x).s()?;
         self.tbaa(st, "elem")?;
         Ok(p)
@@ -2303,7 +2358,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// `push(xs, x)` on a list of i64 only the loop holds: stored here when
     /// it has room, else the runtime's (which grows it).
-    fn held_push(&mut self, p: PointerValue<'ctx>, x: IntValue<'ctx>) -> R<PointerValue<'ctx>> {
+    fn held_push(&mut self, p: PointerValue<'ctx>, x: BasicValueEnum<'ctx>) -> R<PointerValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
         let hdr = self.val_ty();
@@ -2319,7 +2374,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.build_conditional_branch(fits, here, slow).s()?;
         self.b.position_at_end(here);
         let data = unsafe { self.b.build_in_bounds_gep(hdr, p, &[i32t.const_int(1, false)], "data").s()? };
-        let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[len], "").s()? };
+        let at = unsafe { self.b.build_in_bounds_gep(x.get_type(), data, &[len], "").s()? };
         let st = self.b.build_store(at, x).s()?;
         self.tbaa(st, "elem")?;
         let st = self.b.build_store(lenp, n).s()?;
@@ -2327,8 +2382,13 @@ impl<'ctx> Cg<'ctx, '_> {
         let here_end = self.b.get_insert_block().unwrap();
         self.b.build_unconditional_branch(done).s()?;
         self.b.position_at_end(slow);
-        let pf = self.module.get_function("mim_push_i64_own").unwrap_or_else(|| self.module.add_function("mim_push_i64_own", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
-        let r = self.b.build_call(pf, &[p.into(), x.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        let r = match x {
+            BasicValueEnum::FloatValue(xf) => self.rt_f64_fn("mim_push_f64_own", p, None, xf)?,
+            _ => {
+                let pf = self.module.get_function("mim_push_i64_own").unwrap_or_else(|| self.module.add_function("mim_push_i64_own", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+                self.b.build_call(pf, &[p.into(), x.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value()
+            }
+        };
         let slow_end = self.b.get_insert_block().unwrap();
         self.b.build_unconditional_branch(done).s()?;
         self.b.position_at_end(done);
@@ -2379,12 +2439,14 @@ impl<'ctx> Cg<'ctx, '_> {
             && self.in_place_ok()
             && mimic_ir::reg_loops().0
         {
-            let held = mimic_ir::parts_held_lists(var, &mimic_check::types::tuple_elems(t), done, step);
+            let elems = mimic_check::types::tuple_elems(t);
+            let held = mimic_ir::parts_held_lists(var, &elems, done, step);
             let mut regs = Vec::new();
             let mut held_here = Vec::new();
             for (k, chain) in held {
                 let p = self.b.build_extract_value(sv, k, "").s()?.into_pointer_value();
-                let p = self.rt_list_fn("mim_own_i64", &[p.into()])?;
+                let own = if elems.get(k as usize) == Some(&Ty::Arr(El::F64, 0)) { "mim_own_f64" } else { "mim_own_i64" };
+                let p = self.rt_list_fn(own, &[p.into()])?;
                 let (len0, _) = self.reg_header(p)?;
                 sv = self.b.build_insert_value(sv, p, k, "").s()?.into_struct_value();
                 held_here.extend(chain.iter().map(|c| c.0));
@@ -2396,6 +2458,23 @@ impl<'ctx> Cg<'ctx, '_> {
                 top.reg.extend(regs.into_iter().map(|(c, l)| (c, l, b)));
             }
             self.ir_loops.held.extend(held_here);
+        }
+        // a list of f64 only the loop holds while it runs: the same
+        if let V::P(p, true) = x0
+            && ty == Ty::Arr(El::F64, 0)
+            && self.in_place_ok()
+            && mimic_ir::reg_loops().0
+            && let Some(chain) = mimic_ir::list_held_chain(var, done, step)
+        {
+            let p = self.rt_list_fn("mim_own_f64", &[p.into()])?;
+            let (len0, _) = self.reg_header(p)?;
+            x0 = V::P(p, true);
+            let b = self.b.get_insert_block().ok_or("internal compiler error: no block")?;
+            let vs: std::collections::HashSet<u32> = chain.iter().map(|c| c.0).collect();
+            self.ir_loops.held.extend(vs.iter().copied());
+            if let Some(top) = self.ir_loops.open.last_mut() {
+                top.reg.push((vs, len0, b));
+            }
         }
         // (a state holding lists on the heap: numbers, and lists of a
         // few numbers kept in registers, make no lists)
@@ -3555,7 +3634,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let Some(j) = self.ir_loops.open[at].reg.iter().position(|(chain, ..)| chain.contains(&list.0)) else { return Ok(None) };
         let (_, len0, b) = self.ir_loops.open[at].reg[j];
         // (one per list and index: `u32::MAX - j` for the list, `u64::MAX`
-        // for the kind, such a list being of i64)
+        // for the kind, such a list being of its own kind)
         let key = (u32::MAX - j as u32, u64::MAX, k.0);
         if let Some(&ok) = self.ir_loops.open[at].count_checks.get(&key) {
             return Ok(Some(ok));
@@ -3604,6 +3683,10 @@ fn rotate32(f: &Function, r: &Region, a: mimic_ir::Val, b: mimic_ir::Val) -> Opt
 /// The IR type of a list of bytes.
 fn bytes_ty() -> mimic_ir::Ty {
     mimic_ir::Ty::List(Ty::Arr(El::U8, 0))
+}
+
+fn f64_list_ty() -> mimic_ir::Ty {
+    mimic_ir::Ty::List(Ty::Arr(El::F64, 0))
 }
 
 impl<'ctx> Cg<'ctx, '_> {

@@ -1,0 +1,135 @@
+module main
+
+// `xs[i] = v`, `+=` and `push` on lists of f64 in loops, through the Mimic
+// IR: the list made held once when the loop starts (a copy if it is
+// shared), then changed in place, its writes checked against the loop's
+// count once
+
+fn scale(b: [f64]) -> [f64] {
+    let mut a = 0.0 ⥊ [≢ b]
+    for i in 0 ‥ ≢ b {
+        a[i] = b[i] * 2.0
+    }
+    a
+}
+
+fn add_sum(b: [f64], c: [f64]) -> [f64] {
+    let mut a = 0.0 ⥊ [≢ b]
+    let mut s = 0.0
+    for i in 0 ‥ ≢ b {
+        a[i] = b[i] + c[i]
+        s += c[i]
+    }
+    push(a, s)
+}
+
+fn bump(xs: [f64]) -> [f64] {
+    let mut p = xs
+    for i in 0 ‥ ≢ p {
+        p[i] += 0.5
+        p[i] *= 2.0
+    }
+    p
+}
+
+fn prefix(xs: [f64]) -> [f64] {
+    let mut p = xs
+    for i in 1 ‥ ≢ p {
+        p[i] = p[i] + p[i - 1]
+    }
+    p
+}
+
+fn halves(n: i64) -> [f64] {
+    let mut out = [0.25]
+    let mut k = 0
+    for i in 0 ‥ n {
+        out = push(out, i * 0.5)
+        k += 1
+    }
+    push(out, k * 1.0)
+}
+
+fn halves_alone(n: i64) -> [f64] {
+    let mut out = [1.5]
+    for i in 0 ‥ n {
+        out = push(out, i / 4.0)
+    }
+    out
+}
+
+fn grow_write(n: i64) -> [f64] {
+    let mut xs = [0.5]
+    for i in 0 ‥ n {
+        xs = push(xs, i * 1.0)
+        xs[i] = xs[i] + xs[i + 1]
+    }
+    xs
+}
+
+fn odd_values(xs: [f64]) -> [f64] {
+    // NaN, -0.0, infinities written and read back
+    let mut a = xs
+    let z = 0.0
+    for i in 0 ‥ ≢ a {
+        if i % 4 == 0 { a[i] = z / z }
+        if i % 4 == 1 { a[i] = -0.0 }
+        if i % 4 == 2 { a[i] = 1.0 / z }
+        if i % 4 == 3 { a[i] = -1.0 / z }
+    }
+    a
+}
+
+fn while_put(n: i64) -> [f64] {
+    let mut a = 0.0 ⥊ [n]
+    let mut i = 0
+    while i < n {
+        a[i] = i * 1.5
+        i += 1
+    }
+    a
+}
+
+fn put_fn(xs: [f64]) -> [f64] {
+    let mut r = xs
+    for i in 0 ‥ ≢ r {
+        r = put(r, i, r[i] - 1.0)
+    }
+    r
+}
+
+fn main() {
+    let b = ⍳ 6 ¨ (i => i * 0.5)
+    let c = ⍳ 6 ¨ (i => 1.0 + i)
+    print(scale(b))
+    print(scale([]))
+    print(add_sum(b, c))
+    print(add_sum([], []))
+    // a list shared before the loop is left as it was
+    let shared = [1.0, 2.0, 3.0]
+    let bumped = bump(shared)
+    print(bumped)
+    print(shared)
+    let pre = prefix(shared)
+    print(pre)
+    print(shared)
+    print(prefix([]))
+    print(prefix([4.0]))
+    print(halves(0))
+    print(halves(5))
+    print(halves_alone(4))
+    print(grow_write(0))
+    print(grow_write(4))
+    let odd = odd_values(⍳ 8 ¨ (i => i * 1.0))
+    print(odd)
+    print(odd ¨ (x => x == x))
+    print(1.0 / odd[1])
+    print(while_put(0))
+    print(while_put(4))
+    print(put_fn(c))
+    print(c)
+    // a list of integers given as a list of f64
+    let ints: [f64] = [1.0, 2.0, 3.0]
+    print(scale(ints))
+    print(bump(ints))
+}

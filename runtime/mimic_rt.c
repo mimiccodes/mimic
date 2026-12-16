@@ -2787,6 +2787,11 @@ static void fmt_elem(sbuf *b, const mim_val *v, int64_t i) {
     case MIM_F32: {
         /* the shortest text that reads back as the same f32 */
         float x = ((const float *)v->data)[i];
+        if (isnan(x) || isinf(x)) { /* (as fmt_f64) */
+            fmt_f64(buf, sizeof buf, (double)x);
+            sb_str(b, buf);
+            break;
+        }
         for (int prec = 6; prec <= 9; prec++) {
             snprintf(buf, sizeof buf, "%.*g", prec, (double)x);
             if (strtof(buf, NULL) == x) break;
