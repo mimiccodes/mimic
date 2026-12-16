@@ -710,6 +710,15 @@ enum V<'ctx> {
     R(inkwell::values::StructValue<'ctx>, Ty),
 }
 
+/// How iota_map_join works out a body in its loop (see letter_body).
+#[derive(Clone, Copy)]
+enum LetterBody<'e> {
+    /// `char_of(code)`: the code
+    Code(&'e Expr),
+    /// a text read from a list, or a literal
+    Text(&'e Expr),
+}
+
 #[derive(Clone)]
 struct Local<'ctx> {
     name: String,
@@ -11769,6 +11778,44 @@ impl<'ctx> Cg<'ctx, '_> {
             && self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&args[1]))).is_some_and(|(pts, rt)| pts.first() == Some(&Ty::I64) && *rt == text)
     }
 
+    /// A body of `join(⍳ n ¨ (k => body), sep)` worked out in the loop
+    /// itself, as the pieces it appends: `char_of(code)` (its code), a
+    /// text of a list the function holds (`letters[i]`), a literal, or
+    /// several of these added (`cons[a] + vowels[b]`, `words[i] + " "`),
+    /// where each code or index is plain arithmetic, reads and calls
+    /// (nothing that could return from or capture in the function it is
+    /// put in).
+    fn letter_body<'e>(&self, param: &str, body: &'e Expr) -> Option<Vec<LetterBody<'e>>> {
+        let text = Ty::Arr(El::Char, 0);
+        let plain = |x: &Expr| {
+            let mut ok = true;
+            x.walk(&mut |y| {
+                ok &= matches!(
+                    y.kind,
+                    ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Path(_) | ExprKind::Call { .. } | ExprKind::Index { .. } | ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::Field { .. } | ExprKind::Prim { .. }
+                )
+            });
+            ok
+        };
+        if self.ty_of(body) != text {
+            return None;
+        }
+        if let ExprKind::Binary { op: BinOp::Add, lhs, rhs } = &body.kind {
+            let mut a = self.letter_body(param, lhs)?;
+            a.extend(self.letter_body(param, rhs)?);
+            return (a.len() <= 4).then_some(a);
+        }
+        if let ExprKind::Str(_) = &body.kind {
+            return Some(vec![LetterBody::Text(body)]);
+        }
+        if let Some(c) = self.char_of_arg(body) {
+            return plain(c).then(|| vec![LetterBody::Code(c)]);
+        }
+        let ExprKind::Index { base, index } = &body.kind else { return None };
+        let ExprKind::Path(bp) = &base.kind else { return None };
+        (bp.len() == 1 && bp[0] != param && self.lookup(&bp[0]).is_some() && self.ty_of(base) == Ty::Arr(El::Str, 0) && self.ty_of(index) == Ty::I64 && plain(index)).then(|| vec![LetterBody::Text(body)])
+    }
+
     fn iota_map_join(&mut self, xs: &Expr, sep: &Expr) -> R<Option<V<'ctx>>> {
         let text = Ty::Arr(El::Char, 0);
         let ExprKind::Prim { prim: Prim::Each, args } = &xs.kind else { return Ok(None) };
@@ -11784,11 +11831,17 @@ impl<'ctx> Cg<'ctx, '_> {
         if params.len() != 1 {
             return Ok(None);
         }
-        let caps = self.captures(params, body);
-        let (f, pts, rt) = self.lambda_fn_with(&args[1], &caps)?;
+        let Some((pts, rt)) = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&args[1])).cloned()) else { return Ok(None) };
         if pts.first() != Some(&Ty::I64) || rt != text {
             return Ok(None);
         }
+        // a letter at a time (`j => char_of(…)`, `k => letters[…]`): the
+        // body worked out in the loop itself, a code's character written as
+        // its byte and a list's text appended as it is lent, with no call,
+        // one-letter text or count of it per element
+        let inline = self.letter_body(&params[0], body);
+        let caps = self.captures(params, body);
+        let f = if inline.is_some() { None } else { Some(self.lambda_fn_with(&args[1], &caps)?.0) };
         let nv = self.expr(&ia[0])?;
         let n = self.to_i64(nv)?;
         // (as ⍳ itself: a negative count stops the program)
@@ -11804,17 +11857,22 @@ impl<'ctx> Cg<'ctx, '_> {
         let s = self.expr(sep)?;
         let s = self.boxed(s)?;
         let mut capv: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
-        for (name, _) in &caps {
-            let l = self.lookup(name).ok_or("internal compiler error: captured variable")?;
-            let (slot, lt) = (l.slot, l.ty);
-            capv.push(self.b.build_load(self.repr(lt), slot, name).s()?.into());
+        if f.is_some() {
+            for (name, _) in &caps {
+                let l = self.lookup(name).ok_or("internal compiler error: captured variable")?;
+                let (slot, lt) = (l.slot, l.ty);
+                capv.push(self.b.build_load(self.repr(lt), slot, name).s()?.into());
+            }
         }
         let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
         let decl = |cg: &Self, name: &str, ft: inkwell::types::FunctionType<'ctx>| cg.module.get_function(name).unwrap_or_else(|| cg.module.add_function(name, ft, Some(Linkage::External)));
         let add = decl(self, "mim_text_join_add", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), self.ptr.into(), i32t.into()], false));
+        let add_char = decl(self, "mim_text_join_char", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), self.ptr.into(), i32t.into()], false));
         let mk = decl(self, "mim_str", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false));
         let empty = self.global_cstr("");
         let acc0 = self.b.build_call(mk, &[empty.into(), i64t.const_zero().into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        // (the inline body's parameter)
+        let kslot = if inline.is_some() { Some(self.entry_alloca(Ty::I64, &params[0])?) } else { None };
         let pre = self.b.get_insert_block().unwrap();
         let head = self.ctx.append_basic_block(fun, "iota_join");
         let body_bb = self.ctx.append_basic_block(fun, "iota_join_step");
@@ -11830,11 +11888,44 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(body_bb);
         let first = self.b.build_int_compare(IntPredicate::EQ, i, i64t.const_zero(), "").s()?;
         let first = self.b.build_int_z_extend(first, i32t, "").s()?;
-        let mut fargs: Vec<BasicMetadataValueEnum<'ctx>> = vec![i.into()];
-        fargs.extend(capv.iter().copied());
-        let r = self.b.build_call(f, &fargs, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the function gave nothing")?.into_pointer_value();
-        let a1 = self.b.build_call(add, &[acc.into(), r.into(), self.basic(s).into(), first.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
-        self.release(r)?;
+        let a1 = if let (Some(lb), Some(kslot)) = (&inline, kslot) {
+            self.b.build_store(kslot, i).s()?;
+            self.scopes.push(vec![Local { name: params[0].clone(), slot: kslot, ty: Ty::I64, owned: false, mutable: false, moves: false, range: None }]);
+            // (the first piece after the separator, the others joined on)
+            let mut a1 = acc;
+            let mut res = Ok(());
+            for (k, piece) in lb.iter().enumerate() {
+                let fst = if k == 0 { first } else { i32t.const_int(1, false) };
+                let r: R<PointerValue<'ctx>> = match *piece {
+                    LetterBody::Code(c) => self.expr(c).and_then(|c| self.to_i64(c)).and_then(|c| {
+                        Ok(self.b.build_call(add_char, &[a1.into(), c.into(), self.basic(s).into(), fst.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value())
+                    }),
+                    LetterBody::Text(t) => self.expr(t).and_then(|v| self.boxed(v)).and_then(|v| {
+                        let r = self.b.build_call(add, &[a1.into(), self.basic(v).into(), self.basic(s).into(), fst.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                        self.drop_tmp(v)?;
+                        Ok(r)
+                    }),
+                };
+                match r {
+                    Ok(p) => a1 = p,
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            }
+            self.scopes.pop();
+            res?;
+            a1
+        } else {
+            let f = f.ok_or("internal compiler error: no join function")?;
+            let mut fargs: Vec<BasicMetadataValueEnum<'ctx>> = vec![i.into()];
+            fargs.extend(capv.iter().copied());
+            let r = self.b.build_call(f, &fargs, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the function gave nothing")?.into_pointer_value();
+            let a1 = self.b.build_call(add, &[acc.into(), r.into(), self.basic(s).into(), first.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+            self.release(r)?;
+            a1
+        };
         let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
         let latch = self.b.get_insert_block().unwrap();
         self.b.build_unconditional_branch(head).s()?;
