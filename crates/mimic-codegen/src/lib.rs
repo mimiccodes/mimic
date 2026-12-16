@@ -10670,6 +10670,17 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.as_ty(r, ty, &format!("field `{name}`"))
             }
             ExprKind::With { base, fields } if self.flat(ty).is_some() && fields.iter().all(|(n, _, _)| !n.contains(['.', '['])) => {
+                // a variable as the base: the new values first, as they may
+                // read it and the base may move (owned.rs: reads inside the
+                // `with` come before its move); reading a variable has no
+                // effects, so the order is not observable
+                let path_base = matches!(base.kind, ExprKind::Path(_));
+                let mut early = Vec::new();
+                if path_base {
+                    for (_, x, _) in fields {
+                        early.push(self.expr(x)?);
+                    }
+                }
                 let b = self.expr(base)?;
                 let fs = self.flat(ty).unwrap();
                 let Ty::Obj(id) = ty else { unreachable!() };
@@ -10714,9 +10725,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     r
                 };
                 let mut r = r;
-                for (n, x, _) in fields {
+                for (j, (n, x, _)) in fields.iter().enumerate() {
                     let k = self.p.types[tid].field_index(n).ok_or("unknown field")?;
-                    let v = self.expr(x)?;
+                    let v = if path_base { early[j] } else { self.expr(x)? };
                     let v = self.convert_slot(v, self.ty_of(x), fs[k], &format!("field `{n}`"))?;
                     r = self.b.build_insert_value(r, self.basic(v), k as u32, "").s()?.into_struct_value();
                 }
@@ -10956,17 +10967,26 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             ExprKind::With { base, fields } => {
                 let Ty::Obj(t) = self.ty_of(base) else { return Err("`with` needs a record".into()) };
+                // a variable as the base: the new values first (they may read
+                // it, and it may move: see the flat case above)
+                let path_base = matches!(base.kind, ExprKind::Path(_));
+                let mut early = Vec::new();
+                if path_base {
+                    for (_, x, _) in fields {
+                        early.push(self.expr(x)?);
+                    }
+                }
                 let b = self.expr(base)?;
                 // mim_obj_with consumes its record: hand it an owned reference
                 let mut cur = self.own(self.boxed(b)?)?;
-                for (n, x, _) in fields {
+                for (j, (n, x, _)) in fields.iter().enumerate() {
                     let tid = types::obj_tid(t);
                     let i = self.p.types[tid].field_index(n).ok_or("unknown field")?;
                     let ft = match &self.p.types[tid].decl.kind {
                         mimic_syntax::ast::TypeKind::Record(fs) => fs.get(i).and_then(|(_, ft, _)| types::ann_in(self.p, self.p.types[tid].module, ft)).unwrap_or(Ty::Dyn),
                         _ => Ty::Dyn,
                     };
-                    let v = self.expr(x)?;
+                    let v = if path_base { early[j] } else { self.expr(x)? };
                     let v = if matches!(ft, Ty::Arr(El::F64 | El::I64, _)) { self.convert_slot(v, self.ty_of(x), ft, &format!("field `{n}`"))? } else { v };
                     let v = self.boxed(v)?;
                     cur = self.call_rt_ptr("mim_obj_with", &[self.basic(cur).into(), i64t.const_int(i as u64, false).into(), self.basic(v).into()])?;
