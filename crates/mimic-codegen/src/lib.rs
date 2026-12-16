@@ -406,6 +406,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         kinded: Vec::new(),
         pending_below: None,
         pending_iota: None,
+        pending_stack: None,
         hdr_pre: HashMap::new(),
         hdr_use: None,
         iv32: false,
@@ -1000,6 +1001,10 @@ struct Cg<'ctx, 'p> {
     /// `⍳ n ¨ (c => …)`: `n`, for the lambda compiled next (and
     /// `a ‥ b ¨ (c => …)`: `a` and `b`)
     pending_iota: Option<(Option<Expr>, Expr)>,
+    /// The next lambda made writes its list result (a map of numbers) in
+    /// a stack block of this many elements its caller hands it as one more
+    /// argument (`rows_all_any`: a row lent to a pure test).
+    pending_stack: Option<u64>,
     /// a captured list's kind and length, read once where its lambda
     /// starts (keyed by its slot): read there, before anything that may
     /// leave the loop, the reads leave the loop the lambda runs in
@@ -1429,6 +1434,10 @@ fn tuple_takes(name: &str, body: &Expr) -> Vec<usize> {
 /// In an optimised build for a CPU such reads and writes are made through
 /// tape.rs instead (the list kept in one stack slot where it can be).
 const DYN_IN_MEMORY: u32 = 8;
+
+/// The elements a stack block holds for a list lent to a call that cannot
+/// keep it (`lend_on_stack`): a longer one is made on the heap.
+const LEND_SHORT: u64 = 64;
 
 fn fixed(t: Ty) -> Option<(El, u32)> {
     match t {
@@ -2103,7 +2112,26 @@ impl<'ctx> Cg<'ctx, '_> {
         let i64t = self.ctx.i64_type();
         let r = self.alloc_vec(if el == El::F64 { 1 } else { 0 }, i64t.const_int(n as u64, false))?;
         let V::P(p, _) = r else { unreachable!() };
+        self.store_runs(a, el, p)?;
+        Ok(r)
+    }
+
+    /// The numbers of `a` stored as the elements of the list at `p`: in
+    /// runs of 4, 2 and 1 (numbers), a byte each (truth values).
+    fn store_runs(&self, a: inkwell::values::ArrayValue<'ctx>, el: El, p: PointerValue<'ctx>) -> R<()> {
+        let n = a.get_type().len();
+        let i64t = self.ctx.i64_type();
         let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[self.ctx.i32_type().const_int(1, false)], "data").s()? };
+        if el == El::Bool {
+            let i8t = self.ctx.i8_type();
+            for k in 0..n {
+                let x = self.b.build_extract_value(a, k, "").s()?.into_int_value();
+                let x = self.b.build_int_z_extend(x, i8t, "").s()?;
+                let ep = unsafe { self.b.build_in_bounds_gep(i8t, data, &[i64t.const_int(k as u64, false)], "").s()? };
+                self.b.build_store(ep, x).s()?;
+            }
+            return Ok(());
+        }
         let et = self.el_ty(el);
         let mut k = 0;
         for w in [4u32, 2, 1] {
@@ -2125,7 +2153,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 k += w;
             }
         }
-        Ok(r)
+        Ok(())
     }
 
     /// Code for an x86 machine (32 or 64 bits).
@@ -5367,6 +5395,10 @@ impl<'ctx> Cg<'ctx, '_> {
         if split_w.is_some() {
             sig.extend([Ty::I64, Ty::I64]);
         }
+        let stack_cap = self.pending_stack.take().filter(|_| matches!(body.kind, ExprKind::Prim { prim: Prim::Each, .. }) && matches!(rt, Ty::Arr(El::I64 | El::F64, _)) && fixed(rt).is_none());
+        if stack_cap.is_some() {
+            sig.push(Ty::Arr(El::I64, 0));
+        }
         self.lambdas += 1;
         let f = self.module.add_function(&format!("_mimic_each_{}", self.lambdas), self.fn_type(&sig, rt), Some(Linkage::Internal));
         let names: Vec<String> = params.iter().cloned().chain(caps.iter().map(|(n, _)| n.clone())).collect();
@@ -5453,7 +5485,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 cg.split = Some((locals[0].slot, locals[params.len() + k].slot, si, sj));
             }
             cg.scopes = vec![locals];
-            let v = cg.expr(body)?;
+            if let Some(cap) = stack_cap {
+                let buf = f.get_nth_param(sig.len() as u32 - 1).unwrap().into_pointer_value();
+                cg.stack_out = Some((buf, cap));
+            }
+            let v = cg.expr(body);
+            cg.stack_out = None;
+            let v = v?;
             if !cg.terminated() {
                 cg.ret(v)?;
             }
@@ -7502,6 +7540,52 @@ impl<'ctx> Cg<'ctx, '_> {
     /// A call of user function `fid` with its arguments already computed,
     /// from the call at `site` (its syntax node: the callee's
     /// specialisation and the version to run are keyed by it).
+    /// Which arguments of the call at `site` (of `fid`) may be made in a
+    /// stack block of this function instead of on the heap: the callee is a
+    /// pure user function giving a number, a truth value or nothing, so
+    /// nothing it is lent can outlive the call; it runs here, not forked or
+    /// on the net; the argument is lent (not taken over, not converted).
+    /// None in a function of a cycle of the call graph (each frame would
+    /// hold the blocks), nor where there is no stack to spare.
+    fn lend_on_stack(&mut self, site: usize, fid: FnId) -> Vec<bool> {
+        let none = Vec::new();
+        if self.stack_budget_bytes() == 0 || !matches!(self.p.fns[fid].kind, FnKind::User(_)) || self.fj.kinds.contains_key(&site) {
+            return none;
+        }
+        if self.cur_fid.is_none_or(|f| mimic_ir::Hints::in_cycle(self, f)) {
+            return none;
+        }
+        let pure = self.purity.fns.get(fid).copied().unwrap_or(false) && !self.purity.fn_params.get(fid).is_some_and(|ps| ps.iter().any(|x| *x));
+        if !pure || !matches!(self.kind_for(fid), Kind::Plain | Kind::Native | Kind::Seq | Kind::NativeSeq) {
+            return none;
+        }
+        let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&site).cloned()) else { return none };
+        let Ok(spec) = self.spec(&k) else { return none };
+        if !matches!(spec.ret, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit) {
+            return none;
+        }
+        let consumed = self.consumed(&k);
+        (0..spec.params.len())
+            .map(|i| {
+                matches!(spec.params[i], Ty::Arr(El::I64 | El::F64 | El::Bool, _))
+                    && fixed(spec.params[i]).is_none()
+                    && !consumed.get(i).copied().unwrap_or(false)
+                    && !self.cur_spec.as_ref().is_some_and(|s| s.converts.contains(&(site, i)))
+            })
+            .collect()
+    }
+
+    /// A list of numbers in registers written in the stack block `buf` (a
+    /// list's header, its count immortal: never counted, never freed), in
+    /// runs of 4, 2 and 1 as [`Cg::boxed_in_runs`] writes them.
+    fn stacked(&self, a: inkwell::values::ArrayValue<'ctx>, el: El, buf: PointerValue<'ctx>) -> R<V<'ctx>> {
+        let n = a.get_type().len();
+        let i64t = self.ctx.i64_type();
+        self.stack_header(&self.b, buf, fuse::dtype_of(el), i64t.const_int(n as u64, false))?;
+        self.store_runs(a, el, buf)?;
+        Ok(V::P(buf, true))
+    }
+
     pub(crate) fn call_user(&mut self, site: usize, fid: FnId, vals: Vec<V<'ctx>>) -> R<V<'ctx>> {
         let chars_alt = self.chars_alt.take();
         let regs_alt = self.regs_alt.take();
@@ -7542,7 +7626,19 @@ impl<'ctx> Cg<'ctx, '_> {
         // the variable's dropped (brackets' `check(…, grown, max(d, ≢ grown))`:
         // two runtime calls at every push)
         let mut handed: Vec<(usize, PointerValue<'ctx>)> = Vec::new();
+        // (a short list in registers lent to a callee that cannot keep it:
+        // written in a stack block, not on the heap)
+        let lend = self.lend_on_stack(site, fid);
         for (i, v) in vals.into_iter().enumerate() {
+            if lend.get(i).copied().unwrap_or(false)
+                && let V::A(a, el) = v
+                && matches!(spec.params[i], Ty::Arr(pe, _) if pe == el)
+            {
+                let buf = self.stack_block(a.get_type().len() as u64)?;
+                let c = self.stacked(a, el, buf)?;
+                argv.push(self.basic(c).into());
+                continue;
+            }
             // a list of unknown type for a parameter declared a typed list:
             // converted here (the callee is compiled for the declared type)
             let what = format!("argument `{}` of `{path_s}`", pnames[i]);
@@ -9396,11 +9492,25 @@ impl<'ctx> Cg<'ctx, '_> {
                 let passed = if chars_at.is_none() { self.chars_passed(args) } else { None };
                 let mut chars_alt = passed.map(chars::CharsAlt::View);
                 let mut vals = Vec::new();
+                // (a map of numbers lent to a callee that cannot keep it:
+                // made in a stack block, a longer one on the heap)
+                let lend = self.lend_on_stack(id(e), fid);
                 for (i, a) in args.iter().enumerate() {
                     if chars_at == Some(i) {
                         let (v, ascii) = self.chars_arg(a)?;
                         chars_alt = Some(chars::CharsAlt::Branch(i, ascii));
                         vals.push(v);
+                    } else if lend.get(i).copied().unwrap_or(false)
+                        && matches!(a.kind, ExprKind::Prim { prim: Prim::Each, .. })
+                        && matches!(self.ty_of(a), Ty::Arr(El::I64 | El::F64, _))
+                        && fixed(self.ty_of(a)).is_none()
+                    {
+                        let cap = mimic_ir::escape::expr_len(a).unwrap_or(LEND_SHORT).min(LEND_SHORT);
+                        let buf = self.stack_block(cap)?;
+                        self.stack_out = Some((buf, cap));
+                        let v = self.expr(a);
+                        self.stack_out = None;
+                        vals.push(v?);
                     } else {
                         vals.push(self.expr(a)?);
                     }
@@ -11796,6 +11906,9 @@ impl<'ctx> Cg<'ctx, '_> {
         // measured 3-13% slower on Zen 3 (the rows stored just before the
         // test's wide loads read them); arm64 7-17% faster
         let sized_ok = !self.is_x86();
+        // (each row lent to the test alone, which is pure and gives a truth
+        // value: made in a stack block, not on the heap)
+        let on_stack = self.stack_budget_bytes() > 0 && !self.cur_fid.is_none_or(|f| mimic_ir::Hints::in_cycle(self, f));
         // the test: its function, what it captures, and an i32 0 when it is
         // the native kind (a fresh native stack)
         let (test, tcaps, native): (FunctionValue<'ctx>, Vec<(String, Ty)>, bool) = match &args[1].kind {
@@ -11864,8 +11977,18 @@ impl<'ctx> Cg<'ctx, '_> {
                 let ExprKind::Prim { args: ia, .. } = &ma[0].kind else { unreachable!() };
                 let ExprKind::Lambda { params, body } = &ma[1].kind else { unreachable!() };
                 let caps = self.captures(params, body);
-                let (mf, _, _) = self.lambda_fn_with(&ma[1], &caps)?;
                 let mt = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&ma[1]))).map(|(_, rt)| *rt).unwrap_or(row_t);
+                // (a row of a length known only when running: made in a stack
+                // block handed to the maker, the test being pure)
+                let cap = mimic_ir::escape::expr_len(body).unwrap_or(LEND_SHORT).min(LEND_SHORT);
+                let stack_row = on_stack && fixed(mt).is_none() && matches!(body.kind, ExprKind::Prim { prim: Prim::Each, .. }) && matches!(mt, Ty::Arr(El::I64 | El::F64, _));
+                if stack_row {
+                    self.pending_stack = Some(cap);
+                }
+                let made_fn = self.lambda_fn_with(&ma[1], &caps);
+                self.pending_stack = None;
+                let (mf, _, _) = made_fn?;
+                let buf = if stack_row { Some(self.stack_block(cap)?) } else { None };
                 let nv = self.expr(&ia[0])?;
                 let n = self.to_i64(nv)?;
                 // (as ⍳ itself: a negative count stops the program)
@@ -11878,7 +12001,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.call_rt("mim_panic", &[m.into()])?;
                 self.b.build_unreachable().s()?;
                 self.b.position_at_end(ok_bb);
-                let mcaps = load_caps(self, &caps)?;
+                let mut mcaps = load_caps(self, &caps)?;
+                mcaps.extend(buf.map(BasicMetadataValueEnum::from));
                 (n, Some((mf, mcaps, mt)), None)
             }
             None => {
@@ -11908,6 +12032,10 @@ impl<'ctx> Cg<'ctx, '_> {
                 // (a row of a length the program states comes in registers:
                 // put on the heap for the test, released after it)
                 let r = match self.val_of(r, *mt, true) {
+                    V::A(a, el) if on_stack => {
+                        let buf = self.stack_block(a.get_type().len() as u64)?;
+                        self.stacked(a, el, buf)?
+                    }
                     V::A(a, el) => self.boxed_in_runs(a, el)?,
                     v => self.boxed(v)?,
                 };

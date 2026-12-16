@@ -1,0 +1,2 @@
+Changed
+- A list of numbers made only to be lent to a call that cannot keep it (a pure function giving a number, a truth value or nothing) is made in a stack block of the caller instead of on the heap: a map handed straight to such a call, a short list in registers handed to one, and the rows `all(rows ¨ test)` / `any(rows ¨ test)` makes one at a time (a grid's columns and boxes). `gridcheck`: 9% fewer instructions, about 20% fewer cycles on an M3 Pro.

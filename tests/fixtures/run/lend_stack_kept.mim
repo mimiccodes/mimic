@@ -1,0 +1,33 @@
+module main
+
+// lists lent to calls that keep or give them back stay on the heap: a
+// function returning its list, one putting it in a record, one changing
+// it, and a function of a cycle (each frame would hold its blocks). Each
+// result is read after the next call has made a list of its own.
+
+type Box = { xs: [i64], n: i64 }
+
+fn same(xs: [i64]) -> [i64] { xs }
+
+fn boxed(xs: [i64]) -> Box { Box { xs: xs, n: ≢ xs } }
+
+fn bumped(xs: [i64]) -> [i64] { put(xs, 0, xs[0] + 100) }
+
+fn total(xs: [i64]) -> i64 { +/ xs }
+
+fn down(n: i64) -> i64 { if n == 0 { 0 } else { total(⍳ 5 ¨ (i => i + n)) + down(n - 1) } }
+
+fn main() {
+    let a = same(⍳ 4 ¨ (i => i))
+    let b = same(⍳ 4 ¨ (i => 10 * i))
+    let c = same([7 8 9])
+    let d = same([4 5 6])
+    print("{a} {b} {c} {d}")
+    let p = boxed(⍳ 3 ¨ (i => i + 1))
+    let q = boxed([5 6])
+    print("{p.xs} {p.n} {q.xs} {q.n}")
+    let r = bumped(⍳ 3 ¨ (i => i))
+    let s = bumped([1 1 1])
+    print("{r} {s} {total(r)}")
+    print(down(50))
+}
