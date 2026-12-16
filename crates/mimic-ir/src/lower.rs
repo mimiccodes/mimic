@@ -327,7 +327,7 @@ impl Lower<'_> {
         let arm = &arms[0];
         // (the last arm of a match on a union: the checker has every case
         // covered, so it matches whatever is left)
-        let test = if arms.len() == 1 && self.own_union_ty(vt) { None } else { self.test(r, v, vt, &arm.pat)? };
+        let test = if arms.len() == 1 && self.own_union_ty(vt) && arm.guard.is_none() { None } else { self.arm_test(r, v, vt, arm)? };
         let mark = self.env.len();
         let out = match test {
             // always matches: this arm, whatever follows
@@ -357,6 +357,35 @@ impl Lower<'_> {
             }
         };
         Some(out)
+    }
+
+    /// Whether `v` matches `arm`: its pattern's test, then its guard (if
+    /// any) with the pattern's names bound, only where the pattern
+    /// matched. None when it always matches.
+    fn arm_test(&mut self, r: &mut Region, v: Val, vt: Ty, arm: &Arm) -> Option<Option<Val>> {
+        let t = self.test(r, v, vt, &arm.pat)?;
+        let Some(g) = &arm.guard else { return Some(t) };
+        if self.ty(g)? != Ty::Bool {
+            return None;
+        }
+        let mut gr = Region::default();
+        let mark = self.env.len();
+        let gv = self.bind(&mut gr, v, vt, &arm.pat).and_then(|_| self.expr(&mut gr, g));
+        self.env.truncate(mark);
+        let gv = gv?;
+        Some(Some(match t {
+            None => {
+                r.insts.append(&mut gr.insts);
+                gv
+            }
+            Some(c) => {
+                gr.result = Some(gv);
+                let mut no = Region::default();
+                let f = self.emit(&mut no, Ty::Bool, Op::Bool(false), g.span);
+                no.result = Some(f);
+                self.emit(r, Ty::Bool, Op::If { cond: c, then: gr, els: no }, g.span)
+            }
+        }))
     }
 
     /// Whether `v` matches `pat`: None when it always does, else a truth
@@ -1399,14 +1428,18 @@ impl Lower<'_> {
                                 }
                             }
                         }
-                        // `xs[i] = x` of a list of i64 or of bytes on the
-                        // heap: a put
+                        // `xs[i] = x` of a list of i64, of bytes or of f64
+                        // on the heap: a put
                         Some(ix) => {
-                            if !matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::U8, 0))) {
-                                self.why_not(format!("line {}:{}: `{name}[…] = …` on a `{}` (not covered yet)", asp.line, asp.col, t.name()));
-                                return None;
-                            }
-                            if self.ty(ix)? != Ty::I64 || self.ty(value)? != Ty::I64 {
+                            let want = match t {
+                                Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::U8, 0)) => Ty::I64,
+                                Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F64, 0)) => Ty::F64,
+                                _ => {
+                                    self.why_not(format!("line {}:{}: `{name}[…] = …` on a `{}` (not covered yet)", asp.line, asp.col, t.name()));
+                                    return None;
+                                }
+                            };
+                            if self.ty(ix)? != Ty::I64 || self.ty(value)? != want {
                                 return None;
                             }
                             let iv = self.expr(r, ix)?;
@@ -2284,6 +2317,15 @@ impl Lower<'_> {
             let ok = (xt == et && (!matches!(et, Ty::Agg(_)) || matches!(el, mimic_check::types::El::Obj(_)))) || short_row;
             return ok.then_some((op, args));
         }
+        // a list of f64: put and push of floats
+        let floats = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F64, 0));
+        if op != "concat" && self.ty(&args[0])? == floats && self.ty(e)? == floats {
+            let ok = match op {
+                "put" => self.ty(&args[1]) == Some(Ty::I64) && self.ty(&args[2]) == Some(Ty::F64),
+                _ => self.ty(&args[1]) == Some(Ty::F64),
+            };
+            return ok.then_some((op, args));
+        }
         if self.ty(&args[0])? != list || self.ty(e)? != list {
             return None;
         }
@@ -3105,10 +3147,11 @@ impl Lower<'_> {
             }
             // match on a number, a truth value or a value kept in registers:
             // each arm's test, then the arm (its names bound) or the next;
-            // the last arm must always match (no guards yet)
+            // the last arm must always match (a guard is tested with the
+            // arm's names bound, where its pattern matched)
             ExprKind::Match { scrut, arms } if !arms.is_empty() => {
                 let st = self.ty(scrut)?;
-                if !(matches!(st, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_)) || self.own_union_ty(st)) || arms.iter().any(|a| a.guard.is_some()) {
+                if !(matches!(st, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_)) || self.own_union_ty(st)) {
                     return None;
                 }
                 let v = self.expr(r, scrut)?;
@@ -3359,6 +3402,27 @@ fn assigned(b: &Block, out: &mut Vec<String>) {
     });
 }
 
+/// The names `b` assigns a whole value (`x = …`, not `xs[i] = …`), as
+/// [`assigned`] finds them.
+fn assigned_whole(b: &Block, out: &mut Vec<String>) {
+    fn scan(b: &Block, out: &mut Vec<String>) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Assign { name, index: None, .. } if !out.contains(name) => out.push(name.clone()),
+                Stmt::While { body, .. } => scan(body, out),
+                Stmt::LetElse { els, .. } => scan(els, out),
+                _ => {}
+            }
+        }
+    }
+    scan(b, out);
+    b.walk(&mut |x| {
+        if let Some(bb) = block_of(x) {
+            scan(bb, out);
+        }
+    });
+}
+
 /// Whether the statements of a loop's body `break` from it (in the body,
 /// or in the branches of its `if`s and blocks run as statements; a nested
 /// loop's are its own).
@@ -3416,6 +3480,65 @@ fn for_counter<'e>(cond: &'e Expr, body: &Block) -> Option<(&'e str, &'e Expr)> 
         return None;
     }
     Some((&i[0], rhs))
+}
+
+/// A `while` over an index as a person writes it: `while i < n { …; i +=
+/// 1 }` (`i = i + 1`), `n` a number, a variable or the length of one that
+/// the loop does not change (`assigned`: what it changes), and `i` changed
+/// only by that last statement. The counter's name, the bound and the
+/// body's statements before that one (the syntax tree's own: the types
+/// are known by where its expressions are).
+fn while_counter<'e, 'b>(cond: &'e Expr, body: &'b Block, assigned_names: &[String]) -> Option<(&'e str, &'e Expr, &'b [Stmt])> {
+    let ExprKind::Binary { op: BinOp::Lt, lhs, rhs } = &cond.kind else { return None };
+    let ExprKind::Path(i) = &lhs.kind else { return None };
+    if i.len() != 1 {
+        return None;
+    }
+    let fixed = |p: &[String]| p.len() == 1 && p[0] != i[0] && !assigned_names.contains(&p[0]);
+    // (a list only written by index keeps its length)
+    let mut whole = Vec::new();
+    assigned_whole(body, &mut whole);
+    let ok_hi = match &rhs.kind {
+        ExprKind::Int(_) => true,
+        ExprKind::Path(p) => fixed(p),
+        ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 => matches!(&args[0].kind, ExprKind::Path(p) if p.len() == 1 && p[0] != i[0] && !whole.contains(&p[0])),
+        _ => false,
+    };
+    if !ok_hi {
+        return None;
+    }
+    // (the last statement, or the block's tail: `i += 1` as the parser
+    // writes it, `{ let __v = i + 1; i = __v }`)
+    let tail_stmt = body.tail.as_deref().map(|t| Stmt::Expr(t.clone()));
+    let (last, before) = match &tail_stmt {
+        Some(t) => (t, body.stmts.as_slice()),
+        None => body.stmts.split_last()?,
+    };
+    let value = match last {
+        Stmt::Assign { name, index: None, value, .. } if *name == i[0] => value,
+        Stmt::Expr(Expr { kind: ExprKind::Block(b), .. }) => match (b.stmts.as_slice(), &b.tail) {
+            ([Stmt::Let { name: v, mutable: false, ty: None, value, .. }, Stmt::Assign { name, index: None, value: back, .. }], None) if *name == i[0] && matches!(&back.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == *v) => value,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let ExprKind::Binary { op: BinOp::Add, lhs: a, rhs: one } = &value.kind else { return None };
+    if !matches!(&a.kind, ExprKind::Path(p) if *p == *i) || !matches!(one.kind, ExprKind::Int(1)) {
+        return None;
+    }
+    let rest = Block { stmts: before.to_vec(), tail: None, span: body.span };
+    let mut inner = Vec::new();
+    assigned(&rest, &mut inner);
+    if inner.contains(&i[0]) {
+        return None;
+    }
+    // (nor bound anew inside: the last statement would change that one)
+    let mut bound = Vec::new();
+    rest.bound_names(&mut bound);
+    if bound.contains(&i[0]) {
+        return None;
+    }
+    Some((&i[0], rhs, before))
 }
 
 impl Lower<'_> {
@@ -3703,11 +3826,11 @@ impl Lower<'_> {
 
     /// The type of a `match`'s value when the IR tests its arms itself
     /// (as `arms`: a number, a truth value, a value in registers or a
-    /// union, no guards).
+    /// union, guards included).
     fn match_on(&mut self, scrut: &Expr, arms: &[Arm], span: mimic_syntax::Span) -> Option<Ty> {
         let vt = self.ty(scrut)?;
-        if arms.is_empty() || !(matches!(vt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_)) || self.own_union_ty(vt)) || arms.iter().any(|a| a.guard.is_some()) {
-            return self.why_not(format!("line {}:{}: a `match` changing variables or leaving a loop, on a value of another kind or with a guard (not covered yet)", span.line, span.col)).map(|_| vt);
+        if arms.is_empty() || !(matches!(vt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_)) || self.own_union_ty(vt)) {
+            return self.why_not(format!("line {}:{}: a `match` changing variables or leaving a loop, on a value of another kind (not covered yet)", span.line, span.col)).map(|_| vt);
         }
         Some(vt)
     }
@@ -3721,7 +3844,7 @@ impl Lower<'_> {
             ExprKind::Block(b) => BranchOf::Block(b),
             _ => BranchOf::Expr(&arm.body),
         };
-        let test = if arms.len() == 1 && self.own_union_ty(vt) { None } else { self.test(g, v, vt, &arm.pat)? };
+        let test = if arms.len() == 1 && self.own_union_ty(vt) && arm.guard.is_none() { None } else { self.arm_test(g, v, vt, arm)? };
         let mark = self.env.len();
         let out = match test {
             None => {
@@ -3751,7 +3874,7 @@ impl Lower<'_> {
     #[allow(clippy::too_many_arguments)]
     fn step_arms(&mut self, g: &mut Region, v: Val, vt: Ty, arms: &[Arm], rest: &[Item], st: &LoopState, floor: usize, span: mimic_syntax::Span) -> Option<Val> {
         let arm = &arms[0];
-        let test = if arms.len() == 1 && self.own_union_ty(vt) { None } else { self.test(g, v, vt, &arm.pat)? };
+        let test = if arms.len() == 1 && self.own_union_ty(vt) && arm.guard.is_none() { None } else { self.arm_test(g, v, vt, arm)? };
         let mark = self.env.len();
         let mut more = vec![Item::Expr(&arm.body)];
         more.extend_from_slice(rest);
@@ -3847,7 +3970,20 @@ impl Lower<'_> {
         if let Some((i, hi)) = counter {
             let state: Vec<String> = names.iter().filter(|n| *n != i).cloned().collect();
             if !state.is_empty() {
-                return self.counted_loop(r, i, hi, body, state, span).map(|_| None);
+                return self.counted_loop(r, i, hi, &body.stmts, body.tail.as_deref(), state, span).map(|_| None);
+            }
+        }
+        // `while i < n { …; i += 1 }`, `n` not changed in the loop and `i`
+        // only by its last statement: the same counted loop, `i` then
+        // `max(n, i)` as the `while` leaves it
+        if let Some((i, hi, rest)) = while_counter(cond, body, &names).filter(|_| !breaks && !block_returns(body)) {
+            let state: Vec<String> = names.iter().filter(|n| *n != i).cloned().collect();
+            // (a counter and a bound of i64, else the `while` as it is)
+            let ints = self.values_of(&[i.to_string()]).is_some_and(|v| self.types[v[0].0 as usize] == Ty::I64) && self.ty(hi) == Some(Ty::I64);
+            if !state.is_empty() && ints {
+                let top = self.counted_loop(r, i, hi, rest, None, state, span)?;
+                self.env.push((i.to_string(), top, Ty::I64));
+                return Some(None);
             }
         }
         // (a `return` inside: the function's result a number, a truth
@@ -3946,7 +4082,8 @@ impl Lower<'_> {
     /// A `for` with no `break` over `lo ‥ hi` (`i`'s value now, and `hi`):
     /// a loop of `hi - lo` steps (none when below), `i` the step's index
     /// plus `lo`, its state the variables `state` the body changes.
-    fn counted_loop(&mut self, r: &mut Region, i: &str, hi: &Expr, body: &Block, state: Vec<String>, span: mimic_syntax::Span) -> Option<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn counted_loop(&mut self, r: &mut Region, i: &str, hi: &Expr, stmts: &[Stmt], tail: Option<&Expr>, state: Vec<String>, span: mimic_syntax::Span) -> Option<Val> {
         let lo = self.values_of(&[i.to_string()])?[0];
         if self.types[lo.0 as usize] != Ty::I64 || self.ty(hi)? != Ty::I64 {
             return None;
@@ -3971,7 +4108,7 @@ impl Lower<'_> {
         self.unpack(&mut g, var, &state, &tys, state.len(), false, span);
         let iv = self.emit(&mut g, Ty::I64, Op::Bin(BinOp::Add, lo, index), span);
         self.env.push((i.to_string(), iv, Ty::I64));
-        let out = self.stmts_in(&mut g, &body.stmts, body.tail.as_deref(), body.span, mark, true).and_then(|_| self.values_of(&state));
+        let out = self.stmts_in(&mut g, stmts, tail, span, mark, true).and_then(|_| self.values_of(&state));
         self.env.truncate(mark);
         let out = out?;
         if out.iter().zip(&tys).any(|(v, t)| self.types[v.0 as usize] != *t) {
@@ -3980,7 +4117,7 @@ impl Lower<'_> {
         g.result = Some(self.pack(&mut g, out, ty, span));
         let v = self.emit(r, ty, Op::Loop { init, var, count: Some(count), index: Some(index), done: None, step: g, moved: false, extra: Vec::new() }, span);
         self.unpack(r, v, &state, &tys, state.len(), false, span);
-        Some(())
+        Some(top)
     }
 
     /// The rest of a loop's step, `items` in turn: the state's next value.

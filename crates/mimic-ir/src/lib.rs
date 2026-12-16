@@ -954,7 +954,46 @@ pub fn list_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Reg
     cur != var && step.result == Some(cur)
 }
 
-/// The lists of i64 in a loop's state of parts (`var`, of type `Ty::Parts`
+/// A loop whose state is a list of f64 (`var`) changed only by `put` and
+/// `push` handed over, and otherwise only read, in its step (as
+/// [`list_in_registers`] asks of a list of i64, without its concats and
+/// loops), and only read in `done`: `var` and its changes, which the loop
+/// alone holds as it runs once the list is made held once when it starts.
+pub fn list_held_chain(var: Val, done: Option<&Region>, step: &Region) -> Option<Vec<Val>> {
+    let reads_only = |r: &Region, cur: Val| {
+        r.result != Some(cur)
+            && r.insts.iter().all(|i| match &i.op {
+                Op::Len(_) => true,
+                Op::Index(_, k, _, _) => *k != cur,
+                op => !op.operands().contains(&cur) && op.regions().iter().all(|r| !r.mentions(cur)),
+            })
+    };
+    if done.is_some_and(|d| !reads_only(d, var)) {
+        return None;
+    }
+    let mut chain = vec![var];
+    let mut cur = var;
+    for i in &step.insts {
+        match &i.op {
+            Op::Len(_) => {}
+            Op::Index(_, k, _, _) if *k != cur => {}
+            Op::Push { list, value, moved: true } if *list == cur && *value != cur => cur = i.dst,
+            Op::Put { list, index, value, moved: true } if *list == cur && *index != cur && *value != cur => cur = i.dst,
+            op => {
+                if chain.iter().any(|c| op.operands().contains(c) || op.regions().iter().any(|r| r.mentions(*c))) {
+                    return None;
+                }
+                continue;
+            }
+        }
+        if cur != *chain.last()? {
+            chain.push(cur);
+        }
+    }
+    (cur != var && step.result == Some(cur)).then_some(chain)
+}
+
+/// The lists of i64 or f64 in a loop's state of parts (`var`, of type `Ty::Parts`
 /// whose parts are `parts`) that only the loop holds as it runs: in its
 /// step, part `k` taken, then only read (`xs[i]`, `≢ xs`) or changed by
 /// `put`/`push` handed over (each a change of the last), the last change
@@ -975,7 +1014,7 @@ pub fn parts_held_lists(var: Val, parts: &[mimic_check::types::Ty], done: Option
     let Some(Inst { op: Op::Pack { .. }, .. }) = step.result.and_then(|r| step.insts.last().filter(|i| i.dst == r)) else { return Vec::new() };
     let mut out = Vec::new();
     for (k, t) in parts.iter().enumerate() {
-        if *t != T::Arr(El::I64, 0) {
+        if *t != T::Arr(El::I64, 0) && *t != T::Arr(El::F64, 0) {
             continue;
         }
         let k = k as u32;
@@ -1529,8 +1568,8 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 }
             }
             Op::Put { list, index, value, .. } => {
-                if ty(*list, types)? != i.ty || ty(*index, types)? != Ty::I64 || ty(*value, types)? != Ty::I64 || !int_list(i.ty) {
-                    return Err(format!("{}: put {} is not of a list of i64 or bytes", f.name, i.dst));
+                if ty(*list, types)? != i.ty || ty(*index, types)? != Ty::I64 || Some(ty(*value, types)?) != num_list(i.ty) {
+                    return Err(format!("{}: put {} is not of a list of i64, bytes or f64", f.name, i.dst));
                 }
             }
             // (a record or a list onto a list of them)
@@ -1540,8 +1579,8 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 }
             }
             Op::Push { list, value, .. } => {
-                if ty(*list, types)? != i.ty || ty(*value, types)? != Ty::I64 || !int_list(i.ty) {
-                    return Err(format!("{}: push {} is not of a list of i64 or bytes", f.name, i.dst));
+                if ty(*list, types)? != i.ty || Some(ty(*value, types)?) != num_list(i.ty) {
+                    return Err(format!("{}: push {} is not of a list of i64, bytes or f64", f.name, i.dst));
                 }
             }
             Op::Join(ps) => {
@@ -1708,9 +1747,19 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
     Ok(())
 }
 
-/// A list `put` and `push` store numbers into: of i64, or of bytes.
+/// A list of i64 or of bytes.
 fn int_list(t: Ty) -> bool {
-    matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::U8, 0)))
+    num_list(t) == Some(Ty::I64)
+}
+
+/// A list `put` and `push` store numbers into (of i64 or of bytes, their
+/// numbers i64; of f64): the type of those numbers.
+fn num_list(t: Ty) -> Option<Ty> {
+    match t {
+        Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::U8, 0)) => Some(Ty::I64),
+        Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F64, 0)) => Some(Ty::F64),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

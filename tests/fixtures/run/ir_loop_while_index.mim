@@ -1,0 +1,96 @@
+module main
+
+// `while i < n { …; i += 1 }` over an index: a counted range when `n` (a
+// number, a variable, or the length of a list only written by index) does
+// not change in the loop and `i` changes only by its last statement; `i`
+// after the loop as the `while` leaves it
+
+fn sum_while(xs: [i64]) -> (i64, i64) {
+    let mut s = 0
+    let mut i = 0
+    while i < ≢ xs {
+        s += xs[i]
+        i += 1
+    }
+    (s, i)
+}
+
+fn double_in_place(xs: [f64]) -> [f64] {
+    let mut a = xs
+    let mut i = 0
+    while i < ≢ a {
+        a[i] = a[i] * 2.0
+        i = i + 1
+    }
+    a
+}
+
+fn from_to(lo: i64, hi: i64) -> (i64, i64) {
+    let mut i = lo
+    let n = hi
+    let mut c = 0
+    while i < n {
+        c += i
+        i += 1
+    }
+    (c, i)
+}
+
+fn squares(n: i64) -> [i64] {
+    let mut out = [0]
+    let mut i = 1
+    while i < n {
+        out = push(out, i * i)
+        i += 1
+    }
+    out
+}
+
+fn not_counted(xs: [i64]) -> i64 {
+    // the counter changed elsewhere too: a plain `while`
+    let mut i = 0
+    let mut s = 0
+    while i < ≢ xs {
+        if xs[i] < 0 { i += 1 }
+        s += xs[i]
+        i += 1
+    }
+    s
+}
+
+fn grows(n: i64) -> [i64] {
+    // the bound's list grows in the loop: a plain `while`
+    let mut out = [1]
+    let mut i = 0
+    while i < ≢ out {
+        if ≢ out < n { out = push(out, out[i] * 2) }
+        i += 1
+    }
+    out
+}
+
+fn reads_past(xs: [i64], k: i64) -> i64 {
+    let mut s = 0
+    let mut i = 0
+    while i < k {
+        s += xs[i]
+        i += 1
+    }
+    s
+}
+
+fn main() {
+    print(sum_while(⍳ 10))
+    print(sum_while([]))
+    print(double_in_place([1.5, -2.0, 0.0]))
+    print(double_in_place([]))
+    print(from_to(3, 7))
+    print(from_to(7, 3))
+    print(from_to(-2, 0))
+    print(squares(0))
+    print(squares(6))
+    print(not_counted([1, -1, 5, 7]))
+    print(grows(5))
+    print(reads_past(⍳ 5, 5))
+    print(reads_past(⍳ 5, 0))
+}
