@@ -165,10 +165,14 @@ impl<'ctx> Cg<'ctx, '_> {
         self.chars_call_ok(site, callee, j).then_some(j)
     }
 
-    /// In a view version: the argument a call hands the view on as.
-    pub(crate) fn chars_passed(&self, args: &[Expr]) -> Option<usize> {
-        self.chars_mode.as_ref()?;
-        args.iter().position(|a| self.chars_view(a))
+    /// In a view version, or where a chars variable is its text: the
+    /// argument a call hands the view on as (to a version over it).
+    pub(crate) fn chars_passed(&mut self, site: usize, fid: FnId, args: &[Expr]) -> Option<usize> {
+        if self.chars_mode.is_some() {
+            return args.iter().position(|a| self.chars_view(a));
+        }
+        let j = args.iter().position(|a| self.chars_view(a))?;
+        self.chars_call_ok(site, fid, j).then_some(j)
     }
 
     /// The argument `chars(s)` of such a call: `s` (held, all ASCII) or its
@@ -226,12 +230,22 @@ impl<'ctx> Cg<'ctx, '_> {
     /// Whether `e` names the view of the version being compiled.
     pub(crate) fn chars_view(&self, e: &Expr) -> bool {
         let ExprKind::Path(p) = &e.kind else { return false };
-        p.len() == 1 && self.chars_slot.is_some() && self.lookup(&p[0]).map(|l| l.slot) == self.chars_slot
+        if p.len() != 1 {
+            return false;
+        }
+        if self.chars_slot.is_some() {
+            return self.lookup(&p[0]).map(|l| l.slot) == self.chars_slot;
+        }
+        matches!(&self.dual, Some((n, Dual::View)) if *n == p[0]) && self.lookup(&p[0]).is_some()
     }
 
     /// The view's text (lent).
     fn chars_text(&mut self) -> R<PointerValue<'ctx>> {
-        let slot = self.chars_slot.ok_or("internal compiler error: no chars view")?;
+        let slot = match (self.chars_slot, &self.dual) {
+            (Some(s), _) => s,
+            (None, Some((n, Dual::View))) => self.lookup(n).ok_or("internal compiler error: no chars variable")?.slot,
+            _ => return Err("internal compiler error: no chars view".into()),
+        };
         Ok(self.b.build_load(self.ptr, slot, "view").s()?.into_pointer_value())
     }
 
@@ -273,5 +287,257 @@ impl<'ctx> Cg<'ctx, '_> {
         let (tab, at) = self.letters();
         let x = unsafe { self.b.build_in_bounds_gep(at, tab, &[self.ctx.i64_type().const_zero(), c], "letter").s()? };
         Ok(V::P(x, false))
+    }
+}
+
+/// What a chars variable (`let cs = chars(s)`, see `dual_lets`) holds
+/// where code reading it is compiled.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Dual {
+    /// not known: the expression reading it is made twice (dual_expr)
+    Unknown,
+    /// its text, all ASCII: read as a view
+    View,
+    /// the list of one-letter texts, as before
+    List,
+}
+
+impl<'ctx> Cg<'ctx, '_> {
+    /// The `let cs = chars(s)` of the function being compiled (its body's
+    /// own statements) to keep as the text itself where the text is ASCII:
+    /// the name bound nowhere else in the function, and every read of it
+    /// one a view answers (`cs[i]` by a number, `≢ cs`, handed to a function
+    /// reading it as a view, in lambdas too), with at most one other (made
+    /// a list there, as `chars` made it before) outside lambdas and loops.
+    /// The ids of their values.
+    pub(crate) fn dual_lets(&mut self, k: &Key) -> HashSet<usize> {
+        let mut out = HashSet::new();
+        let FnKind::User(decl) = &self.p.fns[k.0].kind else { return out };
+        if !self.heap_ok_target() {
+            return out;
+        }
+        let body = &decl.body;
+        let mut bound = Vec::new();
+        body.bound_names(&mut bound);
+        bound.extend(decl.params.iter().map(|p| p.name.clone()));
+        // (reads outside lambdas and loops: made once)
+        let mut once: HashSet<usize> = HashSet::new();
+        let top = |x: &Expr, once: &mut HashSet<usize>| {
+            let mut inner = HashSet::new();
+            x.walk(&mut |y| match &y.kind {
+                ExprKind::Lambda { body, .. } => body.walk(&mut |z| {
+                    inner.insert(id(z));
+                }),
+                ExprKind::Arms { body, .. } => body.walk(&mut |z| {
+                    inner.insert(id(z));
+                }),
+                _ => {}
+            });
+            x.walk(&mut |y| {
+                if !inner.contains(&id(y)) {
+                    once.insert(id(y));
+                }
+            });
+        };
+        for s in &body.stmts {
+            match s {
+                Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } | Stmt::Expr(value) | Stmt::LetElse { value, .. } => top(value, &mut once),
+                Stmt::Return(Some(value), _) => top(value, &mut once),
+                _ => {}
+            }
+        }
+        if let Some(t) = &body.tail {
+            top(t, &mut once);
+        }
+        for s in &body.stmts {
+            let Stmt::Let { name, mutable: false, ty: None, value, .. } = s else { continue };
+            if bound.iter().filter(|n| *n == name).count() != 1 {
+                continue;
+            }
+            let Some(a) = self.prelude_call(value, "chars") else { continue };
+            if self.ty_of(a) != Ty::Arr(El::Char, 0) || self.ty_of(value) != Ty::Arr(El::Str, 0) {
+                continue;
+            }
+            let is_name = |x: &Expr| matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == *name);
+            let (mut total, mut fine) = (0usize, 0usize);
+            let mut other = Vec::new();
+            let mut calls = Vec::new();
+            let mut walk = |x: &Expr| match &x.kind {
+                ExprKind::Path(_) if is_name(x) => total += 1,
+                ExprKind::Index { base, index } if is_name(base) && self.ty_of(index) == Ty::I64 => fine += 1,
+                ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 && is_name(&args[0]) => fine += 1,
+                ExprKind::Call { callee, args } if args.iter().filter(|a| is_name(a)).count() == 1 => {
+                    let j = args.iter().position(is_name).unwrap_or(0);
+                    if let ExprKind::Path(cp) = &callee.kind
+                        && let Some(Resolved::Fn(g)) = self.p.lookup(self.cur_mod, cp)
+                    {
+                        calls.push((id(x), g, j, id(&args[j])));
+                    }
+                }
+                _ => {}
+            };
+            body.walk(&mut walk);
+            let mut fine_ids: HashSet<usize> = HashSet::new();
+            for (site, g, j, arg) in calls {
+                if self.chars_call_ok(site, g, j) {
+                    fine += 1;
+                    fine_ids.insert(arg);
+                }
+            }
+            // (the reads no view answers: those outside the forms above)
+            body.walk(&mut |x| {
+                if is_name(x) && !fine_ids.contains(&id(x)) {
+                    other.push(id(x));
+                }
+            });
+            let mut handled: HashSet<usize> = HashSet::new();
+            body.walk(&mut |x| match &x.kind {
+                ExprKind::Index { base, index } if is_name(base) && self.ty_of(index) == Ty::I64 => {
+                    handled.insert(id(&**base));
+                }
+                ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 && is_name(&args[0]) => {
+                    handled.insert(id(&args[0]));
+                }
+                _ => {}
+            });
+            let rest: Vec<usize> = other.into_iter().filter(|i| !handled.contains(i)).collect();
+            if fine == 0 || total != fine + rest.len() || rest.len() > 1 || rest.iter().any(|i| !once.contains(i)) {
+                continue;
+            }
+            out.insert(id(value));
+        }
+        out
+    }
+
+    /// Whether `name` is the chars variable being compiled.
+    pub(crate) fn is_dual(&self, name: &str) -> bool {
+        matches!(&self.dual, Some((n, _)) if n == name)
+    }
+
+    /// Whether compiling `e` reads the chars variable whose text or list is
+    /// not known yet (itself, or a `let` computed where it is read).
+    pub(crate) fn dual_mentions(&self, e: &Expr) -> bool {
+        let Some((name, Dual::Unknown)) = &self.dual else { return false };
+        let mut names: Vec<&str> = vec![name.as_str()];
+        // (lazy and sunk lets reading it, read in turn)
+        loop {
+            let before = names.len();
+            for (n, v) in self.lazies.iter().chain(self.sunk.iter()) {
+                if names.contains(&n.as_str()) {
+                    continue;
+                }
+                let v = unsafe { &**v };
+                let mut hit = false;
+                v.walk(&mut |x| hit |= matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && names.contains(&p[0].as_str())));
+                if hit {
+                    names.push(n.as_str());
+                }
+            }
+            if names.len() == before {
+                break;
+            }
+        }
+        let mut hit = false;
+        e.walk(&mut |x| hit |= matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && names.contains(&p[0].as_str())));
+        hit
+    }
+
+    /// Whether `p` (text or list) is a text.
+    fn is_text_ptr(&mut self, p: PointerValue<'ctx>) -> R<IntValue<'ctx>> {
+        let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+        let kp = self.b.build_struct_gep(hdr, p, 1, "").s()?;
+        let kind = self.b.build_load(i64t, kp, "kind").s()?.into_int_value();
+        let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+        let want = if little { (1u64 << 32) | 3 } else { (3u64 << 32) | 1 };
+        self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "is_text").s()
+    }
+
+    /// `e`, reading the chars variable, made twice: once with it the text
+    /// (where the text is ASCII), once the list; the value of the one run.
+    pub(crate) fn dual_expr(&mut self, e: &Expr) -> R<V<'ctx>> {
+        let Some((name, _)) = self.dual.clone() else { return Err("internal compiler error: no chars variable".into()) };
+        let ty = self.ty_of(e);
+        let rt = if ty == Ty::Never { Ty::Dyn } else { ty };
+        let slot = self.lookup(&name).ok_or("internal compiler error: no chars variable")?.slot;
+        let p = self.b.build_load(self.ptr, slot, "chars_var").s()?.into_pointer_value();
+        let text = self.is_text_ptr(p)?;
+        let f = self.cur_fn.ok_or("internal compiler error: no function")?;
+        let (vb, lb, merge) = (self.ctx.append_basic_block(f, "chars_text"), self.ctx.append_basic_block(f, "chars_list"), self.ctx.append_basic_block(f, "chars_done"));
+        self.b.build_conditional_branch(text, vb, lb).s()?;
+        let mut incoming = Vec::new();
+        for (bb, mode) in [(vb, Dual::View), (lb, Dual::List)] {
+            self.b.position_at_end(bb);
+            self.dual = Some((name.clone(), mode));
+            let v = self.expr(e);
+            self.dual = Some((name.clone(), Dual::Unknown));
+            let v = v?;
+            if !self.terminated() {
+                let v = self.as_ty(v, rt, "value")?;
+                let v = self.own(v)?;
+                incoming.push((self.basic(v), self.b.get_insert_block().unwrap()));
+                self.b.build_unconditional_branch(merge).s()?;
+            }
+        }
+        self.b.position_at_end(merge);
+        if incoming.is_empty() {
+            self.b.build_unreachable().s()?;
+            self.dead_block();
+            return Ok(self.null());
+        }
+        let phi = self.b.build_phi(self.repr(rt), "chars_v").s()?;
+        for (v, bb) in &incoming {
+            phi.add_incoming(&[(v, *bb)]);
+        }
+        Ok(self.val_of(phi.as_basic_value(), rt, true))
+    }
+
+    /// The chars variable read as a list where no view answers: the text
+    /// made a list of one-letter texts there (owned), the list itself as
+    /// any variable is read; None when it reads as any variable.
+    pub(crate) fn dual_path(&mut self, name: &str) -> R<Option<V<'ctx>>> {
+        let mode = match &self.dual {
+            Some((n, m)) if n == name => *m,
+            _ => return Ok(None),
+        };
+        let Some(slot) = self.lookup(name).map(|l| l.slot) else { return Ok(None) };
+        let p = self.b.build_load(self.ptr, slot, name).s()?.into_pointer_value();
+        match mode {
+            Dual::List => Ok(None),
+            Dual::View => {
+                let l = self.call_rt("mim_std_chars", &[p.into()])?.ok_or("internal compiler error: chars")?;
+                Ok(Some(V::P(l.into_pointer_value(), true)))
+            }
+            Dual::Unknown => {
+                let text = self.is_text_ptr(p)?;
+                let f = self.cur_fn.ok_or("internal compiler error: no function")?;
+                let (vb, lb, done) = (self.ctx.append_basic_block(f, "chars_make"), self.ctx.append_basic_block(f, "chars_held"), self.ctx.append_basic_block(f, "chars_read"));
+                self.b.build_conditional_branch(text, vb, lb).s()?;
+                self.b.position_at_end(vb);
+                let l = self.call_rt("mim_std_chars", &[p.into()])?.ok_or("internal compiler error: chars")?.into_pointer_value();
+                let vend = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(lb);
+                self.call_rt("mim_retain", &[p.into()])?;
+                let lend = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(done);
+                let phi = self.b.build_phi(self.ptr, "chars_read").s()?;
+                phi.add_incoming(&[(&l, vend), (&p, lend)]);
+                Ok(Some(V::P(phi.as_basic_value().into_pointer_value(), true)))
+            }
+        }
+    }
+
+    /// `let cs = chars(s)` kept as the text where it is ASCII (dual_lets):
+    /// bound, its reads compiled as dual_expr says.
+    pub(crate) fn dual_bind(&mut self, name: &str, value: &Expr) -> R<()> {
+        let (v, _) = self.chars_arg(value)?;
+        let t = Ty::Arr(El::Str, 0);
+        let slot = self.entry_alloca(t, name)?;
+        self.b.build_store(slot, self.basic(v)).s()?;
+        self.scopes.last_mut().unwrap().push(Local { name: name.to_string(), slot, ty: t, owned: true, mutable: false, moves: false, range: None });
+        self.dual = Some((name.to_string(), Dual::Unknown));
+        Ok(())
     }
 }

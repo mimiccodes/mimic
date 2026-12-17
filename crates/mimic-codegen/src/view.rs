@@ -754,7 +754,8 @@ impl<'ctx> Cg<'ctx, '_> {
             ExprKind::Call { callee, args } if args.len() == 3 && self.view_callee(self.cur_mod, callee) == Some(Callee::Slice) && self.view_local(&args[0]).is_some() => {
                 let mut temps = Vec::new();
                 let W::T(a, n) = self.view_arg(e, Ty::Arr(El::Char, 0), &mut temps, &mut Vec::new())? else { return Err("internal compiler error: a view slice".into()) };
-                let r = self.call_rt_ptr("mim_str", &[a.into(), n.into()])?;
+                // (one ASCII letter: the shared text of it)
+                let r = self.call_rt_ptr("mim_text_of_bytes", &[a.into(), n.into()])?;
                 for t in temps {
                     self.drop_tmp(t)?;
                 }
@@ -897,7 +898,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.b.build_unconditional_branch(done).s()?;
                     self.b.position_at_end(no);
                 }
-                let made = self.call_rt("mim_str", &[a.into(), n.into()])?.unwrap().into_pointer_value();
+                let made = self.call_rt("mim_text_of_bytes", &[a.into(), n.into()])?.unwrap().into_pointer_value();
                 ins.push((made, self.b.get_insert_block().unwrap()));
                 self.b.build_unconditional_branch(done).s()?;
                 self.b.position_at_end(done);
