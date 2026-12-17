@@ -154,6 +154,10 @@ impl mimic_ir::Hints for Cg<'_, '_> {
         self.lends_at(spec, site, i)
     }
 
+    fn ret_block(&mut self, _at: mimic_check::FnId, spec: &std::rc::Rc<crate::types::Spec>, site: usize) -> Option<u64> {
+        self.ret_block_at(spec, site)
+    }
+
     fn stack_budget(&mut self) -> u64 {
         // (asked while lowering, before the function is being compiled)
         self.stack_budget_bytes()
@@ -645,6 +649,31 @@ impl<'ctx> Cg<'ctx, '_> {
                     let b = get(vals, *v)?;
                     V::I(self.obj_tag(b)?)
                 }
+                // `if has(m, k) { … m[k] … }`: k's entry looked up once
+                // (≥ 0, or -1 when missing), and its value read there (as
+                // the old path does)
+                Op::MapFind { map, key, of } => {
+                    let Some(class) = crate::map_key_class(*of) else { return Err("internal compiler error: a lookup in a map of other kinds".into()) };
+                    let kv = get(vals, *key)?;
+                    let k: inkwell::values::BasicMetadataValueEnum = match class {
+                        'i' => self.to_i64(kv)?.into(),
+                        'f' => self.to_f64(kv)?.into(),
+                        _ => {
+                            let b = self.boxed(kv)?;
+                            self.basic(b).into()
+                        }
+                    };
+                    let m = self.basic(get(vals, *map)?);
+                    V::I(self.call_rt(&format!("mim_map_entry_{class}"), &[m.into(), k])?.ok_or("internal compiler error: mim_map_entry gave nothing")?.into_int_value())
+                }
+                Op::MapAt { map, entry, of } => {
+                    let Some((_, vk)) = crate::map_val_word(*of) else { return Err("internal compiler error: an entry of a map of other kinds".into()) };
+                    let m = self.basic(get(vals, *map)?);
+                    let e = self.to_i64(get(vals, *entry)?)?;
+                    let vkc = self.ctx.i64_type().const_int(vk, false);
+                    let w = self.call_rt("mim_map_word_at", &[m.into(), e.into(), vkc.into()])?.ok_or("internal compiler error: mim_map_word_at gave nothing")?.into_int_value();
+                    self.of_word(w, vk)?
+                }
                 Op::Payload(v) => {
                     let o = self.basic(get(vals, *v)?);
                     let x = self.call_rt_ptr("mim_obj_get", &[o.into(), self.ctx.i64_type().const_zero().into()])?;
@@ -768,8 +797,16 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.as_ty(r, ty, "value")?
                     } else {
                         self.chars_alt = chars_alt;
-                        let r = self.call_user(*site, *callee, a)?;
-                        self.as_ty(r, ty, "value")?
+                        // (a list it gives that stays here: made in a block
+                        // of this function, by the callee's `.into` version)
+                        if chars_alt.is_none()
+                            && let Some(cap) = self.stack_of(f, i.dst)
+                        {
+                            self.into_alt = Some(self.block_of(f, i.dst, cap)?);
+                        }
+                        let r = self.call_user(*site, *callee, a);
+                        self.into_alt = None;
+                        self.as_ty(r?, ty, "value")?
                     }
                 }
                 // another reference to a list or record that lives on
@@ -837,7 +874,10 @@ impl<'ctx> Cg<'ctx, '_> {
                         let from = self.reg_lists.get(&init_v.0).copied().filter(|_| *moved);
                         // (grown from a list made here, staying in the function:
                         // in a stack block of its own when it fits, escape.rs)
-                        let stack = f.stack.iter().find(|s| s.0 == i.dst).map(|s| s.1);
+                        let stack = match self.stack_of(f, i.dst) {
+                            Some(cap) => Some((self.block_of(f, i.dst, cap)?, cap)),
+                            None => None,
+                        };
                         let (v, regs) = self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals, from, stack)?;
                         if from.is_some() {
                             self.reg_lists.insert(i.dst.0, regs);
@@ -1409,9 +1449,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     // (of f64: their kind, floats stored)
                     let float = matches!(ty, Ty::Arr(El::F64, _));
                     let dt = if float { crate::fuse::dtype_of(El::F64) } else { 0 };
-                    let out = match f.stack.iter().find(|s| s.0 == i.dst) {
-                        Some(&(_, cap)) if ps.len() as u64 <= cap => {
-                            let buf = self.stack_block(cap)?;
+                    let out = match self.stack_of(f, i.dst) {
+                        Some(cap) if ps.len() as u64 <= cap => {
+                            let buf = self.block_of(f, i.dst, cap)?;
                             self.stack_header(&self.b, buf, dt, n)?;
                             V::P(buf, true)
                         }
@@ -1463,9 +1503,9 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.b.build_store(at(self, 2)?, i64t.const_int(kind, false)).s()?;
                     }
                     let np = i64t.const_int(ps.len() as u64, false);
-                    let r = match f.stack.iter().find(|s| s.0 == i.dst) {
-                        Some(&(_, cap)) => {
-                            let buf = self.stack_block(cap)?;
+                    let r = match self.stack_of(f, i.dst) {
+                        Some(cap) => {
+                            let buf = self.block_of(f, i.dst, cap)?;
                             let jf = self.module.get_function("mim_join_i64_into").unwrap_or_else(|| self.module.add_function("mim_join_i64_into", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
                             self.b.build_call(jf, &[table.into(), np.into(), buf.into(), i64t.const_int(cap, false).into()], "").s()?
                         }
@@ -1544,9 +1584,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     // unless it can be written over a list that dies here
                     let over = self.map_over(r, i, t, el, vals);
                     if over.is_none()
-                        && let Some(&(_, cap)) = f.stack.iter().find(|s| s.0 == i.dst)
+                        && let Some(cap) = self.stack_of(f, i.dst)
                     {
-                        let buf = self.stack_block(cap)?;
+                        let buf = self.block_of(f, i.dst, cap)?;
                         self.stack_out = Some((buf, cap));
                         let v = self.map_tree(t, &|v| get(vals, v), el, i.span, None);
                         self.stack_out = None;
@@ -2776,7 +2816,7 @@ impl<'ctx> Cg<'ctx, '_> {
     #[allow(clippy::too_many_arguments)]
     /// `stack`: the elements of the loop's stack block (escape.rs), when
     /// it has one.
-    fn ir_loop_regs(&mut self, f: &Function, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>, from: Option<RegList<'ctx>>, stack: Option<u64>) -> R<(V<'ctx>, RegList<'ctx>)> {
+    fn ir_loop_regs(&mut self, f: &Function, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>, from: Option<RegList<'ctx>>, stack: Option<(PointerValue<'ctx>, u64)>) -> R<(V<'ctx>, RegList<'ctx>)> {
         let i64t = self.ctx.i64_type();
         // the numbers the loop adds in all: its count times a step's pushes
         let extra = match (count, mimic_ir::loop_growth(var, step)) {
@@ -2788,7 +2828,7 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         let (x0, len0, room0) = match (from, stack, extra) {
             (Some(t), _, _) => t,
-            (None, Some(cap), Some(extra)) => self.loop_regs_start(init, cap, extra)?,
+            (None, Some((buf, cap)), Some(extra)) => self.loop_regs_start(init, buf, cap, extra)?,
             (None, _, _) => self.loop_regs_heap(init, extra)?,
         };
         let count_flag = self.count_loop()?;
@@ -2884,6 +2924,25 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok((V::P(p, true), (p, len, rp.as_basic_value().into_int_value())))
     }
 
+    /// The elements of the block value `v` of `f` is made in, when it has
+    /// one: on this function's stack (escape.rs), or, in the `.into`
+    /// version, the list it gives in its caller's block.
+    pub(crate) fn stack_of(&self, f: &Function, v: mimic_ir::Val) -> Option<u64> {
+        match f.ret_block {
+            Some((r, cap)) if r == v && self.into_buf.is_some() => Some(cap),
+            _ => f.stack.iter().find(|s| s.0 == v).map(|s| s.1),
+        }
+    }
+
+    /// That block: the caller's (the `.into` version's last parameter) or
+    /// a stack block of this function.
+    pub(crate) fn block_of(&self, f: &Function, v: mimic_ir::Val, cap: u64) -> R<PointerValue<'ctx>> {
+        match (f.ret_block, self.into_buf) {
+            (Some((r, _)), Some(buf)) if r == v => Ok(buf),
+            _ => self.stack_block(cap),
+        }
+    }
+
     /// A list loop's first state on the heap, held once and of i64, with
     /// room for the `extra` numbers its steps add when known (reserved
     /// once, not doubled step by step): its pointer, length and room.
@@ -2907,10 +2966,9 @@ impl<'ctx> Cg<'ctx, '_> {
     /// of a count known only when running) goes to the heap as any push
     /// past a list's room: the block's count is immortal, so its first
     /// push past it copies.
-    fn loop_regs_start(&mut self, init: V<'ctx>, cap: u64, extra: IntValue<'ctx>) -> R<RegList<'ctx>> {
+    fn loop_regs_start(&mut self, init: V<'ctx>, buf: PointerValue<'ctx>, cap: u64, extra: IntValue<'ctx>) -> R<RegList<'ctx>> {
         let i64t = self.ctx.i64_type();
         let fun = self.cur_fn.ok_or("internal compiler error: a loop outside a function")?;
-        let buf = self.stack_block(cap)?;
         let len0 = match init {
             V::A(a, _) => i64t.const_int(a.get_type().len() as u64, false),
             V::P(p, _) => {
