@@ -1408,7 +1408,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // larger than 2³¹ / 1024 summed in 64 bits as before (blocks of a few
         // made `catalan`'s and `bigmul`'s sums of products twice as slow)
         let narrow_acc = match mode {
-            Mode::Reduce(p @ (Prim::Sum | Prim::Maximum | Prim::Minimum), false) if self.opt_level >= 2 => node_range(&root).and_then(|(l, h)| {
+            Mode::Reduce(Red::Prim(p @ (Prim::Sum | Prim::Maximum | Prim::Minimum)), false) if self.opt_level >= 2 => node_range(&root).and_then(|(l, h)| {
                 let m = l.unsigned_abs().max(h.unsigned_abs());
                 let kb = if p == Prim::Sum { i32::MAX as u64 / m.max(1) } else { 1 << 62 };
                 (m <= i32::MAX as u64 && kb >= MIN_BLOCK).then_some(kb)
@@ -1468,7 +1468,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 _ => None,
             };
-            if let (Some(kb), Mode::Reduce(prim, _)) = (narrow_acc, mode) {
+            if let (Some(kb), Mode::Reduce(Red::Prim(prim), _)) = (narrow_acc, mode) {
                 let accd = cg.narrow_reduce(&root, &slots, prim, (lo, hi), kb, known_len)?;
                 let grain = load(cg, nslots + 1, i64t.into())?.into_int_value();
                 let k = cg.b.build_int_signed_div(lo, grain, "").s()?;
@@ -1646,7 +1646,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let f = self.cur_fn.unwrap();
         let entry = self.b.get_insert_block().unwrap();
         let (outer, body, bdone, done) = (self.ctx.append_basic_block(f, "nb_outer"), self.ctx.append_basic_block(f, "nb_body"), self.ctx.append_basic_block(f, "nb_block_done"), self.ctx.append_basic_block(f, "nb_done"));
-        let ident = self.identity(Mode::Reduce(prim, false), false);
+        let ident = self.identity(Mode::Reduce(Red::Prim(prim), false), false);
         let ident32 = match prim {
             Prim::Maximum => i32t.const_int(i32::MIN as u64, true),
             Prim::Minimum => i32t.const_int(i32::MAX as u64, true),
@@ -1707,7 +1707,7 @@ impl<'ctx> Cg<'ctx, '_> {
         aphi.add_incoming(&[(&ident32, outer), (&next, latch)]);
         self.b.position_at_end(bdone);
         let wide = self.b.build_int_s_extend(next, i64t, "").s()?;
-        let t1 = self.combine(prim, false, tphi.as_basic_value(), V::I(wide))?;
+        let t1 = self.combine(Red::Prim(prim), false, tphi.as_basic_value(), V::I(wide))?;
         let more_b = self.b.build_int_compare(IntPredicate::SLT, bend, hi, "").s()?;
         self.b.build_conditional_branch(more_b, outer, done).s()?;
         bphi.add_incoming(&[(&lo, entry), (&bend, bdone)]);
