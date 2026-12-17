@@ -1675,16 +1675,19 @@ mim_val *mim_std_graph_kahn(mim_val *nv, mim_val *from_v, mim_val *to_v) {
 }
 
 /* ==== maps ================================================================= */
-/* MIM_MAP: a hash table of slots kept in `desc`, each slot the whole entry
- * (its key and its value beside the word a probe compares), so a lookup
- * that finds its key reads one cache line; and the entries' order (the
- * order they were added in, which keys, values, printing and iteration
- * follow) as the slots' positions in the map's own words (`len` =
- * capacity). An entry is named by its slot's position. The key and value
- * words are handles, except in a map compiled code made with its key and
- * value types known (`[i64: i64]`, `[str: f64]`, …): there the side whose
- * kind is not MK_BOXED holds the number itself (an i64, an f64's bits, a
- * bool as 0 or 1), nothing boxed per entry. */
+/* MIM_MAP: a hash table kept in `desc`, each slot the whole entry (its key
+ * and its value), with a byte a slot beside the table saying whether the
+ * slot is taken, the kind of its key and five bits of its hash: a probe
+ * reads the bytes (a small table, mostly cached) and only a slot whose
+ * byte matches, so a lookup that finds its key reads one line of the table.
+ * The entries' order (the order they were added in, which keys, values,
+ * printing and iteration follow) is kept as the slots' positions in the
+ * map's own words (`len` = capacity). An entry is named by its slot's
+ * position. The key and value words are handles, except in a map compiled
+ * code made with its key and value types known (`[i64: i64]`, `[str:
+ * f64]`, …): there the side whose kind is not MK_BOXED holds the number
+ * itself (an i64, an f64's bits, a bool as 0 or 1), nothing boxed per
+ * entry. */
 
 enum { MK_BOXED = 0, MK_I64 = 1, MK_F64 = 2, MK_BOOL = 3 };
 
@@ -1693,20 +1696,25 @@ typedef struct {
     int64_t cap;    /* entry capacity */
     int64_t nslots; /* power of two ≥ 2 × cap */
     int64_t kinds;  /* the key's kind | the value's kind << 8 (MK_…) */
-    /* four words a slot, two slots a 64-byte line (the first slot at a
-     * line's start): the entry's place in the order + 1 (0 = empty) with a
-     * tag; a word a probe compares without reading the key: SLOT_INT, a
-     * whole number key, itself; SLOT_F64, a float key, its bits; SLOT_STR,
-     * a text key, its hash; then the key's word and the value's word */
+    /* the slots, `sw` words each, at a line's start: a key kept as a
+     * number (sw 2) is its own word a probe compares: the key's word, the
+     * value's word; any other key (sw 4): the word a probe compares
+     * (SLOT_INT, a whole number key, itself; SLOT_F64, a float key, its
+     * bits; SLOT_STR, a text key, its hash), the key's word, the value's
+     * word, a word unused (two slots a line) */
     uint64_t *slot;
+    uint8_t *ctrl; /* a byte a slot: 0 empty, else CTRL_TAKEN | its tag << 5 | 5 bits of its hash */
+    int64_t sw;
 } map_meta;
 
-#define MAP_SLOT_WORDS 4
+/* a slot's key, as the probe compares it (`tag`) */
+#define SLOT_INT 1
+#define SLOT_F64 2
+#define SLOT_STR 3
+#define CTRL_TAKEN 0x80
 
-#define SLOT_INT ((int64_t)1 << 62)
-#define SLOT_F64 ((int64_t)1 << 61)
-#define SLOT_STR ((int64_t)1 << 60)
-#define SLOT_TAGS (SLOT_INT | SLOT_F64 | SLOT_STR)
+/* the byte of a slot with a key of this tag and hash */
+static inline uint8_t ctrl_of(int64_t tag, uint64_t hh) { return (uint8_t)(CTRL_TAKEN | tag << 5 | (int64_t)(hh >> 59)); }
 
 #define MAP_META(m) ((map_meta *)(void *)(m)->desc)
 
@@ -1837,11 +1845,11 @@ int64_t mim_equal(const mim_val *a, const mim_val *b) {
 #define MAP_VK(meta) ((int)(((meta)->kinds >> 8) & 0xff))
 /* the slot of the i-th entry in order */
 #define MAP_ENT(m, i) (((const int64_t *)(const void *)(m)->data)[i])
-/* entry e's (a slot's) words: the tag, the probe's word, the key, the value */
-#define MAP_TAGW(m, e) (MAP_META(m)->slot[MAP_SLOT_WORDS * (e)])
-#define MAP_W1(m, e) (MAP_META(m)->slot[MAP_SLOT_WORDS * (e) + 1])
-#define MAP_KW(m, e) (MAP_META(m)->slot[MAP_SLOT_WORDS * (e) + 2])
-#define MAP_VW(m, e) (MAP_META(m)->slot[MAP_SLOT_WORDS * (e) + 3])
+/* entry e's (a slot's) words: the probe's, the key's, the value's (the
+ * first two the same word where sw is 2) */
+#define MAP_W1(m, e) (MAP_META(m)->slot[MAP_META(m)->sw * (e)])
+#define MAP_KW(m, e) (MAP_META(m)->slot[MAP_META(m)->sw * (e) + MAP_META(m)->sw / 2 - 1])
+#define MAP_VW(m, e) (MAP_META(m)->slot[MAP_META(m)->sw * (e) + MAP_META(m)->sw / 2])
 
 static int64_t map_ent(const mim_val *m, int64_t i) { return MAP_ENT(m, i); }
 
@@ -1854,12 +1862,15 @@ static mim_val *map_alloc_k(int64_t cap, int64_t kinds) {
      * release walk then reads none of its words, which are not handles,
      * and map_dealloc_meta releases the keys and values that are) */
     m->len = 0;
-    map_meta *meta = (map_meta *)calloc(1, sizeof(map_meta) + 64 + MAP_SLOT_WORDS * sizeof(uint64_t) * (size_t)ns);
+    int64_t sw = (kinds & 0xff) == MK_BOXED ? 4 : 2;
+    map_meta *meta = (map_meta *)calloc(1, sizeof(map_meta) + 64 + sw * sizeof(uint64_t) * (size_t)ns + (size_t)ns);
     if (!meta) mim_panic("out of memory");
     meta->cap = cap;
     meta->nslots = ns;
     meta->kinds = kinds;
+    meta->sw = sw;
     meta->slot = (uint64_t *)(((uintptr_t)(meta + 1) + 63) & ~(uintptr_t)63);
+    meta->ctrl = (uint8_t *)(meta->slot + sw * ns);
     m->desc = (const mim_desc *)(void *)meta;
     return m;
 }
@@ -1987,34 +1998,37 @@ static int entry_key_equal(const mim_val *m, int64_t e, const mim_val *k) {
 }
 
 /* entry holding key k (its slot), or -1; *slot_out = where it is or would
- * go. A slot's word decides most probes: a whole number against a whole
- * number, a float against a float, a text's hash before its bytes; a float
- * is never equal to a whole number or a text, nor a text to anything else
- * (as vals_equal has it); other pairs through vals_equal. */
+ * go. A slot's byte and word decide most probes: a whole number against a
+ * whole number, a float against a float, a text's hash before its bytes
+ * (two keys of these kinds equal only with the same hash: their bytes
+ * match); a float is never equal to a whole number or a text, nor a text
+ * to anything else (as vals_equal has it); other pairs through
+ * vals_equal. */
 static int64_t map_find(const mim_val *m, const mim_val *k, int64_t *slot_out) {
     if (!k) hash_val(k); /* (stops the program) */
     map_meta *meta = MAP_META(m);
     int64_t kt, kw1;
     uint64_t hh;
     key_tag(MK_BOXED, (uint64_t)(uintptr_t)k, &kt, &kw1, &hh);
+    uint8_t want = ctrl_of(kt, hh);
     int64_t mask = meta->nslots - 1;
     int64_t s = (int64_t)(hh & (uint64_t)mask);
     for (;;) {
-        const uint64_t *sl = meta->slot + MAP_SLOT_WORDS * s;
-        int64_t w = (int64_t)sl[0];
-        if (w == 0) {
+        uint8_t c = meta->ctrl[s];
+        if (c == 0) {
             if (slot_out) *slot_out = s;
             return -1;
         }
-        int64_t st = w & SLOT_TAGS, sw = (int64_t)sl[1];
+        int64_t st = (c >> 5) & 3;
         int eq;
-        if (st == SLOT_INT) eq = kt == SLOT_INT ? sw == kw1 : kt == 0 && entry_key_equal(m, s, k);
+        if (st != 0 && kt != 0 && c != want) eq = 0;
+        else if (st == SLOT_INT) eq = kt == SLOT_INT ? (int64_t)MAP_W1(m, s) == kw1 : kt == 0 && entry_key_equal(m, s, k);
         else if (st == SLOT_F64)
             /* (a NaN key is found only by itself: the same value, as before) */
-            eq = kt == SLOT_F64 && (word_f64(sw) == word_f64(kw1) || (MAP_KK(meta) == MK_BOXED && (const mim_val *)(uintptr_t)sl[2] == k));
+            eq = kt == SLOT_F64 && (word_f64((int64_t)MAP_W1(m, s)) == word_f64(kw1) || (MAP_KK(meta) == MK_BOXED && (const mim_val *)(uintptr_t)MAP_KW(m, s) == k));
         else if (st == SLOT_STR) {
-            const mim_val *x = (const mim_val *)(uintptr_t)sl[2];
-            eq = kt == SLOT_STR && sw == kw1 && x->len == k->len && memcmp(x->data, k->data, (size_t)k->len) == 0;
+            const mim_val *x = (const mim_val *)(uintptr_t)MAP_KW(m, s);
+            eq = kt == SLOT_STR && (int64_t)MAP_W1(m, s) == kw1 && x->len == k->len && memcmp(x->data, k->data, (size_t)k->len) == 0;
         } else eq = kt != SLOT_F64 && kt != SLOT_STR && entry_key_equal(m, s, k);
         if (eq) {
             if (slot_out) *slot_out = s;
@@ -2037,20 +2051,18 @@ static __attribute__((noinline, cold)) int entry_key_equal_i(const mim_val *m, i
 /* the same for a whole-number key */
 static int64_t map_find_i(const mim_val *m, int64_t k, int64_t *slot_out) {
     map_meta *meta = MAP_META(m);
-    int64_t mask = meta->nslots - 1;
-    int64_t s = (int64_t)(hash_i64(k) & (uint64_t)mask);
+    uint64_t hh = hash_i64(k);
+    uint8_t want = ctrl_of(SLOT_INT, hh);
+    const uint64_t *sl = meta->slot;
+    int64_t sw = meta->sw, mask = meta->nslots - 1;
+    int64_t s = (int64_t)(hh & (uint64_t)mask);
     for (;;) {
-        const uint64_t *sl = meta->slot + MAP_SLOT_WORDS * s;
-        int64_t w = (int64_t)sl[0];
-        if (w == 0) {
+        uint8_t c = meta->ctrl[s];
+        if (c == 0) {
             if (slot_out) *slot_out = s;
             return -1;
         }
-        int eq;
-        if (w & SLOT_INT) eq = (int64_t)sl[1] == k;
-        else if (w & (SLOT_F64 | SLOT_STR)) eq = 0;
-        else eq = entry_key_equal_i(m, s, k);
-        if (eq) {
+        if (c == want ? (int64_t)sl[sw * s] == k : (c & (3 << 5)) == 0 && entry_key_equal_i(m, s, k)) {
             if (slot_out) *slot_out = s;
             return s;
         }
@@ -2061,16 +2073,18 @@ static int64_t map_find_i(const mim_val *m, int64_t k, int64_t *slot_out) {
 /* the same for a float key (equal only to a float key: NaN to none) */
 static int64_t map_find_f(const mim_val *m, double k, int64_t *slot_out) {
     map_meta *meta = MAP_META(m);
-    int64_t mask = meta->nslots - 1;
-    int64_t s = (int64_t)(hash_f64(k) & (uint64_t)mask);
+    uint64_t hh = hash_f64(k);
+    uint8_t want = ctrl_of(SLOT_F64, hh);
+    const uint64_t *sl = meta->slot;
+    int64_t sw = meta->sw, mask = meta->nslots - 1;
+    int64_t s = (int64_t)(hh & (uint64_t)mask);
     for (;;) {
-        const uint64_t *sl = meta->slot + MAP_SLOT_WORDS * s;
-        int64_t w = (int64_t)sl[0];
-        if (w == 0) {
+        uint8_t c = meta->ctrl[s];
+        if (c == 0) {
             if (slot_out) *slot_out = s;
             return -1;
         }
-        if ((w & SLOT_F64) && word_f64((int64_t)sl[1]) == k) {
+        if (c == want && word_f64((int64_t)sl[sw * s]) == k) {
             if (slot_out) *slot_out = s;
             return s;
         }
@@ -2084,17 +2098,17 @@ static int64_t map_find_s(const mim_val *m, const mim_val *k, int64_t *slot_out,
     map_meta *meta = MAP_META(m);
     uint64_t hh = hash_str((const char *)k->data, k->len);
     if (hash_out) *hash_out = (int64_t)hh;
+    uint8_t want = ctrl_of(SLOT_STR, hh);
     int64_t mask = meta->nslots - 1;
     int64_t s = (int64_t)(hh & (uint64_t)mask);
     for (;;) {
-        const uint64_t *sl = meta->slot + MAP_SLOT_WORDS * s;
-        int64_t w = (int64_t)sl[0];
-        if (w == 0) {
+        uint8_t c = meta->ctrl[s];
+        if (c == 0) {
             if (slot_out) *slot_out = s;
             return -1;
         }
-        if ((w & SLOT_STR) && sl[1] == hh) {
-            const mim_val *x = (const mim_val *)(uintptr_t)sl[2];
+        if (c == want && MAP_W1(m, s) == hh) {
+            const mim_val *x = (const mim_val *)(uintptr_t)MAP_KW(m, s);
             if (x->len == k->len && memcmp(x->data, k->data, (size_t)k->len) == 0) {
                 if (slot_out) *slot_out = s;
                 return s;
@@ -2104,15 +2118,21 @@ static int64_t map_find_s(const mim_val *m, const mim_val *k, int64_t *slot_out,
     }
 }
 
-/* a new entry (the map has room) at an empty slot */
-static inline void map_add(mim_val *m, int64_t slot, uint64_t kw, uint64_t vw, int64_t tag, int64_t w1) {
+/* a new entry (the map has room) at an empty slot: its key's tag, the word
+ * a probe compares (its key's word where sw is 2) and its hash */
+static inline void map_add(mim_val *m, int64_t slot, uint64_t kw, uint64_t vw, int64_t tag, int64_t w1, uint64_t hh) {
     map_meta *meta = MAP_META(m);
     int64_t i = meta->count++;
-    uint64_t *sl = meta->slot + MAP_SLOT_WORDS * slot;
-    sl[0] = (uint64_t)((i + 1) | tag);
-    sl[1] = (uint64_t)w1;
-    sl[2] = kw;
-    sl[3] = vw;
+    uint64_t *sl = meta->slot + meta->sw * slot;
+    if (meta->sw == 2) {
+        sl[0] = kw;
+        sl[1] = vw;
+    } else {
+        sl[0] = (uint64_t)w1;
+        sl[1] = kw;
+        sl[2] = vw;
+    }
+    meta->ctrl[slot] = ctrl_of(tag, hh);
     ((int64_t *)(void *)m->data)[i] = slot;
 }
 
@@ -2125,8 +2145,8 @@ static void map_add_new(mim_val *m, uint64_t kw, uint64_t vw) {
     key_tag(MAP_KK(meta), kw, &tag, &w1, &hh);
     int64_t mask = meta->nslots - 1;
     int64_t s = (int64_t)(hh & (uint64_t)mask);
-    while (meta->slot[MAP_SLOT_WORDS * s]) s = (s + 1) & mask;
-    map_add(m, s, kw, vw, tag, w1);
+    while (meta->ctrl[s]) s = (s + 1) & mask;
+    map_add(m, s, kw, vw, tag, w1, hh);
 }
 
 /* insert or replace in a map that has room (takes over owned k and v, which
@@ -2145,7 +2165,7 @@ static void map_put_raw(mim_val *m, mim_val *k, mim_val *v) {
     uint64_t hh;
     key_tag(MK_BOXED, (uint64_t)(uintptr_t)k, &tag, &w1, &hh);
     uint64_t kw = word_take(MAP_KK(meta), k);
-    map_add(m, slot, kw, word_take(MAP_VK(meta), v), tag, w1);
+    map_add(m, slot, kw, word_take(MAP_VK(meta), v), tag, w1, hh);
 }
 
 /* a copy with room for `cap` entries, of the same kinds */
@@ -2230,12 +2250,27 @@ mim_val *mim_map_typed(mim_val *m, int64_t kinds) {
     int kk = (int)(kinds & 0xff), vk = (int)((kinds >> 8) & 0xff);
     for (int64_t i = 0; i < meta->count; i++)
         if (!word_fits(kk, map_key_handle(m, MAP_ENT(m, i))) || !word_fits(vk, map_val_handle(m, MAP_ENT(m, i)))) return m;
+    if (kk == MK_BOXED) {
+        for (int64_t i = 0; i < meta->count; i++) {
+            int64_t e = MAP_ENT(m, i);
+            MAP_VW(m, e) = word_take(vk, map_val_handle(m, e));
+        }
+        meta->kinds = kinds; /* (the slots stay: the same bytes and words) */
+        return m;
+    }
+    /* (keys kept as numbers: slots of two words, a table of their own,
+     * which m takes over; the old one, its words taken, freed with r) */
+    mim_val *r = map_alloc_k(meta->cap, kinds);
     for (int64_t i = 0; i < meta->count; i++) {
         int64_t e = MAP_ENT(m, i);
-        MAP_KW(m, e) = word_take(kk, map_key_handle(m, e));
-        MAP_VW(m, e) = word_take(vk, map_val_handle(m, e));
+        map_add_new(r, word_take(kk, map_key_handle(m, e)), word_take(vk, map_val_handle(m, e)));
     }
-    meta->kinds = kinds; /* (the slots stay: the same tags and words) */
+    memcpy(m->data, r->data, sizeof(int64_t) * (size_t)meta->count);
+    meta->count = 0;
+    const mim_desc *d = m->desc;
+    m->desc = r->desc;
+    r->desc = d;
+    mim_release(r);
     return m;
 }
 
@@ -2418,7 +2453,7 @@ mim_val *mim_map_set_iw(mim_val *m, int64_t k, uint64_t w, int64_t vk) {
                 m = map_grow_owned(m);
                 map_find_i(m, k, &s);
             }
-            map_add(m, s, (uint64_t)k, w, SLOT_INT, k);
+            map_add(m, s, (uint64_t)k, w, SLOT_INT, k, hash_i64(k));
             return m;
         }
     }
@@ -2438,7 +2473,7 @@ mim_val *mim_map_set_fw(mim_val *m, double k, uint64_t w, int64_t vk) {
             }
             uint64_t kw;
             memcpy(&kw, &k, sizeof kw);
-            map_add(m, s, kw, w, SLOT_F64, (int64_t)kw);
+            map_add(m, s, kw, w, SLOT_F64, (int64_t)kw, hash_f64(k));
             return m;
         }
     }
@@ -2457,7 +2492,7 @@ mim_val *mim_map_set_sw(mim_val *m, mim_val *k, uint64_t w, int64_t vk) {
                 map_find_s(m, k, &s, NULL);
             }
             mim_retain(k);
-            map_add(m, s, (uint64_t)(uintptr_t)k, w, SLOT_STR, hh);
+            map_add(m, s, (uint64_t)(uintptr_t)k, w, SLOT_STR, hh, (uint64_t)hh);
             return m;
         }
     }
@@ -2475,7 +2510,8 @@ static uint64_t *map_ref_at(mim_val **slot, int64_t e) {
     mim_val *m = *slot;
     if (__atomic_load_n(&m->rc, __ATOMIC_ACQUIRE) != 1) {
         /* (the copy's entry: the same place in the order) */
-        int64_t i = (int64_t)(MAP_TAGW(m, e) & ~(uint64_t)SLOT_TAGS) - 1;
+        int64_t i = 0;
+        while (MAP_ENT(m, i) != e) i++;
         mim_val *c = map_copy(m, MAP_META(m)->cap);
         mim_release(m);
         *slot = m = c;
@@ -2507,7 +2543,7 @@ uint64_t *mim_map_ref_iw(mim_val **slot, int64_t k, int64_t vk, uint64_t d, int6
     if (MAP_KK(MAP_META(m)) != MK_I64) return NULL;
     m = map_room(slot);
     map_find_i(m, k, &s);
-    map_add(m, s, (uint64_t)k, d, SLOT_INT, k);
+    map_add(m, s, (uint64_t)k, d, SLOT_INT, k, hash_i64(k));
     return &MAP_VW(m, s);
 }
 
@@ -2522,7 +2558,7 @@ uint64_t *mim_map_ref_fw(mim_val **slot, double k, int64_t vk, uint64_t d, int64
     map_find_f(m, k, &s);
     uint64_t kw;
     memcpy(&kw, &k, sizeof kw);
-    map_add(m, s, kw, d, SLOT_F64, (int64_t)kw);
+    map_add(m, s, kw, d, SLOT_F64, (int64_t)kw, hash_f64(k));
     return &MAP_VW(m, s);
 }
 
@@ -2536,7 +2572,7 @@ uint64_t *mim_map_ref_sw(mim_val **slot, mim_val *k, int64_t vk, uint64_t d, int
     m = map_room(slot);
     map_find_s(m, k, &s, NULL);
     mim_retain(k);
-    map_add(m, s, (uint64_t)(uintptr_t)k, d, SLOT_STR, hh);
+    map_add(m, s, (uint64_t)(uintptr_t)k, d, SLOT_STR, hh, (uint64_t)hh);
     return &MAP_VW(m, s);
 }
 
