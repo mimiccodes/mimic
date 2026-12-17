@@ -28,14 +28,23 @@ MUSL_SHA256=a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
 sha256() { # (a pipe hides a missing tool's failure: pick one that runs)
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
-fetch() { # url file sha256
-    if [ ! -f "$2" ]; then
-        echo "downloading $1"
-        curl -fL --retry 3 -o "$2.part" "$1"
-        mv "$2.part" "$2"
+fetch() { # url file sha256 [another url with the same file ...]
+    url=$1 file=$2 want=$3
+    shift 3
+    if [ ! -f "$file" ]; then
+        # the first site that answers; the checksum below holds whichever it was
+        for u in "$url" "$@"; do
+            echo "downloading $u"
+            if curl -fL --retry 3 --connect-timeout 20 -o "$file.part" "$u"; then
+                mv "$file.part" "$file"
+                break
+            fi
+            rm -f "$file.part"
+        done
+        [ -f "$file" ] || { echo "could not download $file from any of its sites" >&2; exit 1; }
     fi
-    got=$(sha256 "$2")
-    [ "$got" = "$3" ] || { echo "checksum mismatch for $2: $got (expected $3)" >&2; rm -f "$2"; exit 1; }
+    got=$(sha256 "$file")
+    [ "$got" = "$want" ] || { echo "checksum mismatch for $file: $got (expected $want)" >&2; rm -f "$file"; exit 1; }
 }
 
 have=$("$LLVM_PREFIX/bin/llvm-config" --version)
@@ -81,7 +90,10 @@ fi
 echo "lld: $LLD_OUT"
 
 # ---- musl (C library for the *-linux-musl* targets) ----------------------------
-fetch "https://musl.libc.org/releases/musl-$MUSL_VERSION.tar.gz" "$DEPS/musl-$MUSL_VERSION.tar.gz" "$MUSL_SHA256"
+# (Debian keeps the same tarball, byte for byte: Windows runners have often
+# failed to reach musl.libc.org)
+fetch "https://musl.libc.org/releases/musl-$MUSL_VERSION.tar.gz" "$DEPS/musl-$MUSL_VERSION.tar.gz" "$MUSL_SHA256" \
+    "https://deb.debian.org/debian/pool/main/m/musl/musl_$MUSL_VERSION.orig.tar.gz"
 echo "musl: $DEPS/musl-$MUSL_VERSION.tar.gz"
 
 # ---- wasi-libc (the C library of the wasm32-wasi targets), from wasi-sdk ------
