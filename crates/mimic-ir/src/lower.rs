@@ -264,6 +264,10 @@ fn escape(f: &mut Function, fid: FnId, spec: std::rc::Rc<Spec>, hints: &mut dyn 
             let Some((at, spec)) = self.at.get(ctx as usize) else { return false };
             self.hints.pure_expr(*at, spec, e)
         }
+        fn lends(&mut self, ctx: u32, site: usize, i: usize) -> bool {
+            let Some((at, spec)) = self.at.get(ctx as usize) else { return false };
+            self.hints.lends(*at, spec, site, i)
+        }
     }
     let budget = hints.stack_budget();
     // (a recursive function: every frame would hold its blocks)
@@ -2407,15 +2411,21 @@ impl Lower<'_> {
     /// pieces of a join (each read out of it).
     fn short_pieces(&mut self, r: &mut Region, e: &Expr) -> Option<Vec<crate::Piece>> {
         let Ty::Agg(t) = self.ty(e)? else { return None };
-        let (mimic_check::types::El::I64, n) = crate::short_list(t)? else { return None };
+        // (of f64 too: a join of floats)
+        let (el @ (mimic_check::types::El::I64 | mimic_check::types::El::F64), n) = crate::short_list(t)? else { return None };
+        let nt = if el == mimic_check::types::El::F64 { Ty::F64 } else { Ty::I64 };
         let v = self.expr(r, e)?;
-        Some((0..n).map(|k| crate::Piece::Num(self.emit(r, Ty::I64, Op::Get(v, k), e.span))).collect())
+        Some((0..n).map(|k| crate::Piece::Num(self.emit(r, nt, Op::Get(v, k), e.span))).collect())
     }
 
     /// `e`, a short list of i64 kept in registers, made a list of type
     /// `lt` (`let mut xs = [k]`, grown later) whole: a join of its numbers.
     fn short_join(&mut self, r: &mut Region, e: &Expr, lt: Ty) -> Option<Val> {
-        if lt != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) {
+        let el = match lt {
+            Ty::List(mimic_check::types::Ty::Arr(el @ (mimic_check::types::El::I64 | mimic_check::types::El::F64), 0)) => el,
+            _ => return None,
+        };
+        if self.short_numbers(e) != Some(el) {
             return None;
         }
         let (mark, env_mark) = (r.insts.len(), self.env.len());
@@ -3037,9 +3047,12 @@ impl Lower<'_> {
             }
             // push onto a short list of i64 kept in registers (`push([a, b],
             // c)`): one list made whole of its numbers and the new one
+            // (of f64 too: `push([x, y], z)`)
             ExprKind::Call { .. }
-                if ty == Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0))
-                    && self.prelude_change(e).is_some_and(|(op, args)| op == "push" && args.len() == 2 && self.short_numbers(&args[0]) == Some(mimic_check::types::El::I64) && self.ty(&args[1]) == Some(Ty::I64)) =>
+                if let Some(el @ (mimic_check::types::El::I64 | mimic_check::types::El::F64)) = match ty {
+                    Ty::List(mimic_check::types::Ty::Arr(el, 0)) => Some(el),
+                    _ => None,
+                } && self.prelude_change(e).is_some_and(|(op, args)| op == "push" && args.len() == 2 && self.short_numbers(&args[0]) == Some(el) && self.ty(&args[1]) == Ty::of(self.p, mimic_check::types::Ty::of_el(el))) =>
             {
                 let (_, args) = self.prelude_change(e)?;
                 let mut ps = self.short_pieces(r, &args[0])?;
@@ -3237,12 +3250,16 @@ impl Lower<'_> {
             // each number computed here, where the old path boxed each one
             // for the runtime. One of numbers written alone stays with the
             // old path, made once for the whole program.
+            // (of f64 too: `[x, y * 2.0]`)
             ExprKind::Array(xs)
-                if ty == Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0))
-                    && !xs.is_empty()
-                    && !xs.iter().all(|x| matches!(x.kind, ExprKind::Int(_))) =>
+                if let Some(nt) = match ty {
+                    Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) => Some(Ty::I64),
+                    Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F64, 0)) => Some(Ty::F64),
+                    _ => None,
+                } && !xs.is_empty()
+                    && !xs.iter().all(|x| matches!(x.kind, ExprKind::Int(_) | ExprKind::Float(_))) =>
             {
-                if xs.iter().any(|x| self.ty(x) != Some(Ty::I64)) {
+                if xs.iter().any(|x| self.ty(x) != Some(nt)) {
                     return None;
                 }
                 let mut ps = Vec::new();

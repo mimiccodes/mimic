@@ -118,6 +118,14 @@ pub trait Hints {
         false
     }
 
+    /// Whether the call at `site` (in the body of function `at`, of types
+    /// `spec`) may lend its argument `i`, a list of numbers, from the
+    /// caller's stack: the callee only reads it and keeps nothing of it,
+    /// whatever it gives ([`escape`]). No by default.
+    fn lends(&mut self, _at: mimic_check::FnId, _spec: &std::rc::Rc<mimic_check::types::Spec>, _site: usize, _i: usize) -> bool {
+        false
+    }
+
     /// Whether a call of function `f` may lead to another call of it before
     /// it returns (recursion, direct or through others, or through a
     /// function value): its frames would each hold their stack lists
@@ -962,6 +970,25 @@ pub fn list_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Reg
     cur != var && step.result == Some(cur)
 }
 
+/// How many numbers a step of a loop keeping its list in registers
+/// ([`list_in_registers`]) adds to it: its pushes, when it only pushes and
+/// puts (a concat or a loop of its own adds a number not known here).
+pub fn loop_growth(var: Val, step: &Region) -> Option<u64> {
+    let mut cur = var;
+    let mut n = 0;
+    for i in &step.insts {
+        match &i.op {
+            Op::Push { list, .. } if *list == cur => n += 1,
+            Op::Put { list, .. } if *list == cur => {}
+            Op::Concat { list, .. } if *list == cur => return None,
+            Op::Loop { init, .. } if *init == cur => return None,
+            _ => continue,
+        }
+        cur = i.dst;
+    }
+    Some(n)
+}
+
 /// A loop whose state is a list of f64 (`var`) changed only by `put` and
 /// `push` handed over, and otherwise only read, in its step (as
 /// [`list_in_registers`] asks of a list of i64, without its concats and
@@ -1609,14 +1636,16 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
             }
             Op::Join(ps) => {
                 let list = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0));
+                // (a list of f64: of numbers alone)
+                let floats = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F64, 0));
                 for p in ps {
                     let ok = match *p {
-                        Piece::Whole(l) => ty(l, types)? == list,
-                        Piece::Take(l, n) | Piece::Drop(l, n) => ty(l, types)? == list && ty(n, types)? == Ty::I64,
-                        Piece::Num(x) => ty(x, types)? == Ty::I64,
+                        Piece::Whole(l) => ty(l, types)? == list && i.ty == list,
+                        Piece::Take(l, n) | Piece::Drop(l, n) => ty(l, types)? == list && ty(n, types)? == Ty::I64 && i.ty == list,
+                        Piece::Num(x) => (ty(x, types)? == Ty::I64 && i.ty == list) || (ty(x, types)? == Ty::F64 && i.ty == floats),
                     };
-                    if !ok || i.ty != list {
-                        return Err(format!("{}: join {} is not of lists of i64", f.name, i.dst));
+                    if !ok {
+                        return Err(format!("{}: join {} is not of lists of i64 or numbers of f64", f.name, i.dst));
                     }
                 }
             }

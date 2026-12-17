@@ -46,6 +46,11 @@ pub trait Effects {
     fn pure_fn(&mut self, f: mimic_check::FnId) -> bool;
     /// An embedded expression free of effects (`ctx` as [`Op::Embed`]'s).
     fn pure_expr(&mut self, ctx: u32, e: &Expr) -> bool;
+    /// The call at `site` (`ctx` as [`Op::Call`]'s) only borrows its
+    /// argument `i`: whatever it gives, it keeps nothing of it.
+    fn lends(&mut self, _ctx: u32, _site: usize, _i: usize) -> bool {
+        false
+    }
 }
 
 /// Places on the stack the lists of `f` that do not escape, `budget` bytes
@@ -63,7 +68,15 @@ pub fn function(f: &mut Function, budget: u64, fx: &mut dyn Effects) {
         if n == 0 || used + bytes > budget {
             continue;
         }
-        match stays(&f.body, v, fx) {
+        // (the values it flows on to: a loop it starts, kept in registers)
+        let mut flows = vec![v];
+        let mut k = 0;
+        let mut ok = Ok(());
+        while k < flows.len() && ok.is_ok() {
+            ok = stays(&f.body, flows[k], fx, &mut flows, true);
+            k += 1;
+        }
+        match ok {
             Ok(()) => {
                 used += bytes;
                 stack.push((v, n));
@@ -105,6 +118,22 @@ fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>
             Op::Int(n) => {
                 consts.insert(i.dst, *n);
             }
+            // (a `for` loop's count: `b max a - a` of numbers written)
+            Op::Bin(op, a, b) if consts.contains_key(a) && consts.contains_key(b) => {
+                use mimic_syntax::ast::BinOp;
+                let (x, y) = (consts[a], consts[b]);
+                let v = match op {
+                    BinOp::Add => x.checked_add(y),
+                    BinOp::Sub => x.checked_sub(y),
+                    BinOp::Mul => x.checked_mul(y),
+                    BinOp::Max => Some(x.max(y)),
+                    BinOp::Min => Some(x.min(y)),
+                    _ => None,
+                };
+                if let Some(v) = v {
+                    consts.insert(i.dst, v);
+                }
+            }
             Op::Map(t) if matches!(i.ty, Ty::List(C::Arr(El::I64 | El::F64, 0))) => {
                 let known: HashMap<Val, u64> = out.iter().copied().collect();
                 out.push((i.dst, tree_len(t, consts, &known).unwrap_or(SHORT)));
@@ -112,7 +141,24 @@ fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>
             // a list made whole of numbers and lists (written out, grown by
             // a chain of pushes, concats): its length when every piece's is
             // known when compiling
-            Op::Join(ps) if !ps.is_empty() && i.ty == Ty::List(C::Arr(El::I64, 0)) => {
+            // a list grown by a counted loop keeping it in registers, from
+            // a list made here: the loop's own block, room for its first
+            // length and every step's pushes (when the count is known when
+            // compiling; else a guess, checked when running)
+            Op::Loop { init, var, count: Some(c), done, step, moved: true, extra, .. }
+                if extra.is_empty() && i.ty == Ty::List(C::Arr(El::I64, 0)) && crate::list_in_registers(*var, i.ty, done.as_ref(), step) =>
+            {
+                let first = r.insts.iter().find(|d| d.dst == *init).and_then(|d| match (&d.op, d.ty) {
+                    (_, Ty::Agg(t)) => crate::short_list(t).filter(|s| s.0 == El::I64).map(|s| s.1 as u64),
+                    (Op::Map(_) | Op::Join(_), Ty::List(C::Arr(El::I64, 0))) => out.iter().find(|o| o.0 == *init).map(|o| o.1),
+                    _ => None,
+                });
+                if let (Some(first), Some(g)) = (first, crate::loop_growth(*var, step)) {
+                    let n = consts.get(c).and_then(|&c| u64::try_from(c).ok()).map_or(SHORT, |c| first.saturating_add(g.saturating_mul(c)));
+                    out.push((i.dst, n));
+                }
+            }
+            Op::Join(ps) if !ps.is_empty() && matches!(i.ty, Ty::List(C::Arr(El::I64 | El::F64, 0))) => {
                 let known: HashMap<Val, u64> = out.iter().copied().collect();
                 let len = ps.iter().try_fold(0u64, |n, p| match p {
                     Piece::Num(_) => Some(n + 1),
@@ -167,8 +213,13 @@ fn plain(t: Ty) -> bool {
 
 /// Whether every use of `v` in `r` (its regions included) only reads it;
 /// else what may keep it.
-fn stays(r: &Region, v: Val, fx: &mut dyn Effects) -> Result<(), &'static str> {
-    if r.result == Some(v) {
+/// `flows`: where `v` goes on, each to be asked in turn: the loop it
+/// starts when that keeps it in registers (the loop gives it, or a list
+/// grown from it in place), the `if` a branch of which gives it. `given`:
+/// whether `r` giving `v` lets it go (a function's body, a loop's step);
+/// not for a branch, whose `if` is asked instead.
+fn stays(r: &Region, v: Val, fx: &mut dyn Effects, flows: &mut Vec<Val>, given: bool) -> Result<(), &'static str> {
+    if given && r.result == Some(v) {
         return Err("it is given back (returned, chosen by an `if`, a loop's state)");
     }
     for i in &r.insts {
@@ -179,9 +230,18 @@ fn stays(r: &Region, v: Val, fx: &mut dyn Effects) -> Result<(), &'static str> {
                 Op::Concat { list, .. } => (*list == v).then_some("it is grown by `concat`"),
                 Op::Map(t) | Op::Reduce(_, t, _) => (!tree_pure(t, v, fx)).then_some("a map over it has effects"),
                 Op::Embed { expr, ctx, .. } => (!(plain(i.ty) && fx.pure_expr(*ctx, unsafe { &**expr }))).then_some("it is lent to an expression the old path compiles that may keep it"),
-                Op::Call { callee, .. } => (!(plain(i.ty) && fx.pure_fn(*callee))).then_some(if plain(i.ty) { "it is lent to a call with effects" } else { "it is lent to a call giving a list or a record" }),
+                // (a pure callee giving a number keeps nothing; else each
+                // argument it is must be one the callee only borrows)
+                Op::Call { site, callee, args, takes, ctx, .. } => {
+                    let lent = (0..args.len()).filter(|&k| args[k] == v).all(|k| !takes.get(k).copied().unwrap_or(true) && fx.lends(*ctx, *site, k));
+                    (!(lent || plain(i.ty) && fx.pure_fn(*callee))).then_some(if plain(i.ty) { "it is lent to a call with effects that may keep it" } else { "it is lent to a call giving a list or a record that may keep it" })
+                }
                 Op::Push { .. } => Some("it is grown by `push`"),
                 Op::Put { .. } => Some("it is changed by `put`"),
+                Op::Loop { init, var, done, step, moved: true, extra, .. } if *init == v && extra.is_empty() && crate::list_in_registers(*var, i.ty, done.as_ref(), step) => {
+                    flows.push(i.dst);
+                    None
+                }
                 Op::Loop { .. } => Some("it starts a loop's state"),
                 Op::Record { .. } | Op::With { .. } | Op::Pack { .. } | Op::Make(_) => Some("it is stored"),
                 _ => Some("it is used where it may be kept"),
@@ -190,8 +250,20 @@ fn stays(r: &Region, v: Val, fx: &mut dyn Effects) -> Result<(), &'static str> {
                 return Err(why);
             }
         }
-        for g in i.op.regions() {
-            stays(g, v, fx)?;
+        match &i.op {
+            Op::If { then, els, .. } => {
+                for g in [then, els] {
+                    if g.result == Some(v) && !flows.contains(&i.dst) {
+                        flows.push(i.dst);
+                    }
+                    stays(g, v, fx, flows, false)?;
+                }
+            }
+            op => {
+                for g in op.regions() {
+                    stays(g, v, fx, flows, true)?;
+                }
+            }
         }
     }
     Ok(())
@@ -282,6 +354,65 @@ mod tests {
         let mut f = func(vec![inst(2, list(), join(3))], 2, list());
         function(&mut f, 64 << 10, &mut Pure);
         assert!(!f.stack.iter().any(|s| s.0 == Val(2)));
+    }
+
+    #[test]
+    fn a_list_grown_by_a_counted_loop_lives_on_the_stack_unless_given_back() {
+        // %2 = loop %3 = %1, %0 times { %5 = push move %3, %4 }, read after
+        let step = Region { insts: vec![inst(4, Ty::I64, Op::Len(Val(3))), inst(5, list(), Op::Push { list: Val(3), value: Val(4), moved: true })], result: Some(Val(5)) };
+        let lp = Op::Loop { init: Val(1), var: Val(3), count: Some(Val(0)), index: None, done: None, step, moved: true, extra: vec![] };
+        let mut f = func(vec![inst(2, list(), lp.clone()), inst(6, Ty::I64, Op::Len(Val(2)))], 6, Ty::I64);
+        function(&mut f, 64 << 10, &mut Pure);
+        // (the map's 25, and 25 steps' pushes after them)
+        assert!(f.stack.contains(&(Val(1), 25)));
+        assert!(f.stack.contains(&(Val(2), 50)));
+        let mut f = func(vec![inst(2, list(), lp)], 2, list());
+        function(&mut f, 64 << 10, &mut Pure);
+        assert!(f.stack.is_empty());
+    }
+
+    #[test]
+    fn a_list_an_if_gives_lives_on_the_stack_when_the_if_stays() {
+        let then = Region { insts: vec![], result: Some(Val(1)) };
+        let els = Region { insts: vec![inst(3, list(), Op::Join(vec![Piece::Num(Val(0))]))], result: Some(Val(3)) };
+        let cond = inst(2, Ty::Bool, Op::Bool(true));
+        let iff = Op::If { cond: Val(2), then, els };
+        let mut f = func(vec![cond.clone(), inst(4, list(), iff.clone()), inst(5, Ty::I64, Op::Len(Val(4)))], 5, Ty::I64);
+        function(&mut f, 64 << 10, &mut Pure);
+        assert!(f.stack.contains(&(Val(1), 25)) && f.stack.contains(&(Val(3), 1)));
+        let mut f = func(vec![cond, inst(4, list(), iff)], 4, list());
+        function(&mut f, 64 << 10, &mut Pure);
+        assert!(f.stack.is_empty());
+    }
+
+    #[test]
+    fn a_list_lent_to_a_call_that_only_borrows_it_lives_on_the_stack() {
+        struct Lends;
+        impl Effects for Lends {
+            fn pure_fn(&mut self, _: mimic_check::FnId) -> bool {
+                false
+            }
+            fn pure_expr(&mut self, _: u32, _: &Expr) -> bool {
+                false
+            }
+            fn lends(&mut self, _: u32, _: usize, i: usize) -> bool {
+                i == 0
+            }
+        }
+        let call = |takes: bool| Op::Call { site: 0, callee: 0, args: vec![Val(1), Val(1)], takes: vec![takes, false], moves: vec![false, false], ctx: 0 };
+        // (lent as its first argument alone, which the callee borrows)
+        let one = Op::Call { site: 0, callee: 0, args: vec![Val(1)], takes: vec![false], moves: vec![false], ctx: 0 };
+        let mut f = func(vec![inst(2, list(), one)], 2, list());
+        function(&mut f, 64 << 10, &mut Lends);
+        assert_eq!(f.stack, vec![(Val(1), 25)]);
+        // (also its second, which the callee may keep; or taken over)
+        let mut f = func(vec![inst(2, list(), call(false))], 2, list());
+        function(&mut f, 64 << 10, &mut Lends);
+        assert!(f.stack.is_empty());
+        let one = Op::Call { site: 0, callee: 0, args: vec![Val(1)], takes: vec![true], moves: vec![true], ctx: 0 };
+        let mut f = func(vec![inst(2, list(), one)], 2, list());
+        function(&mut f, 64 << 10, &mut Lends);
+        assert!(f.stack.is_empty());
     }
 
     #[test]
