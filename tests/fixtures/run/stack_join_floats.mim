@@ -1,0 +1,80 @@
+module main
+
+// lists of f64 written out with numbers computed, and grown from one by a
+// chain of pushes, made whole at once: on the stack when they stay in
+// their function, else on the heap (returned, stored, chosen by an `if`,
+// lent to one that keeps them, grown after being read). Each is read after
+// later calls made lists of their own.
+
+type Box = { xs: [f64], n: i64 }
+
+fn pt(k: i64) -> f64 {
+    let x = k * 0.5
+    let mut v = [x, x * 2.0, x + 1.0]
+    v = push(v, x * x)
+    v = push(v, 3.0)
+    (v ▷ +/) + v[2] + ≢ v
+}
+
+fn wide(k: i64) -> f64 {
+    let x = k * 0.25
+    let v = [x, x + 1.0, x + 2.0, x + 3.0, x + 4.0, x + 5.0, x + 6.0, x + 7.0, x + 8.0, x + 9.0, x + 10.0, x + 11.0, x + 12.0, x + 13.0, x + 14.0, x + 15.0, x + 16.0, x + 17.0, x + 18.0, x + 19.0]
+    (v ▷ +/) + v[k % 20]
+}
+
+fn lit(k: i64) -> f64 {
+    let mut v = [0.5, 1.5]
+    v = push(v, k * 1.0)
+    v ▷ +/
+}
+
+fn made(k: i64) -> [f64] {
+    let mut v = [k * 1.0]
+    v = push(v, k + 0.5)
+    push(v, k + 0.25)
+}
+
+fn chosen(k: i64) -> [f64] {
+    let a = [k * 1.0, 2.0 * k]
+    let b = [k * 3.0, 4.0 * k, 0.5]
+    if k % 2 == 0 { a } else { b }
+}
+
+fn boxed(k: i64) -> Box {
+    let mut v = [k * 1.0, k * 2.0]
+    v = push(v, 9.5)
+    Box { xs: v, n: ≢ v }
+}
+
+fn same(xs: [f64]) -> [f64] { xs }
+
+fn lent(k: i64) -> [f64] {
+    let v = [k * 1.5, k * 2.5]
+    same(v)
+}
+
+fn read_then_grown(k: i64) -> [f64] {
+    let mut v = [k * 1.0, 1.0]
+    let s = v ▷ +/
+    v = push(v, s)
+    v
+}
+
+fn main() {
+    print(⍳ 1000 ¨ pt ▷ +/)
+    print(⍳ 1000 ¨ wide ▷ +/)
+    print(⍳ 1000 ¨ lit ▷ +/)
+    let a = made(1)
+    let b = made(2)
+    let c = chosen(3)
+    let d = chosen(4)
+    print("{a} {b} {c} {d}")
+    let p = boxed(5)
+    let q = boxed(6)
+    print("{p.xs} {p.n} {q.xs}")
+    let l1 = lent(1)
+    let l2 = lent(2)
+    let g1 = read_then_grown(3)
+    let g2 = read_then_grown(4)
+    print("{l1} {l2} {g1} {g2}")
+}

@@ -150,6 +150,10 @@ impl mimic_ir::Hints for Cg<'_, '_> {
         !bad && self.purity.expr_is_pure(self.p, module, Some(at), e)
     }
 
+    fn lends(&mut self, _at: mimic_check::FnId, spec: &std::rc::Rc<crate::types::Spec>, site: usize, i: usize) -> bool {
+        self.lends_at(spec, site, i)
+    }
+
     fn stack_budget(&mut self) -> u64 {
         // (asked while lowering, before the function is being compiled)
         self.stack_budget_bytes()
@@ -771,7 +775,10 @@ impl<'ctx> Cg<'ctx, '_> {
                         // (inside a loop keeping the list in registers
                         // itself: handed those, giving them back)
                         let from = self.reg_lists.get(&init_v.0).copied().filter(|_| *moved);
-                        let (v, regs) = self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals, from)?;
+                        // (grown from a list made here, staying in the function:
+                        // in a stack block of its own when it fits, escape.rs)
+                        let stack = f.stack.iter().find(|s| s.0 == i.dst).map(|s| s.1);
+                        let (v, regs) = self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals, from, stack)?;
                         if from.is_some() {
                             self.reg_lists.insert(i.dst.0, regs);
                         }
@@ -1326,19 +1333,23 @@ impl<'ctx> Cg<'ctx, '_> {
                 Op::Join(ps) if !ps.is_empty() && ps.iter().all(|p| matches!(p, mimic_ir::Piece::Num(_))) => {
                     let i64t = self.ctx.i64_type();
                     let n = i64t.const_int(ps.len() as u64, false);
+                    // (of f64: their kind, floats stored)
+                    let float = matches!(ty, Ty::Arr(El::F64, _));
+                    let dt = if float { crate::fuse::dtype_of(El::F64) } else { 0 };
                     let out = match f.stack.iter().find(|s| s.0 == i.dst) {
                         Some(&(_, cap)) if ps.len() as u64 <= cap => {
                             let buf = self.stack_block(cap)?;
-                            self.stack_header(&self.b, buf, 0, n)?;
+                            self.stack_header(&self.b, buf, dt, n)?;
                             V::P(buf, true)
                         }
-                        _ => self.alloc_vec(0, n)?,
+                        _ => self.alloc_vec(dt, n)?,
                     };
                     let data = self.data_of(out)?.into_pointer_value();
                     for (k, p) in ps.iter().enumerate() {
                         let mimic_ir::Piece::Num(x) = *p else { unreachable!() };
-                        let x = self.to_i64(get(vals, x)?)?;
-                        let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[i64t.const_int(k as u64, false)], "").s()? };
+                        let x: inkwell::values::BasicValueEnum = if float { self.to_f64(get(vals, x)?)?.into() } else { self.to_i64(get(vals, x)?)?.into() };
+                        let et: inkwell::types::BasicTypeEnum = if float { self.ctx.f64_type().into() } else { i64t.into() };
+                        let at = unsafe { self.b.build_in_bounds_gep(et, data, &[i64t.const_int(k as u64, false)], "").s()? };
                         let st = self.b.build_store(at, x).s()?;
                         self.tbaa(st, "elem")?;
                     }
@@ -2684,16 +2695,22 @@ impl<'ctx> Cg<'ctx, '_> {
     /// step reads no header and checks no count; the length written back
     /// into the header when the loop ends.
     #[allow(clippy::too_many_arguments)]
-    fn ir_loop_regs(&mut self, f: &Function, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>, from: Option<RegList<'ctx>>) -> R<(V<'ctx>, RegList<'ctx>)> {
+    /// `stack`: the elements of the loop's stack block (escape.rs), when
+    /// it has one.
+    fn ir_loop_regs(&mut self, f: &Function, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>, from: Option<RegList<'ctx>>, stack: Option<u64>) -> R<(V<'ctx>, RegList<'ctx>)> {
         let i64t = self.ctx.i64_type();
-        let (x0, len0, room0) = match from {
-            Some(t) => t,
-            None => {
-                let V::P(x0, _) = self.boxed(init)? else { return Err("internal compiler error: a list loop's state not on the heap".into()) };
-                let x0 = self.rt_list_fn("mim_own_i64", &[x0.into()])?;
-                let (len0, room0) = self.reg_header(x0)?;
-                (x0, len0, room0)
+        // the numbers the loop adds in all: its count times a step's pushes
+        let extra = match (count, mimic_ir::loop_growth(var, step)) {
+            (Some(c), Some(g)) => {
+                let c = self.to_i64(c)?;
+                Some(self.b.build_int_mul(c, i64t.const_int(g, false), "extra").s()?)
             }
+            _ => None,
+        };
+        let (x0, len0, room0) = match (from, stack, extra) {
+            (Some(t), _, _) => t,
+            (None, Some(cap), Some(extra)) => self.loop_regs_start(init, cap, extra)?,
+            (None, _, _) => self.loop_regs_heap(init, extra)?,
         };
         let count_flag = self.count_loop()?;
         let n = match count {
@@ -2786,6 +2803,83 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         self.reg_lists.retain(|k, _| before.contains(k));
         Ok((V::P(p, true), (p, len, rp.as_basic_value().into_int_value())))
+    }
+
+    /// A list loop's first state on the heap, held once and of i64, with
+    /// room for the `extra` numbers its steps add when known (reserved
+    /// once, not doubled step by step): its pointer, length and room.
+    fn loop_regs_heap(&mut self, init: V<'ctx>, extra: Option<IntValue<'ctx>>) -> R<RegList<'ctx>> {
+        let V::P(x0, _) = self.boxed(init)? else { return Err("internal compiler error: a list loop's state not on the heap".into()) };
+        let mut x0 = self.rt_list_fn("mim_own_i64", &[x0.into()])?;
+        if let Some(e) = extra
+            && self.heap_ok()
+        {
+            let r = self.call_rt_ptr("mim_reserve_own", &[x0.into(), e.into()])?;
+            x0 = self.basic(r).into_pointer_value();
+        }
+        let (len0, room0) = self.reg_header(x0)?;
+        Ok((x0, len0, room0))
+    }
+
+    /// A list loop's first state in its stack block of `cap` numbers when
+    /// it and the `extra` numbers the steps add fit (the first list, made
+    /// in this function of i64, escape.rs, copied in and let go), else on
+    /// the heap as [`Cg::loop_regs_heap`]. A push past the block (a guess
+    /// of a count known only when running) goes to the heap as any push
+    /// past a list's room: the block's count is immortal, so its first
+    /// push past it copies.
+    fn loop_regs_start(&mut self, init: V<'ctx>, cap: u64, extra: IntValue<'ctx>) -> R<RegList<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let fun = self.cur_fn.ok_or("internal compiler error: a loop outside a function")?;
+        let buf = self.stack_block(cap)?;
+        let len0 = match init {
+            V::A(a, _) => i64t.const_int(a.get_type().len() as u64, false),
+            V::P(p, _) => {
+                let l = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?;
+                self.tbaa(l, "header")?;
+                l.into_int_value()
+            }
+            _ => return Err("internal compiler error: a list loop's state not a list".into()),
+        };
+        let need = self.b.build_int_add(len0, extra, "").s()?;
+        let fits = self.b.build_int_compare(inkwell::IntPredicate::ULE, need, i64t.const_int(cap, false), "fits").s()?;
+        let (here, heap, done) = (self.ctx.append_basic_block(fun, "loop_stack"), self.ctx.append_basic_block(fun, "loop_heap"), self.ctx.append_basic_block(fun, "loop_start"));
+        self.b.build_conditional_branch(fits, here, heap).s()?;
+        self.b.position_at_end(here);
+        self.stack_header(&self.b, buf, 0, len0)?;
+        let data = self.data_of(V::P(buf, true))?.into_pointer_value();
+        match init {
+            V::A(a, el) => {
+                for j in 0..a.get_type().len() {
+                    let x = self.to_i64(self.elem_at(a, el, j)?)?;
+                    let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[i64t.const_int(j as u64, false)], "").s()? };
+                    let st = self.b.build_store(at, x).s()?;
+                    self.tbaa(st, "elem")?;
+                }
+            }
+            V::P(p, owned) => {
+                let from = self.data_of(V::P(p, owned))?.into_pointer_value();
+                let bytes = self.b.build_int_mul(len0, i64t.const_int(8, false), "").s()?;
+                self.b.build_memcpy(data, 8, from, 8, bytes).map_err(|e| e.to_string())?;
+                self.drop_tmp(V::P(p, true))?;
+            }
+            _ => unreachable!(),
+        }
+        let room = i64t.const_int(cap * 8, false);
+        let here_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(heap);
+        let (hp, hl, hr) = self.loop_regs_heap(init, Some(extra))?;
+        let heap_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let pp = self.b.build_phi(self.ptr, "state").s()?;
+        pp.add_incoming(&[(&buf, here_end), (&hp, heap_end)]);
+        let lp = self.b.build_phi(i64t, "len").s()?;
+        lp.add_incoming(&[(&len0, here_end), (&hl, heap_end)]);
+        let rp = self.b.build_phi(i64t, "room").s()?;
+        rp.add_incoming(&[(&room, here_end), (&hr, heap_end)]);
+        Ok((pp.as_basic_value().into_pointer_value(), lp.as_basic_value().into_int_value(), rp.as_basic_value().into_int_value()))
     }
 
     /// The fields of record `tid` when each can be a loop variable of its

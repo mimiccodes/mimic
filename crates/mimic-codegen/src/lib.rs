@@ -54,6 +54,7 @@ mod narrow;
 mod view;
 mod stack;
 mod chars;
+mod borrow;
 mod regs;
 mod hoist;
 mod guard;
@@ -440,6 +441,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         view_lens: HashMap::new(),
         view_pins: HashSet::new(),
         chars_oks: HashMap::new(),
+        borrow_oks: HashMap::new(),
         chars_fns: HashMap::new(),
         chars_queue: Vec::new(),
         chars_mode: None,
@@ -1103,6 +1105,8 @@ struct Cg<'ctx, 'p> {
     /// specialisation and parameter, the parameter's slot, the table of
     /// one-letter strings) and how the call being compiled goes to one
     chars_oks: HashMap<(Key, usize), bool>,
+    /// Whether a specialisation's parameter is only borrowed (borrow.rs).
+    borrow_oks: HashMap<(Key, usize), bool>,
     chars_fns: HashMap<(Key, Kind, usize, bool), FunctionValue<'ctx>>,
     chars_queue: Vec<(Key, Kind, usize, bool)>,
     chars_mode: Option<(Key, usize)>,
@@ -7651,8 +7655,9 @@ impl<'ctx> Cg<'ctx, '_> {
     /// specialisation and the version to run are keyed by it).
     /// Which arguments of the call at `site` (of `fid`) may be made in a
     /// stack block of this function instead of on the heap: the callee is a
-    /// pure user function giving a number, a truth value or nothing, so
-    /// nothing it is lent can outlive the call; it runs here, not forked or
+    /// pure user function giving a number, a truth value or nothing, or one
+    /// that only borrows that parameter (borrow.rs), so nothing it is lent
+    /// can outlive the call; it runs here, not forked or
     /// on the net; the argument is lent (not taken over, not converted).
     /// None in a function of a cycle of the call graph (each frame would
     /// hold the blocks), nor where there is no stack to spare.
@@ -7665,21 +7670,23 @@ impl<'ctx> Cg<'ctx, '_> {
             return none;
         }
         let pure = self.purity.fns.get(fid).copied().unwrap_or(false) && !self.purity.fn_params.get(fid).is_some_and(|ps| ps.iter().any(|x| *x));
-        if !pure || !matches!(self.kind_for(fid), Kind::Plain | Kind::Native | Kind::Seq | Kind::NativeSeq) {
+        if !matches!(self.kind_for(fid), Kind::Plain | Kind::Native | Kind::Seq | Kind::NativeSeq) {
             return none;
         }
-        let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&site).cloned()) else { return none };
+        let Some(cur) = self.cur_spec.clone() else { return none };
+        let Some(k) = cur.calls.get(&site).cloned() else { return none };
         let Ok(spec) = self.spec(&k) else { return none };
-        if !matches!(spec.ret, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit) {
-            return none;
-        }
+        // (a pure callee giving a number, a truth value or nothing keeps
+        // nothing it is lent; else a parameter it only borrows, borrow.rs)
+        let plain = pure && matches!(spec.ret, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit);
         let consumed = self.consumed(&k);
         (0..spec.params.len())
             .map(|i| {
                 matches!(spec.params[i], Ty::Arr(El::I64 | El::F64 | El::Bool, _))
                     && fixed(spec.params[i]).is_none()
                     && !consumed.get(i).copied().unwrap_or(false)
-                    && !self.cur_spec.as_ref().is_some_and(|s| s.converts.contains(&(site, i)))
+                    && !cur.converts.contains(&(site, i))
+                    && (plain || self.lends_at(&cur, site, i))
             })
             .collect()
     }

@@ -1,0 +1,65 @@
+module main
+
+// lists grown by push in a counted loop: room made once for the whole
+// growth, in a stack block of their own when they stay in the function
+// (a count written out: exact; one known only when running: a guess of
+// 256, a longer list moved to the heap at its first push past it), else on
+// the heap. Lists returned, stored or grown again after the loop stay
+// correct; each is read after later calls made lists of their own.
+
+type Box = { xs: [i64], n: i64 }
+
+fn sched(k: i64) -> i64 {
+    let first = ⍳ 16 ¨ (i => (i * k) & 255)
+    let w = first ▷ evolve(48, w => push(w, (w[≢ w - 16] + w[≢ w - 7]) & 65535))
+    (w ▷ +/) + w[63] + ≢ w
+}
+
+fn counted(k: i64, n: i64) -> i64 {
+    let mut w = [k, k + 1]
+    for i in 0 ‥ n {
+        w = push(w, (w[i] * 3 + w[i + 1]) % 1000)
+    }
+    (w ▷ +/) + ≢ w
+}
+
+fn twice(k: i64) -> i64 {
+    let w = [k, 1] ▷ evolve(10, w => push(push(w, ≢ w), k))
+    (w ▷ +/) * 100 + ≢ w
+}
+
+fn none(k: i64) -> i64 {
+    let w = [k, 2] ▷ evolve(0, w => push(w, 9))
+    (w ▷ +/) + ≢ w
+}
+
+fn given(k: i64, n: i64) -> [i64] {
+    let first = ⍳ 4 ¨ (i => i + k)
+    first ▷ evolve(n, w => push(w, (w[≢ w - 1] * 5 + w[≢ w - 4]) % 1000))
+}
+
+fn stored(k: i64) -> Box {
+    let w = [k, k] ▷ evolve(5, w => push(w, ≢ w + k))
+    Box { xs: w, n: ≢ w }
+}
+
+fn grown(k: i64) -> [i64] {
+    let w = [k] ▷ evolve(3, w => push(w, k + ≢ w))
+    push(w, 99)
+}
+
+fn main() {
+    print(⍳ 1000 ¨ sched ▷ +/)
+    print("{counted(3, 40)} {counted(4, 300)} {counted(5, 0)} {⍳ 50 ¨ (k => counted(k, k * 7)) ▷ +/}")
+    print("{twice(4)} {none(3)}")
+    let a = given(1, 6)
+    let b = given(2, 3)
+    let c = given(3, 400)
+    print("{a} {b} {≢ c} {c ▷ +/}")
+    let s = stored(5)
+    let t = stored(7)
+    print("{s.xs} {s.n} {t.xs}")
+    let g = grown(1)
+    let h = grown(2)
+    print("{g} {h}")
+}

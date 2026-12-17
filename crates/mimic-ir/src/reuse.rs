@@ -286,7 +286,7 @@ impl Cx<'_> {
 }
 
 /// Renames the values `op` reads itself (not inside its regions).
-fn rename(op: &mut Op, m: &HashMap<Val, Val>) {
+pub(crate) fn rename(op: &mut Op, m: &HashMap<Val, Val>) {
     if m.is_empty() {
         return;
     }
