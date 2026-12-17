@@ -3297,12 +3297,36 @@ static void reduce_range(void *vc, int64_t lo, int64_t hi) {
         case P_MIN: for (int64_t i = lo + 1; i < hi; i++) acc = (int64_t)x[i] < acc ? (int64_t)x[i] : acc; break; \
         }                                                                                                   \
     } while (0)
-        switch (c->a->dtype) {
-        case MIM_I64: REDUCE_INT(int64_t); break;
-        case MIM_I32: REDUCE_INT(int32_t); break;
-        case MIM_U8: REDUCE_INT(uint8_t); break;
-        default: REDUCE_INT(uint8_t); break; /* bool: 0 or 1, one byte each */
-        }
+        /* bytes (and truth values, 0 or 1, one byte each): a sum in 32-bit
+         * blocks of 2^24 (255 × 2^24 < 2^32), the largest and least in
+         * bytes, so the vector loop takes 4 and 16 times the lanes */
+        int byte = c->a->dtype != MIM_I64 && c->a->dtype != MIM_I32;
+        if (byte && c->prim == P_SUM) {
+            const uint8_t *x = (const uint8_t *)c->a->data;
+            uint64_t s = (uint64_t)acc;
+            for (int64_t b = lo + 1; b < hi;) {
+                int64_t e = hi - b > ((int64_t)1 << 24) ? b + ((int64_t)1 << 24) : hi;
+                uint32_t t = 0;
+                for (int64_t i = b; i < e; i++) t += x[i];
+                s += t;
+                b = e;
+            }
+            acc = (int64_t)s;
+        } else if (byte && (c->prim == P_MAX || c->prim == P_MIN)) {
+            const uint8_t *x = (const uint8_t *)c->a->data;
+            uint8_t m = x[lo];
+            if (c->prim == P_MAX)
+                for (int64_t i = lo + 1; i < hi; i++) m = x[i] > m ? x[i] : m;
+            else
+                for (int64_t i = lo + 1; i < hi; i++) m = x[i] < m ? x[i] : m;
+            acc = m;
+        } else
+            switch (c->a->dtype) {
+            case MIM_I64: REDUCE_INT(int64_t); break;
+            case MIM_I32: REDUCE_INT(int32_t); break;
+            case MIM_U8: REDUCE_INT(uint8_t); break;
+            default: REDUCE_INT(uint8_t); break; /* bool: 0 or 1, one byte each */
+            }
 #undef REDUCE_INT
         c->pi[slot] = acc;
     } else {
