@@ -90,6 +90,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 {
                     return Some(r);
                 }
+                if *op == BinOp::IntDiv
+                    && let Some(r) = self.ratio_range(lhs, rhs, env, depth, &[])
+                {
+                    return Some(r);
+                }
                 let a = self.range_in(lhs, env, depth);
                 let b = self.range_in(rhs, env, depth);
                 binary(*op, a, b)
@@ -99,11 +104,25 @@ impl<'ctx> Cg<'ctx, '_> {
             // expressions: a function followed into has no types here, but
             // its parameters of type `[u8]` are marked in `env`)
             ExprKind::Index { base, .. } if !followed(env) && self.ty_of(e) == crate::Ty::I64 && matches!(self.ty_of(base), crate::Ty::Arr(mimic_check::types::El::U8, _)) => Some((0, 255)),
-            ExprKind::Index { base, index } if byte_param(base, env) && self.range_in(index, env, depth).is_some() => Some((0, 255)),
-            // an element: the range of the numbers its list holds (elems.rs;
-            // a list of this function's own, not one `env` names; never in
-            // a function followed into, whose names are not the caller's)
-            ExprKind::Index { base, .. } if !followed(env) && (env.is_empty() || matches!(&base.kind, ExprKind::Path(p) if p.len() == 1 && !env.iter().any(|(n, _)| *n == p[0] || *n == format!("{}{BYTES}", p[0])))) => self.elems_of(base),
+            ExprKind::Index { base, index } if byte_param(base, env) && self.is_num(index, env, depth) => Some((0, 255)),
+            // an element: of a literal of numbers at places known (`g[j
+            // div 5]` with `j` known, the numbers there), else the range of
+            // the numbers its list holds (never in a function followed
+            // into, whose names are not the caller's)
+            ExprKind::Index { base, index } if !followed(env) && self.ty_of(e) == crate::Ty::I64 => {
+                if let Some(xs) = self.const_list_of(base, env)
+                    && let Some((lo, hi)) = self.range_in(index, env, depth)
+                {
+                    // (a place outside the list stops the program: only
+                    // those inside count)
+                    let (a, b) = (lo.max(0), hi.min(xs.len() as i64 - 1));
+                    if a <= b {
+                        let part = &xs[a as usize..=b as usize];
+                        return Some((*part.iter().min()?, *part.iter().max()?));
+                    }
+                }
+                self.list_elems(base, env, depth)
+            }
             // `⍳ n ¨ (j => e) ▷ +/`: n times e's range, at most
             ExprKind::Prim { prim: Prim::Sum, args } if args.len() == 1 => {
                 let ExprKind::Prim { prim: Prim::Each, args: each } = &args[0].kind else { return None };
@@ -117,6 +136,24 @@ impl<'ctx> Cg<'ctx, '_> {
                     return Some((0, 0));
                 }
                 let mut inner = env.to_vec();
+                // n known and small: each term's range with `j` that number
+                // (`g[j div 5] × g[j % 5] × v`, weights read from a
+                // literal: their sum, not n times the largest)
+                if nl == nh && nh <= TERMS {
+                    let mut acc = Some((0i64, 0i64));
+                    for k in 0..nh {
+                        inner.push((j.clone(), Some((k, k))));
+                        let t = self.range_in(body, &inner, depth);
+                        inner.pop();
+                        acc = match (acc, t) {
+                            (Some((al, ah)), Some((tl, th))) => al.checked_add(tl).zip(ah.checked_add(th)),
+                            _ => None,
+                        };
+                    }
+                    if acc.is_some() {
+                        return acc;
+                    }
+                }
                 inner.push((j.clone(), Some((0, nh - 1))));
                 let (lo, hi) = self.range_in(body, &inner, depth)?;
                 let lo = if lo < 0 { lo.checked_mul(nh)? } else { lo.checked_mul(nl)? };
@@ -129,14 +166,13 @@ impl<'ctx> Cg<'ctx, '_> {
                     return None;
                 }
                 let Ok(mimic_check::Resolved::Fn(f)) = self.p.resolve(self.cur_mod, path) else { return None };
-                // inside a function followed into, only calls of no
-                // arguments (the types of the others are not known there);
-                // elsewhere numbers and lists of bytes
-                if !args.is_empty() && followed(env) {
-                    return None;
-                }
-                let bytes = |a: &Expr| matches!(self.ty_of(a), crate::Ty::Arr(mimic_check::types::El::U8, _));
-                if args.iter().any(|a| self.ty_of(a) != crate::Ty::I64 && !bytes(a)) {
+                // inside a function followed into (no types there), calls
+                // whose arguments are numbers by their form (`is_num`) or
+                // its `[u8]` parameters; elsewhere numbers and lists of
+                // bytes by their types
+                let fol = followed(env);
+                let bytes = |a: &Expr| if fol { byte_param(a, env) } else { matches!(self.ty_of(a), crate::Ty::Arr(mimic_check::types::El::U8, _)) };
+                if args.iter().any(|a| !bytes(a) && if fol { !self.is_num(a, env, depth) } else { self.ty_of(a) != crate::Ty::I64 }) {
                     return None;
                 }
                 let rs: Vec<Arg> = args.iter().map(|a| if bytes(a) { Arg::Bytes } else { Arg::Int(self.range_in(a, env, depth)) }).collect();
@@ -531,11 +567,29 @@ impl<'ctx> Cg<'ctx, '_> {
     /// A block of nothing but `let`s of numbers and a value.
     fn block_range(&self, b: &Block, env: &[(String, Option<Range>)], depth: u32) -> Option<Range> {
         let mut env = env.to_vec();
+        // each `let`'s value, by name, with the length `env` had before it
+        // and where its entry is (`ratio_range` reads the sums it names)
+        let mut defs: Vec<Def> = Vec::new();
         for s in &b.stmts {
             match s {
                 mimic_syntax::ast::Stmt::Let { name, mutable: false, value, .. } => {
-                    let r = self.range_in(value, &env, depth);
+                    let before = env.len();
+                    let r = self.div_range(value, &env, depth, &defs).or_else(|| self.range_in(value, &env, depth));
                     env.push((name.clone(), r));
+                    // a list: the range of its numbers, as an entry of its
+                    // own (no name has it)
+                    if !followed(&env)
+                        && matches!(self.ty_of(value), crate::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::U8, _))
+                        && let Some(r) = self.list_elems(value, &env[..before], depth)
+                    {
+                        env.push((format!("{name}{ELEMS}"), Some(r)));
+                    }
+                    // (in a function followed into: a value not a number
+                    // by its form is marked so, `is_num`)
+                    if followed(&env) && !self.is_num(value, &env[..before], depth) {
+                        env.push((format!("{name}{NOTNUM}"), None));
+                    }
+                    defs.push(Def { name: name.clone(), value, before, at: env.len() - 1 });
                 }
                 // `let (x, y) = (i % w, i div w)`
                 mimic_syntax::ast::Stmt::LetTuple { names, value, .. } => {
@@ -544,15 +598,280 @@ impl<'ctx> Cg<'ctx, '_> {
                         return None;
                     }
                     let rs: Vec<Option<Range>> = xs.iter().map(|x| self.range_in(x, &env, depth)).collect();
-                    env.extend(names.iter().cloned().zip(rs));
+                    let nums: Vec<bool> = xs.iter().map(|x| !followed(&env) || self.is_num(x, &env, depth)).collect();
+                    for ((n, r), num) in names.iter().zip(rs).zip(nums) {
+                        env.push((n.clone(), r));
+                        if !num {
+                            env.push((format!("{n}{NOTNUM}"), None));
+                        }
+                    }
                 }
                 _ => return None,
             }
         }
         // (with `let`s, the caller's variables are no longer looked up: a
         // range unknown, never a wrong one)
-        self.range_in(b.tail.as_ref()?, &env, depth)
+        let tail = b.tail.as_ref()?;
+        self.div_range(tail, &env, depth, &defs).or_else(|| self.range_in(tail, &env, depth))
     }
+
+    /// `n div d` by `ratio_range`, its names read through `defs`.
+    fn div_range<'a>(&self, e: &'a Expr, env: &[(String, Option<Range>)], depth: u32, defs: &[Def<'a>]) -> Option<Range> {
+        let ExprKind::Binary { op: BinOp::IntDiv, lhs, rhs } = &e.kind else { return None };
+        if defs.is_empty() {
+            return None;
+        }
+        self.ratio_range(lhs, rhs, env, depth, defs)
+    }
+
+    /// A weighted mean: `(+/ (w × q)) div (+/ w)`, or with `(+/ w) div 2`
+    /// added before dividing (rounded), `w`'s numbers not negative. The sum
+    /// of the weights `d` is positive (0 stops the program at the division)
+    /// and the sum of products lies between `d` times `q`'s least number and
+    /// `d` times its largest, so the quotient lies in `q`'s range (an i64
+    /// holds both sums: `w` × `q` at most 2¹⁷ and no list longer than 2⁴⁵).
+    /// `n` and `d` may be names of `let`s of the block (`defs`).
+    fn ratio_range<'a>(&self, lhs: &'a Expr, rhs: &'a Expr, env: &[(String, Option<Range>)], depth: u32, defs: &[Def<'a>]) -> Option<Range> {
+        if followed(env) {
+            return None;
+        }
+        // `n + d div 2`, either way round, `d` the divisor
+        let same = |a: &Expr, b: &Expr| matches!((&a.kind, &b.kind), (ExprKind::Path(x), ExprKind::Path(y)) if x.len() == 1 && x == y);
+        let mut num = lhs;
+        if let ExprKind::Binary { op: BinOp::Add, lhs: a, rhs: b } = &lhs.kind {
+            let half = |h: &Expr| matches!(&h.kind, ExprKind::Binary { op: BinOp::IntDiv, lhs: d2, rhs: two } if matches!(two.kind, ExprKind::Int(2)) && same(d2, rhs));
+            if half(b) {
+                num = a;
+            } else if half(a) {
+                num = b;
+            } else {
+                return None;
+            }
+        }
+        // (a name of the block: its value, with the names it saw)
+        let def = |e: &'a Expr| -> (&'a Expr, usize) {
+            if let ExprKind::Path(p) = &e.kind
+                && p.len() == 1
+                && let Some(d) = defs.iter().rev().find(|d| d.name == p[0])
+                && last_entry(env, &p[0]) == Some(d.at)
+            {
+                return (d.value, d.before);
+            }
+            (e, env.len())
+        };
+        let (n, nenv) = def(num);
+        let (d, denv) = def(rhs);
+        let ExprKind::Prim { prim: Prim::Sum, args: na } = &n.kind else { return None };
+        let ExprKind::Prim { prim: Prim::Sum, args: da } = &d.kind else { return None };
+        let ([prod], [w]) = (&na[..], &da[..]) else { return None };
+        let ExprKind::Binary { op: BinOp::Mul, lhs: x, rhs: y } = &prod.kind else { return None };
+        let ExprKind::Path(wp) = &w.kind else { return None };
+        let int_list = |e: &Expr| matches!(self.ty_of(e), crate::Ty::Arr(mimic_check::types::El::I64, _));
+        if wp.len() != 1 || !int_list(w) {
+            return None;
+        }
+        for (w2, q) in [(x, y), (y, x)] {
+            // the same list both sums read: the same name, bound by the same
+            // entry (or by none: the function's variable, not `mut`)
+            if !same(w2, w) || last_entry(&env[..nenv], &wp[0]) != last_entry(&env[..denv], &wp[0]) || !int_list(q) {
+                continue;
+            }
+            if last_entry(&env[..denv], &wp[0]).is_none() && self.lookup(&wp[0]).is_some_and(|l| l.mutable) {
+                continue;
+            }
+            let Some((wl, wh)) = self.list_elems(w, &env[..denv], depth) else { continue };
+            let Some((ql, qh)) = self.list_elems(q, &env[..nenv], depth) else { continue };
+            let m = ql.checked_abs()?.max(qh.checked_abs()?);
+            if wl < 0 || wh.checked_mul(m).is_none_or(|p| p > 1 << 17) {
+                continue;
+            }
+            return Some((ql, qh));
+        }
+        None
+    }
+
+    /// The numbers of the list `base` names when they are a literal written
+    /// out: a variable bound to one (`let g = [1 4 6 4 1]`), or one about to
+    /// be read where it is used.
+    fn const_list_of(&self, base: &Expr, env: &[(String, Option<Range>)]) -> Option<std::rc::Rc<[i64]>> {
+        match &base.kind {
+            ExprKind::Array(_) => const_list(base).map(Into::into),
+            ExprKind::Path(p) if p.len() == 1 && last_entry(env, &p[0]).is_none() => {
+                if let Some(e) = self.lazy_expr(&p[0]) {
+                    return const_list(e).map(Into::into);
+                }
+                self.lookup(&p[0]).filter(|l| !l.mutable).and_then(|l| self.const_slots.get(&l.slot).cloned())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `e`, in a function followed into (no types there), is a
+    /// number by its form: a literal, a parameter or `let` of a number,
+    /// arithmetic on numbers, a byte of a `[u8]` parameter at a number, a
+    /// call of a function giving an `i64` (or untyped, its value a number
+    /// by its form) with numbers and `[u8]` parameters, a block of these.
+    fn is_num(&self, e: &Expr, env: &[(String, Option<Range>)], depth: u32) -> bool {
+        use BinOp::*;
+        match &e.kind {
+            ExprKind::Int(_) => true,
+            // (a parameter taking a number, or a `let` of one: its last
+            // entry has the name itself, not a mark)
+            ExprKind::Path(p) if p.len() == 1 => env.iter().rposition(|(n, _)| *n == p[0] || n.strip_suffix(NOTNUM) == Some(p[0].as_str()) || n.strip_suffix(BYTES) == Some(p[0].as_str())).is_some_and(|k| env[k].0 == p[0]),
+            ExprKind::Unary { op: UnOp::Neg | UnOp::Abs, expr } => self.is_num(expr, env, depth),
+            ExprKind::Binary { op: Add | Sub | Mul | IntDiv | Mod | Max | Min | BitAnd | BitOr | BitXor | Shl | Shr | UShr, lhs, rhs } => self.is_num(lhs, env, depth) && self.is_num(rhs, env, depth),
+            ExprKind::Index { base, index } => byte_param(base, env) && self.is_num(index, env, depth),
+            ExprKind::Block(b) => self.is_num_block(b, env, depth),
+            ExprKind::Call { callee, args } if depth > 0 => {
+                let ExprKind::Path(path) = &callee.kind else { return false };
+                if path.len() == 1 && env.iter().any(|(n, _)| *n == path[0]) {
+                    return false;
+                }
+                let Ok(mimic_check::Resolved::Fn(f)) = self.p.resolve(self.cur_mod, path) else { return false };
+                let mimic_check::FnKind::User(d) = &self.p.fns[f].kind else { return false };
+                if d.params.len() != args.len() || !d.type_params.is_empty() {
+                    return false;
+                }
+                let mut fenv: Vec<(String, Option<Range>)> = vec![(FOLLOWED.to_string(), None)];
+                for (p, a) in d.params.iter().zip(args) {
+                    if byte_param(a, env) {
+                        fenv.push((format!("{}{BYTES}", p.name), None));
+                    } else if self.is_num(a, env, depth) {
+                        fenv.push((p.name.clone(), None));
+                    } else {
+                        return false;
+                    }
+                }
+                match &d.ret {
+                    Some(Type::Named(n, _)) => n == "i64",
+                    None => self.is_num_block(&d.body, &fenv, depth - 1),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn is_num_block(&self, b: &Block, env: &[(String, Option<Range>)], depth: u32) -> bool {
+        let mut env = env.to_vec();
+        for s in &b.stmts {
+            let mimic_syntax::ast::Stmt::Let { name, mutable: false, value, .. } = s else { return false };
+            let num = self.is_num(value, &env, depth);
+            env.push((name.clone(), None));
+            if !num {
+                env.push((format!("{name}{NOTNUM}"), None));
+            }
+        }
+        b.tail.as_ref().is_some_and(|t| self.is_num(t, &env, depth))
+    }
+
+    /// The range of the numbers the list `e` holds, when known: a list of
+    /// bytes, a name of the block (its entry), a variable's (`elems_of`), a
+    /// literal, a map (its function's range), a sorted or reversed list
+    /// (its list's), a list arithmetic makes (the operator on the ranges).
+    /// Only in this function's own expressions (their types known).
+    pub(crate) fn list_elems(&self, e: &Expr, env: &[(String, Option<Range>)], depth: u32) -> Option<Range> {
+        use mimic_check::types::El;
+        if followed(env) {
+            return None;
+        }
+        match self.ty_of(e) {
+            crate::Ty::Arr(El::U8, _) => return Some((0, 255)),
+            crate::Ty::Arr(El::I64, _) => {}
+            _ => return None,
+        }
+        match &e.kind {
+            ExprKind::Path(p) if p.len() == 1 => match env.iter().rev().find(|(n, _)| *n == p[0] || n.strip_suffix(ELEMS) == Some(p[0].as_str())) {
+                Some((n, r)) if *n != p[0] => *r,
+                Some(_) => None,
+                None => {
+                    if let Some(xs) = self.lazy_expr(&p[0]).and_then(const_list) {
+                        return Some((*xs.iter().min()?, *xs.iter().max()?));
+                    }
+                    if self.lazy_expr(&p[0]).is_some() {
+                        return None;
+                    }
+                    self.elems_of(e)
+                }
+            },
+            ExprKind::Field { .. } => self.elems_of(e),
+            ExprKind::Array(xs) => {
+                let mut acc: Option<Range> = None;
+                for x in xs {
+                    let (l, h) = self.range_in(x, env, depth)?;
+                    acc = Some(acc.map_or((l, h), |(a, b)| (a.min(l), b.max(h))));
+                }
+                acc
+            }
+            ExprKind::Prim { prim: Prim::Each, args } if args.len() == 2 => {
+                let ExprKind::Lambda { params, body } = &args[1].kind else { return None };
+                let [j] = &params[..] else { return None };
+                let r = match &args[0].kind {
+                    ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1 => match self.range_in(&ia[0], env, depth) {
+                        Some((_, hi)) if hi >= 1 => (0, hi - 1),
+                        Some(_) => return None,
+                        None => (0, i64::MAX - 1),
+                    },
+                    _ => self.list_elems(&args[0], env, depth)?,
+                };
+                let mut inner = env.to_vec();
+                inner.push((j.clone(), Some(r)));
+                self.range_in(body, &inner, depth)
+            }
+            ExprKind::Prim { prim: Prim::Reverse, args } if args.len() == 1 => self.list_elems(&args[0], env, depth),
+            ExprKind::Call { .. } => self.list_elems(self.sort_call_arg(e)?, env, depth),
+            ExprKind::Binary { op, lhs, rhs } => {
+                let side = |x: &Expr| if matches!(self.ty_of(x), crate::Ty::Arr(..)) { self.list_elems(x, env, depth) } else { self.range_in(x, env, depth) };
+                binary(*op, side(lhs), side(rhs))
+            }
+            _ => None,
+        }
+    }
+
+}
+
+/// A `let` of a block (`block_range`): its value, the length the
+/// environment had before it, and its entry's place there.
+struct Def<'e> {
+    name: String,
+    value: &'e Expr,
+    before: usize,
+    at: usize,
+}
+
+/// Marks a `let` of a function followed into whose value is not a number
+/// by its form (`is_num`): no name has it.
+const NOTNUM: &str = "\u{0}notnum";
+
+/// How many terms `⍳ n ¨ (j => e) ▷ +/` is worked out one by one.
+const TERMS: i64 = 64;
+
+/// Marks the range of a list's numbers in an environment of ranges (`q`
+/// is there as `q` followed by this): no name has it.
+const ELEMS: &str = "\u{0}elems";
+
+/// Where the last entry for `name` (or its list's numbers) is in `env`.
+fn last_entry(env: &[(String, Option<Range>)], name: &str) -> Option<usize> {
+    env.iter().rposition(|(n, _)| n == name || n.strip_suffix(ELEMS) == Some(name) || n.strip_suffix(BYTES) == Some(name))
+}
+
+/// The numbers of a literal written out of numbers: `[1 4 6 4 1]`,
+/// `[¯1 0 1]` (not empty).
+pub(crate) fn const_list(e: &Expr) -> Option<Vec<i64>> {
+    let ExprKind::Array(xs) = &e.kind else { return None };
+    if xs.is_empty() || xs.len() > 4096 {
+        return None;
+    }
+    xs.iter()
+        .map(|x| match &x.kind {
+            ExprKind::Int(v) => Some(*v),
+            ExprKind::Unary { op: UnOp::Neg, expr } => match expr.kind {
+                ExprKind::Int(v) => v.checked_neg(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 /// An argument of a call followed into: a number (its range, when known)
@@ -634,6 +953,8 @@ pub(crate) fn binary(op: BinOp, a: Option<Range>, b: Option<Range>) -> Option<Ra
             }
             match a {
                 Some((al, ah)) if al >= 0 && ah < bl => Some((al, ah)),
+                // one number by one number: that remainder
+                Some((al, ah)) if al == ah && bl == bh => Some((al.rem_euclid(bl), al.rem_euclid(bl))),
                 _ => Some((0, bh - 1)),
             }
         }
@@ -696,6 +1017,8 @@ mod tests {
         assert_eq!(binary(Mod, None, Some((8, 8))), Some((0, 7)));
         assert_eq!(binary(Mod, Some((2, 5)), Some((8, 8))), Some((2, 5)));
         assert_eq!(binary(Mod, None, Some((0, 8))), None);
+        assert_eq!(binary(Mod, Some((13, 13)), Some((5, 5))), Some((3, 3)));
+        assert_eq!(binary(Mod, Some((-7, -7)), Some((5, 5))), Some((3, 3)));
         assert_eq!(binary(IntDiv, Some((-7, 7)), Some((2, 2))), Some((-4, 3)));
         assert_eq!(binary(IntDiv, Some((0, 24)), Some((5, 5))), Some((0, 4)));
         assert_eq!(binary(Mul, Some((-2, 3)), Some((4, 5))), Some((-10, 15)));

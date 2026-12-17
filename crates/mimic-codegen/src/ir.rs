@@ -334,6 +334,9 @@ impl<'ctx> Cg<'ctx, '_> {
             Op::Call { callee, .. } => self.elems.get(FKey::Ret(*callee)),
             // a map: the range of what it computes for each element
             Op::Map(t) => self.tree_range(t),
+            // a literal of numbers written out
+            // SAFETY: the syntax tree outlives the compile
+            Op::Embed { expr, .. } => crate::range::const_list(unsafe { &**expr }).map(|xs| (xs.iter().copied().min().unwrap_or(0), xs.iter().copied().max().unwrap_or(0))),
             _ => None,
         }
     }
@@ -384,6 +387,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // (IR values are numbered afresh in each function: what is known of
         // them is the function's own)
         let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems), std::mem::take(&mut self.ir_ranges0), std::mem::take(&mut self.ir_chars));
+        let saved_consts = std::mem::take(&mut self.ir_consts);
         let saved_rows = std::mem::take(&mut self.ir_rows);
         let saved_regs = (std::mem::take(&mut self.reg_lists), std::mem::take(&mut self.regs_vals), self.regs_param.take());
         let saved_inl = std::mem::replace(&mut self.ir_inlined, f.inlined.clone());
@@ -409,6 +413,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.ir_loops = saved_loops;
         (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0, self.ir_chars) = saved;
         self.ir_rows = saved_rows;
+        self.ir_consts = saved_consts;
         r
     }
 
@@ -519,6 +524,24 @@ impl<'ctx> Cg<'ctx, '_> {
                 && let Some(rg) = self.ir_elems_of(&i.op)
             {
                 self.ir_elems.insert(i.dst.0, rg);
+            }
+            // (a short list of numbers known when compiling, kept in
+            // registers: its numbers, range.rs)
+            if let Op::Make(xs) = &i.op
+                && matches!(i.ty, mimic_ir::Ty::Agg(mimic_check::types::Ty::Arr(El::I64, _)))
+                && !xs.is_empty()
+                && let Some(ns) = xs.iter().map(|x| self.ir_ranges0.get(&x.0).copied().filter(|r| r.0 == r.1).map(|r| r.0)).collect::<Option<Vec<i64>>>()
+            {
+                self.ir_elems.insert(i.dst.0, (*ns.iter().min().unwrap_or(&0), *ns.iter().max().unwrap_or(&0)));
+                self.ir_consts.insert(i.dst.0, ns.into());
+            }
+            // (a literal of numbers written out: its numbers, range.rs)
+            if let Op::Embed { expr, .. } = &i.op
+                && matches!(i.ty, mimic_ir::Ty::List(mimic_check::types::Ty::Arr(El::I64, _)))
+                // SAFETY: the syntax tree outlives the compile
+                && let Some(xs) = crate::range::const_list(unsafe { &**expr })
+            {
+                self.ir_consts.insert(i.dst.0, xs.into());
             }
             let v = self.ir_inst(f, r, i, ty, vals);
             // (a change of a list kept in registers through calls: that list)
@@ -855,6 +878,9 @@ impl<'ctx> Cg<'ctx, '_> {
                             if let Some(r) = self.ir_elems.get(&v.0).copied() {
                                 self.elem_slots.insert(slot, r);
                             }
+                            if let Some(xs) = self.ir_consts.get(&v.0).cloned() {
+                                self.const_slots.insert(slot, xs);
+                            }
                             moved.push(crate::Local { name: name.clone(), slot, ty: ct, owned: true, mutable: false, moves: true, range: None });
                             locals.push(crate::Local { name: name.clone(), slot, ty: ct, owned: true, mutable: false, moves: true, range: rng });
                             continue;
@@ -875,6 +901,9 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.b.build_store(slot, self.basic(val)).s()?;
                         if let Some(r) = self.ir_elems.get(&v.0).copied() {
                             self.elem_slots.insert(slot, r);
+                        }
+                        if let Some(xs) = self.ir_consts.get(&v.0).cloned() {
+                            self.const_slots.insert(slot, xs);
                         }
                         locals.push(crate::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false, range: rng });
                     }
