@@ -2878,6 +2878,14 @@ mim_val *mim_std_words(mim_val *s) {
     return r;
 }
 
+/* the text of n bytes at a: one ASCII letter is the shared text of that
+ * letter (nothing made: `slice(w, 0, 1)`, a word's first letter), any
+ * other a new text */
+mim_val *mim_text_of_bytes(const char *a, int64_t n) {
+    if (n == 1 && (unsigned char)a[0] < 0x80) return ascii1((unsigned char)a[0]);
+    return mim_str(a, n);
+}
+
 /* slice(text, from, to): the bytes from..to (to excluded), as `find` and `≢`
  * count them; negative positions count from the end; a position inside a
  * multi-byte character moves to that character's edge (never half of one) */
@@ -2890,7 +2898,7 @@ mim_val *mim_std_slice(mim_val *s, mim_val *from, mim_val *to) {
     j = j < 0 ? 0 : j > n ? n : j;
     while (i > 0 && i < n && ((unsigned char)a[i] & 0xC0) == 0x80) i--;
     while (j < n && j > 0 && ((unsigned char)a[j] & 0xC0) == 0x80) j++;
-    return mim_str(a + i, j > i ? j - i : 0);
+    return mim_text_of_bytes(a + i, j > i ? j - i : 0);
 }
 
 /* an integer in base 2..36 ("ff", "-1010", "0xff" for 16): 1 and the value,

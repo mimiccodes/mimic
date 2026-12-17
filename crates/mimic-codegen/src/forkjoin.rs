@@ -107,9 +107,17 @@ impl<'ctx> Cg<'ctx, '_> {
         self.fj.in_lambda = in_lambda;
         // (in a version over a chars view, a call handing the view on is an
         // ordinary call: its callee's view version, never a fork)
-        let view = self.chars_mode.as_ref().map(|(_, j)| decl.params[*j].name.clone());
-        let hands_view = |c: *const Expr| match (&view, unsafe { &(*c).kind }) {
-            (Some(n), ExprKind::Call { args, .. }) => args.iter().any(|a| matches!(&a.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == *n)),
+        // (likewise a chars variable that may be its text, chars.rs)
+        let mut views: Vec<String> = self.chars_mode.as_ref().map(|(_, j)| decl.params[*j].name.clone()).into_iter().collect();
+        for s in &decl.body.stmts {
+            if let Stmt::Let { name, value, .. } = s
+                && self.dual_lets.contains(&id(value))
+            {
+                views.push(name.clone());
+            }
+        }
+        let hands_view = |c: *const Expr| match unsafe { &(*c).kind } {
+            ExprKind::Call { args, .. } => args.iter().any(|a| matches!(&a.kind, ExprKind::Path(p) if p.len() == 1 && views.contains(&p[0]))),
             _ => false,
         };
         // outermost first: a site claims its calls
@@ -243,7 +251,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let mut names: Vec<String> = Vec::new();
         for s in stmts {
             let Stmt::Let { name, mutable: false, value, .. } = s else { break };
-            if self.fj.pre.contains_key(&id(value)) || self.fj.in_lambda.contains(&id(value)) || !self.fork_candidate(value) {
+            if self.fj.pre.contains_key(&id(value)) || self.fj.in_lambda.contains(&id(value)) || !self.fork_candidate(value) || self.dual.as_ref().is_some_and(|(n, _)| {
+                let mut hit = false;
+                value.walk(&mut |x| hit |= matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == *n));
+                hit
+            }) {
                 break;
             }
             let mut used = Vec::new();

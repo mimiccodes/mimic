@@ -448,6 +448,8 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         chars_slot: None,
         chars_tab: None,
         chars_alt: None,
+        dual_lets: HashSet::new(),
+        dual: None,
         regs_fns: HashMap::new(),
         regs_queue: Vec::new(),
         regs_mode: None,
@@ -1113,6 +1115,11 @@ struct Cg<'ctx, 'p> {
     chars_slot: Option<PointerValue<'ctx>>,
     chars_tab: Option<PointerValue<'ctx>>,
     chars_alt: Option<chars::CharsAlt<'ctx>>,
+    /// `let cs = chars(s)` of the function being compiled kept as the text
+    /// where it is ASCII (chars.rs dual_lets: their values' ids), and the
+    /// one being compiled with what it holds there
+    dual_lets: HashSet<usize>,
+    dual: Option<(String, chars::Dual)>,
     /// A function's version handed a list in registers (regs.rs), by
     /// specialisation and kind; those still to compile (with the parameter)
     regs_fns: HashMap<(Key, Kind), FunctionValue<'ctx>>,
@@ -3407,7 +3414,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_route" => self.ctx.i64_type().fn_type(&[p, i64t, p, p, p], false),
             "mim_std_bytes_from_lists" | "mim_std_sort" | "mim_std_chars" => ptr.fn_type(&[p], false),
             "mim_std_bytes_from_each" => ptr.fn_type(&[p, p], false),
-            "mim_str" => ptr.fn_type(&[p, i64t], false),
+            "mim_str" | "mim_text_of_bytes" => ptr.fn_type(&[p, i64t], false),
             other => panic!("unknown runtime function {other}"),
         };
         let f = self.module.add_function(name, ty, Some(Linkage::External));
@@ -3933,6 +3940,8 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(entry);
         self.dbg_enter(fv, &path, Some(self.cur_mod), decl.span.line, false);
         self.scopes = vec![Vec::new()];
+        self.dual = None;
+        self.dual_lets = if matches!(kind, Kind::Plain | Kind::Seq) && self.chars_mode.is_none() && self.regs_mode.is_none() && !self.parts_mode { self.dual_lets(k) } else { HashSet::new() };
         self.fj_begin(fv, kind, decl)?;
         // parameters it consumes arrive owned (released at the end unless moved on)
         let sites = self.consumed_sites(k);
@@ -4109,7 +4118,7 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         // through the Mimic IR, when it covers the function (MIMIC_IR, ir.rs)
         let (use_ir, print_ir) = ir::wanted();
-        let use_ir = use_ir && cache_slot.is_none() && self.chars_mode.is_none();
+        let use_ir = use_ir && cache_slot.is_none() && self.chars_mode.is_none() && self.dual_lets.is_empty();
         // (MIMIC_IR_ONLY=text: only functions whose path holds it, to find
         // which function an IR difference comes from)
         let only = std::env::var("MIMIC_IR_ONLY").ok();
@@ -4823,6 +4832,14 @@ impl<'ctx> Cg<'ctx, '_> {
             // `let a = f(…)` `let b = f(…)`: independent calls in parallel
             if pending.is_empty() {
                 self.fork_lets(&b.stmts[i..])?;
+            }
+            // `let cs = chars(s)`: the text itself where it is ASCII (chars.rs)
+            if let Stmt::Let { name, mutable: false, value, .. } = s
+                && self.dual_lets.contains(&id(value))
+                && self.dual.is_none()
+            {
+                self.dual_bind(name, value)?;
+                continue;
             }
             // `let x = f(…)` with only overlapping effects: start it, await at first use
             if let Stmt::Let { name, mutable: false, value, .. } = s
@@ -6565,6 +6582,80 @@ impl<'ctx> Cg<'ctx, '_> {
         let phi = self.b.build_phi(self.ptr, "added").s()?;
         phi.add_incoming(&[(&a, tail), (&r, slow_end)]);
         Ok(V::P(phi.as_basic_value().into_pointer_value(), true))
+    }
+
+    /// `contains(lit, x)`, x text: when x is one ASCII letter (a code
+    /// given to `char_of`, a letter of a chars view, any text of one byte),
+    /// whether `lit` holds it, from two words of bits made when compiling;
+    /// else the runtime's `contains` (any other text, or a code that is not
+    /// a character, which stops the program as `char_of` does).
+    fn letter_in(&mut self, lit: &str, hay: &Expr, x: &Expr) -> R<IntValue<'ctx>> {
+        let (i64t, i8t, i32t) = (self.ctx.i64_type(), self.ctx.i8_type(), self.ctx.i32_type());
+        let (mut lo, mut hi) = (0u64, 0u64);
+        for b in lit.bytes().filter(|b| *b < 128) {
+            if b < 64 { lo |= 1 << b } else { hi |= 1 << (b - 64) }
+        }
+        let f = self.cur_fn.ok_or("internal compiler error: contains outside a function")?;
+        // (the byte, whether it is one ASCII letter, and the text when it
+        // was made)
+        let (c, one, held): (IntValue<'ctx>, IntValue<'ctx>, Option<V<'ctx>>) = if let Some(code) = self.char_of_arg(x) {
+            let v = self.expr(code)?;
+            let c = self.to_i64(v)?;
+            let one = self.b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(128, false), "").s()?;
+            (c, one, None)
+        } else if let ExprKind::Index { base, index } = &x.kind
+            && self.chars_view(base)
+            && self.ty_of(index) == Ty::I64
+        {
+            let c = self.chars_byte(index)?;
+            (c, self.ctx.bool_type().const_int(1, false), None)
+        } else {
+            let v = self.expr(x)?;
+            let v = self.boxed(v)?;
+            let p = self.basic(v).into_pointer_value();
+            let n = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?.into_int_value();
+            let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+            let b0 = self.b.build_load(i8t, data, "b0").s()?.into_int_value();
+            let c = self.b.build_int_z_extend(b0, i64t, "").s()?;
+            let len1 = self.b.build_int_compare(IntPredicate::EQ, n, i64t.const_int(1, false), "").s()?;
+            let ascii = self.b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(128, false), "").s()?;
+            (c, self.b.build_and(len1, ascii, "").s()?, Some(v))
+        };
+        let (fast, slow, done) = (self.ctx.append_basic_block(f, "letter_in"), self.ctx.append_basic_block(f, "letter_in_text"), self.ctx.append_basic_block(f, "letter_in_done"));
+        self.b.build_conditional_branch(one, fast, slow).s()?;
+        self.b.position_at_end(fast);
+        let low = self.b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(64, false), "").s()?;
+        let word = self.b.build_select(low, i64t.const_int(lo, false), i64t.const_int(hi, false), "").s()?.into_int_value();
+        let sh = self.b.build_and(c, i64t.const_int(63, false), "").s()?;
+        let bit = self.b.build_right_shift(word, sh, false, "").s()?;
+        let bit = self.b.build_and(bit, i64t.const_int(1, false), "").s()?;
+        let yes = self.b.build_int_compare(IntPredicate::NE, bit, i64t.const_zero(), "").s()?;
+        let fast_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(slow);
+        let h = self.expr(hay)?;
+        let h = self.boxed(h)?;
+        let needle = match held {
+            Some(v) => self.basic(v).into_pointer_value(),
+            None => self.call_rt_ptr("mim_char_of_i64", &[c.into()]).map(|v| self.basic(v).into_pointer_value())?,
+        };
+        let cf = self.module.get_function("mim_std_contains").unwrap_or_else(|| self.module.add_function("mim_std_contains", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false), Some(Linkage::External)));
+        let r = self.b.build_call(cf, &[self.basic(h).into(), needle.into()], "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: contains")?;
+        let r = self.as_ty(V::P(r.into_pointer_value(), true), Ty::Bool, "result of `contains`")?;
+        let V::B(r) = r else { return Err("internal compiler error: contains gave no truth value".into()) };
+        if held.is_none() {
+            self.release(needle)?;
+        }
+        self.drop_tmp(h)?;
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let phi = self.b.build_phi(self.ctx.bool_type(), "letter_in").s()?;
+        phi.add_incoming(&[(&yes, fast_end), (&r, slow_end)]);
+        if let Some(v) = held {
+            self.drop_tmp(v)?;
+        }
+        Ok(phi.as_basic_value().into_int_value())
     }
 
     /// The code given to the prelude's `char_of` when `e` is that call
@@ -8948,6 +9039,11 @@ impl<'ctx> Cg<'ctx, '_> {
     /// An expression's value, in the form its type asks for: a list of known
     /// length in registers (V::A), any other list as a pointer.
     fn expr(&mut self, e: &Expr) -> R<V<'ctx>> {
+        // (reading a chars variable not known to be text or list: made for
+        // each, chars.rs)
+        if self.dual_mentions(e) {
+            return self.dual_expr(e);
+        }
         self.dbg_at(e.span);
         // `m[k]` where `m[k] = …` keeps its place (map_cells)
         if let Some((_, c, vk)) = self.map_cells.iter().rev().find(|c| c.0.contains(&id(e))) {
@@ -9268,6 +9364,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.as_ty(v, ty, "function value")
             }
             ExprKind::Path(path) => {
+                if path.len() == 1
+                    && let Some(v) = self.dual_path(&path[0])?
+                {
+                    return self.as_ty(v, ty, "value");
+                }
                 let l = self.lookup(&path[0]).ok_or_else(|| format!("unknown variable `{}`", path.join("::")))?;
                 let (slot, lt, mutable, moves) = (l.slot, l.ty, l.mutable, l.owned && l.moves && self.move_at.contains(&id(e)));
                 let bv = self.b.build_load(self.repr(lt), slot, &path[0]).s()?;
@@ -9466,6 +9567,23 @@ impl<'ctx> Cg<'ctx, '_> {
                     let r = if is { V::B(self.b.build_int_compare(IntPredicate::NE, r, self.ctx.i64_type().const_zero(), "").s()?) } else { V::I(r) };
                     return self.as_ty(r, ty, if is { "result of `is_int`" } else { "result of `to_int`" });
                 }
+                // contains("aeiou", c) with c one letter: a test of its byte
+                // against the literal's letters, two words of bits (a
+                // letter's text made, a call and a search per test
+                // otherwise: `soundex`'s classes); any other text, the
+                // runtime's
+                if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
+                    && decl.intrinsic
+                    && decl.name == "contains"
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && args.len() == 2
+                    && let ExprKind::Str(lit) = &args[0].kind
+                    && self.ty_of(&args[1]) == Ty::Arr(El::Char, 0)
+                    && matches!(ty, Ty::Bool | Ty::Dyn)
+                {
+                    let r = self.letter_in(lit, &args[0], &args[1])?;
+                    return self.as_ty(V::B(r), ty, "result of `contains`");
+                }
                 // char_of of a number: the runtime's with it as it is (a
                 // boxed number made and checked per character otherwise)
                 if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
@@ -9605,7 +9723,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 // (`f(chars(s), …)`: the text itself, when f reads it as a
                 // view; a view version handing its view on to itself)
                 let chars_at = self.chars_site(e, fid, args);
-                let passed = if chars_at.is_none() { self.chars_passed(args) } else { None };
+                let passed = if chars_at.is_none() { self.chars_passed(id(e), fid, args) } else { None };
                 let mut chars_alt = passed.map(chars::CharsAlt::View);
                 let mut vals = Vec::new();
                 // (a map of numbers lent to a callee that cannot keep it:
@@ -9616,6 +9734,11 @@ impl<'ctx> Cg<'ctx, '_> {
                         let (v, ascii) = self.chars_arg(a)?;
                         chars_alt = Some(chars::CharsAlt::Branch(i, ascii));
                         vals.push(v);
+                    } else if passed == Some(i) && self.chars_mode.is_none() {
+                        // (a chars variable that is its text: handed on as it is)
+                        let ExprKind::Path(p) = &a.kind else { return Err("internal compiler error: chars view argument".into()) };
+                        let slot = self.lookup(&p[0]).ok_or("internal compiler error: chars variable")?.slot;
+                        vals.push(V::P(self.b.build_load(self.ptr, slot, &p[0]).s()?.into_pointer_value(), false));
                     } else if lend.get(i).copied().unwrap_or(false)
                         && matches!(a.kind, ExprKind::Prim { prim: Prim::Each, .. })
                         && matches!(self.ty_of(a), Ty::Arr(El::I64 | El::F64, _))
@@ -9892,6 +10015,7 @@ impl<'ctx> Cg<'ctx, '_> {
                             && !self.move_at.contains(&id(a))
                             && self.lookup(&p[0]).is_some_and(|l| l.owned)
                             && !self.view_pins.contains(&p[0])
+                            && !self.is_dual(&p[0])
                             && owned::last_in_call(&p[0], body, id(e), id(a))
                         {
                             after.push((j, p[0].clone()));
