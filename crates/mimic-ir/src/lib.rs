@@ -126,6 +126,14 @@ pub trait Hints {
         false
     }
 
+    /// The elements of the block a caller may provide for what the call at
+    /// `site` (in the body of `at`, of types `spec`) gives: the callee's
+    /// [`Function::ret_block`], when it is called as an ordinary function
+    /// ([`escape`]). None by default.
+    fn ret_block(&mut self, _at: mimic_check::FnId, _spec: &std::rc::Rc<mimic_check::types::Spec>, _site: usize) -> Option<u64> {
+        None
+    }
+
     /// Whether a call of function `f` may lead to another call of it before
     /// it returns (recursion, direct or through others, or through a
     /// function value): its frames would each hold their stack lists
@@ -804,6 +812,11 @@ pub struct Function {
     /// [`escape`]): each map's value, with the most elements its stack
     /// block holds (a longer list is made on the heap, as any other).
     pub stack: Vec<(Val, u64)>,
+    /// The list of numbers the function makes and gives back, read by
+    /// nothing else (see [`escape`]), with the elements a block its caller
+    /// provides holds: a caller keeping the result in its function makes it
+    /// there (a longer one on the heap, as any other).
+    pub ret_block: Option<(Val, u64)>,
 }
 
 /// A piece of an [`Op::Join`].
@@ -1825,7 +1838,7 @@ mod tests {
     }
 
     fn func(insts: Vec<Inst>, result: u32, values: u32) -> Function {
-        Function { name: "f".into(), params: vec![("a".into(), Ty::I64)], ret: Ty::I64, body: Region { insts, result: Some(Val(result)) }, values, inlined: Vec::new(), stack: Vec::new() }
+        Function { name: "f".into(), params: vec![("a".into(), Ty::I64)], ret: Ty::I64, body: Region { insts, result: Some(Val(result)) }, values, inlined: Vec::new(), stack: Vec::new(), ret_block: None }
     }
 
     #[test]

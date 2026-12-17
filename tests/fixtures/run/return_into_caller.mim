@@ -1,0 +1,92 @@
+module main
+
+// a list of numbers a function makes and gives back, read by nothing else
+// there, made in a block its caller provides when the caller keeps it in
+// its own function: a map of a length written out, one known only when
+// running (a long one on the heap), a list grown by a counted loop, one
+// written out, one a call gives in turn, a list of f64. Where the caller
+// stores the list, gives it back or keeps it past later calls, it stays
+// on the heap; each is read after later calls made lists of their own.
+
+type Box = { xs: [i64], n: i64 }
+
+fn squares(k: i64) -> [i64] { ⍳ 25 ¨ (i => i * i + k) }
+
+fn ramp(k: i64, n: i64) -> [i64] { ⍳ n ¨ (i => i * k) }
+
+fn rot(x: i64, n: i64) -> i64 { (x >>> n | x << (32 - n)) & 0xFFFFFFFF }
+
+// (long enough not to be lowered in place: a call of its own)
+fn sched(k: i64) -> [i64] {
+    let first = ⍳ 16 ¨ (i => (i * k * 2654435761) & 0xFFFFFFFF)
+    first ▷ evolve(48, w => {
+        let j = ≢ w
+        let a = w[j - 15]
+        let b = w[j - 2]
+        let s0 = rot(a, 7) ^ rot(a, 18) ^ a >>> 3
+        let s1 = rot(b, 17) ^ rot(b, 19) ^ b >>> 10
+        let t0 = rot(s0, 3) ^ rot(s1, 5) ^ (a & b)
+        let t1 = rot(t0, 11) ^ rot(s0 + s1, 13) ^ (a | b)
+        push(w, (w[j - 16] + s0 + w[j - 7] + s1 + (t0 ^ t1)) & 0xFFFFFFFF)
+    })
+}
+
+// (long as well; a length known only when running)
+fn table(k: i64, n: i64) -> [i64] {
+    ⍳ n ¨ (i => {
+        let a = rot(i * 7 + k, 5) ^ rot(i * 13 + k, 9)
+        let b = rot(a + k, 3) ^ rot(a * 3, 17) ^ (a >>> 7)
+        let c = rot(b + i, 11) ^ rot(b * 5 + k, 23) ^ (b >>> 2)
+        let d = rot(c + a, 13) ^ rot(c * 9 + b, 19) ^ (c >>> 5)
+        (a + b + c + d) % 1000
+    })
+}
+
+fn pair(k: i64) -> [i64] {
+    let mut xs = [k, k + 1]
+    xs = push(xs, k * 3)
+    xs
+}
+
+fn again(k: i64) -> [i64] { sched(k + 1) }
+
+fn halves(k: i64) -> [f64] { ⍳ 12 ¨ (i => (i + k) * 0.5) }
+
+fn read(k: i64) -> i64 {
+    let a = squares(k)
+    let b = ramp(k, 10 + k % 300)
+    let c = sched(k)
+    let d = pair(k)
+    let e = again(k)
+    let f = table(k, 5 + k % 400)
+    (a ▷ +/) + (b ▷ +/) + (c ▷ +/) + c[63] + (d ▷ +/) + (e ▷ +/) + ≢ b + (f ▷ +/) + ≢ f
+}
+
+fn read_halves(k: i64) -> f64 {
+    let h = halves(k)
+    (h ▷ +/) + h[11]
+}
+
+fn stored(k: i64) -> Box {
+    let a = squares(k)
+    Box { xs: a, n: ≢ a }
+}
+
+fn passed(k: i64) -> [i64] { sched(k) }
+
+fn kept(k: i64) -> i64 {
+    let a = sched(k)
+    let b = sched(k + 1)
+    a[63] + b[63] + a[20]
+}
+
+fn main() {
+    print(⍳ 1000 ¨ read ▷ +/)
+    print(⍳ 1000 ¨ read_halves ▷ +/)
+    let s = stored(1)
+    let t = stored(2)
+    print("{s.xs[24]} {s.n} {t.xs[24]}")
+    let p = passed(3)
+    let q = passed(4)
+    print("{p[63]} {q[63]} {≢ p} {kept(5)}")
+}
