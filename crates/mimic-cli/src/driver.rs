@@ -1087,6 +1087,10 @@ pub fn load_with(input: &Input, target: &Target, tests: bool) -> Result<Program,
     if !tdiags.is_empty() {
         return Err(Report::from_program(&program, tdiags));
     }
+    // a function given a function, called from another module: copied for
+    // it (after the checks, which have seen the program as written)
+    program.specialise_across_modules();
+    clock.mark("copies");
     Ok(program)
 }
 

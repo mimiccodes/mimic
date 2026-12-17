@@ -11,6 +11,7 @@ use mimic_syntax::{Applicability, Diag, Edit, Span};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
+mod fn_args;
 pub mod types;
 
 pub type ModId = usize;
@@ -734,7 +735,9 @@ impl Program {
                     note,
                 });
             };
-            if !self.accessible(from, next) {
+            // (a path to a hidden function, `apply·spec·x1`, made by the
+            // compiler: see fn_args; such names cannot be written)
+            if !self.accessible(from, next) && !path.last().is_some_and(|s| s.contains('·')) {
                 return Err(ResolveError {
                     code: &C::PRIVATE_ITEM,
                     msg: format!("{} is private", self.describe(next)),
