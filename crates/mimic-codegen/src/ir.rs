@@ -601,6 +601,31 @@ impl<'ctx> Cg<'ctx, '_> {
                     let b = get(vals, *v)?;
                     V::I(self.obj_tag(b)?)
                 }
+                // `if has(m, k) { … m[k] … }`: k's entry looked up once
+                // (≥ 0, or -1 when missing), and its value read there (as
+                // the old path does)
+                Op::MapFind { map, key, of } => {
+                    let Some(class) = crate::map_key_class(*of) else { return Err("internal compiler error: a lookup in a map of other kinds".into()) };
+                    let kv = get(vals, *key)?;
+                    let k: inkwell::values::BasicMetadataValueEnum = match class {
+                        'i' => self.to_i64(kv)?.into(),
+                        'f' => self.to_f64(kv)?.into(),
+                        _ => {
+                            let b = self.boxed(kv)?;
+                            self.basic(b).into()
+                        }
+                    };
+                    let m = self.basic(get(vals, *map)?);
+                    V::I(self.call_rt(&format!("mim_map_entry_{class}"), &[m.into(), k])?.ok_or("internal compiler error: mim_map_entry gave nothing")?.into_int_value())
+                }
+                Op::MapAt { map, entry, of } => {
+                    let Some((_, vk)) = crate::map_val_word(*of) else { return Err("internal compiler error: an entry of a map of other kinds".into()) };
+                    let m = self.basic(get(vals, *map)?);
+                    let e = self.to_i64(get(vals, *entry)?)?;
+                    let vkc = self.ctx.i64_type().const_int(vk, false);
+                    let w = self.call_rt("mim_map_word_at", &[m.into(), e.into(), vkc.into()])?.ok_or("internal compiler error: mim_map_word_at gave nothing")?.into_int_value();
+                    self.of_word(w, vk)?
+                }
                 Op::Payload(v) => {
                     let o = self.basic(get(vals, *v)?);
                     let x = self.call_rt_ptr("mim_obj_get", &[o.into(), self.ctx.i64_type().const_zero().into()])?;

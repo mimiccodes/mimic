@@ -68,6 +68,11 @@ struct Lower<'a> {
     /// 4)`) has its body lowered in place too, so the state stays the
     /// step's own value.
     in_step: u32,
+    /// The keys `if has(m, k) { … }` found, while its branch is lowered:
+    /// the map, the key (a variable's value, or a whole number written
+    /// out), the entry [`Op::MapFind`] gave and the map's type. `m[k]` in
+    /// the branch, `m` and `k` still these values, is that entry's value.
+    found: Vec<(Val, Result<Val, i64>, Val, mimic_check::types::Ty)>,
     /// A function calling itself last may be lowered as a loop when
     /// inlined in a step ([`Lower::tail_loop`]); off on a second try.
     tail_loops: bool,
@@ -161,7 +166,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     for (i, (name, t)) in params.iter().enumerate() {
@@ -3130,10 +3135,21 @@ impl Lower<'_> {
                 if self.ty(cond)? != Ty::Bool {
                     return None;
                 }
-                let c = self.expr(r, cond)?;
+                // `if has(m, k) { … m[k] … }`: k looked up once, its entry
+                // read where the branch reads `m[k]`
+                let found = self.map_find(r, cond, then, e.span);
+                let c = match found {
+                    Some((c, _)) => c,
+                    None => self.expr(r, cond)?,
+                };
                 let mut t = Region::default();
                 self.top = top;
+                let n_found = self.found.len();
+                if let Some((_, f)) = found {
+                    self.found.push(f);
+                }
                 let tv = self.block(&mut t, then);
+                self.found.truncate(n_found);
                 self.top = false;
                 let tv = tv?;
                 let mut f = Region::default();
@@ -3302,6 +3318,8 @@ impl Lower<'_> {
                 let b = self.expr(r, base)?;
                 Some(self.emit(r, ty, Op::Get(b, k as u32), e.span))
             }
+            // `m[k]` in the branch of `if has(m, k)`: the entry it found
+            ExprKind::Index { base, index } if let Some((map, entry, of)) = self.found_entry(base, index) => Some(self.emit(r, ty, Op::MapAt { map, entry, of }, e.span)),
             // an element of a short list at a constant index
             ExprKind::Index { base, index } => {
                 let Ty::Agg(bt) = self.ty(base)? else { return None };
@@ -3737,6 +3755,92 @@ impl Lower<'_> {
         Some(self.emit(r, t, Op::MapCell { map: cur, name: name.to_string(), key, default, expr: value as *const Expr, uses, cells, moved: false }, span))
     }
 
+    /// `has(m, k)` deciding `then`, which reads `m[k]`: `m` a variable
+    /// holding a map whose keys are numbers or texts and whose values are
+    /// numbers or truth values, `k` a variable or a whole number written
+    /// out, of its key type. The truth value (the entry an
+    /// [`Op::MapFind`] gives, ≥ 0) and what `then`'s reads of `m[k]` take
+    /// from it. None, nothing emitted: not that shape.
+    #[allow(clippy::type_complexity)]
+    fn map_find(&mut self, r: &mut Region, cond: &Expr, then: &Block, span: mimic_syntax::Span) -> Option<(Val, (Val, Result<Val, i64>, Val, mimic_check::types::Ty))> {
+        let ExprKind::Call { callee, args } = &cond.kind else { return None };
+        let ExprKind::Path(path) = &callee.kind else { return None };
+        let [m, k] = args.as_slice() else { return None };
+        if path.len() == 1 && self.env.iter().any(|(n, ..)| *n == path[0]) {
+            return None;
+        }
+        let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return None };
+        let FnKind::Extern { decl, .. } = &self.p.fns[f].kind else { return None };
+        if !decl.intrinsic || decl.name != "has" || self.p.mods[self.p.fns[f].module].name != "prelude" {
+            return None;
+        }
+        let ExprKind::Path(mp) = &m.kind else { return None };
+        if mp.len() != 1 {
+            return None;
+        }
+        let Ty::Rec(of) = self.ty(m)? else { return None };
+        let vt = crate::map_val_ty(of)?;
+        if !crate::map_put_ok(of, self.ty(k)?, vt) {
+            return None;
+        }
+        let (_, mv, _) = self.env.iter().rev().find(|(n, ..)| *n == mp[0])?.clone();
+        let key = match &k.kind {
+            ExprKind::Path(p) if p.len() == 1 && p[0] != mp[0] => Ok(self.env.iter().rev().find(|(n, ..)| *n == p[0])?.1),
+            ExprKind::Int(n) => Err(*n),
+            _ => return None,
+        };
+        if mv.0 >= LAZY || key.is_ok_and(|v| v.0 >= LAZY) {
+            return None;
+        }
+        // (the branch reads `m[k]`: else `has` is all there is)
+        let same_k = |x: &Expr| match (&x.kind, &k.kind) {
+            (ExprKind::Path(a), ExprKind::Path(b)) => a == b,
+            (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
+            _ => false,
+        };
+        let mut reads = false;
+        let mut visit = |x: &Expr| {
+            if let ExprKind::Index { base, index } = &x.kind
+                && matches!(&base.kind, ExprKind::Path(p) if p == mp)
+                && same_k(index)
+            {
+                reads = true;
+            }
+        };
+        then.walk(&mut visit);
+        if !reads {
+            return None;
+        }
+        let kv = match key {
+            Ok(v) => v,
+            Err(n) => self.emit(r, Ty::I64, Op::Int(n), span),
+        };
+        let entry = self.emit(r, Ty::I64, Op::MapFind { map: mv, key: kv, of }, span);
+        let zero = self.emit(r, Ty::I64, Op::Int(0), span);
+        let c = self.emit(r, Ty::Bool, Op::Bin(BinOp::Ge, entry, zero), span);
+        Some((c, (mv, key, entry, of)))
+    }
+
+    /// `m[k]` where an `if has(m, k)` whose branch this is found k, `m`
+    /// and `k` the values it looked at: the map, the entry and the map's
+    /// type.
+    fn found_entry(&self, base: &Expr, index: &Expr) -> Option<(Val, Val, mimic_check::types::Ty)> {
+        if self.found.is_empty() {
+            return None;
+        }
+        let ExprKind::Path(mp) = &base.kind else { return None };
+        if mp.len() != 1 {
+            return None;
+        }
+        let mv = self.env.iter().rev().find(|(n, ..)| *n == mp[0])?.1;
+        let key = match &index.kind {
+            ExprKind::Path(p) if p.len() == 1 => Ok(self.env.iter().rev().find(|(n, ..)| *n == p[0])?.1),
+            ExprKind::Int(n) => Err(*n),
+            _ => return None,
+        };
+        self.found.iter().rev().find(|(m, k, ..)| *m == mv && *k == key).map(|(m, _, e, of)| (*m, *e, *of))
+    }
+
     fn why_not(&mut self, m: String) -> Option<()> {
         if self.miss.is_none() && self.inline_depth == 0 {
             self.miss = Some(m);
@@ -3888,9 +3992,20 @@ impl Lower<'_> {
                 }
                 let tys: Vec<Ty> = self.values_of(&names)?.iter().map(|v| self.types[v.0 as usize]).collect();
                 let ty = self.state_ty(&tys, e.span)?;
-                let c = self.expr(r, cond)?;
+                // (`if has(m, k) { … m[k] … }`: as an `if` giving a value)
+                let found = self.map_find(r, cond, then, e.span);
+                let c = match found {
+                    Some((c, _)) => c,
+                    None => self.expr(r, cond)?,
+                };
                 let mut t = Region::default();
-                let tv = self.changed_branch(&mut t, Some(BranchOf::Block(then)), &names, &tys, ty, floor, e.span)?;
+                let n_found = self.found.len();
+                if let Some((_, f)) = found {
+                    self.found.push(f);
+                }
+                let tv = self.changed_branch(&mut t, Some(BranchOf::Block(then)), &names, &tys, ty, floor, e.span);
+                self.found.truncate(n_found);
+                let tv = tv?;
                 t.result = Some(tv);
                 let mut f = Region::default();
                 let other = match els.as_deref() {
