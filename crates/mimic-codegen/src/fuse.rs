@@ -176,7 +176,7 @@ enum Mode {
 }
 
 impl<'ctx> Cg<'ctx, '_> {
-    fn lazy_expr(&self, name: &str) -> Option<&Expr> {
+    pub(crate) fn lazy_expr(&self, name: &str) -> Option<&Expr> {
         // SAFETY: lazy expressions point into the Program's AST, which outlives codegen
         self.lazies.iter().rev().find(|(n, _)| n == name).map(|(_, e)| unsafe { &**e })
     }
@@ -1933,6 +1933,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.b.build_store(slot, self.basic(x)).s()?;
                     if let Some(r) = self.ir_elems.get(&v.0).copied() {
                         self.elem_slots.insert(slot, r);
+                    }
+                    if let Some(xs) = self.ir_consts.get(&v.0).cloned() {
+                        self.const_slots.insert(slot, xs);
                     }
                     // a number keeps its range (range.rs), as an embedding's
                     let range = if ct == Ty::I64 { self.ir_ranges0.get(&v.0).copied() } else { None };

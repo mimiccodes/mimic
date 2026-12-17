@@ -420,6 +420,8 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         elems,
         elem_slots: HashMap::new(),
         ir_elems: HashMap::new(),
+        const_slots: HashMap::new(),
+        ir_consts: HashMap::new(),
         ir_rows: HashMap::new(),
         elem_hint: None,
         iota_param: None,
@@ -1065,6 +1067,12 @@ struct Cg<'ctx, 'p> {
     elem_slots: HashMap<PointerValue<'ctx>, range::Range>,
     /// an IR list value → the range of its numbers
     ir_elems: HashMap<u32, range::Range>,
+    /// a list variable's slot → its numbers, when it is a literal of
+    /// numbers written out (`let g = [1 4 6 4 1]`): range.rs reads an
+    /// element at a place known when compiling as that number
+    const_slots: HashMap<PointerValue<'ctx>, std::rc::Rc<[i64]>>,
+    /// an IR list value → its numbers, as `const_slots`
+    ir_consts: HashMap<u32, std::rc::Rc<[i64]>>,
     /// rows of a list of lists changed in place (`mimic_ir::row_changes`),
     /// by IR value: see ir::RowCh
     ir_rows: HashMap<u32, ir::RowCh<'ctx>>,
@@ -5087,6 +5095,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 {
                     self.elem_slots.insert(slot, r);
                 }
+                if !*mutable
+                    && matches!(t, Ty::Arr(El::I64, _))
+                    && let Some(xs) = range::const_list(value)
+                {
+                    self.const_slots.insert(slot, xs.into());
+                }
                 self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot, ty: t, owned, mutable: *mutable, moves, range });
             }
             Stmt::Assign { name, index, value, .. } => {
@@ -5571,6 +5585,8 @@ impl<'ctx> Cg<'ctx, '_> {
         ranges.extend(caps.iter().map(|(n, _)| self.lookup(n).and_then(|l| l.range)));
         let mut cap_elems: Vec<Option<range::Range>> = vec![None; params.len()];
         cap_elems.extend(caps.iter().map(|(n, _)| self.lookup(n).and_then(|l| self.elem_slots.get(&l.slot).copied())));
+        let mut cap_consts: Vec<Option<std::rc::Rc<[i64]>>> = vec![None; params.len()];
+        cap_consts.extend(caps.iter().map(|(n, _)| self.lookup(n).and_then(|l| self.const_slots.get(&l.slot).cloned())));
         let below_of = self.pending_below.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64)).and_then(|(l, kinded)| caps.iter().position(|(n, _)| *n == l).map(|k| (params.len() + k, kinded)));
         let iota = self.pending_iota.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64));
         let rt_skip = std::mem::take(&mut self.rt_skip);
@@ -5598,6 +5614,9 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 if let Some(r) = cap_elems[i] {
                     cg.elem_slots.insert(slot, r);
+                }
+                if let Some(xs) = cap_consts[i].clone() {
+                    cg.const_slots.insert(slot, xs);
                 }
                 locals.push(Local { name: name.clone(), slot, ty: *pt, owned, mutable: false, moves: owned, range: ranges[i] });
             }
