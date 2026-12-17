@@ -507,7 +507,8 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.pending_below = match &args[0].kind {
                             ExprKind::Prim { prim: Prim::Iota, args: ia } => match &ia[0].kind {
                                 ExprKind::Prim { prim: Prim::Len, args: la } => match &la[0].kind {
-                                    ExprKind::Path(p) if p.len() == 1 && self.lookup(&p[0]).is_some_and(|l| !l.mutable) => Some((p[0].clone(), false)),
+                                    // (not a chars variable that may be its text)
+                                    ExprKind::Path(p) if p.len() == 1 && self.lookup(&p[0]).is_some_and(|l| !l.mutable) && !matches!(&self.dual, Some((n, d)) if *n == p[0] && *d != crate::chars::Dual::List) => Some((p[0].clone(), false)),
                                     _ => None,
                                 },
                                 _ => None,
