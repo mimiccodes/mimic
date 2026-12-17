@@ -200,7 +200,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
             && !l.bail
         {
             body.result = Some(r);
-            let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined, stack: Vec::new() };
+            let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined, stack: Vec::new(), ret_block: None };
             crate::fuse::function(&mut f);
             crate::append::function(&mut f);
             crate::sink::function(&mut f);
@@ -232,7 +232,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
         return Ok(miss("its body gives another type than it returns"));
     }
     body.result = Some(r);
-    let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined, stack: Vec::new() };
+    let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined, stack: Vec::new(), ret_block: None };
     crate::fuse::function(&mut f);
     crate::append::function(&mut f);
     crate::sink::function(&mut f);
@@ -272,6 +272,10 @@ fn escape(f: &mut Function, fid: FnId, spec: std::rc::Rc<Spec>, hints: &mut dyn 
         fn lends(&mut self, ctx: u32, site: usize, i: usize) -> bool {
             let Some((at, spec)) = self.at.get(ctx as usize) else { return false };
             self.hints.lends(*at, spec, site, i)
+        }
+        fn ret_block(&mut self, ctx: u32, site: usize) -> Option<u64> {
+            let (at, spec) = self.at.get(ctx as usize)?;
+            self.hints.ret_block(*at, spec, site)
         }
     }
     let budget = hints.stack_budget();

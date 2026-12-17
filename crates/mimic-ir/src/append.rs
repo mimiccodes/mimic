@@ -152,7 +152,7 @@ mod tests {
             ],
             result: Some(Val(8)),
         };
-        Function { name: "f".into(), params: vec![("a".into(), list()), ("n".into(), Ty::I64)], ret: list(), body, values: 9, inlined: Vec::new(), stack: Vec::new() }
+        Function { name: "f".into(), params: vec![("a".into(), list()), ("n".into(), Ty::I64)], ret: list(), body, values: 9, inlined: Vec::new(), stack: Vec::new(), ret_block: None }
     }
 
     #[test]
