@@ -462,7 +462,7 @@ mod tests {
             },
             values: 4,
             inlined: Vec::new(),
-            stack: Vec::new(),
+            stack: Vec::new(), ret_block: None,
         };
         super::function(&mut f);
         assert_eq!(drops(&f.body), vec![(3, Val(1))]);
