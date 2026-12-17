@@ -1,0 +1,31 @@
+module main
+
+// xs ▷ gather(f) over a computed list of integers, f an operator: combined
+// as each element is computed, no list made (the same results as the
+// runtime's fold, in any order of the operands, short and long lists)
+
+type N = { kind: [i64], lo: [i64], next: [i64] }
+
+// an automaton's step: the states reached from the live ones on `c`
+fn step(n: N, cur: i64, c: i64) -> i64 {
+    ⍳ ≢ n.kind ¨ (s => if (cur >>> s) & 1 == 1 and n.kind[s] == 0 and n.lo[s] == c { 1 << n.next[s] } else { 0 }) ▷ gather((a, b) => a | b)
+}
+
+fn main() {
+    let n = N { kind: [0 0 1 0], lo: [97 98 0 97], next: [1 2 3 3] }
+    print("{step(n, 1, 97)} {step(n, 9, 97)} {step(n, 3, 98)} {step(n, 0, 97)}")
+    // a record's list shared with another record, then changed there: the
+    // first keeps its own
+    let n2 = { n with lo: put(n.lo, 0, 98) }
+    print("{step(n2, 1, 98)} {step(n, 1, 98)} {n.lo} {n2.lo}")
+    let xs = ⍳ 9 ¨ (i => i * 37 % 11 + 1)
+    print("{xs ¨ (x => x * 3) ▷ gather((a, b) => a | b)} {xs ¨ (x => x + 8) ▷ gather((a, b) => b & a)} {xs ¨ (x => x * x) ▷ gather((p, q) => p ^ q)}")
+    print("{xs ¨ (x => x - 5) ▷ gather((a, b) => a + b)} {xs ¨ (x => x - 5) ▷ gather((a, b) => a × b)} {xs ¨ (x => 0 - x) ▷ gather((a, b) => a ⌈ b)} {xs ¨ (x => x * 2) ▷ gather((a, b) => b ⌊ a)}")
+    print("{xs ¨ (x => x) ▷ gather(^)} {xs ¨ (x => x + 1) ▷ gather(|)} {xs ¨ (x => x + 1) ▷ gather(&)}")
+    // long enough to be split over the cores
+    let big = ⍳ 1000000 ¨ (i => i * 2654435761 % 1000003)
+    print("{big ¨ (x => x * 3) ▷ gather((a, b) => a ^ b)} {big ¨ (x => x + 1) ▷ gather((a, b) => a | b)} {big ¨ (x => x | 1) ▷ gather((a, b) => a & b)} {big ¨ (x => x % 7) ▷ gather((a, b) => a + b)}")
+    // a function that is not an operator keeps its own fold
+    print(xs ¨ (x => x + 1) ▷ gather((a, b) => a * 2 + b))
+    print([5] ¨ (x => x * 3) ▷ gather((a, b) => a ^ b))
+}

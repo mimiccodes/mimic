@@ -422,6 +422,18 @@ fn unions() -> bool {
 /// Whether `m[k] = v` on a map of the checker's type `map` can be an
 /// [`Op::Put`]: a key of its key type, a whole number, a float or a text,
 /// and a value of its value type, a number or a truth value.
+/// The IR's type of the values of a map whose values are numbers or
+/// truth values.
+pub fn map_val_ty(map: mimic_check::types::Ty) -> Option<Ty> {
+    let mimic_check::types::Ty::Map(id) = map else { return None };
+    match mimic_check::types::map_kv(id).1 {
+        mimic_check::types::Ty::I64 => Some(Ty::I64),
+        mimic_check::types::Ty::F64 => Some(Ty::F64),
+        mimic_check::types::Ty::Bool => Some(Ty::Bool),
+        _ => None,
+    }
+}
+
 pub fn map_put_ok(map: mimic_check::types::Ty, k: Ty, v: Ty) -> bool {
     use mimic_check::types::{El, Ty as C};
     let C::Map(id) = map else { return false };
@@ -670,6 +682,15 @@ pub enum Op {
     /// [`own`]) and held once, else a copy is. The expression is compiled
     /// by the old path, as [`Op::Embed`]'s is.
     MapCell { map: Val, name: String, key: Val, default: Option<Val>, expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, cells: Vec<usize>, moved: bool },
+    /// `has(map, key)` where the branch it decides reads `map[key]`: the
+    /// entry holding `key` (a number ≥ 0), or -1 when it is missing. `of`
+    /// is the map's type (keys numbers or texts, values numbers or truth
+    /// values); the map and the key are borrowed.
+    MapFind { map: Val, key: Val, of: mimic_check::types::Ty },
+    /// The value of the entry `entry` of `map` (borrowed) that
+    /// [`Op::MapFind`] found there, the map unchanged since: `map[key]`
+    /// read without looking the key up again.
+    MapAt { map: Val, entry: Val, of: mimic_check::types::Ty },
     /// A loop over a state (`x ▷ evolve(n, s => …)`, `x ▷ settle(s => …,
     /// s => …)`): `var` is the state, defined by the loop and seen by its
     /// regions; it starts as `init`; `step` yields the next state. With
@@ -847,7 +868,7 @@ impl Op {
     pub fn operands(&self) -> Vec<Val> {
         match self {
             Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Null | Op::Param(_) | Op::Take(_) => vec![],
-            Op::Bin(_, a, b) | Op::Index(a, b, _, _) | Op::Set(a, _, b) | Op::GetAt(a, b) => vec![*a, *b],
+            Op::Bin(_, a, b) | Op::Index(a, b, _, _) | Op::Set(a, _, b) | Op::GetAt(a, b) | Op::MapFind { map: a, key: b, .. } | Op::MapAt { map: a, entry: b, .. } => vec![*a, *b],
             Op::SetAt(a, b, c) => vec![*a, *b, *c],
             Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::TextIs(a, _) | Op::Payload(a) | Op::Check(a, _) => vec![*a],
             Op::Record { fields, .. } => fields.clone(),
@@ -1279,6 +1300,12 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             Op::IsOk(v) => {
                 let _ = writeln!(out, "is_ok {v}: bool");
             }
+            Op::MapFind { map, key, .. } => {
+                let _ = writeln!(out, "find {map}[{key}]: i64");
+            }
+            Op::MapAt { map, entry, .. } => {
+                let _ = writeln!(out, "{map} entry {entry}: {}", i.ty.name());
+            }
             Op::TextIs(v, t) => {
                 let _ = writeln!(out, "{v} is {t:?}: bool");
             }
@@ -1531,6 +1558,17 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
             Op::TextIs(v, _) => {
                 if !matches!(ty(*v, types)?, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, _))) || i.ty != Ty::Bool {
                     return Err(format!("{}: {} tests {v}, not a text, as a text", f.name, i.dst));
+                }
+            }
+            Op::MapFind { map, key, of } => {
+                let vt = map_val_ty(*of).ok_or_else(|| format!("{}: a lookup {} in a map of other kinds", f.name, i.dst))?;
+                if ty(*map, types)? != Ty::Rec(*of) || !map_put_ok(*of, ty(*key, types)?, vt) || i.ty != Ty::I64 {
+                    return Err(format!("{}: a lookup {} in a map of other kinds", f.name, i.dst));
+                }
+            }
+            Op::MapAt { map, entry, of } => {
+                if ty(*map, types)? != Ty::Rec(*of) || ty(*entry, types)? != Ty::I64 || map_val_ty(*of) != Some(i.ty) {
+                    return Err(format!("{}: a map's entry {} of other kinds", f.name, i.dst));
                 }
             }
             Op::IsOk(v) | Op::Payload(v) => {

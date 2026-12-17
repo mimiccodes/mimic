@@ -1,0 +1,22 @@
+// expect-panic: bytes::from: 1020 at index 0 is not a byte (0 … 255)
+module main
+
+// the sum divided by is of another list of weights: not a mean, still
+// checked
+fn at(img: [u8], x: i64, y: i64) -> i64 {
+    img[clamp(y, 0, 59) * 80 + clamp(x, 0, 79)]
+}
+
+fn main() {
+    let img = bytes::from(⍳ 4800 ¨ (_ => 255))
+    let out = bytes::from(⍳ 4800 ¨ (i => {
+        let (x, y) = (i % 80, i div 80)
+        let q = ⍳ 2 ¨ (j => at(img, x + j, y))
+        let vt = [1 1]
+        let wt = [4 4]
+        let den = vt ▷ +/
+        let num = wt * q ▷ +/
+        (num + den div 2) div den
+    }))
+    print(out ▷ +/)
+}
