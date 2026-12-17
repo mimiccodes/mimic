@@ -1,0 +1,3 @@
+Changed
+- A sum, largest or least of numbers whose range fits in 32 bits (bytes, truth values, a map whose function's range is known: `⍳ n ¨ (i => out[i] × (i % 251 + 1)) ▷ +/`, `img × 2 ▷ +/`) uses a 32-bit accumulator, a sum in blocks of at least 1024 numbers that cannot pass 2³¹ - 1, each block's sum added into the 64-bit total: the vector loop holds twice the lanes and multiplies in 32 bits. A map over bytes knows its parameter is a byte when working out its function's range.
+- The runtime sums a list of bytes or truth values in 32-bit blocks of 2²⁴ and finds its largest or least in bytes.

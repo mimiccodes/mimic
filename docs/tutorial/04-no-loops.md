@@ -67,7 +67,7 @@ fn gcd(a: i64, b: i64) -> i64 { if b == 0 { a } else { gcd(b, a % b) } }
 6
 ```
 
-`gather` may combine elements in any grouping to work in parallel, so the function must be **associative**: `f(f(a, b), c)` must equal `f(a, f(b, c))`. `+`, `×`, `max` and `min` all are. The glyph form is `∕`.
+`gather` may combine elements in any grouping to work in parallel, so the function must be **associative**: `f(f(a, b), c)` must equal `f(a, f(b, c))`. `+`, `×`, `max` and `min` all are. The glyph form is `∕`. Over integers, `gather` with an operator (`gather(|)`, or `(a, b) => a | b`; also `+ × max min & ^`) of a list computed element by element (`xs ¨ f ▷ gather(…)`) makes no list: each element is combined as it is computed.
 
 ## trail: running results
 

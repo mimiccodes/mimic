@@ -358,14 +358,50 @@ impl<'ctx> Cg<'ctx, '_> {
             if self.ty_of(a) != Ty::Arr(El::Char, 0) || self.ty_of(value) != Ty::Arr(El::Str, 0) {
                 continue;
             }
-            let is_name = |x: &Expr| matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == *name);
-            let (mut total, mut fine) = (0usize, 0usize);
-            let mut other = Vec::new();
-            let mut calls = Vec::new();
-            let mut walk = |x: &Expr| match &x.kind {
-                ExprKind::Path(_) if is_name(x) => total += 1,
-                ExprKind::Index { base, index } if is_name(base) && self.ty_of(index) == Ty::I64 => fine += 1,
-                ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 && is_name(&args[0]) => fine += 1,
+            let Some((fine, rest)) = self.dual_reads(name, &|f: &mut dyn FnMut(&Expr)| body.walk(f)) else { continue };
+            if fine == 0 || rest.len() > 1 || rest.iter().any(|i| !once.contains(i)) {
+                continue;
+            }
+            out.insert(id(value));
+        }
+        out
+    }
+
+    /// The reads of chars variable `name` in what `visit` walks: how many a
+    /// view answers (`cs[i]`, `≢ cs`, handed to a function reading it as a
+    /// view, `cs ¨ (c => …)` with a light body, `cs ↑ k`, `cs ↓ k`), and the
+    /// ids of the others (where the list is made).
+    pub(crate) fn dual_reads(&mut self, name: &str, visit: &dyn Fn(&mut dyn FnMut(&Expr))) -> Option<(usize, Vec<usize>)> {
+        let is_name = |x: &Expr| matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name);
+        let mut fine = 0usize;
+        let mut handled: HashSet<usize> = HashSet::new();
+        let mut calls = Vec::new();
+        let mut all = Vec::new();
+        visit(&mut |x: &Expr| {
+            if is_name(x) {
+                all.push(id(x));
+            }
+            match &x.kind {
+                ExprKind::Index { base, index } if is_name(base) && self.ty_of(index) == Ty::I64 => {
+                    fine += 1;
+                    handled.insert(id(&**base));
+                }
+                ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 && is_name(&args[0]) => {
+                    fine += 1;
+                    handled.insert(id(&args[0]));
+                }
+                ExprKind::Prim { prim: Prim::Each, args } if args.len() == 2 && is_name(&args[0]) && self.chars_each_ok(&args[1]) => {
+                    fine += 1;
+                    handled.insert(id(&args[0]));
+                }
+                ExprKind::Prim { prim: Prim::Take | Prim::Drop, args } if args.len() == 2 => {
+                    for (a, b) in [(&args[0], &args[1]), (&args[1], &args[0])] {
+                        if is_name(a) && !is_name(b) && self.ty_of(b) == Ty::I64 {
+                            fine += 1;
+                            handled.insert(id(a));
+                        }
+                    }
+                }
                 ExprKind::Call { callee, args } if args.iter().filter(|a| is_name(a)).count() == 1 => {
                     let j = args.iter().position(is_name).unwrap_or(0);
                     if let ExprKind::Path(cp) = &callee.kind
@@ -375,38 +411,262 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                 }
                 _ => {}
-            };
-            body.walk(&mut walk);
-            let mut fine_ids: HashSet<usize> = HashSet::new();
-            for (site, g, j, arg) in calls {
-                if self.chars_call_ok(site, g, j) {
-                    fine += 1;
-                    fine_ids.insert(arg);
+            }
+        });
+        for (site, g, j, arg) in calls {
+            if self.chars_call_ok(site, g, j) {
+                fine += 1;
+                handled.insert(arg);
+            }
+        }
+        Some((fine, all.into_iter().filter(|i| !handled.contains(i)).collect()))
+    }
+
+    /// `cs ¨ f` over a chars variable worked on its bytes: a lambda of one
+    /// parameter whose body is light (no list work, no heavy call: a heavy
+    /// one keeps the parallel map over the list).
+    pub(crate) fn chars_each_ok(&self, f: &Expr) -> bool {
+        let ExprKind::Lambda { params, body } = &f.kind else { return false };
+        params.len() == 1 && !mimic_ir::heavy_body(self.p, self.cur_mod, body) && matches!(self.ty_of(body), Ty::I64 | Ty::F64 | Ty::Arr(El::Char, 0))
+    }
+
+    /// A chars variable that is its text, mapped or taken from (`cs ¨ (c
+    /// => …)`, `cs ↑ k`, `cs ↓ k`): over its bytes, no list of its letters
+    /// made. The map calls its function on the letter of each byte (the
+    /// table of #371) and writes the numbers or texts it gives into the
+    /// new list; a take or drop makes the list of the letters it keeps
+    /// only. None: not such an expression (the list made, as before).
+    pub(crate) fn chars_view_prim(&mut self, e: &Expr, ty: Ty) -> R<Option<V<'ctx>>> {
+        let ExprKind::Prim { prim, args } = &e.kind else { return Ok(None) };
+        if args.len() != 2 {
+            return Ok(None);
+        }
+        let (i64t, i32t, i8t) = (self.ctx.i64_type(), self.ctx.i32_type(), self.ctx.i8_type());
+        match prim {
+            Prim::Each if self.chars_view(&args[0]) && self.chars_each_ok(&args[1]) => {
+                let ExprKind::Lambda { params, body } = &args[1].kind else { return Ok(None) };
+                let (dt, el) = match self.ty_of(body) {
+                    Ty::I64 => (0, Ty::Arr(El::I64, 0)),
+                    Ty::F64 => (1, Ty::Arr(El::F64, 0)),
+                    _ => (4, Ty::Arr(El::Str, 0)),
+                };
+                if ty != el && ty != Ty::Dyn {
+                    return Ok(None);
+                }
+                let caps = self.captures(params, body);
+                let (f, pts, rt) = self.lambda_fn_with(&args[1], &caps)?;
+                if pts.first() != Some(&Ty::Arr(El::Char, 0)) {
+                    return Ok(None);
+                }
+                let mut capv: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
+                for (name, _) in &caps {
+                    let l = self.lookup(name).ok_or("internal compiler error: captured variable")?;
+                    let (slot, lt) = (l.slot, l.ty);
+                    capv.push(self.b.build_load(self.repr(lt), slot, name).s()?.into());
+                }
+                let t = self.chars_text()?;
+                let n = self.chars_len()?;
+                let out = self.alloc_vec(dt, n)?;
+                let op = self.basic(out).into_pointer_value();
+                let odata = unsafe { self.b.build_in_bounds_gep(self.val_ty(), op, &[i32t.const_int(1, false)], "out").s()? };
+                let tdata = unsafe { self.b.build_in_bounds_gep(self.val_ty(), t, &[i32t.const_int(1, false)], "bytes").s()? };
+                let (tab, at) = self.letters();
+                let fun = self.cur_fn.ok_or("internal compiler error: no function")?;
+                let pre = self.b.get_insert_block().unwrap();
+                let (head, step, done) = (self.ctx.append_basic_block(fun, "chars_each"), self.ctx.append_basic_block(fun, "chars_each_step"), self.ctx.append_basic_block(fun, "chars_each_done"));
+                self.b.build_unconditional_branch(head).s()?;
+                self.b.position_at_end(head);
+                let ip = self.b.build_phi(i64t, "i").s()?;
+                let i = ip.as_basic_value().into_int_value();
+                let more = self.b.build_int_compare(IntPredicate::SLT, i, n, "").s()?;
+                self.b.build_conditional_branch(more, step, done).s()?;
+                self.b.position_at_end(step);
+                let bp = unsafe { self.b.build_in_bounds_gep(i8t, tdata, &[i], "").s()? };
+                let c = self.b.build_load(i8t, bp, "ch").s()?.into_int_value();
+                let c = self.b.build_int_z_extend(c, i64t, "").s()?;
+                let letter = unsafe { self.b.build_in_bounds_gep(at, tab, &[i64t.const_zero(), c], "letter").s()? };
+                let mut fargs: Vec<BasicMetadataValueEnum<'ctx>> = vec![letter.into()];
+                fargs.extend(capv.iter().copied());
+                let r = self.b.build_call(f, &fargs, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the function gave nothing")?;
+                let r = self.val_of(r, rt, true);
+                let (slot_ty, x): (inkwell::types::BasicTypeEnum<'ctx>, BasicValueEnum<'ctx>) = match dt {
+                    0 => (i64t.into(), self.to_i64(r)?.into()),
+                    1 => (self.ctx.f64_type().into(), self.to_f64(r)?.into()),
+                    _ => {
+                        let r = self.as_ty(r, Ty::Arr(El::Char, 0), "element")?;
+                        let r = self.own(r)?;
+                        (self.ptr.into(), self.basic(r))
+                    }
+                };
+                let sp = unsafe { self.b.build_in_bounds_gep(slot_ty, odata, &[i], "").s()? };
+                self.b.build_store(sp, x).s()?;
+                let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+                let latch = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(head).s()?;
+                ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
+                self.b.position_at_end(done);
+                Ok(Some(out))
+            }
+            Prim::Take | Prim::Drop => {
+                let (v, k) = if self.chars_view(&args[0]) && self.ty_of(&args[1]) == Ty::I64 {
+                    (&args[0], &args[1])
+                } else if self.chars_view(&args[1]) && self.ty_of(&args[0]) == Ty::I64 {
+                    (&args[1], &args[0])
+                } else {
+                    return Ok(None);
+                };
+                if ty != Ty::Arr(El::Str, 0) && ty != Ty::Dyn {
+                    return Ok(None);
+                }
+                let _ = v;
+                let kv = self.expr(k)?;
+                let k = self.to_i64(kv)?;
+                let t = self.chars_text()?;
+                let n = self.chars_len()?;
+                // (as the runtime's take and drop: |k| at most the length,
+                // from the start for k ≥ 0, from the end for k < 0)
+                let neg = self.b.build_int_compare(IntPredicate::SLT, k, i64t.const_zero(), "").s()?;
+                let mag = self.b.build_select(neg, self.b.build_int_neg(k, "").s()?, k, "").s()?.into_int_value();
+                let over = self.b.build_int_compare(IntPredicate::UGT, mag, n, "").s()?;
+                let m = self.b.build_select(over, n, mag, "").s()?.into_int_value();
+                let rest = self.b.build_int_sub(n, m, "").s()?;
+                let zero = i64t.const_zero();
+                let (from, count) = if *prim == Prim::Take {
+                    (self.b.build_select(neg, rest, zero, "").s()?.into_int_value(), m)
+                } else {
+                    (self.b.build_select(neg, zero, m, "").s()?.into_int_value(), rest)
+                };
+                let f = self.module.get_function("mim_chars_range").unwrap_or_else(|| self.module.add_function("mim_chars_range", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false), Some(Linkage::External)));
+                let r = self.b.build_call(f, &[t.into(), from.into(), count.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                Ok(Some(V::P(r, true)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// In a function the IR compiles: the values `chars(s)` gives (an
+    /// embedded expression of its body) to keep as the text itself where it
+    /// is ASCII, as `dual_lets` does on the old path. Every use is one a
+    /// view answers: its length, an argument of a function reading it as a
+    /// view, or a variable of an embedded expression whose reads of it are
+    /// so (at most one other read, outside lambdas and loops, makes the
+    /// list there); released after its last use. Any other use (a branch's
+    /// value, a loop's state, a record's field, …) keeps the list.
+    pub(crate) fn ir_dual_vals(&mut self, f: &mimic_ir::Function) -> HashSet<u32> {
+        use mimic_ir::{Inst, Op, Region};
+        let mut out = HashSet::new();
+        if !self.heap_ok_target() || self.chars_mode.is_some() {
+            return out;
+        }
+        // every instruction, whether it is inside a loop, and the regions'
+        // results
+        fn all<'a>(r: &'a Region, in_loop: bool, xs: &mut Vec<(&'a Inst, bool)>, results: &mut HashSet<u32>) {
+            if let Some(v) = r.result {
+                results.insert(v.0);
+            }
+            for i in &r.insts {
+                xs.push((i, in_loop));
+                let lp = in_loop || matches!(i.op, Op::Loop { .. });
+                for sub in i.op.regions() {
+                    all(sub, lp, xs, results);
                 }
             }
-            // (the reads no view answers: those outside the forms above)
-            body.walk(&mut |x| {
-                if is_name(x) && !fine_ids.contains(&id(x)) {
-                    other.push(id(x));
-                }
-            });
-            let mut handled: HashSet<usize> = HashSet::new();
-            body.walk(&mut |x| match &x.kind {
-                ExprKind::Index { base, index } if is_name(base) && self.ty_of(index) == Ty::I64 => {
-                    handled.insert(id(&**base));
-                }
-                ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 && is_name(&args[0]) => {
-                    handled.insert(id(&args[0]));
-                }
-                _ => {}
-            });
-            let rest: Vec<usize> = other.into_iter().filter(|i| !handled.contains(i)).collect();
-            if fine == 0 || total != fine + rest.len() || rest.len() > 1 || rest.iter().any(|i| !once.contains(i)) {
+        }
+        let (mut xs, mut results) = (Vec::new(), HashSet::new());
+        all(&f.body, false, &mut xs, &mut results);
+        for (i, _) in &xs {
+            let Op::Embed { expr, ctx: 0, .. } = &i.op else { continue };
+            let e: &Expr = unsafe { &**expr };
+            let Some(a) = self.prelude_call(e, "chars") else { continue };
+            if self.ty_of(a) != Ty::Arr(El::Char, 0) || self.ty_of(e) != Ty::Arr(El::Str, 0) {
                 continue;
             }
-            out.insert(id(value));
+            let v = i.dst;
+            if results.contains(&v.0) {
+                continue;
+            }
+            let (mut ok, mut fine, mut others) = (true, 0usize, 0usize);
+            for (x, in_loop) in &xs {
+                if !x.op.operands().contains(&v) {
+                    continue;
+                }
+                match &x.op {
+                    Op::Drop(_) => {}
+                    Op::Len(_) => fine += 1,
+                    Op::Call { site, callee, args, takes, ctx: 0, .. } if args.iter().filter(|a| **a == v).count() == 1 => {
+                        let j = args.iter().position(|a| *a == v).unwrap_or(0);
+                        if !takes.get(j).copied().unwrap_or(false) && self.chars_call_ok(*site, *callee, j) {
+                            fine += 1;
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    Op::Embed { expr, uses, ctx: 0, .. } => match self.ir_dual_expr(v, *expr, uses, *in_loop) {
+                        Some((f1, o)) => {
+                            fine += f1;
+                            others += o;
+                        }
+                        None => ok = false,
+                    },
+                    // (a map or reduction the fused engine computes of
+                    // syntax reading it: made for the text and for the list)
+                    Op::Reduce(_, t, _) | Op::Map(t) => {
+                        if tree_direct(t, v) {
+                            ok = false;
+                            continue;
+                        }
+                        let mut asts = Vec::new();
+                        tree_asts(t, &mut asts);
+                        for (expr, uses, ctx) in asts {
+                            if !uses.iter().any(|(_, u, _)| *u == v) {
+                                continue;
+                            }
+                            match (ctx, self.ir_dual_expr(v, expr, uses, *in_loop)) {
+                                (0, Some((f1, o))) => {
+                                    fine += f1;
+                                    others += o;
+                                }
+                                _ => ok = false,
+                            }
+                        }
+                    }
+                    _ => ok = false,
+                }
+            }
+            if ok && fine > 0 && others <= 1 {
+                out.insert(v.0);
+            }
         }
         out
+    }
+
+    /// An expression the IR leaves to the old path reading chars value `v`
+    /// (under one name, bound nowhere inside it): its reads a view answers,
+    /// and its others (allowed outside lambdas and loops only). None: it
+    /// cannot read it so.
+    fn ir_dual_expr(&mut self, v: mimic_ir::Val, expr: *const Expr, uses: &[(String, mimic_ir::Val, mimic_ir::Ty)], in_loop: bool) -> Option<(usize, usize)> {
+        let names: Vec<&String> = uses.iter().filter(|(_, u, _)| *u == v).map(|(n, _, _)| n).collect();
+        let [name] = names.as_slice() else { return None };
+        // SAFETY: the syntax tree outlives the compile
+        let x: &Expr = unsafe { &*expr };
+        if bound_in(x).iter().any(|b| b == *name) {
+            return None;
+        }
+        let (fine, rest) = self.dual_reads(name, &|g: &mut dyn FnMut(&Expr)| x.walk(g))?;
+        if !rest.is_empty() {
+            let mut inner = HashSet::new();
+            x.walk(&mut |y| {
+                if let ExprKind::Lambda { body, .. } = &y.kind {
+                    body.walk(&mut |z| {
+                        inner.insert(id(z));
+                    });
+                }
+            });
+            if in_loop || rest.iter().any(|r| inner.contains(r)) {
+                return None;
+            }
+        }
+        Some((fine, rest.len()))
     }
 
     /// Whether `name` is the chars variable being compiled.
@@ -443,7 +703,7 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// Whether `p` (text or list) is a text.
-    fn is_text_ptr(&mut self, p: PointerValue<'ctx>) -> R<IntValue<'ctx>> {
+    pub(crate) fn is_text_ptr(&mut self, p: PointerValue<'ctx>) -> R<IntValue<'ctx>> {
         let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
         let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
         let kp = self.b.build_struct_gep(hdr, p, 1, "").s()?;
@@ -539,5 +799,54 @@ impl<'ctx> Cg<'ctx, '_> {
         self.scopes.last_mut().unwrap().push(Local { name: name.to_string(), slot, ty: t, owned: true, mutable: false, moves: false, range: None });
         self.dual = Some((name.to_string(), Dual::Unknown));
         Ok(())
+    }
+}
+
+/// The names an expression binds anywhere inside it (lambda parameters,
+/// `let`s of its blocks, patterns).
+fn bound_in(e: &Expr) -> Vec<String> {
+    let mut out = Vec::new();
+    e.walk(&mut |x| match &x.kind {
+        ExprKind::Lambda { params, .. } => out.extend(params.iter().cloned()),
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => b.bound_names(&mut out),
+        ExprKind::If { then, .. } => then.bound_names(&mut out),
+        ExprKind::Match { arms, .. } => {
+            for a in arms {
+                a.pat.bound_names(&mut out);
+            }
+        }
+        ExprKind::Arms { params, body } => {
+            out.extend(params.iter().map(|(n, _)| n.clone()));
+            body.bound_names(&mut out);
+        }
+        _ => {}
+    });
+    out
+}
+
+/// Whether a tree reads `v` other than through syntax it leaves to the old
+/// path (a leaf, a number of it).
+fn tree_direct(t: &mimic_ir::Tree, v: mimic_ir::Val) -> bool {
+    use mimic_ir::Tree;
+    match t {
+        Tree::Leaf(x, _) | Tree::Scalar(x) | Tree::Iota(x) => *x == v,
+        Tree::Int(_) | Tree::Float(_) | Tree::Ast { .. } => false,
+        Tree::Bin(_, a, b) => tree_direct(a, v) || tree_direct(b, v),
+        Tree::Un(_, a) => tree_direct(a, v),
+    }
+}
+
+/// The syntax a tree leaves to the old path: each one's expression, its
+/// variables and the body it is in.
+pub(crate) fn tree_asts<'a>(t: &'a mimic_ir::Tree, out: &mut Vec<(*const Expr, &'a [(String, mimic_ir::Val, mimic_ir::Ty)], u32)>) {
+    use mimic_ir::Tree;
+    match t {
+        Tree::Ast { expr, uses, ctx, .. } => out.push((*expr, uses.as_slice(), *ctx)),
+        Tree::Bin(_, a, b) => {
+            tree_asts(a, out);
+            tree_asts(b, out);
+        }
+        Tree::Un(_, a) => tree_asts(a, out),
+        _ => {}
     }
 }
