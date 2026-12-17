@@ -1756,6 +1756,13 @@ pub fn build(input: &Input, profile: &Profile, target: &Target, emit_ir: bool, e
     {
         crate::modfile::sync(p, &program)?;
     }
+    // a function given a function, called from another module: copied for
+    // it. Only here, for the code: every tool that loads a program (check,
+    // the language server, doc, audit) sees it as written.
+    let mut program = program;
+    let mut clock = Phases::new();
+    program.specialise_across_modules();
+    clock.mark("copies");
     codegen_and_link(input, &program, profile, target, emit_ir, emit_net).map_err(|e| Report::from_text(&C::BUILD, &e))
 }
 

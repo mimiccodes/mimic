@@ -1,0 +1,2 @@
+Changed
+- A function given a lambda or a function it only calls or maps with (`xs ¨ f`) is compiled for it also when it is in another module or in the standard library (`vec::apply(xs, x => x * k)`, `sort_by(xs, w => ≢ w)`, `group_by`, `min_by`, `max_by`): a call through a function value per element before. Two files, `vec::apply(xs, g)` over 8,192 floats 2,000 times: 15.1 G → 0.067 G instructions; `sort_by` with a lambda, 200,000 numbers 20 times: 3.85 G → 0.27 G.
