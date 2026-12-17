@@ -1,0 +1,91 @@
+module main
+
+// A map writing bytes whose result range analysis proves 0 … 255 stores it
+// without a check: weights read from a literal of numbers at places known
+// (`⍳ 25 ¨ (j => g[j div 5] × g[j % 5] × v)` adds up to 256 v at most), an
+// element of a sorted list (its list's range), and a weighted mean `(+/ (w
+// × q) + (+/ w) div 2) div (+/ w)` with weights not negative (within q's
+// range). Images of all 0, all 255 and a pattern give the same bytes as
+// before.
+
+fn at(img: [u8], x: i64, y: i64) -> i64 {
+    img[clamp(y, 0, 59) * 80 + clamp(x, 0, 79)]
+}
+
+fn gaussian(img: [u8]) -> [u8] {
+    let g = [1 4 6 4 1]
+    bytes::from(⍳ 4800 ¨ (i => {
+        let (x, y) = (i % 80, i div 80)
+        (⍳ 25 ¨ (j => g[j div 5] * g[j % 5] * at(img, x + j % 5 - 2, y + j div 5 - 2)) ▷ +/) div 256
+    }))
+}
+
+fn sobel(img: [u8]) -> [u8] {
+    let sx = [¯1 0 1 ¯2 0 2 ¯1 0 1]
+    let sy = [¯1 ¯2 ¯1 0 0 0 1 2 1]
+    bytes::from(⍳ 4800 ¨ (i => {
+        let (x, y) = (i % 80, i div 80)
+        let a = ⍳ 9 ¨ (j => sx[j] * at(img, x + j % 3 - 1, y + j div 3 - 1)) ▷ +/
+        let b = ⍳ 9 ¨ (j => sy[j] * at(img, x + j % 3 - 1, y + j div 3 - 1)) ▷ +/
+        (∣ a + ∣ b) ⌊ 255
+    }))
+}
+
+fn median(img: [u8]) -> [u8] {
+    bytes::from(⍳ 4800 ¨ (i => {
+        let (x, y) = (i % 80, i div 80)
+        sort(⍳ 9 ¨ (j => at(img, x + j % 3 - 1, y + j div 3 - 1)))[4]
+    }))
+}
+
+// the largest of a sorted list, and a sorted list of a literal's numbers
+fn top(img: [u8]) -> [u8] {
+    let t = [3 200 17]
+    bytes::from(⍳ 4800 ¨ (i => {
+        let (x, y) = (i % 80, i div 80)
+        sort(⍳ 4 ¨ (j => at(img, x + j % 2, y + j div 2)))[3] div 2 + sort(t)[i % 3] div 4
+    }))
+}
+
+fn bilateral(img: [u8]) -> [u8] {
+    let sw = [1 2 1 2 4 2 1 2 1]
+    bytes::from(⍳ 4800 ¨ (i => {
+        let (x, y) = (i % 80, i div 80)
+        let p = img[i]
+        let q = ⍳ 9 ¨ (j => at(img, x + j % 3 - 1, y + j div 3 - 1))
+        let wt = ⍳ 9 ¨ (j => sw[j] * ((32 - ∣ (q[j] - p) div 2) ⌈ 0))
+        let num = wt * q ▷ +/
+        let den = wt ▷ +/
+        (num + den div 2) div den
+    }))
+}
+
+// a weighted mean written in one expression, unrounded
+fn mean(img: [u8]) -> [u8] {
+    let sw = [0 3 1 3]
+    bytes::from(⍳ 4800 ¨ (i => {
+        let (x, y) = (i % 80, i div 80)
+        let q = ⍳ 4 ¨ (j => at(img, x + j % 2, y + j div 2))
+        (sw * q ▷ +/) div (sw ▷ +/)
+    }))
+}
+
+fn show(name: str, out: [u8]) {
+    let check = ⍳ (≢ out) ¨ (i => out[i] * (i % 251 + 1)) ▷ +/
+    print("{name} {out ▷ +/} {check}")
+}
+
+fn each_filter(img: [u8]) {
+    show("gaussian", gaussian(img))
+    show("sobel", sobel(img))
+    show("median", median(img))
+    show("top", top(img))
+    show("bilateral", bilateral(img))
+    show("mean", mean(img))
+}
+
+fn main() {
+    each_filter(bytes::from(⍳ 4800 ¨ (_ => 0)))
+    each_filter(bytes::from(⍳ 4800 ¨ (_ => 255)))
+    each_filter(bytes::from(⍳ 4800 ¨ (i => (i * 7 + i div 80 * 13 + i * i % 31) % 256)))
+}

@@ -1,0 +1,133 @@
+module main
+
+// a map's entries kept in its hash slots (the key and the value beside the
+// word a probe compares): keys of every kind, growth past many doublings,
+// missing keys, insertion order kept through growth, copies and `remove`,
+// a shared map changed (a copy), equality of maps built in other orders,
+// and `if has(m, k) { … m[k] … }` in a function the IR compiles (the key
+// looked up once, its value read where it was found)
+
+fn look(m: [i64: i64], ks: [i64]) -> i64 {
+    let mut got = 0
+    let mut missing = 0
+    for i in 0 ‥ ≢ ks {
+        let k = ks[i]
+        if has(m, k) {
+            got += m[k] + 1
+            if m[k] % 2 == 0 {
+                got += m[k] × 3
+            }
+        } else {
+            missing += 1
+        }
+    }
+    got × 1000 + missing
+}
+
+fn look_f(m: [f64: f64], ks: [f64]) -> f64 {
+    let mut got = 0.0
+    for i in 0 ‥ ≢ ks {
+        let k = ks[i]
+        if has(m, k) {
+            got += m[k] × 2.0
+        }
+    }
+    got
+}
+
+fn look_s(m: [str: i64], ws: [str], by: [i64]) -> i64 {
+    let mut got = 0
+    for i in 0 ‥ ≢ ws {
+        let w = ws[i]
+        if has(m, w) {
+            got += m[w] × by[i]
+        } else {
+            got -= by[i]
+        }
+    }
+    got
+}
+
+fn look_b(m: [i64: bool], ks: [i64]) -> i64 {
+    let mut yes = 0
+    for i in 0 ‥ ≢ ks {
+        let k = ks[i]
+        if has(m, k) {
+            if m[k] {
+                yes += 1
+            }
+        }
+    }
+    yes
+}
+
+// (a key written out)
+fn seven(m: [i64: i64], xs: [i64]) -> i64 {
+    let mut s = 0
+    for i in 0 ‥ ≢ xs {
+        if has(m, 7) {
+            s += m[7] + xs[i]
+        }
+    }
+    s
+}
+
+fn main() {
+    // growth from 4 entries past 100,000, insertion order kept
+    let mut m: [i64: i64] = [:]
+    for i in 0 ‥ 100000 {
+        m[i × 7919 % 100003] = i
+    }
+    let ks = keys(m)
+    print("{≢ m} {ks[0]} {ks[1]} {ks[99999]} {values(m)[50000]}")
+    let qs = ⍳ 3000 ¨ (q => q × 37 - 500)
+    print(look(m, qs))
+    print(seven(m, [1 2 3]))
+    // updates in place keep the order; a shared map is copied
+    let before = m
+    for i in 0 ‥ 1000 {
+        m[i] = m[i] + 1
+    }
+    print("{before[5]} {m[5]} {keys(before)[3] == keys(m)[3]} {before == m}")
+    // remove keeps the order of the rest
+    let small: [i64: i64] = [5: 50, 1: 10, 9: 90, 3: 30]
+    let less = remove(small, 1)
+    print("{less} {keys(less)} {has(less, 1)} {has(less, 9)}")
+    // the same entries added in other orders are equal maps
+    let a: [i64: i64] = [1: 1, 2: 2, 3: 3]
+    let b: [i64: i64] = [3: 3, 1: 1, 2: 2]
+    print("{a == b} {a} {b}")
+    // float keys, with -0.0 the same key as 0.0
+    let mut f: [f64: f64] = [:]
+    for i in 0 ‥ 5000 {
+        f[(i % 1500) ÷ 2.0] = i ÷ 4.0
+    }
+    f[-0.0] = 99.5
+    print("{≢ f} {f[0.0]} {f[749.5]} {look_f(f, [0.0, 0.5, 3.25, 749.5, 800.0])}")
+    // text keys
+    let mut s: [str: i64] = [:]
+    for i in 0 ‥ 3000 {
+        let w = "w{i % 1200}"
+        s[w] = (if has(s, w) { s[w] } else { 0 }) + i
+    }
+    print("{≢ s} {s["w0"]} {s["w1199"]} {keys(s)[2]} {look_s(s, ["w5", "nope", "w1100", ""], [1 2 3 4])}")
+    // truth values as values, and as keys
+    let mut t: [i64: bool] = [:]
+    for i in 0 ‥ 500 {
+        t[i × 3] = i % 3 == 0
+    }
+    print("{≢ t} {look_b(t, ⍳ 1500)}")
+    let mut bk: [bool: i64] = [:]
+    bk[true] = 1
+    bk[false] = 2
+    bk[true] = bk[true] + 10
+    print("{bk} {has(bk, false)}")
+    // a map of boxed values (lists) grown and read
+    let mut lists: [i64: [i64]] = [:]
+    for i in 0 ‥ 200 {
+        lists[i % 50] = [i, i × 2]
+    }
+    print("{≢ lists} {lists[49]} {keys(lists)[10]}")
+    // missing keys
+    print("{has(m, -1)} {has(f, 0.25)} {has(s, "w1200")}")
+}

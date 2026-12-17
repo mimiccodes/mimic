@@ -1723,6 +1723,7 @@ void mim_release(mim_val *v);
 static void map_dealloc_meta(mim_val *m); /* (a map's own release: mimic_std.c) */
 static mim_val *map_key_box(const mim_val *m, int64_t e); /* owned */
 static mim_val *map_val_box(const mim_val *m, int64_t e); /* owned */
+static int64_t map_ent(const mim_val *m, int64_t i); /* the i-th entry in order */
 
 static void dealloc_in(heap_state *h, mim_val *v);
 
@@ -2813,7 +2814,7 @@ static void fmt_val(sbuf *b, const mim_val *v, int quoted) {
         sb_str(b, "[");
         for (int64_t e = 0; e < n; e++) {
             if (e) sb_str(b, ", ");
-            mim_val *k = map_key_box(v, e), *x = map_val_box(v, e);
+            mim_val *k = map_key_box(v, map_ent(v, e)), *x = map_val_box(v, map_ent(v, e));
             fmt_val(b, k, 1);
             sb_str(b, ": ");
             fmt_val(b, x, 1);
