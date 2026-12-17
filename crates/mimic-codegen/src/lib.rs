@@ -55,6 +55,7 @@ mod view;
 mod stack;
 mod chars;
 mod borrow;
+mod into;
 mod regs;
 mod hoist;
 mod guard;
@@ -453,6 +454,11 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         regs_mode: None,
         regs_in: None,
         regs_alt: None,
+        into_alt: None,
+        into_buf: None,
+        into_fns: HashMap::new(),
+        into_queue: Vec::new(),
+        ret_blocks: HashMap::new(),
         regs_param: None,
         regs_vals: std::collections::HashSet::new(),
         cur_key: None,
@@ -1122,6 +1128,15 @@ struct Cg<'ctx, 'p> {
     regs_in: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
     /// the next call_user calls that version, with this length and room
     regs_alt: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
+    /// The block the call being compiled hands its callee's `.into`
+    /// version (into.rs).
+    into_alt: Option<PointerValue<'ctx>>,
+    /// In an `.into` version: the caller's block, its last parameter.
+    into_buf: Option<PointerValue<'ctx>>,
+    into_fns: HashMap<Key, FunctionValue<'ctx>>,
+    into_queue: Vec<Key>,
+    /// The callers' block a specialisation's result may be made in.
+    ret_blocks: HashMap<Key, Option<u64>>,
     /// the IR function being compiled keeps this parameter's list in
     /// registers; the IR values that are that list
     regs_param: Option<usize>,
@@ -3645,6 +3660,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.regs_mode = None;
                 self.regs_in = None;
                 self.tail_ctx = false;
+                r?;
+            } else if let Some(k) = self.into_queue.pop() {
+                let fv = self.into_fns[&k];
+                self.into_buf = fv.get_last_param().map(|p| p.into_pointer_value());
+                let r = self.define_with(fv, &k, Kind::Plain);
+                self.into_buf = None;
                 r?;
             } else if let Some((k, kind)) = self.parts_queue.pop() {
                 let fv = self.parts_fns[&(k.clone(), kind)];
@@ -7705,6 +7726,7 @@ impl<'ctx> Cg<'ctx, '_> {
     pub(crate) fn call_user(&mut self, site: usize, fid: FnId, vals: Vec<V<'ctx>>) -> R<V<'ctx>> {
         let chars_alt = self.chars_alt.take();
         let regs_alt = self.regs_alt.take();
+        let into_alt = self.into_alt.take();
         let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&site).cloned()) else {
             // the call's argument types never became known (it cannot be reached)
             let m = self.cstring("internal error: unreachable call")?;
@@ -7902,6 +7924,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 let mut av = argv.clone();
                 av.push(len.into());
                 av.push(room.into());
+                self.b.build_call(fv, &av, "").s()?.try_as_basic_value().basic().unwrap()
+            }
+            // (the list it gives made in a block of the caller's: into.rs)
+            None if let Some(buf) = into_alt.filter(|_| kind == Kind::Plain && fork_depth.is_none() && !parts) => {
+                let fv = self.request_into(&k)?;
+                let mut av = argv.clone();
+                av.push(buf.into());
                 self.b.build_call(fv, &av, "").s()?.try_as_basic_value().basic().unwrap()
             }
             None => self.b.build_call(f, &argv, "").s()?.try_as_basic_value().basic().unwrap(),

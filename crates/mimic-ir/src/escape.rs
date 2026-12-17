@@ -51,6 +51,11 @@ pub trait Effects {
     fn lends(&mut self, _ctx: u32, _site: usize, _i: usize) -> bool {
         false
     }
+    /// The block a caller may provide for what the call at `site` gives
+    /// ([`Function::ret_block`] of the callee).
+    fn ret_block(&mut self, _ctx: u32, _site: usize) -> Option<u64> {
+        None
+    }
 }
 
 /// Places on the stack the lists of `f` that do not escape, `budget` bytes
@@ -59,10 +64,10 @@ pub trait Effects {
 pub fn function(f: &mut Function, budget: u64, fx: &mut dyn Effects) {
     let mut consts: HashMap<Val, i64> = HashMap::new();
     let mut cands: Vec<(Val, u64)> = Vec::new();
-    collect(&f.body, &mut consts, &mut cands);
+    collect(&f.body, &mut consts, &mut cands, fx);
     let mut used = 0u64;
     let mut stack = Vec::new();
-    for (v, n) in cands {
+    for &(v, n) in &cands {
         let line = def_of(&f.body, v).map_or(0, |i| i.span.line);
         let bytes = HEADER + n * 8;
         if n == 0 || used + bytes > budget {
@@ -84,14 +89,36 @@ pub fn function(f: &mut Function, budget: u64, fx: &mut dyn Effects) {
                     eprintln!("mimic: IR: the list of line {line} in `{}` lives on its stack (room for {n})", f.name);
                 }
             }
+            // (the list the function gives: said below, where its caller
+            // may provide a block)
             Err(why) => {
-                if crate::why() {
+                if crate::why() && f.body.result != Some(v) {
                     eprintln!("mimic: IR: the list of line {line} in `{}` stays on the heap: {why}", f.name);
                 }
             }
         }
     }
     f.stack = stack;
+    // the list the function gives, read by nothing else: made in a block
+    // its caller provides, when it does
+    f.ret_block = None;
+    let given = f.body.result.filter(|_| matches!(f.ret, Ty::List(C::Arr(El::I64 | El::F64, 0)))).and_then(|r| cands.iter().find(|c| c.0 == r).copied());
+    if let Some((r, n)) = given {
+        let res = if n == 0 || HEADER + n * 8 > budget { Err("too long for a block") } else { stays(&f.body, r, fx, &mut Vec::new(), false) };
+        match res {
+            Ok(()) => {
+                f.ret_block = Some((r, n));
+                if crate::why() {
+                    eprintln!("mimic: IR: the list `{}` gives is made in its caller's block where the caller keeps it (room for {n}), else on the heap", f.name);
+                }
+            }
+            Err(why) => {
+                if crate::why() {
+                    eprintln!("mimic: IR: the list `{}` gives stays on the heap: {why}", f.name);
+                }
+            }
+        }
+    }
 }
 
 /// The instruction defining `v` in `r` (its regions included).
@@ -112,7 +139,7 @@ fn def_of(r: &Region, v: Val) -> Option<&crate::Inst> {
 /// The maps of numbers, in order, each with the elements its block would
 /// hold: its length when known when compiling (a later one may read an
 /// earlier one: its length is the earlier one's), else [`SHORT`].
-fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>) {
+fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>, fx: &mut dyn Effects) {
     for i in &r.insts {
         match &i.op {
             Op::Int(n) => {
@@ -158,6 +185,13 @@ fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>
                     out.push((i.dst, n));
                 }
             }
+            // a list a call makes and gives, into a block of this function
+            // when it stays here (the callee's own, Function::ret_block)
+            Op::Call { site, ctx, .. } if matches!(i.ty, Ty::List(C::Arr(El::I64 | El::F64, 0))) => {
+                if let Some(n) = fx.ret_block(*ctx, *site) {
+                    out.push((i.dst, n));
+                }
+            }
             Op::Join(ps) if !ps.is_empty() && matches!(i.ty, Ty::List(C::Arr(El::I64 | El::F64, 0))) => {
                 let known: HashMap<Val, u64> = out.iter().copied().collect();
                 let len = ps.iter().try_fold(0u64, |n, p| match p {
@@ -170,7 +204,7 @@ fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>
             _ => {}
         }
         for g in i.op.regions() {
-            collect(g, consts, out);
+            collect(g, consts, out, fx);
         }
     }
 }
@@ -308,7 +342,7 @@ mod tests {
     fn func(then: Vec<Inst>, result: u32, ret: Ty) -> Function {
         let mut insts = vec![inst(0, Ty::I64, Op::Int(25)), inst(1, list(), Op::Map(Tree::Iota(Val(0))))];
         insts.extend(then);
-        Function { name: "t".into(), params: vec![], ret, body: Region { insts, result: Some(Val(result)) }, values: 10, inlined: Vec::new(), stack: Vec::new() }
+        Function { name: "t".into(), params: vec![], ret, body: Region { insts, result: Some(Val(result)) }, values: 10, inlined: Vec::new(), stack: Vec::new(), ret_block: None }
     }
 
     #[test]
@@ -413,6 +447,43 @@ mod tests {
         let mut f = func(vec![inst(2, list(), one)], 2, list());
         function(&mut f, 64 << 10, &mut Lends);
         assert!(f.stack.is_empty());
+    }
+
+    #[test]
+    fn a_list_only_given_back_is_made_in_the_callers_block() {
+        let mut f = func(vec![inst(2, Ty::I64, Op::Len(Val(1)))], 1, list());
+        function(&mut f, 64 << 10, &mut Pure);
+        assert!(f.stack.is_empty());
+        assert_eq!(f.ret_block, Some((Val(1), 25)));
+        // (kept besides: stored in a record)
+        let mut f = func(vec![inst(2, Ty::Rec(C::Obj(0)), Op::Record { tid: 0, var: None, fields: vec![Val(1)], moves: vec![false] })], 1, list());
+        function(&mut f, 64 << 10, &mut Pure);
+        assert_eq!(f.ret_block, None);
+    }
+
+    #[test]
+    fn a_list_a_call_gives_lives_in_a_block_of_the_caller() {
+        struct Gives;
+        impl Effects for Gives {
+            fn pure_fn(&mut self, _: mimic_check::FnId) -> bool {
+                true
+            }
+            fn pure_expr(&mut self, _: u32, _: &Expr) -> bool {
+                true
+            }
+            fn ret_block(&mut self, _: u32, _: usize) -> Option<u64> {
+                Some(64)
+            }
+        }
+        let call = Op::Call { site: 0, callee: 0, args: vec![], takes: vec![], moves: vec![], ctx: 0 };
+        let mut f = func(vec![inst(2, list(), call.clone()), inst(3, Ty::I64, Op::Len(Val(2)))], 3, Ty::I64);
+        function(&mut f, 64 << 10, &mut Gives);
+        assert!(f.stack.contains(&(Val(2), 64)));
+        // (given back in turn: the caller's caller's block)
+        let mut f = func(vec![inst(2, list(), call)], 2, list());
+        function(&mut f, 64 << 10, &mut Gives);
+        assert!(!f.stack.iter().any(|s| s.0 == Val(2)));
+        assert_eq!(f.ret_block, Some((Val(2), 64)));
     }
 
     #[test]
