@@ -212,6 +212,30 @@ mim_val *mim_text_join_add(mim_val *acc, mim_val *part, mim_val *sep, int32_t fi
     return acc;
 }
 
+/* mim_text_join_add of char_of(c): sep (unless first), then the
+ * character. An ASCII one is its byte written at once (`join(⍳ n ¨ (j =>
+ * char_of(…)), "")`: a word made a letter at a time); any other goes
+ * through its text. */
+mim_val *mim_char_of_i64(int64_t c);
+mim_val *mim_text_join_char(mim_val *acc, int64_t c, mim_val *sep, int32_t first) {
+    if (c >= 0 && c < 0x80) {
+        int64_t n = acc->len, k = first ? 0 : sep->len, total = n + k + 1;
+        if (payload_bytes(MIM_CHAR, total) <= text_room(acc)) {
+            acc->len = total;
+            acc->data[total] = 0;
+        } else {
+            acc = grow_owned(acc, total);
+        }
+        copy_short((char *)acc->data + n, (const char *)sep->data, k);
+        acc->data[n + k] = (char)c;
+        return acc;
+    }
+    mim_val *b = mim_char_of_i64(c);
+    acc = mim_text_join_add(acc, b, sep, first);
+    mim_release(b);
+    return acc;
+}
+
 /* mim_text_join_add of piece, then of the texts tab holds for the ASCII
  * characters of src from byte i + 1 on, as long as it holds them: a run of
  * characters appended in one call (`caesar`: 10 million, one call each
