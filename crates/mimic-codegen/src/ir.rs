@@ -380,11 +380,54 @@ impl<'ctx> Cg<'ctx, '_> {
         }
     }
 
+    /// The name a tree's syntax reads a chars value under (chars.rs
+    /// ir_dual_vals) and that value: None when it reads none.
+    fn ir_dual_of(&self, t: &mimic_ir::Tree, vals: &[Option<V<'ctx>>]) -> R<Option<(String, PointerValue<'ctx>)>> {
+        let mut asts = Vec::new();
+        crate::chars::tree_asts(t, &mut asts);
+        for (_, uses, _) in asts {
+            if let Some((n, v, _)) = uses.iter().find(|(_, v, _)| self.ir_dual.contains(&v.0)) {
+                let Some(Some(V::P(p, _))) = vals.get(v.0 as usize) else { return Err("internal compiler error: chars value".into()) };
+                return Ok(Some((n.clone(), *p)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `make` run twice, for chars value `at` read as `name` being its text
+    /// (all ASCII) and being its list: the value of the one run.
+    fn ir_twice(&mut self, name: &str, at: PointerValue<'ctx>, ty: Ty, make: &mut dyn FnMut(&mut Self) -> R<V<'ctx>>) -> R<V<'ctx>> {
+        let text = self.is_text_ptr(at)?;
+        let f = self.cur_fn.ok_or("internal compiler error: no function")?;
+        let (vb, lb, merge) = (self.ctx.append_basic_block(f, "chars_text"), self.ctx.append_basic_block(f, "chars_list"), self.ctx.append_basic_block(f, "chars_done"));
+        self.b.build_conditional_branch(text, vb, lb).s()?;
+        let saved = self.dual.clone();
+        let mut incoming = Vec::new();
+        for (bb, mode) in [(vb, crate::chars::Dual::View), (lb, crate::chars::Dual::List)] {
+            self.b.position_at_end(bb);
+            self.dual = Some((name.to_string(), mode));
+            let v = make(self);
+            self.dual = saved.clone();
+            let v = self.as_ty(v?, ty, "value")?;
+            let v = self.own(v)?;
+            incoming.push((self.basic(v), self.b.get_insert_block().unwrap()));
+            self.b.build_unconditional_branch(merge).s()?;
+        }
+        self.b.position_at_end(merge);
+        let phi = self.b.build_phi(self.repr(ty), "chars_v").s()?;
+        for (v, bb) in &incoming {
+            phi.add_incoming(&[(v, *bb)]);
+        }
+        Ok(self.val_of(phi.as_basic_value(), ty, true))
+    }
+
     pub(crate) fn ir_body(&mut self, f: &Function) -> R<V<'ctx>> {
         // (IR values are numbered afresh in each function: what is known of
         // them is the function's own)
         let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems), std::mem::take(&mut self.ir_ranges0), std::mem::take(&mut self.ir_chars));
         let saved_rows = std::mem::take(&mut self.ir_rows);
+        let saved_dual = (std::mem::take(&mut self.ir_dual), self.dual.take());
+        self.ir_dual = self.ir_dual_vals(f);
         let saved_regs = (std::mem::take(&mut self.reg_lists), std::mem::take(&mut self.regs_vals), self.regs_param.take());
         let saved_inl = std::mem::replace(&mut self.ir_inlined, f.inlined.clone());
         let saved_loops = std::mem::take(&mut self.ir_loops);
@@ -409,6 +452,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.ir_loops = saved_loops;
         (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0, self.ir_chars) = saved;
         self.ir_rows = saved_rows;
+        (self.ir_dual, self.dual) = saved_dual;
         r
     }
 
@@ -678,7 +722,19 @@ impl<'ctx> Cg<'ctx, '_> {
                     // a tuple holding values on the heap, taken apart at once:
                     // the version giving its parts where there is one, else
                     // the tuple's parts taken out of it (each owned)
-                    let chars_alt = args.iter().enumerate().find_map(|(j, v)| self.ir_chars.get(&v.0).filter(|(jj, _)| *jj == j).map(|(_, ascii)| crate::chars::CharsAlt::Branch(j, *ascii)));
+                    let mut chars_alt = args.iter().enumerate().find_map(|(j, v)| self.ir_chars.get(&v.0).filter(|(jj, _)| *jj == j).map(|(_, ascii)| crate::chars::CharsAlt::Branch(j, *ascii)));
+                    // (a chars value that may be its text, handed to a
+                    // function reading it as a view: its version over the
+                    // text where it is one, chars.rs)
+                    let mut dual_call = false;
+                    if chars_alt.is_none()
+                        && let Some(j) = args.iter().position(|v| self.ir_dual.contains(&v.0))
+                        && let V::P(p, _) = a[j]
+                    {
+                        let text = self.is_text_ptr(p)?;
+                        chars_alt = Some(crate::chars::CharsAlt::Branch(j, text));
+                        dual_call = true;
+                    }
                     if let mimic_ir::Ty::Parts(tt) = i.ty {
                         let Ty::Tup(tid) = tt else { return Err("internal compiler error: IR parts of a value not a tuple".into()) };
                         self.want_parts_site = Some(*site);
@@ -691,6 +747,10 @@ impl<'ctx> Cg<'ctx, '_> {
                             None => self.unpack_parts(r, &mimic_check::types::tuple_elems(tid))?,
                         };
                         V::R(sv, tt)
+                    } else if dual_call {
+                        self.chars_alt = chars_alt;
+                        let r = self.call_user(*site, *callee, a)?;
+                        self.as_ty(r, ty, "value")?
                     } else if let Some(&(_, len, room)) = args.iter().find(|v| self.regs_vals.contains(&v.0)).and_then(|v| self.reg_lists.get(&v.0)) {
                         // (the function calling itself with its list kept in
                         // registers: regs.rs)
@@ -884,14 +944,23 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.lazies.extend(lazies.iter().cloned());
                     // (`chars(s)` handed to a function reading it as a view:
                     // the text itself where it is ASCII, see chars.rs)
-                    let chars_j = if self.prelude_call(e, "chars").is_some() { self.ir_chars_use(&f.body, r, i) } else { None };
+                    let chars_j = if self.prelude_call(e, "chars").is_some() && !self.ir_dual.contains(&i.dst.0) { self.ir_chars_use(&f.body, r, i) } else { None };
+                    // (a chars value read through this expression: the
+                    // old path's chars variable, chars.rs)
+                    let dual_name = uses.iter().find(|(_, v, _)| self.ir_dual.contains(&v.0)).map(|(n, _, _)| n.clone());
+                    let saved_dual = match dual_name {
+                        Some(n) => self.dual.replace((n, crate::chars::Dual::Unknown)),
+                        None => self.dual.clone(),
+                    };
                     let out = match chars_j {
                         Some(j) => self.chars_arg(e).map(|(v, ascii)| {
                             self.ir_chars.insert(i.dst.0, (j, ascii));
                             v
                         }),
+                        None if self.ir_dual.contains(&i.dst.0) => self.chars_arg(e).map(|(v, _)| v),
                         None => self.expr(e),
                     };
+                    self.dual = saved_dual;
                     self.lazies.truncate(lazy_mark);
                     self.scopes.pop();
                     // (`[:]` given a typed map's type: made typed)
@@ -921,11 +990,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 // a reduction: the fused engine's kernel over the one list
                 // (lent to it)
                 Op::Reduce(p, t, el) => {
-                    let out = {
-                        let vals: &Vec<Option<V<'ctx>>> = vals;
-                        self.reduce_tree(*p, t, &|v| get(vals, v), *el, i.span)?
-                    };
-                    self.as_ty(out, ty, "reduction")?
+                    let vals: &Vec<Option<V<'ctx>>> = vals;
+                    // (reading a chars value that may be its text: made for
+                    // each, chars.rs)
+                    if let Some((name, at)) = self.ir_dual_of(t, vals)? {
+                        self.ir_twice(&name, at, ty, &mut |cg| cg.reduce_tree(*p, t, &|v| get(vals, v), *el, i.span))?
+                    } else {
+                        let out = self.reduce_tree(*p, t, &|v| get(vals, v), *el, i.span)?;
+                        self.as_ty(out, ty, "reduction")?
+                    }
                 }
                 // a record on the heap, built as the code generator builds one:
                 // a value the IR moves in becomes the record's, any other is
@@ -1458,6 +1531,12 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.null()
                 }
                 // a list computed element by element: one loop (owned)
+                Op::Map(t) if self.ir_dual_of(t, vals)?.is_some() => {
+                    let Ty::Arr(el, _) = ty else { return Err("internal compiler error: an IR map that is not a list".into()) };
+                    let vals: &Vec<Option<V<'ctx>>> = vals;
+                    let (name, at) = self.ir_dual_of(t, vals)?.ok_or("internal compiler error: chars value")?;
+                    self.ir_twice(&name, at, ty, &mut |cg| cg.map_tree(t, &|v| get(vals, v), el, i.span, None))?
+                }
                 Op::Map(t) => {
                     let Ty::Arr(el, _) = ty else { return Err("internal compiler error: an IR map that is not a list".into()) };
                     let vals: &Vec<Option<V<'ctx>>> = vals;

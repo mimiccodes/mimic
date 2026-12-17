@@ -1,0 +1,24 @@
+module main
+
+// join(⍳ n ¨ (k => body), sep) with a body of an `if`, an interpolation,
+// a call giving text: worked out in the join's own loop, piece by piece
+
+fn mix(v: i64) -> i64 { (v * 7919 + 13) % 97 }
+
+fn word(k: i64) -> str { if k % 3 == 0 { "fizz" } else { "w{k}" } }
+
+pub fn main() {
+    let letters = chars("abcdé")
+    print(join(⍳ 8 ¨ (k => if k % 2 == 0 { letters[k % 5] } else { "" }), ""))
+    print(join(⍳ 8 ¨ (k => if k % 2 == 0 { letters[k % 5] } else { "" }), "-"))
+    print(join(⍳ 5 ¨ (k => "{k}:{letters[k]}"), ", "))
+    print(join(⍳ 4 ¨ (k => "<{mix(k)}|{k * 0.5}|{k > 1}>"), ""))
+    print(join(⍳ 6 ¨ (k => word(k)), " "))
+    print(join(⍳ 6 ¨ (k => if k < 2 { char_of(65 + k) } else if k < 4 { "{0 - k}" } else { word(k) + "!" }), "/"))
+    print(join(⍳ 0 ¨ (k => "{k}"), ","))
+    print(join(⍳ 3 ¨ (k => { "é{k}" }), "→"))
+    print(join(⍳ 3 ¨ (k => "{char_of(0x3B1 + k)}{letters[4]}"), ""))
+    let big = join(⍳ 20000 ¨ (k => if k % 7 == 0 { "{k}" } else { char_of(97 + k % 26) }), "")
+    print(≢ big)
+    print(slice(big, 0, 30))
+}
