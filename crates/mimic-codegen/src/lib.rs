@@ -8249,7 +8249,10 @@ impl<'ctx> Cg<'ctx, '_> {
                     let fp = unsafe { self.b.build_in_bounds_gep(self.ptr, fields, &[i64t.const_int(i as u64, false)], "").s()? };
                     let fv = self.b.build_load(self.ptr, fp, "field").s()?;
                     self.tbaa(fv, "slot")?;
-                    self.assume_live(fv, fty)?;
+                    // (the bundle alone says it: with the same fact on the
+                    // load too, LLVM drops the bundle as said twice, then
+                    // the load as unused, and the field's reads in a loop,
+                    // hoisted, lose it: their header checks stayed inside)
                     assume(fv.into_pointer_value(), self.live_bytes(fty))?;
                 }
             }
@@ -9215,6 +9218,17 @@ impl<'ctx> Cg<'ctx, '_> {
             {
                 let r = self.fused_reduce(*p, &args[0])?;
                 return self.as_ty(r, ty, "reduction");
+            }
+            // `xs ▷ gather((a, b) => a | b)` over a fusible expression of
+            // integers: combined as computed, no list made
+            ExprKind::Prim { prim: Prim::Gather, args }
+                if args.len() == 2
+                    && fuse::num_el(self.ty_of(&args[0])) == Some(El::I64)
+                    && self.is_fae(&args[0])
+                    && let Some(op) = fuse::int_operator(&args[1]) =>
+            {
+                let r = self.fused_gather(op, &args[0])?;
+                return self.as_ty(r, ty, "gather");
             }
             // `xs ▷ trail(+ × max min)` over a fusible expression of numbers
             ExprKind::Prim { prim: Prim::Trail, args }

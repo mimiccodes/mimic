@@ -1,0 +1,35 @@
+module main
+
+// bytes::from(flatten(xs ¨ f)), f giving lists of one length (a cipher's
+// blocks, each worked out from a record holding a list); short and long,
+// light and heavy, and a record's list shared elsewhere, then changed
+
+type S = { v: [i64] }
+
+fn mix(s: S) -> S { { s with v: put(put(s.v, 0, (s.v[0] * 31 + s.v[3]) & 255), 3, (s.v[3] ^ s.v[1]) + 1 & 255) } }
+
+// a block of 8 bytes from a state of 4 words, worked on by evolve
+fn block(key: [i64], b: i64) -> [i64] {
+    let init = concat([b & 255, 7], key)
+    let v = (S { v: init } ▷ evolve(5, mix)).v
+    ⍳ 8 ¨ (j => (v[j % 4] + init[j div 2] + j) & 255)
+}
+
+fn pair(a: i64) -> [i64] { [a & 255, (a * 7) & 255] }
+
+fn main() {
+    let key = [3 9]
+    let s = bytes::from(flatten(⍳ 5 ¨ (b => block(key, b))))
+    print("{≢ s} {bytes::hex(s)}")
+    let big = bytes::from(flatten(⍳ 100000 ¨ (b => block(key, b))))
+    print("{≢ big} {⍳ (≢ big) ¨ (i => big[i] * (i % 13 + 1)) ▷ +/}")
+    let p = bytes::from(flatten(⍳ 6 ¨ (a => pair(a * 50))))
+    print(bytes::hex(p))
+    let none = bytes::from(flatten(⍳ 0 ¨ (b => block(key, b))))
+    print(≢ none)
+    // the record's list shared with `kept` and then changed: `kept` is not
+    let s0 = S { v: [1 2 3 4] }
+    let kept = s0.v
+    let s1 = s0 ▷ evolve(3, mix)
+    print("{kept} {s1.v} {s0.v}")
+}

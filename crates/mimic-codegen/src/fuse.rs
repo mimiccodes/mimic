@@ -22,6 +22,24 @@ pub(crate) fn num_el(t: Ty) -> Option<El> {
     }
 }
 
+/// The operator a function of two integers is (`(a, b) => a | b`, either
+/// way round, or the parser's lambda for `gather(|)`): one of `+ × ⌈ ⌊ &
+/// | ^`, each associative and commutative on integers.
+pub(crate) fn int_operator(f: &Expr) -> Option<BinOp> {
+    let ExprKind::Lambda { params, body } = &f.kind else { return None };
+    let [a, b] = params.as_slice() else { return None };
+    if a == b {
+        return None;
+    }
+    let ExprKind::Binary { op: op @ (BinOp::Add | BinOp::Mul | BinOp::Max | BinOp::Min | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor), lhs, rhs } = &body.kind else { return None };
+    let name = |x: &Expr| match &x.kind {
+        ExprKind::Path(p) if p.len() == 1 => Some(p[0].clone()),
+        _ => None,
+    };
+    let (l, r) = (name(lhs)?, name(rhs)?);
+    ((l == *a && r == *b) || (l == *b && r == *a)).then_some(*op)
+}
+
 /// A list whose elements an index reads directly: the numeric ones, and
 /// bytes (each reads as an i64).
 pub(crate) fn index_el(t: Ty) -> Option<El> {
@@ -167,10 +185,19 @@ pub(crate) struct Plan<'ctx> {
     live: Vec<(usize, Ty)>,
 }
 
+/// What a reduction combines its elements with: a primitive's operation
+/// (`+/ ×/ ⌈/ ⌊/`), or a bitwise operator's over integers (`xs ▷
+/// gather(|)`, `gather((a, b) => a ^ b)`).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Red {
+    Prim(Prim),
+    Bits(BinOp),
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Map(El),
-    Reduce(Prim, bool), // primitive, float accumulator
+    Reduce(Red, bool), // operation, float accumulator
     /// running results: each chunk starts from its offset (slot after the grain)
     Scan(Prim, El),
 }
@@ -1423,9 +1450,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     cg.store_elem(out.into(), el, i, v)?;
                     acc
                 }
-                Mode::Reduce(prim, _) => cg.combine(prim, float, acc, v)?,
+                Mode::Reduce(red, _) => cg.combine(red, float, acc, v)?,
                 Mode::Scan(prim, el) => {
-                    let next = cg.combine(prim, float, acc, v)?;
+                    let next = cg.combine(Red::Prim(prim), float, acc, v)?;
                     let (t, p): (BasicTypeEnum, _) = if el == El::F64 {
                         (cg.ctx.f64_type().into(), unsafe { cg.b.build_in_bounds_gep(cg.ctx.f64_type(), out, &[i], "").s()? })
                     } else {
@@ -1544,7 +1571,9 @@ impl<'ctx> Cg<'ctx, '_> {
         let f64t = self.ctx.f64_type();
         match mode {
             Mode::Map(_) => i64t.const_zero().into(),
-            Mode::Scan(p, _) | Mode::Reduce(p, _) => match (p, float) {
+            Mode::Reduce(Red::Bits(BinOp::BitAnd), _) => i64t.const_all_ones().into(),
+            Mode::Reduce(Red::Bits(_), _) => i64t.const_zero().into(),
+            Mode::Scan(p, _) | Mode::Reduce(Red::Prim(p), _) => match (p, float) {
                 (Prim::Product, true) => f64t.const_float(1.0).into(),
                 (Prim::Product, false) => i64t.const_int(1, false).into(),
                 (Prim::Maximum, true) => f64t.const_float(f64::NEG_INFINITY).into(),
@@ -1558,8 +1587,20 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// acc ⊕ v, with the same semantics as the runtime's reductions.
-    fn combine(&self, prim: Prim, float: bool, acc: BasicValueEnum<'ctx>, v: V<'ctx>) -> R<BasicValueEnum<'ctx>> {
+    fn combine(&self, red: Red, float: bool, acc: BasicValueEnum<'ctx>, v: V<'ctx>) -> R<BasicValueEnum<'ctx>> {
         let b = &self.b;
+        let prim = match red {
+            Red::Prim(p) => p,
+            Red::Bits(op) => {
+                let (a, x) = (acc.into_int_value(), self.to_i64(v)?);
+                return Ok(match op {
+                    BinOp::BitAnd => b.build_and(a, x, "").s()?,
+                    BinOp::BitOr => b.build_or(a, x, "").s()?,
+                    _ => b.build_xor(a, x, "").s()?,
+                }
+                .into());
+            }
+        };
         if float {
             let a = acc.into_float_value();
             let x = self.to_f64(v)?;
@@ -2433,7 +2474,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.store_elem(out, el, i, v)?;
                 acc
             }
-            Mode::Reduce(prim, _) => self.combine(prim, float, acc, v)?,
+            Mode::Reduce(red, _) => self.combine(red, float, acc, v)?,
             Mode::Scan(..) => return Err("internal compiler error: inline scan".into()),
         };
         let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
@@ -2506,7 +2547,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // 1. how many are kept
         let count_root = Node::Sel(Box::new(m.clone()), Box::new(Node::ConstI(1)), Box::new(Node::ConstI(0)));
         let unit = i64t.const_zero().into();
-        let count = self.inline_loop(&count_root, &plan, lx, Mode::Reduce(Prim::Sum, false), unit)?.ok_or("internal compiler error: keep count")?;
+        let count = self.inline_loop(&count_root, &plan, lx, Mode::Reduce(Red::Prim(Prim::Sum), false), unit)?.ok_or("internal compiler error: keep count")?;
         let V::I(count) = count else { return Err("internal compiler error: keep count".into()) };
         // 2. those, in order
         let out = self.alloc_vec(dtype_of(el), count)?;
@@ -2773,7 +2814,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let table_end = self.b.get_insert_block().unwrap();
             self.b.build_unconditional_branch(done_bb).s()?;
             self.b.position_at_end(loop_bb);
-            let r = self.fused_reduce_loop(prim, root, plan, float)?;
+            let r = self.fused_reduce_loop(Red::Prim(prim), root, plan, float)?;
             let r = self.to_i64(r)?;
             let loop_end = self.b.get_insert_block().unwrap();
             self.b.build_unconditional_branch(done_bb).s()?;
@@ -2782,18 +2823,43 @@ impl<'ctx> Cg<'ctx, '_> {
             phi.add_incoming(&[(&c, table_end), (&r, loop_end)]);
             return Ok(V::I(phi.as_basic_value().into_int_value()));
         }
-        self.fused_reduce_loop(prim, root, plan, float)
+        self.fused_reduce_loop(Red::Prim(prim), root, plan, float)
     }
 
-    fn fused_reduce_loop(&mut self, prim: Prim, root: Node, plan: Plan<'ctx>, float: bool) -> R<V<'ctx>> {
+    /// `xs ▷ gather(f)` over a fusible expression of integers, `f` an
+    /// operator (`(a, b) => a | b`, `gather(^)`, `+ × ⌈ ⌊ & | ^`): one loop
+    /// combining the elements as they are computed, no list made (an
+    /// automaton's step, `⍳ ≢ n.kind ¨ (s => …) ▷ gather((a, b) => a | b)`,
+    /// made and freed a list for every character). The operators are
+    /// associative on integers, so the result is the same in any grouping;
+    /// an empty list stops the program, as the runtime's `gather` does.
+    pub(crate) fn fused_gather(&mut self, op: BinOp, arg: &Expr) -> R<V<'ctx>> {
+        self.fused_at.set(Some(arg.span));
+        self.note(arg.span, "fused", "the operations and the reduction are one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
+        let mut plan = Plan::default();
+        let root = self.build(arg, &mut plan)?;
+        let n = self.plan_len(&plan)?;
+        let z = self.b.build_int_compare(IntPredicate::EQ, n, self.ctx.i64_type().const_zero(), "").s()?;
+        self.panic_if(z, "gather of an empty array: there is no first value to start from")?;
+        let red = match op {
+            BinOp::Add => Red::Prim(Prim::Sum),
+            BinOp::Mul => Red::Prim(Prim::Product),
+            BinOp::Max => Red::Prim(Prim::Maximum),
+            BinOp::Min => Red::Prim(Prim::Minimum),
+            op => Red::Bits(op),
+        };
+        self.fused_reduce_loop(red, root, plan, false)
+    }
+
+    fn fused_reduce_loop(&mut self, red: Red, root: Node, plan: Plan<'ctx>, float: bool) -> R<V<'ctx>> {
         let n = self.plan_len(&plan)?;
         let i64t = self.ctx.i64_type();
         let acc_ty: BasicTypeEnum = if float { self.ctx.f64_type().into() } else { i64t.into() };
-        if matches!(prim, Prim::Maximum | Prim::Minimum) {
+        if matches!(red, Red::Prim(Prim::Maximum | Prim::Minimum)) {
             let z = self.b.build_int_compare(IntPredicate::EQ, n, i64t.const_zero(), "").s()?;
             self.panic_if(z, "maximum/minimum of an empty array")?;
         }
-        let mode = Mode::Reduce(prim, float);
+        let mode = Mode::Reduce(red, float);
         // elements that may each be much work: computed timed (and shared
         // out) into a buffer, then combined here in order
         if heavy(&root) {
@@ -2826,7 +2892,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let bytes = cg.b.build_int_mul(nc, i64t.const_int(8, false), "").s()?;
             let bytes = cg.b.build_int_add(bytes, i64t.const_int(8, false), "").s()?;
             let (partials, heap) = cg.partials_buf(nc, bytes)?;
-            let k = cg.emit_kernel(&root, &plan, Mode::Reduce(prim, float))?;
+            let k = cg.emit_kernel(&root, &plan, mode)?;
             let ctx = cg.pack_ctx(&plan, &[partials.into(), grain.into()])?;
             cg.par_for(n, k, ctx)?;
             // combine the partials in order
@@ -2834,7 +2900,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let pre = cg.b.get_insert_block().unwrap();
             let body = cg.ctx.append_basic_block(f, "comb");
             let done = cg.ctx.append_basic_block(f, "comb_done");
-            let ident = cg.identity(Mode::Reduce(prim, float), float);
+            let ident = cg.identity(mode, float);
             let none = cg.b.build_int_compare(IntPredicate::EQ, nc, i64t.const_zero(), "").s()?;
             cg.b.build_conditional_branch(none, done, body).s()?;
             cg.b.position_at_end(body);
@@ -2844,7 +2910,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let p = unsafe { cg.b.build_in_bounds_gep(acc_ty, partials, &[kk], "").s()? };
             let part = cg.b.build_load(acc_ty, p, "").s()?;
             let pv = if float { V::F(part.into_float_value()) } else { V::I(part.into_int_value()) };
-            let next = cg.combine(prim, float, aphi.as_basic_value(), pv)?;
+            let next = cg.combine(red, float, aphi.as_basic_value(), pv)?;
             let k1 = cg.b.build_int_add(kk, i64t.const_int(1, false), "").s()?;
             let more = cg.b.build_int_compare(IntPredicate::SLT, k1, nc, "").s()?;
             let latch = cg.b.get_insert_block().unwrap();
@@ -2892,7 +2958,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let f = self.cur_fn.unwrap();
         // one chunk (one core, or a short list): it starts from nothing, so
         // the first pass (each chunk's total) is skipped
-        let ident = self.identity(Mode::Reduce(prim, float), float);
+        let ident = self.identity(Mode::Reduce(Red::Prim(prim), float), float);
         let one = self.b.build_int_compare(IntPredicate::SLE, nc, i64t.const_int(1, false), "").s()?;
         let th = self.threads()?;
         let one_thread = self.b.build_int_compare(IntPredicate::SLE, th, i64t.const_int(1, false), "").s()?;
@@ -2906,7 +2972,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.build_unconditional_branch(scan).s()?;
         self.b.position_at_end(multi);
         // 1: each chunk's own total
-        let k1 = self.emit_kernel(&root, &plan, Mode::Reduce(prim, float))?;
+        let k1 = self.emit_kernel(&root, &plan, Mode::Reduce(Red::Prim(prim), float))?;
         let ctx1 = self.pack_ctx(&plan, &[parts.into(), grain.into()])?;
         self.par_for_grain(n, grain, k1, ctx1)?;
         // 2: totals → starting offsets (in place, in chunk order)
@@ -2923,7 +2989,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let total = self.b.build_load(acc_ty, p, "").s()?;
         self.b.build_store(p, rphi.as_basic_value()).s()?;
         let tv = if float { V::F(total.into_float_value()) } else { V::I(total.into_int_value()) };
-        let next = self.combine(prim, float, rphi.as_basic_value(), tv)?;
+        let next = self.combine(Red::Prim(prim), float, rphi.as_basic_value(), tv)?;
         let k1n = self.b.build_int_add(kk, i64t.const_int(1, false), "").s()?;
         let more = self.b.build_int_compare(IntPredicate::SLT, k1n, nc, "").s()?;
         let latch = self.b.get_insert_block().unwrap();
