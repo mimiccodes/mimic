@@ -1,0 +1,88 @@
+module main
+use vec::apply_f as mapf
+
+// A function of another module given a function it only calls or maps
+// with is copied for that function, as one of the same module is: a
+// lambda (with or without captured values), a variable bound once to
+// one, a function of either module, and the standard library's own
+// (`sort_by`, `group_by`, `min_by`).
+
+fn sq(x: i64) -> i64 { x * x }
+
+// called from module `vec` with a lambda of its own
+fn twice(xs: [i64], f: fn(i64) -> i64) -> [i64] { xs ¨ f ¨ f }
+
+fn main() {
+    let xs = ⍳ 8
+    let k = 5
+    print(vec::apply(xs, x => x * 3 + 1))
+    print(vec::apply(xs, x => x % k))
+    let g = x => x * k - 1
+    print(vec::apply(xs, g))
+    // a private function of this module, and one of `vec`
+    print(vec::apply(xs, sq))
+    print(vec::apply(xs, vec::half))
+    print(vec::apply(⍳ 3, sq))
+    // through `use`, floats, two captures
+    let (a, b) = (0.5, 2.0)
+    print(mapf([1.5 2.5 4.0], x => x * a + b))
+    // mapped and called; handed on to itself
+    print(vec::both(xs, x => x + k))
+    print(vec::deep(xs, x => x * k, 3))
+    // a generic function, and a parameter typed with a record of `vec`
+    print(vec::map_all(["a" "bc" "def"], s => s + "!"))
+    let ps = [vec::Point { x: 1.0, y: 2.0 } vec::Point { x: 3.0, y: 0.5 }]
+    print(vec::total(ps, p => p.x * p.y))
+    // the other way: `vec` calls a function of this module
+    print(vec::from_inside(xs))
+    // a nested module
+    print(vec::inner::sum_by(xs, x => x * x * k))
+    // a function used as a value too: still a value there
+    let h = if k > 2 { sq } else { (x => x) }
+    print(vec::apply(xs, h))
+    let kept = vec::hold(sq)
+    print(kept(7))
+    // recursion through a lambda given to another module
+    print(fib_all(10))
+    // the standard library's
+    let ws = ["pear" "fig" "banana" "kiwi" "apple"]
+    print(sort_by(ws, w => ≢ w))
+    print(sort_by(ws, w => ≢ w, descending: true))
+    print(sort_by(xs, x => (x * k) % 7))
+    print(group_by(xs, x => x % 3))
+    print(min_by(ws, w => ≢ w))
+    print(max_by(xs, x => (x * k) % 7))
+    print(⍳ 100000 ¨ (i => i % 97) ▷ (ys => vec::apply(ys, g)) ▷ +/)
+}
+
+fn fib(n: i64) -> i64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+
+fn fib_all(n: i64) -> [i64] { vec::apply(⍳ n, i => fib(i)) }
+
+module vec {
+    pub type Point = { x: f64, y: f64 }
+
+    pub fn apply(xs: [i64], f: fn(i64) -> i64) -> [i64] { xs ¨ f }
+
+    pub fn apply_f(xs: [f64], f: fn(f64) -> f64) -> [f64] { xs ¨ f }
+
+    pub fn both(xs: [i64], f: fn(i64) -> i64) -> i64 { (xs ¨ f ▷ +/) + f(≢ xs) }
+
+    pub fn deep(xs: [i64], f: fn(i64) -> i64, n: i64) -> [i64] {
+        if n == 0 { xs ¨ f } else { deep(xs ¨ (x => x + 1), f, n - 1) }
+    }
+
+    pub fn map_all[T](xs: [T], f: fn(T) -> T) -> [T] { xs ¨ f }
+
+    pub fn total(ps: [Point], f: fn(Point) -> f64) -> f64 { ps ¨ f ▷ +/ }
+
+    pub fn half(x: i64) -> i64 { x div 2 }
+
+    pub fn from_inside(xs: [i64]) -> [i64] { super::twice(xs, x => half(x) + 1) }
+
+    pub fn hold(f: fn(i64) -> i64) -> fn(i64) -> i64 { f }
+
+    pub module inner {
+        pub fn sum_by(xs: [i64], f: fn(i64) -> i64) -> i64 { xs ¨ f ▷ +/ }
+    }
+}

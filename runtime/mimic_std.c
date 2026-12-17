@@ -236,6 +236,23 @@ mim_val *mim_text_join_char(mim_val *acc, int64_t c, mim_val *sep, int32_t first
     return acc;
 }
 
+/* mim_text_join_add of the decimal digits of x (`"{k}"` in a join's
+ * body), no text made for them */
+mim_val *mim_text_join_i64(mim_val *acc, int64_t x, mim_val *sep, int32_t first) {
+    char buf[24];
+    int64_t m = (int64_t)fmt_i64(buf, x);
+    int64_t n = acc->len, k = first ? 0 : sep->len, total = n + k + m;
+    if (payload_bytes(MIM_CHAR, total) <= text_room(acc)) {
+        acc->len = total;
+        acc->data[total] = 0;
+    } else {
+        acc = grow_owned(acc, total);
+    }
+    copy_short((char *)acc->data + n, (const char *)sep->data, k);
+    copy_short((char *)acc->data + n + k, buf, m);
+    return acc;
+}
+
 /* mim_text_join_add of piece, then of the texts tab holds for the ASCII
  * characters of src from byte i + 1 on, as long as it holds them: a run of
  * characters appended in one call (`caesar`: 10 million, one call each
@@ -2943,6 +2960,17 @@ mim_val *mim_std_words(mim_val *s) {
 mim_val *mim_text_of_bytes(const char *a, int64_t n) {
     if (n == 1 && (unsigned char)a[0] < 0x80) return ascii1((unsigned char)a[0]);
     return mim_str(a, n);
+}
+
+/* the letters of n bytes of the ASCII text s from byte `from` on, a list
+ * of their shared texts: `cs ↑ k`, `cs ↓ k` of a chars variable that is
+ * its text (codegen chars.rs), the list of the letters kept only */
+mim_val *mim_std_chars(mim_val *s);
+mim_val *mim_chars_range(mim_val *s, int64_t from, int64_t n) {
+    mim_val *t = mim_str((const char *)s->data + from, n);
+    mim_val *r = mim_std_chars(t);
+    mim_release(t);
+    return r;
 }
 
 /* slice(text, from, to): the bytes from..to (to excluded), as `find` and `≢`

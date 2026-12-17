@@ -22,6 +22,24 @@ pub(crate) fn num_el(t: Ty) -> Option<El> {
     }
 }
 
+/// The operator a function of two integers is (`(a, b) => a | b`, either
+/// way round, or the parser's lambda for `gather(|)`): one of `+ × ⌈ ⌊ &
+/// | ^`, each associative and commutative on integers.
+pub(crate) fn int_operator(f: &Expr) -> Option<BinOp> {
+    let ExprKind::Lambda { params, body } = &f.kind else { return None };
+    let [a, b] = params.as_slice() else { return None };
+    if a == b {
+        return None;
+    }
+    let ExprKind::Binary { op: op @ (BinOp::Add | BinOp::Mul | BinOp::Max | BinOp::Min | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor), lhs, rhs } = &body.kind else { return None };
+    let name = |x: &Expr| match &x.kind {
+        ExprKind::Path(p) if p.len() == 1 => Some(p[0].clone()),
+        _ => None,
+    };
+    let (l, r) = (name(lhs)?, name(rhs)?);
+    ((l == *a && r == *b) || (l == *b && r == *a)).then_some(*op)
+}
+
 /// A list whose elements an index reads directly: the numeric ones, and
 /// bytes (each reads as an i64).
 pub(crate) fn index_el(t: Ty) -> Option<El> {
@@ -79,7 +97,9 @@ pub(crate) enum Node {
     /// worked out for all 256 bytes ahead (`count` over bytes)
     /// `bytes`: its result proven 0 … 255 (range.rs), so a kernel writing
     /// bytes stores it without a check
-    Apply { f: String, arg: Box<Node>, caps: Vec<usize>, pt: Ty, rt: Ty, depth: bool, heavy: bool, msl: Option<std::rc::Rc<super::gpufn::MslFn>>, simd: Option<(String, Vec<usize>)>, split: Option<(String, usize)>, narrow: Option<String>, total: bool, bytes: bool },
+    /// `range`: its result's range, when range.rs knows it (a reduction
+    /// over it adds in 32 bits where that range allows, `node_range`)
+    Apply { f: String, arg: Box<Node>, caps: Vec<usize>, pt: Ty, rt: Ty, depth: bool, heavy: bool, msl: Option<std::rc::Rc<super::gpufn::MslFn>>, simd: Option<(String, Vec<usize>)>, split: Option<(String, usize)>, narrow: Option<String>, total: bool, bytes: bool, range: Option<crate::range::Range> },
     /// `⌽ xs`: element `last - index` of the inner computation (slot: last)
     Rev(usize, Box<Node>),
     /// `xs ↑ n`, `xs ↓ n`: element `index + offset` (slot: offset)
@@ -99,6 +119,30 @@ fn split_of(n: &Node) -> Option<usize> {
     match n {
         Node::Apply { arg, split: Some((_, w)), .. } if matches!(**arg, Node::Index) => Some(*w),
         Node::Narrow(_, a) => split_of(a),
+        _ => None,
+    }
+}
+
+/// The fewest elements a block of a sum in 32 bits holds (`narrow_acc`).
+const MIN_BLOCK: u64 = 1024;
+
+/// The range of every element a kernel's computation gives, when known:
+/// bytes, truth values, numbers written in the program, a map's function
+/// whose range range.rs knows, and operators on these (`img × 2`, `out[i]
+/// × (i % 251 + 1)`).
+fn node_range(n: &Node) -> Option<crate::range::Range> {
+    match n {
+        Node::Leaf(_, El::U8) => Some((0, 255)),
+        Node::Leaf(_, El::Bool) => Some((0, 1)),
+        Node::ConstI(c) => Some((*c, *c)),
+        Node::Bin(op, a, b) => crate::range::binary(*op, node_range(a), node_range(b)),
+        Node::Un(UnOp::Neg, a) => {
+            let (lo, hi) = node_range(a)?;
+            Some((hi.checked_neg()?, lo.checked_neg()?))
+        }
+        Node::Apply { rt: Ty::Bool, .. } => Some((0, 1)),
+        Node::Apply { range, .. } => *range,
+        Node::Rev(_, a) | Node::Shift(_, a) => node_range(a),
         _ => None,
     }
 }
@@ -167,16 +211,25 @@ pub(crate) struct Plan<'ctx> {
     live: Vec<(usize, Ty)>,
 }
 
+/// What a reduction combines its elements with: a primitive's operation
+/// (`+/ ×/ ⌈/ ⌊/`), or a bitwise operator's over integers (`xs ▷
+/// gather(|)`, `gather((a, b) => a ^ b)`).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Red {
+    Prim(Prim),
+    Bits(BinOp),
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Map(El),
-    Reduce(Prim, bool), // primitive, float accumulator
+    Reduce(Red, bool), // operation, float accumulator
     /// running results: each chunk starts from its offset (slot after the grain)
     Scan(Prim, El),
 }
 
 impl<'ctx> Cg<'ctx, '_> {
-    fn lazy_expr(&self, name: &str) -> Option<&Expr> {
+    pub(crate) fn lazy_expr(&self, name: &str) -> Option<&Expr> {
         // SAFETY: lazy expressions point into the Program's AST, which outlives codegen
         self.lazies.iter().rev().find(|(n, _)| n == name).map(|(_, e)| unsafe { &**e })
     }
@@ -391,6 +444,23 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn build(&mut self, e: &Expr, plan: &mut Plan<'ctx>) -> R<Node> {
+        // a chars variable that is its text, mapped or taken from: the list
+        // its bytes give, a leaf (chars.rs; no list of its letters made)
+        if matches!(&self.dual, Some((_, crate::chars::Dual::View)))
+            && matches!(&e.kind, ExprKind::Prim { prim: Prim::Each | Prim::Take | Prim::Drop, .. })
+            && let Some(v) = self.chars_view_prim(e, self.ty_of(e))?
+        {
+            return match self.ty_of(e) {
+                Ty::Arr(el @ (El::I64 | El::F64), _) => self.leaf(v, el, plan),
+                _ => {
+                    let (len, data) = self.vec_header(v, El::Str)?;
+                    plan.lens.push(len);
+                    plan.slots.push(data);
+                    plan.temps.push(v);
+                    Ok(Node::LeafObj(plan.slots.len() - 1))
+                }
+            };
+        }
         if let ExprKind::Path(p) = &e.kind
             && let Some(inner) = self.lazy_expr(&p[0])
         {
@@ -600,12 +670,15 @@ impl<'ctx> Cg<'ctx, '_> {
                         };
                         let narrow = narrow_param.and_then(|r| self.narrow_lambda(&args[1], &caps, r, f)).map(|g| g.get_name().to_str().unwrap().to_string());
                         // its result's range: a byte map's check left out
+                        // (over bytes: its parameter a byte)
                         let param = match &args[0].kind {
                             ExprKind::Prim { prim: Prim::Iota, args: ia } => self.range_of(&ia[0]).filter(|r| r.1 >= 1).map(|(_, hi)| (0, hi - 1)),
+                            _ if matches!(*arg, Node::Leaf(_, El::U8)) => Some((0, 255)),
                             _ => None,
                         };
-                        let bytes = rt == Ty::I64 && self.lambda_range(&args[1], &caps, param).is_some_and(|(lo, hi)| lo >= 0 && hi <= 255);
-                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: slots, pt: pts[0], rt, depth: false, heavy, msl, simd, split, narrow, total, bytes })
+                        let range = if rt == Ty::I64 { self.lambda_range(&args[1], &caps, param) } else { None };
+                        let bytes = range.is_some_and(|(lo, hi)| lo >= 0 && hi <= 255);
+                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: slots, pt: pts[0], rt, depth: false, heavy, msl, simd, split, narrow, total, bytes, range })
                     }
                     ExprKind::Path(path) => {
                         let fid = self.resolve_fn(path)?;
@@ -619,7 +692,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         if simd.is_some() {
                             self.note(args[1].span, "simd", format!("SIMD across elements: the function runs on {} elements at once (vector instructions)", crate::simd::lanes()));
                         }
-                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: vec![], pt: spec.params[0], rt: spec.ret, depth: kind == Kind::Native, heavy, msl, simd, split: None, narrow: None, total: false, bytes: false })
+                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: vec![], pt: spec.params[0], rt: spec.ret, depth: kind == Kind::Native, heavy, msl, simd, split: None, narrow: None, total: false, bytes: false, range: None })
                     }
                     _ => Err("internal compiler error: not a fusible ¨".into()),
                 }
@@ -1326,6 +1399,22 @@ impl<'ctx> Cg<'ctx, '_> {
         // the length, when the program says it (⍳ 100000000): a known bound
         // (or, in the copy `index32_pays` asks for, one that fits in 32 bits)
         let known_len = if self.iv32 { Some(u32::MAX as u64) } else { plan.lens.iter().find_map(|l| l.get_zero_extended_constant()) };
+        // a sum, largest or least of numbers whose range fits in 32 bits:
+        // in a 32-bit accumulator, so a vector holds twice the lanes (and
+        // a product of two narrow numbers is a 32-bit multiply, which
+        // vector units have and 64-bit ones mostly do not); a sum in blocks
+        // of as many elements as cannot pass 2³¹ - 1, each block's sum
+        // added into the 64-bit total. Blocks of at least 1024: numbers
+        // larger than 2³¹ / 1024 summed in 64 bits as before (blocks of a few
+        // made `catalan`'s and `bigmul`'s sums of products twice as slow)
+        let narrow_acc = match mode {
+            Mode::Reduce(Red::Prim(p @ (Prim::Sum | Prim::Maximum | Prim::Minimum)), false) if self.opt_level >= 2 => node_range(&root).and_then(|(l, h)| {
+                let m = l.unsigned_abs().max(h.unsigned_abs());
+                let kb = if p == Prim::Sum { i32::MAX as u64 / m.max(1) } else { 1 << 62 };
+                (m <= i32::MAX as u64 && kb >= MIN_BLOCK).then_some(kb)
+            }),
+            _ => None,
+        };
         self.in_new_fn(f, |cg| {
             let ctxp = f.get_nth_param(0).unwrap().into_pointer_value();
             let lo = f.get_nth_param(1).unwrap().into_int_value();
@@ -1379,6 +1468,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 _ => None,
             };
+            if let (Some(kb), Mode::Reduce(Red::Prim(prim), _)) = (narrow_acc, mode) {
+                let accd = cg.narrow_reduce(&root, &slots, prim, (lo, hi), kb, known_len)?;
+                let grain = load(cg, nslots + 1, i64t.into())?.into_int_value();
+                let k = cg.b.build_int_signed_div(lo, grain, "").s()?;
+                let p = unsafe { cg.b.build_in_bounds_gep(i64t, out, &[k], "").s()? };
+                cg.b.build_store(p, accd).s()?;
+                cg.b.build_return(None).s()?;
+                return Ok(());
+            }
             // a width above 0: rows and columns as two loops (below); else
             // the one loop, the function computing them
             let nest = match split_w {
@@ -1423,9 +1521,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     cg.store_elem(out.into(), el, i, v)?;
                     acc
                 }
-                Mode::Reduce(prim, _) => cg.combine(prim, float, acc, v)?,
+                Mode::Reduce(red, _) => cg.combine(red, float, acc, v)?,
                 Mode::Scan(prim, el) => {
-                    let next = cg.combine(prim, float, acc, v)?;
+                    let next = cg.combine(Red::Prim(prim), float, acc, v)?;
                     let (t, p): (BasicTypeEnum, _) = if el == El::F64 {
                         (cg.ctx.f64_type().into(), unsafe { cg.b.build_in_bounds_gep(cg.ctx.f64_type(), out, &[i], "").s()? })
                     } else {
@@ -1539,12 +1637,95 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(())
     }
 
+    /// A reduction kernel's loop over `lo … hi - 1` with a 32-bit
+    /// accumulator (`narrow_acc`): blocks of at most `kb` elements, each
+    /// summed (or its largest or least found) in 32 bits, then combined into
+    /// the 64-bit result (the identity for an empty chunk).
+    fn narrow_reduce(&mut self, root: &Node, slots: &[BasicValueEnum<'ctx>], prim: Prim, (lo, hi): (IntValue<'ctx>, IntValue<'ctx>), kb: u64, known_len: Option<u64>) -> R<IntValue<'ctx>> {
+        let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let f = self.cur_fn.unwrap();
+        let entry = self.b.get_insert_block().unwrap();
+        let (outer, body, bdone, done) = (self.ctx.append_basic_block(f, "nb_outer"), self.ctx.append_basic_block(f, "nb_body"), self.ctx.append_basic_block(f, "nb_block_done"), self.ctx.append_basic_block(f, "nb_done"));
+        let ident = self.identity(Mode::Reduce(Red::Prim(prim), false), false);
+        let ident32 = match prim {
+            Prim::Maximum => i32t.const_int(i32::MIN as u64, true),
+            Prim::Minimum => i32t.const_int(i32::MAX as u64, true),
+            _ => i32t.const_zero(),
+        };
+        let empty = self.b.build_int_compare(IntPredicate::SGE, lo, hi, "").s()?;
+        self.b.build_conditional_branch(empty, done, outer).s()?;
+        // a block: b … min(b + kb, hi) - 1
+        self.b.position_at_end(outer);
+        let bphi = self.b.build_phi(i64t, "nb_b").s()?;
+        let tphi = self.b.build_phi(i64t, "nb_total").s()?;
+        let b0 = bphi.as_basic_value().into_int_value();
+        // (a block starts at 0 or later, as the chunk does: LLVM then drops
+        // the sign fix-ups of floored `%` and `div` of the index)
+        let nonneg = self.b.build_int_compare(IntPredicate::SGE, b0, i64t.const_zero(), "").s()?;
+        let assume = Intrinsic::find("llvm.assume").and_then(|i| i.get_declaration(&self.module, &[])).ok_or("internal compiler error: llvm.assume")?;
+        self.b.build_call(assume, &[nonneg.into()], "").s()?;
+        let room = self.b.build_int_sub(hi, b0, "").s()?;
+        let short = self.b.build_int_compare(IntPredicate::ULE, room, i64t.const_int(kb, false), "").s()?;
+        let kbv = self.b.build_int_nsw_add(b0, i64t.const_int(kb, false), "").s()?;
+        let bend = self.b.build_select(short, hi, kbv, "nb_end").s()?.into_int_value();
+        self.b.build_unconditional_branch(body).s()?;
+        self.b.position_at_end(body);
+        let iphi = self.b.build_phi(i64t, "i").s()?;
+        let aphi = self.b.build_phi(i32t, "acc32").s()?;
+        let i = iphi.as_basic_value().into_int_value();
+        let iv = match known_len {
+            Some(n) if n <= u32::MAX as u64 => {
+                let t = self.b.build_int_truncate(i, i32t, "").s()?;
+                self.b.build_int_z_extend(t, i64t, "i32").s()?
+            }
+            _ => i,
+        };
+        let v = self.eval_node(root, iv, slots)?;
+        let x = self.to_i64(v)?;
+        let x = self.b.build_int_truncate(x, i32t, "").s()?;
+        let a = aphi.as_basic_value().into_int_value();
+        let next = match prim {
+            // (no block's sum passes 2³¹ - 1: kb was chosen so)
+            Prim::Sum => self.b.build_int_nsw_add(a, x, "").s()?,
+            Prim::Maximum => {
+                let c = self.b.build_int_compare(IntPredicate::SGT, x, a, "").s()?;
+                self.b.build_select(c, x, a, "").s()?.into_int_value()
+            }
+            _ => {
+                let c = self.b.build_int_compare(IntPredicate::SLT, x, a, "").s()?;
+                self.b.build_select(c, x, a, "").s()?.into_int_value()
+            }
+        };
+        let i1 = self.b.build_int_nsw_add(i, i64t.const_int(1, false), "").s()?;
+        if let Some(a) = i1.as_instruction() {
+            a.set_no_unsigned_wrap_flag(true).s()?;
+        }
+        let more = self.b.build_int_compare(IntPredicate::SLT, i1, bend, "").s()?;
+        let latch = self.b.get_insert_block().unwrap();
+        self.b.build_conditional_branch(more, body, bdone).s()?;
+        iphi.add_incoming(&[(&b0, outer), (&i1, latch)]);
+        aphi.add_incoming(&[(&ident32, outer), (&next, latch)]);
+        self.b.position_at_end(bdone);
+        let wide = self.b.build_int_s_extend(next, i64t, "").s()?;
+        let t1 = self.combine(Red::Prim(prim), false, tphi.as_basic_value(), V::I(wide))?;
+        let more_b = self.b.build_int_compare(IntPredicate::SLT, bend, hi, "").s()?;
+        self.b.build_conditional_branch(more_b, outer, done).s()?;
+        bphi.add_incoming(&[(&lo, entry), (&bend, bdone)]);
+        tphi.add_incoming(&[(&ident, entry), (&t1, bdone)]);
+        self.b.position_at_end(done);
+        let res = self.b.build_phi(i64t, "nb_red").s()?;
+        res.add_incoming(&[(&ident, entry), (&t1, bdone)]);
+        Ok(res.as_basic_value().into_int_value())
+    }
+
     fn identity(&self, mode: Mode, float: bool) -> BasicValueEnum<'ctx> {
         let i64t = self.ctx.i64_type();
         let f64t = self.ctx.f64_type();
         match mode {
             Mode::Map(_) => i64t.const_zero().into(),
-            Mode::Scan(p, _) | Mode::Reduce(p, _) => match (p, float) {
+            Mode::Reduce(Red::Bits(BinOp::BitAnd), _) => i64t.const_all_ones().into(),
+            Mode::Reduce(Red::Bits(_), _) => i64t.const_zero().into(),
+            Mode::Scan(p, _) | Mode::Reduce(Red::Prim(p), _) => match (p, float) {
                 (Prim::Product, true) => f64t.const_float(1.0).into(),
                 (Prim::Product, false) => i64t.const_int(1, false).into(),
                 (Prim::Maximum, true) => f64t.const_float(f64::NEG_INFINITY).into(),
@@ -1558,8 +1739,20 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// acc ⊕ v, with the same semantics as the runtime's reductions.
-    fn combine(&self, prim: Prim, float: bool, acc: BasicValueEnum<'ctx>, v: V<'ctx>) -> R<BasicValueEnum<'ctx>> {
+    fn combine(&self, red: Red, float: bool, acc: BasicValueEnum<'ctx>, v: V<'ctx>) -> R<BasicValueEnum<'ctx>> {
         let b = &self.b;
+        let prim = match red {
+            Red::Prim(p) => p,
+            Red::Bits(op) => {
+                let (a, x) = (acc.into_int_value(), self.to_i64(v)?);
+                return Ok(match op {
+                    BinOp::BitAnd => b.build_and(a, x, "").s()?,
+                    BinOp::BitOr => b.build_or(a, x, "").s()?,
+                    _ => b.build_xor(a, x, "").s()?,
+                }
+                .into());
+            }
+        };
         if float {
             let a = acc.into_float_value();
             let x = self.to_f64(v)?;
@@ -1916,6 +2109,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.b.build_store(slot, self.basic(x)).s()?;
                     if let Some(r) = self.ir_elems.get(&v.0).copied() {
                         self.elem_slots.insert(slot, r);
+                    }
+                    if let Some(xs) = self.ir_consts.get(&v.0).cloned() {
+                        self.const_slots.insert(slot, xs);
                     }
                     // a number keeps its range (range.rs), as an embedding's
                     let range = if ct == Ty::I64 { self.ir_ranges0.get(&v.0).copied() } else { None };
@@ -2433,7 +2629,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.store_elem(out, el, i, v)?;
                 acc
             }
-            Mode::Reduce(prim, _) => self.combine(prim, float, acc, v)?,
+            Mode::Reduce(red, _) => self.combine(red, float, acc, v)?,
             Mode::Scan(..) => return Err("internal compiler error: inline scan".into()),
         };
         let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
@@ -2506,7 +2702,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // 1. how many are kept
         let count_root = Node::Sel(Box::new(m.clone()), Box::new(Node::ConstI(1)), Box::new(Node::ConstI(0)));
         let unit = i64t.const_zero().into();
-        let count = self.inline_loop(&count_root, &plan, lx, Mode::Reduce(Prim::Sum, false), unit)?.ok_or("internal compiler error: keep count")?;
+        let count = self.inline_loop(&count_root, &plan, lx, Mode::Reduce(Red::Prim(Prim::Sum), false), unit)?.ok_or("internal compiler error: keep count")?;
         let V::I(count) = count else { return Err("internal compiler error: keep count".into()) };
         // 2. those, in order
         let out = self.alloc_vec(dtype_of(el), count)?;
@@ -2773,7 +2969,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let table_end = self.b.get_insert_block().unwrap();
             self.b.build_unconditional_branch(done_bb).s()?;
             self.b.position_at_end(loop_bb);
-            let r = self.fused_reduce_loop(prim, root, plan, float)?;
+            let r = self.fused_reduce_loop(Red::Prim(prim), root, plan, float)?;
             let r = self.to_i64(r)?;
             let loop_end = self.b.get_insert_block().unwrap();
             self.b.build_unconditional_branch(done_bb).s()?;
@@ -2782,18 +2978,43 @@ impl<'ctx> Cg<'ctx, '_> {
             phi.add_incoming(&[(&c, table_end), (&r, loop_end)]);
             return Ok(V::I(phi.as_basic_value().into_int_value()));
         }
-        self.fused_reduce_loop(prim, root, plan, float)
+        self.fused_reduce_loop(Red::Prim(prim), root, plan, float)
     }
 
-    fn fused_reduce_loop(&mut self, prim: Prim, root: Node, plan: Plan<'ctx>, float: bool) -> R<V<'ctx>> {
+    /// `xs ▷ gather(f)` over a fusible expression of integers, `f` an
+    /// operator (`(a, b) => a | b`, `gather(^)`, `+ × ⌈ ⌊ & | ^`): one loop
+    /// combining the elements as they are computed, no list made (an
+    /// automaton's step, `⍳ ≢ n.kind ¨ (s => …) ▷ gather((a, b) => a | b)`,
+    /// made and freed a list for every character). The operators are
+    /// associative on integers, so the result is the same in any grouping;
+    /// an empty list stops the program, as the runtime's `gather` does.
+    pub(crate) fn fused_gather(&mut self, op: BinOp, arg: &Expr) -> R<V<'ctx>> {
+        self.fused_at.set(Some(arg.span));
+        self.note(arg.span, "fused", "the operations and the reduction are one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
+        let mut plan = Plan::default();
+        let root = self.build(arg, &mut plan)?;
+        let n = self.plan_len(&plan)?;
+        let z = self.b.build_int_compare(IntPredicate::EQ, n, self.ctx.i64_type().const_zero(), "").s()?;
+        self.panic_if(z, "gather of an empty array: there is no first value to start from")?;
+        let red = match op {
+            BinOp::Add => Red::Prim(Prim::Sum),
+            BinOp::Mul => Red::Prim(Prim::Product),
+            BinOp::Max => Red::Prim(Prim::Maximum),
+            BinOp::Min => Red::Prim(Prim::Minimum),
+            op => Red::Bits(op),
+        };
+        self.fused_reduce_loop(red, root, plan, false)
+    }
+
+    fn fused_reduce_loop(&mut self, red: Red, root: Node, plan: Plan<'ctx>, float: bool) -> R<V<'ctx>> {
         let n = self.plan_len(&plan)?;
         let i64t = self.ctx.i64_type();
         let acc_ty: BasicTypeEnum = if float { self.ctx.f64_type().into() } else { i64t.into() };
-        if matches!(prim, Prim::Maximum | Prim::Minimum) {
+        if matches!(red, Red::Prim(Prim::Maximum | Prim::Minimum)) {
             let z = self.b.build_int_compare(IntPredicate::EQ, n, i64t.const_zero(), "").s()?;
             self.panic_if(z, "maximum/minimum of an empty array")?;
         }
-        let mode = Mode::Reduce(prim, float);
+        let mode = Mode::Reduce(red, float);
         // elements that may each be much work: computed timed (and shared
         // out) into a buffer, then combined here in order
         if heavy(&root) {
@@ -2826,7 +3047,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let bytes = cg.b.build_int_mul(nc, i64t.const_int(8, false), "").s()?;
             let bytes = cg.b.build_int_add(bytes, i64t.const_int(8, false), "").s()?;
             let (partials, heap) = cg.partials_buf(nc, bytes)?;
-            let k = cg.emit_kernel(&root, &plan, Mode::Reduce(prim, float))?;
+            let k = cg.emit_kernel(&root, &plan, mode)?;
             let ctx = cg.pack_ctx(&plan, &[partials.into(), grain.into()])?;
             cg.par_for(n, k, ctx)?;
             // combine the partials in order
@@ -2834,7 +3055,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let pre = cg.b.get_insert_block().unwrap();
             let body = cg.ctx.append_basic_block(f, "comb");
             let done = cg.ctx.append_basic_block(f, "comb_done");
-            let ident = cg.identity(Mode::Reduce(prim, float), float);
+            let ident = cg.identity(mode, float);
             let none = cg.b.build_int_compare(IntPredicate::EQ, nc, i64t.const_zero(), "").s()?;
             cg.b.build_conditional_branch(none, done, body).s()?;
             cg.b.position_at_end(body);
@@ -2844,7 +3065,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let p = unsafe { cg.b.build_in_bounds_gep(acc_ty, partials, &[kk], "").s()? };
             let part = cg.b.build_load(acc_ty, p, "").s()?;
             let pv = if float { V::F(part.into_float_value()) } else { V::I(part.into_int_value()) };
-            let next = cg.combine(prim, float, aphi.as_basic_value(), pv)?;
+            let next = cg.combine(red, float, aphi.as_basic_value(), pv)?;
             let k1 = cg.b.build_int_add(kk, i64t.const_int(1, false), "").s()?;
             let more = cg.b.build_int_compare(IntPredicate::SLT, k1, nc, "").s()?;
             let latch = cg.b.get_insert_block().unwrap();
@@ -2892,7 +3113,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let f = self.cur_fn.unwrap();
         // one chunk (one core, or a short list): it starts from nothing, so
         // the first pass (each chunk's total) is skipped
-        let ident = self.identity(Mode::Reduce(prim, float), float);
+        let ident = self.identity(Mode::Reduce(Red::Prim(prim), float), float);
         let one = self.b.build_int_compare(IntPredicate::SLE, nc, i64t.const_int(1, false), "").s()?;
         let th = self.threads()?;
         let one_thread = self.b.build_int_compare(IntPredicate::SLE, th, i64t.const_int(1, false), "").s()?;
@@ -2906,7 +3127,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.build_unconditional_branch(scan).s()?;
         self.b.position_at_end(multi);
         // 1: each chunk's own total
-        let k1 = self.emit_kernel(&root, &plan, Mode::Reduce(prim, float))?;
+        let k1 = self.emit_kernel(&root, &plan, Mode::Reduce(Red::Prim(prim), float))?;
         let ctx1 = self.pack_ctx(&plan, &[parts.into(), grain.into()])?;
         self.par_for_grain(n, grain, k1, ctx1)?;
         // 2: totals → starting offsets (in place, in chunk order)
@@ -2923,7 +3144,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let total = self.b.build_load(acc_ty, p, "").s()?;
         self.b.build_store(p, rphi.as_basic_value()).s()?;
         let tv = if float { V::F(total.into_float_value()) } else { V::I(total.into_int_value()) };
-        let next = self.combine(prim, float, rphi.as_basic_value(), tv)?;
+        let next = self.combine(Red::Prim(prim), float, rphi.as_basic_value(), tv)?;
         let k1n = self.b.build_int_add(kk, i64t.const_int(1, false), "").s()?;
         let more = self.b.build_int_compare(IntPredicate::SLT, k1n, nc, "").s()?;
         let latch = self.b.get_insert_block().unwrap();

@@ -1,0 +1,19 @@
+// expect-panic: integer division by zero
+module main
+
+// a weighted mean of no weights divides by 0: the program stops there
+fn at(img: [u8], x: i64, y: i64) -> i64 {
+    img[clamp(y, 0, 59) * 80 + clamp(x, 0, 79)]
+}
+
+fn main() {
+    let img = bytes::from(⍳ 4800 ¨ (_ => 255))
+    let out = bytes::from(⍳ 4800 ¨ (i => {
+        let (x, y) = (i % 80, i div 80)
+        let k = i % 1
+        let q = ⍳ k ¨ (j => at(img, x + j, y))
+        let wt = ⍳ k ¨ (j => 1)
+        (wt * q ▷ +/) div (wt ▷ +/)
+    }))
+    print(out ▷ +/)
+}
