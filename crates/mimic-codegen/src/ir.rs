@@ -154,6 +154,10 @@ impl mimic_ir::Hints for Cg<'_, '_> {
         self.lends_at(spec, site, i)
     }
 
+    fn ret_block(&mut self, _at: mimic_check::FnId, spec: &std::rc::Rc<crate::types::Spec>, site: usize) -> Option<u64> {
+        self.ret_block_at(spec, site)
+    }
+
     fn stack_budget(&mut self) -> u64 {
         // (asked while lowering, before the function is being compiled)
         self.stack_budget_bytes()
@@ -383,12 +387,55 @@ impl<'ctx> Cg<'ctx, '_> {
         }
     }
 
+    /// The name a tree's syntax reads a chars value under (chars.rs
+    /// ir_dual_vals) and that value: None when it reads none.
+    fn ir_dual_of(&self, t: &mimic_ir::Tree, vals: &[Option<V<'ctx>>]) -> R<Option<(String, PointerValue<'ctx>)>> {
+        let mut asts = Vec::new();
+        crate::chars::tree_asts(t, &mut asts);
+        for (_, uses, _) in asts {
+            if let Some((n, v, _)) = uses.iter().find(|(_, v, _)| self.ir_dual.contains(&v.0)) {
+                let Some(Some(V::P(p, _))) = vals.get(v.0 as usize) else { return Err("internal compiler error: chars value".into()) };
+                return Ok(Some((n.clone(), *p)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `make` run twice, for chars value `at` read as `name` being its text
+    /// (all ASCII) and being its list: the value of the one run.
+    fn ir_twice(&mut self, name: &str, at: PointerValue<'ctx>, ty: Ty, make: &mut dyn FnMut(&mut Self) -> R<V<'ctx>>) -> R<V<'ctx>> {
+        let text = self.is_text_ptr(at)?;
+        let f = self.cur_fn.ok_or("internal compiler error: no function")?;
+        let (vb, lb, merge) = (self.ctx.append_basic_block(f, "chars_text"), self.ctx.append_basic_block(f, "chars_list"), self.ctx.append_basic_block(f, "chars_done"));
+        self.b.build_conditional_branch(text, vb, lb).s()?;
+        let saved = self.dual.clone();
+        let mut incoming = Vec::new();
+        for (bb, mode) in [(vb, crate::chars::Dual::View), (lb, crate::chars::Dual::List)] {
+            self.b.position_at_end(bb);
+            self.dual = Some((name.to_string(), mode));
+            let v = make(self);
+            self.dual = saved.clone();
+            let v = self.as_ty(v?, ty, "value")?;
+            let v = self.own(v)?;
+            incoming.push((self.basic(v), self.b.get_insert_block().unwrap()));
+            self.b.build_unconditional_branch(merge).s()?;
+        }
+        self.b.position_at_end(merge);
+        let phi = self.b.build_phi(self.repr(ty), "chars_v").s()?;
+        for (v, bb) in &incoming {
+            phi.add_incoming(&[(v, *bb)]);
+        }
+        Ok(self.val_of(phi.as_basic_value(), ty, true))
+    }
+
     pub(crate) fn ir_body(&mut self, f: &Function) -> R<V<'ctx>> {
         // (IR values are numbered afresh in each function: what is known of
         // them is the function's own)
         let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems), std::mem::take(&mut self.ir_ranges0), std::mem::take(&mut self.ir_chars));
         let saved_consts = std::mem::take(&mut self.ir_consts);
         let saved_rows = std::mem::take(&mut self.ir_rows);
+        let saved_dual = (std::mem::take(&mut self.ir_dual), self.dual.take());
+        self.ir_dual = self.ir_dual_vals(f);
         let saved_regs = (std::mem::take(&mut self.reg_lists), std::mem::take(&mut self.regs_vals), self.regs_param.take());
         let saved_inl = std::mem::replace(&mut self.ir_inlined, f.inlined.clone());
         let saved_loops = std::mem::take(&mut self.ir_loops);
@@ -414,6 +461,7 @@ impl<'ctx> Cg<'ctx, '_> {
         (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0, self.ir_chars) = saved;
         self.ir_rows = saved_rows;
         self.ir_consts = saved_consts;
+        (self.ir_dual, self.dual) = saved_dual;
         r
     }
 
@@ -624,6 +672,31 @@ impl<'ctx> Cg<'ctx, '_> {
                     let b = get(vals, *v)?;
                     V::I(self.obj_tag(b)?)
                 }
+                // `if has(m, k) { … m[k] … }`: k's entry looked up once
+                // (≥ 0, or -1 when missing), and its value read there (as
+                // the old path does)
+                Op::MapFind { map, key, of } => {
+                    let Some(class) = crate::map_key_class(*of) else { return Err("internal compiler error: a lookup in a map of other kinds".into()) };
+                    let kv = get(vals, *key)?;
+                    let k: inkwell::values::BasicMetadataValueEnum = match class {
+                        'i' => self.to_i64(kv)?.into(),
+                        'f' => self.to_f64(kv)?.into(),
+                        _ => {
+                            let b = self.boxed(kv)?;
+                            self.basic(b).into()
+                        }
+                    };
+                    let m = self.basic(get(vals, *map)?);
+                    V::I(self.call_rt(&format!("mim_map_entry_{class}"), &[m.into(), k])?.ok_or("internal compiler error: mim_map_entry gave nothing")?.into_int_value())
+                }
+                Op::MapAt { map, entry, of } => {
+                    let Some((_, vk)) = crate::map_val_word(*of) else { return Err("internal compiler error: an entry of a map of other kinds".into()) };
+                    let m = self.basic(get(vals, *map)?);
+                    let e = self.to_i64(get(vals, *entry)?)?;
+                    let vkc = self.ctx.i64_type().const_int(vk, false);
+                    let w = self.call_rt("mim_map_word_at", &[m.into(), e.into(), vkc.into()])?.ok_or("internal compiler error: mim_map_word_at gave nothing")?.into_int_value();
+                    self.of_word(w, vk)?
+                }
                 Op::Payload(v) => {
                     let o = self.basic(get(vals, *v)?);
                     let x = self.call_rt_ptr("mim_obj_get", &[o.into(), self.ctx.i64_type().const_zero().into()])?;
@@ -701,7 +774,19 @@ impl<'ctx> Cg<'ctx, '_> {
                     // a tuple holding values on the heap, taken apart at once:
                     // the version giving its parts where there is one, else
                     // the tuple's parts taken out of it (each owned)
-                    let chars_alt = args.iter().enumerate().find_map(|(j, v)| self.ir_chars.get(&v.0).filter(|(jj, _)| *jj == j).map(|(_, ascii)| crate::chars::CharsAlt::Branch(j, *ascii)));
+                    let mut chars_alt = args.iter().enumerate().find_map(|(j, v)| self.ir_chars.get(&v.0).filter(|(jj, _)| *jj == j).map(|(_, ascii)| crate::chars::CharsAlt::Branch(j, *ascii)));
+                    // (a chars value that may be its text, handed to a
+                    // function reading it as a view: its version over the
+                    // text where it is one, chars.rs)
+                    let mut dual_call = false;
+                    if chars_alt.is_none()
+                        && let Some(j) = args.iter().position(|v| self.ir_dual.contains(&v.0))
+                        && let V::P(p, _) = a[j]
+                    {
+                        let text = self.is_text_ptr(p)?;
+                        chars_alt = Some(crate::chars::CharsAlt::Branch(j, text));
+                        dual_call = true;
+                    }
                     if let mimic_ir::Ty::Parts(tt) = i.ty {
                         let Ty::Tup(tid) = tt else { return Err("internal compiler error: IR parts of a value not a tuple".into()) };
                         self.want_parts_site = Some(*site);
@@ -714,6 +799,10 @@ impl<'ctx> Cg<'ctx, '_> {
                             None => self.unpack_parts(r, &mimic_check::types::tuple_elems(tid))?,
                         };
                         V::R(sv, tt)
+                    } else if dual_call {
+                        self.chars_alt = chars_alt;
+                        let r = self.call_user(*site, *callee, a)?;
+                        self.as_ty(r, ty, "value")?
                     } else if let Some(&(_, len, room)) = args.iter().find(|v| self.regs_vals.contains(&v.0)).and_then(|v| self.reg_lists.get(&v.0)) {
                         // (the function calling itself with its list kept in
                         // registers: regs.rs)
@@ -731,8 +820,16 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.as_ty(r, ty, "value")?
                     } else {
                         self.chars_alt = chars_alt;
-                        let r = self.call_user(*site, *callee, a)?;
-                        self.as_ty(r, ty, "value")?
+                        // (a list it gives that stays here: made in a block
+                        // of this function, by the callee's `.into` version)
+                        if chars_alt.is_none()
+                            && let Some(cap) = self.stack_of(f, i.dst)
+                        {
+                            self.into_alt = Some(self.block_of(f, i.dst, cap)?);
+                        }
+                        let r = self.call_user(*site, *callee, a);
+                        self.into_alt = None;
+                        self.as_ty(r?, ty, "value")?
                     }
                 }
                 // another reference to a list or record that lives on
@@ -800,7 +897,10 @@ impl<'ctx> Cg<'ctx, '_> {
                         let from = self.reg_lists.get(&init_v.0).copied().filter(|_| *moved);
                         // (grown from a list made here, staying in the function:
                         // in a stack block of its own when it fits, escape.rs)
-                        let stack = f.stack.iter().find(|s| s.0 == i.dst).map(|s| s.1);
+                        let stack = match self.stack_of(f, i.dst) {
+                            Some(cap) => Some((self.block_of(f, i.dst, cap)?, cap)),
+                            None => None,
+                        };
                         let (v, regs) = self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals, from, stack)?;
                         if from.is_some() {
                             self.reg_lists.insert(i.dst.0, regs);
@@ -913,14 +1013,23 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.lazies.extend(lazies.iter().cloned());
                     // (`chars(s)` handed to a function reading it as a view:
                     // the text itself where it is ASCII, see chars.rs)
-                    let chars_j = if self.prelude_call(e, "chars").is_some() { self.ir_chars_use(&f.body, r, i) } else { None };
+                    let chars_j = if self.prelude_call(e, "chars").is_some() && !self.ir_dual.contains(&i.dst.0) { self.ir_chars_use(&f.body, r, i) } else { None };
+                    // (a chars value read through this expression: the
+                    // old path's chars variable, chars.rs)
+                    let dual_name = uses.iter().find(|(_, v, _)| self.ir_dual.contains(&v.0)).map(|(n, _, _)| n.clone());
+                    let saved_dual = match dual_name {
+                        Some(n) => self.dual.replace((n, crate::chars::Dual::Unknown)),
+                        None => self.dual.clone(),
+                    };
                     let out = match chars_j {
                         Some(j) => self.chars_arg(e).map(|(v, ascii)| {
                             self.ir_chars.insert(i.dst.0, (j, ascii));
                             v
                         }),
+                        None if self.ir_dual.contains(&i.dst.0) => self.chars_arg(e).map(|(v, _)| v),
                         None => self.expr(e),
                     };
+                    self.dual = saved_dual;
                     self.lazies.truncate(lazy_mark);
                     self.scopes.pop();
                     // (`[:]` given a typed map's type: made typed)
@@ -950,11 +1059,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 // a reduction: the fused engine's kernel over the one list
                 // (lent to it)
                 Op::Reduce(p, t, el) => {
-                    let out = {
-                        let vals: &Vec<Option<V<'ctx>>> = vals;
-                        self.reduce_tree(*p, t, &|v| get(vals, v), *el, i.span)?
-                    };
-                    self.as_ty(out, ty, "reduction")?
+                    let vals: &Vec<Option<V<'ctx>>> = vals;
+                    // (reading a chars value that may be its text: made for
+                    // each, chars.rs)
+                    if let Some((name, at)) = self.ir_dual_of(t, vals)? {
+                        self.ir_twice(&name, at, ty, &mut |cg| cg.reduce_tree(*p, t, &|v| get(vals, v), *el, i.span))?
+                    } else {
+                        let out = self.reduce_tree(*p, t, &|v| get(vals, v), *el, i.span)?;
+                        self.as_ty(out, ty, "reduction")?
+                    }
                 }
                 // a record on the heap, built as the code generator builds one:
                 // a value the IR moves in becomes the record's, any other is
@@ -1365,9 +1478,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     // (of f64: their kind, floats stored)
                     let float = matches!(ty, Ty::Arr(El::F64, _));
                     let dt = if float { crate::fuse::dtype_of(El::F64) } else { 0 };
-                    let out = match f.stack.iter().find(|s| s.0 == i.dst) {
-                        Some(&(_, cap)) if ps.len() as u64 <= cap => {
-                            let buf = self.stack_block(cap)?;
+                    let out = match self.stack_of(f, i.dst) {
+                        Some(cap) if ps.len() as u64 <= cap => {
+                            let buf = self.block_of(f, i.dst, cap)?;
                             self.stack_header(&self.b, buf, dt, n)?;
                             V::P(buf, true)
                         }
@@ -1419,9 +1532,9 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.b.build_store(at(self, 2)?, i64t.const_int(kind, false)).s()?;
                     }
                     let np = i64t.const_int(ps.len() as u64, false);
-                    let r = match f.stack.iter().find(|s| s.0 == i.dst) {
-                        Some(&(_, cap)) => {
-                            let buf = self.stack_block(cap)?;
+                    let r = match self.stack_of(f, i.dst) {
+                        Some(cap) => {
+                            let buf = self.block_of(f, i.dst, cap)?;
                             let jf = self.module.get_function("mim_join_i64_into").unwrap_or_else(|| self.module.add_function("mim_join_i64_into", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
                             self.b.build_call(jf, &[table.into(), np.into(), buf.into(), i64t.const_int(cap, false).into()], "").s()?
                         }
@@ -1487,6 +1600,12 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.null()
                 }
                 // a list computed element by element: one loop (owned)
+                Op::Map(t) if self.ir_dual_of(t, vals)?.is_some() => {
+                    let Ty::Arr(el, _) = ty else { return Err("internal compiler error: an IR map that is not a list".into()) };
+                    let vals: &Vec<Option<V<'ctx>>> = vals;
+                    let (name, at) = self.ir_dual_of(t, vals)?.ok_or("internal compiler error: chars value")?;
+                    self.ir_twice(&name, at, ty, &mut |cg| cg.map_tree(t, &|v| get(vals, v), el, i.span, None))?
+                }
                 Op::Map(t) => {
                     let Ty::Arr(el, _) = ty else { return Err("internal compiler error: an IR map that is not a list".into()) };
                     let vals: &Vec<Option<V<'ctx>>> = vals;
@@ -1494,9 +1613,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     // unless it can be written over a list that dies here
                     let over = self.map_over(r, i, t, el, vals);
                     if over.is_none()
-                        && let Some(&(_, cap)) = f.stack.iter().find(|s| s.0 == i.dst)
+                        && let Some(cap) = self.stack_of(f, i.dst)
                     {
-                        let buf = self.stack_block(cap)?;
+                        let buf = self.block_of(f, i.dst, cap)?;
                         self.stack_out = Some((buf, cap));
                         let v = self.map_tree(t, &|v| get(vals, v), el, i.span, None);
                         self.stack_out = None;
@@ -2726,7 +2845,7 @@ impl<'ctx> Cg<'ctx, '_> {
     #[allow(clippy::too_many_arguments)]
     /// `stack`: the elements of the loop's stack block (escape.rs), when
     /// it has one.
-    fn ir_loop_regs(&mut self, f: &Function, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>, from: Option<RegList<'ctx>>, stack: Option<u64>) -> R<(V<'ctx>, RegList<'ctx>)> {
+    fn ir_loop_regs(&mut self, f: &Function, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>, from: Option<RegList<'ctx>>, stack: Option<(PointerValue<'ctx>, u64)>) -> R<(V<'ctx>, RegList<'ctx>)> {
         let i64t = self.ctx.i64_type();
         // the numbers the loop adds in all: its count times a step's pushes
         let extra = match (count, mimic_ir::loop_growth(var, step)) {
@@ -2738,7 +2857,7 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         let (x0, len0, room0) = match (from, stack, extra) {
             (Some(t), _, _) => t,
-            (None, Some(cap), Some(extra)) => self.loop_regs_start(init, cap, extra)?,
+            (None, Some((buf, cap)), Some(extra)) => self.loop_regs_start(init, buf, cap, extra)?,
             (None, _, _) => self.loop_regs_heap(init, extra)?,
         };
         let count_flag = self.count_loop()?;
@@ -2834,6 +2953,25 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok((V::P(p, true), (p, len, rp.as_basic_value().into_int_value())))
     }
 
+    /// The elements of the block value `v` of `f` is made in, when it has
+    /// one: on this function's stack (escape.rs), or, in the `.into`
+    /// version, the list it gives in its caller's block.
+    pub(crate) fn stack_of(&self, f: &Function, v: mimic_ir::Val) -> Option<u64> {
+        match f.ret_block {
+            Some((r, cap)) if r == v && self.into_buf.is_some() => Some(cap),
+            _ => f.stack.iter().find(|s| s.0 == v).map(|s| s.1),
+        }
+    }
+
+    /// That block: the caller's (the `.into` version's last parameter) or
+    /// a stack block of this function.
+    pub(crate) fn block_of(&self, f: &Function, v: mimic_ir::Val, cap: u64) -> R<PointerValue<'ctx>> {
+        match (f.ret_block, self.into_buf) {
+            (Some((r, _)), Some(buf)) if r == v => Ok(buf),
+            _ => self.stack_block(cap),
+        }
+    }
+
     /// A list loop's first state on the heap, held once and of i64, with
     /// room for the `extra` numbers its steps add when known (reserved
     /// once, not doubled step by step): its pointer, length and room.
@@ -2857,10 +2995,9 @@ impl<'ctx> Cg<'ctx, '_> {
     /// of a count known only when running) goes to the heap as any push
     /// past a list's room: the block's count is immortal, so its first
     /// push past it copies.
-    fn loop_regs_start(&mut self, init: V<'ctx>, cap: u64, extra: IntValue<'ctx>) -> R<RegList<'ctx>> {
+    fn loop_regs_start(&mut self, init: V<'ctx>, buf: PointerValue<'ctx>, cap: u64, extra: IntValue<'ctx>) -> R<RegList<'ctx>> {
         let i64t = self.ctx.i64_type();
         let fun = self.cur_fn.ok_or("internal compiler error: a loop outside a function")?;
-        let buf = self.stack_block(cap)?;
         let len0 = match init {
             V::A(a, _) => i64t.const_int(a.get_type().len() as u64, false),
             V::P(p, _) => {

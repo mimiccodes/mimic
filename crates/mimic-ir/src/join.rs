@@ -294,7 +294,7 @@ mod tests {
     }
 
     fn func(insts: Vec<Inst>, result: u32) -> Function {
-        Function { name: "t".into(), params: vec![], ret: i64_list(), body: Region { insts, result: Some(Val(result)) }, values: 10, inlined: Vec::new(), stack: Vec::new() }
+        Function { name: "t".into(), params: vec![], ret: i64_list(), body: Region { insts, result: Some(Val(result)) }, values: 10, inlined: Vec::new(), stack: Vec::new(), ret_block: None }
     }
 
     #[test]

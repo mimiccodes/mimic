@@ -1,0 +1,53 @@
+module main
+
+// a chars variable mapped (`cs ¨ (c => …)`) and taken from (`cs ↑ k`,
+// `cs ↓ k`): over the bytes of an ASCII text, the letters' shared texts
+// given to the function; any other text through the list as before
+
+fn codes(s: str) -> [i64] {
+    let cs = chars(s)
+    let n = ≢ cs
+    cs ¨ (c => char_code(c) + n)
+}
+
+fn halves(s: str) -> [f64] {
+    let cs = chars(s)
+    cs ¨ (c => if c == "a" { 0.5 } else { 1.5 })
+}
+
+fn doubled(s: str) -> str {
+    let cs = chars(s)
+    let k = ≢ cs
+    join(cs ¨ (c => c + c), "{k}")
+}
+
+fn ends(s: str, k: i64) -> str {
+    let cs = chars(s)
+    let a = cs ↑ k
+    let b = cs ↓ k
+    let c = k ↑ cs
+    "{≢ cs} {a} {b} {c} {cs ↑ (0 - k)} {cs ↓ (0 - k)}"
+}
+
+// mapped inside a lambda over the letters
+fn pairs(s: str) -> i64 {
+    let cs = chars(s)
+    ⍳ (≢ cs) ¨ (i => (cs ¨ (c => if c == cs[i] { 1 } else { 0 })) ▷ +/) ▷ +/
+}
+
+fn main() {
+    print(codes("abc"))
+    print(codes("añ"))
+    print(codes(""))
+    print(halves("banana"))
+    print(halves("ñaa"))
+    print(doubled("xyz"))
+    print(doubled("日本"))
+    print(doubled(""))
+    print(ends("abcdef", 2))
+    print(ends("abcdef", 9))
+    print(ends("añcdef", 3))
+    print(ends("", 1))
+    print(pairs("abca"))
+    print(pairs("ñññ"))
+}

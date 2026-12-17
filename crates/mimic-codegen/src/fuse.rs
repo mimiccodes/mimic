@@ -391,6 +391,23 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn build(&mut self, e: &Expr, plan: &mut Plan<'ctx>) -> R<Node> {
+        // a chars variable that is its text, mapped or taken from: the list
+        // its bytes give, a leaf (chars.rs; no list of its letters made)
+        if matches!(&self.dual, Some((_, crate::chars::Dual::View)))
+            && matches!(&e.kind, ExprKind::Prim { prim: Prim::Each | Prim::Take | Prim::Drop, .. })
+            && let Some(v) = self.chars_view_prim(e, self.ty_of(e))?
+        {
+            return match self.ty_of(e) {
+                Ty::Arr(el @ (El::I64 | El::F64), _) => self.leaf(v, el, plan),
+                _ => {
+                    let (len, data) = self.vec_header(v, El::Str)?;
+                    plan.lens.push(len);
+                    plan.slots.push(data);
+                    plan.temps.push(v);
+                    Ok(Node::LeafObj(plan.slots.len() - 1))
+                }
+            };
+        }
         if let ExprKind::Path(p) = &e.kind
             && let Some(inner) = self.lazy_expr(&p[0])
         {

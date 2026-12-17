@@ -55,6 +55,7 @@ mod view;
 mod stack;
 mod chars;
 mod borrow;
+mod into;
 mod regs;
 mod hoist;
 mod guard;
@@ -457,10 +458,16 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         regs_mode: None,
         regs_in: None,
         regs_alt: None,
+        into_alt: None,
+        into_buf: None,
+        into_fns: HashMap::new(),
+        into_queue: Vec::new(),
+        ret_blocks: HashMap::new(),
         regs_param: None,
         regs_vals: std::collections::HashSet::new(),
         cur_key: None,
         ir_chars: HashMap::new(),
+        ir_dual: HashSet::new(),
         parts_mode: false,
         tail_ctx: false,
         want_parts_site: None,
@@ -717,12 +724,20 @@ enum V<'ctx> {
 }
 
 /// How iota_map_join works out a body in its loop (see letter_body).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum LetterBody<'e> {
     /// `char_of(code)`: the code
     Code(&'e Expr),
-    /// a text read from a list, or a literal
+    /// a text: a literal, a read of a list, a call giving one
     Text(&'e Expr),
+    /// the literal text of an interpolation
+    Lit(&'e str),
+    /// a whole number of an interpolation: its digits
+    Num(&'e Expr),
+    /// any other value of an interpolation, as `{x}` shows it
+    Fmt(&'e Expr),
+    /// `if cond { … } else { … }`: the pieces of the branch taken
+    If(&'e Expr, Vec<LetterBody<'e>>, Vec<LetterBody<'e>>),
 }
 
 #[derive(Clone)]
@@ -1137,6 +1152,15 @@ struct Cg<'ctx, 'p> {
     regs_in: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
     /// the next call_user calls that version, with this length and room
     regs_alt: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
+    /// The block the call being compiled hands its callee's `.into`
+    /// version (into.rs).
+    into_alt: Option<PointerValue<'ctx>>,
+    /// In an `.into` version: the caller's block, its last parameter.
+    into_buf: Option<PointerValue<'ctx>>,
+    into_fns: HashMap<Key, FunctionValue<'ctx>>,
+    into_queue: Vec<Key>,
+    /// The callers' block a specialisation's result may be made in.
+    ret_blocks: HashMap<Key, Option<u64>>,
     /// the IR function being compiled keeps this parameter's list in
     /// registers; the IR values that are that list
     regs_param: Option<usize>,
@@ -1146,6 +1170,9 @@ struct Cg<'ctx, 'p> {
     /// IR values that are `chars(s)` made a view where ASCII: the argument
     /// of the call they go to, and whether they are
     ir_chars: HashMap<u32, (usize, IntValue<'ctx>)>,
+    /// IR values `chars(s)` gave, kept as the text where it is ASCII
+    /// (chars.rs ir_dual_vals)
+    ir_dual: HashSet<u32>,
     parts_mode: bool,
     tail_ctx: bool,
     want_parts_site: Option<usize>,
@@ -3661,6 +3688,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.regs_in = None;
                 self.tail_ctx = false;
                 r?;
+            } else if let Some(k) = self.into_queue.pop() {
+                let fv = self.into_fns[&k];
+                self.into_buf = fv.get_last_param().map(|p| p.into_pointer_value());
+                let r = self.define_with(fv, &k, Kind::Plain);
+                self.into_buf = None;
+                r?;
             } else if let Some((k, kind)) = self.parts_queue.pop() {
                 let fv = self.parts_fns[&(k.clone(), kind)];
                 self.parts_mode = true;
@@ -4126,7 +4159,7 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         // through the Mimic IR, when it covers the function (MIMIC_IR, ir.rs)
         let (use_ir, print_ir) = ir::wanted();
-        let use_ir = use_ir && cache_slot.is_none() && self.chars_mode.is_none() && self.dual_lets.is_empty();
+        let use_ir = use_ir && cache_slot.is_none() && self.chars_mode.is_none();
         // (MIMIC_IR_ONLY=text: only functions whose path holds it, to find
         // which function an IR difference comes from)
         let only = std::env::var("MIMIC_IR_ONLY").ok();
@@ -7815,6 +7848,7 @@ impl<'ctx> Cg<'ctx, '_> {
     pub(crate) fn call_user(&mut self, site: usize, fid: FnId, vals: Vec<V<'ctx>>) -> R<V<'ctx>> {
         let chars_alt = self.chars_alt.take();
         let regs_alt = self.regs_alt.take();
+        let into_alt = self.into_alt.take();
         let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&site).cloned()) else {
             // the call's argument types never became known (it cannot be reached)
             let m = self.cstring("internal error: unreachable call")?;
@@ -8012,6 +8046,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 let mut av = argv.clone();
                 av.push(len.into());
                 av.push(room.into());
+                self.b.build_call(fv, &av, "").s()?.try_as_basic_value().basic().unwrap()
+            }
+            // (the list it gives made in a block of the caller's: into.rs)
+            None if let Some(buf) = into_alt.filter(|_| kind == Kind::Plain && fork_depth.is_none() && !parts) => {
+                let fv = self.request_into(&k)?;
+                let mut av = argv.clone();
+                av.push(buf.into());
                 self.b.build_call(fv, &av, "").s()?.try_as_basic_value().basic().unwrap()
             }
             None => self.b.build_call(f, &argv, "").s()?.try_as_basic_value().basic().unwrap(),
@@ -9087,6 +9128,13 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn expr_plain(&mut self, e: &Expr) -> R<V<'ctx>> {
+        // a chars variable that is its text, mapped or taken from: over its
+        // bytes (chars.rs)
+        if matches!(&self.dual, Some((_, chars::Dual::View)))
+            && let Some(v) = self.chars_view_prim(e, self.ty_of(e))?
+        {
+            return Ok(v);
+        }
         // a `let` computed where it is read (see sink_candidate)
         if let ExprKind::Path(p) = &e.kind
             && p.len() == 1
@@ -11936,13 +11984,19 @@ impl<'ctx> Cg<'ctx, '_> {
     /// (nothing that could return from or capture in the function it is
     /// put in).
     fn letter_body<'e>(&self, param: &str, body: &'e Expr) -> Option<Vec<LetterBody<'e>>> {
+        let mut n = 0;
+        let r = self.letter_pieces(param, body, &mut n)?;
+        (n <= 16).then_some(r)
+    }
+
+    fn letter_pieces<'e>(&self, param: &str, body: &'e Expr, n: &mut usize) -> Option<Vec<LetterBody<'e>>> {
         let text = Ty::Arr(El::Char, 0);
         let plain = |x: &Expr| {
             let mut ok = true;
             x.walk(&mut |y| {
                 ok &= matches!(
                     y.kind,
-                    ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Path(_) | ExprKind::Call { .. } | ExprKind::Index { .. } | ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::Field { .. } | ExprKind::Prim { .. }
+                    ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Path(_) | ExprKind::Call { .. } | ExprKind::Index { .. } | ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::Field { .. } | ExprKind::Prim { .. }
                 )
             });
             ok
@@ -11950,20 +12004,114 @@ impl<'ctx> Cg<'ctx, '_> {
         if self.ty_of(body) != text {
             return None;
         }
-        if let ExprKind::Binary { op: BinOp::Add, lhs, rhs } = &body.kind {
-            let mut a = self.letter_body(param, lhs)?;
-            a.extend(self.letter_body(param, rhs)?);
-            return (a.len() <= 4).then_some(a);
+        *n += 1;
+        // (a block of its value alone)
+        let tail = |e: &'e Expr| -> Option<&'e Expr> {
+            match &e.kind {
+                ExprKind::Block(b) if b.stmts.is_empty() => b.tail.as_deref(),
+                _ => Some(e),
+            }
+        };
+        match &body.kind {
+            ExprKind::Binary { op: BinOp::Add, lhs, rhs } => {
+                let mut a = self.letter_pieces(param, lhs, n)?;
+                a.extend(self.letter_pieces(param, rhs, n)?);
+                Some(a)
+            }
+            ExprKind::Str(_) => Some(vec![LetterBody::Text(body)]),
+            ExprKind::Block(b) if b.stmts.is_empty() => self.letter_pieces(param, b.tail.as_deref()?, n),
+            ExprKind::If { cond, then, els: Some(els) } if then.stmts.is_empty() && self.ty_of(cond) == Ty::Bool && plain(cond) => {
+                let a = self.letter_pieces(param, then.tail.as_deref()?, n)?;
+                let b = self.letter_pieces(param, tail(els)?, n)?;
+                Some(vec![LetterBody::If(cond, a, b)])
+            }
+            ExprKind::Interp(parts) => {
+                let mut out = Vec::new();
+                for p in parts {
+                    *n += 1;
+                    match p {
+                        InterpPart::Text(t) => out.push(LetterBody::Lit(t)),
+                        InterpPart::Expr(x) if self.ty_of(x) == text => out.extend(self.letter_pieces(param, x, n)?),
+                        InterpPart::Expr(x) if self.ty_of(x) == Ty::I64 && plain(x) => out.push(LetterBody::Num(x)),
+                        InterpPart::Expr(x) if matches!(self.ty_of(x), Ty::F64 | Ty::Bool) && plain(x) => out.push(LetterBody::Fmt(x)),
+                        _ => return None,
+                    }
+                }
+                (!out.is_empty()).then_some(out)
+            }
+            _ => {
+                if let Some(c) = self.char_of_arg(body) {
+                    return plain(c).then(|| vec![LetterBody::Code(c)]);
+                }
+                let _ = param;
+                plain(body).then(|| vec![LetterBody::Text(body)])
+            }
         }
-        if let ExprKind::Str(_) = &body.kind {
-            return Some(vec![LetterBody::Text(body)]);
+    }
+
+    /// The pieces of a join's body (letter_body) appended to `acc`, the
+    /// first after the separator unless `first`: the text it gives.
+    #[allow(clippy::too_many_arguments)]
+    fn join_pieces(&mut self, pieces: &[LetterBody<'_>], mut acc: PointerValue<'ctx>, first: IntValue<'ctx>, s: V<'ctx>, add: FunctionValue<'ctx>, add_char: FunctionValue<'ctx>, add_int: FunctionValue<'ctx>) -> R<PointerValue<'ctx>> {
+        let i32t = self.ctx.i32_type();
+        for (k, piece) in pieces.iter().enumerate() {
+            let fst = if k == 0 { first } else { i32t.const_int(1, false) };
+            let call = |cg: &Self, f: FunctionValue<'ctx>, x: BasicMetadataValueEnum<'ctx>| -> R<PointerValue<'ctx>> {
+                Ok(cg.b.build_call(f, &[acc.into(), x, cg.basic(s).into(), fst.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value())
+            };
+            acc = match piece {
+                LetterBody::Code(c) => {
+                    let c = self.expr(c)?;
+                    let c = self.to_i64(c)?;
+                    call(self, add_char, c.into())?
+                }
+                LetterBody::Num(x) => {
+                    let v = self.expr(x)?;
+                    let v = self.to_i64(v)?;
+                    call(self, add_int, v.into())?
+                }
+                LetterBody::Lit(t) => {
+                    let p = self.lit_text(t);
+                    call(self, add, p.into())?
+                }
+                LetterBody::Text(t) => {
+                    let v = self.expr(t)?;
+                    let v = self.boxed(v)?;
+                    let r = call(self, add, self.basic(v).into())?;
+                    self.drop_tmp(v)?;
+                    r
+                }
+                LetterBody::Fmt(x) => {
+                    let v = self.expr(x)?;
+                    let v = self.boxed(v)?;
+                    let t = self.call_rt_ptr("mim_format", &[self.basic(v).into()])?;
+                    self.drop_tmp(v)?;
+                    let r = call(self, add, self.basic(t).into())?;
+                    self.drop_tmp(t)?;
+                    r
+                }
+                LetterBody::If(cond, a, b) => {
+                    let c = self.expr(cond)?;
+                    let bit = self.truth(c)?;
+                    let fun = self.cur_fn.ok_or("internal compiler error: no function")?;
+                    let (tb, eb, done) = (self.ctx.append_basic_block(fun, "piece_then"), self.ctx.append_basic_block(fun, "piece_else"), self.ctx.append_basic_block(fun, "piece_done"));
+                    self.b.build_conditional_branch(bit, tb, eb).s()?;
+                    self.b.position_at_end(tb);
+                    let x = self.join_pieces(a, acc, fst, s, add, add_char, add_int)?;
+                    let xb = self.b.get_insert_block().unwrap();
+                    self.b.build_unconditional_branch(done).s()?;
+                    self.b.position_at_end(eb);
+                    let y = self.join_pieces(b, acc, fst, s, add, add_char, add_int)?;
+                    let yb = self.b.get_insert_block().unwrap();
+                    self.b.build_unconditional_branch(done).s()?;
+                    self.b.position_at_end(done);
+                    let phi = self.b.build_phi(self.ptr, "acc").s()?;
+                    phi.add_incoming(&[(&x, xb), (&y, yb)]);
+                    phi.as_basic_value().into_pointer_value()
+                }
+            };
         }
-        if let Some(c) = self.char_of_arg(body) {
-            return plain(c).then(|| vec![LetterBody::Code(c)]);
-        }
-        let ExprKind::Index { base, index } = &body.kind else { return None };
-        let ExprKind::Path(bp) = &base.kind else { return None };
-        (bp.len() == 1 && bp[0] != param && self.lookup(&bp[0]).is_some() && self.ty_of(base) == Ty::Arr(El::Str, 0) && self.ty_of(index) == Ty::I64 && plain(index)).then(|| vec![LetterBody::Text(body)])
+        Ok(acc)
     }
 
     fn iota_map_join(&mut self, xs: &Expr, sep: &Expr) -> R<Option<V<'ctx>>> {
@@ -12018,6 +12166,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let decl = |cg: &Self, name: &str, ft: inkwell::types::FunctionType<'ctx>| cg.module.get_function(name).unwrap_or_else(|| cg.module.add_function(name, ft, Some(Linkage::External)));
         let add = decl(self, "mim_text_join_add", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), self.ptr.into(), i32t.into()], false));
         let add_char = decl(self, "mim_text_join_char", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), self.ptr.into(), i32t.into()], false));
+        let add_int = decl(self, "mim_text_join_i64", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), self.ptr.into(), i32t.into()], false));
         let mk = decl(self, "mim_str", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false));
         let empty = self.global_cstr("");
         let acc0 = self.b.build_call(mk, &[empty.into(), i64t.const_zero().into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
@@ -12041,32 +12190,9 @@ impl<'ctx> Cg<'ctx, '_> {
         let a1 = if let (Some(lb), Some(kslot)) = (&inline, kslot) {
             self.b.build_store(kslot, i).s()?;
             self.scopes.push(vec![Local { name: params[0].clone(), slot: kslot, ty: Ty::I64, owned: false, mutable: false, moves: false, range: None }]);
-            // (the first piece after the separator, the others joined on)
-            let mut a1 = acc;
-            let mut res = Ok(());
-            for (k, piece) in lb.iter().enumerate() {
-                let fst = if k == 0 { first } else { i32t.const_int(1, false) };
-                let r: R<PointerValue<'ctx>> = match *piece {
-                    LetterBody::Code(c) => self.expr(c).and_then(|c| self.to_i64(c)).and_then(|c| {
-                        Ok(self.b.build_call(add_char, &[a1.into(), c.into(), self.basic(s).into(), fst.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value())
-                    }),
-                    LetterBody::Text(t) => self.expr(t).and_then(|v| self.boxed(v)).and_then(|v| {
-                        let r = self.b.build_call(add, &[a1.into(), self.basic(v).into(), self.basic(s).into(), fst.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
-                        self.drop_tmp(v)?;
-                        Ok(r)
-                    }),
-                };
-                match r {
-                    Ok(p) => a1 = p,
-                    Err(e) => {
-                        res = Err(e);
-                        break;
-                    }
-                }
-            }
+            let r = self.join_pieces(lb, acc, first, s, add, add_char, add_int);
             self.scopes.pop();
-            res?;
-            a1
+            r?
         } else {
             let f = f.ok_or("internal compiler error: no join function")?;
             let mut fargs: Vec<BasicMetadataValueEnum<'ctx>> = vec![i.into()];
