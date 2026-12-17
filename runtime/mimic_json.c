@@ -984,7 +984,7 @@ static void jenc(sbuf *b, const mim_val *v, int indent, int depth) {
         for (int64_t k = 0; k < count; k++) {
             if (k) sb_put(b, ",", 1);
             json_newline(b, indent, depth + 1);
-            mim_val *key = map_key_box(v, k), *val = map_val_box(v, k);
+            mim_val *key = map_key_box(v, map_ent(v, k)), *val = map_val_box(v, map_ent(v, k));
             if (key->dtype == MIM_CHAR && key->rank == 1) {
                 jenc_str(b, (const char *)key->data, (size_t)key->len);
             } else {

@@ -118,11 +118,16 @@ def show(proc, addr, depth=0):
     if dtype == FN:
         return "<function>"
     if dtype == MAP:
-        # word pairs (k0 v0 k1 v1 …) in insertion order; `desc` points at
-        # the hash index: the number of live entries, the room, the slots,
-        # then the kinds (key | value << 8: 0 a handle, 1 an i64, 2 an f64,
-        # 3 a bool kept as the number itself)
-        count, kinds = struct.unpack("<q16xq", _read(proc, desc, 32)) if desc else (0, 0)
+        # `desc` points at the hash table: the number of live entries, the
+        # room, the number of slots, the kinds (key | value << 8: 0 a handle,
+        # 1 an i64, 2 an f64, 3 a bool kept as the number itself), the
+        # slots, the control bytes and the words a slot (2 for keys kept as
+        # numbers: key, value; 4 for others: hash or number, key, value,
+        # unused). The map's own words are the slots of its entries in
+        # insertion order.
+        if not desc:
+            return "[:]"
+        count, _cap, _nslots, kinds, slots, _ctrl, sw = struct.unpack("<qqqqQQq", _read(proc, desc, 56))
         if count == 0:
             return "[:]"
 
@@ -135,9 +140,11 @@ def show(proc, addr, depth=0):
                 return "true" if w else "false"
             return show(proc, w, depth + 1)
 
+        n = min(count, MAX_ITEMS)
+        order = struct.unpack("<%dq" % n, _read(proc, data, 8 * n))
         pairs = []
-        for i in range(min(count, MAX_ITEMS)):
-            k, v = struct.unpack("<QQ", _read(proc, data + 16 * i, 16))
+        for e in order:
+            k, v = struct.unpack("<QQ", _read(proc, slots + 8 * (sw * e + sw // 2 - 1), 16))
             pairs.append("%s: %s" % (word(k, kinds & 0xFF), word(v, (kinds >> 8) & 0xFF)))
         if count > len(pairs):
             pairs.append("… (%d in all)" % count)
