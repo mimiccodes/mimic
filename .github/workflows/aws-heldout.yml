@@ -3,10 +3,17 @@
 # Mimic installed as users install it, many rounds per program, each
 # program's median and 95% confidence interval, the system's C compiler
 # next to the baseline, and the machine and software written next to the
-# numbers. The machine is ended when the job ends, whatever happens. By hand.
+# numbers. The machine is ended when the job ends, whatever happens. By hand
+# from main; from dev by a push that changes .github/aws-heldout.request (one
+# line: the Mimic to measure, then optionally the EC2 type, the arch, the
+# rounds and the span): GitHub starts a workflow by hand only from the
+# default branch.
 name: aws-heldout
 
 on:
+  push:
+    branches: [dev]
+    paths: [".github/aws-heldout.request"]
   workflow_dispatch:
     inputs:
       mimic:
@@ -30,23 +37,55 @@ permissions:
   contents: read
 
 jobs:
+  # what to measure: the inputs by hand, the request file on a push
+  want:
+    runs-on: ubuntu-24.04
+    outputs:
+      mimic: ${{ steps.w.outputs.mimic }}
+      type: ${{ steps.w.outputs.type }}
+      arch: ${{ steps.w.outputs.arch }}
+      rounds: ${{ steps.w.outputs.rounds }}
+      span: ${{ steps.w.outputs.span }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: w
+        env:
+          MIMIC: ${{ inputs.mimic }}
+          TYPE: ${{ inputs.instance_type }}
+          ARCH: ${{ inputs.arch }}
+          ROUNDS: ${{ inputs.rounds }}
+          SPAN: ${{ inputs.span }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            read -r MIMIC TYPE ARCH ROUNDS SPAN < .github/aws-heldout.request || true
+          fi
+          TYPE=${TYPE:-c7a.4xlarge} ARCH=${ARCH:-x86_64} ROUNDS=${ROUNDS:-10} SPAN=${SPAN:-5}
+          case "$MIMIC" in nightly|preview|[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::not a Mimic to measure: $MIMIC"; exit 1 ;; esac
+          case "$ARCH" in x86_64|arm64) ;; *) echo "::error::not an arch: $ARCH"; exit 1 ;; esac
+          case "$ROUNDS$SPAN" in *[!0-9]*) echo "::error::rounds and span are whole numbers"; exit 1 ;; esac
+          case "$TYPE" in *[!a-z0-9.-]*) echo "::error::not an EC2 type: $TYPE"; exit 1 ;; esac
+          { echo "mimic=$MIMIC"; echo "type=$TYPE"; echo "arch=$ARCH"; echo "rounds=$ROUNDS"; echo "span=$SPAN"; } >> "$GITHUB_OUTPUT"
+          echo "measure: $MIMIC on $TYPE ($ARCH), $ROUNDS rounds, $SPAN s"
+
   machine:
+    needs: want
     uses: ./.github/workflows/aws-runner.yml
     with:
       action: start
-      instance_type: ${{ inputs.instance_type }}
-      arch: ${{ inputs.arch }}
+      instance_type: ${{ needs.want.outputs.type }}
+      arch: ${{ needs.want.outputs.arch }}
       # not spot: a measurement taken back halfway is lost
       spot: false
       max_minutes: 180
     secrets: inherit
 
   heldout:
-    needs: machine
+    needs: [want, machine]
     runs-on: [self-hosted, "${{ needs.machine.outputs.label }}"]
     timeout-minutes: 170
     env:
-      BENCH_MACHINE: "AWS ${{ inputs.instance_type }} (dedicated to this run)"
+      BENCH_MACHINE: "AWS ${{ needs.want.outputs.type }} (dedicated to this run)"
     steps:
       - uses: actions/checkout@v4
 
@@ -60,7 +99,7 @@ jobs:
 
       - name: Mimic and the system's C compiler
         env:
-          WHICH: ${{ inputs.mimic }}
+          WHICH: ${{ needs.want.outputs.mimic }}
         run: |
           set -euo pipefail
           sudo apt-get update -qq && sudo apt-get install -y -qq build-essential > /dev/null
@@ -75,7 +114,7 @@ jobs:
 
       - name: The held-out set
         continue-on-error: true
-        run: MIMIC_EXE="$HOME/.mimic/bin/mimic" python3 bench/run.py --heldout --system-cc --runs ${{ inputs.rounds }} --span ${{ inputs.span }} --most-runs 60 --json heldout.json
+        run: MIMIC_EXE="$HOME/.mimic/bin/mimic" python3 bench/run.py --heldout --system-cc --runs ${{ needs.want.outputs.rounds }} --span ${{ needs.want.outputs.span }} --most-runs 60 --json heldout.json
 
       - name: Results
         if: always()
@@ -84,7 +123,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: heldout-aws-${{ inputs.instance_type }}
+          name: heldout-aws-${{ needs.want.outputs.type }}
           path: |
             bench/results-heldout.md
             heldout.json
