@@ -1891,6 +1891,53 @@ impl Walk<'_, '_> {
                     b = t;
                     self.retype_literal(rhs, t);
                 }
+                // a byte of a text (`w[i]`, a char) compared with a text
+                // written in the program: one byte, `w[i] == "("`, is a byte
+                // test giving one truth value (the literal becomes that
+                // byte); empty, longer, or a character of several bytes, it
+                // can never be equal (E0412). (A text in a variable compares
+                // with each of its bytes, as before: its length is not known)
+                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                    let lit = |x: &Expr| match &x.kind {
+                        ExprKind::Str(s) => Some(s.clone()),
+                        _ => None,
+                    };
+                    let pair = match (a, b) {
+                        (Ty::Char, _) => lit(rhs).map(|s| (rhs, s)),
+                        (_, Ty::Char) => lit(lhs).map(|s| (lhs, s)),
+                        _ => None,
+                    };
+                    if let Some((l, s)) = pair {
+                        if s.len() == 1 {
+                            self.retype_literal(l, Ty::Char);
+                        } else {
+                            let n = s.chars().count();
+                            let (what, help) = match n {
+                                0 => (
+                                    "an empty text".to_string(),
+                                    "a byte is never empty: to test for the end of the text, compare the index with `≢ w`".to_string(),
+                                ),
+                                1 => (
+                                    format!("`{s}`, a character of {} bytes", s.len()),
+                                    format!(
+                                        "compare its bytes, `slice(w, i, i + {}) == \"{s}\"`, or the characters: `chars(w)[k] == \"{s}\"`",
+                                        s.len()
+                                    ),
+                                ),
+                                _ => (
+                                    format!("a text of {n} characters"),
+                                    format!("compare a slice of the text, `slice(w, i, i + {}) == \"{s}\"`, or one byte: `w[i] == \"(\"`", s.len()),
+                                ),
+                            };
+                            self.err(
+                                Diag::new(&C::CHAR_TEXT_COMPARE, format!("comparing a byte of a text with {what}"), e.span)
+                                    .note("indexing a text, `w[i]`, gives one byte (a `char`): it compares only with a text of one ASCII character")
+                                    .help(help),
+                            );
+                        }
+                        return Ty::Bool;
+                    }
+                }
                 let whole = |t: Ty| matches!(elem(t), Ty::Obj(_) | Ty::Tup(_));
                 if matches!(op, BinOp::Eq | BinOp::Ne) && (whole(a) || whole(b)) {
                     // structural equality: same type, compared field by field
@@ -2382,6 +2429,21 @@ impl Walk<'_, '_> {
             }
             Pattern::Lit(e) => {
                 let lt = self.expr(e);
+                // a byte of a text matched against a text: as `w[i] == "("`
+                if t == Ty::Char
+                    && let ExprKind::Str(s) = &e.kind
+                {
+                    if s.len() == 1 {
+                        self.retype_literal(e, Ty::Char);
+                    } else {
+                        self.err(
+                            Diag::new(&C::CHAR_TEXT_COMPARE, format!("this pattern is a text of {} bytes, but the value is one byte of a text", s.len()), e.span)
+                                .note("indexing a text, `w[i]`, gives one byte (a `char`): it matches only a text of one ASCII character")
+                                .help("match one-character literals (`\"(\" => …`), or match a slice of the text: `match slice(w, i, i + 2) { … }`"),
+                        );
+                    }
+                    return;
+                }
                 if t.is_scalar() && lt.is_scalar() && (t == Ty::Bool) != (lt == Ty::Bool) {
                     self.err(Diag::new(&C::TYPE_MISMATCH, format!("this pattern is a {lt}, but the value is a {t}"), e.span));
                 }

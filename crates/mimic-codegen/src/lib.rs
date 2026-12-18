@@ -3578,13 +3578,23 @@ impl<'ctx> Cg<'ctx, '_> {
     /// (count, dtype, rank, length, desc, the bytes and a 0), so using
     /// one is its address, with no call to make it and none to hold it.
     fn lit_text(&self, s: &str) -> PointerValue<'ctx> {
+        self.lit_bytes(s.as_bytes(), 1)
+    }
+
+    /// A byte of a text written as a one-letter literal (`w[i] == "("`, the
+    /// checker typed it `char`): the same immortal layout, of rank 0.
+    fn lit_char(&self, c: u8) -> PointerValue<'ctx> {
+        self.lit_bytes(&[c], 0)
+    }
+
+    fn lit_bytes(&self, s: &[u8], rank: u64) -> PointerValue<'ctx> {
         let (i64t, i32t, i8t) = (self.ctx.i64_type(), self.ctx.i32_type(), self.ctx.i8_type());
-        let bytes = self.ctx.const_string(s.as_bytes(), true);
+        let bytes = self.ctx.const_string(s, true);
         let ty = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), i64t.into(), i8t.array_type(s.len() as u32 + 1).into()], false);
         let v = ty.const_named_struct(&[
             i64t.const_int(1 << 62, false).into(), // MIM_IMMORTAL
             i32t.const_int(3, false).into(),       // MIM_CHAR
-            i32t.const_int(1, false).into(),
+            i32t.const_int(rank, false).into(),
             i64t.const_int(s.len() as u64, false).into(),
             i64t.const_zero().into(),
             bytes.into(),
@@ -9304,6 +9314,7 @@ impl<'ctx> Cg<'ctx, '_> {
             ExprKind::Int(i) => Ok(V::I(i64t.const_int(*i as u64, true))),
             ExprKind::Float(f) => Ok(V::F(self.ctx.f64_type().const_float(*f))),
             ExprKind::Bool(b) => Ok(V::B(self.ctx.bool_type().const_int(*b as u64, false))),
+            ExprKind::Str(s) if ty == Ty::Char && s.len() == 1 => Ok(V::P(self.lit_char(s.as_bytes()[0]), false)),
             ExprKind::Str(s) => {
                 // an immortal value in the program itself
                 Ok(V::P(self.lit_text(s), false))
@@ -10319,6 +10330,16 @@ impl<'ctx> Cg<'ctx, '_> {
                 let r = self.call_rt_ptr("mim_unop", &[self.i32c(*op as i32), self.basic(a).into()])?;
                 self.drop_tmp(a)?;
                 self.as_ty(r, ty, "operator result")
+            }
+            // a byte of a text and a one-letter literal (`w[i] == "("`):
+            // the byte compared, no value made
+            ExprKind::Binary { op, lhs, rhs }
+                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                    && self.ty_of(lhs) == Ty::Char
+                    && self.ty_of(rhs) == Ty::Char
+                    && (char_lit(lhs).is_some() || char_lit(rhs).is_some()) =>
+            {
+                Ok(V::B(self.char_cmp_lit(*op, lhs, rhs)?))
             }
             ExprKind::Binary { op, lhs, rhs }
                 if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
@@ -11639,6 +11660,14 @@ pub(crate) const SPEC_OPS: u32 = 4;
 /// An expression with no effects and no calls, cheap to make where it is
 /// needed: a literal, a variable, a field of one, arithmetic of such, or
 /// text formatted from them (`"-alpha.{k}"`).
+/// The byte of a one-letter text literal (`"("`).
+fn char_lit(e: &Expr) -> Option<u8> {
+    match &e.kind {
+        ExprKind::Str(s) if s.len() == 1 => Some(s.as_bytes()[0]),
+        _ => None,
+    }
+}
+
 fn pure_simple(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) => true,
@@ -11710,6 +11739,72 @@ impl<'ctx> Cg<'ctx, '_> {
         let f = self.module.get_function("mim_step_exit").unwrap_or_else(|| self.module.add_function("mim_step_exit", self.ctx.void_type().fn_type(&[i32t.into()], false), Some(Linkage::External)));
         self.b.build_call(f, &[old.into()], "").s()?;
         Ok(())
+    }
+
+    /// `w[i] == "("` (the checker typed the literal `char`): the byte of
+    /// the other side compared with the literal's. A text indexed by a
+    /// number is read in place (checked against its length, the error of
+    /// any index past it); any other `char` is a value holding its byte.
+    fn char_cmp_lit(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> R<IntValue<'ctx>> {
+        let (other, c, op) = match (char_lit(lhs), char_lit(rhs)) {
+            (_, Some(c)) => (lhs, c, op),
+            (Some(c), None) => (
+                rhs,
+                c,
+                match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::Ge => BinOp::Le,
+                    o => o,
+                },
+            ),
+            _ => return Err("internal compiler error: no one-letter literal".into()),
+        };
+        let pred = match op {
+            BinOp::Eq => IntPredicate::EQ,
+            BinOp::Ne => IntPredicate::NE,
+            BinOp::Lt => IntPredicate::ULT,
+            BinOp::Le => IntPredicate::ULE,
+            BinOp::Gt => IntPredicate::UGT,
+            _ => IntPredicate::UGE,
+        };
+        let (i64t, i32t, i8t) = (self.ctx.i64_type(), self.ctx.i32_type(), self.ctx.i8_type());
+        let byte = if let ExprKind::Index { base, index } = &other.kind
+            && matches!(self.ty_of(base), Ty::Arr(El::Char, _))
+            && self.ty_of(index) == Ty::I64
+        {
+            let t = self.expr(base)?;
+            let t = self.boxed(t)?;
+            let i = self.expr(index)?;
+            let i = self.to_i64(i)?;
+            let p = self.basic(t).into_pointer_value();
+            let n = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?;
+            self.tbaa(n, "header")?;
+            let ok = self.b.build_int_compare(IntPredicate::ULT, i, n.into_int_value(), "").s()?;
+            let f = self.cur_fn.unwrap();
+            let fast = self.ctx.append_basic_block(f, "byte_at");
+            let bad = self.ctx.append_basic_block(f, "byte_bad");
+            self.b.build_conditional_branch(ok, fast, bad).s()?;
+            self.b.position_at_end(bad);
+            self.call_rt("mim_text_index_fail", &[p.into(), i.into()])?;
+            self.b.build_unreachable().s()?;
+            self.b.position_at_end(fast);
+            let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+            let bp = unsafe { self.b.build_in_bounds_gep(i8t, data, &[i], "").s()? };
+            let c = self.b.build_load(i8t, bp, "byte").s()?.into_int_value();
+            self.drop_tmp(t)?;
+            c
+        } else {
+            let v = self.expr(other)?;
+            let v = self.boxed(v)?;
+            let p = self.basic(v).into_pointer_value();
+            let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+            let c = self.b.build_load(i8t, data, "byte").s()?.into_int_value();
+            self.drop_tmp(v)?;
+            c
+        };
+        self.b.build_int_compare(pred, byte, i8t.const_int(c as u64, false), "").s()
     }
 
     /// Whether two texts are equal, mostly without a call: the same text

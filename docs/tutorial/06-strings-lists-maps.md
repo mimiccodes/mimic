@@ -137,6 +137,38 @@ uryyb
 2
 ```
 
+Indexing a text, `w[i]`, gives its byte `i` (a `char`), counted as `≢` counts. Compared with a text of one ASCII character, either way round, it is a byte test with one truth value, so a loop over a text's bytes reads naturally:
+
+```mimic run
+module main
+
+fn depth(w: str) -> i64 {
+    let mut d = 0
+    let mut best = 0
+    for i in 0 ‥ ≢ w {
+        if w[i] == "(" {
+            d = d + 1
+            best = max(best, d)
+        } else if w[i] == ")" {
+            d = d - 1
+        }
+    }
+    best
+}
+
+fn main() {
+    print(depth("(a (b) ((c)))"))
+    print("x+y"[1] != "+")
+}
+```
+
+```output
+3
+false
+```
+
+A byte never equals an empty text, a longer one, or a character of several bytes (`"é"` is 2): comparing with one is an error when checking (E0412). Compare a part of the text, `slice(w, i, i + 2) == "é"`, or its characters, `chars(w)[k] == "é"`. A text held in a variable is compared with each of its bytes, giving a list, as any value with a list.
+
 `format(x, spec)` does the same as a function. `parse_int("ff", 16)` reads numbers in other bases, `words(s)` splits on any whitespace, and `slice(s, from, to)` takes a part of a string.
 
 ## Parsing
