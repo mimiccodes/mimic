@@ -322,6 +322,19 @@ parameters:
 
 Written without arguments (`Pair`), a generic type means any instance.";
 
+    CHAR_TEXT_COMPARE = "E0412" "char-text-compare" "a byte of a text compared with a text literal that is not one byte"
+"Indexing a text, `w[i]`, gives one byte (a `char`). Compared with a text of
+one ASCII character it is a byte test with one truth value:
+
+    if w[i] == \"(\" { depth = depth + 1 }
+
+A literal that is empty, longer, or a character of several bytes in UTF-8
+(`\"é\"` is 2 bytes) can never equal one byte, so it is an error. Compare a
+slice of the text instead, or its characters:
+
+    slice(w, i, i + 2) == \"é\"      // the bytes at i
+    chars(w)[k] == \"é\"             // the k-th character";
+
     // ---- E05xx patterns and match ----------------------------------------------
     NON_EXHAUSTIVE = "E0501" "non-exhaustive-match" "a `match` that does not cover every case"
 "Every possible value must be handled. For unions, every variant needs an arm

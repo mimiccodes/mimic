@@ -1,0 +1,2 @@
+Fixed
+- A byte of a text compared with a one-character text literal, `w[i] == "("` (either way round, `==`, `≠`, `<`, `≤`, `>`, `≥`, and as a `match` pattern), gives one truth value, compiled as a byte compare, where it gave a list (`[true]`) that an `if` could not take. Compared with a literal that is empty, longer, or a character of several bytes (`"é"`), it is the new error E0412 (`char-text-compare`), with a help line on comparing a slice or the characters.
