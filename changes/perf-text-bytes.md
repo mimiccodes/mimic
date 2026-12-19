@@ -1,2 +1,0 @@
-Changed
-- `join(⍳ n ¨ (k => body), sep)` with a body of `char_of(code)`, a read of a list of text, a literal, or up to four of these added (`cons[a] + vowels[b]`, `words[i] + " "`) works the body out in its own loop: an ASCII code is written as its byte, a read text appended as it is lent, with no closure call, one-letter text or count per element. Other characters go through their text as before. `wordfreq` −32% instructions, `lz77` −47%, `anagram` −23%, `translit` −16%, `soundex` −10%.

@@ -1,2 +1,0 @@
-Changed
-- A list of numbers written out with some computed (`[k, k + 1]` as a `let mut` grown later, or more than 16 numbers), and a short chain of `push`es and `concat`s onto it, is made whole at once in the Mimic IR and lives on the function's stack when it never leaves the function: no allocation, count or free. `let mut xs = [k]` then three pushes, read by a sum and an index: about 9× fewer instructions; a literal of 22 computed numbers about 50× fewer (it no longer goes through the runtime's generic list).
