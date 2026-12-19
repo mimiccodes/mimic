@@ -6,6 +6,8 @@ Every user-visible change, by version. The plan for the versions ahead is in [do
 
 Step 0.4.4, types everywhere and checks proven away: loops (`for`, `while`, `break`) and compound assignment, lists with their length in their type, maps with their key and value types, constants, assignment into nested lists and records, `random::at`, and a warning where code falls back to dynamic types; and the held-out set (40 programs written plainly, never used for tuning) made faster without a change to them: Mimic's time over C's on one core, as a geometric mean, 1.30× on a dedicated Linux machine (AWS c7a.4xlarge), with no program above 2.40× (`polynomial`), and 1.33–1.42× on GitHub's Linux, macOS and Windows runners, from 3.61×, 3.17× and 3.33× at 0.4.3. Moved with the owner's approval, recorded in docs/versions.md: narrow integers, twice the SIMD lanes and `chacha20` to 0.4.8; `scale`/`filters`' bilateral zero test, `regex`, `rle`'s `⌿`, `huffman` and `qoi` within 1.5× of C to 0.4.5; `http_parse` to 0.4.12.
 
+One known slower case: `fenwick` on AMD Zen 4 and Zen 5 is up to 75% slower than with 0.4.3 (0.063 → 0.107 s on the release gate's machine), as its update loop is now as tight as C's, which runs at the same speed there; on Zen 3, Intel and Apple it is 16–35% faster. Recorded in docs/gaps.md.
+
 ### Added
 
 - `aws-profile.yml`: fenwick's update loop (C variants, and bench/fenwick in C and Mimic) under the hardware counters of a bare-metal Zen 5 machine on AWS (`tools/fwprofile.py`): store-to-load forwarding, pipeline restarts, load and store queue stalls, by hand.
