@@ -1,3 +1,0 @@
-Changed
-- A row of a list of lists changed from its old value and put back (`xs[i] = put(xs[i], j, x)`, `push(xs[i], x)`, or a `concat` of numbers) is changed where the list keeps it when the list and the row are each held once, instead of on a copy of the row: an adjacency list grown with `adj[u] = push(adj[u], v)` no longer copies the row at every push, and a grid's cell set through `g[r] = put(g[r], c, v)` no longer copies its row.
-- On wasm32, a list of lists released by compiled code (`_mimic_release_rows`) went back to the free list of a larger block size (its references counted as 8 bytes, not 4), and a later list handed out from it ran over the block next to it: a row of another list could change. Its size is now counted with the pointer width.
