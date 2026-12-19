@@ -1,2 +1,0 @@
-Changed
-- A `concat` of `concat`s whose first list is made there (`concat(concat(concat([a b c d], key), [n]), nonce)`, chacha20's start list) makes the whole list at once, where the list was made, grown and copied again. A map calling a function value over a list of numbers hands it each number in a box used again when the function kept nothing, so there is no allocation for each element. `chacha20` on one core (Apple M3 Pro): 610 → 507 million instructions.

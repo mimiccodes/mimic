@@ -1,2 +1,0 @@
-Changed
-- Numbers computed again from the same values are reused (new IR pass `reuse`): arithmetic, calls of pure functions, fields holding numbers, and elements of lists of numbers, also across a `push` onto the list and through `with`s and `if`s that leave the field alone. A search whose neighbour helpers each read the queue's head no longer reads it and splits it into column and row four times per cell (flood −19% instructions, maze −4% on an M3).

@@ -1,3 +1,0 @@
-Changed
-- A map keeps each entry in its hash slot (its key and its value side by side), with a byte a slot beside the table saying whether the slot is taken, its key's kind and five bits of its hash: a lookup reads those bytes and only the slot whose byte matches, so a key found reads one line of the table (before: the slot, then the entry elsewhere). Number keys take slots of two words, other keys four. Insertion order (keys, values, printing, iteration) is kept as before, through growth, copies and `remove` (`tests/fixtures/run/map_slots.mim`).
-- In a function the IR compiles, `if has(m, k) { … m[k] … }` looks `k` up once (`Op::MapFind`) and reads the value where it was found (`Op::MapAt`), as the old code generator already did.
