@@ -21,7 +21,7 @@
 use crate::ast::*;
 use crate::glyphs::Prim;
 use crate::codes as C;
-use crate::lexer::{StrPart, Tok, Token, lex};
+use crate::lexer::{StrPart, Tok, Token, keyword, lex};
 use crate::{Diag, Span};
 
 /// Type and variant names start with an uppercase letter; that one rule keeps
@@ -64,7 +64,12 @@ fn respan(e: &mut Expr, span: Span) {
                     *sp = span;
                     respan(value, span);
                     blk(els, span);
+                }                Stmt::While { cond, body, span: sp } => {
+                    *sp = span;
+                    respan(cond, span);
+                    blk(body, span);
                 }
+                Stmt::Break(sp) => *sp = span,
             }
         }
         if let Some(t) = &mut b.tail {
@@ -206,6 +211,130 @@ fn or_else(value: Expr, els: Block) -> Expr {
     Expr { kind: ExprKind::Block(Block { stmts: vec![bind], tail: Some(Box::new(test)), span }), span }
 }
 
+/// `for x in a ‥ b { … }` / `for x in xs { … }` as a `while` over a hidden
+/// counter (the bounds, or the list and its length, computed once, before
+/// the loop): `{ let __hi = b; let mut __i = a; while __i < __hi { let x =
+/// __i; __i = __i + 1; … } }`. The counter moves on before the body, so a
+/// `break` in it leaves nothing to undo.
+fn for_loop(var: String, iter: Expr, body: Block, span: Span) -> Stmt {
+    let at = span.start;
+    let (i, hi, xs) = (format!("__i{at}"), format!("__hi{at}"), format!("__xs{at}"));
+    let path = |n: &str| Expr { kind: ExprKind::Path(vec![n.to_string()]), span };
+    let int = |v: i64| Expr { kind: ExprKind::Int(v), span };
+    let bin = |op: BinOp, a: Expr, b: Expr| Expr { kind: ExprKind::Binary { op, lhs: Box::new(a), rhs: Box::new(b) }, span };
+    let let_ = |n: &str, mutable: bool, value: Expr| Stmt::Let { name: n.to_string(), mutable, ty: None, value, span };
+    let (mut setup, start, element) = match iter.kind {
+        ExprKind::Prim { prim: Prim::Range, args } if args.len() == 2 => {
+            let mut args = args.into_iter();
+            let (a, b) = (args.next().unwrap(), args.next().unwrap());
+            (vec![let_(&hi, false, b)], a, path(&i))
+        }
+        _ => {
+            let len = Expr { kind: ExprKind::Prim { prim: Prim::Len, args: vec![path(&xs)] }, span };
+            let elem = Expr { kind: ExprKind::Index { base: Box::new(path(&xs)), index: Box::new(path(&i)) }, span };
+            (vec![let_(&xs, false, iter), let_(&hi, false, len)], int(0), elem)
+        }
+    };
+    setup.push(let_(&i, true, start));
+    let mut stmts = vec![let_(&var, false, element), Stmt::Assign { name: i.clone(), index: None, value: bin(BinOp::Add, path(&i), int(1)), span }];
+    stmts.extend(body.stmts);
+    if let Some(t) = body.tail {
+        stmts.push(Stmt::Expr(*t));
+    }
+    let lp = Stmt::While { cond: bin(BinOp::Lt, path(&i), path(&hi)), body: Block { stmts, tail: None, span: body.span }, span };
+    setup.push(lp);
+    Stmt::Expr(Expr { kind: ExprKind::Block(Block { stmts: setup, tail: None, span }), span })
+}
+
+/// An assignment to `x`, `xs[i]`, or a place inside them: `g[r][c] = v` is
+/// `g[r] = put(g[r], c, v)` and `s.pos.x = v` is `s = { s with pos: {
+/// s.pos with x: v } }`. With `op`, `+=` and the like: `t op= v` is `t = t op
+/// v`. An index other than a name or a number is computed once, first, in a
+/// hidden `let` (`__k<pos>`), when the place is read as well as written.
+fn assign(target: Expr, op: Option<BinOp>, value: Expr, span: Span) -> PResult<Stmt> {
+    let simple = |e: &Expr| matches!(&e.kind, ExprKind::Path(p) if p.len() == 1);
+    // `x = v` and `xs[i] = v`: the target read nowhere else
+    if op.is_none() {
+        if simple(&target) {
+            let ExprKind::Path(p) = target.kind else { unreachable!() };
+            return Ok(Stmt::Assign { name: p.into_iter().next().unwrap(), index: None, value, span });
+        }
+        if let ExprKind::Index { base, index } = &target.kind {
+            if simple(base) {
+                let ExprKind::Index { base, index } = target.kind else { unreachable!() };
+                let ExprKind::Path(p) = base.kind else { unreachable!() };
+                return Ok(Stmt::Assign { name: p.into_iter().next().unwrap(), index: Some(*index), value, span });
+            }
+            let _ = index;
+        }
+    }
+    let mut lets = Vec::new();
+    let target = hoist(target, &mut lets, span)?;
+    let value = match op {
+        Some(op) => Expr { kind: ExprKind::Binary { op, lhs: Box::new(target.clone()), rhs: Box::new(value) }, span },
+        None => value,
+    };
+    // the new value computed first, into a hidden `let` (unless a name or a
+    // number): the write then reads nothing but the place, so the list or
+    // record on the way is changed in place, not copied
+    let value = if matches!(value.kind, ExprKind::Path(_) | ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_)) {
+        value
+    } else {
+        let key = format!("__v{}", span.start);
+        let vsp = value.span;
+        lets.push(Stmt::Let { name: key.clone(), mutable: false, ty: None, value, span });
+        Expr { kind: ExprKind::Path(vec![key]), span: vsp }
+    };
+    let set = place(target, value, span)?;
+    if lets.is_empty() {
+        return Ok(set);
+    }
+    lets.push(set);
+    Ok(Stmt::Expr(Expr { kind: ExprKind::Block(Block { stmts: lets, tail: None, span }), span }))
+}
+
+/// The target with each index other than a name or a number bound first.
+fn hoist(e: Expr, lets: &mut Vec<Stmt>, span: Span) -> PResult<Expr> {
+    let sp = e.span;
+    match e.kind {
+        ExprKind::Path(ref p) if p.len() == 1 => Ok(e),
+        ExprKind::Index { base, index } => {
+            let base = hoist(*base, lets, span)?;
+            let index = if matches!(index.kind, ExprKind::Path(_) | ExprKind::Int(_)) {
+                *index
+            } else {
+                let key = format!("__k{}_{}", span.start, lets.len());
+                let isp = index.span;
+                lets.push(Stmt::Let { name: key.clone(), mutable: false, ty: None, value: *index, span });
+                Expr { kind: ExprKind::Path(vec![key]), span: isp }
+            };
+            Ok(Expr { kind: ExprKind::Index { base: Box::new(base), index: Box::new(index) }, span: sp })
+        }
+        ExprKind::Field { base, name } => Ok(Expr { kind: ExprKind::Field { base: Box::new(hoist(*base, lets, span)?), name }, span: sp }),
+        _ => Err(Diag::new(&C::BAD_ASSIGN_TARGET, "can assign only to a `let mut` name, an element `xs[i]`, a field `r.f`, or a place inside them (`g[r][c]`, `s.pos.x`)", sp)),
+    }
+}
+
+/// `place = value`, rebuilt outward until the place is a name.
+fn place(target: Expr, value: Expr, span: Span) -> PResult<Stmt> {
+    match target.kind {
+        ExprKind::Path(p) => Ok(Stmt::Assign { name: p.into_iter().next().unwrap(), index: None, value, span }),
+        ExprKind::Index { base, index } => match base.kind {
+            ExprKind::Path(p) if p.len() == 1 => Ok(Stmt::Assign { name: p.into_iter().next().unwrap(), index: Some(*index), value, span }),
+            _ => {
+                let put = Expr { kind: ExprKind::Path(vec!["put".to_string()]), span };
+                let call = Expr { kind: ExprKind::Call { callee: Box::new(put), args: vec![(*base).clone(), *index, value] }, span };
+                place(*base, call, span)
+            }
+        },
+        ExprKind::Field { base, name } => {
+            let with = Expr { kind: ExprKind::With { base: Box::new((*base).clone()), fields: vec![(name, value, span)] }, span };
+            place(*base, with, span)
+        }
+        _ => Err(Diag::new(&C::BAD_ASSIGN_TARGET, "invalid assignment target", target.span)),
+    }
+}
+
 pub fn parse_expr(src: &str) -> Result<Expr, Diag> {
     let toks = lex(src)?;
     let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false };
@@ -287,7 +416,8 @@ impl Parser {
         let t = self.next();
         match t.tok {
             Tok::Ident(s) => Ok((s, t.span)),
-            Tok::Prim(p) => Err(Diag::new(&C::PRIMITIVE_AS_NAME, 
+            Tok::Prim(p) => Err(prim_as_name(
+                p.info().word,
                 format!("`{}` is a built-in primitive ({}) and cannot be used as a name", p.info().word, p.info().glyph),
                 t.span,
             )),
@@ -300,7 +430,7 @@ impl Parser {
     fn decl_ident(&mut self) -> PResult<(String, Span)> {
         let (name, span) = self.ident()?;
         if let Some(p) = Prim::from_word(&name) {
-            return Err(Diag::new(&C::PRIMITIVE_AS_NAME, format!("`{name}` is a built-in primitive ({}) and cannot be used as a name", p.info().glyph), span));
+            return Err(prim_as_name(&name, format!("`{name}` is a built-in primitive ({}) and cannot be used as a name", p.info().glyph), span));
         }
         Ok((name, span))
     }
@@ -364,6 +494,31 @@ impl Parser {
         match self.peek().clone() {
             Tok::Type => Ok(Item::Type(self.type_decl(is_pub, start)?)),
             Tok::Fn => Ok(Item::Fn(self.fn_decl(is_pub, start)?)),
+            // `const width: f64 = 80.0` (`≝`): a function of no arguments,
+            // its name standing for its result wherever it is used
+            Tok::Ident(w) if w == "const" && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Ident(_))) => {
+                self.next();
+                let (name, _) = self.ident()?;
+                let ret = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
+                if !self.eat(&Tok::Assign) && !self.eat(&Tok::Bind) {
+                    return Err(Diag::new(&C::UNEXPECTED_TOKEN, "a constant is written `const name: type = value`", self.span()));
+                }
+                let value = self.expr()?;
+                let span = start.to(self.prev_span());
+                Ok(Item::Fn(FnDecl {
+                    is_const: true,
+                    name,
+                    type_params: Vec::new(),
+                    is_pub,
+                    params: Vec::new(),
+                    ret,
+                    body: Block { stmts: Vec::new(), tail: Some(Box::new(value)), span },
+                    export_c: false,
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                    span,
+                }))
+            }
             // `test "name" { … }`: a test (run by `mimic test`, never part of
             // a build). `test` is a word only here: a variable may be called
             // `test`. It becomes a function named `test name`, which no code
@@ -393,7 +548,7 @@ impl Parser {
                     }
                 }
                 let body = self.block()?;
-                Ok(Item::Fn(FnDecl { name: format!("test {name}"), type_params: vec![], is_pub: false, params, ret: None, body, export_c: false, requires: vec![], ensures: vec![], span: start }))
+                Ok(Item::Fn(FnDecl { is_const: false, name: format!("test {name}"), type_params: vec![], is_pub: false, params, ret: None, body, export_c: false, requires: vec![], ensures: vec![], span: start }))
             }
             Tok::Module => {
                 self.next();
@@ -446,13 +601,14 @@ impl Parser {
                 }
                 let mut fns = Vec::new();
                 let mut includes = Vec::new();
+                let mut structs: Vec<CStruct> = Vec::new();
                 // `as sql`: the namespace its names live in (default `c::`)
                 let alias_of = |p: &mut Self| -> Result<Option<String>, Diag> { if p.eat(&Tok::As) { Ok(Some(p.ident()?.0)) } else { Ok(None) } };
                 // `extern "C" include "math.h"`: a whole header, no braces
                 if let Some(inc) = self.include_directive()? {
                     includes.push(inc);
                     let alias = alias_of(self)?;
-                    return Ok(Item::Extern(ExternBlock { abi, trusted, effect, fns, includes, is_pub, alias, span: start }));
+                    return Ok(Item::Extern(ExternBlock { abi, trusted, effect, fns, includes, is_pub, alias, structs, span: start }));
                 }
                 let alias = alias_of(self)?;
                 self.expect(&Tok::LBrace)?;
@@ -463,6 +619,26 @@ impl Parser {
                     }
                     if let Some(inc) = self.include_directive()? {
                         includes.push(inc);
+                        continue;
+                    }
+                    // `struct pollfd { fd: i32, events: i16, revents: i16 }`
+                    if matches!(self.peek(), Tok::Ident(w) if w == "struct") {
+                        let sstart = self.span();
+                        self.next();
+                        let (sname, _) = self.ident()?;
+                        self.expect(&Tok::LBrace)?;
+                        let mut fields = Vec::new();
+                        loop {
+                            self.skip_newlines();
+                            if self.eat(&Tok::RBrace) {
+                                break;
+                            }
+                            let (fname, _) = self.name_or_word()?;
+                            self.expect(&Tok::Colon)?;
+                            fields.push((fname, self.ty()?));
+                            self.eat(&Tok::Comma);
+                        }
+                        structs.push(CStruct { name: sname, fields, span: sstart.to(self.prev_span()) });
                         continue;
                     }
                     let fstart = self.span();
@@ -499,7 +675,7 @@ impl Parser {
                     fns.push(ExternFn { name, is_pub: fpub, params, variadic, link_name: None, intrinsic, type_params, effects, overlap, sync, ret, span: fstart });
                 }
                 let trusted = trusted || intrinsic;
-                Ok(Item::Extern(ExternBlock { abi, trusted, effect, fns, includes, is_pub, alias, span: start }))
+                Ok(Item::Extern(ExternBlock { abi, trusted, effect, fns, includes, is_pub, alias, structs, span: start }))
             }
             other => Err(Diag::new(&C::UNEXPECTED_TOKEN, 
                 format!("expected an item (`fn`, `module`, `use`, `extern`), found {}", other.describe()),
@@ -619,8 +795,8 @@ impl Parser {
         // everywhere else the word is the primitive, so the function could
         // never be called. C functions keep such names under `c::`.)
         if let Some(p) = Prim::from_word(&name) {
-            return Err(Diag::new(
-                &C::PRIMITIVE_AS_NAME,
+            return Err(prim_as_name(
+                &name,
                 format!("`{name}` is a built-in primitive ({}): a function with this name could never be called, since `{name}(…)` is always the primitive; rename the function", p.info().glyph),
                 name_span,
             ));
@@ -671,7 +847,7 @@ impl Parser {
             }
         }
         let body = self.block()?;
-        Ok(FnDecl { name, type_params, is_pub, params, ret, body, export_c: false, requires, ensures, span: start })
+        Ok(FnDecl { name, type_params, is_pub, params, ret, body, export_c: false, requires, ensures, is_const: false, span: start })
     }
 
     /// `[T, U]` after a type or function name: type parameters (uppercase names).
@@ -706,6 +882,19 @@ impl Parser {
                 let v = self.ty()?;
                 self.expect(&Tok::RBracket)?;
                 return Ok(Type::Map(Box::new(inner), Box::new(v), s));
+            }
+            // `[i64 × 9]` (`[i64 * 9]`): the length in the type
+            if self.eat(&Tok::Star) {
+                let at = self.span();
+                let Tok::Int(n) = self.peek_tok().tok.clone() else {
+                    return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list's length is a whole number: `[i64 × 9]`", at));
+                };
+                if n < 1 {
+                    return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list holds at least one element", at));
+                }
+                self.next();
+                self.expect(&Tok::RBracket)?;
+                return Ok(Type::Sized(Box::new(inner), n as u64, s.to(self.prev_span())));
             }
             self.expect(&Tok::RBracket)?;
             return Ok(Type::Array(Box::new(inner), s));
@@ -769,6 +958,44 @@ impl Parser {
     }
 
     // ---- blocks & statements ------------------------------------------
+
+    /// What a `for` goes over: `a ‥ b` with each bound a whole expression
+    /// (`for j in 1 ‥ n + 1` counts to `n + 1`, as it reads, where an
+    /// expression `1 ‥ n + 1` is `(1 ‥ n) + 1`, the range binding tighter),
+    /// or any expression giving a list.
+    fn for_iterable(&mut self) -> PResult<Expr> {
+        // a `‥` outside brackets before the body's `{`
+        let mut depth = 0i32;
+        let mut at = None;
+        for (k, t) in self.toks.iter().enumerate().skip(self.pos) {
+            match &t.tok {
+                Tok::LParen | Tok::LBracket => depth += 1,
+                Tok::RParen | Tok::RBracket => depth -= 1,
+                Tok::LBrace if depth == 0 => break,
+                Tok::Newline | Tok::Eof => break,
+                Tok::Prim(Prim::Range) if depth == 0 => {
+                    at = Some(k);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(k) = at else { return self.expr() };
+        let start = self.span();
+        // the left bound: up to the `‥` (read as the end of a statement)
+        let range_tok = std::mem::replace(&mut self.toks[k].tok, Tok::Semi);
+        let lo = self.expr();
+        self.toks[k].tok = range_tok;
+        let lo = lo?;
+        if self.pos != k {
+            let s = self.span();
+            return Err(Diag::new(&C::UNEXPECTED_TOKEN, "expected `‥` after the start of the range", s));
+        }
+        self.next();
+        let hi = self.expr()?;
+        let span = start.to(self.prev_span());
+        Ok(Expr { kind: ExprKind::Prim { prim: Prim::Range, args: vec![lo, hi] }, span })
+    }
 
     fn block(&mut self) -> PResult<Block> {
         let start = self.expect(&Tok::LBrace)?;
@@ -878,6 +1105,33 @@ impl Parser {
                 let value = if matches!(self.peek(), Tok::Newline | Tok::Semi | Tok::RBrace) { None } else { Some(self.expr()?) };
                 Ok(Stmt::Return(value, start))
             }
+            // `while cond { … }` (`⟳`), `for x in … { … }` (`∀`), `break`
+            // (`↯`): words a statement starts with, not reserved elsewhere
+            Tok::Ident(w) if w == "while" && !self.toks.get(self.pos + 1).is_some_and(|t| matches!(t.tok, Tok::Bind | Tok::Assign | Tok::Reassign | Tok::LParen | Tok::Dot)) => {
+                self.next();
+                // (the condition must not swallow the `{`)
+                let saved = std::mem::replace(&mut self.nl_ignore, 0);
+                let cond = self.expr();
+                self.nl_ignore = saved;
+                let cond = cond?;
+                let body = self.block()?;
+                Ok(Stmt::While { cond, body, span: start.to(self.prev_span()) })
+            }
+            Tok::Ident(w) if w == "for" && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Ident(_))) && matches!(self.toks.get(self.pos + 2).map(|t| &t.tok), Some(Tok::Ident(k)) if k == "in") => {
+                self.next();
+                let (var, _) = self.decl_ident()?;
+                self.next(); // in
+                let saved = std::mem::replace(&mut self.nl_ignore, 0);
+                let iter = self.for_iterable();
+                self.nl_ignore = saved;
+                let iter = iter?;
+                let body = self.block()?;
+                Ok(for_loop(var, iter, body, start.to(self.prev_span())))
+            }
+            Tok::Ident(w) if w == "break" && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Newline | Tok::Semi | Tok::RBrace | Tok::Eof)) => {
+                self.next();
+                Ok(Stmt::Break(start))
+            }
             Tok::Ident(name) if self.toks.get(self.pos + 1).is_some_and(|t| t.tok == Tok::Bind) => {
                 self.next();
                 self.next();
@@ -886,24 +1140,22 @@ impl Parser {
             }
             _ => {
                 let e = self.expr()?;
+                let compound = match &self.peek_tok().tok {
+                    Tok::AddAssign => Some(BinOp::Add),
+                    Tok::SubAssign => Some(BinOp::Sub),
+                    Tok::MulAssign => Some(BinOp::Mul),
+                    Tok::DivAssign => Some(BinOp::Div),
+                    _ => None,
+                };
+                if let Some(op) = compound {
+                    self.next();
+                    let rhs = self.expr()?;
+                    return assign(e, Some(op), rhs, start.to(self.prev_span()));
+                }
                 if self.at(&Tok::Assign) || self.at(&Tok::Reassign) {
                     self.next();
                     let value = self.expr()?;
-                    return match e.kind {
-                        ExprKind::Path(p) if p.len() == 1 => {
-                            Ok(Stmt::Assign { name: p.into_iter().next().unwrap(), index: None, value, span: start })
-                        }
-                        ExprKind::Index { base, index } => match base.kind {
-                            ExprKind::Path(p) if p.len() == 1 => Ok(Stmt::Assign {
-                                name: p.into_iter().next().unwrap(),
-                                index: Some(*index),
-                                value,
-                                span: start,
-                            }),
-                            _ => Err(Diag::new(&C::BAD_ASSIGN_TARGET, "can only assign to `name[index]`", e.span)),
-                        },
-                        _ => Err(Diag::new(&C::BAD_ASSIGN_TARGET, "invalid assignment target", e.span)),
-                    };
+                    return assign(e, None, value, start);
                 }
                 Ok(Stmt::Expr(e))
             }
@@ -1244,7 +1496,7 @@ impl Parser {
             Type::Named(n, _) | Type::App(n, _, _) => {
                 n.split("::").last().is_some_and(|l| l.starts_with(|c: char| c.is_ascii_uppercase())) || BUILTIN.contains(&n.as_str())
             }
-            Type::Array(..) | Type::Map(..) | Type::Tuple(..) => true,
+            Type::Array(..) | Type::Sized(..) | Type::Map(..) | Type::Tuple(..) => true,
             _ => false,
         };
         let attempt = (|| {
@@ -2078,6 +2330,21 @@ fn with_path(target: Expr, mut segs: Vec<WithSeg>, value: Expr, tmp: &str, depth
     }
 }
 
+/// E0214: a primitive's word declared as a name, with one or two free
+/// names made from the word (`sum_`, `sums`) offered instead.
+fn prim_as_name(word: &str, msg: String, span: Span) -> Diag {
+    let names: Vec<String> = free_names(word).into_iter().map(|n| format!("`{n}`")).collect();
+    let d = Diag::new(&C::PRIMITIVE_AS_NAME, msg, span);
+    if names.is_empty() { d } else { d.help(format!("try a free name: {}", names.join(" or "))) }
+}
+
+/// Names close to a reserved word that are not reserved themselves: the
+/// word with a trailing `_`, and its plural (`sums`, `lens`, `maxes`).
+fn free_names(word: &str) -> Vec<String> {
+    let plural = if word.ends_with(['s', 'x']) || word.ends_with("ch") || word.ends_with("sh") { format!("{word}es") } else { format!("{word}s") };
+    [format!("{word}_"), plural].into_iter().filter(|n| Prim::from_word(n).is_none() && keyword(n).is_none()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2169,6 +2436,25 @@ mod tests {
         let f = parse_file("§ main\nƒ main() {\n  mut x ← 1\n  x ↩ x + 1\n  print(x)\n}\n").unwrap();
         assert_eq!(f.module.name, "main");
         assert_eq!(f.module.items.len(), 1);
+    }
+
+    #[test]
+    fn primitive_as_name_suggests_free_names() {
+        for (src, word, names) in [
+            ("module main\nfn main() { let sum = 3 }", "sum", "`sum_` or `sums`"),
+            ("module main\nfn f(max: i64) -> i64 { max }", "max", "`max_` or `maxes`"),
+            ("module main\nfn matmul(a: i64) -> i64 { a }", "matmul", "`matmul_` or `matmuls`"),
+        ] {
+            let d = parse_file(src).expect_err(src);
+            assert_eq!(d.code.id, "E0214", "{src}");
+            assert!(d.msg.starts_with(&format!("`{word}` is a built-in primitive")), "{}", d.msg);
+            assert_eq!(d.help, [format!("try a free name: {names}")], "{src}");
+        }
+        for p in crate::glyphs::PRIMS {
+            for n in free_names(p.word) {
+                assert!(Prim::from_word(&n).is_none() && keyword(&n).is_none(), "{n}");
+            }
+        }
     }
 
     #[test]

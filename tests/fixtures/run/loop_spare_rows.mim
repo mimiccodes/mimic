@@ -1,0 +1,27 @@
+module main
+
+// a step making its row from the last one writes into the row the step
+// before let go (two in turn); a row still held elsewhere is never reused;
+// loops inside loops keep spares of their own
+
+type S = { i: i64, row: [i64] }
+
+fn step(s: S) -> S {
+    let prev = s.row
+    { s with i: s.i + 1, row: ⍳ (≢ prev) ¨ (c => (prev[c] * 31 + prev[(c + 7) % (≢ prev)] + s.i) % 1000003) }
+}
+
+fn inner(k: i64) -> i64 {
+    let s = S { i: k, row: ⍳ 700 ¨ (c => c + k) } ▷ evolve(5, step)
+    s.row ▷ +/
+}
+
+fn main() {
+    let first = S { i: 0, row: ⍳ 1000 ¨ (c => c) }
+    let kept = first ▷ evolve(3, step)
+    let last = kept ▷ evolve(40, step)
+    print(kept.row ▷ +/)
+    print(last.row ▷ +/)
+    print(first.row ▷ +/)
+    print(⍳ 6 ¨ (k => inner(k)) ▷ evolve(4, xs => ⍳ (≢ xs) ¨ (j => xs[j] + inner(j))))
+}

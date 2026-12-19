@@ -1,0 +1,28 @@
+module main
+
+// a kernel whose length is known only when running, and whose function
+// divides by a number written in the program: a copy counting its index in
+// 32 bits, taken while the index fits, with the same results (negative
+// numbers, floored `%` and `div`, products past 32 bits)
+
+fn weigh(bs: [u8]) -> i64 {
+    ⍳ (≢ bs) ¨ (i => bs[i] * (i % 251 + 1)) ▷ +/
+}
+
+fn mixed(n: i64, k: i64) -> i64 {
+    ⍳ n ¨ (i => (i - k) % 7 * ((i - k) div 13) + (i * 2654435761) % 1000003) ▷ +/
+}
+
+fn table(n: i64) -> [i64] {
+    ⍳ n ¨ (i => (i * i) % 65537 - i div 3)
+}
+
+fn main() {
+    let n = 50000 + (≢ "a runtime length")
+    let bs = bytes::from(⍳ n ¨ (i => i * 13 % 256))
+    print(weigh(bs))
+    print(mixed(n, 25000))
+    print(mixed(n, ¯7))
+    let t = table(n)
+    print((t ▷ +/, t[0], t[n - 1], t ↑ 5))
+}

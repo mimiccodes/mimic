@@ -1,0 +1,11 @@
+// expect-panic: ⍳ (iota) of a negative number
+module main
+
+// join(⍳ n ¨ f, sep) stops on a negative count, as ⍳ does
+
+fn word(k: i64) -> str { "{k}" }
+
+fn main() {
+    let n = parse_int("-3") else { 0 }
+    print(join(⍳ n ¨ (k => word(k)), ","))
+}

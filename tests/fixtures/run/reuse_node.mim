@@ -1,0 +1,90 @@
+module main
+
+// a variant taken apart and built again from its parts in a `match`
+// (reused in place when nothing else holds it): trees kept and changed,
+// the scrutinee as an arm's value, a field replaced, a name used twice,
+// a guard that fails, text and float fields
+
+type Tree = Leaf | Node(Tree, i64, Tree)
+
+fn insert(t: Tree, key: i64) -> Tree {
+    match t {
+        Leaf => Node(Leaf, key, Leaf),
+        Node(l, v, r) if key < v => Node(insert(l, key), v, r),
+        Node(l, v, r) if key > v => Node(l, v, insert(r, key)),
+        _ => t,
+    }
+}
+
+fn size(t: Tree) -> i64 {
+    match t {
+        Leaf => 0,
+        Node(l, _, r) => 1 + size(l) + size(r),
+    }
+}
+
+fn keys(t: Tree) -> [i64] {
+    match t {
+        Leaf => [],
+        Node(l, v, r) => concat(push(keys(l), v), keys(r)),
+    }
+}
+
+// the left side dropped, the key doubled
+fn prune(t: Tree) -> Tree {
+    match t {
+        Node(_, v, r) => Node(Leaf, v * 2, r),
+        _ => t,
+    }
+}
+
+// the right side made a copy of the left
+fn mirror_left(t: Tree) -> Tree {
+    match t {
+        Node(l, v, _) => Node(l, v, l),
+        _ => t,
+    }
+}
+
+fn build(t: Tree, xs: [i64], i: i64) -> Tree {
+    if i == ≢ xs { t } else { build(insert(t, xs[i]), xs, i + 1) }
+}
+
+type Items = Empty | Entry(str, f64, Items)
+
+fn rename(it: Items, suffix: str) -> Items {
+    match it {
+        Entry(name, price, rest) if price > 1.0 => Entry(name + suffix, price * 2.0, rename(rest, suffix)),
+        Entry(name, price, rest) => Entry(name, price, rename(rest, suffix)),
+        _ => it,
+    }
+}
+
+fn items(it: Items) -> str {
+    match it {
+        Empty => "",
+        Entry(n, p, rest) => "{n}={p} " + items(rest),
+    }
+}
+
+fn main() {
+    let t = build(Leaf, [50 30 70 20 40 60 80 30 50], 0)
+    print(keys(t))
+    // t is still held: inserting into it must leave it as it was
+    let u = insert(t, 45)
+    print(keys(t))
+    print(keys(u))
+    print("{size(t)} {size(u)}")
+    let p = prune(u)
+    print(keys(p))
+    print(keys(u))
+    let m = mirror_left(build(Leaf, [5 3 8 1 4], 0))
+    print("{keys(m)} {size(m)}")
+    let big = build(Leaf, ⍳ 2000 ¨ (i => (i * 7919) % 10007), 0)
+    print(size(big))
+    let it = Entry("tea", 2.5, Entry("cup", 0.5, Entry("pot", 9.0, Empty)))
+    let r = rename(it, "!")
+    print(items(r))
+    print(items(it))
+    print(items(rename(Entry("one", 3.0, Empty), "?")))
+}

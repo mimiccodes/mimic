@@ -1,0 +1,140 @@
+# The held-out set measured for a release (BENCHMARK.md, rule 9): on a
+# dedicated AWS machine instead of GitHub's shared runners, with a published
+# Mimic installed as users install it, many rounds per program, each
+# program's median and 95% confidence interval, the system's C compiler
+# next to the baseline, and the machine and software written next to the
+# numbers. The machine is ended when the job ends, whatever happens. By hand
+# from main; from dev by a push that changes .github/aws-heldout.request (one
+# line: the Mimic to measure, then optionally the EC2 type, the arch, the
+# rounds and the span): GitHub starts a workflow by hand only from the
+# default branch.
+name: aws-heldout
+
+on:
+  push:
+    branches: [dev]
+    paths: [".github/aws-heldout.request"]
+  workflow_dispatch:
+    inputs:
+      mimic:
+        description: "the Mimic to measure: a release (0.4.4), 'preview' or 'nightly'"
+        required: true
+      instance_type:
+        description: "EC2 type (c7a.4xlarge: 16 real AMD cores, no hyper-threads; c8g.4xlarge: 16 Graviton4 cores, arch arm64)"
+        default: c7a.4xlarge
+      arch:
+        description: "x86_64 or arm64"
+        default: x86_64
+      rounds:
+        description: "at least this many rounds per program"
+        default: "10"
+      span:
+        description: "rounds go on until each version has run this many seconds (at most 60 rounds)"
+        default: "5"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  # what to measure: the inputs by hand, the request file on a push
+  want:
+    runs-on: ubuntu-24.04
+    outputs:
+      mimic: ${{ steps.w.outputs.mimic }}
+      type: ${{ steps.w.outputs.type }}
+      arch: ${{ steps.w.outputs.arch }}
+      rounds: ${{ steps.w.outputs.rounds }}
+      span: ${{ steps.w.outputs.span }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: w
+        env:
+          MIMIC: ${{ inputs.mimic }}
+          TYPE: ${{ inputs.instance_type }}
+          ARCH: ${{ inputs.arch }}
+          ROUNDS: ${{ inputs.rounds }}
+          SPAN: ${{ inputs.span }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            read -r MIMIC TYPE ARCH ROUNDS SPAN < .github/aws-heldout.request || true
+          fi
+          TYPE=${TYPE:-c7a.4xlarge} ARCH=${ARCH:-x86_64} ROUNDS=${ROUNDS:-10} SPAN=${SPAN:-5}
+          case "$MIMIC" in nightly|preview|[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::not a Mimic to measure: $MIMIC"; exit 1 ;; esac
+          case "$ARCH" in x86_64|arm64) ;; *) echo "::error::not an arch: $ARCH"; exit 1 ;; esac
+          case "$ROUNDS$SPAN" in *[!0-9]*) echo "::error::rounds and span are whole numbers"; exit 1 ;; esac
+          case "$TYPE" in *[!a-z0-9.-]*) echo "::error::not an EC2 type: $TYPE"; exit 1 ;; esac
+          { echo "mimic=$MIMIC"; echo "type=$TYPE"; echo "arch=$ARCH"; echo "rounds=$ROUNDS"; echo "span=$SPAN"; } >> "$GITHUB_OUTPUT"
+          echo "measure: $MIMIC on $TYPE ($ARCH), $ROUNDS rounds, $SPAN s"
+
+  machine:
+    needs: want
+    uses: ./.github/workflows/aws-runner.yml
+    with:
+      action: start
+      instance_type: ${{ needs.want.outputs.type }}
+      arch: ${{ needs.want.outputs.arch }}
+      # not spot: a measurement taken back halfway is lost
+      spot: false
+      max_minutes: 180
+    secrets: inherit
+
+  heldout:
+    needs: [want, machine]
+    runs-on: [self-hosted, "${{ needs.machine.outputs.label }}"]
+    timeout-minutes: 170
+    env:
+      BENCH_MACHINE: "AWS ${{ needs.want.outputs.type }} (dedicated to this run)"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The machine
+        run: |
+          {
+            echo "### $BENCH_MACHINE: $(nproc) cores"
+            lscpu | sed -n 's/^Model name: *//p'
+            echo "Frequency governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo 'none (set by the hypervisor)')"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Mimic and the system's C compiler
+        env:
+          WHICH: ${{ needs.want.outputs.mimic }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq build-essential > /dev/null
+          case "$WHICH" in
+            preview) flag="--preview" ;;
+            nightly) flag="--nightly" ;;
+            *) flag="--version $WHICH" ;;
+          esac
+          curl -fsSL https://mimic.codes/install.sh | sh -s -- $flag
+          ~/.mimic/bin/mimic --version
+          cc --version | head -1
+
+      - name: The held-out set
+        continue-on-error: true
+        run: MIMIC_EXE="$HOME/.mimic/bin/mimic" python3 bench/run.py --heldout --system-cc --runs ${{ needs.want.outputs.rounds }} --span ${{ needs.want.outputs.span }} --most-runs 60 --json heldout.json
+
+      - name: Results
+        if: always()
+        run: cat bench/results-heldout.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "(no results)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: heldout-aws-${{ needs.want.outputs.type }}
+          path: |
+            bench/results-heldout.md
+            heldout.json
+          if-no-files-found: ignore
+
+  done:
+    needs: [machine, heldout]
+    if: always()
+    uses: ./.github/workflows/aws-runner.yml
+    with:
+      action: stop
+      instance: ${{ needs.machine.outputs.instance }}
+      purpose: held-out set for a release
+    secrets: inherit

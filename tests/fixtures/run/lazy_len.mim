@@ -1,0 +1,24 @@
+module main
+
+// A `let` of a list made from a variable's length, used once: fused into
+// its use, not made (and the variable read there too, never moved away
+// before it).
+
+fn eat(xs: [i64]) -> [i64] { push(xs, 5) }
+
+fn main() {
+    let t = ⍳ 3000 ¨ (k => char_of(97 + k % 26)) ▷ join("")
+    let b = bytes::of_text(t)
+    let weights = (⍳ (≢ b)) % 255 + 1
+    print(b * weights ▷ +/)
+    let xs = ⍳ 10 ¨ (k => k * k)
+    let w = ⍳ (≢ xs) % 3
+    let ys = eat(xs)
+    print(ys)
+    print(w * 2 ▷ +/)
+    print(≢ w)
+    let zs = ⍳ 7 ¨ (k => 10 - k)
+    let half = (⍳ (≢ zs)) * 2
+    print(zs + half)
+    print(zs)
+}

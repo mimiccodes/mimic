@@ -1,0 +1,42 @@
+module main
+
+// chars of ASCII and longer UTF-8 characters, and stacks pushed and popped
+// back and forth over the sizes their blocks come in
+
+fn depth_walk(cs: [str], i: i64, stack: [str], log: [i64]) -> [i64] {
+    if i == ≢ cs {
+        push(log, ≢ stack)
+    } else if cs[i] == "(" {
+        depth_walk(cs, i + 1, push(stack, cs[i]), push(log, ≢ stack + 1))
+    } else {
+        depth_walk(cs, i + 1, stack ↓ ¯1, push(log, ≢ stack - 1))
+    }
+}
+
+fn swing(n: i64, k: i64, xs: [i64]) -> [i64] {
+    if n == 0 { xs } else if n % 3 == 0 { swing(n - 1, k + 1, xs ↓ ¯1) } else { swing(n - 1, k + 1, push(xs, k)) }
+}
+
+fn front(n: i64, xs: [i64]) -> [i64] {
+    if n == 0 { xs } else { front(n - 1, push(xs, n) ↓ 2) }
+}
+
+fn main() {
+    print(chars("ab(c)"))
+    print(chars("héllo wörld ✓ 🎉!"))
+    print(≢ chars("日本語テキスト"))
+    print(chars(""))
+    print(chars("é") ¨ (c => ≢ c))
+    let s = "(((())(((()))))((()()(((((((((())))))))))))"
+    print(depth_walk(chars(s), 0, [], []))
+    let sw = swing(200, 0, [])
+    print(≢ sw)
+    print(+/ sw)
+    print(front(40, ⍳ 20))
+    let words = ["a" "bb" "ccc" "dddd" "eeeee" "ffffff" "ggggggg" "hhhhhhhh" "iiiiiiiii" "jjjjjjjjjj"]
+    print(words ↓ ¯7)
+    print((words ↓ ¯3) ↓ ¯4)
+    let t = "abcdefghijklmnopqrstuvwxyz0123456789"
+    print(t ↓ ¯30)
+    print(t ↓ 30)
+}

@@ -1,0 +1,27 @@
+module main
+
+// `let (a, b, c) = (x, y, z)`: each part evaluated in order and bound,
+// no tuple made; lists and text taken from a record stay usable, and the
+// record after them
+
+type T = { i: i64, name: str, row: [i64] }
+
+fn say(s: str, v: i64) -> i64 {
+    print(s)
+    v
+}
+
+fn step(t: T) -> T {
+    let (x, name, prev) = (t.row[t.i], t.name, t.row)
+    let (_, y) = (say("first", 1), say("second", x + 1))
+    { t with i: t.i + 1, name: name + "!", row: prev ¨ (v => v + y) }
+}
+
+fn main() {
+    let t = T { i: 0, name: "row", row: [1 2 3 4] } ▷ evolve(3, step)
+    print(t.name)
+    print(t.row)
+    let (a, b) = (t.row, t.row ▷ +/)
+    print(a)
+    print(b)
+}

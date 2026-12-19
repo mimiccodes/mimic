@@ -1,0 +1,22 @@
+module main
+
+// text compared with a one-letter literal, on either side, against
+// empty text, longer text, letters around it and bytes above 127
+
+fn row(t: str) -> str {
+    let a = "{t < "m"} {t <= "m"} {t > "m"} {t >= "m"} {t == "m"} {t != "m"}"
+    let b = "{"m" < t} {"m" <= t} {"m" > t} {"m" >= t} {"m" == t} {"m" != t}"
+    "{a} | {b}"
+}
+
+fn count_digits(cs: [str], i: i64, n: i64) -> i64 {
+    if i == ≢ cs { n } else if cs[i] >= "0" and cs[i] <= "9" { count_digits(cs, i + 1, n + 1) } else { count_digits(cs, i + 1, n) }
+}
+
+fn main() {
+    let ts = ["" "a" "l" "m" "ma" "mz" "n" "z" "é" "~" "M"]
+    ts ¨ (t => print("[{t}] {row(t)}"))
+    print(count_digits(chars("a1b22c333 é9"), 0, 0))
+    print(" " < "!")
+    print("é" > "z")
+}

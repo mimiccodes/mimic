@@ -25,6 +25,7 @@ mimic audit --format sarif > audit.sarif
 | Q06 | duplicated-code | note | Two functions with the same body |
 | Q07 | wider-effects | note | C functions on numbers declared with effects: maybe `pure` |
 | Q08 | trusted-pointer | warning | A `trusted` C function that takes a pointer |
+| Q09 | dynamic-type | note | A value whose type is not known when compiling, where it starts and why (boxed and checked as the program runs) |
 | S01 | shell-injection | error | `os::shell` with a command built from data |
 | S02 | path-from-request | error | A file opened with a path from an HTTP request |
 | S03 | secret-in-source | error | Passwords, tokens and private keys in the code |

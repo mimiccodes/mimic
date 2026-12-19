@@ -1,0 +1,13 @@
+// expect-panic: a byte is an integer from 0 to 255
+module main
+
+type S = { i: i64, f: [u8] }
+
+fn step(s: S) -> S {
+    { s with i: s.i + 1, f: put(s.f, 0, s.i * 100) }
+}
+
+fn main() {
+    let s = S { i: 0, f: bytes::of_text("ab") } ▷ settle(step, s => s.i == 5)
+    print(s.f)
+}

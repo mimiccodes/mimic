@@ -1,0 +1,7 @@
+// expect-error: E0401 cannot index a number: `px` is each number of the matrix, not a row
+module main
+
+fn main() {
+    let m = ⍳ 6 ▷ reshape([2 3])
+    print(m ¨ (px => px[0]))
+}

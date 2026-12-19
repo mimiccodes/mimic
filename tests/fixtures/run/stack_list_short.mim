@@ -1,0 +1,26 @@
+module main
+
+// a list whose length is known only when running, kept in its function:
+// a short one on the stack (up to 256 elements), a longer one on the heap,
+// the same results either way
+
+fn spread(k: i64, n: i64) -> i64 {
+    let xs = ⍳ n ¨ (i => (i * k + 3) % 101)
+    let ys = ⍳ n ¨ (i => xs[n - 1 - i] * 3)
+    (xs ▷ +/) + ≢ xs + (if n > 0 { xs[k % n] + ys[0] } else { 0 })
+}
+
+// floats: the same, a block of f64
+fn halves(k: i64, n: i64) -> f64 {
+    let xs = ⍳ n ¨ (i => (i + k) * 0.5)
+    (xs ▷ +/) + (if n > 0 { xs[n - 1] } else { 0.0 })
+}
+
+fn main() {
+    let sizes = [0, 1, 12, 255, 256, 257, 300, 5000]
+    for n in sizes {
+        let m = parse_int("{n}") else { 0 }
+        print(⍳ 50 ¨ (k => spread(k, m)) ▷ +/)
+        print(⍳ 50 ¨ (k => halves(k, m)) ▷ +/)
+    }
+}

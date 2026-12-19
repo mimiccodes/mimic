@@ -1,0 +1,18 @@
+// expect-panic: index 3 out of bounds for length 3
+module main
+
+// a write past the end of a list of f64 a loop holds: stops the program at
+// the first index out of range, after the steps before it
+
+fn fill(n: i64) -> [f64] {
+    let mut xs = 0.0 ⥊ [3]
+    for i in 0 ‥ n {
+        xs[i] = i * 0.5
+    }
+    xs
+}
+
+fn main() {
+    print(fill(3))
+    print(fill(5))
+}

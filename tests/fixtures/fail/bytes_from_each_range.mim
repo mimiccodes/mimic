@@ -1,0 +1,14 @@
+// expect-panic: bytes::from: 300 at index 2007 is not a byte (0 … 255)
+module main
+
+// bytes::from(flatten(⍳ n ¨ f)), f a lambda capturing: each block's bytes
+// written as it is made; the first number that is not a byte, in order,
+// is reported at its index over the whole
+
+fn block(base: i64, b: i64) -> [i64] { ⍳ 8 ¨ (j => if b == 250 and j == 7 { 300 } else if b == 900 { 999 } else { (base + b + j) % 256 }) }
+
+fn main() {
+    let base = 3
+    let bs = bytes::from(flatten(⍳ 1000 ¨ (b => block(base, b))))
+    print(≢ bs)
+}

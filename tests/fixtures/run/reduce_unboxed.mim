@@ -1,0 +1,35 @@
+module main
+
+// +/ ×/ ⌈/ ⌊/ of lists of integers and truth values (short, empty
+// and long), each to an integer in a register.
+
+fn total(xs: [i64]) -> i64 { +/ xs }
+fn prod(xs: [i64]) -> i64 { ×/ xs }
+fn most(xs: [i64]) -> i64 { ⌈/ xs }
+fn least(xs: [i64]) -> i64 { ⌊/ xs }
+fn trues(m: [bool]) -> i64 { +/ m }
+fn every(m: [bool]) -> bool { all(m) }
+fn some(m: [bool]) -> bool { any(m) }
+
+fn main() {
+    print(total([3 -1 4 1 5]))
+    print(total([]))
+    print(prod([2 3 7]))
+    print(prod([]))
+    print(most([3 -9 12 4]))
+    print(least([3 -9 12 4]))
+    print(trues([true false true true]))
+    print(every([true true]))
+    print(every([true false]))
+    print(every([]))
+    print(some([false false]))
+    print(some([false true]))
+    let big = ⍳ 1000000
+    print(total(big))
+    print(most(big))
+    print(least(big ¨ (x => 500000 - x)))
+    print(trues(big ¨ (x => x % 3 == 0)))
+    print(every(big ¨ (x => x >= 0)))
+    print(prod(⍳ 40 ¨ (x => x % 3 + 1)))
+    print(total([9223372036854775807 1]))
+}

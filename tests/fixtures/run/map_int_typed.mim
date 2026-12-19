@@ -1,0 +1,26 @@
+module main
+
+// a map of whole numbers to whole numbers read and written with numbers
+// (`has`, `m[k]`, `m[k] = v`): counted in place, a shared map copied first,
+// negative keys, keys and values in insertion order
+
+fn count(n: i64) -> [i64: i64] {
+    let mut m: [i64: i64] = [:]
+    for i in 0 ‥ n {
+        let k = (i * 7919) % 13 - 6
+        m[k] = (if has(m, k) { m[k] } else { 0 }) + i
+    }
+    m
+}
+
+fn main() {
+    let a = count(100)
+    print((≢ a, keys(a), values(a)))
+    let mut b = a
+    b[0] = 1
+    b[99] = 2
+    print((a[0], b[0], has(a, 99), has(b, 99), b[99], ≢ b))
+    let mut c: [i64: i64] = [5: 50, ¯5: ¯50]
+    c[5] = c[5] + c[¯5]
+    print((c[5], c[¯5], has(c, 6)))
+}

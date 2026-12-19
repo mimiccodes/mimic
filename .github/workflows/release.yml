@@ -157,6 +157,8 @@ jobs:
             cp target/release/mimic tools/release/install.sh "dist/$name/"
             chmod +x "dist/$name/install.sh"
           fi
+          # (the changelog fragments not yet gathered, gathered first)
+          "$(command -v python3 || command -v python)" tools/changelog.py
           cp LICENSE NOTICE README.md CHANGELOG.md "dist/$name/"
           cd dist
           if [ "$RUNNER_OS" = Windows ]; then
@@ -220,7 +222,10 @@ jobs:
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
           cd ..
-          # this version's section of CHANGELOG.md, then how to install
+          # the changelog fragments not yet gathered (changes/) into
+          # CHANGELOG.md's Unreleased, then this version's section of it,
+          # then how to install
+          python3 tools/changelog.py
           VERSION=$VERSION python3 - <<'PY' > notes.md
           import os, re
           v = os.environ["VERSION"]

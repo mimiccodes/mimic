@@ -1,0 +1,84 @@
+module main
+
+// lists written out with numbers computed, or grown by pushes, that leave
+// their function stay on the heap: returned, chosen by an `if`, kept in a
+// record or a list, captured, sent on a channel, kept by the function they
+// are lent to, or changed after being lent; each is read after later calls
+// made lists of their own
+
+type Box = { xs: [i64], n: i64 }
+
+fn made(k: i64) -> [i64] {
+    let mut xs = [k]
+    xs = push(xs, k + 1)
+    push(xs, k + 2)
+}
+
+fn chosen(k: i64) -> [i64] {
+    let a = concat([k k], [1 2])
+    let b = concat([k k], [3 4 5])
+    if k % 2 == 0 { a } else { b }
+}
+
+fn boxed(k: i64) -> Box {
+    let xs = push([k k + 1], k + 2)
+    Box { xs: xs, n: xs ▷ +/ }
+}
+
+fn rows(k: i64) -> [[i64]] {
+    let a = push([k k], 1)
+    let b = push([k k], 2)
+    [a, b]
+}
+
+fn hold(xs: [i64]) -> [i64] { xs }
+
+fn lent(k: i64) -> [i64] {
+    let xs = push([k k * 2], 3)
+    hold(xs)
+}
+
+fn adder(k: i64) -> fn(i64) -> i64 {
+    let xs = push([k k * 2], k * 3)
+    i => xs[i % 3] + 1
+}
+
+fn changed(k: i64) -> i64 {
+    let xs = push([k k + 1], k + 2)
+    let s = total(xs)
+    let ys = put(xs, 0, 100)
+    s + ys[0] + xs[0] + total(ys)
+}
+
+fn total(xs: [i64]) -> i64 { +/ xs }
+
+fn sent(tx: chan::Sender[[i64]], k: i64) -> i64 {
+    let xs = push([k k + 1], k + 2)
+    chan::send(tx, xs)
+    xs ▷ +/
+}
+
+fn main() {
+    let ms = ⍳ 4 ¨ (k => made(k))
+    print(ms ¨ (m => m ▷ +/))
+    print(⍳ 4 ¨ (k => chosen(k) ▷ +/))
+    let bs = ⍳ 4 ¨ (k => boxed(k))
+    print(bs ¨ (b => b.n + b.xs[2]))
+    let r = rows(5)
+    let r2 = rows(6)
+    print("{r[0]} {r[1]} {r2[1]}")
+    let l = lent(4)
+    let l2 = lent(5)
+    print("{l} {l2}")
+    let f = adder(3)
+    let g = adder(5)
+    print(f(10) + g(29))
+    print(⍳ 4 ¨ changed)
+    let (tx, rx) = chan::new[[i64]]()
+    let s = sent(tx, 7) + sent(tx, 9)
+    chan::close(tx)
+    let a = chan::receive(rx)
+    let b = chan::receive(rx)
+    let m = made(1)
+    print("{s} {a} {b} {m}")
+}

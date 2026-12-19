@@ -102,6 +102,16 @@ static mim_val *impl_io_set_env(mim_val *name, mim_val *value) {
     return mim_bool(!io_failed);
 }
 
+static mim_val *impl_io_unset_env(mim_val *name) {
+    io_clear();
+#ifdef _WIN32
+    if (_putenv_s(io_path(name, "unset_env"), "") != 0) io_fail("unset_env", io_path(name, "unset_env"));
+#else
+    if (unsetenv(io_path(name, "unset_env")) != 0) io_fail("unset_env", io_path(name, "unset_env"));
+#endif
+    return mim_bool(!io_failed);
+}
+
 /* print to standard error (a newline follows) */
 static mim_val *impl_eprint(mim_val *v) {
     fflush(stdout);
@@ -1243,6 +1253,7 @@ mim_val *mim_std_os_env(mim_val *name) {
 }
 
 mim_val *mim_std_os_set_env(mim_val *name, mim_val *value) { return io_result(impl_io_set_env(name, value)); }
+mim_val *mim_std_os_unset_env(mim_val *name) { return io_result(impl_io_unset_env(name)); }
 mim_val *mim_std_os_exit(mim_val *code) { return impl_exit(code); }
 mim_val *mim_std_os_pid(void) { return impl_pid(); }
 
@@ -1357,6 +1368,99 @@ mim_val *mim_std_bytes_from(mim_val *xs) {
             mim_panic(buf);
         }
         ((uint8_t *)r->data)[i] = (uint8_t)v;
+    }
+    return r;
+}
+
+/* bytes::from(flatten(xss)), xss a list of lists of integers (the
+ * compiler's typed map): each list's numbers written as bytes in turn,
+ * checked as bytes::from checks them (the index counted over the whole),
+ * with no joined list of i64 in between */
+mim_val *mim_std_bytes_from_lists(mim_val *xss) {
+    need(xss, "bytes::from");
+    if (xss->rank != 1) mim_panic("bytes::from: expected a list of integers");
+    if (xss->len == 0) return alloc(MIM_U8, 1, 0);
+    if (xss->dtype != MIM_BOXED) return mim_std_bytes_from(xss);
+    mim_val **xs = (mim_val **)xss->data;
+    int64_t total = 0;
+    for (int64_t p = 0; p < xss->len; p++) {
+        mim_val *x = xs[p];
+        if (!x || x->rank != 1 || IS_HANDLES(x) || IS_FLOAT(x->dtype)) mim_panic("bytes::from: expected a list of integers");
+        total += x->len;
+    }
+    mim_val *r = alloc(MIM_U8, 1, total);
+    uint8_t *out = (uint8_t *)r->data;
+    int64_t at = 0;
+    for (int64_t p = 0; p < xss->len; p++) {
+        mim_val *x = xs[p];
+        int64_t n = x->len;
+        if (x->dtype == MIM_U8) {
+            if (n) memcpy(out + at, x->data, (size_t)n);
+            at += n;
+            continue;
+        }
+        if (x->dtype == MIM_I64) {
+            const int64_t *d = (const int64_t *)x->data;
+            uint64_t bad = 0;
+            for (int64_t i = 0; i < n; i++) {
+                bad |= (uint64_t)d[i];
+                out[at + i] = (uint8_t)d[i];
+            }
+            if (!(bad >> 8)) {
+                at += n;
+                continue;
+            }
+        }
+        for (int64_t i = 0; i < n; i++, at++) {
+            int64_t v = geti(x, i);
+            if (v < 0 || v > 255) {
+                mim_release(r);
+                char buf[128];
+                snprintf(buf, sizeof buf, "bytes::from: %lld at index %lld is not a byte (0 … 255)", (long long)v, (long long)at);
+                mim_panic(buf);
+            }
+            out[at] = (uint8_t)v;
+        }
+    }
+    return r;
+}
+
+/* bytes::try_from: as bytes::from, an Err naming the first value that is
+ * not a byte instead of stopping the program */
+mim_val *mim_std_bytes_try_from(mim_val *xs) {
+    need(xs, "bytes::try_from");
+    if (xs->rank != 1 || IS_HANDLES(xs) || IS_FLOAT(xs->dtype)) mim_panic("bytes::try_from: expected a list of integers");
+    mim_val *r = alloc(MIM_U8, 1, xs->len);
+    for (int64_t i = 0; i < xs->len; i++) {
+        int64_t v = geti(xs, i);
+        if (v < 0 || v > 255) {
+            mim_release(r);
+            char buf[128];
+            snprintf(buf, sizeof buf, "%lld at index %lld is not a byte (0 … 255)", (long long)v, (long long)i);
+            return err_of(buf);
+        }
+        ((uint8_t *)r->data)[i] = (uint8_t)v;
+    }
+    return ok_of(r);
+}
+
+/* bytes::clamped: each value limited to 0 … 255; a float rounded to the
+ * nearest whole number first (NaN is 0) */
+mim_val *mim_std_bytes_clamped(mim_val *xs) {
+    need(xs, "bytes::clamped");
+    if (xs->rank != 1 || IS_HANDLES(xs)) mim_panic("bytes::clamped: expected a list of numbers");
+    mim_val *r = alloc(MIM_U8, 1, xs->len);
+    uint8_t *d = (uint8_t *)r->data;
+    if (IS_FLOAT(xs->dtype)) {
+        for (int64_t i = 0; i < xs->len; i++) {
+            double v = getf(xs, i);
+            d[i] = !(v > 0) ? 0 : v >= 255 ? 255 : (uint8_t)(v + 0.5);
+        }
+    } else {
+        for (int64_t i = 0; i < xs->len; i++) {
+            int64_t v = geti(xs, i);
+            d[i] = v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v;
+        }
     }
     return r;
 }
@@ -1850,6 +1954,15 @@ static int tm_have_saved;
 static void tm_restore(void) {
     if (tm_have_saved) SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), tm_saved);
 }
+/* Ctrl-C or the console closed: the console mode restored first (the
+ * default action ends the process without running atexit) */
+static BOOL WINAPI tm_on_ctrl(DWORD kind) {
+    (void)kind;
+    tm_restore();
+    fputs("\x1b[?25h\x1b[?1049l", stdout);
+    fflush(stdout);
+    return FALSE;
+}
 #elif !defined(__wasi__)
 #include <termios.h>
 #include <sys/ioctl.h>
@@ -1858,6 +1971,33 @@ static struct termios tm_saved;
 static int tm_have_saved;
 static void tm_restore(void) {
     if (tm_have_saved) tcsetattr(0, TCSANOW, &tm_saved);
+}
+/* Ctrl-C (SIGINT), SIGTERM or the terminal closed while in raw mode: the
+ * default action ends the program without running atexit, which left the
+ * terminal raw, the cursor hidden and the alternate screen up (reported by
+ * a user). The terminal restored, the cursor shown, the normal screen back,
+ * then the signal's own action (the program ends as interrupted). */
+static void tm_on_signal(int sig) {
+    tm_restore();
+    static const char reset[] = "\x1b[?25h\x1b[?1049l";
+    ssize_t w = write(1, reset, sizeof reset - 1);
+    (void)w;
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+/* (only where the program has not set its own: os::on_interrupt wins) */
+static void tm_catch_signals(void) {
+    static const int sigs[] = {SIGINT, SIGTERM, SIGHUP};
+    for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) {
+        struct sigaction old;
+        if (sigaction(sigs[i], NULL, &old) == 0 && old.sa_handler == SIG_DFL) {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof sa);
+            sa.sa_handler = tm_on_signal;
+            sigemptyset(&sa.sa_mask);
+            sigaction(sigs[i], &sa, NULL);
+        }
+    }
 }
 #endif
 
@@ -1871,6 +2011,7 @@ mim_val *mim_std_term_raw(mim_val *on) {
         tm_saved = m;
         tm_have_saved = 1;
         atexit(tm_restore);
+        SetConsoleCtrlHandler(tm_on_ctrl, TRUE);
     }
     m = want ? (tm_saved & ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)) | ENABLE_VIRTUAL_TERMINAL_INPUT : tm_saved;
     if (!SetConsoleMode(h, m)) return err_of("term::raw: cannot change the console mode");
@@ -1881,6 +2022,7 @@ mim_val *mim_std_term_raw(mim_val *on) {
         if (tcgetattr(0, &tm_saved) != 0) return err_errno_io("term::raw");
         tm_have_saved = 1;
         atexit(tm_restore);
+        tm_catch_signals();
     }
     struct termios t = tm_saved;
     if (want) {
@@ -1957,9 +2099,21 @@ static int key_byte(int ms) {
 /* term::read_key(): one key as a word ("up", "enter", "ctrl-c", …) or the
  * character typed; None at the end of input. Meant for raw mode. Reads the
  * keyboard directly (not through io::read_line's buffer). */
-mim_val *mim_std_term_read_key(void) {
+static mim_val *read_key_ms(int ms);
+
+mim_val *mim_std_term_read_key(void) { return read_key_ms(-1); }
+
+/* term::poll_key(ms): a key as read_key gives it, or None when none was
+ * typed within `ms` milliseconds (0: only one already waiting), so a
+ * real-time program (a game's loop) reads keys without stopping */
+mim_val *mim_std_term_poll_key(mim_val *ms) {
+    int64_t t = geti(ms, 0);
+    return read_key_ms(t < 0 ? 0 : t > 2000000000 ? 2000000000 : (int)t);
+}
+
+static mim_val *read_key_ms(int ms) {
     fflush(stdout);
-    int c = key_byte(-1);
+    int c = key_byte(ms);
     if (c < 0) return none_val();
     const char *name = NULL;
     if (c == 27) {

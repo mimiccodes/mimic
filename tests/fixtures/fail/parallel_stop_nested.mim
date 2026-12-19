@@ -1,0 +1,8 @@
+// expect-panic: index 60 out of bounds for length 50
+module main
+
+// a stop in a `¨` inside a parallel `¨`: rows from 700 on stop
+fn main() {
+    let xs = ⍳ 50
+    print(⍳ 2000 ¨ (i => ⍳ 100 ¨ (j => if i >= 700 and j == 60 { xs[j] } else { xs[j % 50] }) ▷ +/) ▷ +/)
+}

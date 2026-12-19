@@ -14,6 +14,7 @@ use crate::{Diag, Span};
 /// and split `|` arms that bind names into one arm per alternative.
 pub fn lift_arms(file: &mut File) -> Result<(), Diag> {
     lift_items(&mut file.module.items)?;
+    text_builders(file);
     split_or_items(&mut file.module.items)
 }
 
@@ -140,6 +141,7 @@ fn lift_items(items: &mut Vec<Item>) -> Result<(), Diag> {
         }
     }
     items.extend(hidden.into_iter().map(Item::Fn));
+    specialise_fn_args(items, &mut counter);
     for item in items.iter_mut() {
         if let Item::Fn(f) = item {
             let mut n = 0;
@@ -313,6 +315,11 @@ fn blocks_mut(b: &mut Block, f: &mut dyn FnMut(&mut Block)) {
                 blocks_mut(els, f);
             }
             Stmt::Return(None, _) => {}
+            Stmt::While { cond, body, .. } => {
+                expr(cond, f);
+                blocks_mut(body, f);
+            }
+            Stmt::Break(_) => {}
         }
     }
     if let Some(t) = &mut b.tail {
@@ -686,7 +693,7 @@ fn lift_in_block(b: &mut Block, owner: &str, type_params: &[String], locals: &[S
         b.tail = tail;
         let mut fparams: Vec<Param> = params.iter().map(|n| Param { name: n.clone(), ty: None, default: None, span }).collect();
         fparams.extend(caps.iter().map(|c| Param { name: c.clone(), ty: None, default: None, span }));
-        out.push(FnDecl { name: hidden, type_params: type_params.to_vec(), is_pub: false, params: fparams, ret: None, body: body_block, export_c: false, requires: vec![], ensures: vec![], span });
+        out.push(FnDecl { is_const: false, name: hidden, type_params: type_params.to_vec(), is_pub: false, params: fparams, ret: None, body: body_block, export_c: false, requires: vec![], ensures: vec![], span });
     }
 }
 
@@ -746,7 +753,7 @@ fn lift_fn(f: &mut FnDecl, counter: &mut usize, out: &mut Vec<FnDecl>) -> Result
         let span = e.span;
         let mut fparams: Vec<Param> = pnames.iter().map(|n| Param { name: n.clone(), ty: None, default: None, span }).collect();
         fparams.extend(caps.iter().map(|c| Param { name: c.clone(), ty: None, default: None, span }));
-        out.push(FnDecl { name: name.clone(), type_params: f.type_params.clone(), is_pub: false, params: fparams, ret: None, body, export_c: false, requires: vec![], ensures: vec![], span });
+        out.push(FnDecl { is_const: false, name: name.clone(), type_params: f.type_params.clone(), is_pub: false, params: fparams, ret: None, body, export_c: false, requires: vec![], ensures: vec![], span });
         // the `arms` expression itself: the first call
         let mut args: Vec<Expr> = params.iter().map(|(_, x)| x.clone()).collect();
         args.extend(caps.iter().map(|c| path(c, span)));
@@ -821,6 +828,7 @@ fn checked(f: &mut FnDecl, requires: Vec<Expr>, ensures: Vec<Expr>, src: &str) -
     let body = Block { stmts, tail: Some(Box::new(p("result"))), span: f.body.span };
     let original = std::mem::replace(&mut f.body, body);
     FnDecl {
+        is_const: false,
         name: inner,
         type_params: f.type_params.clone(),
         is_pub: false,
@@ -847,7 +855,7 @@ fn prop_kind(t: &Type) -> Option<(&'static str, &'static str)> {
             "str" => Some(("prop_str(k)", "prop_shrink_str")),
             _ => None,
         },
-        Type::Array(el, _) => match &**el {
+        Type::Array(el, _) | Type::Sized(el, _, _) => match &**el {
             Type::Named(n, _) => match n.as_str() {
                 "i64" => Some(("prop_ints(k)", "prop_shrink_list_int")),
                 "f64" => Some(("prop_floats(k)", "prop_shrink_list_float")),
@@ -937,6 +945,7 @@ fn {run_fn}() {{\n    random::seed({seed})\n    expect_quiet(true)\n    let star
     let generated = crate::parser::parse_file(&text).map_err(|d| Diag::new(&C::UNSUPPORTED_SYNTAX, format!("internal: the property test could not be generated: {}", d.msg), f.span))?;
     // the body becomes a function of the parameters; the test runs the search
     let body = FnDecl {
+        is_const: false,
         name: body_fn,
         type_params: vec![],
         is_pub: false,
@@ -1261,4 +1270,667 @@ fn regroup_update(e: &mut Expr) {
             x.kind = ExprKind::Call { callee, args: vec![left, z] };
         }
     }
+}
+
+
+/// A function given another function as an argument, which it only calls
+/// (`fn run(b: [u8], p: i64, more: fn(i64) -> bool)`, `more(b[q])`), maps
+/// with (`xs ¨ more`), or hands on unchanged to itself, and called in this
+/// module with a lambda or a function of the module there, or a variable
+/// bound once to one (`let f = x => x * k`, never changed, nor what it
+/// captures): a copy of it made for that argument, the
+/// parameter gone and its calls calling the function directly (a lambda
+/// lifted to a hidden function, its captured variables passed as extra
+/// arguments). The copy is an ordinary typed function, compiled like any
+/// other, where the function value made every call through it a dynamic one
+/// (`tokenize`'s scanner: a boxed closure called per character). The
+/// original stays for every other call. (Names with `·` cannot be written
+/// in a program: `run·spec3`, `run·fn3`; the audit counts `run` as used.)
+/// (Calls of a function of another module, and of the standard library's:
+/// `mimic_check`'s `specialise_across_modules`, with these same pieces.)
+fn specialise_fn_args(items: &mut Vec<Item>, counter: &mut usize) {
+    // (rounds: a copy may itself have another such parameter, or call one)
+    let mut made = 0usize;
+    let mut by_name: Vec<((String, usize, String), String)> = Vec::new();
+    {
+        let fns: Vec<&FnDecl> = items.iter().filter_map(|it| if let Item::Fn(f) = it { Some(f) } else { None }).collect();
+        let names: Vec<String> = fns.iter().map(|f| f.name.clone()).collect();
+        let cands: Vec<(String, Vec<usize>, usize)> = fns.iter().map(|g| (g.name.clone(), fn_params_called(g), g.params.len())).filter(|(_, v, _)| !v.is_empty()).collect();
+        if !cands.is_empty() {
+            let cand = |cp: &[String], n: usize| {
+                if cp.len() != 1 {
+                    return None;
+                }
+                cands.iter().find(|(c, _, np)| *c == cp[0] && *np == n).map(|(_, pos, _)| pos.clone())
+            };
+            let is_fn = |p: &[String]| p.len() == 1 && names.contains(&p[0]);
+            for item in items.iter_mut() {
+                if let Item::Fn(f) = item {
+                    inline_fn_lets(f, &cand, &is_fn);
+                }
+            }
+        }
+    }
+    for _ in 0..4 {
+        let fns: Vec<FnDecl> = items.iter().filter_map(|it| if let Item::Fn(f) = it { Some(f.clone()) } else { None }).collect();
+        let names: Vec<String> = fns.iter().map(|f| f.name.clone()).collect();
+        let cands: Vec<(String, Vec<usize>)> = fns.iter().map(|g| (g.name.clone(), fn_params_called(g))).filter(|(_, v)| !v.is_empty()).collect();
+        if cands.is_empty() {
+            return;
+        }
+        let mut new_fns: Vec<FnDecl> = Vec::new();
+        for item in items.iter_mut() {
+            let Item::Fn(f) = item else { continue };
+            let mut locals: Vec<String> = f.params.iter().map(|q| q.name.clone()).collect();
+            f.body.bound_names(&mut locals);
+            let caller_tp = f.type_params.clone();
+            f.body.walk_mut(&mut |e| {
+                if made >= 64 {
+                    return;
+                }
+                let ExprKind::Call { callee, args } = &mut e.kind else { return };
+                let ExprKind::Path(cp) = &callee.kind else { return };
+                if cp.len() != 1 || locals.contains(&cp[0]) || args.iter().any(|a| matches!(a.kind, ExprKind::Named { .. })) {
+                    return;
+                }
+                let Some((gname, pos)) = cands.iter().find(|(n, _)| *n == cp[0]) else { return };
+                let Some(g) = fns.iter().find(|f| f.name == *gname) else { return };
+                if args.len() != g.params.len() {
+                    return;
+                }
+                let mut g_locals: Vec<String> = g.params.iter().map(|q| q.name.clone()).collect();
+                g.body.bound_names(&mut g_locals);
+                for &i in pos {
+                    // what is passed: a function of this module, or a lambda
+                    // (a variable bound to one: see inline_fn_lets)
+                    let src: Expr = args[i].clone();
+                    let (target, caps): (Option<String>, Vec<String>) = match &src.kind {
+                        ExprKind::Path(hp) if hp.len() == 1 && names.contains(&hp[0]) && !locals.contains(&hp[0]) && !g_locals.contains(&hp[0]) => (Some(hp[0].clone()), vec![]),
+                        ExprKind::Lambda { params, body } => match lambda_captures(params, body, src.span, &locals) {
+                            Some(caps) => (None, caps),
+                            None => continue,
+                        },
+                        _ => continue,
+                    };
+                    let span = args[i].span;
+                    let path = |n: &str| Expr { kind: ExprKind::Path(vec![n.to_string()]), span };
+                    let key = target.as_ref().map(|h| (gname.clone(), i, h.clone()));
+                    let copy_name = match key.as_ref().and_then(|k| by_name.iter().find(|(kk, _)| kk == k)) {
+                        Some((_, n)) => n.clone(),
+                        None => {
+                            *counter += 1;
+                            made += 1;
+                            let copy_name = format!("{gname}·spec{counter}");
+                            let cap_params: Vec<String> = (0..caps.len()).map(|k| format!("fncap·{counter}·{k}")).collect();
+                            // the function called in place of the parameter
+                            let called = match &target {
+                                Some(h) => h.clone(),
+                                None => {
+                                    let ExprKind::Lambda { params, body } = &src.kind else { unreachable!() };
+                                    let lifted = format!("{gname}·fn{counter}·{}", g.params[i].name);
+                                    new_fns.push(lift_arg_lambda(g, i, &lifted, params, body, &caps, caller_tp.clone(), src.span, |_| true));
+                                    lifted
+                                }
+                            };
+                            new_fns.push(fn_arg_copy(g, i, &copy_name, vec![called], &cap_params, &format!("fnarg·{counter}"), span));
+                            if let Some(k) = key {
+                                by_name.push((k, copy_name.clone()));
+                            }
+                            copy_name
+                        }
+                    };
+                    callee.kind = ExprKind::Path(vec![copy_name]);
+                    args.remove(i);
+                    args.extend(caps.iter().map(|c| path(c)));
+                    return;
+                }
+            });
+        }
+        if new_fns.is_empty() {
+            return;
+        }
+        items.extend(new_fns.into_iter().map(Item::Fn));
+    }
+}
+
+/// What a lambda given as an argument captures: the caller's `locals` it
+/// reads, in order of first reading; `None` when it cannot become a
+/// function of its own (it assigns or returns inside a block).
+pub fn lambda_captures(params: &[String], body: &Expr, span: crate::Span, locals: &[String]) -> Option<Vec<String>> {
+    let body_block = Block { stmts: vec![], tail: Some(Box::new(body.clone())), span };
+    let mut inside = params.to_vec();
+    body_block.bound_names(&mut inside);
+    let mut plain = true;
+    body_block.walk(&mut |x| {
+        if let ExprKind::Block(inner) | ExprKind::Unsafe(inner) | ExprKind::If { then: inner, .. } = &x.kind
+            && inner.stmts.iter().any(|s| matches!(s, Stmt::Assign { .. } | Stmt::Return(..)))
+        {
+            plain = false;
+        }
+    });
+    if !plain {
+        return None;
+    }
+    let mut caps: Vec<String> = Vec::new();
+    body.walk(&mut |x| {
+        if let ExprKind::Path(p) = &x.kind
+            && p.len() == 1
+            && locals.contains(&p[0])
+            && !inside.contains(&p[0])
+            && !caps.contains(&p[0])
+        {
+            caps.push(p[0].clone());
+        }
+    });
+    Some(caps)
+}
+
+/// The hidden function a lambda given to `g`'s parameter `i` becomes:
+/// its parameters, then its captured variables. Named for the parameter
+/// (`apply·fn3·f`, for messages) and typed as that parameter declares,
+/// when it says so without `g`'s own type parameters and `typable` takes
+/// each type named in it, so a lambda giving another type is reported
+/// where it is written.
+#[allow(clippy::too_many_arguments)]
+pub fn lift_arg_lambda(g: &FnDecl, i: usize, name: &str, params: &[String], body: &Expr, caps: &[String], type_params: Vec<String>, span: crate::Span, typable: impl Fn(&Type) -> bool) -> FnDecl {
+    let (ptys, rty) = match &g.params[i].ty {
+        Some(t @ Type::Fn(ps, r, _)) if ps.len() == params.len() && !mentions_any(t, &g.type_params) && typable(t) => (ps.iter().cloned().map(Some).collect(), r.as_deref().cloned()),
+        _ => (vec![None; params.len()], None),
+    };
+    let mut fparams: Vec<Param> = params.iter().zip(ptys).map(|(n, ty)| Param { name: n.clone(), ty, default: None, span }).collect();
+    fparams.extend(caps.iter().map(|c| Param { name: c.clone(), ty: None, default: None, span }));
+    let body_block = Block { stmts: vec![], tail: Some(Box::new(body.clone())), span };
+    FnDecl { is_const: false, name: name.to_string(), type_params, is_pub: false, params: fparams, ret: rty, body: body_block, export_c: false, requires: vec![], ensures: vec![], span }
+}
+
+/// `g`'s copy for its parameter `i`: the parameter gone, the captured
+/// values `cap_params` added at the end, and the parameter's uses calling
+/// `called` (a path, as seen from `g`'s module) with them: `f(x)` →
+/// `called(x, caps…)`, `xs ¨ f` → `xs ¨ (fresh => called(fresh, caps…))`
+/// (a lambda even without captures: its call is typed by the elements,
+/// where a function passed as a value would not be), and `g(…, f, …)`
+/// handed on to itself → the copy.
+pub fn fn_arg_copy(g: &FnDecl, i: usize, copy_name: &str, called: Vec<String>, cap_params: &[String], fresh: &str, span: crate::Span) -> FnDecl {
+    let path = |n: &str| Expr { kind: ExprKind::Path(vec![n.to_string()]), span };
+    let m = g.params[i].name.clone();
+    let mut copy = g.clone();
+    copy.name = copy_name.to_string();
+    copy.is_pub = false;
+    copy.params.remove(i);
+    copy.params.extend(cap_params.iter().map(|c| Param { name: c.clone(), ty: None, default: None, span }));
+    let cap_args: Vec<Expr> = cap_params.iter().map(|c| path(c)).collect();
+    let (gn, nparams) = (g.name.clone(), g.params.len());
+    copy.body.walk_mut(&mut |x| {
+        if let ExprKind::Prim { prim: crate::glyphs::Prim::Each, args } = &mut x.kind
+            && args.len() == 2
+            && matches!(&args[1].kind, ExprKind::Path(p) if p.len() == 1 && p[0] == m)
+        {
+            let sp = args[1].span;
+            let mut cargs = vec![path(fresh)];
+            cargs.extend(cap_args.iter().cloned());
+            let call = Expr { kind: ExprKind::Call { callee: Box::new(Expr { kind: ExprKind::Path(called.clone()), span: sp }), args: cargs }, span: sp };
+            args[1] = Expr { kind: ExprKind::Lambda { params: vec![fresh.to_string()], body: Box::new(call) }, span: sp };
+            return;
+        }
+        let ExprKind::Call { callee, args } = &mut x.kind else { return };
+        let ExprKind::Path(cp) = &callee.kind else { return };
+        if cp.len() != 1 {
+            return;
+        }
+        if cp[0] == m {
+            callee.kind = ExprKind::Path(called.clone());
+            args.extend(cap_args.iter().cloned());
+        } else if cp[0] == gn && args.len() == nparams && matches!(&args[i].kind, ExprKind::Path(p) if p.len() == 1 && p[0] == m) {
+            callee.kind = ExprKind::Path(vec![copy_name.to_string()]);
+            args.remove(i);
+            args.extend(cap_args.iter().cloned());
+        }
+    });
+    copy
+}
+
+/// `let g = x => x * k` (or `let g = sq`, a function) read once, later in
+/// its own block, as the function argument of a call [`specialise_fn_args`]
+/// rewrites (`apply(xs, g)`): the lambda (or the function) written at the
+/// call instead and the `let` gone, so the call is rewritten as for a
+/// lambda written there. Only when that changes nothing: the name is no
+/// function (that is an error the checker reports), bound nowhere else in
+/// the function and never assigned, and what the lambda captures neither
+/// (a lambda sees its captures' values when it is made). A use anywhere
+/// else (outside the block, a second one) leaves the `let` as it is, for
+/// the checker to see. `cand(callee, args)`: the positions a call's
+/// function is copied for; `is_fn(path)`: whether a path names a function.
+pub fn inline_fn_lets(f: &mut FnDecl, cand: &dyn Fn(&[String], usize) -> Option<Vec<usize>>, is_fn: &dyn Fn(&[String]) -> bool) {
+    let mut locals: Vec<String> = f.params.iter().map(|q| q.name.clone()).collect();
+    f.body.bound_names(&mut locals);
+    let mut changing = Vec::new();
+    mutated_names(&f.body, &mut changing);
+    let once = |n: &str| locals.iter().filter(|m| *m == n).count() == 1 && !changing.iter().any(|m| m == n);
+    let fits = |n: &str, v: &Expr| {
+        if is_fn(&[n.to_string()]) || !once(n) {
+            return false;
+        }
+        match &v.kind {
+            ExprKind::Path(p) => !(p.len() == 1 && locals.contains(&p[0])) && is_fn(p),
+            ExprKind::Lambda { params, body } => {
+                let mut ok = !params.iter().any(|q| q == n);
+                body.walk(&mut |x| {
+                    if let ExprKind::Path(p) = &x.kind
+                        && p.len() == 1
+                        && locals.contains(&p[0])
+                        && !params.contains(&p[0])
+                        && !once(&p[0])
+                    {
+                        ok = false;
+                    }
+                });
+                ok
+            }
+            _ => false,
+        }
+    };
+    // (the call `c(…, n, …)` of a function rewritten for its argument there)
+    let passes = |x: &Expr, n: &str| {
+        let ExprKind::Call { callee, args } = &x.kind else { return None };
+        let ExprKind::Path(cp) = &callee.kind else { return None };
+        if (cp.len() == 1 && locals.contains(&cp[0])) || args.iter().any(|a| matches!(a.kind, ExprKind::Named { .. })) {
+            return None;
+        }
+        let pos = cand(cp, args.len())?;
+        pos.iter().copied().find(|&k| matches!(&args[k].kind, ExprKind::Path(p) if p.len() == 1 && p[0] == n))
+    };
+    blocks_mut(&mut f.body, &mut |b| {
+        let mut i = 0;
+        while i < b.stmts.len() {
+            let Stmt::Let { name, mutable: false, ty: None, value, .. } = &b.stmts[i] else {
+                i += 1;
+                continue;
+            };
+            if !fits(name, value) {
+                i += 1;
+                continue;
+            }
+            let (name, value) = (name.clone(), value.clone());
+            let mut rest = Block { stmts: b.stmts[i + 1..].to_vec(), tail: b.tail.clone(), span: b.span };
+            let (mut reads, mut calls) = (0usize, 0usize);
+            rest.walk(&mut |x| {
+                if matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name) {
+                    reads += 1;
+                }
+                if passes(x, &name).is_some() {
+                    calls += 1;
+                }
+            });
+            if reads != 1 || calls != 1 {
+                i += 1;
+                continue;
+            }
+            rest.walk_mut(&mut |x| {
+                if let Some(k) = passes(x, &name)
+                    && let ExprKind::Call { args, .. } = &mut x.kind
+                {
+                    args[k] = value.clone();
+                }
+            });
+            b.stmts.truncate(i);
+            b.stmts.extend(rest.stmts);
+            b.tail = rest.tail;
+        }
+    });
+}
+
+/// Whether type `t` names any of `names` (a function's type parameters).
+fn mentions_any(t: &Type, names: &[String]) -> bool {
+    match t {
+        Type::Named(n, _) => names.contains(n),
+        Type::App(n, ts, _) => names.contains(n) || ts.iter().any(|x| mentions_any(x, names)),
+        Type::Array(x, _) | Type::Sized(x, _, _) | Type::Ptr(x, _) => mentions_any(x, names),
+        Type::Map(a, b, _) => mentions_any(a, names) || mentions_any(b, names),
+        Type::Tuple(ts, _) => ts.iter().any(|x| mentions_any(x, names)),
+        Type::Fn(ps, r, _) => ps.iter().any(|x| mentions_any(x, names)) || r.as_deref().is_some_and(|x| mentions_any(x, names)),
+    }
+}
+
+/// The parameters of `g` (by position) it only calls, or hands on unchanged
+/// in the same place to itself: never bound again, never stored, returned
+/// or given elsewhere, no default, not a constant or an exported function.
+pub fn fn_params_called(g: &FnDecl) -> Vec<usize> {
+    if g.is_const || g.export_c || !g.requires.is_empty() || !g.ensures.is_empty() {
+        return vec![];
+    }
+    let mut bound = Vec::new();
+    g.body.bound_names(&mut bound);
+    let mut out = Vec::new();
+    for (i, q) in g.params.iter().enumerate() {
+        if q.default.is_some() || bound.contains(&q.name) {
+            continue;
+        }
+        let m = &q.name;
+        let is_m = |e: &Expr| matches!(&e.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == *m);
+        let (mut all, mut called, mut passed) = (0usize, 0usize, 0usize);
+        g.body.walk(&mut |x| match &x.kind {
+            ExprKind::Path(p) if p.len() == 1 && p[0] == *m => all += 1,
+            ExprKind::Prim { prim: crate::glyphs::Prim::Each, args } if args.len() == 2 && is_m(&args[1]) => called += 1,
+            ExprKind::Call { callee, args } => {
+                if is_m(callee) {
+                    called += 1;
+                }
+                if matches!(&callee.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == g.name) && args.len() == g.params.len() && is_m(&args[i]) {
+                    passed += 1;
+                }
+            }
+            _ => {}
+        });
+        if called > 0 && all == called + passed {
+            out.push(i);
+        }
+    }
+    out
+}
+
+// ---- texts built from a list of pieces -------------------------------------
+
+/// A list of texts only pushed onto and then joined with `""` is one text
+/// appended to: in a private function whose parameter `acc: [str]`
+///
+/// - is handed to the function itself as `push(acc, e)` (`push(push(acc,
+///   a), b)` too, or `acc` as it is),
+/// - is joined, `join(acc, "")` (`acc ▷ join("")`), or is the function's
+///   result where every call from outside is joined that way,
+/// - and is given `[]` by every call from outside,
+///
+/// `acc` becomes a `str`: `push(acc, e)` is `acc + e` (appended in place
+/// where nothing else holds it), the join is `acc` itself and `[]` is `""`.
+/// (`random_word`'s letters and `build`'s pieces in `textstats`, and the 10
+/// million one-letter texts `caesar` pushes and then joins, were each a
+/// list of references, each piece held and released, then copied once
+/// more by the join.)
+pub fn text_builders(file: &mut File) {
+    let mut names: Vec<String> = Vec::new();
+    collect_fn_names(&file.module.items, &mut names);
+    // (a name defined twice anywhere, in two modules: left as it is)
+    let mut seen = std::collections::HashMap::new();
+    for n in &names {
+        *seen.entry(n.clone()).or_insert(0usize) += 1;
+    }
+    let mut plans: Vec<(String, usize, bool)> = Vec::new();
+    find_builders(&file.module.items, &seen, &mut plans, file);
+    for (name, p, joined_outside) in plans {
+        rewrite_builder(&mut file.module.items, &name, p, joined_outside);
+    }
+}
+
+fn collect_fn_names(items: &[Item], out: &mut Vec<String>) {
+    for item in items {
+        match item {
+            Item::Module(m) => collect_fn_names(&m.items, out),
+            Item::Fn(f) => out.push(f.name.clone()),
+            _ => {}
+        }
+    }
+}
+
+fn is_name(e: &Expr, n: &str) -> bool {
+    matches!(&e.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == n)
+}
+
+fn is_callee(e: &Expr, n: &str) -> bool {
+    matches!(&e.kind, ExprKind::Call { callee, .. } if is_name(callee, n))
+}
+
+fn is_str_list(t: &Option<Type>) -> bool {
+    matches!(t, Some(Type::Array(inner, _)) if matches!(&**inner, Type::Named(n, _) if n == "str"))
+}
+
+fn is_empty_text(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Str(s) if s.is_empty())
+}
+
+/// `join(x, "")`: its `x`
+fn joined(e: &Expr) -> Option<&Expr> {
+    match &e.kind {
+        ExprKind::Call { callee, args } if is_name(callee, "join") && args.len() == 2 && is_empty_text(&args[1]) => Some(&args[0]),
+        _ => None,
+    }
+}
+
+/// `push(…push(acc, a)…, b)` with `acc` the root and the pieces not reading
+/// it: how many pushes (0 for `acc` itself)
+fn push_chain(e: &Expr, acc: &str) -> Option<usize> {
+    if is_name(e, acc) {
+        return Some(0);
+    }
+    match &e.kind {
+        ExprKind::Call { callee, args } if is_name(callee, "push") && args.len() == 2 && !mentions_name(&args[1], acc) => push_chain(&args[0], acc).map(|k| k + 1),
+        _ => None,
+    }
+}
+
+fn mentions_name(e: &Expr, n: &str) -> bool {
+    let mut found = false;
+    e.walk(&mut |x| {
+        if is_name(x, n) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// The expressions a block gives as its value, through `if`, `match` and
+/// blocks (`None`: a `return` or a block without a value, not followed)
+fn tails<'a>(b: &'a Block, out: &mut Vec<&'a Expr>) -> bool {
+    if b.stmts.iter().any(|s| matches!(s, Stmt::Return(..))) {
+        return false;
+    }
+    let Some(t) = b.tail.as_deref() else { return false };
+    tails_expr(t, out)
+}
+
+fn tails_expr<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) -> bool {
+    match &e.kind {
+        ExprKind::If { then, els: Some(els), .. } => tails(then, out) && tails_expr(els, out),
+        ExprKind::Block(b) => tails(b, out),
+        ExprKind::Match { arms, .. } => arms.iter().all(|a| tails_expr(&a.body, out)),
+        _ => {
+            out.push(e);
+            true
+        }
+    }
+}
+
+fn find_builders(items: &[Item], seen: &std::collections::HashMap<String, usize>, plans: &mut Vec<(String, usize, bool)>, file: &File) {
+    for item in items {
+        match item {
+            Item::Module(m) => find_builders(&m.items, seen, plans, file),
+            Item::Fn(f) => {
+                if f.is_pub || f.export_c || !f.type_params.is_empty() || seen.get(&f.name).copied().unwrap_or(0) != 1 || !f.requires.is_empty() || !f.ensures.is_empty() {
+                    continue;
+                }
+                for (p, prm) in f.params.iter().enumerate() {
+                    if !is_str_list(&prm.ty) || prm.default.is_some() {
+                        continue;
+                    }
+                    if let Some(outside) = builder_param(f, p, &prm.name, file) {
+                        plans.push((f.name.clone(), p, outside));
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether parameter `p` (`acc`) of `f` is a text builder (see
+/// text_builders); `Some(true)` when it is `f`'s result, joined by every
+/// caller outside.
+fn builder_param(f: &FnDecl, p: usize, acc: &str, file: &File) -> Option<bool> {
+    let mut bound = Vec::new();
+    f.body.bound_names(&mut bound);
+    if bound.iter().any(|b| b == acc) || f.params.iter().filter(|q| q.name == acc).count() != 1 {
+        return None;
+    }
+    // every use of `acc` accounted for
+    let mut uses = 0usize;
+    let mut accounted = 0usize;
+    let mut bad = false;
+    let mut self_calls = Vec::new();
+    f.body.walk(&mut |e| {
+        if is_name(e, acc) {
+            uses += 1;
+        }
+        if let ExprKind::Call { callee, args } = &e.kind
+            && is_name(callee, &f.name)
+        {
+            self_calls.push(e as *const Expr);
+            match args.get(p).and_then(|a| push_chain(a, acc)) {
+                Some(_) => accounted += 1,
+                None => bad = true,
+            }
+        }
+        if let Some(x) = joined(e)
+            && is_name(x, acc)
+        {
+            accounted += 1;
+        }
+    });
+    if bad {
+        return None;
+    }
+    // the result: `acc` in some tail, then every tail is `acc` or a call of
+    // `f` itself, and every call of `f` inside is such a tail
+    let mut ts = Vec::new();
+    let whole = tails(&f.body, &mut ts);
+    let returned = ts.iter().filter(|t| is_name(t, acc)).count();
+    let outside_joined = returned > 0;
+    if outside_joined {
+        if !whole || !is_str_list(&f.ret) {
+            return None;
+        }
+        let tail_calls = ts.iter().filter(|t| is_callee(t, &f.name)).count();
+        if returned + tail_calls != ts.len() || tail_calls != self_calls.len() {
+            return None;
+        }
+        accounted += returned;
+    }
+    if uses != accounted {
+        return None;
+    }
+    // the calls from outside: `[]` for `acc` (and joined, when it is the
+    // result), and no other mention of `f` anywhere
+    let mut mentions = 0usize;
+    let mut good = 0usize;
+    let mut visit = |e: &Expr| {
+        mentions += count_name_shallow(e, &f.name);
+        let call = if outside_joined { joined(e) } else { Some(e) };
+        if let Some(c) = call
+            && let ExprKind::Call { callee, args } = &c.kind
+            && is_name(callee, &f.name)
+            && args.len() == f.params.len()
+            && matches!(&args[p].kind, ExprKind::Array(xs) if xs.is_empty())
+        {
+            good += 1;
+        }
+    };
+    walk_items(&file.module.items, &f.name, &mut visit);
+    (mentions == good && good > 0).then_some(outside_joined)
+}
+
+/// 1 when `e` is a path naming `n` (each node counted once by the walk)
+fn count_name_shallow(e: &Expr, n: &str) -> usize {
+    usize::from(matches!(&e.kind, ExprKind::Path(p) if p.last().is_some_and(|l| l == n)))
+}
+
+/// Every expression of every function in the file (the function `skip`'s
+/// own body too: its calls of itself are counted apart)
+fn walk_items(items: &[Item], skip: &str, f: &mut dyn FnMut(&Expr)) {
+    for item in items {
+        match item {
+            Item::Module(m) => walk_items(&m.items, skip, f),
+            Item::Fn(g) => {
+                // (its own body left out: only the calls from outside)
+                if g.name != skip {
+                    g.body.walk(f);
+                }
+                for e in g.requires.iter().chain(&g.ensures) {
+                    e.walk(f);
+                }
+                for q in &g.params {
+                    if let Some(d) = &q.default {
+                        d.walk(f);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rewrite_builder(items: &mut [Item], name: &str, p: usize, outside_joined: bool) {
+    for item in items.iter_mut() {
+        match item {
+            Item::Module(m) => rewrite_builder(&mut m.items, name, p, outside_joined),
+            Item::Fn(f) => {
+                if f.name == name {
+                    let acc = f.params[p].name.clone();
+                    let span = f.params[p].span;
+                    f.params[p].ty = Some(Type::Named("str".into(), span));
+                    if outside_joined {
+                        let rs = match &f.ret {
+                            Some(Type::Array(_, s)) => *s,
+                            _ => span,
+                        };
+                        f.ret = Some(Type::Named("str".into(), rs));
+                    }
+                    f.body.walk_mut(&mut |e| {
+                        // (bottom-up: an inner push already a `+`)
+                        let rooted = |x: &Expr| {
+                            let mut x = x;
+                            loop {
+                                match &x.kind {
+                                    ExprKind::Path(q) if q.len() == 1 && q[0] == acc => return true,
+                                    ExprKind::Binary { op: BinOp::Add, lhs, .. } => x = lhs,
+                                    _ => return false,
+                                }
+                            }
+                        };
+                        let new = match &e.kind {
+                            ExprKind::Call { callee, args } if is_name(callee, "push") && args.len() == 2 && rooted(&args[0]) => {
+                                Some(ExprKind::Binary { op: BinOp::Add, lhs: Box::new(args[0].clone()), rhs: Box::new(args[1].clone()) })
+                            }
+                            _ => match joined(e) {
+                                Some(x) if is_name(x, &acc) => Some(x.kind.clone()),
+                                _ => None,
+                            },
+                        };
+                        if let Some(k) = new {
+                            e.kind = k;
+                        }
+                    });
+                } else {
+                    rewrite_calls(&mut f.body, name, p, outside_joined);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The calls from outside: `[]` → `""`, and `join(f(…), "")` → `f(…)`
+fn rewrite_calls(b: &mut Block, name: &str, p: usize, outside_joined: bool) {
+    b.walk_mut(&mut |e| {
+        if let ExprKind::Call { callee, args } = &mut e.kind
+            && is_name(callee, name)
+            && let Some(a) = args.get_mut(p)
+            && matches!(&a.kind, ExprKind::Array(xs) if xs.is_empty())
+        {
+            a.kind = ExprKind::Str(String::new());
+        }
+        if outside_joined
+            && let Some(x) = joined(e)
+            && is_callee(x, name)
+        {
+            e.kind = x.kind.clone();
+        }
+    });
 }

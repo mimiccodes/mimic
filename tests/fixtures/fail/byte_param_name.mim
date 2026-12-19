@@ -1,0 +1,18 @@
+// expect-panic: bytes::from: 5100 at index 3 is not a byte (0 … 255)
+module main
+
+// a function's `[u8]` parameter named like a list of the caller's whose
+// numbers are known (0 … 9): its bytes are 0 … 255, not the caller's
+// range, so a map writing them times 20 is still checked
+fn at(img: [u8], i: i64) -> i64 { img[i] }
+
+fn scaled(bs: [u8], n: i64) -> [u8] {
+    let img = ⍳ 100 ¨ (i => i % 10)
+    let k = img[n % 100]
+    bytes::from(⍳ n ¨ (i => at(bs, i) * 20 + k * 0))
+}
+
+fn main() {
+    let bs = bytes::from(⍳ 100000 ¨ (i => if i == 3 { 255 } else { i % 10 }))
+    print(scaled(bs, 100000) ▷ +/)
+}

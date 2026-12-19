@@ -61,6 +61,8 @@ check on_interrupt    '    os::on_interrupt(() => print("bye"))'
 echo "== text and numbers"
 check char_code       '    print(char_code("A"))'
 check char_of         '    print(char_of(65))'
+check text_byte_eq    '    let w = "(a)"
+    if w[0] == "(" { print(1) }'
 check fmt_spec        '    let x = 3.14159
     print("{x:.2}")'
 check int_hex         '    print(format(255, "x"))'

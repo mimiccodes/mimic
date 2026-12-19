@@ -1,0 +1,7 @@
+// expect-error: E0412 comparing a byte of a text with an empty text
+module main
+
+fn main() {
+    let w = "abc"
+    print("" != w[2])
+}

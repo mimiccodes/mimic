@@ -50,6 +50,9 @@ static mim_val *list_take(int64_t n, mim_val **xs) {
 /* ==== strings ============================================================== */
 
 static mim_val *ascii1(unsigned char c); /* (mimic_own.c) */
+static mim_val **g_ascii1; /* its table (mimic_own.c) */
+
+static int64_t find_bytes(const char *a, int64_t n, const char *b, int64_t m, int64_t from);
 
 mim_val *mim_std_split(mim_val *s, mim_val *sep) {
     const char *a = str_arg(s, "split"), *d = str_arg(sep, "split");
@@ -57,6 +60,19 @@ mim_val *mim_std_split(mim_val *s, mim_val *sep) {
     int64_t cap = 8, k = 0;
     mim_val **parts = (mim_val **)malloc(sizeof(mim_val *) * (size_t)cap);
     int64_t start = 0;
+    /* a separator: from one place of it to the next (find_bytes) */
+    if (m > 0) {
+        for (;;) {
+            int64_t j = find_bytes(a, n, d, m, start);
+            if (k == cap) parts = (mim_val **)realloc(parts, sizeof(mim_val *) * (size_t)(cap *= 2));
+            parts[k++] = mim_str(a + start, (j < 0 ? n : j) - start);
+            if (j < 0) break;
+            start = j + m;
+        }
+        mim_val *r = list_take(k, parts);
+        free(parts);
+        return r;
+    }
     for (int64_t i = 0; i <= n; i++) {
         int at_sep = m > 0 && i + m <= n && memcmp(a + i, d, (size_t)m) == 0;
         int one_char = m == 0 && i < n; /* split(s, "") → characters (bytes of UTF-8 kept together) */
@@ -85,10 +101,34 @@ mim_val *mim_std_split(mim_val *s, mim_val *sep) {
     return r;
 }
 
+/* chars(s): its characters (the bytes of one UTF-8 character kept
+ * together, as split(s, "") does), counted first, then written straight
+ * into a list of that length: no list of parts grown and copied */
 mim_val *mim_std_chars(mim_val *s) {
-    mim_val *empty = mim_str("", 0);
-    mim_val *r = mim_std_split(s, empty);
-    mim_release(empty);
+    const unsigned char *a = (const unsigned char *)str_arg(s, "chars");
+    int64_t n = s->len, k = 0;
+    for (int64_t i = 0; i < n; k++) {
+        unsigned char c = a[i];
+        int64_t len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        i += len > n - i ? n - i : len;
+    }
+    mim_val *r = alloc(MIM_BOXED, 1, k);
+    mim_val **out = (mim_val **)r->data;
+    /* (the shared one-letter strings: the table read once, not per letter) */
+    mim_val **t = n ? (ascii1(a[0] & 0x7F), __atomic_load_n(&g_ascii1, __ATOMIC_ACQUIRE)) : NULL;
+    for (int64_t i = 0, j = 0; i < n; j++) {
+        unsigned char c = a[i];
+        if (c < 0x80) {
+            mim_val *v = t ? __atomic_load_n(&t[c], __ATOMIC_ACQUIRE) : NULL;
+            out[j] = v ? v : ascii1(c);
+            i++;
+            continue;
+        }
+        int64_t len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        if (len > n - i) len = n - i;
+        out[j] = mim_str((const char *)a + i, len);
+        i += len;
+    }
     return r;
 }
 
@@ -103,16 +143,17 @@ mim_val *mim_std_lines(mim_val *s) {
     count++;
     mim_val **tmp = (mim_val **)malloc(sizeof(mim_val *) * (size_t)count);
     int64_t start = 0, k = 0;
-    for (int64_t i = 0; i <= n; i++) {
-        if (i == n || p[i] == '\n') {
-            int64_t end = i;
-            if (end > start && p[end - 1] == '\r') end--;
-            tmp[k++] = mim_str(p + start, end - start);
-            start = i + 1;
-        }
+    /* each line found with memchr, and the list takes the texts over (no
+     * count raised for the list and lowered again for this) */
+    while (k < count) {
+        const char *nl = start < n ? memchr(p + start, '\n', (size_t)(n - start)) : NULL;
+        int64_t i = nl ? nl - p : n;
+        int64_t end = i;
+        if (end > start && p[end - 1] == '\r') end--;
+        tmp[k++] = mim_str(p + start, end - start);
+        start = i + 1;
     }
-    mim_val *r = mim_array_lit(count, tmp);
-    for (int64_t i = 0; i < count; i++) mim_release(tmp[i]);
+    mim_val *r = list_take(count, tmp);
     free(tmp);
     return r;
 }
@@ -171,6 +212,114 @@ mim_val *mim_text_join_add(mim_val *acc, mim_val *part, mim_val *sep, int32_t fi
     return acc;
 }
 
+/* mim_text_join_add of char_of(c): sep (unless first), then the
+ * character. An ASCII one is its byte written at once (`join(⍳ n ¨ (j =>
+ * char_of(…)), "")`: a word made a letter at a time); any other goes
+ * through its text. */
+mim_val *mim_char_of_i64(int64_t c);
+mim_val *mim_text_join_char(mim_val *acc, int64_t c, mim_val *sep, int32_t first) {
+    if (c >= 0 && c < 0x80) {
+        int64_t n = acc->len, k = first ? 0 : sep->len, total = n + k + 1;
+        if (payload_bytes(MIM_CHAR, total) <= text_room(acc)) {
+            acc->len = total;
+            acc->data[total] = 0;
+        } else {
+            acc = grow_owned(acc, total);
+        }
+        copy_short((char *)acc->data + n, (const char *)sep->data, k);
+        acc->data[n + k] = (char)c;
+        return acc;
+    }
+    mim_val *b = mim_char_of_i64(c);
+    acc = mim_text_join_add(acc, b, sep, first);
+    mim_release(b);
+    return acc;
+}
+
+/* mim_text_join_add of the decimal digits of x (`"{k}"` in a join's
+ * body), no text made for them */
+mim_val *mim_text_join_i64(mim_val *acc, int64_t x, mim_val *sep, int32_t first) {
+    char buf[24];
+    int64_t m = (int64_t)fmt_i64(buf, x);
+    int64_t n = acc->len, k = first ? 0 : sep->len, total = n + k + m;
+    if (payload_bytes(MIM_CHAR, total) <= text_room(acc)) {
+        acc->len = total;
+        acc->data[total] = 0;
+    } else {
+        acc = grow_owned(acc, total);
+    }
+    copy_short((char *)acc->data + n, (const char *)sep->data, k);
+    copy_short((char *)acc->data + n + k, buf, m);
+    return acc;
+}
+
+/* mim_text_join_add of piece, then of the texts tab holds for the ASCII
+ * characters of src from byte i + 1 on, as long as it holds them: a run of
+ * characters appended in one call (`caesar`: 10 million, one call each
+ * before). *next: the byte it stopped at (non-ASCII, a character not asked
+ * yet, or the end). */
+mim_val *mim_text_join_run(mim_val *acc, mim_val *piece, mim_val *src, int64_t i, mim_val **tab, mim_val *sep, int32_t first, int64_t *next) {
+    acc = mim_text_join_add(acc, piece, sep, first);
+    const unsigned char *a = (const unsigned char *)src->data;
+    const char *d = (const char *)sep->data;
+    int64_t n = src->len, k = sep->len;
+    size_t room = text_room(acc);
+    int64_t len = acc->len;
+    char *out = (char *)acc->data;
+    i++;
+    /* a long run with no separator: the one-byte texts tab holds put in
+     * a table of bytes, and the run copied through it with room made for
+     * all of it once (caesar's letters: one load per byte, where each
+     * went through its text) */
+    if (k == 0 && n - i > 256) {
+        unsigned char map[128], one[128];
+        for (int c = 0; c < 128; c++) {
+            mim_val *p = tab[c];
+            one[c] = p && p->len == 1;
+            map[c] = one[c] ? (unsigned char)p->data[0] : 0;
+        }
+        if (payload_bytes(MIM_CHAR, len + (n - i)) > room) {
+            acc->len = len;
+            acc = grow_owned(acc, len + (n - i));
+            room = text_room(acc);
+            out = (char *)acc->data;
+        }
+        unsigned char *o = (unsigned char *)out + len;
+        int64_t start = i;
+        while (i < n) {
+            unsigned char c = a[i];
+            if (c >= 0x80 || !one[c]) break;
+            o[i - start] = map[c];
+            i++;
+        }
+        len += i - start;
+    }
+    for (; i < n; i++) {
+        unsigned char c = a[i];
+        mim_val *p = c < 0x80 ? tab[c] : NULL;
+        if (!p) break;
+        int64_t m = p->len, total = len + k + m;
+        /* (the room for the terminator too) */
+        if (payload_bytes(MIM_CHAR, total) > room) {
+            acc->len = len;
+            acc = grow_owned(acc, total);
+            room = text_room(acc);
+            out = (char *)acc->data;
+        }
+        if (k == 0 && m == 1) {
+            out[len] = p->data[0];
+        } else {
+            copy_short(out + len, d, k);
+            copy_short(out + len + k, (const char *)p->data, m);
+        }
+        len = total;
+    }
+    acc->len = len;
+    out[len] = 0;
+    *next = i;
+    return acc;
+}
+
 /* releases the values of xs[0..n) (empty ones skipped): the texts a pure
  * function gave the ASCII characters, at the end of the loop */
 void mim_release_all_of(mim_val **xs, int64_t n) {
@@ -192,7 +341,8 @@ mim_val *mim_std_join(mim_val *xs, mim_val *sep) {
     mim_val **h = (mim_val **)xs->data;
     int64_t n = xs->len, total = n > 0 ? (n - 1) * sep->len : 0;
     for (int64_t i = 0; i < n; i++) {
-        (void)str_arg(h[i], "join");
+        /* (checked here; str_arg, a call, only to say what it found) */
+        if (!is_str(h[i])) (void)str_arg(h[i], "join");
         total += h[i]->len;
     }
     mim_val *r = alloc(MIM_CHAR, 1, total);
@@ -202,8 +352,13 @@ mim_val *mim_std_join(mim_val *xs, mim_val *sep) {
             memcpy(o, d, (size_t)sep->len);
             o += sep->len;
         }
-        memcpy(o, h[i]->data, (size_t)h[i]->len);
-        o += h[i]->len;
+        /* (a letter copied here: a call of memcpy for each of 10 million
+         * letters was most of the join. Longer pieces by memcpy: a byte
+         * loop over words of 3-7 letters was 6% slower on Linux) */
+        int64_t m = h[i]->len;
+        if (m == 1) *o = (char)h[i]->data[0];
+        else memcpy(o, h[i]->data, (size_t)m);
+        o += m;
     }
     return r;
 }
@@ -222,10 +377,20 @@ mim_val *mim_std_trim(mim_val *s) { return trim_impl(s, 1, 1); }
 mim_val *mim_std_trim_start(mim_val *s) { return trim_impl(s, 1, 0); }
 mim_val *mim_std_trim_end(mim_val *s) { return trim_impl(s, 0, 1); }
 
+/* The first place of b (m bytes) in a (n bytes) from `from`, or -1: memchr
+ * to the next place the first byte matches (vectorised by the C library),
+ * then the rest compared there (a memcmp at every position measured 23% of
+ * `url`, which splits short texts at short separators) */
 static int64_t find_bytes(const char *a, int64_t n, const char *b, int64_t m, int64_t from) {
     if (m == 0) return from <= n ? from : -1;
-    for (int64_t i = from; i + m <= n; i++)
-        if (memcmp(a + i, b, (size_t)m) == 0) return i;
+    if (from < 0 || m > n - from) return -1;
+    const char *p = a + from, *last = a + n - m;
+    while (p <= last) {
+        const char *q = (const char *)memchr(p, (unsigned char)b[0], (size_t)(last - p + 1));
+        if (!q) return -1;
+        if (m == 1 || memcmp(q + 1, b + 1, (size_t)(m - 1)) == 0) return (int64_t)(q - a);
+        p = q + 1;
+    }
     return -1;
 }
 
@@ -262,6 +427,53 @@ mim_val *mim_std_find_index(mim_val *s, mim_val *p) {
     str_arg(s, "find");
     str_arg(p, "find");
     return mim_int(find_bytes((const char *)s->data, s->len, (const char *)p->data, p->len, 0));
+}
+
+/* ==== text views (codegen view.rs) ==========================================
+ * A text as its bytes and length, no value: what `find`, `slice` and
+ * `parse_int` do over one, exactly as the versions over values do (the same
+ * positions, edges and numbers). */
+
+int64_t mim_view_find(const char *a, int64_t n, const char *b, int64_t m) {
+    return find_bytes(a, n, b, m, 0);
+}
+
+/* the first k bytes of two views compared (memcmp with a 64-bit count, the
+ * same on every target, wasm32's 32-bit size_t included) */
+int32_t mim_view_cmp(const char *a, const char *b, int64_t k) {
+    return k > 0 ? (int32_t)memcmp(a, b, (size_t)k) : 0;
+}
+
+/* slice(text, i, j) of a view (as mim_std_slice): its length, the index of
+ * its first byte in *from */
+int64_t mim_view_slice(const char *a, int64_t n, int64_t i, int64_t j, int64_t *from) {
+    if (i < 0) i += n;
+    if (j < 0) j += n;
+    i = i < 0 ? 0 : i > n ? n : i;
+    j = j < 0 ? 0 : j > n ? n : j;
+    while (i > 0 && i < n && ((unsigned char)a[i] & 0xC0) == 0x80) i--;
+    while (j < n && j > 0 && ((unsigned char)a[j] & 0xC0) == 0x80) j++;
+    *from = i;
+    return j > i ? j - i : 0;
+}
+
+/* parse_int(text) of a view: 1 and the number in *out, or 0 (as strtoll
+ * reads it for is_int/to_int: blanks first, a sign, decimal digits to the
+ * end, nothing past the range of i64) */
+int32_t mim_view_parse_int(const char *a, int64_t n, int64_t *out) {
+    int64_t i = 0;
+    while (i < n && (a[i] == ' ' || (a[i] >= '\t' && a[i] <= '\r'))) i++;
+    int neg = 0;
+    if (i < n && (a[i] == '+' || a[i] == '-')) neg = a[i++] == '-';
+    if (i >= n) return 0;
+    uint64_t lim = neg ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX, x = 0;
+    for (; i < n; i++) {
+        unsigned d = (unsigned)((unsigned char)a[i] - '0');
+        if (d > 9 || x > (lim - d) / 10) return 0;
+        x = x * 10 + d;
+    }
+    *out = neg ? (int64_t)(0 - x) : (int64_t)x;
+    return 1;
 }
 
 mim_val *mim_std_replace(mim_val *s, mim_val *from, mim_val *to) {
@@ -352,6 +564,85 @@ mim_val *mim_std_to_int(mim_val *s) {
     return mim_int(x);
 }
 
+/* is_int(s) / to_int(s) for compiled code, as numbers (no boxed answer).
+ * A plain decimal of up to 18 digits, with a "-" or none, read here (what
+ * strtoll gives for it); anything else (spaces, "+", longer) by
+ * parse_i64, as before. 1: *out holds the number; 0: not an integer */
+static int int_fast(const mim_val *s, int64_t *out) {
+    if (is_str(s) && s->len > 0 && s->len <= 19) {
+        const unsigned char *a = (const unsigned char *)s->data;
+        int64_t n = s->len, i = a[0] == '-';
+        if (n - i >= 1 && n - i <= 18) {
+            int64_t x = 0;
+            for (; i < n; i++) {
+                unsigned d = (unsigned)a[i] - '0';
+                if (d > 9) break;
+                x = x * 10 + d;
+            }
+            if (i == n) {
+                *out = a[0] == '-' ? -x : x;
+                return 1;
+            }
+        }
+    }
+    return parse_i64(s, out);
+}
+
+int64_t mim_is_int_raw(mim_val *s) {
+    int64_t x;
+    return int_fast(s, &x);
+}
+
+/* all(sort(xs) == ⍳ n + c), xs a list of n integers: whether it holds
+ * c … c + n - 1, each once, which is what its sorted copy equalling the
+ * range means. One pass and a table of what was seen, no sort (a
+ * sudoku's groups: nine numbers each). Lengths were checked before. */
+int64_t mim_perm_range(mim_val *xs, int64_t n, int64_t c) {
+    mim_val *v = xs;
+    mim_val *conv = NULL;
+    if (!xs || xs->dtype != MIM_I64 || xs->rank != 1) {
+        conv = mim_vec_as(xs, MIM_I64);
+        v = conv;
+    }
+    int64_t ok = 1;
+    if (!v || v->dtype != MIM_I64 || v->len != n) {
+        ok = 0;
+    } else if (n <= 64) {
+        /* n values, each inside, covering all n places: each once. No
+         * branch per value (a sudoku group is nine) */
+        const int64_t *d = (const int64_t *)v->data;
+        uint64_t seen = 0, out = 0;
+        for (int64_t i = 0; i < n; i++) {
+            uint64_t k = (uint64_t)d[i] - (uint64_t)c;
+            out |= k >= (uint64_t)n;
+            seen |= (uint64_t)1 << (k & 63);
+        }
+        uint64_t all = n == 64 ? ~(uint64_t)0 : ((uint64_t)1 << n) - 1;
+        ok = !out && seen == all;
+    } else {
+        const int64_t *d = (const int64_t *)v->data;
+        unsigned char *seen = calloc((size_t)n, 1);
+        if (!seen) mim_panic("out of memory");
+        for (int64_t i = 0; i < n; i++) {
+            uint64_t k = (uint64_t)d[i] - (uint64_t)c;
+            if (k >= (uint64_t)n || seen[k]) {
+                ok = 0;
+                break;
+            }
+            seen[k] = 1;
+        }
+        free(seen);
+    }
+    if (conv) mim_release(conv);
+    return ok;
+}
+
+int64_t mim_to_int_raw(mim_val *s) {
+    int64_t x;
+    if (!int_fast(s, &x)) mim_panic("to_int: not an integer");
+    return x;
+}
+
 mim_val *mim_std_is_float(mim_val *s) {
     double x;
     return mim_bool(parse_f64(s, &x));
@@ -377,8 +668,7 @@ mim_val *mim_std_to_float(mim_val *s) {
 #include <malloc/malloc.h>
 static size_t block_usable(void *p) { return malloc_size(p); }
 #elif defined(_WIN32)
-#include <malloc.h>
-static size_t block_usable(void *p) { return _msize(p); }
+static size_t block_usable(void *p) { return big_usable(p); }
 #else
 #include <malloc.h>
 static size_t block_usable(void *p) { return malloc_usable_size(p); }
@@ -399,17 +689,45 @@ static int own_plain(const mim_val *xs) {
  * do); NULL: not known, ask the allocator. Copies of a list never copy its
  * header, so the number stays with its block. */
 #define ROOM_OF(v) ((size_t)(uintptr_t)(v)->desc)
+/* A list growing past the free lists inside a loop: a spare the loop let
+ * go (the row the step before freed), when its room fits, instead of a new
+ * block. A row built by `push` from one element (levenshtein's `cur`)
+ * outgrew the pools at every row and took a fresh 4 KB block while the
+ * last row's sat unused. (The spare's room: what growing it recorded in
+ * desc, else what the allocator gave.) */
+static mim_val *spare_with_room(size_t need, size_t *room_out) {
+    if (t_loop_depth <= 0) return NULL;
+    for (int k = 0; k < SPARES; k++) {
+        spare_t *s = &t_spare[k];
+        if (!s->v) continue;
+        size_t room = s->v->desc ? ROOM_OF(s->v) : block_usable(s->v) - sizeof(mim_val);
+        if (room >= need && (room <= 8192 || room / 4 <= need)) {
+            mim_val *v = s->v;
+            s->v = NULL;
+            *room_out = room;
+            return v;
+        }
+    }
+    return NULL;
+}
+
 static mim_val *grow_owned(mim_val *xs, int64_t n) {
     int dt = xs->dtype;
     size_t es = elsize(dt);
     size_t old = payload_bytes(dt, xs->len), need = payload_bytes(dt, n);
-    int c_old = size_class(old);
-    if (c_old < SIZE_CLASSES && size_class(need) == c_old && !xs->desc) {
+    /* (a pooled block with its pool's room in desc: shrunk past the pool's
+     * edge, mim_shrink_own; it stays a pooled block, of that pool) */
+    int pooled = 1, c_old = size_class(old);
+    if (__builtin_expect(xs->desc != NULL, 0)) {
+        pooled = ROOM_OF(xs) <= class_bytes[SIZE_CLASSES - 1];
+        if (pooled) c_old = size_class(ROOM_OF(xs));
+    }
+    if (c_old < SIZE_CLASSES && size_class(need) <= c_old && pooled) {
         /* the same pooled block has room */
     } else if ((c_old >= SIZE_CLASSES || xs->desc) && (xs->desc ? ROOM_OF(xs) : block_usable(xs) - sizeof(mim_val)) >= need) {
         /* the malloc'd block has room (a short list grown here earlier has
          * one too: its room is in desc, though its length is a pool size) */
-    } else if (c_old < SIZE_CLASSES && !xs->desc && size_class(need) < SIZE_CLASSES) {
+    } else if (c_old < SIZE_CLASSES && pooled && size_class(need) < SIZE_CLASSES) {
         /* a pooled list growing into the next pool: a block of that pool.
          * (Given a 4 KB block of its own instead, a list of a few elements
          * kept a pool length, and went back to a pool's free list when
@@ -417,20 +735,48 @@ static mim_val *grow_owned(mim_val *xs, int64_t n) {
          * behind each time, 1 GB for 180,000 words. A block of its own is
          * now only for a list past the pools, and nothing shrinks a list in
          * place, so free_block, which picks by length, always frees it.) */
-        mim_val *r = alloc(dt, xs->rank, n);
-        memcpy(r->data, xs->data, old);
-        r->rc = xs->rc;
-        free_block(&t_heap, xs);
-        xs = r;
+        size_t room = 0;
+        mim_val *r = spare_with_room(need, &room);
+        if (r) {
+            /* (in a loop with a spare: straight into it, not through each
+             * pool on the way, as a row grown by push from one element) */
+            memcpy(r, xs, sizeof(mim_val) + old);
+            heap_state *h = &t_heap;
+            padded_count *lc = live_of(h);
+            __atomic_store_n(&lc->n, lc->n + 1, __ATOMIC_RELAXED);
+            free_block(h, xs);
+            xs = r;
+            xs->desc = (const mim_desc *)(uintptr_t)room;
+        } else {
+            r = alloc(dt, xs->rank, n);
+            memcpy(r->data, xs->data, old);
+            r->rc = xs->rc;
+            free_block(&t_heap, xs);
+            xs = r;
+        }
     } else {
-        size_t cap = need * 2 < 4096 ? 4096 : need * 2;
-        if (c_old >= SIZE_CLASSES || xs->desc) {
-            mim_val *r = (mim_val *)realloc(xs, sizeof(mim_val) + cap);
+        /* twice what is needed, for the appends to come; one append far
+         * past the list (`concat(header, body)`, a body of megabytes) is
+         * given what it needs and an eighth more, for a trailer */
+        size_t cap = need > 2 * old + 4096 ? need + need / 8 : need * 2;
+        if (cap < 4096) cap = 4096;
+        if (c_old >= SIZE_CLASSES || !pooled) {
+            mim_val *r = (mim_val *)big_realloc(xs, sizeof(mim_val) + cap);
             if (!r) mim_panic("out of memory");
+            mim_big_pages(r, sizeof(mim_val) + cap);
             xs = r;
         } else {
-            mim_val *r = (mim_val *)malloc(sizeof(mim_val) + cap);
-            if (!r) mim_panic("out of memory");
+            size_t room = 0;
+            mim_val *r = spare_with_room(need, &room);
+            if (r) {
+                cap = room;
+            } else {
+                r = (mim_val *)big_malloc(sizeof(mim_val) + cap);
+                if (!r) mim_panic("out of memory");
+                /* (a short list grown into megabytes: backed by 2 MB pages
+                 * as any block that size, not faulted in 4 KB at a time) */
+                mim_big_pages(r, sizeof(mim_val) + cap);
+            }
             memcpy(r, xs, sizeof(mim_val) + old);
             heap_state *h = &t_heap;
             padded_count *lc = live_of(h);
@@ -465,6 +811,25 @@ mim_val *mim_std_push_own(mim_val *xs, mim_val *x) {
     return r;
 }
 
+/* xs (owned) with room for `extra` more elements, its length unchanged: a
+ * function counting down to 0 that pushes one element at each step
+ * (`generate(n - 1, y, push(acc, …))`) reserves its whole result once, not
+ * doubling its way up (movingavg's 10,000,000 floats: 128 MB of copies and
+ * the pages behind them). Anything but a plain list held once: as it is. */
+mim_val *mim_reserve_own(mim_val *xs, int64_t extra) {
+    if (extra <= 0 || !own_plain(xs)) return xs;
+    int64_t n = xs->len;
+    size_t need = payload_bytes(xs->dtype, n + extra);
+    /* (within the pools: as it is; a pooled block is freed by its length,
+     * so room reserved there would be lost) */
+    if (size_class(need) < SIZE_CLASSES) return xs;
+    if (xs->desc && ROOM_OF(xs) >= need) return xs;
+    xs = grow_owned(xs, n + extra);
+    xs->len = n;
+    if (elsize(xs->dtype) == 1) ((char *)xs->data)[n] = 0;
+    return xs;
+}
+
 /* concat(xs, ys), xs owned */
 mim_val *mim_std_concat_own(mim_val *xs, mim_val *ys) {
     if (own_plain(xs) && ys != xs && ys && ys->rank == 1 && ys->dtype == xs->dtype && xs->dtype != MIM_CHAR) {
@@ -476,6 +841,66 @@ mim_val *mim_std_concat_own(mim_val *xs, mim_val *ys) {
     }
     mim_val *r = mim_std_concat(xs, ys);
     mim_release(xs);
+    return r;
+}
+
+/* concat(xs, ys), ys a temporary handed over (released here): xs put in
+ * front of ys in place when ys is held once, of plain elements, and xs no
+ * longer than it (moving ys's elements up costs no more than copying them).
+ * `concat([first], rest)` over a computed list of millions copied them all
+ * into a third list, three lists alive at once. */
+mim_val *mim_std_concat_onto(mim_val *xs, mim_val *ys) {
+    if (own_plain(ys) && xs && xs != ys && xs->rank == 1 && xs->dtype == ys->dtype && ys->dtype != MIM_CHAR && xs->len <= ys->len) {
+        int64_t n = xs->len, m = ys->len;
+        size_t es = elsize(ys->dtype);
+        ys = grow_owned(ys, n + m);
+        memmove((char *)ys->data + (size_t)n * es, ys->data, (size_t)m * es);
+        memcpy(ys->data, xs->data, (size_t)n * es);
+        return ys;
+    }
+    mim_val *r = mim_std_concat(xs, ys);
+    mim_release(ys);
+    return r;
+}
+
+/* a + b on texts, a owned: b appended to a in place when nothing else holds
+ * a (room for the appends to come kept, as push keeps it), else a new text
+ * and a released. `acc + part` handed down a recursion copied acc at every
+ * step, time growing with the square of the text's length. (Both text: the
+ * compiler checked their types) */
+mim_val *mim_text_add_own(mim_val *a, mim_val *b) {
+    if (own_plain(a) && a->dtype == MIM_CHAR && b && b != a && b->dtype == MIM_CHAR && b->rank == 1)
+        return mim_text_join_add(a, b, b, 1);
+    mim_val *r = mim_std_concat(a, b);
+    mim_release(a);
+    return r;
+}
+
+/* acc + char_of(c), acc owned: the character's UTF-8 bytes appended in
+ * place, no one-character text made and let go for each (`random_word`'s
+ * letters). A code that is not a character stops as char_of does. */
+mim_val *mim_char_of_i64(int64_t c);
+mim_val *mim_text_add_char_own(mim_val *a, int64_t c) {
+    if (c >= 0 && c < 0x80 && own_plain(a) && a->dtype == MIM_CHAR) {
+        int64_t n = a->len;
+        if (payload_bytes(MIM_CHAR, n + 1) <= text_room(a)) {
+            a->data[n] = (char)c;
+            a->len = n + 1;
+            a->data[n + 1] = 0;
+            return a;
+        }
+    }
+    /* the first letter onto the empty text (a shared literal): the text of
+     * that letter, made at once */
+    if (c >= 0 && c < 0x80 && a && a->dtype == MIM_CHAR && a->rank == 1 && a->len == 0) {
+        char one = (char)c;
+        mim_val *r = mim_str(&one, 1);
+        mim_release(a);
+        return r;
+    }
+    mim_val *b = mim_char_of_i64(c);
+    mim_val *r = mim_text_add_own(a, b);
+    mim_release(b);
     return r;
 }
 
@@ -491,6 +916,33 @@ mim_val *mim_push_i64_own(mim_val *xs, int64_t v) {
     mim_val *x = mim_int(v);
     mim_val *r = mim_std_push_own(xs, x);
     mim_release(x);
+    return r;
+}
+
+/* The same for a list of f64 and a raw float: `push(acc, y / 64)` handed
+ * down a recursion boxed each number, pushed the box's value and freed it */
+mim_val *mim_push_f64_own(mim_val *xs, double v) {
+    if (own_plain(xs) && xs->dtype == MIM_F64) {
+        int64_t n = xs->len;
+        xs = grow_owned(xs, n + 1);
+        ((double *)xs->data)[n] = v;
+        return xs;
+    }
+    mim_val *x = mim_float(v);
+    mim_val *r = mim_std_push_own(xs, x);
+    mim_release(x);
+    return r;
+}
+
+/* xs (owned) as a list of i64 held once, of one dimension: as it is when
+ * it already is, else a copy (released): what a loop keeping the list's
+ * length in registers starts from (codegen's ir_loop) */
+mim_val *mim_own_i64(mim_val *xs) {
+    if (own_plain(xs) && xs->dtype == MIM_I64) return xs;
+    int64_t n = xs ? xs->len : 0;
+    mim_val *r = mim_alloc_vec(MIM_I64, n);
+    for (int64_t k = 0; k < n; k++) ((int64_t *)r->data)[k] = geti(xs, k);
+    mim_release(xs);
     return r;
 }
 
@@ -584,6 +1036,58 @@ mim_val *mim_push_i64(mim_val *xs, int64_t v) {
     return r;
 }
 
+/* The same three for a list of f64 and a raw float (the Mimic IR's puts
+ * and pushes on `[f64]`): in place when held once, of f64 and in range;
+ * anything else the general way (a copy, a conversion, or the message) */
+mim_val *mim_own_f64(mim_val *xs) {
+    if (own_plain(xs) && xs->dtype == MIM_F64) return xs;
+    int64_t n = xs ? xs->len : 0;
+    mim_val *r = mim_alloc_vec(MIM_F64, n);
+    for (int64_t k = 0; k < n; k++) ((double *)r->data)[k] = getf(xs, k);
+    mim_release(xs);
+    return r;
+}
+
+mim_val *mim_put_f64_own(mim_val *xs, int64_t i, double v) {
+    if (own_plain(xs) && xs->dtype == MIM_F64 && i >= 0 && i < xs->len) {
+        ((double *)xs->data)[i] = v;
+        return xs;
+    }
+    mim_val *k = mim_int(i), *x = mim_float(v);
+    mim_val *r = mim_std_put_own(xs, k, x);
+    mim_release(k);
+    mim_release(x);
+    return r;
+}
+
+mim_val *mim_put_f64(mim_val *xs, int64_t i, double v) {
+    if (xs && xs->rank == 1 && xs->dtype == MIM_F64 && i >= 0 && i < xs->len) {
+        mim_val *r = alloc(MIM_F64, 1, xs->len);
+        memcpy(r->data, xs->data, sizeof(double) * (size_t)xs->len);
+        ((double *)r->data)[i] = v;
+        return r;
+    }
+    mim_val *k = mim_int(i), *x = mim_float(v);
+    mim_val *r = mim_std_put(xs, k, x);
+    mim_release(k);
+    mim_release(x);
+    return r;
+}
+
+mim_val *mim_push_f64(mim_val *xs, double v) {
+    if (xs && xs->rank == 1 && xs->dtype == MIM_F64) {
+        int64_t n = xs->len;
+        mim_val *r = alloc(MIM_F64, 1, n + 1);
+        memcpy(r->data, xs->data, sizeof(double) * (size_t)n);
+        ((double *)r->data)[n] = v;
+        return r;
+    }
+    mim_val *x = mim_float(v);
+    mim_val *r = mim_std_push(xs, x);
+    mim_release(x);
+    return r;
+}
+
 /* put(xs, i, v) on a list of bytes held once, with raw numbers: no boxing;
  * anything else (shared, out of range, not a byte) goes the general way,
  * which copies, converts or stops with the same message */
@@ -615,6 +1119,24 @@ static __attribute__((noinline, cold)) mim_val *put_own_slow(mim_val *xs, mim_va
 }
 
 /* put(xs, i, v) on a list, xs owned */
+/* A `let mut` list a loop only reads and writes element by element, made
+ * held once before the loop (a copy when it is shared, as its first write
+ * would have made one): the list, and in *len its length when it is then a
+ * plain one-dimensional list of dtype dt (the loop's element writes need
+ * no check of its count or kind; they keep its length), else -1. */
+mim_val *mim_loop_list(mim_val *xs, int32_t dt, int64_t *len) {
+    *len = -1;
+    if (!xs || xs->rank != 1 || xs->dtype != dt || IS_HANDLES(xs)) return xs;
+    if (__atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) != 1) {
+        mim_val *c = alloc(dt, 1, xs->len);
+        memcpy(c->data, xs->data, payload_bytes(dt, xs->len));
+        mim_release(xs);
+        xs = c;
+    }
+    *len = xs->len;
+    return xs;
+}
+
 mim_val *mim_std_put_own(mim_val *xs, mim_val *k, mim_val *v) {
     if (own_plain(xs) && v != xs && k && k->rank == 0 && (k->dtype == MIM_I64 || k->dtype == MIM_I32) && v && v->rank == 0 && v->dtype == xs->dtype) {
         int64_t i = geti(k, 0);
@@ -646,6 +1168,21 @@ mim_val *mim_std_push(mim_val *xs, mim_val *x) {
         memcpy((char *)r->data + (size_t)n * es, x->data, es);
         return r;
     }
+    /* a value held by reference (a text, a list, a record) onto an empty
+     * list or a list of such values: the list of them, made directly, as
+     * list_take would (a stack of brackets starting from `[]` in every
+     * call took a malloc and a free for the list of one) */
+    if (x && x != xs && (x->rank != 0 || IS_HANDLES(x)) && (n == 0 || (xs->dtype == MIM_BOXED && xs->rank == 1))) {
+        mim_val *r = alloc(MIM_BOXED, 1, n + 1);
+        mim_val **d = (mim_val **)r->data, **s = n > 0 ? (mim_val **)xs->data : NULL;
+        for (int64_t i = 0; i < n; i++) {
+            mim_retain(s[i]);
+            d[i] = s[i];
+        }
+        mim_retain(x);
+        d[n] = x;
+        return r;
+    }
     mim_val **tmp = (mim_val **)malloc(sizeof(mim_val *) * (size_t)(n + 1));
     for (int64_t i = 0; i < n; i++) tmp[i] = scalar_at(xs, i);
     mim_retain(x);
@@ -656,30 +1193,121 @@ mim_val *mim_std_push(mim_val *xs, mim_val *x) {
 }
 
 /* flatten's fast way: a list of lists that all hold one plain element type
- * (numbers, bytes, booleans; not strings, records or lists) */
-mim_val *mim_std_flat_plain(mim_val *xss) {
-    if (!xss || xss->rank != 1 || xss->dtype != MIM_BOXED || xss->len == 0) return mim_bool(0);
+ * (numbers, bytes, booleans), or all hold values by reference (texts,
+ * records, lists: the references copied, each counted once more), with
+ * empty lists of any type among them. By reference only when the first
+ * element is a reference, so the result is the list the general way makes
+ * (which gives a list of numbers when every element is a number). The
+ * element type, or -1: the general way. */
+static int flat_kind(mim_val *xss) {
+    if (!xss || xss->rank != 1 || xss->dtype != MIM_BOXED || xss->len == 0) return -1;
     mim_val **xs = (mim_val **)xss->data;
-    int dt = xs[0]->dtype;
-    if (IS_HANDLES(xs[0]) || is_str(xs[0])) return mim_bool(0);
+    int64_t first = 0;
+    while (first < xss->len && xs[first]->rank == 1 && xs[first]->len == 0) first++;
+    if (first == xss->len) first = 0; /* all empty: the first one's type */
+    mim_val *f = xs[first];
+    int dt = f->dtype;
+    if (f->rank != 1 || dt == MIM_CHAR || (IS_HANDLES(f) && dt != MIM_BOXED)) return -1;
+    if (dt == MIM_BOXED && f->len > 0) {
+        mim_val *e = ((mim_val **)f->data)[0];
+        if (!e || (e->rank == 0 && !IS_HANDLES(e))) return -1;
+    }
     for (int64_t i = 0; i < xss->len; i++)
-        if (xs[i]->rank != 1 || xs[i]->dtype != dt) return mim_bool(0);
-    return mim_bool(1);
+        if (xs[i]->rank != 1 || (xs[i]->dtype != dt && xs[i]->len != 0)) return -1;
+    return dt;
 }
+
+mim_val *mim_std_flat_plain(mim_val *xss) { return mim_bool(flat_kind(xss) >= 0); }
 
 /* the lists flat_plain accepted, joined: one allocation, one copy each */
 mim_val *mim_std_concat_plain(mim_val *xss) {
     mim_val **xs = (mim_val **)xss->data;
-    int dt = xs[0]->dtype;
+    int dt = flat_kind(xss);
     size_t es = elsize(dt);
     int64_t n = 0;
     for (int64_t i = 0; i < xss->len; i++) n += xs[i]->len;
     mim_val *r = alloc(dt, 1, n);
     char *at = (char *)r->data;
     for (int64_t i = 0; i < xss->len; i++) {
+        if (xs[i]->len == 0) continue;
         memcpy(at, xs[i]->data, (size_t)xs[i]->len * es);
+        if (dt == MIM_BOXED)
+            for (int64_t j = 0; j < xs[i]->len; j++) mim_retain(((mim_val **)at)[j]);
         at += (size_t)xs[i]->len * es;
     }
+    return r;
+}
+
+/* concat of lists of i64, of their takes and drops and of numbers, made
+ * as one list at its whole length, each piece copied in (the IR's
+ * Op::Join): `concat([x], concat(t ↑ r, t ↓ (r + 1)))` makes one list where
+ * it made four. A piece: a list whole (kind 0), its take (1) or drop (2) of
+ * `n` as `↑`/`↓` count it, or the number `n` (3). */
+typedef struct {
+    mim_val *xs;
+    int64_t n;
+    int64_t kind;
+} mim_piece;
+
+static int64_t join_len(const mim_piece *ps, int64_t np) {
+    int64_t total = 0;
+    for (int64_t p = 0; p < np; p++) {
+        if (ps[p].kind == 3) {
+            total++;
+            continue;
+        }
+        mim_val *xs = ps[p].xs;
+        if (!xs || xs->rank == 0) mim_panic(ps[p].kind ? "take/drop expects a vector on the left" : "concat expects lists");
+        int64_t len = dim_of(xs, 0), n = ps[p].n, k = n < 0 ? -n : n;
+        if (k > len) k = len;
+        total += ps[p].kind == 0 ? len : ps[p].kind == 1 ? k : len - k;
+    }
+    return total;
+}
+
+static void join_fill(const mim_piece *ps, int64_t np, mim_val *r) {
+    int64_t *out = (int64_t *)r->data, at = 0;
+    for (int64_t p = 0; p < np; p++) {
+        if (ps[p].kind == 3) {
+            out[at++] = ps[p].n;
+            continue;
+        }
+        mim_val *xs = ps[p].xs;
+        int64_t len = dim_of(xs, 0), n = ps[p].n, k = n < 0 ? -n : n, lo = 0, m = len;
+        if (k > len) k = len;
+        if (ps[p].kind == 1) {
+            lo = n >= 0 ? 0 : len - k;
+            m = k;
+        } else if (ps[p].kind == 2) {
+            lo = n >= 0 ? k : 0;
+            m = len - k;
+        }
+        if (xs->rank == 1 && xs->dtype == MIM_I64) memcpy(out + at, (int64_t *)xs->data + lo, (size_t)m * sizeof(int64_t));
+        else
+            for (int64_t j = 0; j < m; j++) out[at + j] = geti(xs, lo + j);
+        at += m;
+    }
+}
+
+mim_val *mim_join_i64(const mim_piece *ps, int64_t np) {
+    mim_val *r = alloc(MIM_I64, 1, join_len(ps, np));
+    join_fill(ps, np, r);
+    return r;
+}
+
+/* the same list made in `buf`, a stack block of `cap` numbers (escape
+ * analysis: a list that stays in its function), laid out as a list on the
+ * heap with its count immortal; a longer one is made on the heap */
+mim_val *mim_join_i64_into(const mim_piece *ps, int64_t np, void *buf, int64_t cap) {
+    int64_t total = join_len(ps, np);
+    if (total > cap) return mim_join_i64(ps, np);
+    mim_val *r = (mim_val *)buf;
+    r->rc = MIM_IMMORTAL;
+    r->dtype = MIM_I64;
+    r->rank = 1;
+    r->len = total;
+    r->desc = NULL;
+    join_fill(ps, np, r);
     return r;
 }
 
@@ -816,9 +1444,31 @@ static void radix_sort_keys(uint64_t *a, int64_t n) {
 }
 
 /* A few numbers on the caller's stack (compiled `sort(⍳ 9 ¨ f)[4]`),
- * sorted in place: an insertion sort, as sort() orders them (floats by their
- * order as numbers, NaN last as the radix sort puts it) */
+ * sorted in place, as sort() orders them. Up to 16: Batcher's odd-even
+ * merge network for 16 with the comparators reaching past n left out (the
+ * places past n would hold the largest number and never move), each a
+ * minimum and a maximum with no branch: a sudoku's 9 shuffled numbers in a
+ * quarter of an insertion sort's time, whose branches guess wrong on them */
+#define SN(i, j) { int64_t x_ = a[i], y_ = a[j]; a[i] = x_ < y_ ? x_ : y_; a[j] = x_ < y_ ? y_ : x_; }
 void mim_sort_i64_small(int64_t *a, int64_t n) {
+    switch (n) {
+    case 2: SN(0,1) return;
+    case 3: SN(0,1) SN(0,2) SN(1,2) SN(1,2) SN(1,2) return;
+    case 4: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(1,2) SN(1,2) return;
+    case 5: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(0,4) SN(2,4) SN(1,2) SN(3,4) SN(2,4) SN(1,2) SN(3,4) return;
+    case 6: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(0,4) SN(2,4) SN(1,5) SN(3,5) SN(1,2) SN(3,4) SN(2,4) SN(3,5) SN(1,2) SN(3,4) return;
+    case 7: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(4,6) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(2,4) SN(3,5) SN(1,2) SN(3,4) SN(5,6) return;
+    case 8: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(2,4) SN(3,5) SN(1,2) SN(3,4) SN(5,6) return;
+    case 9: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(0,8) SN(4,8) SN(2,4) SN(6,8) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(7,8) return;
+    case 10: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(0,8) SN(4,8) SN(2,4) SN(6,8) SN(1,9) SN(5,9) SN(3,5) SN(7,9) SN(1,2) SN(3,4) SN(5,6) SN(7,8) return;
+    case 11: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(8,10) SN(9,10) SN(9,10) SN(0,8) SN(4,8) SN(2,10) SN(6,10) SN(2,4) SN(6,8) SN(1,9) SN(5,9) SN(3,5) SN(7,9) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) return;
+    case 12: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(10,11) SN(8,10) SN(9,11) SN(9,10) SN(9,10) SN(0,8) SN(4,8) SN(2,10) SN(6,10) SN(2,4) SN(6,8) SN(1,9) SN(5,9) SN(3,11) SN(7,11) SN(3,5) SN(7,9) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) return;
+    case 13: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(10,11) SN(8,10) SN(9,11) SN(9,10) SN(8,12) SN(10,12) SN(9,10) SN(11,12) SN(0,8) SN(4,12) SN(4,8) SN(2,10) SN(6,10) SN(2,4) SN(6,8) SN(10,12) SN(1,9) SN(5,9) SN(3,11) SN(7,11) SN(3,5) SN(7,9) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) SN(11,12) return;
+    case 14: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(10,11) SN(8,10) SN(9,11) SN(9,10) SN(12,13) SN(8,12) SN(10,12) SN(9,13) SN(11,13) SN(9,10) SN(11,12) SN(0,8) SN(4,12) SN(4,8) SN(2,10) SN(6,10) SN(2,4) SN(6,8) SN(10,12) SN(1,9) SN(5,13) SN(5,9) SN(3,11) SN(7,11) SN(3,5) SN(7,9) SN(11,13) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) SN(11,12) return;
+    case 15: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(10,11) SN(8,10) SN(9,11) SN(9,10) SN(12,13) SN(12,14) SN(13,14) SN(8,12) SN(10,14) SN(10,12) SN(9,13) SN(11,13) SN(9,10) SN(11,12) SN(13,14) SN(0,8) SN(4,12) SN(4,8) SN(2,10) SN(6,14) SN(6,10) SN(2,4) SN(6,8) SN(10,12) SN(1,9) SN(5,13) SN(5,9) SN(3,11) SN(7,11) SN(3,5) SN(7,9) SN(11,13) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) SN(11,12) SN(13,14) return;
+    case 16: SN(0,1) SN(2,3) SN(0,2) SN(1,3) SN(1,2) SN(4,5) SN(6,7) SN(4,6) SN(5,7) SN(5,6) SN(0,4) SN(2,6) SN(2,4) SN(1,5) SN(3,7) SN(3,5) SN(1,2) SN(3,4) SN(5,6) SN(8,9) SN(10,11) SN(8,10) SN(9,11) SN(9,10) SN(12,13) SN(14,15) SN(12,14) SN(13,15) SN(13,14) SN(8,12) SN(10,14) SN(10,12) SN(9,13) SN(11,15) SN(11,13) SN(9,10) SN(11,12) SN(13,14) SN(0,8) SN(4,12) SN(4,8) SN(2,10) SN(6,14) SN(6,10) SN(2,4) SN(6,8) SN(10,12) SN(1,9) SN(5,13) SN(5,9) SN(3,11) SN(7,15) SN(7,11) SN(3,5) SN(7,9) SN(11,13) SN(1,2) SN(3,4) SN(5,6) SN(7,8) SN(9,10) SN(11,12) SN(13,14) return;
+    default: break;
+    }
     for (int64_t i = 1; i < n; i++) {
         int64_t t = a[i], j = i - 1;
         while (j >= 0 && a[j] > t) {
@@ -828,6 +1478,7 @@ void mim_sort_i64_small(int64_t *a, int64_t n) {
         a[j + 1] = t;
     }
 }
+#undef SN
 void mim_sort_f64_small(double *a, int64_t n) {
     /* the same keys as sort_numbers: order-preserving integers */
     uint64_t k[64];
@@ -852,7 +1503,10 @@ static mim_val *sort_numbers(mim_val *xs) {
         uint64_t *k = (uint64_t *)r->data;
         memcpy(k, xs->data, sizeof(uint64_t) * (size_t)n);
         const uint64_t top = (uint64_t)1 << 63;
-        if (xs->dtype == MIM_I64) {
+        if (xs->dtype == MIM_I64 && n <= 64) {
+            /* a few (a sudoku's row of 9): compared as they are */
+            mim_sort_i64_small((int64_t *)k, n);
+        } else if (xs->dtype == MIM_I64) {
             for (int64_t i = 0; i < n; i++) k[i] ^= top;
             radix_sort_keys(k, n);
             for (int64_t i = 0; i < n; i++) k[i] ^= top;
@@ -907,38 +1561,210 @@ mim_val *mim_std_sort(mim_val *xs) {
     return r;
 }
 
+/* ==== text algorithms ====================================================== */
+
+/* The code points of a text, split as chars() splits it and read as
+ * char_code() reads one; gives how many. */
+static int64_t lev_codes(const unsigned char *a, int64_t n, uint32_t *out) {
+    int64_t k = 0;
+    for (int64_t i = 0; i < n; k++) {
+        uint32_t c = a[i];
+        int64_t len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        if (len > n - i) len = n - i;
+        int more = c < 0x80 ? 0 : c < 0xE0 ? 1 : c < 0xF0 ? 2 : 3;
+        if (more) c &= 0x3F >> more;
+        for (int64_t j = 1; j <= more && j < len; j++) c = c << 6 | (a[i + j] & 0x3F);
+        out[k] = c;
+        i += len;
+    }
+    return k;
+}
+
+/* text::distance's work (runtime/text.mim): the Levenshtein distance over
+ * code points, a row at a time in one buffer (the cell above-left kept
+ * at hand); small texts on the stack. */
+mim_val *mim_std_text_lev(mim_val *av, mim_val *bv) {
+    const unsigned char *a = (const unsigned char *)str_arg(av, "text::distance");
+    const unsigned char *b = (const unsigned char *)str_arg(bv, "text::distance");
+    int64_t na = av->len, nb = bv->len;
+    uint32_t xs_s[256], ys_s[256];
+    int64_t row_s[257];
+    uint32_t *xs = na <= 256 ? xs_s : (uint32_t *)malloc(sizeof(uint32_t) * (size_t)na);
+    uint32_t *ys = nb <= 256 ? ys_s : (uint32_t *)malloc(sizeof(uint32_t) * (size_t)nb);
+    int64_t *row = nb <= 256 ? row_s : (int64_t *)malloc(sizeof(int64_t) * (size_t)(nb + 1));
+    if (!xs || !ys || !row) mim_panic("text::distance: out of memory");
+    int64_t n = lev_codes(a, na, xs), m = lev_codes(b, nb, ys);
+    for (int64_t j = 0; j <= m; j++) row[j] = j;
+    for (int64_t i = 1; i <= n; i++) {
+        uint32_t c = xs[i - 1];
+        int64_t diag = row[0], left = i;
+        row[0] = i;
+        for (int64_t j = 1; j <= m; j++) {
+            int64_t up = row[j];
+            int64_t v = diag + (c != ys[j - 1]);
+            if (up + 1 < v) v = up + 1;
+            if (left + 1 < v) v = left + 1;
+            row[j] = v;
+            diag = up;
+            left = v;
+        }
+    }
+    int64_t d = row[m];
+    if (xs != xs_s) free(xs);
+    if (ys != ys_s) free(ys);
+    if (row != row_s) free(row);
+    return mim_int(d);
+}
+
+/* ==== graphs =============================================================== */
+
+/* An i64 list argument of graph::… (an empty list of any kind passes). */
+static const int64_t *graph_ints(const mim_val *xs, const char *fn, const char *what) {
+    need(xs, fn);
+    if (xs->rank == 1 && xs->len == 0) return NULL;
+    if (xs->rank != 1 || xs->dtype != MIM_I64) {
+        char buf[160];
+        snprintf(buf, sizeof buf, "%s: expected %s to be a list of whole numbers, found %s", fn, what, dtname(xs));
+        mim_panic(buf);
+    }
+    return (const int64_t *)xs->data;
+}
+
+/* graph::topo's work (runtime/graph.mim): Kahn's algorithm, nodes with
+ * nothing left before them taken first come first served, from the
+ * smallest; a node's edges in their order in the lists. Gives the order,
+ * short of n nodes when the edges make a cycle. An edge from outside
+ * 0 … n - 1 leads nowhere but still counts against the node it goes to. */
+mim_val *mim_std_graph_kahn(mim_val *nv, mim_val *from_v, mim_val *to_v) {
+    const char *fn = "graph::topo";
+    int64_t n = int_arg(nv, fn);
+    if (n < 0) mim_panic("graph::topo: the number of nodes is negative");
+    const int64_t *from = graph_ints(from_v, fn, "from"), *to = graph_ints(to_v, fn, "to");
+    int64_t m = from_v->len;
+    if (to_v->len != m) {
+        char buf[160];
+        snprintf(buf, sizeof buf, "graph::topo: %lld edges start in `from` but %lld end in `to`", (long long)m, (long long)to_v->len);
+        mim_panic(buf);
+    }
+    for (int64_t e = 0; e < m; e++)
+        if (to[e] < 0 || to[e] >= n) {
+            char buf[160];
+            snprintf(buf, sizeof buf, "graph::topo: edge %lld goes to %lld, not a node 0 … %lld", (long long)e, (long long)to[e], (long long)(n - 1));
+            mim_panic(buf);
+        }
+    /* the edges leaving each node (counting sort by start, stable) and
+     * the in-degrees */
+    int64_t *first = (int64_t *)calloc((size_t)n + 1, sizeof(int64_t));
+    int64_t *adj = (int64_t *)malloc(sizeof(int64_t) * (size_t)(m + 1));
+    int64_t *indeg = (int64_t *)calloc((size_t)n + 1, sizeof(int64_t));
+    int64_t *order = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1));
+    if (!first || !adj || !indeg || !order) mim_panic("graph::topo: out of memory");
+    for (int64_t e = 0; e < m; e++) {
+        indeg[to[e]]++;
+        if (from[e] >= 0 && from[e] < n) first[from[e] + 1]++;
+    }
+    for (int64_t v = 0; v < n; v++) first[v + 1] += first[v];
+    {
+        int64_t *at = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1));
+        if (!at) mim_panic("graph::topo: out of memory");
+        memcpy(at, first, sizeof(int64_t) * (size_t)n);
+        for (int64_t e = 0; e < m; e++)
+            if (from[e] >= 0 && from[e] < n) adj[at[from[e]]++] = to[e];
+        free(at);
+    }
+    int64_t tail = 0;
+    for (int64_t v = 0; v < n; v++)
+        if (indeg[v] == 0) order[tail++] = v;
+    for (int64_t head = 0; head < tail; head++) {
+        int64_t u = order[head];
+        for (int64_t i = first[u]; i < first[u + 1]; i++) {
+            int64_t v = adj[i];
+            if (--indeg[v] == 0) order[tail++] = v;
+        }
+    }
+    mim_val *r = alloc(MIM_I64, 1, tail);
+    if (tail) memcpy(r->data, order, sizeof(int64_t) * (size_t)tail);
+    free(first);
+    free(adj);
+    free(indeg);
+    free(order);
+    return r;
+}
+
 /* ==== maps ================================================================= */
-/* MIM_MAP: entries in insertion order as handle pairs (k0 v0 k1 v1 …, `len`
- * = 2 × capacity) plus a hash index in a side table kept in `desc`. */
+/* MIM_MAP: a hash table kept in `desc`, each slot the whole entry (its key
+ * and its value), with a byte a slot beside the table saying whether the
+ * slot is taken, the kind of its key and five bits of its hash: a probe
+ * reads the bytes (a small table, mostly cached) and only a slot whose
+ * byte matches, so a lookup that finds its key reads one line of the table.
+ * The entries' order (the order they were added in, which keys, values,
+ * printing and iteration follow) is kept as the slots' positions in the
+ * map's own words (`len` = capacity). An entry is named by its slot's
+ * position. The key and value words are handles, except in a map compiled
+ * code made with its key and value types known (`[i64: i64]`, `[str:
+ * f64]`, …): there the side whose kind is not MK_BOXED holds the number
+ * itself (an i64, an f64's bits, a bool as 0 or 1), nothing boxed per
+ * entry. */
+
+enum { MK_BOXED = 0, MK_I64 = 1, MK_F64 = 2, MK_BOOL = 3 };
 
 typedef struct {
-    int64_t count;  /* live entries */
+    int64_t count;  /* live entries (first: read as the map's length) */
     int64_t cap;    /* entry capacity */
     int64_t nslots; /* power of two ≥ 2 × cap */
-    int64_t slot[]; /* entry index + 1, 0 = empty */
+    int64_t kinds;  /* the key's kind | the value's kind << 8 (MK_…) */
+    /* the slots, `sw` words each, at a line's start: a key kept as a
+     * number (sw 2) is its own word a probe compares: the key's word, the
+     * value's word; any other key (sw 4): the word a probe compares
+     * (SLOT_INT, a whole number key, itself; SLOT_F64, a float key, its
+     * bits; SLOT_STR, a text key, its hash), the key's word, the value's
+     * word, a word unused (two slots a line) */
+    uint64_t *slot;
+    uint8_t *ctrl; /* a byte a slot: 0 empty, else CTRL_TAKEN | its tag << 5 | 5 bits of its hash */
+    int64_t sw;
 } map_meta;
+
+/* a slot's key, as the probe compares it (`tag`) */
+#define SLOT_INT 1
+#define SLOT_F64 2
+#define SLOT_STR 3
+#define CTRL_TAKEN 0x80
+
+/* the byte of a slot with a key of this tag and hash */
+static inline uint8_t ctrl_of(int64_t tag, uint64_t hh) { return (uint8_t)(CTRL_TAKEN | tag << 5 | (int64_t)(hh >> 59)); }
 
 #define MAP_META(m) ((map_meta *)(void *)(m)->desc)
 
-static uint64_t hash_val(const mim_val *v) {
+/* the hash of a whole-number key (as hash_val gives it for one boxed) */
+static inline uint64_t hash_i64(int64_t k) {
+    uint64_t x = (uint64_t)k + 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+/* the hash of a float key: −0.0 as 0.0 (the two are equal keys), its bits
+ * mixed (a float's low bits are mostly zero: multiplied alone they gave
+ * every small whole float the same slot) */
+static inline uint64_t hash_f64(double d) {
+    if (d == 0) d = 0;
+    uint64_t x;
+    memcpy(&x, &d, sizeof x);
+    return hash_i64((int64_t)x);
+}
+
+static inline uint64_t hash_str(const char *p, int64_t n) {
     uint64_t h = 1469598103934665603ULL;
+    for (int64_t i = 0; i < n; i++) h = (h ^ ((const unsigned char *)p)[i]) * 1099511628211ULL;
+    return h;
+}
+
+static uint64_t hash_val(const mim_val *v) {
     if (!v) mim_panic("map key: missing value");
-    if (is_str(v)) {
-        for (int64_t i = 0; i < v->len; i++) h = (h ^ ((const unsigned char *)v->data)[i]) * 1099511628211ULL;
-        return h;
-    }
-    if (v->rank == 0 && (v->dtype == MIM_I64 || v->dtype == MIM_BOOL || v->dtype == MIM_CHAR || v->dtype == MIM_I32)) {
-        uint64_t x = (uint64_t)geti(v, 0) + 0x9E3779B97F4A7C15ULL; /* (an i32 key equals the i64 of its value) */
-        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-        return x ^ (x >> 31);
-    }
-    if (v->rank == 0 && IS_FLOAT(v->dtype)) {
-        double d = getf(v, 0); /* (an f32 key hashes as its value) */
-        uint64_t x;
-        memcpy(&x, &d, sizeof x);
-        return x * 0x9E3779B97F4A7C15ULL;
-    }
+    if (is_str(v)) return hash_str((const char *)v->data, v->len);
+    if (v->rank == 0 && (v->dtype == MIM_I64 || v->dtype == MIM_BOOL || v->dtype == MIM_CHAR || v->dtype == MIM_I32))
+        return hash_i64(v->dtype == MIM_I64 ? *(const int64_t *)v->data : geti(v, 0)); /* (an i32 key equals the i64 of its value) */
+    if (v->rank == 0 && IS_FLOAT(v->dtype)) return hash_f64(getf(v, 0)); /* (an f32 key hashes as its value) */
     char buf[128];
     snprintf(buf, sizeof buf, "map keys must be numbers, bools, chars or strings, found %s", dtname(v));
     mim_panic(buf);
@@ -948,6 +1774,8 @@ static uint64_t hash_val(const mim_val *v) {
 static int vals_equal(const mim_val *a, const mim_val *b) {
     if (a == b) return 1;
     if (!a || !b) return 0;
+    /* two whole numbers (a map's i64 keys): their values */
+    if (a->dtype == MIM_I64 && b->dtype == MIM_I64 && a->rank == 0 && b->rank == 0) return *(const int64_t *)a->data == *(const int64_t *)b->data;
     if (is_str(a) || is_str(b)) return is_str(a) && is_str(b) && a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0;
     if (a->rank == 0 && b->rank == 0 && (IS_NUMDT(a->dtype) || a->dtype == MIM_CHAR) && (IS_NUMDT(b->dtype) || b->dtype == MIM_CHAR)) {
         if (IS_FLOAT(a->dtype) || IS_FLOAT(b->dtype)) return a->dtype == b->dtype && getf(a, 0) == getf(b, 0);
@@ -1030,78 +1858,389 @@ int64_t mim_equal(const mim_val *a, const mim_val *b) {
     return 1;
 }
 
-static mim_val *map_alloc(int64_t cap) {
+#define MAP_KK(meta) ((int)((meta)->kinds & 0xff))
+#define MAP_VK(meta) ((int)(((meta)->kinds >> 8) & 0xff))
+/* the slot of the i-th entry in order */
+#define MAP_ENT(m, i) (((const int64_t *)(const void *)(m)->data)[i])
+/* entry e's (a slot's) words: the probe's, the key's, the value's (the
+ * first two the same word where sw is 2) */
+#define MAP_W1(m, e) (MAP_META(m)->slot[MAP_META(m)->sw * (e)])
+#define MAP_KW(m, e) (MAP_META(m)->slot[MAP_META(m)->sw * (e) + MAP_META(m)->sw / 2 - 1])
+#define MAP_VW(m, e) (MAP_META(m)->slot[MAP_META(m)->sw * (e) + MAP_META(m)->sw / 2])
+
+static int64_t map_ent(const mim_val *m, int64_t i) { return MAP_ENT(m, i); }
+
+static mim_val *map_alloc_k(int64_t cap, int64_t kinds) {
     if (cap < 4) cap = 4;
     int64_t ns = 8;
     while (ns < 2 * cap) ns *= 2;
-    mim_val *m = alloc(MIM_MAP, 0, 2 * cap);
-    memset(m->data, 0, sizeof(mim_val *) * (size_t)(2 * cap));
-    map_meta *meta = (map_meta *)calloc(1, sizeof(map_meta) + sizeof(int64_t) * (size_t)ns);
+    mim_val *m = alloc(MIM_MAP, 0, cap);
+    /* (a map's `len` stays 0 while it lives, its room is meta->cap: the
+     * release walk then reads none of its words, which are not handles,
+     * and map_dealloc_meta releases the keys and values that are) */
+    m->len = 0;
+    int64_t sw = (kinds & 0xff) == MK_BOXED ? 4 : 2;
+    map_meta *meta = (map_meta *)calloc(1, sizeof(map_meta) + 64 + sw * sizeof(uint64_t) * (size_t)ns + (size_t)ns);
+    if (!meta) mim_panic("out of memory");
     meta->cap = cap;
     meta->nslots = ns;
+    meta->kinds = kinds;
+    meta->sw = sw;
+    meta->slot = (uint64_t *)(((uintptr_t)(meta + 1) + 63) & ~(uintptr_t)63);
+    meta->ctrl = (uint8_t *)(meta->slot + sw * ns);
     m->desc = (const mim_desc *)(void *)meta;
     return m;
 }
 
-/* index of the entry holding key k, or -1; *slot_out = where it is or would go */
+static mim_val *map_alloc(int64_t cap) { return map_alloc_k(cap, 0); }
+
+/* a word of a map's entry as a value (owned): a number of its kind boxed,
+ * a handle retained */
+static mim_val *word_box(int kind, uint64_t w) {
+    switch (kind) {
+    case MK_I64: return mim_int((int64_t)w);
+    case MK_F64: {
+        double d;
+        memcpy(&d, &w, sizeof d);
+        return mim_float(d);
+    }
+    case MK_BOOL: return mim_bool((int64_t)w);
+    default: {
+        mim_val *v = (mim_val *)(uintptr_t)w;
+        mim_retain(v);
+        return v;
+    }
+    }
+}
+
+/* whether the value v can be kept as a word of this kind */
+static int word_fits(int kind, const mim_val *v) {
+    if (kind == MK_BOXED) return 1;
+    if (!v || v->rank != 0) return 0;
+    return kind == MK_I64 ? v->dtype == MIM_I64 : kind == MK_F64 ? v->dtype == MIM_F64 : v->dtype == MIM_BOOL;
+}
+
+/* the word keeping v (owned, which it takes over) as this kind */
+static uint64_t word_take(int kind, mim_val *v) {
+    uint64_t w;
+    switch (kind) {
+    case MK_I64: w = (uint64_t) * (const int64_t *)v->data; break;
+    case MK_F64: memcpy(&w, v->data, sizeof w); break;
+    case MK_BOOL: w = ((const uint8_t *)v->data)[0] != 0; break;
+    default: return (uint64_t)(uintptr_t)v;
+    }
+    mim_release(v);
+    return w;
+}
+
+/* a value as a word of this kind (for compiled code asking for one) */
+static uint64_t box_word_as(int kind, mim_val *v) {
+    switch (kind) {
+    case MK_I64: return (uint64_t)(v && v->rank == 0 && v->dtype == MIM_I64 ? *(const int64_t *)v->data : mim_as_i64(v));
+    case MK_F64: {
+        double d = v && v->rank == 0 && v->dtype == MIM_F64 ? *(const double *)v->data : mim_as_f64(v);
+        uint64_t w;
+        memcpy(&w, &d, sizeof w);
+        return w;
+    }
+    case MK_BOOL: return mim_as_i64(v) != 0;
+    default: return (uint64_t)(uintptr_t)v;
+    }
+}
+
+/* entry e's key and value in a map that keeps them as values (handles), lent */
+static inline mim_val *map_key_handle(const mim_val *m, int64_t e) { return (mim_val *)(uintptr_t)MAP_KW(m, e); }
+static inline mim_val *map_val_handle(const mim_val *m, int64_t e) { return (mim_val *)(uintptr_t)MAP_VW(m, e); }
+
+static mim_val *map_key_box(const mim_val *m, int64_t e) { return word_box(MAP_KK(MAP_META(m)), MAP_KW(m, e)); }
+static mim_val *map_val_box(const mim_val *m, int64_t e) { return word_box(MAP_VK(MAP_META(m)), MAP_VW(m, e)); }
+
+/* a key's slot tag, the word its slot keeps and its hash */
+static void key_tag(int kind, uint64_t kw, int64_t *tag, int64_t *w1, uint64_t *hash) {
+    switch (kind) {
+    case MK_I64:
+        *tag = SLOT_INT;
+        *w1 = (int64_t)kw;
+        *hash = hash_i64((int64_t)kw);
+        return;
+    case MK_F64: {
+        double d;
+        memcpy(&d, &kw, sizeof d);
+        *tag = SLOT_F64;
+        *w1 = (int64_t)kw;
+        *hash = hash_f64(d);
+        return;
+    }
+    case MK_BOOL:
+        *tag = 0;
+        *w1 = 0;
+        *hash = hash_i64((int64_t)kw);
+        return;
+    default: break;
+    }
+    const mim_val *k = (const mim_val *)(uintptr_t)kw;
+    if (k && k->rank == 0 && k->dtype == MIM_I64) {
+        *tag = SLOT_INT;
+        *w1 = *(const int64_t *)k->data;
+        *hash = hash_i64(*w1);
+    } else if (k && k->rank == 0 && k->dtype == MIM_F64) {
+        *tag = SLOT_F64;
+        memcpy(w1, k->data, sizeof *w1);
+        *hash = hash_f64(*(const double *)k->data);
+    } else if (is_str(k)) {
+        *tag = SLOT_STR;
+        *hash = hash_str((const char *)k->data, k->len);
+        *w1 = (int64_t)*hash;
+    } else {
+        *tag = 0;
+        *w1 = 0;
+        *hash = hash_val(k);
+    }
+}
+
+static inline double word_f64(int64_t w) {
+    double d;
+    memcpy(&d, &w, sizeof d);
+    return d;
+}
+
+/* entry e's key against k, the way vals_equal compares two keys */
+static int entry_key_equal(const mim_val *m, int64_t e, const mim_val *k) {
+    int kk = MAP_KK(MAP_META(m));
+    if (kk == MK_BOXED) return vals_equal((const mim_val *)(uintptr_t)MAP_KW(m, e), k);
+    mim_val *b = word_box(kk, MAP_KW(m, e));
+    int eq = vals_equal(b, k);
+    mim_release(b);
+    return eq;
+}
+
+/* entry holding key k (its slot), or -1; *slot_out = where it is or would
+ * go. A slot's byte and word decide most probes: a whole number against a
+ * whole number, a float against a float, a text's hash before its bytes
+ * (two keys of these kinds equal only with the same hash: their bytes
+ * match); a float is never equal to a whole number or a text, nor a text
+ * to anything else (as vals_equal has it); other pairs through
+ * vals_equal. */
 static int64_t map_find(const mim_val *m, const mim_val *k, int64_t *slot_out) {
+    if (!k) hash_val(k); /* (stops the program) */
     map_meta *meta = MAP_META(m);
-    mim_val **h = (mim_val **)m->data;
+    int64_t kt, kw1;
+    uint64_t hh;
+    key_tag(MK_BOXED, (uint64_t)(uintptr_t)k, &kt, &kw1, &hh);
+    uint8_t want = ctrl_of(kt, hh);
     int64_t mask = meta->nslots - 1;
-    int64_t s = (int64_t)(hash_val(k) & (uint64_t)mask);
+    int64_t s = (int64_t)(hh & (uint64_t)mask);
     for (;;) {
-        int64_t e = meta->slot[s];
-        if (e == 0) {
+        uint8_t c = meta->ctrl[s];
+        if (c == 0) {
             if (slot_out) *slot_out = s;
             return -1;
         }
-        if (vals_equal(h[2 * (e - 1)], k)) {
+        int64_t st = (c >> 5) & 3;
+        int eq;
+        if (st != 0 && kt != 0 && c != want) eq = 0;
+        else if (st == SLOT_INT) eq = kt == SLOT_INT ? (int64_t)MAP_W1(m, s) == kw1 : kt == 0 && entry_key_equal(m, s, k);
+        else if (st == SLOT_F64)
+            /* (a NaN key is found only by itself: the same value, as before) */
+            eq = kt == SLOT_F64 && (word_f64((int64_t)MAP_W1(m, s)) == word_f64(kw1) || (MAP_KK(meta) == MK_BOXED && (const mim_val *)(uintptr_t)MAP_KW(m, s) == k));
+        else if (st == SLOT_STR) {
+            const mim_val *x = (const mim_val *)(uintptr_t)MAP_KW(m, s);
+            eq = kt == SLOT_STR && (int64_t)MAP_W1(m, s) == kw1 && x->len == k->len && memcmp(x->data, k->data, (size_t)k->len) == 0;
+        } else eq = kt != SLOT_F64 && kt != SLOT_STR && entry_key_equal(m, s, k);
+        if (eq) {
             if (slot_out) *slot_out = s;
-            return e - 1;
+            return s;
         }
         s = (s + 1) & mask;
     }
 }
 
-/* insert or replace in a map that has room (takes over owned k and v) */
+/* entry e's key (of a kind its slot does not say) against the whole
+ * number k, as map_find compares them (out of the probe's way: its box and
+ * the thread's heap are rarely needed) */
+static __attribute__((noinline, cold)) int entry_key_equal_i(const mim_val *m, int64_t e, int64_t k) {
+    mim_val *bk = mim_int(k);
+    int eq = entry_key_equal(m, e, bk);
+    mim_release(bk);
+    return eq;
+}
+
+/* the same for a whole-number key */
+static int64_t map_find_i(const mim_val *m, int64_t k, int64_t *slot_out) {
+    map_meta *meta = MAP_META(m);
+    uint64_t hh = hash_i64(k);
+    uint8_t want = ctrl_of(SLOT_INT, hh);
+    const uint64_t *sl = meta->slot;
+    int64_t sw = meta->sw, mask = meta->nslots - 1;
+    int64_t s = (int64_t)(hh & (uint64_t)mask);
+    for (;;) {
+        uint8_t c = meta->ctrl[s];
+        if (c == 0) {
+            if (slot_out) *slot_out = s;
+            return -1;
+        }
+        if (c == want ? (int64_t)sl[sw * s] == k : (c & (3 << 5)) == 0 && entry_key_equal_i(m, s, k)) {
+            if (slot_out) *slot_out = s;
+            return s;
+        }
+        s = (s + 1) & mask;
+    }
+}
+
+/* the same for a float key (equal only to a float key: NaN to none) */
+static int64_t map_find_f(const mim_val *m, double k, int64_t *slot_out) {
+    map_meta *meta = MAP_META(m);
+    uint64_t hh = hash_f64(k);
+    uint8_t want = ctrl_of(SLOT_F64, hh);
+    const uint64_t *sl = meta->slot;
+    int64_t sw = meta->sw, mask = meta->nslots - 1;
+    int64_t s = (int64_t)(hh & (uint64_t)mask);
+    for (;;) {
+        uint8_t c = meta->ctrl[s];
+        if (c == 0) {
+            if (slot_out) *slot_out = s;
+            return -1;
+        }
+        if (c == want && word_f64((int64_t)sl[sw * s]) == k) {
+            if (slot_out) *slot_out = s;
+            return s;
+        }
+        s = (s + 1) & mask;
+    }
+}
+
+/* the same for a text key (k a text): *hash_out its hash */
+static int64_t map_find_s(const mim_val *m, const mim_val *k, int64_t *slot_out, int64_t *hash_out) {
+    if (!is_str(k)) return map_find(m, k, slot_out); /* (not a text after all) */
+    map_meta *meta = MAP_META(m);
+    uint64_t hh = hash_str((const char *)k->data, k->len);
+    if (hash_out) *hash_out = (int64_t)hh;
+    uint8_t want = ctrl_of(SLOT_STR, hh);
+    int64_t mask = meta->nslots - 1;
+    int64_t s = (int64_t)(hh & (uint64_t)mask);
+    for (;;) {
+        uint8_t c = meta->ctrl[s];
+        if (c == 0) {
+            if (slot_out) *slot_out = s;
+            return -1;
+        }
+        if (c == want && MAP_W1(m, s) == hh) {
+            const mim_val *x = (const mim_val *)(uintptr_t)MAP_KW(m, s);
+            if (x->len == k->len && memcmp(x->data, k->data, (size_t)k->len) == 0) {
+                if (slot_out) *slot_out = s;
+                return s;
+            }
+        }
+        s = (s + 1) & mask;
+    }
+}
+
+/* a new entry (the map has room) at an empty slot: its key's tag, the word
+ * a probe compares (its key's word where sw is 2) and its hash */
+static inline void map_add(mim_val *m, int64_t slot, uint64_t kw, uint64_t vw, int64_t tag, int64_t w1, uint64_t hh) {
+    map_meta *meta = MAP_META(m);
+    int64_t i = meta->count++;
+    uint64_t *sl = meta->slot + meta->sw * slot;
+    if (meta->sw == 2) {
+        sl[0] = kw;
+        sl[1] = vw;
+    } else {
+        sl[0] = (uint64_t)w1;
+        sl[1] = kw;
+        sl[2] = vw;
+    }
+    meta->ctrl[slot] = ctrl_of(tag, hh);
+    ((int64_t *)(void *)m->data)[i] = slot;
+}
+
+/* a new entry whose key is not in the map (a copy or a rehash), its words
+ * taken over */
+static void map_add_new(mim_val *m, uint64_t kw, uint64_t vw) {
+    map_meta *meta = MAP_META(m);
+    int64_t tag, w1;
+    uint64_t hh;
+    key_tag(MAP_KK(meta), kw, &tag, &w1, &hh);
+    int64_t mask = meta->nslots - 1;
+    int64_t s = (int64_t)(hh & (uint64_t)mask);
+    while (meta->ctrl[s]) s = (s + 1) & mask;
+    map_add(m, s, kw, vw, tag, w1, hh);
+}
+
+/* insert or replace in a map that has room (takes over owned k and v, which
+ * fit the map's kinds) */
 static void map_put_raw(mim_val *m, mim_val *k, mim_val *v) {
-    mim_val **h = (mim_val **)m->data;
+    map_meta *meta = MAP_META(m);
     int64_t slot;
     int64_t e = map_find(m, k, &slot);
     if (e >= 0) {
         mim_release(k);
-        mim_release(h[2 * e + 1]);
-        h[2 * e + 1] = v;
+        if (MAP_VK(meta) == MK_BOXED) mim_release(map_val_handle(m, e));
+        MAP_VW(m, e) = word_take(MAP_VK(meta), v);
         return;
     }
-    map_meta *meta = MAP_META(m);
-    e = meta->count++;
-    h[2 * e] = k;
-    h[2 * e + 1] = v;
-    meta->slot[slot] = e + 1;
+    int64_t tag, w1;
+    uint64_t hh;
+    key_tag(MK_BOXED, (uint64_t)(uintptr_t)k, &tag, &w1, &hh);
+    uint64_t kw = word_take(MAP_KK(meta), k);
+    map_add(m, slot, kw, word_take(MAP_VK(meta), v), tag, w1, hh);
 }
 
-/* a copy with room for `cap` entries */
+/* a copy with room for `cap` entries, of the same kinds */
 static mim_val *map_copy(const mim_val *m, int64_t cap) {
     map_meta *meta = MAP_META(m);
-    mim_val *r = map_alloc(cap > meta->count ? cap : meta->count);
-    mim_val **h = (mim_val **)m->data;
-    for (int64_t e = 0; e < meta->count; e++) {
-        mim_retain(h[2 * e]);
-        mim_retain(h[2 * e + 1]);
-        map_put_raw(r, h[2 * e], h[2 * e + 1]);
+    mim_val *r = map_alloc_k(cap > meta->count ? cap : meta->count, meta->kinds);
+    for (int64_t i = 0; i < meta->count; i++) {
+        int64_t e = MAP_ENT(m, i);
+        if (MAP_KK(meta) == MK_BOXED) mim_retain(map_key_handle(m, e));
+        if (MAP_VK(meta) == MK_BOXED) mim_retain(map_val_handle(m, e));
+        map_add_new(r, MAP_KW(m, e), MAP_VW(m, e));
     }
     return r;
 }
 
-static void map_dealloc_meta(mim_val *m) { free(MAP_META(m)); }
+/* a copy with every key and value a handle (a value of another kind is
+ * going in) */
+static mim_val *map_copy_boxed(const mim_val *m, int64_t cap) {
+    map_meta *meta = MAP_META(m);
+    mim_val *r = map_alloc(cap > meta->count ? cap : meta->count);
+    for (int64_t i = 0; i < meta->count; i++)
+        map_add_new(r, (uint64_t)(uintptr_t)map_key_box(m, MAP_ENT(m, i)), (uint64_t)(uintptr_t)map_val_box(m, MAP_ENT(m, i)));
+    return r;
+}
 
-static mim_val *map_check(mim_val *m, const char *fn) {
-    if (!m || m->dtype != MIM_MAP) {
-        char buf[160];
-        snprintf(buf, sizeof buf, "%s: expected a map, found %s", fn, dtname(m));
-        mim_panic(buf);
+/* a map held once, moved into one twice as large */
+static mim_val *map_grow_owned(mim_val *m) {
+    map_meta *meta = MAP_META(m);
+    mim_val *r = map_alloc_k(meta->cap * 2, meta->kinds);
+    for (int64_t i = 0; i < meta->count; i++) map_add_new(r, MAP_KW(m, MAP_ENT(m, i)), MAP_VW(m, MAP_ENT(m, i)));
+    meta->count = 0; /* (moved: nothing to release) */
+    mim_release(m);
+    return r;
+}
+
+/* a map being freed (free_block): the keys and values it keeps as values
+ * released, its block's size put back in `len` for free_block, its index
+ * freed. Here rather than in the release walk, whose path every list and
+ * record takes, so that path stays as it was */
+static __attribute__((noinline, cold)) void map_dealloc_meta(mim_val *m) {
+    map_meta *meta = MAP_META(m);
+    int kk = MAP_KK(meta), vk = MAP_VK(meta);
+    for (int64_t i = 0; i < meta->count; i++) {
+        if (!kk) mim_release(map_key_handle(m, MAP_ENT(m, i)));
+        if (!vk) mim_release(map_val_handle(m, MAP_ENT(m, i)));
     }
+    m->len = meta->cap;
+    free(meta);
+}
+
+static __attribute__((noinline, cold)) void map_not(const mim_val *m, const char *fn) {
+    char buf[160];
+    snprintf(buf, sizeof buf, "%s: expected a map, found %s", fn, dtname(m));
+    mim_panic(buf);
+}
+
+static inline mim_val *map_check(mim_val *m, const char *fn) {
+    if (__builtin_expect(!m || m->dtype != MIM_MAP, 0)) map_not(m, fn);
     return m;
 }
 
@@ -1116,43 +2255,347 @@ mim_val *mim_map_lit(int64_t n, mim_val **keys, mim_val **vals) {
     return m;
 }
 
+/* a map compiled code knows the key and value types of (kinds: MK_… of the
+ * key | of the value << 8), new and empty */
+mim_val *mim_map_new_k(int64_t kinds) { return map_alloc_k(4, kinds); }
+
+/* m (made just now, held once) with its numbers kept unboxed, when every
+ * key and value is of the kind given; else m as it is */
+mim_val *mim_map_typed(mim_val *m, int64_t kinds) {
+    map_meta *meta = MAP_META(m);
+    if (meta->kinds == kinds || meta->kinds != 0 || __atomic_load_n(&m->rc, __ATOMIC_ACQUIRE) != 1) return m;
+    int kk = (int)(kinds & 0xff), vk = (int)((kinds >> 8) & 0xff);
+    for (int64_t i = 0; i < meta->count; i++)
+        if (!word_fits(kk, map_key_handle(m, MAP_ENT(m, i))) || !word_fits(vk, map_val_handle(m, MAP_ENT(m, i)))) return m;
+    if (kk == MK_BOXED) {
+        for (int64_t i = 0; i < meta->count; i++) {
+            int64_t e = MAP_ENT(m, i);
+            MAP_VW(m, e) = word_take(vk, map_val_handle(m, e));
+        }
+        meta->kinds = kinds; /* (the slots stay: the same bytes and words) */
+        return m;
+    }
+    /* (keys kept as numbers: slots of two words, a table of their own,
+     * which m takes over; the old one, its words taken, freed with r) */
+    mim_val *r = map_alloc_k(meta->cap, kinds);
+    for (int64_t i = 0; i < meta->count; i++) {
+        int64_t e = MAP_ENT(m, i);
+        map_add_new(r, word_take(kk, map_key_handle(m, e)), word_take(vk, map_val_handle(m, e)));
+    }
+    memcpy(m->data, r->data, sizeof(int64_t) * (size_t)meta->count);
+    meta->count = 0;
+    const mim_desc *d = m->desc;
+    m->desc = r->desc;
+    r->desc = d;
+    mim_release(r);
+    return m;
+}
+
+/* the bits of entry e's key when it is a float NaN (kept as a number, or a
+ * box), else 0 */
+static uint64_t map_nan_bits(const mim_val *m, int64_t e) {
+    uint64_t w = MAP_KW(m, e);
+    int kk = MAP_KK(MAP_META(m));
+    if (kk == MK_BOXED) {
+        const mim_val *k = (const mim_val *)(uintptr_t)w;
+        if (!k || k->rank != 0 || k->dtype != MIM_F64) return 0;
+        memcpy(&w, k->data, sizeof w);
+    } else if (kk != MK_F64) {
+        return 0;
+    }
+    double d;
+    memcpy(&d, &w, sizeof d);
+    return d != d ? w : 0;
+}
+
+/* the n-th entry in order of a, a NaN key with these bits: the entry of b
+ * it stands for, the one with the same bits and the same place among them
+ * (a NaN key is equal only to itself: a map and its copy kept the same box
+ * for it, so their keys matched; one kept as a number matches by its
+ * bits), or -1 */
+static int64_t map_nan_match(const mim_val *a, int64_t n, const mim_val *b, uint64_t bits) {
+    int64_t rank = 0;
+    for (int64_t i = 0; i < n; i++) rank += map_nan_bits(a, MAP_ENT(a, i)) == bits;
+    for (int64_t i = 0; i < MAP_META(b)->count; i++)
+        if (map_nan_bits(b, MAP_ENT(b, i)) == bits && rank-- == 0) return MAP_ENT(b, i);
+    return -1;
+}
+
 static int map_equal(const mim_val *a, const mim_val *b) {
     if (MAP_META(a)->count != MAP_META(b)->count) return 0;
-    mim_val **h = (mim_val **)a->data, **g = (mim_val **)b->data;
-    for (int64_t e = 0; e < MAP_META(a)->count; e++) {
-        int64_t f = map_find(b, h[2 * e], NULL);
-        if (f < 0 || !mim_equal(h[2 * e + 1], g[2 * f + 1])) return 0;
+    int nan_bits = MAP_KK(MAP_META(a)) == MK_F64 || MAP_KK(MAP_META(b)) == MK_F64;
+    for (int64_t i = 0; i < MAP_META(a)->count; i++) {
+        int64_t e = MAP_ENT(a, i);
+        uint64_t nb = nan_bits ? map_nan_bits(a, e) : 0;
+        mim_val *k = map_key_box(a, e);
+        int64_t f = nb ? map_nan_match(a, i, b, nb) : map_find(b, k, NULL);
+        mim_release(k);
+        if (f < 0) return 0;
+        mim_val *x = map_val_box(a, e), *y = map_val_box(b, f);
+        int eq = (int)mim_equal(x, y);
+        mim_release(x);
+        mim_release(y);
+        if (!eq) return 0;
     }
     return 1;
 }
 
-static mim_val *map_get(mim_val *m, mim_val *k) {
-    int64_t e = map_find(m, k, NULL);
-    if (e < 0) {
-        sbuf b = {0};
-        sb_str(&b, "key not found: ");
-        fmt_val(&b, k, 1);
-        mim_panic(b.p);
-    }
-    mim_val *v = ((mim_val **)m->data)[2 * e + 1];
-    mim_retain(v);
-    return v;
+static __attribute__((noinline, cold)) void map_missing(mim_val *k) {
+    sbuf b = {0};
+    sb_str(&b, "key not found: ");
+    fmt_val(&b, k, 1);
+    mim_panic(b.p);
 }
 
-/* m[k] = v on a `let mut` map: in place when unique, else a copy */
+static __attribute__((noinline)) mim_val *map_get(mim_val *m, mim_val *k) {
+    int64_t e = map_find(m, k, NULL);
+    if (e < 0) map_missing(k);
+    return map_val_box(m, e);
+}
+
+/* m[k] = v on a `let mut` map: in place when unique, else a copy (one with
+ * every word a handle when v or k does not fit the map's kinds) */
 static void map_set(mim_val **slot, mim_val *k, mim_val *v) {
     mim_val *m = *slot;
     map_meta *meta = MAP_META(m);
+    int fits = word_fits(MAP_KK(meta), k) && word_fits(MAP_VK(meta), v);
     int full = map_find(m, k, NULL) < 0 && meta->count == meta->cap;
-    if (__atomic_load_n(&m->rc, __ATOMIC_ACQUIRE) != 1 || full) {
-        mim_val *c = map_copy(m, full ? meta->cap * 2 : meta->cap);
+    if (!fits || __atomic_load_n(&m->rc, __ATOMIC_ACQUIRE) != 1) {
+        int64_t cap = full ? meta->cap * 2 : meta->cap;
+        mim_val *c = fits ? map_copy(m, cap) : map_copy_boxed(m, cap);
         mim_release(m);
         *slot = m = c;
+    } else if (full) {
+        *slot = m = map_grow_owned(m);
     }
     mim_retain(k);
     mim_retain(v);
     map_put_raw(m, k, v);
 }
+
+/* ---- maps from compiled code with the key's type known (a whole number,
+ * a float, a text) and a value as a word of the kind compiled code wants:
+ * nothing boxed on the way where the map keeps them unboxed ------------- */
+
+/* entry e's value as a word of kind vk */
+static uint64_t val_word_as(const mim_val *m, int64_t e, int vk) {
+    int have = MAP_VK(MAP_META(m));
+    uint64_t w = MAP_VW(m, e);
+    if (have == vk) return w;
+    if (have == MK_BOXED) return box_word_as(vk, (mim_val *)(uintptr_t)w);
+    mim_val *b = word_box(have, w);
+    uint64_t r = box_word_as(vk, b);
+    mim_release(b);
+    return r;
+}
+
+/* entry e (found in a map held once) given the value w of kind vk: 1 when
+ * done in place */
+static int map_store_found(mim_val *m, int64_t e, uint64_t w, int vk) {
+    int have = MAP_VK(MAP_META(m));
+    if (have == vk) {
+        MAP_VW(m, e) = w;
+        return 1;
+    }
+    if (have != MK_BOXED) return 0;
+    mim_val *old = map_val_handle(m, e);
+    if (vk == MK_I64 && old && old->rank == 0 && old->dtype == MIM_I64 && __atomic_load_n(&old->rc, __ATOMIC_ACQUIRE) == 1) {
+        *(int64_t *)old->data = (int64_t)w;
+        return 1;
+    }
+    MAP_VW(m, e) = (uint64_t)(uintptr_t)word_box(vk, w);
+    mim_release(old);
+    return 1;
+}
+
+/* the generic store (boxes made for the key and the value) */
+static mim_val *map_store_boxed(mim_val *m, mim_val *bk, uint64_t w, int vk) {
+    mim_val *bv = word_box(vk, w), *slot = m;
+    map_set(&slot, bk, bv);
+    mim_release(bk);
+    mim_release(bv);
+    return slot;
+}
+
+int64_t mim_map_has_i(mim_val *m, int64_t k) { return map_find_i(map_check(m, "has"), k, NULL) >= 0; }
+int64_t mim_map_has_f(mim_val *m, double k) { return map_find_f(map_check(m, "has"), k, NULL) >= 0; }
+int64_t mim_map_has_s(mim_val *m, mim_val *k) { return map_find_s(map_check(m, "has"), k, NULL, NULL) >= 0; }
+
+/* m[k]: the value as a word of kind vk (a missing key stops the program) */
+uint64_t mim_map_get_iw(mim_val *m, int64_t k, int64_t vk) {
+    int64_t e = map_find_i(map_check(m, "index"), k, NULL);
+    if (e < 0) map_missing(mim_int(k));
+    return val_word_as(m, e, (int)vk);
+}
+
+uint64_t mim_map_get_fw(mim_val *m, double k, int64_t vk) {
+    int64_t e = map_find_f(map_check(m, "index"), k, NULL);
+    if (e < 0) map_missing(mim_float(k));
+    return val_word_as(m, e, (int)vk);
+}
+
+uint64_t mim_map_get_sw(mim_val *m, mim_val *k, int64_t vk) {
+    int64_t e = map_find_s(map_check(m, "index"), k, NULL, NULL);
+    if (e < 0) map_missing(k);
+    return val_word_as(m, e, (int)vk);
+}
+
+/* `if has(m, k) { m[k] } else { d }`: one probe */
+uint64_t mim_map_get_or_iw(mim_val *m, int64_t k, int64_t vk, uint64_t d) {
+    int64_t e = map_find_i(map_check(m, "has"), k, NULL);
+    return e < 0 ? d : val_word_as(m, e, (int)vk);
+}
+
+uint64_t mim_map_get_or_fw(mim_val *m, double k, int64_t vk, uint64_t d) {
+    int64_t e = map_find_f(map_check(m, "has"), k, NULL);
+    return e < 0 ? d : val_word_as(m, e, (int)vk);
+}
+
+uint64_t mim_map_get_or_sw(mim_val *m, mim_val *k, int64_t vk, uint64_t d) {
+    int64_t e = map_find_s(map_check(m, "has"), k, NULL, NULL);
+    return e < 0 ? d : val_word_as(m, e, (int)vk);
+}
+
+/* m[k] = w on a `let mut` map (owned, given back): in place where nothing
+ * else holds the map, a new key added without a box where the map keeps
+ * this key's kind and the value's unboxed */
+mim_val *mim_map_set_iw(mim_val *m, int64_t k, uint64_t w, int64_t vk) {
+    map_check(m, "index");
+    if (__atomic_load_n(&m->rc, __ATOMIC_ACQUIRE) == 1) {
+        int64_t s, e = map_find_i(m, k, &s);
+        if (e >= 0) {
+            if (map_store_found(m, e, w, (int)vk)) return m;
+        } else if (MAP_META(m)->kinds == (MK_I64 | vk << 8)) {
+            if (MAP_META(m)->count == MAP_META(m)->cap) {
+                m = map_grow_owned(m);
+                map_find_i(m, k, &s);
+            }
+            map_add(m, s, (uint64_t)k, w, SLOT_INT, k, hash_i64(k));
+            return m;
+        }
+    }
+    return map_store_boxed(m, mim_int(k), w, (int)vk);
+}
+
+mim_val *mim_map_set_fw(mim_val *m, double k, uint64_t w, int64_t vk) {
+    map_check(m, "index");
+    if (__atomic_load_n(&m->rc, __ATOMIC_ACQUIRE) == 1) {
+        int64_t s, e = map_find_f(m, k, &s);
+        if (e >= 0) {
+            if (map_store_found(m, e, w, (int)vk)) return m;
+        } else if (MAP_META(m)->kinds == (MK_F64 | vk << 8)) {
+            if (MAP_META(m)->count == MAP_META(m)->cap) {
+                m = map_grow_owned(m);
+                map_find_f(m, k, &s);
+            }
+            uint64_t kw;
+            memcpy(&kw, &k, sizeof kw);
+            map_add(m, s, kw, w, SLOT_F64, (int64_t)kw, hash_f64(k));
+            return m;
+        }
+    }
+    return map_store_boxed(m, mim_float(k), w, (int)vk);
+}
+
+mim_val *mim_map_set_sw(mim_val *m, mim_val *k, uint64_t w, int64_t vk) {
+    map_check(m, "index");
+    if (is_str(k) && __atomic_load_n(&m->rc, __ATOMIC_ACQUIRE) == 1) {
+        int64_t s, hh, e = map_find_s(m, k, &s, &hh);
+        if (e >= 0) {
+            if (map_store_found(m, e, w, (int)vk)) return m;
+        } else if (MAP_META(m)->kinds == (MK_BOXED | vk << 8)) {
+            if (MAP_META(m)->count == MAP_META(m)->cap) {
+                m = map_grow_owned(m);
+                map_find_s(m, k, &s, NULL);
+            }
+            mim_retain(k);
+            map_add(m, s, (uint64_t)(uintptr_t)k, w, SLOT_STR, hh, (uint64_t)hh);
+            return m;
+        }
+    }
+    mim_retain(k);
+    return map_store_boxed(m, k, w, (int)vk);
+}
+
+/* `m[k] = … m[k] …` and `m[k] = … (if has(m, k) { m[k] } else { d }) …`
+ * on a `let mut` map whose values are kept as words of kind vk: the place
+ * of k's value, the map made held once first (a copy where shared) and k
+ * added with d where it is missing (`must`: a missing key stops the
+ * program, as m[k] does); compiled code reads it, computes and stores
+ * there. NULL, nothing changed: the map keeps its values another way. */
+static uint64_t *map_ref_at(mim_val **slot, int64_t e) {
+    mim_val *m = *slot;
+    if (__atomic_load_n(&m->rc, __ATOMIC_ACQUIRE) != 1) {
+        /* (the copy's entry: the same place in the order) */
+        int64_t i = 0;
+        while (MAP_ENT(m, i) != e) i++;
+        mim_val *c = map_copy(m, MAP_META(m)->cap);
+        mim_release(m);
+        *slot = m = c;
+        e = MAP_ENT(m, i);
+    }
+    return &MAP_VW(m, e);
+}
+
+/* room for one more entry in the map held once at *slot */
+static mim_val *map_room(mim_val **slot) {
+    mim_val *m = *slot;
+    if (__atomic_load_n(&m->rc, __ATOMIC_ACQUIRE) != 1) {
+        map_meta *meta = MAP_META(m);
+        mim_val *c = map_copy(m, meta->count == meta->cap ? meta->cap * 2 : meta->cap);
+        mim_release(m);
+        *slot = m = c;
+    } else if (MAP_META(m)->count == MAP_META(m)->cap) {
+        *slot = m = map_grow_owned(m);
+    }
+    return m;
+}
+
+uint64_t *mim_map_ref_iw(mim_val **slot, int64_t k, int64_t vk, uint64_t d, int64_t must) {
+    mim_val *m = map_check(*slot, "index");
+    if (MAP_VK(MAP_META(m)) != vk) return NULL;
+    int64_t s, e = map_find_i(m, k, &s);
+    if (e >= 0) return map_ref_at(slot, e);
+    if (must) map_missing(mim_int(k));
+    if (MAP_KK(MAP_META(m)) != MK_I64) return NULL;
+    m = map_room(slot);
+    map_find_i(m, k, &s);
+    map_add(m, s, (uint64_t)k, d, SLOT_INT, k, hash_i64(k));
+    return &MAP_VW(m, s);
+}
+
+uint64_t *mim_map_ref_fw(mim_val **slot, double k, int64_t vk, uint64_t d, int64_t must) {
+    mim_val *m = map_check(*slot, "index");
+    if (MAP_VK(MAP_META(m)) != vk) return NULL;
+    int64_t s, e = map_find_f(m, k, &s);
+    if (e >= 0) return map_ref_at(slot, e);
+    if (must) map_missing(mim_float(k));
+    if (MAP_KK(MAP_META(m)) != MK_F64) return NULL;
+    m = map_room(slot);
+    map_find_f(m, k, &s);
+    uint64_t kw;
+    memcpy(&kw, &k, sizeof kw);
+    map_add(m, s, kw, d, SLOT_F64, (int64_t)kw, hash_f64(k));
+    return &MAP_VW(m, s);
+}
+
+uint64_t *mim_map_ref_sw(mim_val **slot, mim_val *k, int64_t vk, uint64_t d, int64_t must) {
+    mim_val *m = map_check(*slot, "index");
+    if (MAP_VK(MAP_META(m)) != vk || !is_str(k)) return NULL;
+    int64_t s, hh, e = map_find_s(m, k, &s, &hh);
+    if (e >= 0) return map_ref_at(slot, e);
+    if (must) map_missing(k);
+    if (MAP_KK(MAP_META(m)) != MK_BOXED) return NULL;
+    m = map_room(slot);
+    map_find_s(m, k, &s, NULL);
+    mim_retain(k);
+    map_add(m, s, (uint64_t)(uintptr_t)k, d, SLOT_STR, hh, (uint64_t)hh);
+    return &MAP_VW(m, s);
+}
+
+/* (before: whole numbers only) */
+int64_t mim_map_get_ii(mim_val *m, int64_t k) { return (int64_t)mim_map_get_iw(m, k, MK_I64); }
+mim_val *mim_map_set_ii(mim_val *m, int64_t k, int64_t v) { return mim_map_set_iw(m, k, (uint64_t)v, MK_I64); }
 
 mim_val *mim_std_has(mim_val *m, mim_val *k) { return mim_bool(map_find(map_check(m, "has"), k, NULL) >= 0); }
 
@@ -1166,7 +2609,9 @@ mim_val *mim_std_put(mim_val *m, mim_val *k, mim_val *v) {
         return slot;
     }
     map_check(m, "put");
-    mim_val *r = map_copy(m, MAP_META(m)->count + 1);
+    map_meta *meta = MAP_META(m);
+    int fits = word_fits(MAP_KK(meta), k) && word_fits(MAP_VK(meta), v);
+    mim_val *r = fits ? map_copy(m, meta->count + 1) : map_copy_boxed(m, meta->count + 1);
     mim_retain(k);
     mim_retain(v);
     map_put_raw(r, k, v);
@@ -1191,13 +2636,13 @@ mim_val *mim_std_map_of(mim_val *ks, mim_val *vs) {
 mim_val *mim_std_remove(mim_val *m, mim_val *k) {
     map_check(m, "remove");
     map_meta *meta = MAP_META(m);
-    mim_val *r = map_alloc(meta->count);
-    mim_val **h = (mim_val **)m->data;
-    for (int64_t e = 0; e < meta->count; e++) {
-        if (vals_equal(h[2 * e], k)) continue;
-        mim_retain(h[2 * e]);
-        mim_retain(h[2 * e + 1]);
-        map_put_raw(r, h[2 * e], h[2 * e + 1]);
+    mim_val *r = map_alloc_k(meta->count, meta->kinds);
+    for (int64_t i = 0; i < meta->count; i++) {
+        int64_t e = MAP_ENT(m, i);
+        if (entry_key_equal(m, e, k)) continue;
+        if (MAP_KK(meta) == MK_BOXED) mim_retain(map_key_handle(m, e));
+        if (MAP_VK(meta) == MK_BOXED) mim_retain(map_val_handle(m, e));
+        map_add_new(r, MAP_KW(m, e), MAP_VW(m, e));
     }
     return r;
 }
@@ -1206,10 +2651,10 @@ static mim_val *map_column(mim_val *m, int which, const char *fn) {
     map_check(m, fn);
     int64_t n = MAP_META(m)->count;
     if (n == 0) return alloc(MIM_I64, 1, 0);
-    mim_val **h = (mim_val **)m->data;
     mim_val **tmp = (mim_val **)malloc(sizeof(mim_val *) * (size_t)n);
-    for (int64_t e = 0; e < n; e++) tmp[e] = h[2 * e + which];
+    for (int64_t i = 0; i < n; i++) tmp[i] = which ? map_val_box(m, MAP_ENT(m, i)) : map_key_box(m, MAP_ENT(m, i));
     mim_val *r = mim_array_lit(n, tmp);
+    for (int64_t e = 0; e < n; e++) mim_release(tmp[e]);
     free(tmp);
     return r;
 }
@@ -1478,14 +2923,26 @@ mim_val *mim_std_text_pad_start(mim_val *s, mim_val *width, mim_val *fill) { ret
 mim_val *mim_std_text_pad_end(mim_val *s, mim_val *width, mim_val *fill) { return pad_text(s, width, fill, 0, "pad_end"); }
 
 /* words("a  b\tc") → ["a" "b" "c"]: split on runs of whitespace */
+/* the bytes between words: white space, and the zero byte (as strchr in a
+ * string of them counted it) */
+static const unsigned char word_gap[256] = {[0] = 1, [' '] = 1, ['\t'] = 1, ['\n'] = 1, ['\r'] = 1, ['\f'] = 1, ['\v'] = 1};
+
+/* ≢ words(s): the words counted, none made */
+int64_t mim_word_count(mim_val *s) {
+    const unsigned char *a = (const unsigned char *)str_arg(s, "words");
+    int64_t n = s->len, k = 0;
+    for (int64_t i = 0; i < n; i++) k += !word_gap[a[i]] && (i == 0 || word_gap[a[i - 1]]);
+    return k;
+}
+
 mim_val *mim_std_words(mim_val *s) {
     const char *a = str_arg(s, "words");
     int64_t n = s->len, k = 0, cap = 8;
     mim_val **parts = (mim_val **)malloc(sizeof(mim_val *) * (size_t)cap);
     for (int64_t i = 0; i < n;) {
-        while (i < n && strchr(" \t\n\r\f\v", a[i])) i++;
+        while (i < n && word_gap[(unsigned char)a[i]]) i++;
         int64_t j = i;
-        while (j < n && !strchr(" \t\n\r\f\v", a[j])) j++;
+        while (j < n && !word_gap[(unsigned char)a[j]]) j++;
         if (j > i) {
             if (k == cap) parts = (mim_val **)realloc(parts, sizeof(mim_val *) * (size_t)(cap *= 2));
             parts[k++] = mim_str(a + i, j - i);
@@ -1494,6 +2951,25 @@ mim_val *mim_std_words(mim_val *s) {
     }
     mim_val *r = k == 0 ? alloc(MIM_BOXED, 1, 0) : list_take(k, parts);
     free(parts);
+    return r;
+}
+
+/* the text of n bytes at a: one ASCII letter is the shared text of that
+ * letter (nothing made: `slice(w, 0, 1)`, a word's first letter), any
+ * other a new text */
+mim_val *mim_text_of_bytes(const char *a, int64_t n) {
+    if (n == 1 && (unsigned char)a[0] < 0x80) return ascii1((unsigned char)a[0]);
+    return mim_str(a, n);
+}
+
+/* the letters of n bytes of the ASCII text s from byte `from` on, a list
+ * of their shared texts: `cs ↑ k`, `cs ↓ k` of a chars variable that is
+ * its text (codegen chars.rs), the list of the letters kept only */
+mim_val *mim_std_chars(mim_val *s);
+mim_val *mim_chars_range(mim_val *s, int64_t from, int64_t n) {
+    mim_val *t = mim_str((const char *)s->data + from, n);
+    mim_val *r = mim_std_chars(t);
+    mim_release(t);
     return r;
 }
 
@@ -1509,7 +2985,7 @@ mim_val *mim_std_slice(mim_val *s, mim_val *from, mim_val *to) {
     j = j < 0 ? 0 : j > n ? n : j;
     while (i > 0 && i < n && ((unsigned char)a[i] & 0xC0) == 0x80) i--;
     while (j < n && j > 0 && ((unsigned char)a[j] & 0xC0) == 0x80) j++;
-    return mim_str(a + i, j > i ? j - i : 0);
+    return mim_text_of_bytes(a + i, j > i ? j - i : 0);
 }
 
 /* an integer in base 2..36 ("ff", "-1010", "0xff" for 16): 1 and the value,
@@ -1653,7 +3129,8 @@ mim_val *mim_std_format(mim_val *v, mim_val *specv) {
         int neg = signbit(x) && !isnan(x);
         double ax = fabs(x);
         char d[400];
-        if (t == 'e' || t == 'E') snprintf(d, sizeof d, t == 'e' ? "%.*e" : "%.*E", (int)(f.prec < 0 ? 6 : f.prec), ax);
+        if (!isfinite(ax)) snprintf(d, sizeof d, "%s", isnan(ax) ? "nan" : "inf"); /* (any C library) */
+        else if (t == 'e' || t == 'E') snprintf(d, sizeof d, t == 'e' ? "%.*e" : "%.*E", (int)(f.prec < 0 ? 6 : f.prec), ax);
         else if (t == 'f' || t == '%' || f.prec >= 0) snprintf(d, sizeof d, "%.*f", (int)(f.prec < 0 ? 6 : f.prec), ax);
         else { /* as print shows it */
             sbuf tmp = {0};
@@ -1722,6 +3199,28 @@ mim_val *mim_std_sort_index(mim_val *keys) {
      * no boxing (the general way below boxes each key and compares pairs
      * through cmp_vals, 2,000,000 keys in seconds) */
     if (keys->dtype == MIM_I64 || keys->dtype == MIM_U8 || keys->dtype == MIM_I32) {
+        /* keys within a range no wider than twice their number (node
+         * numbers of a graph's edges, 1.2 million in 0 … 400,000): counted,
+         * then placed, in order, in two passes (stable as the merge is) */
+        if (n >= 64) {
+            int64_t lo = geti(keys, 0), hi = lo;
+            for (int64_t i = 1; i < n; i++) {
+                int64_t k = geti(keys, i);
+                lo = k < lo ? k : lo;
+                hi = k > hi ? k : hi;
+            }
+            if ((uint64_t)hi - (uint64_t)lo < (uint64_t)n * 2) {
+                int64_t span = hi - lo + 1;
+                int64_t *at = (int64_t *)calloc((size_t)span + 1, sizeof(int64_t));
+                for (int64_t i = 0; i < n; i++) at[geti(keys, i) - lo + 1]++;
+                for (int64_t v = 1; v <= span; v++) at[v] += at[v - 1];
+                mim_val *r = alloc(MIM_I64, 1, n);
+                int64_t *out = (int64_t *)r->data;
+                for (int64_t i = 0; i < n; i++) out[at[geti(keys, i) - lo]++] = i;
+                free(at);
+                return r;
+            }
+        }
         /* (key, index) pairs side by side, so the merges read memory in
          * order instead of reaching each key through its index */
         typedef struct { int64_t k, i; } kv_pair;
@@ -1809,7 +3308,7 @@ mim_val *mim_std_group(mim_val *keys, mim_val *xs) {
             map_put_raw(ids, k, mim_int(groups));
             gid[i] = groups++;
         } else {
-            gid[i] = geti(((mim_val **)ids->data)[2 * e + 1], 0);
+            gid[i] = geti(map_val_handle(ids, e), 0);
             mim_release(k);
         }
         count[gid[i]]++;

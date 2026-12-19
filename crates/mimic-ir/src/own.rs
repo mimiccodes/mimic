@@ -23,8 +23,13 @@ use crate::{Function, Inst, Op, Region, Ty, Val, owns};
 /// Places the drops and moves of the whole function.
 pub fn function(f: &mut Function) {
     SELF.with(|n| *n.borrow_mut() = f.name.rsplit("::").next().unwrap_or("").to_string());
+    field_takes(&mut f.body);
     let mut next = f.values;
-    region(&mut f.body, &mut next, &[], &[]);
+    // a parameter lent to the function lives through the whole call: its
+    // fields and elements are borrowed anywhere in it (`grid[r][c]` of a
+    // `[[i64]]` parameter took and dropped a reference to the row each read)
+    let lent: Vec<Val> = f.body.insts.iter().filter(|i| matches!(i.op, Op::Param(_)) && matches!(i.ty, Ty::List(_) | Ty::Rec(_))).map(|i| i.dst).collect();
+    region(&mut f.body, &mut next, &[], &lent);
     f.values = next;
 }
 
@@ -38,12 +43,24 @@ fn region(r: &mut Region, next: &mut u32, given: &[Val], outer: &[Val]) {
     roots.extend_from_slice(outer);
     let in_regions = |r: &Region, v: Val| r.insts.iter().any(|i| i.op.regions().iter().any(|g| g.mentions(v)));
     let mut alias: Vec<(Val, Val)> = Vec::new();
-    let fields: Vec<(usize, Val, Val)> = r.insts.iter().enumerate().filter_map(|(k, i)| if let Op::Field { base, .. } = i.op { Some((k, i.dst, base)) } else { None }).collect();
+    // (an element of a list of records or rows too: `words[t.w]` read each
+    // step of a loop took a reference of its own and dropped it)
+    let fields: Vec<(usize, Val, Val)> = r.insts.iter().enumerate().filter_map(|(k, i)| match i.op {
+        Op::Field { base, .. } | Op::Index(base, ..) => Some((k, i.dst, base)),
+        _ => None,
+    }).collect();
     for (k, dst, base) in fields {
         let root = alias.iter().find(|a| a.0 == base).map_or(base, |a| a.1);
-        if matches!(r.insts[k].ty, Ty::List(_) | Ty::Rec(_)) && roots.contains(&root) && r.result != Some(dst) && !in_regions(r, dst) {
-            if let Op::Field { borrow, .. } = &mut r.insts[k].op {
-                *borrow = true;
+        let taken = matches!(r.insts[k].op, Op::Field { take: true, .. });
+        // (read in an inner region too when the record is an enclosing
+        // region's, which outlives this one: `f.fail` read in a loop's
+        // step, in both branches of its `if`, after the step was inlined,
+        // took a reference of its own every step)
+        let lives_on = outer.contains(&root);
+        if !taken && matches!(r.insts[k].ty, Ty::List(_) | Ty::Rec(_)) && roots.contains(&root) && r.result != Some(dst) && (lives_on || !in_regions(r, dst)) {
+            match &mut r.insts[k].op {
+                Op::Field { borrow, .. } | Op::Index(_, _, _, borrow) => *borrow = true,
+                _ => {}
             }
             alias.push((dst, root));
         }
@@ -135,6 +152,160 @@ fn region(r: &mut Region, next: &mut u32, given: &[Val], outer: &[Val]) {
     }
 }
 
+/// Where a value is used: the path of (instruction, region) from the
+/// function's body down to the instruction that reads it (its region
+/// `usize::MAX`: the instruction itself; an index past the last
+/// instruction: the region's result), each level marked when it is a loop.
+type Place = Vec<(usize, usize, bool)>;
+
+/// What a use of a record does with it.
+#[derive(Clone, PartialEq)]
+enum Use {
+    /// reads field `k`
+    Field(u32),
+    /// is the base of a `with` writing these fields with new values (not
+    /// changing them from the old ones)
+    With(Vec<u32>, Vec<u32>),
+    /// anything else (handed to a call, yielded, embedded, …)
+    Whole,
+}
+
+/// Marks the field reads that can take their field out of the record
+/// ([`Op::Field`]'s `take`): a list or record field of a record the function
+/// owns, read once on its path, where everything that can run after the read
+/// only reads other fields of the record or is a `with` on it writing that
+/// field anew, and the list read is written back by that `with` or changed
+/// by a put, push or concat. (`let o = if c { push(s.out, x) } else { s.out }` then
+/// `{ s with out: o }`: the list goes through a `let` and an `if` on its way
+/// back into the record, and changes in place there instead of being copied
+/// on every step.) Reads inside a loop of the record's region stay as they are
+/// (the loop runs them again).
+fn field_takes(body: &mut Region) {
+    fn scan(r: &Region, at: &mut Place, owned: &mut Vec<(Val, Place)>, uses: &mut Vec<(Val, Place, Use, Val)>) {
+        for (j, i) in r.insts.iter().enumerate() {
+            let mut here = at.clone();
+            here.push((j, usize::MAX, false));
+            if owns(i) && matches!(i.ty, Ty::Rec(_)) {
+                owned.push((i.dst, at.clone()));
+            }
+            let ops = i.op.operands();
+            for v in ops.iter().copied().collect::<std::collections::BTreeSet<_>>() {
+                let u = match &i.op {
+                    Op::Field { base, k, .. } if *base == v => Use::Field(*k),
+                    Op::With { base, fields, changes, .. } if *base == v && ops.iter().filter(|o| **o == v).count() == 1 => {
+                        Use::With(fields.iter().map(|f| f.0).collect(), changes.iter().map(|c| c.0).collect())
+                    }
+                    _ => Use::Whole,
+                };
+                uses.push((v, here.clone(), u, i.dst));
+            }
+            let is_loop = matches!(i.op, Op::Loop { .. });
+            // a loop's record state: owned by its step (the step takes it on
+            // and yields the next), as a parameter taken over is by a
+            // function (a step inlined in place reads its fields from it)
+            if let Op::Loop { var, done, .. } = &i.op
+                && matches!(i.ty, Ty::Rec(_))
+            {
+                let mut home = at.clone();
+                home.push((j, done.is_some() as usize, true));
+                owned.push((*var, home));
+            }
+            for (g, reg) in i.op.regions().into_iter().enumerate() {
+                at.push((j, g, is_loop));
+                scan(reg, at, owned, uses);
+                at.pop();
+            }
+        }
+        if let Some(v) = r.result {
+            let mut here = at.clone();
+            here.push((r.insts.len(), usize::MAX, false));
+            uses.push((v, here, Use::Whole, Val(u32::MAX)));
+        }
+    }
+    let (mut owned, mut uses) = (Vec::new(), Vec::new());
+    scan(body, &mut Vec::new(), &mut owned, &mut uses);
+    // the lists a put, push or concat changes
+    fn changed_lists(r: &Region, out: &mut Vec<Val>) {
+        for i in &r.insts {
+            if let Op::Put { list, .. } | Op::Push { list, .. } | Op::Concat { list, .. } = &i.op {
+                out.push(*list);
+            }
+            for g in i.op.regions() {
+                changed_lists(g, out);
+            }
+        }
+    }
+    let mut changed = Vec::new();
+    changed_lists(body, &mut changed);
+    // how a use `b` stands to the read `a`: in another branch of an `if`
+    // (None), or before (Some(false)) or after (Some(true)) it
+    let order = |a: &Place, b: &Place| -> Option<bool> {
+        let d = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        let (x, y) = (a[d], b[d]);
+        if x.0 == y.0 {
+            // the same instruction: two of its regions (an `if`'s branches;
+            // a loop's run again and again: after), or the instruction
+            // itself and a region of it (an `if`'s condition runs first)
+            if x.1 != usize::MAX && y.1 != usize::MAX {
+                return if x.2 { Some(true) } else { None };
+            }
+            return Some(y.1 != usize::MAX);
+        }
+        Some(y.0 > x.0)
+    };
+    let mut takes = Vec::new();
+    for (f, at, u, dst) in &uses {
+        let Use::Field(k) = u else { continue };
+        let Some((_, home)) = owned.iter().find(|(v, _)| v == f) else { continue };
+        // (not inside a loop of the record's region)
+        if !at.starts_with(home) || at[home.len()..].iter().any(|l| l.2) {
+            continue;
+        }
+        // (a loop's state: only its uses in the step; `done` sees the
+        // next state, the step's record put back together)
+        let others = || uses.iter().filter(|(v, p, _, d)| v == f && !(p == at && d == dst) && p.starts_with(home));
+        // only worth it when the record is rebuilt with this field replaced:
+        // a plain read keeps its borrow, with no rc check
+        let rebuilt = others().any(|(_, p, w, _)| order(at, p) == Some(true) && matches!(w, Use::With(writes, _) if writes.contains(k)));
+        // or the list read is then changed (a loop's result taken apart:
+        // `(concat(end.out, trailer), end.ops)`), in place once taken
+        let ok = (rebuilt || changed.contains(dst)) && others().all(|(_, p, w, _)| match (order(at, p), w) {
+            (None, _) => true,
+            (_, Use::Field(j)) => j != k,
+            (Some(false), _) => true,
+            (Some(true), Use::With(writes, changes)) => writes.contains(k) && !changes.contains(k),
+            (Some(true), _) => false,
+        });
+        if ok {
+            takes.push(*dst);
+        }
+    }
+    fn mark(r: &mut Region, takes: &[Val]) {
+        for i in &mut r.insts {
+            if takes.contains(&i.dst)
+                && matches!(i.ty, Ty::List(_) | Ty::Rec(_))
+                && let Op::Field { take, .. } = &mut i.op
+            {
+                *take = true;
+            }
+            match &mut i.op {
+                Op::If { then, els, .. } => {
+                    mark(then, takes);
+                    mark(els, takes);
+                }
+                Op::Loop { done, step, .. } => {
+                    if let Some(d) = done {
+                        mark(d, takes);
+                    }
+                    mark(step, takes);
+                }
+                _ => {}
+            }
+        }
+    }
+    mark(body, &takes);
+}
+
 thread_local! {
     /// The name of the function being placed (its last segment)
     static SELF: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
@@ -158,6 +329,15 @@ fn ends_in_self_call(e: &mimic_syntax::ast::Expr) -> bool {
     !me.is_empty() && ends(e, &me)
 }
 
+/// Whether `e` is `name + …` (`name + a + b` too): text appended to `name`.
+fn appends_to(e: &mimic_syntax::ast::Expr, name: &str) -> bool {
+    use mimic_syntax::ast::{BinOp, ExprKind};
+    match &e.kind {
+        ExprKind::Binary { op: BinOp::Add, lhs, .. } => matches!(&lhs.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name) || appends_to(lhs, name),
+        _ => false,
+    }
+}
+
 /// Whether `op`, the last use of the owned `v`, takes it (and marks it so):
 /// a call's argument its callee takes over, the base of a `with`; read
 /// there once, not inside a region.
@@ -177,11 +357,11 @@ fn take(op: &mut Op, v: Val) -> bool {
             }
             _ => false,
         },
-        Op::With { base, moved, .. } | Op::Put { list: base, moved, .. } | Op::Push { list: base, moved, .. } if *base == v => {
+        Op::With { base, moved, .. } | Op::Put { list: base, moved, .. } | Op::Push { list: base, moved, .. } | Op::Concat { list: base, moved, .. } | Op::MapCell { map: base, moved, .. } if *base == v => {
             *moved = true;
             true
         }
-        Op::Put { .. } | Op::Push { .. } => false,
+        Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::MapCell { .. } => false,
         Op::With { fields, moves, .. } => match fields.iter().position(|f| f.1 == v) {
             Some(k) => {
                 moves[k] = true;
@@ -195,7 +375,7 @@ fn take(op: &mut Op, v: Val) -> bool {
             *moved = true;
             true
         }
-        Op::Record { fields, moves, .. } => {
+        Op::Record { fields, moves, .. } | Op::Pack { parts: fields, moves } => {
             let k = fields.iter().position(|f| *f == v).expect("an operand");
             moves[k] = true;
             true
@@ -207,12 +387,21 @@ fn take(op: &mut Op, v: Val) -> bool {
         // list's last use grows it in place. Text stays lent: moving it into
         // the old path made `roman`, `semver` and `url` slower)
         // (text too into one that ends with the function calling itself)
-        Op::Embed { uses, moves, expr, .. } => match uses.iter().position(|u| u.1 == v) {
+        // (not a variable a lazy `let` substituted into the expression reads
+        // too: moved at its own use, its slot was empty when the lazy one,
+        // `≢ b` in `b * weights`, came to read it)
+        Op::Embed { uses, moves, expr, lazies, .. } => match uses.iter().position(|u| u.1 == v) {
+            Some(k) if lazies_read(lazies, &uses[k].0) => false,
             Some(k)
                 if matches!(uses[k].2, Ty::Rec(_))
                     || matches!(uses[k].2, Ty::List(t) if !matches!(t, mimic_check::types::Ty::Arr(mimic_check::types::El::Char, _)))
                     // SAFETY: the expression is a node of the Program, which outlives its IR
-                    || (matches!(uses[k].2, Ty::List(_)) && ends_in_self_call(unsafe { &**expr })) =>
+                    || (matches!(uses[k].2, Ty::List(_)) && ends_in_self_call(unsafe { &**expr }))
+                    // (text into `acc + part`, `acc` leftmost: appended in
+                    // place where nothing else holds it, where each step of
+                    // a recursion copied the whole text)
+                    // SAFETY: as above
+                    || (matches!(uses[k].2, Ty::List(_)) && appends_to(unsafe { &**expr }, &uses[k].0)) =>
             {
                 moves[k] = true;
                 true
@@ -221,6 +410,20 @@ fn take(op: &mut Op, v: Val) -> bool {
         },
         _ => false,
     }
+}
+
+/// Whether one of an embedding's lazy `let`s reads `name`.
+fn lazies_read(lazies: &[(String, *const mimic_syntax::ast::Expr)], name: &str) -> bool {
+    lazies.iter().any(|(_, e)| {
+        let mut hit = false;
+        // SAFETY: the expressions are nodes of the Program, which outlives its IR
+        unsafe { &**e }.walk(&mut |x| {
+            if matches!(&x.kind, mimic_syntax::ast::ExprKind::Path(p) if p.len() == 1 && p[0] == name) {
+                hit = true;
+            }
+        });
+        hit
+    })
 }
 
 #[cfg(test)]
@@ -258,6 +461,8 @@ mod tests {
                 result: Some(Val(3)),
             },
             values: 4,
+            inlined: Vec::new(),
+            stack: Vec::new(), ret_block: None,
         };
         super::function(&mut f);
         assert_eq!(drops(&f.body), vec![(3, Val(1))]);
@@ -272,7 +477,7 @@ mod tests {
             insts: vec![
                 inst(0, Ty::I64, Op::Param(0)),
                 inst(1, list(), Op::Map(Tree::Iota(Val(0)))),
-                inst(2, Ty::I64, Op::Loop { init: Val(0), var: Val(3), count: Some(Val(0)), done: None, step, moved: false }),
+                inst(2, Ty::I64, Op::Loop { init: Val(0), var: Val(3), count: Some(Val(0)), index: None, done: None, step, moved: false, extra: Vec::new() }),
             ],
             result: Some(Val(1)),
         };
@@ -289,7 +494,7 @@ mod tests {
 
     fn call(dst: u32, ty: Ty, args: Vec<Val>, takes: Vec<bool>) -> Inst {
         let moves = vec![false; args.len()];
-        inst(dst, ty, Op::Call { site: 0, callee: 0, args, takes, moves })
+        inst(dst, ty, Op::Call { site: 0, callee: 0, args, takes, moves, ctx: 0 })
     }
 
     #[test]
@@ -331,7 +536,7 @@ mod tests {
         let mut body = Region {
             insts: vec![
                 inst(1, rec, Op::Take(0)),
-                inst(2, list(), Op::Field { base: Val(1), tid: 0, k: 0, borrow: false }),
+                inst(2, list(), Op::Field { base: Val(1), tid: 0, var: None, k: 0, borrow: false, take: false }),
                 inst(3, Ty::I64, Op::Len(Val(2))),
                 call(4, Ty::I64, vec![Val(1)], vec![true]),
                 inst(5, Ty::I64, Op::Len(Val(2))),
@@ -347,3 +552,4 @@ mod tests {
         assert_eq!(drops(&body), vec![(5, Val(1))]);
     }
 }
+

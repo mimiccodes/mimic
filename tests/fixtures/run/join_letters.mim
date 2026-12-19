@@ -1,0 +1,42 @@
+module main
+
+// join(⍳ n ¨ (k => char_of(…)), sep) and join(⍳ n ¨ (k => letters[…]), sep):
+// a text made a letter at a time, each worked out in the loop (an ASCII
+// code written as its byte); other characters, separators and empty
+// counts as before; a body of several pieces added (`cons[a] + vowels[b]`)
+// appends each
+
+fn mix(v: i64) -> i64 { (v * 7919 + 13) % 26 }
+
+fn word(k: i64) -> str {
+    join(⍳ (3 + k % 4) ¨ (j => char_of(97 + mix(16 * k + j))), "")
+}
+
+pub fn main() {
+    print(word(0))
+    print(word(5))
+    print(join(⍳ 0 ¨ (j => char_of(97 + j)), ""))
+    print(join(⍳ 5 ¨ (j => char_of(65 + j)), ", "))
+    // not ASCII: é, a CJK character, an emoji, then ASCII again
+    print(join(⍳ 4 ¨ (j => char_of([233, 0x4E2D, 0x1F600, 122][j])), ""))
+    print(join(⍳ 3 ¨ (j => char_of(0x3B1 + j)), "-"))
+    let letters = chars("abcdefghij")
+    print(join(⍳ 12 ¨ (k => letters[(k * 3) % 10]), ""))
+    print(join(⍳ 4 ¨ (k => letters[k]), "→"))
+    let mixed = chars("añ中z")
+    print(join(⍳ 8 ¨ (k => mixed[k % 4]), ""))
+    print(join(⍳ 0 ¨ (k => mixed[k]), "+"))
+    let words = ["one", "two", "three"]
+    print(join(⍳ 5 ¨ (k => words[k % 3]), " "))
+    // several pieces added: each appended in turn
+    let cons = chars("bcdfg")
+    let vowels = chars("aeiöu")
+    print(join(⍳ 6 ¨ (k => cons[k % 5] + vowels[(k * 2) % 5]), ""))
+    print(join(⍳ 4 ¨ (k => words[k % 3] + " "), ""))
+    print(join(⍳ 4 ¨ (k => char_of(0x3B1 + k) + "=" + cons[k] + char_of(48 + k)), "; "))
+    print(join(⍳ 3 ¨ (k => "<" + mixed[k + 1] + ">"), ""))
+    print(join(⍳ 0 ¨ (k => cons[k] + "!"), ","))
+    let long = join(⍳ 100000 ¨ (j => char_of(97 + j % 26)), "")
+    print(≢ long)
+    print(slice(long, 99990, 100000))
+}

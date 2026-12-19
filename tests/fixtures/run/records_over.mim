@@ -1,0 +1,45 @@
+module main
+
+// A map over a list of flat records, at the list's last use, writes each
+// new record over the old one when both are held once; a list or a record
+// held elsewhere too is left as it was.
+
+type P = { x: f64, v: f64, n: i64 }
+
+fn step(p: P) -> P {
+    let x = p.x + p.v
+    if x > 10.0 {
+        P { x: 20.0 - x, v: -p.v, n: p.n + 1 }
+    } else {
+        P { x: x, v: p.v, n: p.n + 1 }
+    }
+}
+
+fn make(k: i64, ps: [P]) -> [P] {
+    if k == 0 { ps } else { make(k - 1, push(ps, P { x: k / 2, v: k / 4, n: 0 })) }
+}
+
+fn total(ps: [P]) -> f64 { ps ¨ (p => p.x + p.n) ▷ +/ }
+
+fn advance(ps: [P]) -> [P] { ps ¨ step }
+
+fn main() {
+    // held once all along: every step in place
+    let a = make(5000, []) ▷ evolve(300, ps => ps ¨ step)
+    print("{total(a):.3}")
+    // the list is kept: the steps make new lists, `b0` unchanged
+    let b0 = make(100, [])
+    let b = b0 ▷ evolve(7, ps => ps ¨ step)
+    print("{total(b0):.3} {total(b):.3}")
+    // a record held twice in the list, and one kept outside it
+    let q = P { x: 1.0, v: 3.0, n: 0 }
+    let c = [q, q, P { x: 2.0, v: 1.0, n: 5 }] ▷ evolve(4, ps => ps ¨ step)
+    print("{q.x:.1} {q.n} {total(c):.3}")
+    // the same function, not a lambda; and the record handed back as it is
+    let d = advance(advance(make(10, [])))
+    let e = d ▷ evolve(3, ps => ps ¨ (p => p))
+    print("{total(d):.3} {total(e):.3}")
+    // a step that keeps the list as it is
+    let f = make(6, []) ▷ evolve(5, ps => ps)
+    print("{total(f):.3}")
+}

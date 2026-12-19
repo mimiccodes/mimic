@@ -1,0 +1,34 @@
+module main
+
+// A function counting down that pushes one number a step reserves its
+// whole list once: lists of i64 and f64, short and long, a start list
+// shared elsewhere, `n <= 0` as the end, and a count of zero.
+
+fn ints(n: i64, x: i64, acc: [i64]) -> [i64] {
+    if n == 0 { acc } else { ints(n - 1, x * 7 % 1000, push(acc, x)) }
+}
+
+fn halves(n: i64, acc: [f64]) -> [f64] {
+    if n <= 0 { acc } else { halves(n - 1, push(acc, n / 2)) }
+}
+
+fn main() {
+    let a = ints(100000, 3, [])
+    print(≢ a)
+    print(a ▷ +/)
+    print(a[99999])
+    let start = [1, 2, 3]
+    let b = ints(40, 5, start)
+    print(≢ b)
+    print(start)
+    print(b ↑ 5)
+    let c = halves(5, [])
+    print(c)
+    let d = halves(0, [0.5])
+    print(d)
+    let e = ints(10, 1, [])
+    print(e)
+    let big = halves(300000, [])
+    print(≢ big)
+    print(big ▷ +/)
+}

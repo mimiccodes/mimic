@@ -1,0 +1,20 @@
+module main
+
+// push of a float onto a list of f64 held once: in place while its block
+// has room, through the runtime when it grows or is shared.
+
+fn fill(n: i64, acc: [f64]) -> [f64] {
+    if n == 0 { acc } else { fill(n - 1, push(acc, n / 4)) }
+}
+
+fn main() {
+    for k in [1 2 3 4 8 9 10 32 33 34 100 5000] {
+        let xs = fill(k, [])
+        print("{k}: {≢ xs} {+/ xs} {xs[0]} {xs[≢ xs - 1]}")
+    }
+    // a shared list: pushing onto one copy leaves the other as it was
+    let a = fill(5, [])
+    let b = push(a, 9.5)
+    print(a)
+    print(b)
+}

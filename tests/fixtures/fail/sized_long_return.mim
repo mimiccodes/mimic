@@ -1,0 +1,8 @@
+// expect-error: E0401 expected a list of 81, found a list of 64
+module main
+
+fn board(k: i64) -> [i64 × 81] { ⍳ 64 ¨ (i => i + k) }
+
+fn main() {
+    print(board(1) ▷ +/)
+}

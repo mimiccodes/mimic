@@ -1,0 +1,15 @@
+module main
+
+// a loop's state a tuple holding a list: `let (i, out) = s` hands the
+// list over, so each push is in place, not a copy of everything so far
+fn step(s: (i64, [i64])) -> (i64, [i64]) {
+    let (i, out) = s
+    (i + 1, push(out, i * 7 % 256))
+}
+
+fn main() {
+    let (n, out) = (0, []) ▷ settle(s => step(s), s => s.0 == 20000)
+    print(n)
+    print(≢ out)
+    print(out ▷ +/)
+}

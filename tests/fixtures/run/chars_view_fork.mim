@@ -1,0 +1,24 @@
+module main
+
+// A version over a chars view whose two calls handing the view on could
+// run side by side (pure, independent): they run in order, over the view.
+
+fn expand(cs: [str], l: i64, r: i64, found: i64) -> i64 {
+    if l >= 0 and r < ≢ cs and cs[l] == cs[r] {
+        expand(cs, l - 1, r + 1, found + 1)
+    } else {
+        found
+    }
+}
+
+fn count(cs: [str], c: i64, total: i64) -> i64 {
+    if c == ≢ cs { total } else { count(cs, c + 1, total + expand(cs, c, c, 0) + expand(cs, c, c + 1, 0)) }
+}
+
+fn main() {
+    print(count(chars("abbaabab"), 0, 0))
+    print(count(chars("ünïcödé"), 0, 0))
+    let words = ["a" "bc" "a"]
+    print(words ¨ (w => w == "a") ▷ +/)
+    print("lit" + "eral" == "literal")
+}

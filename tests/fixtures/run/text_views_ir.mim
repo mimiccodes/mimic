@@ -1,0 +1,37 @@
+module main
+
+// Calls over views from code the IR compiles (a record stepped through a
+// list of lines, as an HTTP parser does): the same results as over texts.
+
+fn before(s: str, sep: str) -> str {
+    let at = find(s, sep) else { return s }
+    slice(s, 0, at)
+}
+
+fn after(s: str, sep: str) -> str {
+    let at = find(s, sep) else { return "" }
+    slice(s, at + ≢ sep, ≢ s)
+}
+
+fn num(s: str) -> i64 {
+    let n = parse_int(s) else { return 0 }
+    n
+}
+
+type St = { i: i64, cur: str, words: i64, sum: i64, gets: i64, last: str }
+
+fn step(s: St, ls: [str]) -> St {
+    let next = if s.i + 1 < ≢ ls { ls[s.i + 1] } else { "" }
+    let verb = before(s.cur, " ")
+    { s with i: s.i + 1, cur: next, words: s.words + ≢ verb, sum: s.sum + num(after(s.cur, ": ")), gets: s.gets + (if verb == "GET" { 1 } else { 0 }), last: before(after(s.cur, " "), " ") }
+}
+
+fn run(s: St, ls: [str]) -> St {
+    if s.i >= ≢ ls { s } else { run(step(s, ls), ls) }
+}
+
+fn main() {
+    let ls = ["GET /a HTTP/1.1", "Content-Length: 12", "POST /bb x", "Host: h", "GET", "X: -5", ""]
+    let s = run(St { i: 0, cur: ls[0], words: 0, sum: 0, gets: 0, last: "" }, ls)
+    print((s.words, s.sum, s.gets, s.last))
+}

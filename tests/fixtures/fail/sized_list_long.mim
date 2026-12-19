@@ -1,0 +1,10 @@
+// expect-panic: `let board`: expected a list of 81, found a list of 80
+module main
+
+// a sized list longer than registers hold, bound to a list whose length is
+// known only when running: checked there, as a shorter one is
+fn main() {
+    let n = parse_int("80") else { 0 }
+    let board: [i64 × 81] = ⍳ n
+    print(≢ board)
+}

@@ -1,0 +1,14 @@
+module main
+
+// join(⍳ n ¨ (k => …text…), sep): the texts appended as they are made
+
+fn word(k: i64) -> str { if k % 3 == 0 { "fizz" } else { "{k}" } }
+
+pub fn main() {
+    print(join(⍳ 6 ¨ (k => word(k)), ","))
+    print(join(⍳ 0 ¨ (k => word(k)), ","))
+    print(join(⍳ 4 ¨ (k => "é{k}"), "→"))
+    let tag = "x"
+    print(⍳ 5 ¨ (k => if k % 2 == 0 { tag } else { "" }) ▷ join("-"))
+    print(≢ join(⍳ 100000 ¨ (k => word(k)), ""))
+}

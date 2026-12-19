@@ -46,10 +46,31 @@ nothing else holds it. No annotation: the language does not change.
 * **Taking a field.** `{ s with f: put(s.f, i, x) }`, `s` consumed: the
   field's list is taken out of `s` first (its slot cleared), so the list
   is held once and changed in place, then stored back. This generalises
-  the code generator's "steal" of a field.
+  the code generator's "steal" of a field. And where the list goes
+  through other values on its way back: `let o = if c { push(s.out, x) }
+  else { s.out }` then `{ s with out: o }`. The read of `s.out` is the
+  field's last on its path, and everything after it reads other fields
+  or is a `with` writing `out` anew, so the read takes the list out
+  (when `s` is held once; else it takes a reference of its own) and the
+  pushes change it in place (`field_takes` in own.rs).
+* **Taking a tuple apart.** `let (i, out) = s` with `s` a parameter on the
+  heap, at its last use, and `out` then changed (`push(out, x)`): the
+  function takes `s` over (`tuple_taken` in the code generator's
+  owned.rs), so the tuple is released as soon as its parts are read, and
+  `out`, held once, moves into the push and grows in place. A `settle`
+  whose state is `(i64, [i64])` copied the list every step before.
 * **Reads before a change.** `let x = s.v[i]` then `{ s with v: put(s.v,
   j, x) }`: a borrowed read ends where its value is last used, so the
   change still finds the list held once (`diff`).
+* **A loop's state in an inlined step.** With a step's body lowered in
+  the loop (ir.md), the record is the loop's state, not a parameter taken
+  over: `field_takes` counts the state as owned by the step (its uses in
+  `done` see the next state), so a field read on its way back into the
+  record is still taken out. And a field read from a record of an
+  enclosing region, which outlives the region reading it, is borrowed
+  even where it is read inside an `if`'s branches: `f.fail` read in
+  `kmp`'s inlined search step took a reference of its own every step
+  (84% slower) until then.
 
 ## Order of work
 

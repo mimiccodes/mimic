@@ -22,6 +22,40 @@ pub fn why() -> bool {
     *WHY.get_or_init(|| std::env::var("MIMIC_IR").as_deref() == Ok("why"))
 }
 
+/// Whether a loop over a tuple on the heap keeps it as its parts
+/// (`MIMIC_PARTS_STATES=0`: not, to compare).
+pub fn parts_states() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_PARTS_STATES").as_deref() != Ok("0"))
+}
+
+/// Whether a loop's step that calls a user function has its body lowered
+/// in place (`MIMIC_INLINE_STEPS=0`: not, to compare).
+pub fn inline_steps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_INLINE_STEPS").as_deref() != Ok("0"))
+}
+
+/// Whether a call handing a list to a small user function, or given one by
+/// it, has the function's body lowered in place, so the passes after
+/// lowering (fusion, ownership, escape, ranges) see through the call
+/// (`MIMIC_INLINE=0`: not, to compare).
+pub fn inline_calls() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_INLINE").as_deref() != Ok("0"))
+}
+
+/// Whether loops may keep a record's fields or a list's length in
+/// registers (`MIMIC_REG_LOOPS=0`: not, to compare; `rec=0`: lists only).
+pub fn reg_loops() -> (bool, bool) {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("MIMIC_REG_LOOPS").as_deref() {
+        Ok("0") => (false, false),
+        Ok("rec=0") => (true, false),
+        _ => (true, true),
+    })
+}
+
 /// What lowering asks the code generator.
 pub trait Hints {
     /// Whether `let name = value` (followed by `rest` and `tail`) is a list
@@ -38,6 +72,11 @@ pub trait Hints {
         lazies: &[(String, *const mimic_syntax::ast::Expr)],
     ) -> bool;
 
+    /// Whether the old path computes `let name = value` only where it is
+    /// read, on the right of an `and` / `or` (a lazy `let`): a function
+    /// holding one stays on the old path, so it is computed the same way.
+    fn sink(&mut self, name: &str, value: &mimic_syntax::ast::Expr, rest: &[mimic_syntax::ast::Stmt], tail: Option<&mimic_syntax::ast::Expr>, scope: &[(String, Ty)]) -> bool;
+
     /// Whether the old path computes `e` (a list) element by element, as
     /// part of a fused loop (`xs ¨ f` with a pure `f` on numbers).
     fn fusible(&mut self, e: &mimic_syntax::ast::Expr, scope: &[(String, Ty)], lazies: &[(String, *const mimic_syntax::ast::Expr)]) -> bool;
@@ -49,11 +88,65 @@ pub trait Hints {
     /// (its callers hand over a reference).
     fn takes(&mut self, key: &mimic_check::types::Key) -> Vec<bool>;
 
+    /// Whether a loop over a record of type `tid` can keep its fields in
+    /// registers on this target (each a number or a list of i64).
+    fn reg_record(&mut self, _tid: usize) -> bool {
+        false
+    }
+
     /// Whether the old path would run some statements of a block with
     /// these statements apart (independent calls in parallel, a call with
     /// effects as a task): the IR runs everything in order, so it leaves
     /// such a function to the old path.
     fn runs_apart(&mut self, stmts: &[mimic_syntax::ast::Stmt]) -> bool;
+
+    /// Lowering enters (`Some`) or leaves (`None`) the body of a function
+    /// inlined as a computation: until it leaves, the questions above are
+    /// about that body's syntax, with its types.
+    fn enter(&mut self, _at: Option<(mimic_check::FnId, std::rc::Rc<mimic_check::types::Spec>)>) {}
+
+    /// Whether a function of the program, or an expression (in the body of
+    /// function `at`, of types `spec`), is free of effects and keeps
+    /// nothing: nothing it does can hold a list it is lent past its end (a
+    /// channel's send, a task, a screen's rows kept for the next frame), so
+    /// a list lent to it may live on the caller's stack ([`escape`]). No by
+    /// default.
+    fn pure_fn(&mut self, _f: mimic_check::FnId) -> bool {
+        false
+    }
+    fn pure_expr(&mut self, _at: mimic_check::FnId, _spec: &std::rc::Rc<mimic_check::types::Spec>, _e: &mimic_syntax::ast::Expr) -> bool {
+        false
+    }
+
+    /// Whether the call at `site` (in the body of function `at`, of types
+    /// `spec`) may lend its argument `i`, a list of numbers, from the
+    /// caller's stack: the callee only reads it and keeps nothing of it,
+    /// whatever it gives ([`escape`]). No by default.
+    fn lends(&mut self, _at: mimic_check::FnId, _spec: &std::rc::Rc<mimic_check::types::Spec>, _site: usize, _i: usize) -> bool {
+        false
+    }
+
+    /// The elements of the block a caller may provide for what the call at
+    /// `site` (in the body of `at`, of types `spec`) gives: the callee's
+    /// [`Function::ret_block`], when it is called as an ordinary function
+    /// ([`escape`]). None by default.
+    fn ret_block(&mut self, _at: mimic_check::FnId, _spec: &std::rc::Rc<mimic_check::types::Spec>, _site: usize) -> Option<u64> {
+        None
+    }
+
+    /// Whether a call of function `f` may lead to another call of it before
+    /// it returns (recursion, direct or through others, or through a
+    /// function value): its frames would each hold their stack lists
+    /// ([`escape`]). Yes by default.
+    fn in_cycle(&mut self, _f: mimic_check::FnId) -> bool {
+        true
+    }
+
+    /// The bytes of lists a function may keep on its stack on this target
+    /// ([`escape`]); none by default.
+    fn stack_budget(&mut self) -> u64 {
+        0
+    }
 }
 /// Whether compiling `f` from its IR gains anything over the old path. A
 /// function the IR covers whole always does (it may sink work into
@@ -88,7 +181,7 @@ pub fn worth(f: &Function) -> bool {
                 // a function the old path compiles gains nothing here, and
                 // the old path compiling it with the rest fuses across it,
                 // as `nbody`'s `main` showed)
-                Op::Take(_) | Op::With { .. } | Op::Put { .. } | Op::Push { .. } | Op::Record { .. } | Op::Field { .. } | Op::Map(_) | Op::Reduce(..) | Op::Index(..) => *work = true,
+                Op::Take(_) | Op::With { .. } | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Record { .. } | Op::Field { .. } | Op::Map(_) | Op::Reduce(..) | Op::Index(..) | Op::TextIs(..) => *work = true,
                 // (a short list in registers read or changed at an index:
                 // the old path does that in registers too; with nothing
                 // else left to it, the function is the IR's anyway. Counted
@@ -109,19 +202,114 @@ pub fn worth(f: &Function) -> bool {
     // from one embedded expression to the next: the old path, compiling the
     // body whole, fuses and vectorizes across them (`nbody`'s `step`)
     let regs = f.params.iter().map(|p| p.1).chain([f.ret]).any(|t| matches!(t, Ty::Agg(_)));
-    !embeds || work || (regs && !chained)
+    // (a list made on the stack, not the heap: what the old path cannot do.
+    // Not where the body hands lists from one embedded expression to the
+    // next either: `nbody`'s step, its 25 pulls on the stack but split into
+    // embeddings, was 16% slower on an Intel Xeon, 5-14% faster elsewhere)
+    !embeds || work || ((regs || !f.stack.is_empty()) && !chained)
 }
 
+pub mod append;
 pub mod copies;
+pub mod escape;
 pub mod fold;
 pub mod fuse;
+pub mod join;
 pub mod own;
+pub mod reuse;
 pub mod sink;
 
 use mimic_syntax::ast::{BinOp, UnOp};
 use std::fmt::{self, Write as _};
 
 /// A list of i64: on the heap, or short and in registers.
+/// Whether code may be a lot of work per call: it reaches, through the
+/// functions it calls (by name, in `module`), a loop of steps (`evolve`,
+/// `settle`), a scan, a matrix product, a gather, or recursion. A plain `¨`
+/// or `⍳` is not: `rle`'s pairs map a run of one or two. Used to keep such
+/// a function's map parallel (`flatten(⍳ n ¨ f)`: chacha20's blocks).
+/// Whether the user function `f` may call itself, directly or through
+/// other user functions (a call, or a function named as a value: `xs ¨ g`).
+/// Lowering such a function in place would not end; a chain deeper than 16
+/// counts as one.
+pub fn calls_back(p: &mimic_check::Program, f: mimic_check::FnId) -> bool {
+    use mimic_check::{FnKind, Resolved};
+    use mimic_syntax::ast::ExprKind;
+    let mut seen = vec![f];
+    let mut todo = vec![(f, 0u32)];
+    while let Some((g, depth)) = todo.pop() {
+        let FnKind::User(d) = &p.fns[g].kind else { continue };
+        let module = p.fns[g].module;
+        let mut found = false;
+        let mut next = Vec::new();
+        d.body.walk(&mut |x| {
+            if let ExprKind::Path(path) = &x.kind
+                && let Some(Resolved::Fn(h)) = p.lookup(module, path)
+                && matches!(p.fns[h].kind, FnKind::User(_))
+            {
+                if h == f {
+                    found = true;
+                }
+                next.push(h);
+            }
+        });
+        if found || depth > 16 {
+            return true;
+        }
+        for h in next {
+            if !seen.contains(&h) {
+                seen.push(h);
+                todo.push((h, depth + 1));
+            }
+        }
+    }
+    false
+}
+
+pub fn heavy_body(p: &mimic_check::Program, module: mimic_check::ModId, body: &mimic_syntax::ast::Expr) -> bool {
+    use mimic_check::{FnKind, Resolved};
+    use mimic_syntax::ast::ExprKind;
+    use mimic_syntax::glyphs::Prim;
+    type Walk<'a> = &'a dyn Fn(&mut dyn FnMut(&mimic_syntax::ast::Expr));
+    fn scan(p: &mimic_check::Program, module: mimic_check::ModId, visit: Walk, path: &mut Vec<mimic_check::FnId>, done: &mut Vec<mimic_check::FnId>) -> bool {
+        let mut found = false;
+        let mut callees = Vec::new();
+        visit(&mut |x| match &x.kind {
+            ExprKind::Prim { prim: Prim::Evolve | Prim::Settle | Prim::Trail | Prim::MatMul | Prim::Gather, .. } => found = true,
+            ExprKind::Call { callee, .. } => {
+                if let ExprKind::Path(cp) = &callee.kind
+                    && let Some(Resolved::Fn(f)) = p.lookup(module, cp)
+                    && matches!(p.fns[f].kind, FnKind::User(_))
+                    // (the prelude's `flatten` copies once, whatever scan
+                    // it uses to place the pieces)
+                    && !(p.fns[f].name == "flatten" && p.mods[p.fns[f].module].name == "prelude")
+                {
+                    callees.push(f);
+                }
+            }
+            _ => {}
+        });
+        for f in callees {
+            if found {
+                break;
+            }
+            if path.contains(&f) || path.len() > 8 {
+                return true;
+            }
+            if done.contains(&f) {
+                continue;
+            }
+            let FnKind::User(d) = &p.fns[f].kind else { continue };
+            path.push(f);
+            found = scan(p, p.fns[f].module, &|g| d.body.walk(g), path, done);
+            path.pop();
+            done.push(f);
+        }
+        found
+    }
+    scan(p, module, &|g| body.walk(g), &mut Vec::new(), &mut Vec::new())
+}
+
 pub fn i64_list(t: Ty) -> bool {
     use mimic_check::types::{El, Ty as C};
     match t {
@@ -153,6 +341,9 @@ pub enum Ty {
     /// The parts of a tuple (the checker's type) a call gives, no tuple
     /// made: 2 to 4 numbers, truth values and values on the heap, each
     /// taken once by an [`Op::Part`] right after the call, and nothing else.
+    /// Also the state of a loop changing values on the heap and others (an
+    /// [`Op::Pack`]): each part taken once by an [`Op::Part`] in its step
+    /// and after it, read by an [`Op::Get`] (borrowed) in its `done`.
     Parts(mimic_check::types::Ty),
 }
 
@@ -185,25 +376,114 @@ impl Ty {
             C::F64 => Ty::F64,
             C::Bool => Ty::Bool,
             _ if parts(p, t).is_some() => Ty::Agg(t),
-            // (text, lists of text and lists of lists too: the IR moves and
-            // releases them as any list; reading their elements is left to
-            // the old path)
-            C::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64 | mimic_check::types::El::U8 | mimic_check::types::El::Char | mimic_check::types::El::Str | mimic_check::types::El::Rows(_), 0) => Ty::List(t),
+            // (text, lists of text, of lists, of records and of tuples too:
+            // the IR moves and releases them as any list; reading their
+            // elements is left to the old path)
+            C::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64 | mimic_check::types::El::U8 | mimic_check::types::El::Char | mimic_check::types::El::Str | mimic_check::types::El::Rows(_) | mimic_check::types::El::Obj(_) | mimic_check::types::El::Tup(_), 0) => Ty::List(t),
             // (a plain record: not an instance of a generic one. A shaped
             // one, built from lists of known length, is the same record on
             // the heap: its declared type; a field read of known length is
             // left to the old path, its type not the declared one)
             C::Obj(id) if mimic_check::types::obj_args(id).is_empty() && matches!(p.types[mimic_check::types::obj_tid(id)].decl.kind, mimic_syntax::ast::TypeKind::Record(_)) => Ty::Rec(C::Obj(mimic_check::types::obj_tid(id) as u32)),
+            // (a tuple holding a list or a record: a tuple on the heap, as
+            // the old path makes one, its parts read as a record's fields)
+            C::Tup(_) if heap_tuple(p, t).is_some() => Ty::Rec(t),
+            // (an `Option` or `Result` on the heap, as the old path makes
+            // one: read by `IsOk` and `Payload`, made by the old path)
+            C::Obj(id) if option_or_result(p, t) => Ty::Rec(C::Obj(id)),
+            // (a union of the program's own, not generic: on the heap as the
+            // old path makes one, its variant read by `Tag`, its fields by
+            // `Field` with the variant)
+            C::Obj(id) if own_union(p, t) => Ty::Rec(C::Obj(if mimic_check::types::obj_args(id).is_empty() { mimic_check::types::obj_tid(id) as u32 } else { id })),
+            // (a map: moved and released as a record is; read by the old
+            // path, changed by `Op::Put` when its key and value are of the
+            // kinds [`map_put_ok`] takes)
+            C::Map(_) => Ty::Rec(t),
             _ => return None,
         })
     }
+}
+
+/// Whether `t` is a union of the program's own (not the standard
+/// library's): `type Op = Push(i64) | Add | Table([i64])`, `Tree[i64]`.
+pub fn own_union(p: &mimic_check::Program, t: mimic_check::types::Ty) -> bool {
+    let mimic_check::types::Ty::Obj(id) = t else { return false };
+    let td = &p.types[mimic_check::types::obj_tid(id)];
+    matches!(td.decl.kind, mimic_syntax::ast::TypeKind::Union(_)) && p.mods[td.module].package != "std" && unions()
+}
+
+/// Whether the IR takes the program's own unions (`MIMIC_IR_UNIONS=0`:
+/// not, to compare).
+fn unions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_UNIONS").as_deref() != Ok("0"))
+}
+
+/// Whether `m[k] = v` on a map of the checker's type `map` can be an
+/// [`Op::Put`]: a key of its key type, a whole number, a float or a text,
+/// and a value of its value type, a number or a truth value.
+/// The IR's type of the values of a map whose values are numbers or
+/// truth values.
+pub fn map_val_ty(map: mimic_check::types::Ty) -> Option<Ty> {
+    let mimic_check::types::Ty::Map(id) = map else { return None };
+    match mimic_check::types::map_kv(id).1 {
+        mimic_check::types::Ty::I64 => Some(Ty::I64),
+        mimic_check::types::Ty::F64 => Some(Ty::F64),
+        mimic_check::types::Ty::Bool => Some(Ty::Bool),
+        _ => None,
+    }
+}
+
+pub fn map_put_ok(map: mimic_check::types::Ty, k: Ty, v: Ty) -> bool {
+    use mimic_check::types::{El, Ty as C};
+    let C::Map(id) = map else { return false };
+    let (kt, vt) = mimic_check::types::map_kv(id);
+    let key = match kt {
+        C::I64 => k == Ty::I64,
+        C::F64 => k == Ty::F64,
+        C::Arr(El::Char, _) => matches!(k, Ty::List(C::Arr(El::Char, _))),
+        _ => false,
+    };
+    key && match vt {
+        C::I64 => v == Ty::I64,
+        C::F64 => v == Ty::F64,
+        C::Bool => v == Ty::Bool,
+        _ => false,
+    }
+}
+
+/// Whether `t` is the standard `Option[T]` or `Result[T, E]`, its value
+/// `T` a number, a truth value, a list or a record (of a type the IR has).
+pub fn option_or_result(p: &mimic_check::Program, t: mimic_check::types::Ty) -> bool {
+    let mimic_check::types::Ty::Obj(id) = t else { return false };
+    let td = &p.types[mimic_check::types::obj_tid(id)];
+    if !matches!(td.decl.kind, mimic_syntax::ast::TypeKind::Union(_)) || !matches!(td.decl.name.as_str(), "Option" | "Result") {
+        return false;
+    }
+    let args = mimic_check::types::obj_args(id);
+    args.first().is_some_and(|a| matches!(Ty::of(p, *a), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_) | mimic_check::types::Ty::Tup(_)))) && !option_or_result(p, *a))
+}
+
+/// The IR types of the parts of a tuple held on the heap: 2 to 4 numbers,
+/// truth values, lists and records, one at least a list or a record (one of
+/// numbers alone is kept in registers).
+pub fn heap_tuple(p: &mimic_check::Program, t: mimic_check::types::Ty) -> Option<Vec<Ty>> {
+    let mimic_check::types::Ty::Tup(id) = t else { return None };
+    if parts(p, t).is_some() {
+        return None;
+    }
+    let es = mimic_check::types::tuple_elems(id).into_iter().map(|c| Ty::of(p, c)).collect::<Option<Vec<_>>>()?;
+    let ok = (2..=4).contains(&es.len())
+        && es.iter().all(|t| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_))))
+        && es.iter().any(|t| matches!(t, Ty::List(_) | Ty::Rec(_)));
+    ok.then_some(es)
 }
 
 /// A short list's element type and length (1 … 16 numbers or truth values).
 pub fn short_list(t: mimic_check::types::Ty) -> Option<(mimic_check::types::El, u32)> {
     use mimic_check::types::{El, Ty as C};
     match t {
-        C::Arr(el @ (El::I64 | El::F64 | El::Bool), n) if n > 0 => Some((el, n as u32)),
+        C::Arr(el @ (El::I64 | El::F64 | El::Bool), n) if n > 0 && n as usize <= mimic_check::types::MAX_FIXED => Some((el, n)),
         _ => None,
     }
 }
@@ -252,6 +532,10 @@ pub enum Op {
     Float(f64),
     Bool(bool),
     Unit,
+    /// No list or record yet (a null reference), owned: what a loop's state
+    /// holds in the place of the value it returns until its `return` sets
+    /// it (released as any owned value, which a null reference allows).
+    Null,
     /// The function's parameter number `n`.
     Param(u32),
     /// The function's parameter number `n`, which it takes over: the caller
@@ -268,14 +552,22 @@ pub enum Op {
     /// arguments are handed over as they are (an owned value at its last
     /// use, set by [`own`]), the others lent (a callee that takes one gets a
     /// reference of its own).
-    Call { site: usize, callee: mimic_check::FnId, args: Vec<Val>, takes: Vec<bool>, moves: Vec<bool> },
+    /// `ctx`: 0 for a call in the function's own body, else 1 + the
+    /// [`Function::inlined`] entry of the inlined body it is in (whose
+    /// types the site is looked up in).
+    Call { site: usize, callee: mimic_check::FnId, args: Vec<Val>, takes: Vec<bool>, moves: Vec<bool>, ctx: u32 },
     /// `if cond { then } else { els }`: the value the branch taken yields.
     If { cond: Val, then: Region, els: Region },
     /// A value kept in registers made of its parts (a tuple's elements, a
     /// short list's, a record's fields in declaration order).
     Make(Vec<Val>),
-    /// Part `k` of a value kept in registers.
+    /// Part `k` of a value kept in registers (of [`Ty::Parts`] too: a
+    /// value on the heap borrowed).
     Get(Val, u32),
+    /// Parts made one value of [`Ty::Parts`] (a loop's state, what a
+    /// branch changes): owned, each value on the heap handed over where
+    /// `moves` says (set by [`own`]), else with a reference of its own.
+    Pack { parts: Vec<Val>, moves: Vec<bool> },
     /// The value with part `k` replaced (`{ r with f: x }`).
     Set(Val, u32, Val),
     /// Element `i` of a short list kept in registers (an index out of range
@@ -294,8 +586,10 @@ pub enum Op {
     /// heap is owned (the call handed it over).
     Part(Val, u32),
     /// Element `i` of a list whose elements are of kind `el` (an index out
-    /// of range stops the program).
-    Index(Val, Val, mimic_check::types::El),
+    /// of range stops the program). A record or a row on the heap is a
+    /// reference of its own, unless borrowed (the last flag, set by the
+    /// ownership pass as a field's is: the list lives until its last use).
+    Index(Val, Val, mimic_check::types::El, bool),
     /// `+/ ×/ ⌈/ ⌊/` of the elements `tree` computes, of kind `el`, in one
     /// loop (no list in between). Of a list alone (a [`Tree::Leaf`]), `⌈/`
     /// and `⌊/` of an empty one stop the program, as the runtime's
@@ -311,11 +605,22 @@ pub enum Op {
     /// (owned). `moves`: the fields handed over as they are (owned values at
     /// their last use, set by [`own`]); the record takes a reference of its
     /// own to the others.
-    Record { tid: usize, fields: Vec<Val>, moves: Vec<bool> },
+    /// `var`: a variant of a union of the program's own (`Push(x)`, `Add`),
+    /// its fields as a record's.
+    Record { tid: usize, var: Option<u32>, fields: Vec<Val>, moves: Vec<bool> },
     /// Field `k` of a record on the heap: borrowed from a borrowed record,
     /// its own reference from an owned one, unless `borrow` (set by
-    /// [`own`]: the record is kept until the field's last use).
-    Field { base: Val, tid: usize, k: u32, borrow: bool },
+    /// [`own`]: the record is kept until the field's last use). `take` (set
+    /// by [`own`]): the last read of the field from an owned record that a
+    /// `with` writes it again in: taken out of the record (its slot left
+    /// empty) when the record is held once, so the list it gives is held
+    /// once too and changes in place.
+    /// `var`: field `k` of that variant of a union of the program's own
+    /// (the value known to be of it: a `match` arm's).
+    Field { base: Val, tid: usize, var: Option<u32>, k: u32, borrow: bool, take: bool },
+    /// Which variant (0, 1, …) a value of a union of the program's own is
+    /// (borrowed).
+    Tag(Val),
     /// `{ base with … }` of a record on the heap: fields `k` replaced
     /// (owned). It changes the record in place when it is held once:
     /// `moved` (set by [`own`]) hands it the base, an owned value at its
@@ -325,12 +630,35 @@ pub enum Op {
     /// v: put(s.v, i, x) }`): taken out of the record once it is held once,
     /// changed in place when held once themselves, stored back.
     With { base: Val, tid: usize, fields: Vec<(u32, Val)>, moved: bool, moves: Vec<bool>, changes: Vec<(u32, Vec<Change>)> },
-    /// `put(list, index, value)` on a list of i64 (owned): in place when
+    /// Whether an `Option` or `Result` on the heap (borrowed) is `Some`
+    /// or `Ok` (`let x = v else { … }`).
+    IsOk(Val),
+    /// Whether a text (borrowed) is this one, byte for byte: a `match` arm's
+    /// text pattern (`"go" => …`).
+    TextIs(Val, String),
+    /// The value an `Option` or `Result` on the heap (borrowed) that is
+    /// `Some` or `Ok` holds: a value of its own (owned when on the heap).
+    Payload(Val),
+    /// `put(list, index, value)` on a list of i64 or of bytes (owned; a
+    /// value not a byte stops the program on bytes): in place when
     /// `moved` (set by [`own`]: the list at its last use) and held once,
     /// else on a copy; an index out of range stops the program.
     Put { list: Val, index: Val, value: Val, moved: bool },
-    /// `push(list, value)` on a list of i64 (owned), as [`Op::Put`].
+    /// `push(list, value)` on a list of i64 or of bytes (owned), as
+    /// [`Op::Put`] (a value not a byte makes bytes a list of i64, as the
+    /// runtime's push does).
     Push { list: Val, value: Val, moved: bool },
+    /// `concat(list, value)` on a list of i64 (owned) with another list
+    /// of i64 (or a short list in registers, borrowed), as [`Op::Put`]:
+    /// `if run > 0 { concat(s.out, run_byte(run)) } else { s.out }` appends
+    /// to `s.out` in place where it is taken out of its record.
+    Concat { list: Val, value: Val, moved: bool },
+    /// `concat`s of lists of i64, of their takes and drops (`xs ↑ n`,
+    /// `xs ↓ n`) and of numbers, as one new list (owned), made at its whole
+    /// length with each piece copied in: no list made for a piece
+    /// (`concat([x], concat(t ↑ r, t ↓ (r + 1)))`, `bwt`'s move to front).
+    /// The lists are lent.
+    Join(Vec<Piece>),
     /// An expression the IR does not cover yet (a map, a reduction, a call
     /// of the runtime, …), compiled by the code generator's old path where
     /// it stands: `uses` are the variables it reads, given as these IR
@@ -342,7 +670,27 @@ pub enum Op {
     /// use of `uses[k]`, a record or a list (not text), which the old path
     /// may move on there (into a loop that changes it in place, a `push`
     /// that grows it in place) or release after it.
-    Embed { expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, lazies: Vec<(String, *const mimic_syntax::ast::Expr)>, moves: Vec<bool> },
+    /// `ctx`: the body it is in, as [`Op::Call`]'s.
+    Embed { expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, lazies: Vec<(String, *const mimic_syntax::ast::Expr)>, moves: Vec<bool>, ctx: u32 },
+    /// `name[k] = expr` on a map whose values are numbers or truth values,
+    /// `expr` reading `name[k]` only at `cells` (expression ids: `name[k]`,
+    /// or `if has(name, k) { name[k] } else { d }`, `default` then `d`) and
+    /// otherwise the variables `uses` (numbers, borrowed): the map with k's
+    /// value computed where it is kept, k looked up once (added with
+    /// `default` where missing; without one a missing key stops the
+    /// program). `map` owned and changed in place when `moved` (set by
+    /// [`own`]) and held once, else a copy is. The expression is compiled
+    /// by the old path, as [`Op::Embed`]'s is.
+    MapCell { map: Val, name: String, key: Val, default: Option<Val>, expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, cells: Vec<usize>, moved: bool },
+    /// `has(map, key)` where the branch it decides reads `map[key]`: the
+    /// entry holding `key` (a number ≥ 0), or -1 when it is missing. `of`
+    /// is the map's type (keys numbers or texts, values numbers or truth
+    /// values); the map and the key are borrowed.
+    MapFind { map: Val, key: Val, of: mimic_check::types::Ty },
+    /// The value of the entry `entry` of `map` (borrowed) that
+    /// [`Op::MapFind`] found there, the map unchanged since: `map[key]`
+    /// read without looking the key up again.
+    MapAt { map: Val, entry: Val, of: mimic_check::types::Ty },
     /// A loop over a state (`x ▷ evolve(n, s => …)`, `x ▷ settle(s => …,
     /// s => …)`): `var` is the state, defined by the loop and seen by its
     /// regions; it starts as `init`; `step` yields the next state. With
@@ -353,7 +701,19 @@ pub enum Op {
     /// is given it (takes it on or releases it) and yields the next one,
     /// owned; `done` borrows it. `moved`: `init` handed over as it is (its
     /// last use), else the loop holds a reference of its own.
-    Loop { init: Val, var: Val, count: Option<Val>, done: Option<Region>, step: Region, moved: bool },
+    /// `extra`: a loop made of a function calling itself last (a heap's
+    /// sift, inlined in a step): the record state carries these numbers as
+    /// fields after its own (the function's other parameters, and a truth
+    /// value first: the call that returns instead of calling itself sets
+    /// it), read and written as fields `n`, `n + 1`, … of the record. Only
+    /// a loop kept in registers has them ([`tail_loops_ok`]).
+    /// `index` (with `count` only): a value the loop defines, seen by the
+    /// step, the number of steps run before this one (0 ‥ count - 1): a
+    /// `for i in a ‥ b` loop's counter, `a` added to it.
+    Loop { init: Val, var: Val, count: Option<Val>, index: Option<Val>, done: Option<Region>, step: Region, moved: bool, extra: Vec<Val> },
+    /// Stops the program with this message when the truth value is true
+    /// (gives nothing): `⍳ n` of a negative `n` where a loop counts to it.
+    Check(Val, &'static str),
 }
 
 /// One change of a list of i64 (in a [`Op::With`]'s `changes`).
@@ -397,7 +757,9 @@ pub enum Tree {
     /// A list the old path's engine computes element by element (`xs ¨ f`),
     /// built inside the loop from its syntax: `uses` the variables it reads,
     /// `lazies` the lazy lets (as for [`Op::Embed`]).
-    Ast { expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, lazies: Vec<(String, *const mimic_syntax::ast::Expr)> },
+    /// `ctx`: the body it is in, as [`Op::Embed`]'s (a small helper's
+    /// body inlined: `nbody`'s `pulls`).
+    Ast { expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, lazies: Vec<(String, *const mimic_syntax::ast::Expr)>, ctx: u32 },
 }
 
 impl Tree {
@@ -463,30 +825,68 @@ pub struct Function {
     pub body: Region,
     /// How many values the function defines (parameters included).
     pub values: u32,
+    /// The functions whose bodies are lowered in place in this one (a
+    /// loop's step), each as specialised there: the types a call or an
+    /// embedding inside such a body is compiled with (see [`Op::Call`]).
+    pub inlined: Vec<(mimic_check::FnId, std::rc::Rc<mimic_check::types::Spec>)>,
+    /// The lists made here that live on the function's stack (see
+    /// [`escape`]): each map's value, with the most elements its stack
+    /// block holds (a longer list is made on the heap, as any other).
+    pub stack: Vec<(Val, u64)>,
+    /// The list of numbers the function makes and gives back, read by
+    /// nothing else (see [`escape`]), with the elements a block its caller
+    /// provides holds: a caller keeping the result in its function makes it
+    /// there (a longer one on the heap, as any other).
+    pub ret_block: Option<(Val, u64)>,
+}
+
+/// A piece of an [`Op::Join`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Piece {
+    /// a whole list of i64 (on the heap)
+    Whole(Val),
+    /// `list ↑ n`: its first n numbers (its last -n when n < 0; all of
+    /// them when it is shorter)
+    Take(Val, Val),
+    /// `list ↓ n`: all but its first n (its last -n when n < 0)
+    Drop(Val, Val),
+    /// one number
+    Num(Val),
+}
+
+impl Piece {
+    pub fn vals(&self) -> Vec<Val> {
+        match *self {
+            Piece::Whole(v) | Piece::Num(v) => vec![v],
+            Piece::Take(l, n) | Piece::Drop(l, n) => vec![l, n],
+        }
+    }
 }
 
 impl Op {
     /// The values the operation reads itself (not inside its regions).
     pub fn operands(&self) -> Vec<Val> {
         match self {
-            Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Param(_) | Op::Take(_) => vec![],
-            Op::Bin(_, a, b) | Op::Index(a, b, _) | Op::Set(a, _, b) | Op::GetAt(a, b) => vec![*a, *b],
+            Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Null | Op::Param(_) | Op::Take(_) => vec![],
+            Op::Bin(_, a, b) | Op::Index(a, b, _, _) | Op::Set(a, _, b) | Op::GetAt(a, b) | Op::MapFind { map: a, key: b, .. } | Op::MapAt { map: a, entry: b, .. } => vec![*a, *b],
             Op::SetAt(a, b, c) => vec![*a, *b, *c],
-            Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } => vec![*a],
+            Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::TextIs(a, _) | Op::Payload(a) | Op::Check(a, _) => vec![*a],
             Op::Record { fields, .. } => fields.clone(),
             Op::With { base, fields, changes, .. } => std::iter::once(*base).chain(fields.iter().map(|f| f.1)).chain(changes.iter().flat_map(|(_, cs)| cs.iter().flat_map(|c| c.vals()))).collect(),
             Op::Put { list, index, value, .. } => vec![*list, *index, *value],
-            Op::Push { list, value, .. } => vec![*list, *value],
+            Op::Push { list, value, .. } | Op::Concat { list, value, .. } => vec![*list, *value],
+            Op::Join(ps) => ps.iter().flat_map(|p| p.vals()).collect(),
             Op::Reduce(_, t, _) | Op::Map(t) => {
                 let mut v = Vec::new();
                 t.vals(&mut v);
                 v
             }
             Op::Call { args, .. } => args.clone(),
-            Op::Make(xs) => xs.clone(),
+            Op::Make(xs) | Op::Pack { parts: xs, .. } => xs.clone(),
             Op::Embed { uses, .. } => uses.iter().map(|(_, v, _)| *v).collect(),
+            Op::MapCell { map, key, default, uses, .. } => [*map, *key].into_iter().chain(*default).chain(uses.iter().map(|(_, v, _)| *v)).collect(),
             Op::If { cond, .. } => vec![*cond],
-            Op::Loop { init, count, .. } => std::iter::once(*init).chain(*count).collect(),
+            Op::Loop { init, count, extra, .. } => std::iter::once(*init).chain(*count).chain(extra.iter().copied()).collect(),
         }
     }
 
@@ -507,11 +907,367 @@ impl Region {
     }
 }
 
+/// `xs[i] = put(xs[i], j, x)` (or `push(xs[i], x)`, `concat(xs[i], ys)`)
+/// of a list of lists of i64, after [`own`]: the pairs (the row's change,
+/// the put of its result back into the list) where the row can be taken
+/// out of the list and changed in place. The list is handed to the put back
+/// (its last use: nothing reads it, or a row borrowed from it, after); the
+/// row is read from it at the same index, borrowed, for that change alone;
+/// the changed row goes back there alone; between the change and the put
+/// back only drops of other values run. Without this the change copied the
+/// row every time (a change of a borrowed list makes a new one), and the
+/// put back took a reference of its own to the copy: a grid's two cells
+/// traded, or an adjacency list grown by `adj[u] = push(adj[u], v)`, copied
+/// a whole row per change.
+pub fn row_changes(r: &Region) -> Vec<(Val, Val)> {
+    use mimic_check::types::{El, Ty as C};
+    fn count(r: &Region, v: Val) -> usize {
+        let mut n = (r.result == Some(v)) as usize;
+        for i in &r.insts {
+            n += i.op.operands().iter().filter(|o| **o == v).count();
+            n += i.op.regions().iter().map(|g| count(g, v)).sum::<usize>();
+        }
+        n
+    }
+    let int_row = |t: Ty| matches!(t, Ty::List(C::Arr(El::I64, _)));
+    let def = |v: Val| r.insts.iter().position(|i| i.dst == v);
+    let mut out = Vec::new();
+    for (k, d) in r.insts.iter().enumerate() {
+        let Op::Put { list: h, index: at, value: b, moved: true } = d.op else { continue };
+        if !matches!(d.ty, Ty::List(C::Arr(El::Rows(_), 0))) {
+            continue;
+        }
+        let Some(kb) = def(b).filter(|&kb| kb < k) else { continue };
+        let bi = &r.insts[kb];
+        // (a concat of numbers in registers only: a list on the heap could
+        // be the row itself, read while it changes)
+        let a = match bi.op {
+            Op::Put { list, moved: false, .. } | Op::Push { list, moved: false, .. } if int_row(bi.ty) => list,
+            Op::Concat { list, value, moved: false } if int_row(bi.ty) && def(value).is_some_and(|kv| matches!(r.insts[kv].ty, Ty::Agg(_))) => list,
+            _ => continue,
+        };
+        let read = def(a).is_some_and(|ka| ka < kb && matches!(r.insts[ka].op, Op::Index(l, i, El::Rows(_), true) if l == h && i == at) && int_row(r.insts[ka].ty));
+        // (the row read for the change alone; the change put back alone,
+        // its drop after the put back the only other use)
+        let drops = r.insts[k + 1..].iter().filter(|i| matches!(i.op, Op::Drop(x) if x == b)).count();
+        let between = r.insts[kb + 1..k].iter().all(|i| matches!(i.op, Op::Drop(x) if x != h && x != a && x != b));
+        if read && between && drops <= 1 && count(r, a) == 1 && count(r, b) == 1 + drops {
+            out.push((b, d.dst));
+        }
+    }
+    out
+}
+
+/// Whether a loop over a list of i64 (`var`) may keep the list's length
+/// and room in registers from step to step: the list is only measured and
+/// read (`len`, an element) and changed by `push`/`put` handed it at its
+/// last use, each change's list the next one's, the last the state the step
+/// yields; nothing else sees it (no call, no branch, no record), so nothing
+/// takes another reference to it and it stays held once by the loop.
+pub fn list_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Region) -> bool {
+    if !matches!(var_ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0))) {
+        return false;
+    }
+    // a region in which `cur` (the list) is only read
+    let reads_only = |r: &Region, cur: Val| {
+        r.result != Some(cur)
+            && r.insts.iter().all(|i| match &i.op {
+                Op::Len(_) => true,
+                Op::Index(_, k, _, _) => *k != cur,
+                op => !op.operands().contains(&cur) && op.regions().iter().all(|r| !r.mentions(cur)),
+            })
+    };
+    if let Some(d) = done
+        && !reads_only(d, var)
+    {
+        return false;
+    }
+    let mut cur = var;
+    for i in &step.insts {
+        match &i.op {
+            Op::Len(_) => {}
+            Op::Index(_, k, _, _) if *k != cur => {}
+            Op::Push { list, value, moved: true } if *list == cur && *value != cur => cur = i.dst,
+            Op::Put { list, index, value, moved: true } if *list == cur && *index != cur && *value != cur => cur = i.dst,
+            Op::Concat { list, value, moved: true } if *list == cur && *value != cur => cur = i.dst,
+            // a loop of its own over the list, kept in registers too (an
+            // inner flatten appending onto it: see `append`): handed the
+            // registers, it gives them back
+            Op::Loop { init, var: v2, count: Some(c), done: None, step: s2, moved: true, extra, .. } if *init == cur && *c != cur && extra.is_empty() && !s2.mentions(cur) && list_in_registers(*v2, i.ty, None, s2) => cur = i.dst,
+            op => {
+                if op.operands().contains(&cur) || op.regions().iter().any(|r| r.mentions(cur)) {
+                    return false;
+                }
+            }
+        }
+    }
+    cur != var && step.result == Some(cur)
+}
+
+/// How many numbers a step of a loop keeping its list in registers
+/// ([`list_in_registers`]) adds to it: its pushes, when it only pushes and
+/// puts (a concat or a loop of its own adds a number not known here).
+pub fn loop_growth(var: Val, step: &Region) -> Option<u64> {
+    let mut cur = var;
+    let mut n = 0;
+    for i in &step.insts {
+        match &i.op {
+            Op::Push { list, .. } if *list == cur => n += 1,
+            Op::Put { list, .. } if *list == cur => {}
+            Op::Concat { list, .. } if *list == cur => return None,
+            Op::Loop { init, .. } if *init == cur => return None,
+            _ => continue,
+        }
+        cur = i.dst;
+    }
+    Some(n)
+}
+
+/// A loop whose state is a list of f64 (`var`) changed only by `put` and
+/// `push` handed over, and otherwise only read, in its step (as
+/// [`list_in_registers`] asks of a list of i64, without its concats and
+/// loops), and only read in `done`: `var` and its changes, which the loop
+/// alone holds as it runs once the list is made held once when it starts.
+pub fn list_held_chain(var: Val, done: Option<&Region>, step: &Region) -> Option<Vec<Val>> {
+    let reads_only = |r: &Region, cur: Val| {
+        r.result != Some(cur)
+            && r.insts.iter().all(|i| match &i.op {
+                Op::Len(_) => true,
+                Op::Index(_, k, _, _) => *k != cur,
+                op => !op.operands().contains(&cur) && op.regions().iter().all(|r| !r.mentions(cur)),
+            })
+    };
+    if done.is_some_and(|d| !reads_only(d, var)) {
+        return None;
+    }
+    let mut chain = vec![var];
+    let mut cur = var;
+    for i in &step.insts {
+        match &i.op {
+            Op::Len(_) => {}
+            Op::Index(_, k, _, _) if *k != cur => {}
+            Op::Push { list, value, moved: true } if *list == cur && *value != cur => cur = i.dst,
+            Op::Put { list, index, value, moved: true } if *list == cur && *index != cur && *value != cur => cur = i.dst,
+            op => {
+                if chain.iter().any(|c| op.operands().contains(c) || op.regions().iter().any(|r| r.mentions(*c))) {
+                    return None;
+                }
+                continue;
+            }
+        }
+        if cur != *chain.last()? {
+            chain.push(cur);
+        }
+    }
+    (cur != var && step.result == Some(cur)).then_some(chain)
+}
+
+/// The lists of i64 or f64 in a loop's state of parts (`var`, of type `Ty::Parts`
+/// whose parts are `parts`) that only the loop holds as it runs: in its
+/// step, part `k` taken, then only read (`xs[i]`, `≢ xs`) or changed by
+/// `put`/`push` handed over (each a change of the last), the last change
+/// part `k` of the next state, made last; in `done`, only read. Made held
+/// once when the loop starts, nothing can share them while it runs, so
+/// their changes need not ask: each such part and its values in the step.
+pub fn parts_held_lists(var: Val, parts: &[mimic_check::types::Ty], done: Option<&Region>, step: &Region) -> Vec<(u32, Vec<Val>)> {
+    use mimic_check::types::{El, Ty as T};
+    // (`v` only read in `r`, a value `r` may also hand on)
+    fn only_read(r: &Region, v: Val) -> bool {
+        r.result != Some(v)
+            && r.insts.iter().all(|i| match &i.op {
+                Op::Len(_) => true,
+                Op::Index(_, k, _, _) => *k != v,
+                op => !op.operands().contains(&v) && op.regions().iter().all(|g| !g.mentions(v)),
+            })
+    }
+    let Some(Inst { op: Op::Pack { .. }, .. }) = step.result.and_then(|r| step.insts.last().filter(|i| i.dst == r)) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (k, t) in parts.iter().enumerate() {
+        if *t != T::Arr(El::I64, 0) && *t != T::Arr(El::F64, 0) {
+            continue;
+        }
+        let k = k as u32;
+        // (`done` reads the state through its parts)
+        if let Some(d) = done {
+            let mut ok = true;
+            for i in &d.insts {
+                if let Op::Get(v, kk) = i.op
+                    && v == var
+                    && kk == k
+                    && !only_read(d, i.dst)
+                {
+                    ok = false;
+                }
+            }
+            if !ok || d.result == Some(var) {
+                continue;
+            }
+        }
+        let mut chain: Vec<Val> = Vec::new();
+        let mut ok = true;
+        let n = step.insts.len();
+        for (at, i) in step.insts.iter().enumerate() {
+            let cur = chain.last().copied();
+            match &i.op {
+                Op::Part(v, kk) if *v == var && *kk == k && cur.is_none() => chain.push(i.dst),
+                // (the state's other parts)
+                Op::Part(v, kk) | Op::Get(v, kk) if *v == var && *kk != k => {}
+                Op::Len(_) => {}
+                Op::Index(_, x, _, _) if Some(*x) != cur => {}
+                Op::Put { list, index, value, moved: true } if Some(*list) == cur && Some(*index) != cur && Some(*value) != cur => chain.push(i.dst),
+                Op::Push { list, value, moved: true } if Some(*list) == cur && Some(*value) != cur => chain.push(i.dst),
+                // the next state, last: the list part `k` of it, alone
+                Op::Pack { parts: ps, .. } if at + 1 == n => {
+                    if cur.is_none() || ps.get(k as usize) != cur.as_ref() || ps.iter().filter(|x| Some(**x) == cur).count() != 1 {
+                        ok = false;
+                    }
+                }
+                op => {
+                    // (the state itself, read anew; or a value of the chain
+                    // used another way)
+                    let used = |x: Val| op.operands().contains(&x) || op.regions().iter().any(|g| g.mentions(x));
+                    if used(var) || chain.iter().any(|c| used(*c)) {
+                        ok = false;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok && !chain.is_empty() {
+            out.push((k, chain));
+        }
+    }
+    out
+}
+
+/// Whether a loop over a record (`var`) may keep the record's fields as
+/// loop variables of their own: its regions only read its fields (a list
+/// field only measured and read, `len` and an element), and the step makes
+/// the next state from it by `with`s handed it at its last use (a list
+/// field replaced, or changed by `push`, `put`, `concat`), through `if`s
+/// whose branches each do so, the last the state it yields. Nothing else
+/// sees the record (no call, no embedding, no other reference), so the
+/// code generator can take it apart before the loop and put it back after.
+pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Region) -> bool {
+    if !matches!(var_ty, Ty::Rec(_)) {
+        return false;
+    }
+    let list = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0));
+    // the lists read off the record: used only by `len`, an element, a
+    // drop (the record keeps them)
+    fn reads_only(r: &Region, l: Val) -> bool {
+        r.result != Some(l)
+            && r.insts.iter().all(|i| match &i.op {
+                Op::Len(_) | Op::Drop(_) => true,
+                Op::Index(_, k, _, _) => *k != l,
+                op => !op.operands().contains(&l) && op.regions().iter().all(|r| reads_only(r, l)),
+            })
+    }
+    // `r` given the record as `cur`: what it yields, the record made from
+    // it (None: not of this shape). `whole`: the region the field reads
+    // are checked in (the step's own, or the done region).
+    fn walk(r: &Region, mut cur: Val, list: Ty, whole: &Region, may_change: bool) -> Option<Val> {
+        for i in &r.insts {
+            match &i.op {
+                Op::Field { base, borrow, .. } if *base == cur => {
+                    if i.ty == list {
+                        // (in the step, borrowed: read before the record
+                        // is changed, which may change the list in place)
+                        if (may_change && !*borrow) || !reads_only(whole, i.dst) {
+                            return None;
+                        }
+                    } else if !matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool) {
+                        return None;
+                    }
+                }
+                Op::With { base, moved: true, fields, .. } if *base == cur && may_change => {
+                    if fields.iter().any(|(_, v)| *v == cur) {
+                        return None;
+                    }
+                    cur = i.dst;
+                }
+                // an expression left to the old path that reads the record
+                // and gives a number or a list of i64: the record is put
+                // together for it (and its lists checked after)
+                Op::Embed { uses, moves, .. } if uses.iter().any(|u| u.1 == cur) && (matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool) || i.ty == list) => {
+                    if uses.iter().zip(moves).any(|(u, m)| u.1 == cur && *m) {
+                        return None;
+                    }
+                }
+                // a function calling itself last, inlined as a loop over
+                // the record (with numbers of its own, see Op::Loop's
+                // `extra`): its fields stay in registers through it too
+                Op::Loop { init, var, count: None, done: Some(d), step: st, extra, .. } if *init == cur && may_change && !extra.is_empty() => {
+                    if walk(d, *var, list, d, false) != Some(*var) || d.result == Some(*var) {
+                        return None;
+                    }
+                    let c = walk(st, *var, list, st, true)?;
+                    if c == *var || st.result != Some(c) {
+                        return None;
+                    }
+                    cur = i.dst;
+                }
+                // an `if` giving a number that only reads the record (`l <
+                // s.size and s.heap[l] < s.heap[k]`)
+                Op::If { cond, then, els } if *cond != cur && !matches!(i.ty, Ty::Rec(_)) && then.result != Some(cur) && els.result != Some(cur) => {
+                    if walk(then, cur, list, whole, may_change)? != cur || walk(els, cur, list, whole, may_change)? != cur {
+                        return None;
+                    }
+                }
+                Op::If { cond, then, els } if *cond != cur && (then.mentions(cur) || els.mentions(cur)) && may_change => {
+                    let a = walk(then, cur, list, whole, true)?;
+                    let b = walk(els, cur, list, whole, true)?;
+                    // (a branch may give the record back as it was: `if v < 0
+                    // { s } else { … }`)
+                    if then.result != Some(a) || els.result != Some(b) {
+                        return None;
+                    }
+                    cur = i.dst;
+                }
+                op => {
+                    if op.operands().contains(&cur) || op.regions().iter().any(|r| r.mentions(cur)) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(cur)
+    }
+    if let Some(d) = done
+        && (walk(d, var, list, d, false) != Some(var) || d.result == Some(var))
+    {
+        return false;
+    }
+    walk(step, var, list, step, true).is_some_and(|c| c != var && step.result == Some(c))
+}
+
+/// Whether every loop of `f` carrying numbers of its own (a function
+/// calling itself, inlined: Op::Loop's `extra`) keeps its record in
+/// registers: as a loop of its own, or inside a loop over that record that
+/// does. `reg`: whether a record of that type can be (the target, its
+/// fields).
+pub fn tail_loops_ok(f: &Function, reg: &mut dyn FnMut(usize) -> bool) -> bool {
+    fn go(r: &Region, inside: bool, reg: &mut dyn FnMut(usize) -> bool) -> bool {
+        r.insts.iter().all(|i| match &i.op {
+            Op::Loop { var, done, step, extra, .. } => {
+                let regs = matches!(i.ty, Ty::Rec(mimic_check::types::Ty::Obj(t)) if reg(mimic_check::types::obj_tid(t))) && reg_loops().1 && record_in_registers(*var, i.ty, done.as_ref(), step);
+                // (numbers carried: where this loop's record, or the one
+                // around it, is kept in registers)
+                (extra.is_empty() || inside || regs) && done.as_ref().is_none_or(|d| go(d, inside || regs, reg)) && go(step, inside || regs, reg)
+            }
+            op => op.regions().into_iter().all(|g| go(g, inside, reg)),
+        })
+    }
+    go(&f.body, false, reg)
+}
+
 /// Whether the instruction gives a value on the heap it owns (a list or a
 /// record): a call's, an `if`'s (both branches then yield owned values), a
 /// record made or changed, a parameter taken over, …
 pub fn owns(i: &Inst) -> bool {
-    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Embed { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Loop { .. } | Op::Part(..) | Op::Share(_))
+    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Null | Op::Embed { .. } | Op::MapCell { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Loop { .. } | Op::Part(..) | Op::Share(_) | Op::Payload(_) | Op::Index(_, _, _, false))
 }
 
 // ---- printing ---------------------------------------------------------------
@@ -523,6 +1279,9 @@ impl fmt::Display for Function {
         let mut s = String::new();
         region(&mut s, &self.body, 1);
         f.write_str(&s)?;
+        for (v, n) in &self.stack {
+            writeln!(f, "    // {v} on the stack (up to {n} elements)")?;
+        }
         writeln!(f, "}}")
     }
 }
@@ -538,11 +1297,32 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             Op::Float(x) => {
                 let _ = writeln!(out, "{x:?}: f64");
             }
+            Op::IsOk(v) => {
+                let _ = writeln!(out, "is_ok {v}: bool");
+            }
+            Op::MapFind { map, key, .. } => {
+                let _ = writeln!(out, "find {map}[{key}]: i64");
+            }
+            Op::MapAt { map, entry, .. } => {
+                let _ = writeln!(out, "{map} entry {entry}: {}", i.ty.name());
+            }
+            Op::TextIs(v, t) => {
+                let _ = writeln!(out, "{v} is {t:?}: bool");
+            }
+            Op::Tag(v) => {
+                let _ = writeln!(out, "tag {v}: i64");
+            }
+            Op::Payload(v) => {
+                let _ = writeln!(out, "payload {v}: {}", i.ty.name());
+            }
             Op::Bool(b) => {
                 let _ = writeln!(out, "{b}");
             }
             Op::Unit => {
                 let _ = writeln!(out, "()");
+            }
+            Op::Null => {
+                let _ = writeln!(out, "null: {}", i.ty.name());
             }
             Op::Param(n) => {
                 let _ = writeln!(out, "param {n}");
@@ -563,6 +1343,10 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             Op::Make(xs) => {
                 let a: Vec<String> = xs.iter().map(|v| v.to_string()).collect();
                 let _ = writeln!(out, "make({}): {}", a.join(", "), i.ty.name());
+            }
+            Op::Pack { parts, moves } => {
+                let a: Vec<String> = parts.iter().zip(moves).map(|(v, m)| format!("{}{v}", if *m { "move " } else { "" })).collect();
+                let _ = writeln!(out, "pack({}): {}", a.join(", "), i.ty.name());
             }
             Op::Get(v, k) => {
                 let _ = writeln!(out, "{v}.{k}: {}", i.ty.name());
@@ -589,14 +1373,32 @@ fn region(out: &mut String, r: &Region, depth: usize) {
                 let a: Vec<String> = fields.iter().map(|v| v.to_string()).collect();
                 let _ = writeln!(out, "record #{tid}({}): {}", a.join(", "), i.ty.name());
             }
-            Op::Field { base, k, borrow, .. } => {
-                let _ = writeln!(out, "{}{base}.field {k}: {}", if *borrow { "borrow " } else { "" }, i.ty.name());
+            Op::Field { base, k, borrow, take, .. } => {
+                let _ = writeln!(out, "{}{base}.field {k}: {}", if *borrow { "borrow " } else if *take { "take " } else { "" }, i.ty.name());
             }
             Op::Put { list, index, value, moved } => {
                 let _ = writeln!(out, "put {}{list}[{index}] = {value}: {}", if *moved { "move " } else { "" }, i.ty.name());
             }
             Op::Push { list, value, moved } => {
                 let _ = writeln!(out, "push {}{list}, {value}: {}", if *moved { "move " } else { "" }, i.ty.name());
+            }
+            Op::Concat { list, value, moved } => {
+                let _ = writeln!(out, "concat {}{list}, {value}: {}", if *moved { "move " } else { "" }, i.ty.name());
+            }
+            Op::Check(c, msg) => {
+                let _ = writeln!(out, "check {c}: {msg:?}");
+            }
+            Op::Join(ps) => {
+                let a: Vec<String> = ps
+                    .iter()
+                    .map(|p| match p {
+                        Piece::Whole(v) => format!("{v}"),
+                        Piece::Take(l, n) => format!("{l} ↑ {n}"),
+                        Piece::Drop(l, n) => format!("{l} ↓ {n}"),
+                        Piece::Num(x) => format!("[{x}]"),
+                    })
+                    .collect();
+                let _ = writeln!(out, "join {}: {}", a.join(", "), i.ty.name());
             }
             Op::With { base, fields, moved, changes, .. } => {
                 let mut a: Vec<String> = fields.iter().map(|(k, v)| format!(".{k} = {v}")).collect();
@@ -614,13 +1416,18 @@ fn region(out: &mut String, r: &Region, depth: usize) {
                 }
                 let _ = writeln!(out, "{}{base} with {}: {}", if *moved { "move " } else { "" }, a.join(", "), i.ty.name());
             }
+            Op::MapCell { map, key, default, uses, moved, .. } => {
+                let a: Vec<String> = uses.iter().map(|(n, v, _)| format!("{n}={v}")).collect();
+                let d = default.map(|d| format!(" or {d}")).unwrap_or_default();
+                let _ = writeln!(out, "{}{map} with [{key}]{d} = embed({}): {}", if *moved { "move " } else { "" }, a.join(", "), i.ty.name());
+            }
             Op::Embed { uses, lazies, moves, .. } => {
                 let mut a: Vec<String> = uses.iter().zip(moves).map(|((n, v, _), m)| format!("{}{n}={v}", if *m { "move " } else { "" })).collect();
                 a.extend(lazies.iter().map(|(n, _)| format!("{n}=lazy")));
                 let _ = writeln!(out, "embed({}): {}", a.join(", "), i.ty.name());
             }
-            Op::Index(v, k, _) => {
-                let _ = writeln!(out, "{v}[{k}]: {}", i.ty.name());
+            Op::Index(v, k, _, borrow) => {
+                let _ = writeln!(out, "{}{v}[{k}]: {}", if *borrow { "borrow " } else { "" }, i.ty.name());
             }
             Op::Set(v, k, x) => {
                 let _ = writeln!(out, "{v} with .{k} = {x}: {}", i.ty.name());
@@ -631,13 +1438,15 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             Op::SetAt(v, k, x) => {
                 let _ = writeln!(out, "{v} with [{k}] = {x}: {}", i.ty.name());
             }
-            Op::Loop { init, var, count, done, step, .. } => {
+            Op::Loop { init, var, count, index, done, step, extra, .. } => {
+                let ex = if extra.is_empty() { String::new() } else { format!(" carrying ({})", extra.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")) };
                 match count {
                     Some(n) => {
-                        let _ = writeln!(out, "loop {var} = {init}, {n} times: {} {{", i.ty.name());
+                        let ix = index.map(|k| format!(" (step {k})")).unwrap_or_default();
+                        let _ = writeln!(out, "loop {var} = {init}{ex}, {n} times{ix}: {} {{", i.ty.name());
                     }
                     None => {
-                        let _ = writeln!(out, "loop {var} = {init}: {} {{", i.ty.name());
+                        let _ = writeln!(out, "loop {var} = {init}{ex}: {} {{", i.ty.name());
                     }
                 }
                 if let Some(d) = done {
@@ -718,6 +1527,11 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
         };
         match &i.op {
             Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit => {}
+            Op::Null => {
+                if !matches!(i.ty, Ty::List(_) | Ty::Rec(_)) {
+                    return Err(format!("{}: null {} is not a list or record", f.name, i.dst));
+                }
+            }
             Op::Param(n) | Op::Take(n) => {
                 let want = f.params.get(*n as usize).map(|p| p.1).ok_or_else(|| format!("{}: no parameter {n}", f.name))?;
                 if want != i.ty {
@@ -728,8 +1542,39 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 ty(*a, types)?;
                 ty(*b, types)?;
             }
+            Op::Check(c, _) => {
+                if ty(*c, types)? != Ty::Bool {
+                    return Err(format!("{}: a check of {c}, not a truth value", f.name));
+                }
+            }
             Op::Un(_, a) => {
                 ty(*a, types)?;
+            }
+            Op::Tag(v) => {
+                if !matches!(ty(*v, types)?, Ty::Rec(mimic_check::types::Ty::Obj(_))) || i.ty != Ty::I64 {
+                    return Err(format!("{}: {} the variant of {v}, not a union on the heap", f.name, i.dst));
+                }
+            }
+            Op::TextIs(v, _) => {
+                if !matches!(ty(*v, types)?, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, _))) || i.ty != Ty::Bool {
+                    return Err(format!("{}: {} tests {v}, not a text, as a text", f.name, i.dst));
+                }
+            }
+            Op::MapFind { map, key, of } => {
+                let vt = map_val_ty(*of).ok_or_else(|| format!("{}: a lookup {} in a map of other kinds", f.name, i.dst))?;
+                if ty(*map, types)? != Ty::Rec(*of) || !map_put_ok(*of, ty(*key, types)?, vt) || i.ty != Ty::I64 {
+                    return Err(format!("{}: a lookup {} in a map of other kinds", f.name, i.dst));
+                }
+            }
+            Op::MapAt { map, entry, of } => {
+                if ty(*map, types)? != Ty::Rec(*of) || ty(*entry, types)? != Ty::I64 || map_val_ty(*of) != Some(i.ty) {
+                    return Err(format!("{}: a map's entry {} of other kinds", f.name, i.dst));
+                }
+            }
+            Op::IsOk(v) | Op::Payload(v) => {
+                if !matches!(ty(*v, types)?, Ty::Rec(mimic_check::types::Ty::Obj(_))) || (matches!(i.op, Op::IsOk(_)) && i.ty != Ty::Bool) {
+                    return Err(format!("{}: {} of {v}, not an Option or Result on the heap", f.name, i.dst));
+                }
             }
             Op::Make(args) => {
                 for a in args {
@@ -790,14 +1635,74 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                     return Err(format!("{}: a field of {base}, not a record", f.name));
                 }
             }
+            // (a record, a text or a list into a list of them)
+            Op::Put { list, index, value, .. } if matches!(i.ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Obj(_) | mimic_check::types::El::Str | mimic_check::types::El::Rows(_), 0))) => {
+                if ty(*list, types)? != i.ty || ty(*index, types)? != Ty::I64 || !matches!(ty(*value, types)?, Ty::Rec(_) | Ty::List(_) | Ty::Agg(_)) {
+                    return Err(format!("{}: put {} of a value not on the heap or in registers", f.name, i.dst));
+                }
+            }
+            Op::MapCell { map, key, default, uses, .. } => {
+                let Ty::Rec(m) = i.ty else { return Err(format!("{}: a map cell {} not of a map", f.name, i.dst)) };
+                let vt = match m {
+                    mimic_check::types::Ty::Map(id) => match mimic_check::types::map_kv(id).1 {
+                        mimic_check::types::Ty::I64 => Some(Ty::I64),
+                        mimic_check::types::Ty::F64 => Some(Ty::F64),
+                        mimic_check::types::Ty::Bool => Some(Ty::Bool),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(vt) = vt else { return Err(format!("{}: a map cell {} not of a map", f.name, i.dst)) };
+                if ty(*map, types)? != i.ty || !map_put_ok(m, ty(*key, types)?, vt) || default.is_some_and(|d| ty(d, types).ok() != Some(vt)) {
+                    return Err(format!("{}: a map cell {} of other kinds", f.name, i.dst));
+                }
+                for (_, v, t) in uses {
+                    if ty(*v, types)? != *t || !matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::List(_)) {
+                        return Err(format!("{}: a map cell {} reads {v}, not a number", f.name, i.dst));
+                    }
+                }
+            }
+            // (a number or a truth value into a map)
+            Op::Put { list, index, value, .. } if matches!(i.ty, Ty::Rec(mimic_check::types::Ty::Map(_))) => {
+                let Ty::Rec(m) = i.ty else { unreachable!() };
+                if ty(*list, types)? != i.ty || !map_put_ok(m, ty(*index, types)?, ty(*value, types)?) {
+                    return Err(format!("{}: put {} into a map of other kinds", f.name, i.dst));
+                }
+            }
             Op::Put { list, index, value, .. } => {
-                if ty(*list, types)? != i.ty || ty(*index, types)? != Ty::I64 || ty(*value, types)? != Ty::I64 || i.ty != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) {
-                    return Err(format!("{}: put {} is not of a list of i64", f.name, i.dst));
+                if ty(*list, types)? != i.ty || ty(*index, types)? != Ty::I64 || Some(ty(*value, types)?) != num_list(i.ty) {
+                    return Err(format!("{}: put {} is not of a list of i64, bytes or f64", f.name, i.dst));
+                }
+            }
+            // (a record or a list onto a list of them)
+            Op::Push { list, value, .. } if matches!(i.ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Obj(_) | mimic_check::types::El::Rows(_), 0))) => {
+                if ty(*list, types)? != i.ty || !matches!(ty(*value, types)?, Ty::Rec(_) | Ty::List(_) | Ty::Agg(_)) {
+                    return Err(format!("{}: push {} of a value not on the heap or in registers", f.name, i.dst));
                 }
             }
             Op::Push { list, value, .. } => {
-                if ty(*list, types)? != i.ty || ty(*value, types)? != Ty::I64 || i.ty != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) {
-                    return Err(format!("{}: push {} is not of a list of i64", f.name, i.dst));
+                if ty(*list, types)? != i.ty || Some(ty(*value, types)?) != num_list(i.ty) {
+                    return Err(format!("{}: push {} is not of a list of i64, bytes or f64", f.name, i.dst));
+                }
+            }
+            Op::Join(ps) => {
+                let list = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0));
+                // (a list of f64: of numbers alone)
+                let floats = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F64, 0));
+                for p in ps {
+                    let ok = match *p {
+                        Piece::Whole(l) => ty(l, types)? == list && i.ty == list,
+                        Piece::Take(l, n) | Piece::Drop(l, n) => ty(l, types)? == list && ty(n, types)? == Ty::I64 && i.ty == list,
+                        Piece::Num(x) => (ty(x, types)? == Ty::I64 && i.ty == list) || (ty(x, types)? == Ty::F64 && i.ty == floats),
+                    };
+                    if !ok {
+                        return Err(format!("{}: join {} is not of lists of i64 or numbers of f64", f.name, i.dst));
+                    }
+                }
+            }
+            Op::Concat { list, value, .. } => {
+                if ty(*list, types)? != i.ty || !i64_list(ty(*value, types)?) || i.ty != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) {
+                    return Err(format!("{}: concat {} is not of lists of i64", f.name, i.dst));
                 }
             }
             Op::With { base, fields, moves, changes, .. } => {
@@ -826,14 +1731,24 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                     ty(*v, types)?;
                 }
             }
-            Op::Index(v, k, _) => {
+            Op::Index(v, k, _, _) => {
                 if !matches!(ty(*v, types)?, Ty::List(_)) || ty(*k, types)? != Ty::I64 {
                     return Err(format!("{}: {v}[{k}] is not a list indexed by an i64", f.name));
                 }
             }
             Op::Get(v, _) => {
-                if !matches!(ty(*v, types)?, Ty::Agg(_)) {
+                if !matches!(ty(*v, types)?, Ty::Agg(_) | Ty::Parts(_)) {
                     return Err(format!("{}: {v} has no parts", f.name));
+                }
+            }
+            Op::Pack { parts, moves } => {
+                let Ty::Parts(mimic_check::types::Ty::Tup(t)) = i.ty else { return Err(format!("{}: a pack {} not of parts", f.name, i.dst)) };
+                let es = mimic_check::types::tuple_elems(t);
+                if es.len() != parts.len() || moves.len() != parts.len() {
+                    return Err(format!("{}: the pack {} has another number of parts", f.name, i.dst));
+                }
+                for v in parts {
+                    ty(*v, types)?;
                 }
             }
             Op::Part(v, _) => {
@@ -857,7 +1772,12 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 }
                 ty(*x, types)?;
             }
-            Op::Loop { init, var, count, done, step, .. } => {
+            Op::Loop { init, var, count, index, done, step, extra, .. } => {
+                for x in extra {
+                    if !matches!(ty(*x, types)?, Ty::I64 | Ty::F64 | Ty::Bool) {
+                        return Err(format!("{}: the loop {} carries {x}, not a number", f.name, i.dst));
+                    }
+                }
                 let st = ty(*init, types)?;
                 if st != i.ty {
                     return Err(format!("{}: the loop {} starts as another type", f.name, i.dst));
@@ -881,12 +1801,21 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                         return Err(format!("{}: the loop's until is not a truth value", f.name));
                     }
                 }
+                // the step's index: defined by the loop, seen by its step
+                if let Some(k) = index {
+                    let kd = k.0 as usize;
+                    if count.is_none() || kd >= types.len() || types[kd].is_some() {
+                        return Err(format!("{}: the loop's index {k} is defined twice, or it has no count", f.name));
+                    }
+                    types[kd] = Some(Ty::I64);
+                    scope.push(*k);
+                }
                 verify_region(f, step, types, scope)?;
                 let v = step.result.ok_or_else(|| format!("{}: the loop's step yields nothing", f.name))?;
                 if types[v.0 as usize] != Some(st) {
                     return Err(format!("{}: the loop's step yields another type", f.name));
                 }
-                scope.retain(|x| x != var);
+                scope.retain(|x| x != var && Some(*x) != *index);
             }
             Op::If { cond, then, els } => {
                 if ty(*cond, types)? != Ty::Bool {
@@ -922,6 +1851,21 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
     Ok(())
 }
 
+/// A list of i64 or of bytes.
+fn int_list(t: Ty) -> bool {
+    num_list(t) == Some(Ty::I64)
+}
+
+/// A list `put` and `push` store numbers into (of i64 or of bytes, their
+/// numbers i64; of f64): the type of those numbers.
+fn num_list(t: Ty) -> Option<Ty> {
+    match t {
+        Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::U8, 0)) => Some(Ty::I64),
+        Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F64, 0)) => Some(Ty::F64),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -932,7 +1876,7 @@ mod tests {
     }
 
     fn func(insts: Vec<Inst>, result: u32, values: u32) -> Function {
-        Function { name: "f".into(), params: vec![("a".into(), Ty::I64)], ret: Ty::I64, body: Region { insts, result: Some(Val(result)) }, values }
+        Function { name: "f".into(), params: vec![("a".into(), Ty::I64)], ret: Ty::I64, body: Region { insts, result: Some(Val(result)) }, values, inlined: Vec::new(), stack: Vec::new(), ret_block: None }
     }
 
     #[test]

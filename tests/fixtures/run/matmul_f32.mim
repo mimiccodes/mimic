@@ -1,0 +1,19 @@
+module main
+
+// ⊠ on f32 matrices: computed in floats (an f32 matrix was once taken for
+// integers and its fractions dropped), giving an f32 matrix
+
+pub fn main() {
+    let a: [f32] = [1.5 2.5 0.25 0.75]
+    let b: [f32] = [2 0 0 2]
+    print((a ⥊ [2 2]) ⊠ (b ⥊ [2 2]))
+    // f32 with f64: f64
+    print((a ⥊ [2 2]) ⊠ ([0.5 0.5 0.5 0.5] ⥊ [2 2]))
+    // large enough for the platform's matrix library
+    let n = 40
+    let x: [f32] = ⍳ (n * n) ¨ (i => (i % 7) * 0.5 + 0.25)
+    let y: [f32] = ⍳ (n * n) ¨ (i => (i % 5) * 0.25 - 0.375)
+    let z = (x ⥊ [n n]) ⊠ (y ⥊ [n n])
+    print(⍴ z)
+    print(+/ (z ⥊ [n * n]))
+}

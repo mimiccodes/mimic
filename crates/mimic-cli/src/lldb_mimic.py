@@ -118,20 +118,34 @@ def show(proc, addr, depth=0):
     if dtype == FN:
         return "<function>"
     if dtype == MAP:
-        # handle pairs (k0 v0 k1 v1 …) in insertion order; `desc` points at
-        # the hash index, whose first word is the number of live entries
-        count = struct.unpack("<q", _read(proc, desc, 8))[0] if desc else 0
+        # `desc` points at the hash table: the number of live entries, the
+        # room, the number of slots, the kinds (key | value << 8: 0 a handle,
+        # 1 an i64, 2 an f64, 3 a bool kept as the number itself), the
+        # slots, the control bytes and the words a slot (2 for keys kept as
+        # numbers: key, value; 4 for others: hash or number, key, value,
+        # unused). The map's own words are the slots of its entries in
+        # insertion order.
+        if not desc:
+            return "[:]"
+        count, _cap, _nslots, kinds, slots, _ctrl, sw = struct.unpack("<qqqqQQq", _read(proc, desc, 56))
         if count == 0:
             return "[:]"
-        cap = length // 2
+
+        def word(w, kind):
+            if kind == 1:
+                return str(struct.unpack("<q", struct.pack("<Q", w))[0])
+            if kind == 2:
+                return repr(struct.unpack("<d", struct.pack("<Q", w))[0])
+            if kind == 3:
+                return "true" if w else "false"
+            return show(proc, w, depth + 1)
+
+        n = min(count, MAX_ITEMS)
+        order = struct.unpack("<%dq" % n, _read(proc, data, 8 * n))
         pairs = []
-        for i in range(cap):
-            k, v = struct.unpack("<QQ", _read(proc, data + 16 * i, 16))
-            if k == 0:
-                continue
-            pairs.append("%s: %s" % (show(proc, k, depth + 1), show(proc, v, depth + 1)))
-            if len(pairs) >= min(count, MAX_ITEMS):
-                break
+        for e in order:
+            k, v = struct.unpack("<QQ", _read(proc, slots + 8 * (sw * e + sw // 2 - 1), 16))
+            pairs.append("%s: %s" % (word(k, kinds & 0xFF), word(v, (kinds >> 8) & 0xFF)))
         if count > len(pairs):
             pairs.append("… (%d in all)" % count)
         return "[" + ", ".join(pairs) + "]"

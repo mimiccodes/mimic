@@ -35,7 +35,7 @@ use mimic_check::types::{self, El, Key, Spec, Ty, id};
 use mimic_check::{FnId, FnKind, ModId, Program, Resolved, TypeId};
 use mimic_syntax::ast::*;
 use mimic_syntax::glyphs::Prim;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::path::Path;
 use std::rc::Rc;
@@ -44,10 +44,22 @@ mod forkjoin;
 mod ir;
 mod owned;
 mod fuse;
+mod range;
+mod elems;
 mod gpu;
 mod gpufn;
 mod dbg;
 mod simd;
+mod narrow;
+mod view;
+mod stack;
+mod chars;
+mod borrow;
+mod into;
+mod regs;
+mod hoist;
+mod guard;
+mod tape;
 pub mod tonet;
 
 pub struct Settings {
@@ -215,7 +227,19 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     // once per process: LLVM's target registry is not safe to fill from
     // several threads at once
     static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| Target::initialize_all(&InitializationConfig::default()));
+    INIT.call_once(|| {
+        Target::initialize_all(&InitializationConfig::default());
+        // x86: keep `cmov` for a select on the loop's critical path, as
+        // the data decides it (`⌊` of a dynamic-programming cell): LLVM's
+        // converter turned levenshtein's into branches the data mispredicts
+        // (+35–60% on x86; arm64 keeps `csel` anyway). Nor a select into
+        // a branch before it, for an arm thought costly to compute: a
+        // fact turning `(s - 1) ⌈ 0` into a saturating subtract made
+        // traffic's select on a hash a branch mispredicted one time in
+        // four (+30% on Zen 5)
+        let args = [c"mimic".as_ptr(), c"-x86-cmov-converter=false".as_ptr(), c"-disable-cgp-select2branch".as_ptr()];
+        unsafe { inkwell::llvm_sys::support::LLVMParseCommandLineOptions(args.len() as i32, args.as_ptr(), std::ptr::null()) };
+    });
     let triple = match &settings.triple {
         Some(t) => TargetTriple::create(t),
         None => TargetMachine::get_default_triple(),
@@ -314,6 +338,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         return Err(format!("type error: {}", e.diag.msg));
     }
     let specs: HashMap<Key, Rc<Spec>> = tinfo.specs.into_iter().map(|(k, s)| (k, Rc::new(s))).collect();
+    let elems = if settings.opt_level >= 2 { elems::analyse(p, &specs) } else { elems::Elems::default() };
 
     let main_file = p.files.iter().find(|f| f.package == p.root_package).map(|f| f.path.clone()).unwrap_or_else(|| "main.mim".into());
     let dbg = settings.debug_info.then(|| dbg::Dbg::new(&module, &ctx, &main_file, settings.opt_level >= 2));
@@ -341,6 +366,10 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         cur_fn: None,
         cur_mod: 0,
         cur_fid: None,
+        stack_out: None,
+        cycles: None,
+        ir_inlined: Vec::new(),
+        hint_saved: Vec::new(),
         cur_spec: None,
         cur_ret: Ty::Unit,
         ret_what: String::new(),
@@ -348,9 +377,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         native_frame: false,
         cur_depth: None,
         lambdas: 0,
-        heaps: Default::default(),
         descs: Default::default(),
         lazies: Vec::new(),
+        sunk: Vec::new(),
         futures: Vec::new(),
         schemas: HashMap::new(),
         opt_level: settings.opt_level,
@@ -365,22 +394,97 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         body_exit: None,
         tail_calls: HashMap::new(),
         tail_fns: std::collections::HashSet::new(),
+        kernels: Vec::new(),
         ir_exit_top: 0,
+        reg_lists: std::collections::HashMap::new(),
+        ir_index: None,
+        ir_ranges: std::collections::HashMap::new(),
+        ir_ranges0: std::collections::HashMap::new(),
+        ir_loops: Default::default(),
+        ir_tuples: std::collections::HashMap::new(),
+        below: Vec::new(),
+        ge: Vec::new(),
+        kinded: Vec::new(),
+        pending_below: None,
+        pending_iota: None,
+        pending_stack: None,
+        hdr_pre: HashMap::new(),
+        hdr_use: None,
+        iv32: false,
+        rt_skip: false,
+        narrow_bytes: false,
+        bytes_known: false,
+        pending_split: None,
+        split: None,
+        split_ij: None,
+        elems,
+        elem_slots: HashMap::new(),
+        ir_elems: HashMap::new(),
+        const_slots: HashMap::new(),
+        ir_consts: HashMap::new(),
+        ir_rows: HashMap::new(),
+        elem_hint: None,
+        iota_param: None,
+        rt_caps: Vec::new(),
+        defs: std::collections::HashMap::new(),
+        reg_recs: std::collections::HashMap::new(),
         lazy_deep: None,
         cur_kind: Kind::Plain,
         borrow_binds: false,
+        match_tag: None,
         let_moves: false,
         tuple_moves: Vec::new(),
         after_args: Vec::new(),
         parts_fns: HashMap::new(),
         parts_queue: Vec::new(),
+        view_oks: HashMap::new(),
+        view_fns: HashMap::new(),
+        view_queue: Vec::new(),
+        view_let_ids: HashSet::new(),
+        view_lens: HashMap::new(),
+        view_pins: HashSet::new(),
+        chars_oks: HashMap::new(),
+        borrow_oks: HashMap::new(),
+        chars_fns: HashMap::new(),
+        chars_queue: Vec::new(),
+        chars_mode: None,
+        chars_slot: None,
+        chars_tab: None,
+        chars_alt: None,
+        dual_lets: HashSet::new(),
+        dual: None,
+        regs_fns: HashMap::new(),
+        regs_queue: Vec::new(),
+        regs_mode: None,
+        regs_in: None,
+        regs_alt: None,
+        into_alt: None,
+        into_buf: None,
+        into_fns: HashMap::new(),
+        into_queue: Vec::new(),
+        ret_blocks: HashMap::new(),
+        regs_param: None,
+        regs_vals: std::collections::HashSet::new(),
+        cur_key: None,
+        ir_chars: HashMap::new(),
+        ir_dual: HashSet::new(),
         parts_mode: false,
         tail_ctx: false,
         want_parts_site: None,
         parts_result: None,
+        loops: Vec::new(),
+        loop_lists: Vec::new(),
+        take_var: None,
+        take_fields: Vec::new(),
+        no_iota_join: false,
+        took_var: false,
+        map_cells: Vec::new(),
         move_at: Default::default(),
+        spec_slow: None,
+        reuse_obj: false,
         fj: Default::default(),
         fused_at: std::cell::Cell::new(None),
+        elem_fns: Default::default(),
     };
     // every standard-library type descriptor, for the runtime (see desc())
     cg.desc(usize::MAX, None);
@@ -449,11 +553,66 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         }
     }
     cg.mark_arg_arrays();
+    cg.inline_in_loops();
+    cg.heap_once_in_loops()?;
+    cg.tag_header_loads()?;
     cg.module.verify().map_err(|e| format!("internal compiler error: invalid LLVM IR:\n{}", e.to_string()))?;
     if settings.opt_level > 0 {
         cg.module
             .run_passes(&format!("default<O{}>", settings.opt_level.min(3)), &tm, PassBuilderOptions::create())
             .s()?;
+        if cg.hoist_rows()? {
+            cg.module.run_passes("function(instcombine,gvn,loop-mssa(licm),early-cse,simplifycfg,instcombine)", &tm, PassBuilderOptions::create()).s()?;
+        }
+        // a kernel's checks against the edges of what it reads (a grid's
+        // neighbours, `xs[i + 1]`; the rows it reads hoisted first, above):
+        // its loop split into a middle without them, which can be
+        // vectorised, and the ends with them
+        // (only in the kernels rewritten: the rest of the program, already
+        // optimised, is left as it is)
+        // (the loops inside the kernel's, such as a call's inlined, held
+        // from `irce` while it runs: split, a short one runs slower)
+        for k in cg.kernel_latches()? {
+            let Some(f) = cg.module.get_function(&k) else { continue };
+            cg.hold_inner_loops(f)?;
+            cg.run_on(f, "irce", &tm)?;
+            // (and the rest only where it split one: run again, the passes
+            // undo some of what they did the first time; where it split none,
+            // the blocks it added to every loop for its look taken out)
+            if cg.release_loops(f) {
+                // (its tests on what the loop does not change, IRCE's
+                // answers to them simplified first: one copy of the loop
+                // without them)
+                cg.run_on(f, "instcombine<no-verify-fixpoint>", &tm)?;
+                cg.merge_checks(f, 2)?;
+                cg.run_on(f, KERNEL_SPLIT, &tm)?;
+            } else {
+                cg.run_on(f, "simplifycfg,instcombine<no-verify-fixpoint>", &tm)?;
+                // (tests the loop does not change still in it: LLVM copies a
+                // loop for them only while it is small, and `filters`' 5×5
+                // window kept 25 index checks in its loop, its median one;
+                // one copy without them, as above)
+                if cg.merge_checks(f, 1)? {
+                    cg.run_on(f, KERNEL_SPLIT, &tm)?;
+                    // (its selects kept as selects on arm64: with the tests
+                    // gone, the select optimisation of generic and Neoverse
+                    // models made `ising`'s Metropolis test, random, a
+                    // branch, 2.7× slower; off for the whole program, it
+                    // cost `hull` 46%, whose branches it predicts)
+                    if triple.as_str().to_string_lossy().starts_with("aarch64") || triple.as_str().to_string_lossy().starts_with("arm64") {
+                        let old = f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, "target-features");
+                        let feats = match old.as_ref().map(|a| a.get_string_value().to_string_lossy().into_owned()) {
+                            Some(o) if !o.is_empty() => format!("{o},-enable-select-opt"),
+                            _ => "-enable-select-opt".to_string(),
+                        };
+                        f.add_attribute(inkwell::attributes::AttributeLoc::Function, cg.ctx.create_string_attribute("target-features", &feats));
+                    }
+                }
+            }
+        }
+        // reads and writes of lists in registers at running indices
+        // (tape.rs): their lists in a stack slot where they can be
+        cg.lower_tapes(true, "function(instcombine<no-verify-fixpoint>,simplifycfg)", &tm)?;
     } else {
         // (every other function is left as written: `optnone`, which these
         // passes skip, so the debugger finds its variables where they are)
@@ -518,6 +677,25 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
 }
 
 /// Record a decision, when `plan` is listening.
+/// Whether `p` is a text literal laid out by `lit_text` (immortal).
+fn lit_text_ptr(p: PointerValue) -> bool {
+    use inkwell::llvm_sys::core::{LLVMGetOperand, LLVMGetValueName2, LLVMIsAGetElementPtrInst, LLVMIsAGlobalVariable, LLVMIsGlobalConstant};
+    let mut v = inkwell::values::AsValueRef::as_value_ref(&p);
+    unsafe {
+        // (a letter: a place in the table of letters)
+        if !LLVMIsAGetElementPtrInst(v).is_null() {
+            v = LLVMGetOperand(v, 0);
+            if LLVMIsAGlobalVariable(v).is_null() { return false; }
+            let mut n = 0usize;
+            return std::slice::from_raw_parts(LLVMGetValueName2(v, &mut n) as *const u8, n) == b"mim.letters";
+        }
+        if LLVMIsAGlobalVariable(v).is_null() || LLVMIsGlobalConstant(v) == 0 { return false; }
+        let mut n = 0usize;
+        let name = std::slice::from_raw_parts(LLVMGetValueName2(v, &mut n) as *const u8, n);
+        name.starts_with(b"text") || name.starts_with(b"mim.unit.") || name == b"mim.letters"
+    }
+}
+
 fn note_at(fid: Option<mimic_check::FnId>, file: usize, span: mimic_syntax::Span, kind: &'static str, why: String) {
     DECISIONS.with(|d| {
         if let Some(v) = d.borrow_mut().as_mut() {
@@ -545,6 +723,24 @@ enum V<'ctx> {
     R(inkwell::values::StructValue<'ctx>, Ty),
 }
 
+/// How iota_map_join works out a body in its loop (see letter_body).
+#[derive(Clone)]
+enum LetterBody<'e> {
+    /// `char_of(code)`: the code
+    Code(&'e Expr),
+    /// a text: a literal, a read of a list, a call giving one
+    Text(&'e Expr),
+    /// the literal text of an interpolation
+    Lit(&'e str),
+    /// a whole number of an interpolation: its digits
+    Num(&'e Expr),
+    /// any other value of an interpolation, as `{x}` shows it
+    Fmt(&'e Expr),
+    /// `if cond { … } else { … }`: the pieces of the branch taken
+    If(&'e Expr, Vec<LetterBody<'e>>, Vec<LetterBody<'e>>),
+}
+
+#[derive(Clone)]
 struct Local<'ctx> {
     name: String,
     slot: PointerValue<'ctx>,
@@ -553,6 +749,8 @@ struct Local<'ctx> {
     mutable: bool,
     /// used once: that use takes the value (see owned.rs)
     moves: bool,
+    /// a number's smallest and largest value, when known (see range.rs)
+    range: Option<range::Range>,
 }
 
 /// An implicit future: `let name = f(…)` running on its own thread.
@@ -566,7 +764,7 @@ struct Pending<'ctx> {
 
 fn stmt_span(s: &Stmt) -> mimic_syntax::Span {
     match s {
-        Stmt::Let { span, .. } | Stmt::Assign { span, .. } | Stmt::LetTuple { span, .. } | Stmt::LetElse { span, .. } | Stmt::Return(_, span) => *span,
+        Stmt::Let { span, .. } | Stmt::Assign { span, .. } | Stmt::LetTuple { span, .. } | Stmt::LetElse { span, .. } | Stmt::Return(_, span) | Stmt::While { span, .. } | Stmt::Break(span) => *span,
         Stmt::Expr(e) => e.span,
     }
 }
@@ -580,6 +778,104 @@ fn expr_names(e: &Expr, out: &mut Vec<String>) {
             out.push(p[0].clone());
         }
     });
+}
+
+/// A list a loop changes element by element (see Cg::loop_lists).
+#[derive(Clone, Copy)]
+struct LoopList<'ctx> {
+    slot: PointerValue<'ctx>,
+    /// a plain list of the elements' kind, held once
+    fast: IntValue<'ctx>,
+    len: IntValue<'ctx>,
+    el: El,
+}
+
+/// The names a loop (its test and body) uses only as `name[i]`,
+/// `name[i] = v` and `≢ name`: never whole (passed, kept, reassigned,
+/// captured by a lambda, bound again), so nothing in the loop can make the
+/// list shared or change its length.
+fn element_only_names(cond: &Expr, body: &Block) -> Vec<String> {
+    use std::collections::HashMap;
+    let mut cands: Vec<String> = Vec::new();
+    let mut ok: HashMap<String, usize> = HashMap::new();
+    let mut all: HashMap<String, usize> = HashMap::new();
+    let mut bad: Vec<String> = Vec::new();
+    fn stmts(ss: &[Stmt], cands: &mut Vec<String>, bad: &mut Vec<String>, exprs: &mut Vec<*const Expr>) {
+        for s in ss {
+            match s {
+                Stmt::Assign { name, index: Some(i), value, .. } => {
+                    cands.push(name.clone());
+                    exprs.push(i);
+                    exprs.push(value);
+                }
+                Stmt::Assign { name, index: None, value, .. } => {
+                    bad.push(name.clone());
+                    exprs.push(value);
+                }
+                Stmt::Let { name, value, .. } | Stmt::LetElse { name, value, .. } => {
+                    bad.push(name.clone());
+                    exprs.push(value);
+                }
+                Stmt::LetTuple { names, value, .. } => {
+                    bad.extend(names.iter().cloned());
+                    exprs.push(value);
+                }
+                Stmt::While { cond, body, .. } => {
+                    exprs.push(cond);
+                    stmts(&body.stmts, cands, bad, exprs);
+                    if let Some(t) = &body.tail {
+                        exprs.push(&**t);
+                    }
+                }
+                Stmt::Expr(e) => exprs.push(e),
+                Stmt::Return(Some(e), _) => exprs.push(e),
+                Stmt::Return(None, _) | Stmt::Break(_) => {}
+            }
+        }
+    }
+    let mut exprs: Vec<*const Expr> = vec![cond];
+    stmts(&body.stmts, &mut cands, &mut bad, &mut exprs);
+    if let Some(t) = &body.tail {
+        exprs.push(&**t);
+    }
+    for p in exprs {
+        // SAFETY: every pointer is into `cond` or `body`, alive here
+        let e: &Expr = unsafe { &*p };
+        e.walk(&mut |x| match &x.kind {
+            ExprKind::Path(p) if p.len() == 1 => *all.entry(p[0].clone()).or_default() += 1,
+            ExprKind::Index { base, .. } => {
+                if let ExprKind::Path(p) = &base.kind
+                    && p.len() == 1
+                {
+                    *ok.entry(p[0].clone()).or_default() += 1;
+                }
+            }
+            ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 => {
+                if let ExprKind::Path(p) = &args[0].kind
+                    && p.len() == 1
+                {
+                    *ok.entry(p[0].clone()).or_default() += 1;
+                }
+            }
+            // (a block inside: its statements' bindings and changes too)
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::If { then: b, .. } => {
+                let mut ignore = Vec::new();
+                stmts(&b.stmts, &mut cands, &mut bad, &mut ignore);
+            }
+            ExprKind::Lambda { body: lb, .. } => lb.walk(&mut |y| {
+                if let ExprKind::Path(p) = &y.kind
+                    && p.len() == 1
+                {
+                    bad.push(p[0].clone());
+                }
+            }),
+            _ => {}
+        });
+    }
+    cands.sort();
+    cands.dedup();
+    cands.retain(|n| !bad.contains(n) && all.get(n).copied().unwrap_or(0) == ok.get(n).copied().unwrap_or(0));
+    cands
 }
 
 fn stmt_names(s: &Stmt) -> Vec<String> {
@@ -599,6 +895,17 @@ fn stmt_names(s: &Stmt) -> Vec<String> {
             }
         }
         Stmt::LetElse { value, .. } => expr_names(value, &mut out),
+        // (every name the loop reads or changes)
+        Stmt::While { cond, body, .. } => {
+            expr_names(cond, &mut out);
+            for t in &body.stmts {
+                out.extend(stmt_names(t));
+            }
+            if let Some(t) = &body.tail {
+                expr_names(t, &mut out);
+            }
+        }
+        Stmt::Break(_) => {}
     }
     out
 }
@@ -631,6 +938,17 @@ struct Cg<'ctx, 'p> {
     cur_mod: ModId,
     /// the function being compiled (its parameters count in purity questions)
     cur_fid: Option<usize>,
+    /// The stack block (and the elements it holds) the IR's next map writes
+    /// its list into when it fits (escape.rs; fuse.rs stack_vec).
+    stack_out: Option<(PointerValue<'ctx>, u64)>,
+    /// For each function, whether it may call itself again before it
+    /// returns (ir.rs `in_cycle`), worked out once.
+    cycles: Option<Vec<bool>>,
+    /// The bodies inlined in the IR function being compiled (its
+    /// `Function::inlined`): a map's elements in one compiled with its types.
+    ir_inlined: Vec<(usize, Rc<Spec>)>,
+    /// What lowering's `enter` replaced (the function, its module and types).
+    hint_saved: Vec<(Option<Rc<Spec>>, ModId, Option<usize>)>,
     cur_spec: Option<Rc<Spec>>,
     cur_ret: Ty,
     ret_what: String,
@@ -644,6 +962,8 @@ struct Cg<'ctx, 'p> {
     /// `let` bindings of array expressions that are fused into their uses
     /// instead of being materialised (pointers into the Program's AST).
     lazies: Vec<(String, *const Expr)>,
+    /// `let`s computed at their one use instead (see `sink_candidate`)
+    sunk: Vec<(String, *const Expr)>,
     /// LLVM optimisation level (tail recursion becomes loops at ≥ 2).
     opt_level: u8,
     memcheck: bool,
@@ -675,20 +995,108 @@ struct Cg<'ctx, 'p> {
     /// builds only these are optimised (into loops), the rest stay as written
     /// for the debugger
     tail_fns: std::collections::HashSet<String>,
+    /// the names of the kernels made (a function over a chunk `lo ‥ hi`
+    /// of a map; by name: LLVM deletes the ones it inlines or finds unused)
+    kernels: Vec<String>,
     /// The IR region of `main`'s body while it is compiled (its address):
     /// what an expression there is handed is not released after it either,
     /// as main's own values are not (the process exits next)
     ir_exit_top: usize,
+    /// IR values of lists of i64 a loop keeps held once with their length
+    /// and room in registers (see mimic_ir::list_in_registers): the list,
+    /// its length (the header's is behind until the loop ends or the
+    /// runtime is called) and its room in bytes
+    reg_lists: std::collections::HashMap<u32, (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)>,
+    /// The IR loop being compiled next: its step's index (Op::Loop's
+    /// `index`), given the value of its counter.
+    ir_index: Option<mimic_ir::Val>,
+    /// In the IR function being compiled: the range of each number whose
+    /// range is known (see range.rs), by value.
+    ir_ranges: std::collections::HashMap<u32, range::Range>,
+    /// the same without what calls give parameters (for bounds checks)
+    ir_ranges0: std::collections::HashMap<u32, range::Range>,
+    /// what is known of the IR loops being compiled (ir.rs)
+    ir_loops: ir::LoopFacts<'ctx>,
+    /// the ranges of a tuple's parts made in registers, by value
+    ir_tuples: std::collections::HashMap<u32, Vec<Option<range::Range>>>,
+    /// Facts on variables, by slot (see range.rs): (c, xs), `c` below
+    /// `≢ xs`; (a, b), `a >= b` in the branch being compiled.
+    below: Vec<(PointerValue<'ctx>, PointerValue<'ctx>)>,
+    ge: Vec<(PointerValue<'ctx>, PointerValue<'ctx>)>,
+    /// lists whose kind was checked before the kernel reading them
+    kinded: Vec<PointerValue<'ctx>>,
+    /// `⍳ (≢ xs) ¨ (c => …)`: `xs`, for the lambda compiled next, and
+    /// whether its kind was checked before the kernel
+    pending_below: Option<(String, bool)>,
+    /// `⍳ n ¨ (c => …)`: `n`, for the lambda compiled next (and
+    /// `a ‥ b ¨ (c => …)`: `a` and `b`)
+    pending_iota: Option<(Option<Expr>, Expr)>,
+    /// The next lambda made writes its list result (a map of numbers) in
+    /// a stack block of this many elements its caller hands it as one more
+    /// argument (`rows_all_any`: a row lent to a pure test).
+    pending_stack: Option<u64>,
+    /// a captured list's kind and length, read once where its lambda
+    /// starts (keyed by its slot): read there, before anything that may
+    /// leave the loop, the reads leave the loop the lambda runs in
+    hdr_pre: HashMap<PointerValue<'ctx>, (IntValue<'ctx>, IntValue<'ctx>)>,
+    /// those of the list the next `index_fast` reads
+    hdr_use: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
+    /// a kernel's copy counting its index in 32 bits is being made
+    /// (fuse.rs, `index32_pays`)
+    iv32: bool,
+    /// the next lambda's loop has a few steps: no runtime ranges in it
+    rt_skip: bool,
+    /// a kernel writing bytes is being made: a map's function in it runs
+    /// as its narrow version where it has one (narrow.rs)
+    narrow_bytes: bool,
+    /// in a kernel writing bytes, its function's result proven 0 … 255
+    /// (range.rs): stored without a check
+    bytes_known: bool,
+    /// `⍳ m ¨ (p => … p div w … p % w …)`, `w` a capture: `w`, for the
+    /// lambda compiled next, which then takes `p div w` and `p % w` as two
+    /// more arguments (its kernel runs rows and columns as two loops)
+    pending_split: Option<String>,
+    /// in such a lambda: the slots of `p` and `w`, and the two arguments
+    split: Option<(PointerValue<'ctx>, PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)>,
+    /// in such a kernel's row loop: the row and the column of the element
+    split_ij: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
+    /// the range of the numbers each list holds, for the whole program
+    /// (elems.rs)
+    elems: elems::Elems,
+    /// a list variable's slot → the range of its numbers
+    elem_slots: HashMap<PointerValue<'ctx>, range::Range>,
+    /// an IR list value → the range of its numbers
+    ir_elems: HashMap<u32, range::Range>,
+    /// a list variable's slot → its numbers, when it is a literal of
+    /// numbers written out (`let g = [1 4 6 4 1]`): range.rs reads an
+    /// element at a place known when compiling as that number
+    const_slots: HashMap<PointerValue<'ctx>, std::rc::Rc<[i64]>>,
+    /// an IR list value → its numbers, as `const_slots`
+    ir_consts: HashMap<u32, std::rc::Rc<[i64]>>,
+    /// rows of a list of lists changed in place (`mimic_ir::row_changes`),
+    /// by IR value: see ir::RowCh
+    ir_rows: HashMap<u32, ir::RowCh<'ctx>>,
+    /// the range of the element the next `index_fast` reads
+    elem_hint: Option<range::Range>,
+    /// in a kernel's lambda: its index and the `n` of its `⍳`, and its
+    /// captures (the same at every step), for runtime ranges (range.rs)
+    iota_param: Option<(PointerValue<'ctx>, Option<Expr>, Expr)>,
+    rt_caps: Vec<PointerValue<'ctx>>,
+    /// the expressions of `let`s of numbers (not `mut`), by slot
+    defs: std::collections::HashMap<PointerValue<'ctx>, Expr>,
+    /// IR values of records a loop keeps as loop variables, field by field
+    /// (see mimic_ir::record_in_registers)
+    reg_recs: std::collections::HashMap<u32, ir::RegRec<'ctx>>,
     /// In a native function of plain numbers: its key (the depth is checked
     /// before each call it makes; see `scalars_only`).
     lazy_deep: Option<Key>,
-    /// This thread's heap (`mim_heap()`), fetched once at the top of each
-    /// function that allocates or frees inline.
-    heaps: std::cell::RefCell<Vec<(FunctionValue<'ctx>, PointerValue<'ctx>)>>,
     /// The kind of the function being defined.
     cur_kind: Kind,
     /// Pattern variables borrow what they bind (see the `match` codegen).
     borrow_binds: bool,
+    /// The tag of the value a `match` looks at, read once before its arms
+    /// when the first arm tests it (each arm after it compares the same tag)
+    match_tag: Option<(FunctionValue<'ctx>, PointerValue<'ctx>, IntValue<'ctx>)>,
     /// The `let` about to be compiled may move (owned.rs).
     let_moves: bool,
     /// The names of the `let (a, b) = …` being compiled that move at their
@@ -706,15 +1114,106 @@ struct Cg<'ctx, 'p> {
     /// parts, and the parts that call gave
     parts_fns: HashMap<(Key, Kind), FunctionValue<'ctx>>,
     parts_queue: Vec<(Key, Kind)>,
+    /// Text views (view.rs): which specialisations have a version over
+    /// views, those versions, and the ones still to compile
+    view_oks: HashMap<Key, bool>,
+    view_fns: HashMap<Key, FunctionValue<'ctx>>,
+    view_queue: Vec<Key>,
+    /// `let`s that bind a view (view.rs), the length slot of each such
+    /// local (by its pointer slot), and the locals views point into (kept
+    /// to the end of their scope, never moved or released early)
+    view_let_ids: HashSet<usize>,
+    view_lens: HashMap<PointerValue<'ctx>, PointerValue<'ctx>>,
+    view_pins: HashSet<String>,
+    /// Chars views (chars.rs): which parameters qualify, the versions over
+    /// one, those still to compile, the one being compiled (its
+    /// specialisation and parameter, the parameter's slot, the table of
+    /// one-letter strings) and how the call being compiled goes to one
+    chars_oks: HashMap<(Key, usize), bool>,
+    /// Whether a specialisation's parameter is only borrowed (borrow.rs).
+    borrow_oks: HashMap<(Key, usize), bool>,
+    chars_fns: HashMap<(Key, Kind, usize, bool), FunctionValue<'ctx>>,
+    chars_queue: Vec<(Key, Kind, usize, bool)>,
+    chars_mode: Option<(Key, usize)>,
+    chars_slot: Option<PointerValue<'ctx>>,
+    chars_tab: Option<PointerValue<'ctx>>,
+    chars_alt: Option<chars::CharsAlt<'ctx>>,
+    /// `let cs = chars(s)` of the function being compiled kept as the text
+    /// where it is ASCII (chars.rs dual_lets: their values' ids), and the
+    /// one being compiled with what it holds there
+    dual_lets: HashSet<usize>,
+    dual: Option<(String, chars::Dual)>,
+    /// A function's version handed a list in registers (regs.rs), by
+    /// specialisation and kind; those still to compile (with the parameter)
+    regs_fns: HashMap<(Key, Kind), FunctionValue<'ctx>>,
+    regs_queue: Vec<(Key, Kind, usize)>,
+    /// compiling such a version: the parameter; and its length and room
+    regs_mode: Option<usize>,
+    regs_in: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
+    /// the next call_user calls that version, with this length and room
+    regs_alt: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
+    /// The block the call being compiled hands its callee's `.into`
+    /// version (into.rs).
+    into_alt: Option<PointerValue<'ctx>>,
+    /// In an `.into` version: the caller's block, its last parameter.
+    into_buf: Option<PointerValue<'ctx>>,
+    into_fns: HashMap<Key, FunctionValue<'ctx>>,
+    into_queue: Vec<Key>,
+    /// The callers' block a specialisation's result may be made in.
+    ret_blocks: HashMap<Key, Option<u64>>,
+    /// the IR function being compiled keeps this parameter's list in
+    /// registers; the IR values that are that list
+    regs_param: Option<usize>,
+    regs_vals: std::collections::HashSet<u32>,
+    /// the specialisation being compiled
+    cur_key: Option<Key>,
+    /// IR values that are `chars(s)` made a view where ASCII: the argument
+    /// of the call they go to, and whether they are
+    ir_chars: HashMap<u32, (usize, IntValue<'ctx>)>,
+    /// IR values `chars(s)` gave, kept as the text where it is ASCII
+    /// (chars.rs ir_dual_vals)
+    ir_dual: HashSet<u32>,
     parts_mode: bool,
     tail_ctx: bool,
     want_parts_site: Option<usize>,
     parts_result: Option<inkwell::values::StructValue<'ctx>>,
+    /// The loops (`while`, `for`) being compiled, innermost last: where
+    /// each ends, and how many scopes were open around it (a `break`
+    /// releases the locals of the scopes inside it)
+    loops: Vec<(inkwell::basic_block::BasicBlock<'ctx>, usize)>,
+    /// `let mut` lists of numbers the loops being compiled only read and
+    /// write element by element (element_only_names): held once from the
+    /// loop's start, their kind and length checked there, so an element
+    /// write is a bounds check and a store
+    loop_lists: Vec<(String, LoopList<'ctx>)>,
+    /// `s = { s with … }` on a record held on the heap: the variable whose
+    /// reference the `with` takes over (from its slot, not retained: inside
+    /// a loop nothing moves, and a retained record looks shared and is
+    /// copied, its lists with it); `took_var` once it has
+    take_var: Option<String>,
+    /// tuple field reads (`s.1`, by expression id) that take the field out
+    /// of a loop step's owned state (tuple_takes)
+    take_fields: Vec<usize>,
+    /// compiling the parallel way of a join that has a fused one too
+    no_iota_join: bool,
+    took_var: bool,
+    /// `m[k] = … m[k] …` compiled on the place of k's value (`map_cells`),
+    /// and `if has(m, k) { … m[k] … }` reading it there: the expressions
+    /// reading it (ids), the place and the value's kind, innermost last
+    map_cells: Vec<(Vec<usize>, Cell<'ctx>, u64)>,
     /// The variable uses (expression ids) where a value moves (owned.rs).
     move_at: std::collections::HashSet<usize>,
+    /// compiling both arms of an `if` ahead of its choice (spec_if): where
+    /// an element read out of bounds goes instead of stopping the program
+    spec_slow: Option<BasicBlock<'ctx>>,
+    /// a map's kernel writing records over those of the list it reads (held
+    /// once: see fused_each_obj)
+    reuse_obj: bool,
     /// Fork-join state of the function being defined (see forkjoin.rs).
     fj: forkjoin::State<'ctx>,
     /// the fused expression being compiled (for the GPU decision's note)
+    /// The element functions inlined into fused loops (see inline_in_loops)
+    elem_fns: std::cell::RefCell<Vec<String>>,
     fused_at: std::cell::Cell<Option<mimic_syntax::Span>>,
 }
 
@@ -804,7 +1303,12 @@ fn loops_only(p: &Program, fid: usize, d: &FnDecl) -> bool {
                         }
                         self.none(value);
                     }
-                    Stmt::Return(None, _) => {}
+                    Stmt::Return(None, _) | Stmt::Break(_) => {}
+                    // (a loop's body is never in tail position)
+                    Stmt::While { cond, body, .. } => {
+                        self.none(cond);
+                        self.block(body, false);
+                    }
                 }
             }
             if let Some(t) = &b.tail {
@@ -864,6 +1368,27 @@ fn loops_only(p: &Program, fid: usize, d: &FnDecl) -> bool {
     w.ok
 }
 
+/// What a kernel whose loop exit was rewritten goes through: its checks
+/// against the edges split off its middle (`irce`), and the middle then
+/// simplified and vectorised as `default<O3>` would.
+const KERNEL_SPLIT: &str = concat!(
+    "sroa<modify-cfg>,early-cse<memssa>,jump-threading,correlated-propagation,",
+    "simplifycfg<keep-loops>,instcombine<no-verify-fixpoint>,aggressive-instcombine,reassociate,",
+    "constraint-elimination,",
+    "loop-mssa(loop-instsimplify,loop-simplifycfg,licm<no-allowspeculation>,loop-rotate,licm<allowspeculation>,simple-loop-unswitch<nontrivial;trivial>),",
+    "simplifycfg<keep-loops>,instcombine<no-verify-fixpoint>,",
+    "loop(loop-idiom,indvars,loop-deletion,loop-unroll-full),sroa<modify-cfg>,",
+    "vector-combine,mldst-motion,gvn,sccp,bdce,instcombine<no-verify-fixpoint>,jump-threading,",
+    "correlated-propagation,adce,memcpyopt,dse,loop-mssa(licm<allowspeculation>),",
+    "simplifycfg<keep-loops;hoist-common-insts;sink-common-insts>,instcombine<no-verify-fixpoint>,",
+    "float2int,loop(loop-rotate,loop-deletion),loop-distribute,inject-tli-mappings,",
+    "loop-vectorize,infer-alignment,loop-load-elim,instcombine<no-verify-fixpoint>,",
+    "simplifycfg<hoist-common-insts;sink-common-insts;switch-to-lookup>,",
+    "slp-vectorizer,vector-combine,instcombine<no-verify-fixpoint>,loop-unroll<O3>,sroa<preserve-cfg>,",
+    "infer-alignment,instcombine<no-verify-fixpoint>,loop-mssa(licm<allowspeculation>),",
+    "alignment-from-assumptions,loop-sink,instsimplify,div-rem-pairs,simplifycfg",
+);
+
 /// Native recursion is bounded: deeper calls go to the heap-allocated net.
 const NATIVE_LIMIT: u64 = 2048;
 /// On WebAssembly (one ~1 MB engine stack); must match runtime/mimic_net.c.
@@ -882,9 +1407,93 @@ fn type_code(t: Ty) -> i32 {
 }
 
 /// A list type whose values are kept in registers: (element, length).
+/// `g[i0] = put(g[i0], i1, put(g[i0][i1], i2, … v))`, as the parser writes
+/// `g[i0][i1]…[in] = v`: the indices (two or more) and the value, or None.
+fn set_chain<'a>(name: &str, first: &'a Expr, value: &'a Expr) -> Option<(Vec<&'a Expr>, &'a Expr)> {
+    fn same(a: &Expr, b: &Expr) -> bool {
+        match (&a.kind, &b.kind) {
+            (ExprKind::Path(x), ExprKind::Path(y)) => x == y,
+            (ExprKind::Int(x), ExprKind::Int(y)) => x == y,
+            _ => false,
+        }
+    }
+    // `e` is `name[idxs[0]]…[idxs[last]]`
+    fn place(e: &Expr, name: &str, idxs: &[&Expr]) -> bool {
+        match (&e.kind, idxs.split_last()) {
+            (ExprKind::Path(p), None) => p.len() == 1 && p[0] == name,
+            (ExprKind::Index { base, index }, Some((last, rest))) => same(index, last) && place(base, name, rest),
+            _ => false,
+        }
+    }
+    let mut idxs = vec![first];
+    let mut cur = value;
+    while let ExprKind::Call { callee, args } = &cur.kind {
+        if !matches!(&callee.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == "put") || args.len() != 3 || !place(&args[0], name, &idxs) {
+            break;
+        }
+        if !matches!(args[1].kind, ExprKind::Path(_) | ExprKind::Int(_)) {
+            break;
+        }
+        idxs.push(&args[1]);
+        cur = &args[2];
+    }
+    (idxs.len() >= 2 && idxs.iter().all(|e| matches!(e.kind, ExprKind::Path(_) | ExprKind::Int(_)))).then_some((idxs, cur))
+}
+
+/// The fields of a loop step's tuple state `name` that the step can take out
+/// instead of sharing (by expression id): `s.k` read once in the whole step,
+/// as the list `put`, `push` or `concat` changes, where `s` is used only
+/// through its fields (never whole, never in a lambda). The state is the
+/// step's own, so with nothing else holding it the list is changed in place.
+fn tuple_takes(name: &str, body: &Expr) -> Vec<usize> {
+    let is_s = |e: &Expr| matches!(&e.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name);
+    let (mut paths, mut fields) = (0usize, Vec::new());
+    let mut in_lambda = false;
+    body.walk(&mut |e| match &e.kind {
+        ExprKind::Path(_) if is_s(e) => paths += 1,
+        ExprKind::Field { base, name: f } if is_s(base) => fields.push((f.clone(), id(e))),
+        ExprKind::Lambda { body: lb, .. } => lb.walk(&mut |y| {
+            if is_s(y) {
+                in_lambda = true;
+            }
+        }),
+        _ => {}
+    });
+    if in_lambda || paths != fields.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    body.walk(&mut |e| {
+        if let ExprKind::Call { callee, args } = &e.kind
+            && matches!(&callee.kind, ExprKind::Path(p) if p.len() == 1 && matches!(p[0].as_str(), "put" | "push" | "concat"))
+            && let Some(ExprKind::Field { base, name: f }) = args.first().map(|a| &a.kind)
+            && is_s(base)
+            && fields.iter().filter(|(g, _)| g == f).count() == 1
+        {
+            out.push(id(&args[0]));
+        }
+    });
+    out
+}
+
+/// A list in registers this long or longer, read at an index known only
+/// when running, is read through a stack slot (a store of the list, one
+/// load) rather than a select per element: vm's 16-slot stack 0.18 s to
+/// 0.15 s, brainf's 0.24 s to 0.14 s on Apple's cores. On x86 (Windows'
+/// speed gate) vm was 8% slower than with the selects, so there only on
+/// ARM64. (A write the same way, the list stored and loaded back whole,
+/// was slower than its selects: brainf 0.31 s)
+/// In an optimised build for a CPU such reads and writes are made through
+/// tape.rs instead (the list kept in one stack slot where it can be).
+const DYN_IN_MEMORY: u32 = 8;
+
+/// The elements a stack block holds for a list lent to a call that cannot
+/// keep it (`lend_on_stack`): a longer one is made on the heap.
+const LEND_SHORT: u64 = 64;
+
 fn fixed(t: Ty) -> Option<(El, u32)> {
     match t {
-        Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), n) if n > 0 => Some((el, n as u32)),
+        Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), n) if n > 0 && n as usize <= types::MAX_FIXED => Some((el, n)),
         _ => None,
     }
 }
@@ -896,6 +1505,7 @@ fn ty_suffix(tys: &[Ty]) -> String {
             Ty::F64 => "f".to_string(),
             Ty::Bool => "b".to_string(),
             Ty::Dyn => "d".to_string(),
+            Ty::Map(id) => format!("m{id}"),
             // a list of known length: its own specialisation
             Ty::Arr(e, n) if *n > 0 => format!("{}x{n}", Ty::Arr(*e, 0)).replace(['[', ']'], "_"),
             other => format!("{other}").replace(['[', ']', '(', ')', '?'], "_"),
@@ -977,6 +1587,61 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// The LLVM type of one element of a list kept in registers.
+    /// `+/ ×/ ⌈/ ⌊/` of a list in registers (at least one element), as the
+    /// runtime's `mim_reduce_*` gives it: left to right from the first
+    /// element, integers wrapping, `⌈`/`⌊` keeping the earlier on a tie;
+    /// truth values as 0 and 1. `None` for a result of another type.
+    fn fold_regs(&self, prim: Prim, a: inkwell::values::ArrayValue<'ctx>, el: El, ty: Ty) -> R<Option<V<'ctx>>> {
+        let n = a.get_type().len();
+        let i64t = self.ctx.i64_type();
+        match (el, ty) {
+            (El::I64 | El::Bool, Ty::I64) => {
+                let get = |k: u32| -> R<IntValue<'ctx>> {
+                    let x = self.b.build_extract_value(a, k, "").s()?.into_int_value();
+                    Ok(if el == El::Bool { self.b.build_int_z_extend(x, i64t, "").s()? } else { x })
+                };
+                let mut acc = get(0)?;
+                for k in 1..n {
+                    let x = get(k)?;
+                    acc = match prim {
+                        Prim::Sum => self.b.build_int_add(acc, x, "").s()?,
+                        Prim::Product => self.b.build_int_mul(acc, x, "").s()?,
+                        Prim::Maximum => {
+                            let gt = self.b.build_int_compare(IntPredicate::SGT, x, acc, "").s()?;
+                            self.b.build_select(gt, x, acc, "").s()?.into_int_value()
+                        }
+                        _ => {
+                            let lt = self.b.build_int_compare(IntPredicate::SLT, x, acc, "").s()?;
+                            self.b.build_select(lt, x, acc, "").s()?.into_int_value()
+                        }
+                    };
+                }
+                Ok(Some(V::I(acc)))
+            }
+            (El::F64, Ty::F64) => {
+                let get = |k: u32| -> R<FloatValue<'ctx>> { Ok(self.b.build_extract_value(a, k, "").s()?.into_float_value()) };
+                let mut acc = get(0)?;
+                for k in 1..n {
+                    let x = get(k)?;
+                    acc = match prim {
+                        Prim::Sum => self.b.build_float_add(acc, x, "").s()?,
+                        Prim::Product => self.b.build_float_mul(acc, x, "").s()?,
+                        Prim::Maximum => {
+                            let gt = self.b.build_float_compare(FloatPredicate::OGT, x, acc, "").s()?;
+                            self.b.build_select(gt, x, acc, "").s()?.into_float_value()
+                        }
+                        _ => {
+                            let lt = self.b.build_float_compare(FloatPredicate::OLT, x, acc, "").s()?;
+                            self.b.build_select(lt, x, acc, "").s()?.into_float_value()
+                        }
+                    };
+                }
+                Ok(Some(V::F(acc)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn el_ty(&self, el: El) -> BasicTypeEnum<'ctx> {
         match el {
             El::F64 => self.ctx.f64_type().into(),
@@ -1070,7 +1735,8 @@ impl<'ctx> Cg<'ctx, '_> {
 
     fn own(&self, v: V<'ctx>) -> R<V<'ctx>> {
         if let V::P(p, false) = v {
-            self.call_rt("mim_retain", &[p.into()])?;
+            // (a text literal is immortal: nothing to count)
+            if !lit_text_ptr(p) { self.call_rt("mim_retain", &[p.into()])?; }
             return Ok(V::P(p, true));
         }
         Ok(v)
@@ -1139,14 +1805,10 @@ impl<'ctx> Cg<'ctx, '_> {
     /// Release a value: short numeric vectors held once go straight back to
     /// this thread's free list, inline; everything else through mim_release.
     fn release(&self, p: PointerValue<'ctx>) -> R<()> {
-        // a function that allocates has its heap at hand already
-        let known = self.cur_fn.and_then(|f| self.heaps.borrow().iter().find(|(g, _)| *g == f).map(|(_, h)| *h));
+        // (this thread's heap fetched inside, only when it frees)
         match self.heap_ok() {
             true => {
-                match known {
-                    Some(h) => self.b.build_call(self.release_fn(true), &[h.into(), p.into()], "").s()?,
-                    None => self.b.build_call(self.release_fn(false), &[p.into()], "").s()?,
-                };
+                self.b.build_call(self.release_fn(false), &[p.into()], "").s()?;
             }
             false if !self.tail_calls.is_empty() => self.release_out(p)?,
             false => {
@@ -1173,6 +1835,26 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(())
     }
 
+    /// release_out for a value of type `ty`: a list of lists of numbers,
+    /// where there is a heap, through `_mimic_release_rows` (rows and list
+    /// given back without the runtime: sudokucheck's grid, released before
+    /// each self-call); anything else as release_out.
+    fn release_typed(&self, p: PointerValue<'ctx>, ty: Ty) -> R<()> {
+        if !(self.heap_ok() && self.rows_in(ty)) {
+            return self.release_out(p);
+        }
+        let f = self.b.get_insert_block().and_then(|b| b.get_parent()).ok_or("internal compiler error: release outside a function")?;
+        let go = self.ctx.append_basic_block(f, "rel");
+        let done = self.ctx.append_basic_block(f, "rel_done");
+        let null = self.b.build_is_null(p, "").s()?;
+        self.b.build_conditional_branch(null, done, go).s()?;
+        self.b.position_at_end(go);
+        self.b.build_call(self.release_rows_fn(false), &[p.into()], "").s()?;
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        Ok(())
+    }
+
     /// A fresh vector of `n` elements of `dtype` (uninitialised elements).
     fn alloc_vec(&self, dtype: i32, n: IntValue<'ctx>) -> R<V<'ctx>> {
         match self.heap()? {
@@ -1185,8 +1867,6 @@ impl<'ctx> Cg<'ctx, '_> {
         }
     }
 
-    /// This thread's heap for the current function: one `mim_heap()` call at
-    /// the top of the function (optimised builds only).
     /// Whether this build allocates and frees inline: optimised builds, on
     /// targets with the atomic loads the inline paths use (not eBPF).
     fn heap_ok(&self) -> bool {
@@ -1200,45 +1880,441 @@ impl<'ctx> Cg<'ctx, '_> {
         self.cur_fn.is_some() && !self.module.get_triple().as_str().to_string_lossy().starts_with("bpf")
     }
 
+    /// This thread's heap, fetched where it is needed (not at the top of the
+    /// function): `mim_heap` reads no memory the program sees and may run
+    /// anywhere, so LLVM merges the fetches one dominates and lifts them out
+    /// of loops, while a path that neither makes nor frees a value (a
+    /// recursive call's way down, its base case) fetches nothing. (A
+    /// function with a loop gets one fetch at its top again:
+    /// `heap_once_in_loops`.)
     fn heap(&self) -> R<Option<PointerValue<'ctx>>> {
-        let Some(f) = self.cur_fn else { return Ok(None) };
-        if !self.heap_ok() {
+        if self.cur_fn.is_none() || !self.heap_ok() {
             return Ok(None);
         }
-        if let Some((_, h)) = self.heaps.borrow().iter().find(|(g, _)| *g == f) {
-            return Ok(Some(*h));
-        }
-        let entry = f.get_first_basic_block().ok_or("function without a body")?;
-        let b = self.ctx.create_builder();
-        match entry.get_first_instruction() {
-            Some(i) => b.position_before(&i),
-            None => b.position_at_end(entry),
-        }
-        let h = b.build_call(self.rt("mim_heap"), &[], "heap").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
-        self.heaps.borrow_mut().push((f, h));
+        let h = self.b.build_call(self.rt("mim_heap"), &[], "heap").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
         Ok(Some(h))
     }
 
     /// LLVM types shared with the runtime: `mim_val` and `heap_state`.
     /// Marks a load or store with the kind of memory it touches (TBAA): a
     /// value's header ("header": count, kind, length) or a list's numbers
-    /// ("elem"), or a record's fields ("slot"), which never overlap. So a loop writing numbers keeps the
+    /// ("elem"), a list's handles ("handle": its rows, records, strings) or
+    /// a record's fields ("slot"), which never overlap. So a loop writing numbers keeps the
     /// headers it reads in registers, while a call (a release, a free) still
     /// stops any load from moving past it, which `invariant.load` did not.
     /// Accesses not marked may touch either.
     pub(crate) fn tbaa<T: inkwell::values::AsValueRef + Copy>(&self, v: T, kind: &str) -> R<()> {
         let i = unsafe { inkwell::values::InstructionValue::new(v.as_value_ref()) };
+        i.set_metadata(self.tbaa_tag(kind), self.ctx.get_kind_id("tbaa")).map_err(|e| e.to_string())
+    }
+
+    /// The TBAA tag of a kind of memory (nodes are uniqued: the same one
+    /// each time, so tags compare equal)
+    fn tbaa_tag(&self, kind: &str) -> inkwell::values::MetadataValue<'ctx> {
         let root = self.ctx.metadata_node(&[self.ctx.metadata_string("mimic memory").into()]);
         let zero = self.ctx.i64_type().const_zero();
         let ty = self.ctx.metadata_node(&[self.ctx.metadata_string(kind).into(), root.into(), zero.into()]);
-        let tag = self.ctx.metadata_node(&[ty.into(), ty.into(), zero.into()]);
-        i.set_metadata(tag, self.ctx.get_kind_id("tbaa")).map_err(|e| e.to_string())
+        self.ctx.metadata_node(&[ty.into(), ty.into(), zero.into()])
+    }
+
+    /// The functions an element function of a fused loop calls go inside
+    /// the loop too, when small and not recursive (`life`'s `neighbours`
+    /// and the eight `cell`s it reads): their checks that hold for the
+    /// whole loop (each row's kind, the grid's length) then leave it, as
+    /// in C's loop, where LLVM's own measure of their size kept them out.
+    fn inline_in_loops(&self) {
+        use inkwell::values::{FunctionValue, InstructionOpcode};
+        const LIMIT: usize = 1500;
+        fn calls<'c>(f: FunctionValue<'c>) -> Vec<(inkwell::values::CallSiteValue<'c>, FunctionValue<'c>)> {
+            let mut out = Vec::new();
+            for bb in f.get_basic_blocks() {
+                let mut at = bb.get_first_instruction();
+                while let Some(i) = at {
+                    at = i.get_next_instruction();
+                    if i.get_opcode() == InstructionOpcode::Call
+                        && let Ok(c) = inkwell::values::CallSiteValue::try_from(i)
+                        && let Some(g) = c.get_called_fn_value()
+                        && g.count_basic_blocks() > 0
+                    {
+                        out.push((c, g));
+                    }
+                }
+            }
+            out
+        }
+        fn size(f: FunctionValue) -> usize {
+            f.get_basic_blocks().iter().map(|b| b.get_instructions().count()).sum()
+        }
+        // the whole size of g with what it calls; None: recursion or too big
+        fn total<'c>(g: FunctionValue<'c>, path: &mut Vec<FunctionValue<'c>>) -> Option<usize> {
+            if path.contains(&g) {
+                return None;
+            }
+            path.push(g);
+            let mut n = size(g);
+            for (_, h) in calls(g) {
+                n += total(h, path)?;
+                if n > LIMIT {
+                    path.pop();
+                    return None;
+                }
+            }
+            path.pop();
+            (n <= LIMIT).then_some(n)
+        }
+        fn mark<'c>(ctx: &'c inkwell::context::Context, f: FunctionValue<'c>) {
+            let always = ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0);
+            for (c, g) in calls(f) {
+                if total(g, &mut vec![f]).is_some() {
+                    c.add_attribute(inkwell::attributes::AttributeLoc::Function, always);
+                    mark(ctx, g);
+                }
+            }
+        }
+        for name in self.elem_fns.borrow().iter() {
+            if let Some(f) = self.module.get_function(name) {
+                mark(self.ctx, f);
+            }
+        }
+    }
+
+    /// A function with a loop fetches this thread's heap once, first thing,
+    /// and hands it to its releases (`_mimic_release_h`), as all functions
+    /// did before the fetch moved to each use (`heap`): the fetches LLVM
+    /// lifts out of a loop changed the layout of hot loops it did not
+    /// speed up (an interpreter's dispatch loop crossing a 64-byte line,
+    /// +9% on x86; a reduction's tail loop crossing one, +10% on Apple
+    /// cores). So does one that calls itself last (a loop after LLVM's
+    /// tail calls: `sudoku`'s search). A function without a loop (a
+    /// recursion's way down, its base case) keeps them where values are
+    /// made or freed.
+    fn heap_once_in_loops(&self) -> R<()> {
+        use inkwell::values::{BasicMetadataValueEnum, CallSiteValue, InstructionOpcode};
+        if self.module.get_function("mim_heap").is_none() {
+            return Ok(());
+        }
+        let names = |c: &CallSiteValue| c.get_called_fn_value().map(|g| g.get_name().to_string_lossy().to_string());
+        for f in self.module.get_functions().filter(|f| f.count_basic_blocks() > 0) {
+            let mut heaps = Vec::new();
+            let mut releases = Vec::new();
+            for bb in f.get_basic_blocks() {
+                for i in bb.get_instructions() {
+                    if i.get_opcode() != InstructionOpcode::Call {
+                        continue;
+                    }
+                    let Ok(c) = CallSiteValue::try_from(i) else { continue };
+                    match names(&c).as_deref() {
+                        Some("mim_heap") => heaps.push(i),
+                        Some("_mimic_release") => releases.push((i, false)),
+                        Some("_mimic_release_rows") => releases.push((i, true)),
+                        _ => {}
+                    }
+                }
+            }
+            // (a function calling itself last is a loop once LLVM is done)
+            if heaps.is_empty() || !(has_cycle(f) || self.tail_fns.contains(f.get_name().to_string_lossy().as_ref())) {
+                continue;
+            }
+            let entry = f.get_first_basic_block().ok_or("function without a body")?;
+            let b = self.ctx.create_builder();
+            match entry.get_first_instruction() {
+                Some(i) => b.position_before(&i),
+                None => b.position_at_end(entry),
+            }
+            let h = b.build_call(self.rt("mim_heap"), &[], "heap").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+            let hi = h.as_instruction().ok_or("internal compiler error: the heap is no instruction")?;
+            for i in heaps {
+                i.replace_all_uses_with(&hi);
+                i.erase_from_basic_block();
+            }
+            for (i, rows) in releases {
+                let v = i.get_operand(0).and_then(|o| o.value()).ok_or("internal compiler error: a release without its value")?;
+                let g = if rows { self.release_rows_fn(true) } else { self.release_fn(true) };
+                b.position_before(&i);
+                let args: [BasicMetadataValueEnum; 2] = [h.into(), v.into()];
+                b.build_call(g, &args, "").s()?;
+                i.erase_from_basic_block();
+            }
+        }
+        Ok(())
+    }
+
+    /// Every load of a value's kind or length (a header's fields 1 and 3)
+    /// not yet marked is marked "header" (see `tbaa`): the paths reading
+    /// lengths are many (`≢`, indexing, the IR's lists …), and one unmarked
+    /// read was enough to keep a loop writing numbers from leaving it out
+    /// (`life`'s `≢ grid` in each of a cell's eight neighbours). Safe: a
+    /// store into a header is marked "header" or not marked at all, and an
+    /// unmarked store may touch anything.
+    fn tag_header_loads(&self) -> R<()> {
+        use inkwell::values::{AsValueRef, BasicValue, InstructionOpcode};
+        let vt = self.val_ty();
+        let kind = self.ctx.get_kind_id("tbaa");
+        let mut found = Vec::new();
+        for f in self.module.get_functions() {
+            for bb in f.get_basic_blocks() {
+                let mut at = bb.get_first_instruction();
+                while let Some(i) = at {
+                    at = i.get_next_instruction();
+                    if i.get_opcode() != InstructionOpcode::Load || i.get_metadata(kind).is_some() || !i.get_type().is_int_type() {
+                        continue;
+                    }
+                    let Some(gep) = i.get_operand(0).and_then(|o| o.value()).and_then(|o| o.as_instruction_value()) else { continue };
+                    if gep.get_opcode() != InstructionOpcode::GetElementPtr || gep.get_num_operands() != 3 {
+                        continue;
+                    }
+                    // SAFETY: a GEP instruction of this module
+                    let src = unsafe { inkwell::llvm_sys::core::LLVMGetGEPSourceElementType(gep.as_value_ref()) };
+                    if src != inkwell::types::AsTypeRef::as_type_ref(&vt) {
+                        continue;
+                    }
+                    let idx = |k: u32| gep.get_operand(k).and_then(|o| o.value()).filter(|v| v.is_int_value()).and_then(|v| v.into_int_value().get_zero_extended_constant());
+                    if idx(1) == Some(0) && matches!(idx(2), Some(1 | 3)) {
+                        found.push(i);
+                    }
+                }
+            }
+        }
+        for i in found {
+            self.tbaa(i, "header")?;
+        }
+        Ok(())
+    }
+
+    /// After optimising: each kernel's loop exit, which LLVM turns into
+    /// `i + 1 == hi`, written back as `i + 1 < hi` continuing the loop (the
+    /// same where `i` counts up by one from `lo < hi`, as a kernel's does),
+    /// the form LLVM's range check elimination (`irce`) takes a loop in.
+    /// The names of the kernels rewritten.
+    fn kernel_latches(&self) -> R<Vec<String>> {
+        use inkwell::values::{BasicValue, InstructionOpcode};
+        let mut any = Vec::new();
+        for (k, f) in self.kernels.iter().filter_map(|k| Some((k, self.module.get_function(k)?))) {
+            let (Some(lo), Some(hi)) = (f.get_nth_param(1), f.get_nth_param(2)) else { continue };
+            for bb in f.get_basic_blocks() {
+                let Some(br) = bb.get_terminator() else { continue };
+                if br.get_opcode() != InstructionOpcode::CondBr || br.get_num_operands() != 3 {
+                    continue;
+                }
+                let Some(cmp) = br.get_operand(0).and_then(|o| o.value()).and_then(|v| v.as_instruction_value()) else { continue };
+                if cmp.get_opcode() != InstructionOpcode::ICmp || cmp.get_icmp_predicate() != Some(IntPredicate::EQ) {
+                    continue;
+                }
+                let (Some(x), Some(y)) = (cmp.get_operand(0).and_then(|o| o.value()), cmp.get_operand(1).and_then(|o| o.value())) else { continue };
+                if y != hi {
+                    continue;
+                }
+                // x = phi + 1, the phi in the block the loop goes back to
+                let Some(inc) = x.as_instruction_value() else { continue };
+                if inc.get_opcode() != InstructionOpcode::Add {
+                    continue;
+                }
+                let one = inc.get_operand(1).and_then(|o| o.value()).filter(|v| v.is_int_value()).and_then(|v| v.into_int_value().get_zero_extended_constant());
+                let Some(phi) = inc.get_operand(0).and_then(|o| o.value()).and_then(|v| v.as_instruction_value()) else { continue };
+                if one != Some(1) || phi.get_opcode() != InstructionOpcode::Phi {
+                    continue;
+                }
+                // `br (x == hi), exit, header`: successor 0 is where it goes
+                // when the test holds (LLVMGetSuccessor; the operands' order
+                // changed with LLVM 23)
+                let succ = |k: u32| -> Option<inkwell::basic_block::BasicBlock<'ctx>> {
+                    use inkwell::values::AsValueRef;
+                    // SAFETY: a conditional branch of this module has two successors
+                    let b = unsafe { inkwell::llvm_sys::core::LLVMGetSuccessor(br.as_value_ref(), k) };
+                    unsafe { inkwell::basic_block::BasicBlock::new(b) }
+                };
+                let (Some(exit), Some(header)) = (succ(0), succ(1)) else { continue };
+                // (and starting at `lo`: below `hi`, past the kernel's test)
+                let starts = inkwell::values::PhiValue::try_from(phi).map(|p| (0..p.count_incoming()).any(|k| p.get_incoming(k).is_some_and(|(v, _)| v == lo))).unwrap_or(false);
+                if !starts || phi.get_parent() != Some(header) || cmp.get_first_use().and_then(|u| u.get_next_use()).is_some() {
+                    continue;
+                }
+                // (a builder of its own: one left placed at the branch erased
+                // here would point at freed memory)
+                let b = self.ctx.create_builder();
+                b.position_before(&br);
+                let lt = b.build_int_compare(IntPredicate::SLT, x.into_int_value(), hi.into_int_value(), "more").s()?;
+                b.build_conditional_branch(lt, header, exit).s()?;
+                br.erase_from_basic_block();
+                cmp.erase_from_basic_block();
+                if !any.contains(k) {
+                    any.push(k.clone());
+                }
+            }
+        }
+        Ok(any)
+    }
+
+    /// Every loop of kernel `f` but its own (over its positions, or its
+    /// rows and their columns: blocks `body`, `row` and `col`) hidden from
+    /// `irce`: its exit's test behind a `freeze` named `hold`, which `irce`
+    /// does not see through, undone by `release_loops`. A loop's exit here
+    /// is a branch back to a block before it with a phi it feeds.
+    fn hold_inner_loops(&self, f: FunctionValue<'ctx>) -> R<()> {
+        use inkwell::values::{AsValueRef, BasicValue, InstructionOpcode};
+        use inkwell::llvm_sys::core::{LLVMBuildFreeze, LLVMGetCondition, LLVMGetSuccessor, LLVMSetCondition};
+        let blocks = f.get_basic_blocks();
+        let b = self.ctx.create_builder();
+        for (at, bb) in blocks.iter().enumerate() {
+            let Some(br) = bb.get_terminator() else { continue };
+            if br.get_opcode() != InstructionOpcode::CondBr || br.get_num_operands() != 3 {
+                continue;
+            }
+            // SAFETY: a conditional branch of this function
+            let cond = unsafe { LLVMGetCondition(br.as_value_ref()) };
+            let is_cmp = br.get_operand(0).and_then(|o| o.value()).and_then(|v| v.as_instruction_value()).is_some_and(|i| i.get_opcode() == InstructionOpcode::ICmp);
+            if !is_cmp {
+                continue;
+            }
+            let back = (0..2).any(|k| {
+                // SAFETY: a conditional branch has two successors
+                let s = unsafe { BasicBlock::new(LLVMGetSuccessor(br.as_value_ref(), k)) };
+                s.is_some_and(|s| {
+                    let own = s.get_name().to_bytes().split(|&c| c == b'.').next().is_some_and(|n| matches!(n, b"body" | b"col" | b"row"));
+                    !own && blocks[..=at].contains(&s)
+                        && s.get_first_instruction().and_then(|i| inkwell::values::PhiValue::try_from(i).ok()).is_some_and(|p| p.get_incomings().any(|(_, from)| from == *bb))
+                })
+            });
+            if !back {
+                continue;
+            }
+            b.position_before(&br);
+            let name = std::ffi::CString::new("hold").s()?;
+            // SAFETY: the builder is placed in this function, and the
+            // condition an i1 of it
+            unsafe {
+                let fr = LLVMBuildFreeze(b.as_mut_ptr(), cond, name.as_ptr());
+                LLVMSetCondition(br.as_value_ref(), fr);
+            }
+        }
+        Ok(())
+    }
+
+    /// The `freeze`s `hold_inner_loops` put in `f` (and in the copies `irce`
+    /// made of them) taken out. Whether `irce` split a loop of `f` (its
+    /// blocks after the middle named `postloop`).
+    fn release_loops(&self, f: FunctionValue<'ctx>) -> bool {
+        use inkwell::values::{AsValueRef, InstructionOpcode};
+        let mut split = false;
+        for bb in f.get_basic_blocks() {
+            split |= bb.get_name().to_bytes().ends_with(b"postloop");
+            let mut at = bb.get_first_instruction();
+            while let Some(i) = at {
+                at = i.get_next_instruction();
+                if i.get_opcode() == InstructionOpcode::Freeze
+                    && i.get_name().is_some_and(|n| n.to_bytes().starts_with(b"hold"))
+                    && let Some(v) = i.get_operand(0).and_then(|o| o.value())
+                {
+                    // SAFETY: both values of this function, of one type
+                    unsafe { inkwell::llvm_sys::core::LLVMReplaceAllUsesWith(i.as_value_ref(), v.as_value_ref()) };
+                    i.erase_from_basic_block();
+                }
+            }
+        }
+        split
+    }
+
+    /// LLVM's passes `passes` run over the one function `f`.
+    fn run_on(&self, f: FunctionValue<'ctx>, passes: &str, tm: &TargetMachine) -> R<()> {
+        use inkwell::values::AsValueRef;
+        let opts = PassBuilderOptions::create();
+        let p = std::ffi::CString::new(passes).s()?;
+        // SAFETY: a function of this module, and a target machine and
+        // options alive for the call
+        let err = unsafe {
+            inkwell::llvm_sys::transforms::pass_builder::LLVMRunPassesOnFunction(f.as_value_ref(), p.as_ptr(), tm.as_mut_ptr(), opts.as_mut_ptr())
+        };
+        if err.is_null() {
+            return Ok(());
+        }
+        // SAFETY: an error just returned, read and freed once
+        let msg = unsafe {
+            let m = inkwell::llvm_sys::error::LLVMGetErrorMessage(err);
+            let s = std::ffi::CStr::from_ptr(m).to_string_lossy().into_owned();
+            inkwell::llvm_sys::error::LLVMDisposeErrorMessage(m);
+            s
+        };
+        Err(format!("internal compiler error: {msg}"))
+    }
+
+    /// The range of the i64 a load reads (`!range`), known to LLVM.
+    pub(crate) fn range_md(&self, x: BasicValueEnum<'ctx>, (lo, hi): range::Range) -> R<()> {
+        if hi == i64::MAX || lo > hi {
+            return Ok(());
+        }
+        let i64t = self.ctx.i64_type();
+        let md = self.ctx.metadata_node(&[i64t.const_int(lo as u64, true).into(), i64t.const_int((hi + 1) as u64, true).into()]);
+        let inst = unsafe { inkwell::values::InstructionValue::new(inkwell::values::AsValueRef::as_value_ref(&x)) };
+        inst.set_metadata(md, self.ctx.get_kind_id("range")).map_err(|e| e.to_string())
     }
 
     fn val_ty(&self) -> inkwell::types::StructType<'ctx> {
         let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
         // rc, dtype, rank, len, desc; the elements follow (mim_val in mimic_rt.c)
         self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false)
+    }
+
+    /// A list of numbers in registers put on the heap in runs of 4 (then
+    /// 2, then 1): the pairs of 16-byte registers a test reading it next
+    /// loads them in on arm64, each load finding its numbers in one store
+    /// (gridcheck's boxes 4% fewer cycles than a number at a time).
+    fn boxed_in_runs(&self, a: inkwell::values::ArrayValue<'ctx>, el: El) -> R<V<'ctx>> {
+        if el == El::Bool {
+            return self.boxed(V::A(a, el));
+        }
+        let n = a.get_type().len();
+        let i64t = self.ctx.i64_type();
+        let r = self.alloc_vec(if el == El::F64 { 1 } else { 0 }, i64t.const_int(n as u64, false))?;
+        let V::P(p, _) = r else { unreachable!() };
+        self.store_runs(a, el, p)?;
+        Ok(r)
+    }
+
+    /// The numbers of `a` stored as the elements of the list at `p`: in
+    /// runs of 4, 2 and 1 (numbers), a byte each (truth values).
+    fn store_runs(&self, a: inkwell::values::ArrayValue<'ctx>, el: El, p: PointerValue<'ctx>) -> R<()> {
+        let n = a.get_type().len();
+        let i64t = self.ctx.i64_type();
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[self.ctx.i32_type().const_int(1, false)], "data").s()? };
+        if el == El::Bool {
+            let i8t = self.ctx.i8_type();
+            for k in 0..n {
+                let x = self.b.build_extract_value(a, k, "").s()?.into_int_value();
+                let x = self.b.build_int_z_extend(x, i8t, "").s()?;
+                let ep = unsafe { self.b.build_in_bounds_gep(i8t, data, &[i64t.const_int(k as u64, false)], "").s()? };
+                self.b.build_store(ep, x).s()?;
+            }
+            return Ok(());
+        }
+        let et = self.el_ty(el);
+        let mut k = 0;
+        for w in [4u32, 2, 1] {
+            while k + w <= n {
+                let ep = unsafe { self.b.build_in_bounds_gep(et, data, &[i64t.const_int(k as u64, false)], "").s()? };
+                if w == 1 {
+                    self.b.build_store(ep, self.b.build_extract_value(a, k, "").s()?).s()?;
+                } else {
+                    let mut vec = match et {
+                        BasicTypeEnum::FloatType(t) => t.vec_type(w).get_undef(),
+                        _ => i64t.vec_type(w).get_undef(),
+                    };
+                    for j in 0..w {
+                        let x = self.b.build_extract_value(a, k + j, "").s()?;
+                        vec = self.b.build_insert_element(vec, x, i64t.const_int(j as u64, false), "").s()?;
+                    }
+                    self.b.build_store(ep, vec).s()?.set_alignment(8).map_err(|e| e.to_string())?;
+                }
+                k += w;
+            }
+        }
+        Ok(())
+    }
+
+    /// Code for an x86 machine (32 or 64 bits).
+    fn is_x86(&self) -> bool {
+        let t = self.module.get_triple();
+        let t = t.as_str().to_string_lossy();
+        t.starts_with("x86") || t.starts_with("i686") || t.starts_with("i386")
     }
 
     fn heap_ty(&self) -> inkwell::types::StructType<'ctx> {
@@ -1339,7 +2415,6 @@ impl<'ctx> Cg<'ctx, '_> {
         f
     }
 
-    /// `_mimic_release(v)`: mim_release, with dealloc inline for a vector of
     /// numbers held once whose block fits a free list (this thread's heap is
     /// fetched only then: releases that free nothing cost nothing more).
     /// (`with_heap`: `_mimic_release_h(heap, v)`, for functions that have it.)
@@ -1443,6 +2518,125 @@ impl<'ctx> Cg<'ctx, '_> {
         f
     }
 
+    /// `_mimic_release_rows(v)` (`_h`: with the heap): a list of lists held
+    /// once (MIM_BOXED, rank 1, its block in a free list) given back here,
+    /// each row through the plain release (`_mimic_release_h`: no nesting
+    /// followed, so no depth of calls), then its own block; anything else
+    /// to mim_release. Called only where the value is known to be a list of
+    /// lists of numbers (release_typed): a sudoku grid of nine rows, made
+    /// and dropped 400,000 times, cost ten runtime frees each (a third of
+    /// sudokucheck's time). Kept out of the plain release: a larger
+    /// `_mimic_release` everywhere made x86 text loops 5-10% slower (regex,
+    /// translit, utf8) and diff 6%.
+    fn release_rows_fn(&self, with_heap: bool) -> FunctionValue<'ctx> {
+        let name = if with_heap { "_mimic_release_rows_h" } else { "_mimic_release_rows" };
+        if let Some(f) = self.module.get_function(name) {
+            return f;
+        }
+        let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let params: Vec<BasicMetadataTypeEnum> = if with_heap { vec![self.ptr.into(), self.ptr.into()] } else { vec![self.ptr.into()] };
+        let f = self.module.add_function(name, self.ctx.void_type().fn_type(&params, false), Some(Linkage::Internal));
+        let flat = self.release_fn(true);
+        let build = || -> R<()> {
+            let (vt, ht) = (self.val_ty(), self.heap_ty());
+            let b = self.ctx.create_builder();
+            let bb = |n: &str| self.ctx.append_basic_block(f, n);
+            let (entry, check, kind_bb, rows_bb, head, step, push, slow, done) = (bb("entry"), bb("check"), bb("kind"), bb("rows"), bb("rows_head"), bb("rows_step"), bb("push"), bb("slow"), bb("done"));
+            let v = f.get_nth_param(if with_heap { 1 } else { 0 }).unwrap().into_pointer_value();
+            b.position_at_end(entry);
+            let null = b.build_is_null(v, "").s()?;
+            b.build_conditional_branch(null, done, check).s()?;
+            b.position_at_end(check);
+            let rc = b.build_load(i64t, b.build_struct_gep(vt, v, 0, "").s()?, "rc").s()?;
+            inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+            let once = b.build_int_compare(IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+            b.build_conditional_branch(once, kind_bb, slow).s()?;
+            // a list of references (MIM_BOXED, rank 1) whose block fits a pool
+            b.position_at_end(kind_bb);
+            let kind = b.build_load(i64t, b.build_struct_gep(vt, v, 1, "").s()?, "").s()?.into_int_value();
+            let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+            let want = if little { (1u64 << 32) | 4 } else { (4u64 << 32) | 1 };
+            let is_rows = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
+            let len = b.build_load(i64t, b.build_struct_gep(vt, v, 3, "").s()?, "").s()?.into_int_value();
+            // (a reference is as wide as a pointer: 4 bytes on wasm32, where
+            // counting 8 put a list's block on the free list of a larger
+            // size, and the block was later handed out at that size, over
+            // its neighbour)
+            let bytes = b.build_int_mul(len, i64t.const_int(self.size.get_bit_width() as u64 / 8, false), "").s()?;
+            let c = self.size_class_of(&b, bytes)?;
+            let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(3, false), "").s()?;
+            let go = b.build_and(is_rows, fits, "").s()?;
+            b.build_conditional_branch(go, rows_bb, slow).s()?;
+            b.position_at_end(rows_bb);
+            let h = if with_heap {
+                f.get_nth_param(0).unwrap().into_pointer_value()
+            } else {
+                b.build_call(self.rt("mim_heap"), &[], "heap").s()?.try_as_basic_value().basic().unwrap().into_pointer_value()
+            };
+            let zero = i32t.const_zero();
+            let c_safe = b.build_select(fits, c, i64t.const_zero(), "").s()?.into_int_value();
+            // room for the block after the rows (each row checks its own)
+            let lenp = unsafe { b.build_in_bounds_gep(ht, h, &[zero, i32t.const_int(1, false), c_safe], "").s()? };
+            let fl = b.build_load(i32t, lenp, "").s()?.into_int_value();
+            let after = b.build_int_add(b.build_int_z_extend(fl, i64t, "").s()?, len, "").s()?;
+            let room = b.build_int_compare(IntPredicate::ULT, after, i64t.const_int(1 << 18, false), "").s()?; // FREE_LIST_CAP
+            let data = unsafe { b.build_in_bounds_gep(vt, v, &[i64t.const_int(1, false)], "rows").s()? };
+            b.build_conditional_branch(room, head, slow).s()?;
+            b.position_at_end(head);
+            let jp = b.build_phi(i64t, "j").s()?;
+            let j = jp.as_basic_value().into_int_value();
+            let more = b.build_int_compare(IntPredicate::SLT, j, len, "").s()?;
+            b.build_conditional_branch(more, step, push).s()?;
+            b.position_at_end(step);
+            let rp = unsafe { b.build_in_bounds_gep(self.ptr, data, &[j], "").s()? };
+            let row = b.build_load(self.ptr, rp, "row").s()?;
+            b.build_call(flat, &[h.into(), row.into()], "").s()?;
+            let j1 = b.build_int_add(j, i64t.const_int(1, false), "").s()?;
+            b.build_unconditional_branch(head).s()?;
+            jp.add_incoming(&[(&i64t.const_zero(), rows_bb), (&j1, step)]);
+            // the list's own block onto its free list
+            b.position_at_end(push);
+            if counting_rc() {
+                b.build_call(self.rt("mim_rc_inline_free"), &[], "").s()?;
+            }
+            let fl = b.build_load(i32t, lenp, "").s()?.into_int_value();
+            let slot = unsafe { b.build_in_bounds_gep(ht, h, &[zero, zero, c_safe], "").s()? };
+            let headv = b.build_load(self.ptr, slot, "").s()?;
+            b.build_store(v, headv).s()?;
+            b.build_store(slot, v).s()?;
+            b.build_store(lenp, b.build_int_add(fl, i32t.const_int(1, false), "").s()?).s()?;
+            let livep = b.build_struct_gep(ht, h, 2, "").s()?;
+            let live = b.build_load(self.ptr, livep, "").s()?.into_pointer_value();
+            let cnt = b.build_load(i64t, live, "").s()?;
+            inkwell::values::BasicValue::as_instruction_value(&cnt).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Monotonic).map_err(|e| e.to_string())?;
+            let st = b.build_store(live, b.build_int_sub(cnt.into_int_value(), i64t.const_int(1, false), "").s()?).s()?;
+            st.set_atomic_ordering(inkwell::AtomicOrdering::Monotonic).map_err(|e| e.to_string())?;
+            b.build_unconditional_branch(done).s()?;
+            // shared, immortal, or not such a list: the runtime (or nothing)
+            b.position_at_end(slow);
+            let call_bb = bb("call");
+            let immortal = b.build_int_compare(IntPredicate::SGE, rc.into_int_value(), i64t.const_int(1 << 62, false), "").s()?; // MIM_IMMORTAL
+            b.build_conditional_branch(immortal, done, call_bb).s()?;
+            b.position_at_end(call_bb);
+            b.build_call(self.rt("mim_release"), &[v.into()], "").s()?;
+            b.build_unconditional_branch(done).s()?;
+            b.position_at_end(done);
+            b.build_return(None).s()?;
+            Ok(())
+        };
+        if self.memcheck {
+            let b = self.ctx.create_builder();
+            b.position_at_end(self.ctx.append_basic_block(f, "entry"));
+            let v = f.get_nth_param(if with_heap { 1 } else { 0 }).unwrap();
+            b.build_call(self.rt("mim_release"), &[v.into()], "").expect("building _mimic_release_rows");
+            b.build_return(None).expect("building _mimic_release_rows");
+            return f;
+        }
+        build().expect("building _mimic_release_rows");
+        f
+    }
+
+
     /// Box a value into a runtime handle (owned for new boxes).
     fn boxed(&self, v: V<'ctx>) -> R<V<'ctx>> {
         Ok(match v {
@@ -1489,6 +2683,239 @@ impl<'ctx> Cg<'ctx, '_> {
                 let i = self.b.build_int_z_extend(b, self.ctx.i64_type(), "").s()?;
                 self.call_rt_ptr("mim_bool", &[i.into()])?
             }
+        })
+    }
+
+    /// A key for the typed map entry points (class `'i'`, `'f'` or `'s'`):
+    /// the number, or the text's handle, with the handle to drop after.
+    fn map_key(&mut self, class: char, k: &Expr) -> R<(BasicMetadataValueEnum<'ctx>, Option<V<'ctx>>)> {
+        let v = self.expr(k)?;
+        Ok(match class {
+            'i' => (self.to_i64(v)?.into(), None),
+            'f' => (self.to_f64(v)?.into(), None),
+            _ => {
+                let b = self.boxed(v)?;
+                (self.basic(b).into(), Some(b))
+            }
+        })
+    }
+
+    /// `if has(m, k) { m[k] } else { d }` with `m` a variable holding a typed
+    /// map, `k` a variable or a literal of its key type and `d` one of its
+    /// value type (nothing computed twice or skipped that has an effect):
+    /// the map, the key, `d`, the key's class and the value's kind.
+    fn map_get_or<'e>(&self, cond: &'e Expr, then: &'e Block, els: &'e Expr, ty: Ty) -> Option<(&'e Expr, &'e Expr, &'e Expr, char, u64)> {
+        let ExprKind::Call { callee, args } = &cond.kind else { return None };
+        let ExprKind::Path(path) = &callee.kind else { return None };
+        let [m, k] = args.as_slice() else { return None };
+        let fid = self.resolve_fn(path).ok()?;
+        let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind else { return None };
+        if !decl.intrinsic || decl.name != "has" || self.p.mods[self.p.fns[fid].module].name != "prelude" || !then.stmts.is_empty() {
+            return None;
+        }
+        let ExprKind::Index { base, index } = &then.tail.as_ref()?.kind else { return None };
+        let same = |a: &Expr, b: &Expr| match (&a.kind, &b.kind) {
+            (ExprKind::Path(x), ExprKind::Path(y)) => x.len() == 1 && x == y,
+            (ExprKind::Int(x), ExprKind::Int(y)) => x == y,
+            _ => false,
+        };
+        // (`else { d }`: the block's value)
+        let els = match &els.kind {
+            ExprKind::Block(b) if b.stmts.is_empty() => b.tail.as_deref()?,
+            _ => els,
+        };
+        let simple = |a: &Expr| matches!(&a.kind, ExprKind::Path(x) if x.len() == 1) || matches!(a.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_));
+        if !same(m, base) || !same(k, index) || !simple(els) || !matches!(&m.kind, ExprKind::Path(_)) {
+            return None;
+        }
+        let mt = self.ty_of(m);
+        let class = map_key_class(mt).filter(|c| key_fits(*c, self.ty_of(k)))?;
+        let (vt, vk) = map_val_word(mt).filter(|(vt, _)| *vt == ty)?;
+        (self.ty_of(els) == vt).then_some((m, k, els, class, vk))
+    }
+
+    /// A map literal whose own type leaves its keys or values unknown (`[:]`)
+    /// given the type it is declared with (`let m: [i64: i64] = [:]`): its
+    /// numbers kept unboxed from the start.
+    fn typed_map_lit(&self, v: V<'ctx>, value: &Expr, t: Ty) -> R<V<'ctx>> {
+        match (&value.kind, map_kinds(t), v) {
+            (ExprKind::Map(_), Some(kinds), V::P(p, _)) if map_kinds(self.ty_of(value)).is_none() => self.call_rt_ptr("mim_map_typed", &[p.into(), self.ctx.i64_type().const_int(kinds, false).into()]),
+            _ => Ok(v),
+        }
+    }
+
+    /// `name[k] = value` on a typed map whose value reads `name[k]` only as
+    /// `name[k]` or as `if has(name, k) { name[k] } else { d }` (one `d` for
+    /// all), inside arithmetic on numbers, variables and literals (nothing
+    /// that could change or read the map otherwise, nor stop the program
+    /// before the read): the key's class, the value's kind, the reads and
+    /// `d` (none: the key must be there). (The runtime adds a missing key
+    /// with `d` before the value is computed: right only while nothing in
+    /// the value can see the map or stop the program first, which these
+    /// limits keep; widen them only with that in mind.)
+    fn map_cells_plan<'e>(&self, name: &str, t: Ty, k: &'e Expr, value: &'e Expr) -> Option<(char, u64, Vec<usize>, Option<&'e Expr>)> {
+        let class = map_key_class(t).filter(|c| key_fits(*c, self.ty_of(k)))?;
+        let (vt, vk) = map_val_word(t)?;
+        if self.ty_of(value) != vt {
+            return None;
+        }
+        match &k.kind {
+            ExprKind::Path(p) if p.len() == 1 && p[0] != name => {}
+            ExprKind::Int(_) | ExprKind::Str(_) => {}
+            _ => return None,
+        }
+        let same_k = |x: &Expr| match (&x.kind, &k.kind) {
+            (ExprKind::Path(a), ExprKind::Path(b)) => a == b,
+            (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
+            (ExprKind::Str(a), ExprKind::Str(b)) => a == b,
+            _ => false,
+        };
+        let is_m = |x: &Expr| matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name);
+        let mut cells = Vec::new();
+        let mut default: Option<Option<&'e Expr>> = None;
+        let mut stack = vec![value];
+        while let Some(x) = stack.pop() {
+            match &x.kind {
+                ExprKind::Index { base, index } if is_m(base) && same_k(index) => {
+                    if default.replace(None).is_some_and(|d| d.is_some()) {
+                        return None;
+                    }
+                    cells.push(id(x));
+                }
+                ExprKind::If { cond, then, els: Some(els) } => {
+                    let (m, kk, d, _, _) = self.map_get_or(cond, then, els, vt)?;
+                    if !is_m(m) || !same_k(kk) || !matches!(d.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_)) {
+                        return None;
+                    }
+                    if let Some(prev) = default.replace(Some(d)) {
+                        // (one default: the same literal each time)
+                        let same = match (prev.map(|p| &p.kind), &d.kind) {
+                            (Some(ExprKind::Int(a)), ExprKind::Int(b)) => a == b,
+                            (Some(ExprKind::Float(a)), ExprKind::Float(b)) => a == b,
+                            (Some(ExprKind::Bool(a)), ExprKind::Bool(b)) => a == b,
+                            _ => false,
+                        };
+                        if !same {
+                            return None;
+                        }
+                    }
+                    cells.push(id(x));
+                }
+                // (not `and`/`or`: a read their left side skips)
+                ExprKind::Binary { op, lhs, rhs } if !matches!(op, BinOp::And | BinOp::Or) => {
+                    stack.push(lhs);
+                    stack.push(rhs);
+                }
+                ExprKind::Unary { expr, .. } => stack.push(expr),
+                ExprKind::Block(b) if b.stmts.is_empty() && b.tail.is_some() => stack.push(b.tail.as_deref().unwrap()),
+                ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => {}
+                ExprKind::Path(p) if p.len() == 1 && p[0] != name && self.lookup(&p[0]).is_some() => {}
+                _ => return None,
+            }
+        }
+        (!cells.is_empty()).then(|| (class, vk, cells, default.flatten()))
+    }
+
+    /// `if has(m, k) { … }` with `m` a variable holding a typed map, `k` a
+    /// variable or a literal of its key type, and the branch reading
+    /// `m[k]` while changing neither (no assignment or new binding of
+    /// either, no lambda): the map, the key, the key's class, the value's
+    /// kind and the reads. (The branch reads the value once, where it
+    /// starts: right only while nothing in it can change the map or the
+    /// key, which `block_keeps` rejecting assignments, new bindings, lambdas
+    /// and `match` ensures; widen it only with that in mind.)
+    fn has_then_reads<'e>(&self, cond: &'e Expr, then: &'e Block) -> Option<(&'e Expr, &'e Expr, char, u64, Vec<usize>)> {
+        let ExprKind::Call { callee, args } = &cond.kind else { return None };
+        let ExprKind::Path(path) = &callee.kind else { return None };
+        let [m, k] = args.as_slice() else { return None };
+        let ExprKind::Path(mp) = &m.kind else { return None };
+        if mp.len() != 1 || self.lookup(&mp[0]).is_none() {
+            return None;
+        }
+        let kname = match &k.kind {
+            ExprKind::Path(p) if p.len() == 1 && p != mp => Some(p[0].as_str()),
+            ExprKind::Int(_) | ExprKind::Str(_) => None,
+            _ => return None,
+        };
+        let fid = self.resolve_fn(path).ok()?;
+        let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind else { return None };
+        if !decl.intrinsic || decl.name != "has" || self.p.mods[self.p.fns[fid].module].name != "prelude" {
+            return None;
+        }
+        let mt = self.ty_of(m);
+        let class = map_key_class(mt).filter(|c| key_fits(*c, self.ty_of(k)))?;
+        let (_, vk) = map_val_word(mt)?;
+        let names: Vec<&str> = std::iter::once(mp[0].as_str()).chain(kname).collect();
+        if !block_keeps(then, &names) {
+            return None;
+        }
+        let same_k = |x: &Expr| match (&x.kind, &k.kind) {
+            (ExprKind::Path(a), ExprKind::Path(b)) => a == b,
+            (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
+            (ExprKind::Str(a), ExprKind::Str(b)) => a == b,
+            _ => false,
+        };
+        let mut cells = Vec::new();
+        let mut visit = |x: &Expr| {
+            if let ExprKind::Index { base, index } = &x.kind
+                && matches!(&base.kind, ExprKind::Path(p) if p == mp)
+                && same_k(index)
+            {
+                cells.push(id(x));
+            }
+        };
+        for st in &then.stmts {
+            stmt_exprs(st).into_iter().for_each(|x| x.walk(&mut visit));
+        }
+        if let Some(t) = &then.tail {
+            t.walk(&mut visit);
+        }
+        (!cells.is_empty()).then_some((m, k, class, vk, cells))
+    }
+
+    /// The map and the key for a typed map entry point: a map in a variable
+    /// read in place after the key (not retained for the call and released
+    /// after it), else in order; the map, the key and the key's handle to
+    /// drop after.
+    fn map_and_key(&mut self, m: &Expr, class: char, k: &Expr) -> R<(V<'ctx>, BasicMetadataValueEnum<'ctx>, Option<V<'ctx>>)> {
+        if let ExprKind::Path(p) = &m.kind
+            && p.len() == 1
+            && let Some(l) = self.lookup(&p[0])
+            && !(l.owned && l.moves && self.move_at.contains(&id(m)))
+        {
+            let (slot, lt) = (l.slot, l.ty);
+            let (kv, held) = self.map_key(class, k)?;
+            let bv = self.b.build_load(self.repr(lt), slot, &p[0]).s()?;
+            let mv = self.val_of(bv, lt, false);
+            return Ok((mv, kv, held));
+        }
+        let mv = self.expr(m)?;
+        let mv = self.boxed(mv)?;
+        let (kv, held) = self.map_key(class, k)?;
+        Ok((mv, kv, held))
+    }
+
+    /// A number as the word a map keeps it in (its kind: see `word_kind`).
+    fn to_word(&self, v: V<'ctx>, kind: u64) -> R<IntValue<'ctx>> {
+        Ok(match kind {
+            1 => self.to_i64(v)?,
+            2 => {
+                let f = self.to_f64(v)?;
+                self.b.build_bit_cast(f, self.ctx.i64_type(), "").s()?.into_int_value()
+            }
+            _ => {
+                let t = self.truth(v)?;
+                self.b.build_int_z_extend(t, self.ctx.i64_type(), "").s()?
+            }
+        })
+    }
+
+    /// The number a map's word holds.
+    fn of_word(&self, w: IntValue<'ctx>, kind: u64) -> R<V<'ctx>> {
+        Ok(match kind {
+            1 => V::I(w),
+            2 => V::F(self.b.build_bit_cast(w, self.ctx.f64_type(), "").s()?.into_float_value()),
+            _ => V::B(self.b.build_int_compare(IntPredicate::NE, w, self.ctx.i64_type().const_zero(), "").s()?),
         })
     }
 
@@ -1561,15 +2988,65 @@ impl<'ctx> Cg<'ctx, '_> {
             (Ty::I64, V::B(_)) => Ok(V::I(self.to_i64(v)?)),
             (Ty::F64, V::I(_) | V::B(_)) => Ok(V::F(self.to_f64(v)?)),
             (Ty::I64 | Ty::F64 | Ty::Bool, V::P(p, _)) => {
+                // a scalar of exactly that type read in place; anything else
+                // (another number type to convert, or the wrong value, which
+                // the runtime reports) through the runtime
+                let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
+                let f = self.cur_fn.unwrap();
+                let look = self.ctx.append_basic_block(f, "unbox_look");
+                let fast = self.ctx.append_basic_block(f, "unbox_fast");
+                let slow = self.ctx.append_basic_block(f, "unbox_slow");
+                let done = self.ctx.append_basic_block(f, "unboxed");
+                let null = self.b.build_is_null(p, "").s()?;
+                self.b.build_conditional_branch(null, slow, look).s()?;
+                self.b.position_at_end(look);
+                let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into()], false);
+                let dt = self.b.build_load(i32t, self.b.build_struct_gep(hdr, p, 1, "").s()?, "dtype").s()?;
+                self.tbaa(dt, "header")?;
+                let rank = self.b.build_load(i32t, self.b.build_struct_gep(hdr, p, 2, "").s()?, "rank").s()?;
+                self.tbaa(rank, "header")?;
+                let want = match t {
+                    Ty::I64 => 0, // MIM_I64
+                    Ty::F64 => 1, // MIM_F64
+                    _ => 2,       // MIM_BOOL
+                };
+                let same = self.b.build_int_compare(IntPredicate::EQ, dt.into_int_value(), i32t.const_int(want, false), "").s()?;
+                let scalar = self.b.build_int_compare(IntPredicate::EQ, rank.into_int_value(), i32t.const_zero(), "").s()?;
+                let good = self.b.build_and(same, scalar, "").s()?;
+                self.b.build_conditional_branch(good, fast, slow).s()?;
+                self.b.position_at_end(fast);
+                let data = unsafe { self.b.build_in_bounds_gep(self.ctx.i8_type(), p, &[i64t.const_int(32, false)], "data").s()? };
+                let quick: BasicValueEnum = match t {
+                    Ty::I64 => self.b.build_load(i64t, data, "").s()?,
+                    Ty::F64 => self.b.build_load(self.ctx.f64_type(), data, "").s()?,
+                    _ => {
+                        let byte = self.b.build_load(self.ctx.i8_type(), data, "").s()?.into_int_value();
+                        self.b.build_int_compare(IntPredicate::NE, byte, self.ctx.i8_type().const_zero(), "").s()?.into()
+                    }
+                };
+                let fast_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(slow);
                 let w = self.cstring(what)?;
                 self.call_rt("mim_check_type", &[p.into(), self.i32c(type_code(t)), w.into()])?;
-                let r = match t {
-                    Ty::I64 => V::I(self.to_i64(v)?),
-                    Ty::F64 => V::F(self.to_f64(v)?),
+                let slowv: BasicValueEnum = match t {
+                    Ty::I64 => self.to_i64(v)?.into(),
+                    Ty::F64 => self.to_f64(v)?.into(),
                     _ => {
                         let i = self.call_rt("mim_as_i64", &[p.into()])?.unwrap().into_int_value();
-                        V::B(self.b.build_int_compare(IntPredicate::NE, i, self.ctx.i64_type().const_zero(), "").s()?)
+                        self.b.build_int_compare(IntPredicate::NE, i, i64t.const_zero(), "").s()?.into()
                     }
+                };
+                let slow_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(done);
+                let phi = self.b.build_phi(quick.get_type(), "scalar").s()?;
+                phi.add_incoming(&[(&quick, fast_end), (&slowv, slow_end)]);
+                let x = phi.as_basic_value();
+                let r = match t {
+                    Ty::I64 => V::I(x.into_int_value()),
+                    Ty::F64 => V::F(x.into_float_value()),
+                    _ => V::B(x.into_int_value()),
                 };
                 self.drop_tmp(v)?;
                 Ok(r)
@@ -1687,6 +3164,61 @@ impl<'ctx> Cg<'ctx, '_> {
                     out = self.b.build_insert_value(out, self.basic(x), k as u32, "").s()?.into_struct_value();
                 }
             }
+            V::P(p, _) if matches!(t, Ty::Tup(_)) && fs.iter().all(|f| matches!(f, Ty::I64 | Ty::F64 | Ty::Bool)) && self.heap_ok() => {
+                // a tuple of numbers on the heap: its fields read in place
+                // when it is a tuple long enough (each field then read as
+                // as_ty reads a number); anything else through the runtime
+                let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
+                let f = self.cur_fn.unwrap();
+                let look = self.ctx.append_basic_block(f, "tup_look");
+                let fast = self.ctx.append_basic_block(f, "tup_fast");
+                let slow = self.ctx.append_basic_block(f, "tup_slow");
+                let done = self.ctx.append_basic_block(f, "tup_read");
+                let null = self.b.build_is_null(p, "").s()?;
+                self.b.build_conditional_branch(null, slow, look).s()?;
+                self.b.position_at_end(look);
+                let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+                let load = |k: u32, ty: BasicTypeEnum<'ctx>| -> R<BasicValueEnum<'ctx>> {
+                    let v = self.b.build_load(ty, self.b.build_struct_gep(hdr, p, k, "").s()?, "").s()?;
+                    self.tbaa(v, "header")?;
+                    Ok(v)
+                };
+                let dt = load(1, i32t.into())?.into_int_value();
+                let rank = load(2, i32t.into())?.into_int_value();
+                let len = load(3, i64t.into())?.into_int_value();
+                let dp = load(4, self.ptr.into())?.into_pointer_value();
+                let d = self.desc(usize::MAX, None);
+                let is_obj = self.b.build_int_compare(IntPredicate::EQ, dt, i32t.const_int(5, false), "").s()?; // MIM_OBJ
+                let scalar = self.b.build_int_compare(IntPredicate::EQ, rank, i32t.const_zero(), "").s()?;
+                let tuple = self.b.build_int_compare(IntPredicate::EQ, dp, d, "").s()?;
+                let long = self.b.build_int_compare(IntPredicate::SGE, len, i64t.const_int(fs.len() as u64, false), "").s()?;
+                let good = self.b.build_and(self.b.build_and(is_obj, scalar, "").s()?, self.b.build_and(tuple, long, "").s()?, "").s()?;
+                self.b.build_conditional_branch(good, fast, slow).s()?;
+                self.b.position_at_end(fast);
+                let fields = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "fields").s()? };
+                let mut quick = st.get_undef();
+                for (k, ft) in fs.iter().enumerate() {
+                    let fp = unsafe { self.b.build_in_bounds_gep(self.ptr, fields, &[i64t.const_int(k as u64, false)], "").s()? };
+                    let fv = self.b.build_load(self.ptr, fp, "").s()?.into_pointer_value();
+                    let x = self.as_ty(V::P(fv, false), *ft, what)?;
+                    quick = self.b.build_insert_value(quick, self.basic(x), k as u32, "").s()?.into_struct_value();
+                }
+                let fast_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(slow);
+                for (k, ft) in fs.iter().enumerate() {
+                    let x = self.call_rt_ptr("mim_obj_get", &[p.into(), i64t.const_int(k as u64, false).into()])?;
+                    let x = self.as_ty(x, *ft, what)?;
+                    out = self.b.build_insert_value(out, self.basic(x), k as u32, "").s()?.into_struct_value();
+                }
+                let slow_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(done);
+                let phi = self.b.build_phi(st, "tuple").s()?;
+                phi.add_incoming(&[(&quick, fast_end), (&out, slow_end)]);
+                out = phi.as_basic_value().into_struct_value();
+                self.drop_tmp(v)?;
+            }
             V::P(p, _) if matches!(t, Ty::Tup(_)) => {
                 // a tuple on the heap: element by element (the runtime checks
                 // that it is a tuple long enough)
@@ -1701,9 +3233,39 @@ impl<'ctx> Cg<'ctx, '_> {
                 let Ty::Obj(id) = t else { unreachable!() };
                 // a record of this type (else the runtime reports it)
                 if check {
-                    let w = self.cstring(what)?;
+                    // (compared here: a record of the type, not null, then
+                    // its fields; the runtime is called only to report one
+                    // that is not, where a call each read cost more than the
+                    // read: a list of records updated in a loop)
                     let d = self.desc(types::obj_tid(id), None);
+                    let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
+                    let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+                    let f = self.cur_fn.unwrap();
+                    let look = self.ctx.append_basic_block(f, "rec_look");
+                    let bad = self.ctx.append_basic_block(f, "rec_bad");
+                    let ok = self.ctx.append_basic_block(f, "rec_ok");
+                    let null = self.b.build_is_null(p, "").s()?;
+                    self.b.build_conditional_branch(null, bad, look).s()?;
+                    self.b.position_at_end(look);
+                    let field = |k: u32, ty: BasicTypeEnum<'ctx>| -> R<BasicValueEnum<'ctx>> {
+                        let fp = self.b.build_struct_gep(hdr, p, k, "").s()?;
+                        let v = self.b.build_load(ty, fp, "").s()?;
+                        self.tbaa(v, "header")?;
+                        Ok(v)
+                    };
+                    let dt = field(1, i32t.into())?.into_int_value();
+                    let rank = field(2, i32t.into())?.into_int_value();
+                    let dp = field(4, self.ptr.into())?.into_pointer_value();
+                    let is_obj = self.b.build_int_compare(IntPredicate::EQ, dt, i32t.const_int(5, false), "").s()?; // MIM_OBJ
+                    let scalar = self.b.build_int_compare(IntPredicate::EQ, rank, i32t.const_zero(), "").s()?;
+                    let same = self.b.build_int_compare(IntPredicate::EQ, dp, d, "").s()?;
+                    let good = self.b.build_and(self.b.build_and(is_obj, scalar, "").s()?, same, "").s()?;
+                    self.b.build_conditional_branch(good, ok, bad).s()?;
+                    self.b.position_at_end(bad);
+                    let w = self.cstring(what)?;
                     self.call_rt("mim_check_record", &[p.into(), d.into(), w.into()])?;
+                    self.b.build_unreachable().s()?;
+                    self.b.position_at_end(ok);
                 }
                 let i32t = self.ctx.i32_type();
                 let fields = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "fields").s()? };
@@ -1780,14 +3342,14 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_int" | "mim_bool" => ptr.fn_type(&[i64t], false),
             "mim_float" | "mim_float32" => ptr.fn_type(&[f64t], false),
             "mim_int32" => ptr.fn_type(&[i64t], false),
-            "mim_lit_str" => ptr.fn_type(&[p, p, i64t], false),
             "mim_lit_variant" => ptr.fn_type(&[p, p], false),
             "mim_array_lit" => ptr.fn_type(&[i64t, p], false),
             "mim_retain" | "mim_release" | "mim_panic" => void.fn_type(&[p], false),
             "mim_rc_inline_free" => void.fn_type(&[], false),
             "mim_binop" | "mim_prim2" => ptr.fn_type(&[i32t, p, p], false),
             "mim_unop" | "mim_prim1" => ptr.fn_type(&[i32t, p], false),
-            "mim_index" => ptr.fn_type(&[p, p], false),
+            "mim_index" | "mim_text_add_own" | "mim_take_push" => ptr.fn_type(&[p, p], false),
+            "mim_text_add_char_own" => ptr.fn_type(&[p, i64t], false),
             "mim_pat_is" => self.ctx.i64_type().fn_type(&[p, p], false),
             "mim_pat_len" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_pat_at" | "mim_pat_rest" => ptr.fn_type(&[p, i64t], false),
@@ -1797,8 +3359,32 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_each_fn_memo" => ptr.fn_type(&[p, p, p], false),
             "mim_set_index" => void.fn_type(&[p, p, p], false),
             "mim_set_index_v" => ptr.fn_type(&[p, p, p], false),
-            "mim_shrink_own" => ptr.fn_type(&[p, i64t, i32t], false),
-            "mim_truthy" | "mim_as_i64" => self.ctx.i64_type().fn_type(&[p], false),
+            "mim_map_has_i" | "mim_map_get_ii" => self.ctx.i64_type().fn_type(&[p, i64t], false),
+            "mim_map_set_ii" => ptr.fn_type(&[p, i64t, i64t], false),
+            "mim_map_has_f" => self.ctx.i64_type().fn_type(&[p, f64t], false),
+            "mim_map_has_s" => self.ctx.i64_type().fn_type(&[p, p], false),
+            "mim_map_get_iw" | "mim_map_get_sw" => self.ctx.i64_type().fn_type(&[p, if name == "mim_map_get_iw" { i64t } else { p }, i64t], false),
+            "mim_map_get_fw" => self.ctx.i64_type().fn_type(&[p, f64t, i64t], false),
+            "mim_map_get_or_iw" | "mim_map_get_or_sw" => self.ctx.i64_type().fn_type(&[p, if name == "mim_map_get_or_iw" { i64t } else { p }, i64t, i64t], false),
+            "mim_map_get_or_fw" => self.ctx.i64_type().fn_type(&[p, f64t, i64t, i64t], false),
+            "mim_map_set_iw" | "mim_map_set_sw" => ptr.fn_type(&[p, if name == "mim_map_set_iw" { i64t } else { p }, i64t, i64t], false),
+            "mim_map_set_fw" => ptr.fn_type(&[p, f64t, i64t, i64t], false),
+            "mim_map_new_k" => ptr.fn_type(&[i64t], false),
+            "mim_map_entry_i" | "mim_map_entry_s" => self.ctx.i64_type().fn_type(&[p, if name == "mim_map_entry_i" { i64t } else { p }], false),
+            "mim_map_entry_f" => self.ctx.i64_type().fn_type(&[p, f64t], false),
+            "mim_map_word_at" => self.ctx.i64_type().fn_type(&[p, i64t, i64t], false),
+            "mim_map_ref_iw" | "mim_map_ref_sw" => ptr.fn_type(&[p, if name == "mim_map_ref_iw" { i64t } else { p }, i64t, i64t, i64t], false),
+            "mim_map_ref_fw" => ptr.fn_type(&[p, f64t, i64t, i64t, i64t], false),
+            "mim_map_typed" => ptr.fn_type(&[p, i64t], false),
+            "mim_std_io_flush" => ptr.fn_type(&[], false),
+            "mim_thread_count" => self.ctx.i64_type().fn_type(&[], false),
+            "mim_set_in_v" => ptr.fn_type(&[p, i64t, p, p], false),
+            "mim_shrink_own" | "mim_take_drop_i" => ptr.fn_type(&[p, i64t, i32t], false),
+            "mim_truthy" | "mim_as_i64" | "mim_text_ascii" => self.ctx.i64_type().fn_type(&[p], false),
+            "mim_ascii_table" => ptr.fn_type(&[], false),
+            "mim_reduce_i64" => self.ctx.i64_type().fn_type(&[i32t, p], false),
+            "mim_word_count" => self.ctx.i64_type().fn_type(&[p], false),
+            "mim_count_u8_table" => self.ctx.i64_type().fn_type(&[p, i64t, p], false),
             "mim_decides" => self.ctx.i64_type().fn_type(&[p, self.ctx.i64_type().into()], false),
             "mim_as_f64" => self.ctx.f64_type().fn_type(&[p], false),
             "mim_cstr" | "mim_dataptr" | "mim_from_cstr" => ptr.fn_type(&[p], false),
@@ -1808,9 +3394,13 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_rt_ensure" => void.fn_type(&[], false),
             "mim_closure" => ptr.fn_type(&[p, i64t, p], false),
             "mim_closure_checked" => ptr.fn_type(&[p, p, i64t, p], false),
-            "mim_index_fail" => void.fn_type(&[p, i64t], false),
+            "mim_index_fail" | "mim_text_index_fail" => void.fn_type(&[p, i64t], false),
             "mim_char_of_i64" => ptr.fn_type(&[i64t], false),
+            "mim_is_int_raw" | "mim_to_int_raw" => self.ctx.i64_type().fn_type(&[p], false),
+            "mim_perm_range" => self.ctx.i64_type().fn_type(&[p, i64t, i64t], false),
             "mim_byte_fail" => void.fn_type(&[i64t, i64t], false),
+            "mim_bounds_fail" => void.fn_type(&[i64t, i64t], false),
+            "mim_sized_len" => void.fn_type(&[self.ptr.into(), i64t, self.ptr.into()], false),
             "mim_sort_i64_small" | "mim_sort_f64_small" => void.fn_type(&[p, i64t], false),
             "mim_vec_as" => ptr.fn_type(&[p, i32t], false),
             "mim_call" => ptr.fn_type(&[p, i32t, p], false),
@@ -1818,7 +3408,8 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_await" => ptr.fn_type(&[p], false),
             "mim_each_fn" => ptr.fn_type(&[p, p], false),
             "mim_map_lit" => ptr.fn_type(&[i64t, p, p], false),
-            "mim_gather" | "mim_trail" => ptr.fn_type(&[p, p], false),
+            "mim_gather" | "mim_trail" | "mim_trail_own" => ptr.fn_type(&[p, p], false),
+            "mim_reserve_own" => ptr.fn_type(&[p, i64t], false),
             "mim_evolve" => ptr.fn_type(&[p, i64t, p], false),
             "mim_settle" => ptr.fn_type(&[p, p, p], false),
             "mim_cstr_dup" => ptr.fn_type(&[p], false),
@@ -1829,6 +3420,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_obj" => ptr.fn_type(&[p, i64t, p], false),
             "mim_obj_tag" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_obj_get" => ptr.fn_type(&[p, i64t], false),
+            "mim_obj_take" => ptr.fn_type(&[p, i64t], false),
             "mim_obj_get_named" => ptr.fn_type(&[p, p], false),
             "mim_obj_with" => ptr.fn_type(&[p, i64t, p], false),
             "mim_lit_list" => ptr.fn_type(&[p, p], false),
@@ -1855,6 +3447,9 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_check_record" => void.fn_type(&[p, p, p], false),
             "mim_vec_len" => self.ctx.i64_type().fn_type(&[p, i32t], false),
             "mim_route" => self.ctx.i64_type().fn_type(&[p, i64t, p, p, p], false),
+            "mim_std_bytes_from_lists" | "mim_std_sort" | "mim_std_chars" => ptr.fn_type(&[p], false),
+            "mim_std_bytes_from_each" => ptr.fn_type(&[p, p], false),
+            "mim_str" | "mim_text_of_bytes" => ptr.fn_type(&[p, i64t], false),
             other => panic!("unknown runtime function {other}"),
         };
         let f = self.module.add_function(name, ty, Some(Linkage::External));
@@ -1873,8 +3468,22 @@ impl<'ctx> Cg<'ctx, '_> {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, none);
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nounwind"));
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("willreturn"));
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("speculatable"));
         }
-        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_vec_len") {
+        // a few numbers sorted where they lie (`sort(⍳ 9 ¨ f)[4]`): it
+        // touches only them, memory(argmem: readwrite), so a list's header
+        // read in the loop around it leaves the loop, and with it the
+        // checks made on it (`filters`' median)
+        if matches!(name, "mim_sort_i64_small" | "mim_sort_f64_small") {
+            let argmem = self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("memory"), 3);
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, argmem);
+            for n in ["nounwind", "willreturn", "nofree", "nosync"] {
+                f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr(n));
+            }
+        }
+        // (a failure never returns: it reports and exits, or parks when
+        // another thread already reports, so the values stay readable)
+        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_text_index_fail" | "mim_bounds_fail" | "mim_byte_fail" | "mim_panic" | "mim_vec_len") {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nofree"));
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nosync"));
         }
@@ -1925,6 +3534,78 @@ impl<'ctx> Cg<'ctx, '_> {
     fn cstring(&self, s: &str) -> R<PointerValue<'ctx>> {
         let g = self.b.build_global_string_ptr(s, "s").s()?;
         Ok(self.gaddr(g))
+    }
+
+    /// The 128 one-letter texts of ASCII, immortal, laid out in the program
+    /// one after another (and the type of one): a letter is an address in
+    /// it, and what LLVM reads of one it knows (its length is 1, and a test
+    /// of its byte is a test of where it is).
+    fn letter_ty(&self) -> inkwell::types::StructType<'ctx> {
+        let (i64t, i32t, i8t) = (self.ctx.i64_type(), self.ctx.i32_type(), self.ctx.i8_type());
+        self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), i64t.into(), i8t.array_type(8).into()], false)
+    }
+
+    pub(crate) fn letters(&self) -> (PointerValue<'ctx>, inkwell::types::ArrayType<'ctx>) {
+        let ty = self.letter_ty();
+        let at = ty.array_type(128);
+        if let Some(g) = self.module.get_global("mim.letters") {
+            return (self.gaddr(g), at);
+        }
+        let (i64t, i32t, i8t) = (self.ctx.i64_type(), self.ctx.i32_type(), self.ctx.i8_type());
+        let vals: Vec<_> = (0..128u64)
+            .map(|c| {
+                let mut b = [i8t.const_zero(); 8];
+                b[0] = i8t.const_int(c, false);
+                ty.const_named_struct(&[
+                    i64t.const_int(1 << 62, false).into(), // MIM_IMMORTAL
+                    i32t.const_int(3, false).into(),       // MIM_CHAR
+                    i32t.const_int(1, false).into(),
+                    i64t.const_int(1, false).into(),
+                    i64t.const_zero().into(),
+                    i8t.const_array(&b).into(),
+                ])
+            })
+            .collect();
+        let g = self.module.add_global(at, None, "mim.letters");
+        g.set_linkage(Linkage::Internal);
+        g.set_initializer(&ty.const_array(&vals));
+        g.set_constant(true);
+        g.set_alignment(8);
+        (self.gaddr(g), at)
+    }
+
+    /// A text literal: an immortal value laid out in the program itself
+    /// (count, dtype, rank, length, desc, the bytes and a 0), so using
+    /// one is its address, with no call to make it and none to hold it.
+    fn lit_text(&self, s: &str) -> PointerValue<'ctx> {
+        self.lit_bytes(s.as_bytes(), 1)
+    }
+
+    /// A byte of a text written as a one-letter literal (`w[i] == "("`, the
+    /// checker typed it `char`): the same immortal layout, of rank 0.
+    fn lit_char(&self, c: u8) -> PointerValue<'ctx> {
+        self.lit_bytes(&[c], 0)
+    }
+
+    fn lit_bytes(&self, s: &[u8], rank: u64) -> PointerValue<'ctx> {
+        let (i64t, i32t, i8t) = (self.ctx.i64_type(), self.ctx.i32_type(), self.ctx.i8_type());
+        let bytes = self.ctx.const_string(s, true);
+        let ty = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), i64t.into(), i8t.array_type(s.len() as u32 + 1).into()], false);
+        let v = ty.const_named_struct(&[
+            i64t.const_int(1 << 62, false).into(), // MIM_IMMORTAL
+            i32t.const_int(3, false).into(),       // MIM_CHAR
+            i32t.const_int(rank, false).into(),
+            i64t.const_int(s.len() as u64, false).into(),
+            i64t.const_zero().into(),
+            bytes.into(),
+        ]);
+        let g = self.module.add_global(ty, None, "text");
+        g.set_linkage(Linkage::Internal);
+        g.set_initializer(&v);
+        g.set_constant(true);
+        g.set_unnamed_addr(true);
+        g.set_alignment(8);
+        self.gaddr(g)
     }
 
     fn intrinsic(&self, name: &str) -> R<FunctionValue<'ctx>> {
@@ -1980,7 +3661,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // (not one the function consumes: it may be gone before the end)
         let consumed = self.consumed(k);
         for (i, t) in s.params.iter().enumerate() {
-            if matches!(t, Ty::Arr(El::F64 | El::I64 | El::Bool, 0) | Ty::Obj(_)) && self.flat(*t).is_none() && !consumed.get(i).copied().unwrap_or(false) {
+            if matches!(t, Ty::Arr(El::F64 | El::I64 | El::Bool | El::U8 | El::I32 | El::F32, 0) | Ty::Obj(_)) && self.flat(*t).is_none() && !consumed.get(i).copied().unwrap_or(false) {
                 let attr = |name: &str, v: u64| self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(name), v);
                 f.add_attribute(inkwell::attributes::AttributeLoc::Param(i as u32), attr("nonnull", 0));
                 f.add_attribute(inkwell::attributes::AttributeLoc::Param(i as u32), attr("dereferenceable", self.live_bytes(*t)));
@@ -1996,6 +3677,33 @@ impl<'ctx> Cg<'ctx, '_> {
         loop {
             if let Some((k, kind)) = self.queue.pop() {
                 self.define(&k, kind)?;
+            } else if let Some(k) = self.view_queue.pop() {
+                self.define_view(&k)?;
+            } else if let Some((k, kind, j, parts)) = self.chars_queue.pop() {
+                let fv = self.chars_fns[&(k.clone(), kind, j, parts)];
+                self.chars_mode = Some((k.clone(), j));
+                self.parts_mode = parts;
+                let r = self.define_with(fv, &k, kind);
+                self.parts_mode = false;
+                self.tail_ctx = false;
+                self.chars_mode = None;
+                self.chars_slot = None;
+                self.chars_tab = None;
+                r?;
+            } else if let Some((k, kind, n)) = self.regs_queue.pop() {
+                let fv = self.regs_fns[&(k.clone(), kind)];
+                self.regs_mode = Some(n);
+                let r = self.define_with(fv, &k, kind);
+                self.regs_mode = None;
+                self.regs_in = None;
+                self.tail_ctx = false;
+                r?;
+            } else if let Some(k) = self.into_queue.pop() {
+                let fv = self.into_fns[&k];
+                self.into_buf = fv.get_last_param().map(|p| p.into_pointer_value());
+                let r = self.define_with(fv, &k, Kind::Plain);
+                self.into_buf = None;
+                r?;
             } else if let Some((k, kind)) = self.parts_queue.pop() {
                 let fv = self.parts_fns[&(k.clone(), kind)];
                 self.parts_mode = true;
@@ -2194,6 +3902,50 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// A stack slot of an arbitrary LLVM type, in the entry block.
+    /// Whether code for this target may keep lists on the stack past a
+    /// page: Windows probes big frames itself (`__chkstk`); x86-64,
+    /// AArch64 and RISC-V elsewhere are told to (`probe-stack`). Others
+    /// keep a page at most.
+    fn stack_probed(&self) -> bool {
+        let t = self.module.get_triple().as_str().to_string_lossy().to_string();
+        t.contains("windows") || ["x86_64", "aarch64", "arm64", "riscv64"].iter().any(|a| t.starts_with(a))
+    }
+
+    /// The bytes of lists a function may keep on its stack (escape.rs).
+    pub(crate) fn stack_budget_bytes(&self) -> u64 {
+        let t = self.module.get_triple().as_str().to_string_lossy().to_string();
+        if t.starts_with("bpf") || t.starts_with("nvptx") || t.starts_with("amdgcn") || t.starts_with("spirv") {
+            0
+        } else if self.stack_probed() {
+            64 << 10
+        } else {
+            4 << 10
+        }
+    }
+
+    /// A stack block for a list of up to `cap` numbers (header and
+    /// elements, laid out as a list on the heap), in the function's entry
+    /// block. A function holding any probes its stack as it grows past a
+    /// page (LLVM probes only a frame larger than that, whatever its blocks
+    /// add up to; Windows does so on its own).
+    pub(crate) fn stack_block(&self, cap: u64) -> R<PointerValue<'ctx>> {
+        let words = (mimic_ir::escape::HEADER / 8 + cap) as u32;
+        let at = self.ctx.i64_type().array_type(words);
+        let buf = self.entry_alloca_ty(at.into(), "stack_list")?;
+        // (on a cache line of its own: where it fell decided whether vector
+        // loads of its elements split across lines, and so the speed)
+        if let Some(i) = buf.as_instruction()
+            && i.get_opcode() == inkwell::values::InstructionOpcode::Alloca
+        {
+            i.set_alignment(64).map_err(|e| e.to_string())?;
+        }
+        let t = self.module.get_triple().as_str().to_string_lossy().to_string();
+        if self.stack_probed() && !t.contains("windows") && let Some(f) = self.cur_fn {
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_string_attribute("probe-stack", "inline-asm"));
+        }
+        Ok(buf)
+    }
+
     fn entry_alloca_ty(&self, t: BasicTypeEnum<'ctx>, name: &str) -> R<PointerValue<'ctx>> {
         let f = self.cur_fn.unwrap();
         let entry = f.get_first_basic_block().unwrap();
@@ -2218,9 +3970,18 @@ impl<'ctx> Cg<'ctx, '_> {
         let FnKind::User(decl) = &p.fns[k.0].kind else { return Ok(()) };
         let path = self.p.fn_path(k.0).join("::");
         self.cur_fn = Some(fv);
+        self.match_tag = None;
         self.cur_mod = self.p.fns[k.0].module;
         self.cur_fid = Some(k.0);
         self.cur_spec = Some(spec.clone());
+        self.cur_key = Some(k.clone());
+        // where it falls back to dynamic types (`mimic why`, editors), once
+        // per function (its first specialisation compiled)
+        if matches!(kind, Kind::Plain | Kind::Seq | Kind::Native | Kind::NativeSeq) && self.chars_mode.is_none() {
+            for (span, why) in types::dynamic_origins(self.p, k.0, &spec) {
+                self.note(span, "dynamic", why);
+            }
+        }
         self.cur_ret = spec.ret;
         self.ret_what = format!("return value of `{path}`");
         self.native_frame = false;
@@ -2230,12 +3991,15 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(entry);
         self.dbg_enter(fv, &path, Some(self.cur_mod), decl.span.line, false);
         self.scopes = vec![Vec::new()];
+        self.dual = None;
+        self.dual_lets = if matches!(kind, Kind::Plain | Kind::Seq) && self.chars_mode.is_none() && self.regs_mode.is_none() && !self.parts_mode { self.dual_lets(k) } else { HashSet::new() };
         self.fj_begin(fv, kind, decl)?;
         // parameters it consumes arrive owned (released at the end unless moved on)
         let sites = self.consumed_sites(k);
         let consumed = self.consumed(k);
         self.move_at.clear();
         self.move_at.extend(sites.iter().flatten());
+        self.view_pins.clear();
         for (i, prm) in decl.params.iter().enumerate() {
             let t = spec.params[i];
             let slot = self.entry_alloca(t, &prm.name)?;
@@ -2246,14 +4010,37 @@ impl<'ctx> Cg<'ctx, '_> {
             // a list (or a value of unknown type) taken over: it moves on at
             // its last use in each branch (into the `push` that grows it in
             // place, into the call that takes it)
-            if c && !m && matches!(t, Ty::Arr(_, 0) | Ty::Dyn) {
+            if c && !m && matches!(t, Ty::Arr(_, 0) | Ty::Dyn | Ty::Map(_) | Ty::Tup(_)) {
                 let at = owned::last_use_sites(&prm.name, &decl.body);
                 if !at.is_empty() {
                     self.move_at.extend(at);
                     m = true;
                 }
             }
-            self.scopes[0].push(Local { name: prm.name.clone(), slot, ty: t, owned: c, mutable: false, moves: m });
+            if matches!(t, Ty::Arr(El::I64, _))
+                && let Some(r) = self.cur_fid.and_then(|f| self.elems.get(elems::FKey::Param(f, i)))
+            {
+                self.elem_slots.insert(slot, r);
+            }
+            self.scopes[0].push(Local { name: prm.name.clone(), slot, ty: t, owned: c, mutable: false, moves: m, range: None });
+            if self.chars_mode.as_ref().is_some_and(|(_, j)| *j == i) {
+                self.chars_slot = Some(slot);
+            }
+        }
+        if self.chars_mode.is_some() {
+            // (the same table at every call, built once: marked as reading
+            // and writing no memory, so a function calling itself last, a
+            // loop once LLVM has turned the call around, fetches it once
+            // before the loop, not at every letter: caesar's make_text spent
+            // 13% here. Its letters are read only through what it gives.)
+            self.chars_tab = Some(self.letters().0);
+        }
+        // a version handed a list in registers: its length and room, after
+        // the parameters
+        if self.regs_mode.is_some() {
+            let np = decl.params.len() as u32;
+            let (len, room) = (fv.get_nth_param(np).unwrap().into_int_value(), fv.get_nth_param(np + 1).unwrap().into_int_value());
+            self.regs_in = Some((len, room));
         }
         if self.opt_level >= 2 {
             for (i, t) in spec.params.iter().enumerate() {
@@ -2352,13 +4139,46 @@ impl<'ctx> Cg<'ctx, '_> {
         if !self.tail_calls.is_empty() {
             self.tail_fns.insert(fv.get_name().to_string_lossy().into_owned());
         }
+        // a constant whose value lives on the heap (a list, text, a record):
+        // computed the first time, then that immortal value every time after
+        let cache_slot = if decl.is_const
+            && !matches!(spec.ret, Ty::I64 | Ty::F64 | Ty::Bool | Ty::F32 | Ty::I32 | Ty::Unit | Ty::Never)
+            && fixed(spec.ret).is_none()
+            && self.flat(spec.ret).is_none()
+        {
+            let g = self.module.add_global(self.ptr, None, "const");
+            g.set_linkage(Linkage::Internal);
+            g.set_initializer(&self.ptr.const_null());
+            let slot = self.gaddr(g);
+            let cached = self.b.build_load(self.ptr, slot, "cached").s()?;
+            inkwell::values::BasicValue::as_instruction_value(&cached)
+                .unwrap()
+                .set_atomic_ordering(inkwell::AtomicOrdering::Acquire)
+                .map_err(|e| e.to_string())?;
+            let cached = cached.into_pointer_value();
+            let hit = self.ctx.append_basic_block(fv, "const_hit");
+            let compute = self.ctx.append_basic_block(fv, "const_compute");
+            let have = self.b.build_is_not_null(cached, "").s()?;
+            self.b.build_conditional_branch(have, hit, compute).s()?;
+            self.b.position_at_end(hit);
+            self.ret(V::P(cached, true))?;
+            self.b.position_at_end(compute);
+            Some(slot)
+        } else {
+            None
+        };
         // through the Mimic IR, when it covers the function (MIMIC_IR, ir.rs)
         let (use_ir, print_ir) = ir::wanted();
+        let use_ir = use_ir && cache_slot.is_none() && self.chars_mode.is_none();
         // (MIMIC_IR_ONLY=text: only functions whose path holds it, to find
         // which function an IR difference comes from)
         let only = std::env::var("MIMIC_IR_ONLY").ok();
         // (not in coverage builds: the IR counts no lines)
-        let lowered = if use_ir && !self.parts_mode && self.cov.is_none() && matches!(kind, Kind::Plain | Kind::Seq | Kind::Native | Kind::NativeSeq) && self.fj.quiet() && only.as_ref().is_none_or(|o| path.contains(o.as_str())) {
+        // (in a build with debug info, a function taking a map stays on the
+        // old path, as it did before maps had an IR type: the IR gives its
+        // `let`s no debug variables yet, and the debugger showed them there)
+        let dbg_map = self.dbg.is_some() && spec.params.iter().any(|t| matches!(t, Ty::Map(_)));
+        let lowered = if use_ir && !dbg_map && self.cov.is_none() && matches!(kind, Kind::Plain | Kind::Seq | Kind::Native | Kind::NativeSeq) && self.fj.quiet() && only.as_ref().is_none_or(|o| path.contains(o.as_str())) {
             let takes = self.consumed(k);
             mimic_ir::lower::function(self.p, k.0, spec.clone(), &takes, self).filter(|f| match mimic_ir::verify(f) {
                 Ok(()) => true,
@@ -2378,9 +4198,21 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.ir_body(f)?
             }
             None => {
+                // (a version handed a list in registers, compiled without
+                // the IR after all: the length written back first)
+                if let (Some(n), Some((len, _))) = (self.regs_mode, self.regs_in.take()) {
+                    self.reg_sync(fv.get_nth_param(n as u32).unwrap().into_pointer_value(), len)?;
+                }
                 self.tail_ctx = self.parts_mode;
                 self.block(&decl.body)?
             }
+        };
+        let v = match cache_slot {
+            Some(slot) if !self.terminated() => {
+                let b = self.own(self.boxed(v)?)?;
+                self.call_rt_ptr("mim_lit_list", &[slot.into(), self.basic(b).into()])?
+            }
+            _ => v,
         };
         self.body_exit = None;
         if !self.terminated() {
@@ -2403,6 +4235,12 @@ impl<'ctx> Cg<'ctx, '_> {
     /// Convert to the return type, release every owned local, and return.
     fn ret(&mut self, v: V<'ctx>) -> R<()> {
         if self.parts_mode {
+            // (the IR gives the parts themselves: see ir.rs, Op::Record)
+            if let V::R(sv, Ty::Tup(_)) = v
+                && self.flat(self.cur_ret).is_none()
+            {
+                return self.ret_parts(sv);
+            }
             let es = self.parts_tys(self.cur_ret).ok_or("internal compiler error: not a tuple of parts")?;
             let sv = self.unpack_parts(v, &es)?;
             return self.ret_parts(sv);
@@ -2550,6 +4388,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let saved_what = std::mem::take(&mut self.ret_what);
         let saved_futures = std::mem::take(&mut self.futures);
         let saved_kind = std::mem::replace(&mut self.cur_kind, Kind::Plain);
+        let saved_takes = std::mem::take(&mut self.take_fields);
         // (a function made inside one returning parts returns its own way)
         let saved_parts = (std::mem::replace(&mut self.parts_mode, false), std::mem::replace(&mut self.tail_ctx, false), self.want_parts_site.take());
         let saved_dbg = self.dbg_save();
@@ -2572,6 +4411,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.ret_what = saved_what;
         self.futures = saved_futures;
         self.cur_kind = saved_kind;
+        self.take_fields = saved_takes;
         if let Some(bb) = saved_bb {
             self.b.position_at_end(bb);
         }
@@ -2884,7 +4724,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 "isize" | "usize" => self.size.into(),
                 _ => self.ctx.i64_type().into(),
             },
-            Type::Ptr(..) | Type::Array(..) | Type::Fn(..) | Type::App(..) | Type::Map(..) | Type::Tuple(..) => self.ptr.into(),
+            Type::Ptr(..) | Type::Array(..) | Type::Sized(..) | Type::Fn(..) | Type::App(..) | Type::Map(..) | Type::Tuple(..) => self.ptr.into(),
         }
     }
 
@@ -2972,7 +4812,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 } else if !self.tail_calls.is_empty() {
                     // (a function that calls itself last: checked for the
                     // null an early release left, see release_out)
-                    self.release_out(cur.into_pointer_value())?;
+                    self.release_typed(cur.into_pointer_value(), l.ty)?;
                 } else {
                     self.call_rt("mim_release", &[cur.into()])?;
                 }
@@ -2981,13 +4821,52 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(())
     }
 
+    /// `let name = value`, read once after it, on the right of an `and` /
+    /// `or` (reached through operators, calls, primitives and indexing only:
+    /// nothing that binds names on the way), with only pure `let`s between:
+    /// computed there instead, when that side is. The value is pure, and
+    /// nothing after it binds a name it reads, so it means the same there;
+    /// not computed when not needed, the "lazy `let`" of design.md.
+    fn sink_candidate(&self, name: &str, value: &Expr, rest: &[Stmt], tail: Option<&Expr>) -> bool {
+        let Some(tail) = tail else { return false };
+        if self.lookup(name).is_some() || self.p.resolve(self.cur_mod, &[name.to_string()]).is_ok() {
+            return false;
+        }
+        let mut reads: Vec<String> = Vec::new();
+        value.walk(&mut |x| {
+            if let ExprKind::Path(p) = &x.kind
+                && p.len() == 1
+            {
+                reads.push(p[0].clone());
+            }
+        });
+        let mut uses = 0;
+        let mut site = None;
+        let mut look = |e: &Expr| {
+            e.walk(&mut |x| uses += matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name) as usize);
+            site = site.or_else(|| cond_use(e, name, false));
+        };
+        for s in rest {
+            let Stmt::Let { name: n, value: v, .. } = s else { return false };
+            if n == name || reads.contains(n) || !self.purity.expr_is_pure(self.p, self.cur_mod, self.cur_fid, v) {
+                return false;
+            }
+            look(v);
+        }
+        look(tail);
+        uses == 1 && site == Some(true) && self.purity.expr_is_pure(self.p, self.cur_mod, self.cur_fid, value)
+    }
+
     fn block(&mut self, b: &Block) -> R<V<'ctx>> {
         // (the tail of a function returning parts: returned from here)
         let tail_here = std::mem::take(&mut self.tail_ctx);
         self.scopes.push(Vec::new());
+        // texts only looked into, kept as views (view.rs)
+        self.view_lets(b);
         // the end of `main`: the process exits next (see Cg::exit_fid)
         let at_exit = self.body_exit == Some(self.scopes.len());
         let lazy_mark = self.lazies.len();
+        let sunk_mark = self.sunk.len();
         // implicit futures started in this block and not awaited yet
         let mut pending: Vec<Pending<'ctx>> = Vec::new();
         self.futures.push(Vec::new());
@@ -3005,6 +4884,14 @@ impl<'ctx> Cg<'ctx, '_> {
             if pending.is_empty() {
                 self.fork_lets(&b.stmts[i..])?;
             }
+            // `let cs = chars(s)`: the text itself where it is ASCII (chars.rs)
+            if let Stmt::Let { name, mutable: false, value, .. } = s
+                && self.dual_lets.contains(&id(value))
+                && self.dual.is_none()
+            {
+                self.dual_bind(name, value)?;
+                continue;
+            }
             // `let x = f(…)` with only overlapping effects: start it, await at first use
             if let Stmt::Let { name, mutable: false, value, .. } = s
                 && let Some(p) = self.start_future(s, name, value)?
@@ -3018,6 +4905,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 && self.lazy_candidate(name, value, &b.stmts[i + 1..], b.tail.as_deref())
             {
                 self.lazies.push((name.clone(), value as *const Expr));
+                continue;
+            }
+            // a pure `let` read once, on the right of an `and` / `or`: computed
+            // there, only when that side is (`all(rows ¨ ok) and all(columns ¨
+            // ok)` builds no columns once a row fails)
+            if let Stmt::Let { name, mutable: false, ty: None, value, .. } = s
+                && self.sink_candidate(name, value, &b.stmts[i + 1..], b.tail.as_deref())
+            {
+                self.sunk.push((name.clone(), value as *const Expr));
                 continue;
             }
             *self.futures.last_mut().unwrap() = pending.clone(); // for `return`s inside
@@ -3042,9 +4938,14 @@ impl<'ctx> Cg<'ctx, '_> {
             // (only a function's result, which nothing else holds: a tuple
             // a variable still holds, `let (i, open, jump) = s`, keeps its
             // parts, and moving those of a `settle`'s state gained nothing
-            // but code)
+            // but code; one taken over at this, its last use, owned.rs
+            // tuple_taken, is released once its parts are read: they move)
+            let taken_here = |cg: &Self, value: &Expr| match &value.kind {
+                ExprKind::Path(p) if p.len() == 1 => cg.lookup(&p[0]).is_some_and(|l| l.owned && l.moves && matches!(l.ty, Ty::Tup(_))) && cg.move_at.contains(&id(value)),
+                _ => false,
+            };
             if let Stmt::LetTuple { names, value, .. } = s
-                && matches!(value.kind, ExprKind::Call { .. })
+                && (matches!(value.kind, ExprKind::Call { .. }) || taken_here(self, value))
             {
                 for n in names.iter().filter(|n| *n != "_") {
                     if let Some(site) = self.let_move_site(n, &b.stmts[i + 1..], b.tail.as_deref()) {
@@ -3093,6 +4994,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let v = self.own(v)?;
         let scope = self.scopes.pop().unwrap();
         self.lazies.truncate(lazy_mark);
+        self.sunk.truncate(sunk_mark);
         if !self.terminated() && !at_exit {
             self.release_scope(&scope)?;
         }
@@ -3159,7 +5061,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let slot = self.entry_alloca(p.ty, &p.name)?;
         self.b.build_store(slot, self.basic(v)).s()?;
         let owned = matches!(v, V::P(..));
-        self.scopes.last_mut().unwrap().push(Local { name: p.name, slot, ty: p.ty, owned, mutable: false, moves: false });
+        self.scopes.last_mut().unwrap().push(Local { name: p.name, slot, ty: p.ty, owned, mutable: false, moves: false, range: None });
         Ok(())
     }
 
@@ -3169,18 +5071,47 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         self.cover(stmt_span(s))?;
         match s {
+            Stmt::Let { name, value, .. } if self.view_let_ids.contains(&id(s)) && !self.fj.pre.contains_key(&id(value)) && self.view_stable(value) => {
+                self.view_let(name, value)?;
+            }
             Stmt::Let { name, mutable, value, span, .. } => {
                 let v = self.expr(value)?;
                 let t = self.cur_spec.as_ref().and_then(|sp| sp.lets.get(&id(s)).copied()).unwrap_or(Ty::Dyn);
+                let v = self.typed_map_lit(v, value, t)?;
                 let what = if matches!(&value.kind, ExprKind::Path(p) if p.len() == 1 && p[0].contains('·')) { format!("parameter `{name}`") } else { format!("`let {name}`") };
                 let v = self.as_ty(v, t, &what)?;
+                // a sized list longer than registers hold (`[i64 × 81]`): its
+                // length checked here, as a shorter one's is
+                if let Stmt::Let { ty: Some(mimic_syntax::ast::Type::Sized(_, n, _)), .. } = s
+                    && matches!(t, Ty::Arr(_, 0))
+                    && let V::P(p, _) = v
+                {
+                    let w = self.b.build_global_string_ptr(&what, "").s()?;
+                    self.call_rt("mim_sized_len", &[p.into(), self.ctx.i64_type().const_int(*n, false).into(), w.as_pointer_value().into()])?;
+                }
                 let v = self.own(v)?;
                 let slot = self.entry_alloca(t, name)?;
                 self.b.build_store(slot, self.basic(v)).s()?;
                 self.dbg_var(name, slot, t, span.line, None);
+                let range = if !*mutable && t == Ty::I64 { self.range_of(value) } else { None };
+                if !*mutable && t == Ty::I64 && range.is_none() {
+                    self.defs.insert(slot, value.clone());
+                }
                 let owned = matches!(v, V::P(..));
                 let moves = std::mem::take(&mut self.let_moves);
-                self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot, ty: t, owned, mutable: *mutable, moves });
+                if !*mutable
+                    && matches!(t, Ty::Arr(El::I64, _))
+                    && let Some(r) = self.elems.get(elems::FKey::Let(id(s)))
+                {
+                    self.elem_slots.insert(slot, r);
+                }
+                if !*mutable
+                    && matches!(t, Ty::Arr(El::I64, _))
+                    && let Some(xs) = range::const_list(value)
+                {
+                    self.const_slots.insert(slot, xs.into());
+                }
+                self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot, ty: t, owned, mutable: *mutable, moves, range });
             }
             Stmt::Assign { name, index, value, .. } => {
                 let (slot, t) = {
@@ -3189,16 +5120,101 @@ impl<'ctx> Cg<'ctx, '_> {
                 };
                 match index {
                     None => {
-                        let v = self.expr(value)?;
+                        // `s = { s with … }`: the record taken from the slot
+                        // (its old value is the new one's, not released)
+                        let takes = matches!(&value.kind, ExprKind::With { base, .. } if matches!(&base.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == *name))
+                            && matches!(t, Ty::Obj(_))
+                            && self.flat(t).is_none();
+                        if takes {
+                            self.take_var = Some(name.clone());
+                            self.took_var = false;
+                        }
+                        let v = self.expr(value);
+                        self.take_var = None;
+                        let v = v?;
+                        let v = self.typed_map_lit(v, value, t)?;
                         let v = self.as_ty(v, t, &format!("`{name}`"))?;
                         let v = self.own(v)?;
-                        if matches!(v, V::P(..)) {
+                        if std::mem::take(&mut self.took_var) {
+                            self.b.build_store(slot, self.basic(v)).s()?;
+                        } else if matches!(v, V::P(..)) {
                             let old = self.b.build_load(self.ptr, slot, "").s()?;
                             self.b.build_store(slot, self.basic(v)).s()?;
                             self.call_rt("mim_release", &[old.into()])?;
                         } else {
                             self.b.build_store(slot, self.basic(v)).s()?;
                         }
+                    }
+                    // `g[r][c] = v` (the parser's `g[r] = put(g[r], c, v)`):
+                    // one runtime call down the whole path, each level written
+                    // in place unless shared, so the row is never read out and
+                    // copied while the list still holds it
+                    Some(i) if fixed(t).is_none() && let Some((idxs, leaf)) = set_chain(name, i, value) => {
+                        let n = idxs.len();
+                        let arr_ty = self.ptr.array_type(n as u32);
+                        let arr = self.entry_alloca_ty(arr_ty.into(), "path")?;
+                        let mut tmps = Vec::with_capacity(n);
+                        for (k, e) in idxs.iter().enumerate() {
+                            let iv = self.expr(e)?;
+                            let iv = self.boxed(iv)?;
+                            let at = unsafe { self.b.build_in_bounds_gep(arr_ty, arr, &[self.ctx.i32_type().const_zero(), self.ctx.i32_type().const_int(k as u64, false)], "").s()? };
+                            self.b.build_store(at, self.basic(iv)).s()?;
+                            tmps.push(iv);
+                        }
+                        let v = self.expr(leaf)?;
+                        let v = self.boxed(v)?;
+                        let cur = self.b.build_load(self.ptr, slot, "").s()?;
+                        let nv = self.ctx.i64_type().const_int(n as u64, false);
+                        let out = self.call_rt_ptr("mim_set_in_v", &[cur.into(), nv.into(), arr.into(), self.basic(v).into()])?;
+                        self.b.build_store(slot, self.basic(out)).s()?;
+                        for iv in tmps {
+                            self.drop_tmp(iv)?;
+                        }
+                        self.drop_tmp(v)?;
+                    }
+                    // a list the loop around only reads and writes element by
+                    // element (loop_lists): its kind and count checked at the
+                    // loop's start, so here a bounds check and a store; else
+                    // the general way
+                    Some(i)
+                        if self.ty_of(i) == Ty::I64
+                            && let Some(ll) = self.loop_lists.iter().rev().find(|(n, _)| n == name).map(|x| x.1)
+                            && match ll.el {
+                                El::I64 => self.ty_of(value) == Ty::I64,
+                                El::F64 => matches!(self.ty_of(value), Ty::F64 | Ty::I64),
+                                _ => false,
+                            } =>
+                    {
+                        let i64t = self.ctx.i64_type();
+                        let iv = self.expr(i)?;
+                        let iv = self.to_i64(iv)?;
+                        let v = self.expr(value)?;
+                        let x: BasicValueEnum = if ll.el == El::F64 { self.to_f64(v)?.into() } else { self.to_i64(v)?.into() };
+                        let inside = self.b.build_int_compare(IntPredicate::ULT, iv, ll.len, "").s()?;
+                        let ok = self.b.build_and(ll.fast, inside, "").s()?;
+                        let f = self.cur_fn.unwrap();
+                        let fast_bb = self.ctx.append_basic_block(f, "loop_set");
+                        let slow_bb = self.ctx.append_basic_block(f, "loop_set_slow");
+                        let done_bb = self.ctx.append_basic_block(f, "loop_set_done");
+                        self.b.build_conditional_branch(ok, fast_bb, slow_bb).s()?;
+                        self.b.position_at_end(fast_bb);
+                        let list = self.b.build_load(self.ptr, ll.slot, "").s()?.into_pointer_value();
+                        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), list, &[self.ctx.i32_type().const_int(1, false)], "data").s()? };
+                        let et: BasicTypeEnum = if ll.el == El::F64 { self.ctx.f64_type().into() } else { i64t.into() };
+                        let at = unsafe { self.b.build_in_bounds_gep(et, data, &[iv], "").s()? };
+                        let st = self.b.build_store(at, x).s()?;
+                        self.tbaa(st, "elem")?;
+                        self.b.build_unconditional_branch(done_bb).s()?;
+                        self.b.position_at_end(slow_bb);
+                        let cur = self.b.build_load(self.ptr, ll.slot, "").s()?;
+                        let bi = self.boxed(V::I(iv))?;
+                        let bx = self.boxed(self.val_of(x, if ll.el == El::F64 { Ty::F64 } else { Ty::I64 }, true))?;
+                        let out = self.call_rt_ptr("mim_set_index_v", &[cur.into(), self.basic(bi).into(), self.basic(bx).into()])?;
+                        self.b.build_store(ll.slot, self.basic(out)).s()?;
+                        self.drop_tmp(bi)?;
+                        self.drop_tmp(bx)?;
+                        self.b.build_unconditional_branch(done_bb).s()?;
+                        self.b.position_at_end(done_bb);
                     }
                     // an element of a list in registers: checked against its
                     // known length, stored in place
@@ -3245,6 +5261,64 @@ impl<'ctx> Cg<'ctx, '_> {
                             Ok(cg.basic(r).into_pointer_value())
                         })?;
                         self.b.build_store(slot, out).s()?;
+                    }
+                    // `m[k] = … m[k] …`, `m[k] = … (if has(m, k) { m[k] }
+                    // else { d }) …`: one probe, the value computed and
+                    // stored in its place
+                    Some(i) if self.cur_fn.is_some() && self.map_cells_plan(name, t, i, value).is_some() => {
+                        let (class, vk, cells, d) = self.map_cells_plan(name, t, i, value).unwrap();
+                        let i64t = self.ctx.i64_type();
+                        let (k, held) = self.map_key(class, i)?;
+                        let dw = match d {
+                            Some(d) => {
+                                let dv = self.expr(d)?;
+                                self.to_word(dv, vk)?
+                            }
+                            None => i64t.const_zero(),
+                        };
+                        let vkc = i64t.const_int(vk, false);
+                        let p = self.call_rt(&format!("mim_map_ref_{class}w"), &[slot.into(), k, vkc.into(), dw.into(), i64t.const_int(d.is_none() as u64, false).into()])?.ok_or("internal compiler error: mim_map_ref gave nothing")?.into_pointer_value();
+                        let f = self.cur_fn.unwrap();
+                        let fast_bb = self.ctx.append_basic_block(f, "cell");
+                        let slow_bb = self.ctx.append_basic_block(f, "cell_slow");
+                        let done_bb = self.ctx.append_basic_block(f, "cell_done");
+                        let none = self.b.build_is_null(p, "").s()?;
+                        self.b.build_conditional_branch(none, slow_bb, fast_bb).s()?;
+                        self.b.position_at_end(fast_bb);
+                        self.map_cells.push((cells, Cell::At(p), vk));
+                        let v = self.expr(value);
+                        self.map_cells.pop();
+                        let w = self.to_word(v?, vk)?;
+                        self.b.build_store(p, w).s()?;
+                        self.b.build_unconditional_branch(done_bb).s()?;
+                        self.b.position_at_end(slow_bb);
+                        let v = self.expr(value)?;
+                        let w = self.to_word(v, vk)?;
+                        let cur = self.b.build_load(self.ptr, slot, "").s()?;
+                        let out = self.call_rt_ptr(&format!("mim_map_set_{class}w"), &[cur.into(), k, w.into(), vkc.into()])?;
+                        self.b.build_store(slot, self.basic(out)).s()?;
+                        self.b.build_unconditional_branch(done_bb).s()?;
+                        self.b.position_at_end(done_bb);
+                        if let Some(h) = held {
+                            self.drop_tmp(h)?;
+                        }
+                    }
+                    // into a map keyed by numbers or texts, of numbers or
+                    // truth values: the key and the value as themselves, a
+                    // value already there changed in place, a new one added
+                    // unboxed where the map keeps it so
+                    Some(i) if map_key_class(t).is_some_and(|c| key_fits(c, self.ty_of(i))) && map_val_word(t).is_some_and(|(vt, _)| self.ty_of(value) == vt) && self.cur_fn.is_some() => {
+                        let class = map_key_class(t).unwrap();
+                        let (_, vk) = map_val_word(t).unwrap();
+                        let (k, held) = self.map_key(class, i)?;
+                        let v = self.expr(value)?;
+                        let w = self.to_word(v, vk)?;
+                        let cur = self.b.build_load(self.ptr, slot, "").s()?;
+                        let out = self.call_rt_ptr(&format!("mim_map_set_{class}w"), &[cur.into(), k, w.into(), self.ctx.i64_type().const_int(vk, false).into()])?;
+                        self.b.build_store(slot, self.basic(out)).s()?;
+                        if let Some(h) = held {
+                            self.drop_tmp(h)?;
+                        }
                     }
                     Some(i) => {
                         let iv = self.expr(i)?;
@@ -3298,6 +5372,32 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
             }
             Stmt::LetTuple { names, value, .. } if self.let_tuple_in_regs(s, names, value)? => {}
+            // `let (x, b, prev) = (t.a[t.i], t.b, t.row)`: each part
+            // evaluated in order, then bound (no tuple made, nothing boxed)
+            Stmt::LetTuple { names, value, .. } if matches!(&value.kind, ExprKind::Tuple(xs) if xs.len() == names.len()) => {
+                let ExprKind::Tuple(xs) = &value.kind else { unreachable!() };
+                let mut parts = Vec::new();
+                for (i, x) in xs.iter().enumerate() {
+                    let v = self.expr(x)?;
+                    if names[i] == "_" {
+                        self.drop_tmp(v)?;
+                        parts.push(None);
+                        continue;
+                    }
+                    let t = self.cur_spec.as_ref().and_then(|sp| sp.tuple_lets.get(&(id(s), i)).copied()).unwrap_or(Ty::Dyn);
+                    let fv = self.as_ty(v, t, &format!("`{}`", names[i]))?;
+                    let fv = self.own(fv)?;
+                    parts.push(Some((fv, t)));
+                }
+                for (n, p) in names.iter().zip(parts) {
+                    let Some((fv, t)) = p else { continue };
+                    let slot = self.entry_alloca(t, n)?;
+                    self.b.build_store(slot, self.basic(fv)).s()?;
+                    let owned = matches!(fv, V::P(..));
+                    let moves = owned && self.tuple_moves.contains(n);
+                    self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: t, owned, mutable: false, moves, range: None });
+                }
+            }
             Stmt::LetTuple { names, value, .. } => {
                 // a call of a function returning parts: each part straight
                 // into its variable (no tuple made)
@@ -3324,7 +5424,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.b.build_store(slot, self.basic(fv)).s()?;
                         let owned = matches!(fv, V::P(..));
                         let moves = owned && self.tuple_moves.contains(&n.to_string());
-                        self.scopes.last_mut().unwrap().push(Local { name: n.to_string(), slot, ty: t, owned, mutable: false, moves });
+                        self.scopes.last_mut().unwrap().push(Local { name: n.to_string(), slot, ty: t, owned, mutable: false, moves, range: None });
                     }
                     return Ok(());
                 }
@@ -3343,7 +5443,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         let slot = self.entry_alloca(t, n)?;
                         self.b.build_store(slot, self.basic(fv)).s()?;
                         let owned = matches!(fv, V::P(..));
-                        self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: t, owned, mutable: false, moves: false });
+                        self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: t, owned, mutable: false, moves: false, range: None });
                     }
                     return Ok(());
                 }
@@ -3359,9 +5459,69 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.b.build_store(slot, self.basic(fv)).s()?;
                     let owned = matches!(fv, V::P(..));
                     let moves = owned && self.tuple_moves.contains(n);
-                    self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: t, owned, mutable: false, moves });
+                    self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: t, owned, mutable: false, moves, range: None });
                 }
                 self.drop_tmp(b)?;
+            }
+            // `while cond { … }`: the test, the body, back to the test;
+            // `break` goes to the end
+            Stmt::While { cond, body, .. } => {
+                let f = self.cur_fn.ok_or("internal compiler error: a loop outside a function")?;
+                // `let mut` lists of numbers the loop only reads and writes
+                // element by element: held once from here, their kind and
+                // length checked once (an element write in the loop is then
+                // a bounds check and a store, no atomic count read)
+                let mark = self.loop_lists.len();
+                if self.opt_level >= 2 {
+                    for name in element_only_names(cond, body) {
+                        let Some((slot, lt, mutable)) = self.lookup(&name).map(|l| (l.slot, l.ty, l.mutable)) else { continue };
+                        let Ty::Arr(el @ (El::I64 | El::F64), 0) = lt else { continue };
+                        if !mutable {
+                            continue;
+                        }
+                        let i64t = self.ctx.i64_type();
+                        let lf = self.module.get_function("mim_loop_list").unwrap_or_else(|| {
+                            self.module.add_function("mim_loop_list", self.ptr.fn_type(&[self.ptr.into(), self.ctx.i32_type().into(), self.ptr.into()], false), Some(Linkage::External))
+                        });
+                        // (the list in, the list out, as a store: the
+                        // variable's slot stays a register)
+                        let len_slot = self.entry_alloca(Ty::I64, "loop_len")?;
+                        let cur = self.b.build_load(self.ptr, slot, "").s()?;
+                        let out = self.b.build_call(lf, &[cur.into(), self.ctx.i32_type().const_int(fuse::dtype_of(el) as u64, false).into(), len_slot.into()], "").s()?.try_as_basic_value().basic().unwrap();
+                        self.b.build_store(slot, out).s()?;
+                        let len = self.b.build_load(i64t, len_slot, "len").s()?.into_int_value();
+                        let fast = self.b.build_int_compare(IntPredicate::SGE, len, i64t.const_zero(), "fast").s()?;
+                        self.loop_lists.push((name, LoopList { slot, fast, len, el }));
+                    }
+                }
+                let head = self.ctx.append_basic_block(f, "while");
+                let body_bb = self.ctx.append_basic_block(f, "while_body");
+                let done = self.ctx.append_basic_block(f, "while_done");
+                self.b.build_unconditional_branch(head).s()?;
+                self.b.position_at_end(head);
+                let c = self.expr(cond)?;
+                let bit = self.truth(c)?;
+                self.b.build_conditional_branch(bit, body_bb, done).s()?;
+                self.b.position_at_end(body_bb);
+                self.loops.push((done, self.scopes.len()));
+                let v = self.block(body);
+                self.loops.pop();
+                let v = v?;
+                if !self.terminated() {
+                    self.drop_tmp(v)?;
+                    self.b.build_unconditional_branch(head).s()?;
+                }
+                self.b.position_at_end(done);
+                self.loop_lists.truncate(mark);
+            }
+            // (the locals of the scopes inside the loop released, as a
+            // block's end would)
+            Stmt::Break(_) => {
+                let (done, depth) = *self.loops.last().ok_or("internal compiler error: `break` outside a loop")?;
+                for k in (depth..self.scopes.len()).rev() {
+                    self.release_scope(&self.scopes[k])?;
+                }
+                self.b.build_unconditional_branch(done).s()?;
             }
             Stmt::LetElse { name, value, els, .. } => {
                 let v = self.expr(value)?;
@@ -3388,7 +5548,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let slot = self.entry_alloca(t, name)?;
                 self.b.build_store(slot, self.basic(fv)).s()?;
                 let owned = matches!(fv, V::P(..));
-                self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot, ty: t, owned, mutable: false, moves: false });
+                self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot, ty: t, owned, mutable: false, moves: false, range: None });
             }
         }
         Ok(())
@@ -3416,10 +5576,34 @@ impl<'ctx> Cg<'ctx, '_> {
         let rt = if rt == Ty::Never { Ty::Dyn } else { rt };
         let mut all: Vec<Ty> = pts.clone();
         all.extend(caps.iter().map(|(_, t)| *t));
+        // (row and column as two more arguments: see `pending_split`)
+        let split_w = self.pending_split.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64)).and_then(|w| caps.iter().position(|(n, _)| *n == w));
+        let mut sig = all.clone();
+        if split_w.is_some() {
+            sig.extend([Ty::I64, Ty::I64]);
+        }
+        let stack_cap = self.pending_stack.take().filter(|_| matches!(body.kind, ExprKind::Prim { prim: Prim::Each, .. }) && matches!(rt, Ty::Arr(El::I64 | El::F64, _)) && fixed(rt).is_none());
+        if stack_cap.is_some() {
+            sig.push(Ty::Arr(El::I64, 0));
+        }
         self.lambdas += 1;
-        let f = self.module.add_function(&format!("_mimic_each_{}", self.lambdas), self.fn_type(&all, rt), Some(Linkage::Internal));
+        let f = self.module.add_function(&format!("_mimic_each_{}", self.lambdas), self.fn_type(&sig, rt), Some(Linkage::Internal));
         let names: Vec<String> = params.iter().cloned().chain(caps.iter().map(|(n, _)| n.clone())).collect();
-        self.in_new_fn(f, |cg| {
+        // a captured number keeps its range; `⍳ (≢ xs) ¨ (c => …)`: `c` is
+        // below `≢ xs` (the facts of the enclosing function set aside)
+        let mut ranges: Vec<Option<range::Range>> = vec![None; params.len()];
+        ranges.extend(caps.iter().map(|(n, _)| self.lookup(n).and_then(|l| l.range)));
+        let mut cap_elems: Vec<Option<range::Range>> = vec![None; params.len()];
+        cap_elems.extend(caps.iter().map(|(n, _)| self.lookup(n).and_then(|l| self.elem_slots.get(&l.slot).copied())));
+        let mut cap_consts: Vec<Option<std::rc::Rc<[i64]>>> = vec![None; params.len()];
+        cap_consts.extend(caps.iter().map(|(n, _)| self.lookup(n).and_then(|l| self.const_slots.get(&l.slot).cloned())));
+        let below_of = self.pending_below.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64)).and_then(|(l, kinded)| caps.iter().position(|(n, _)| *n == l).map(|k| (params.len() + k, kinded)));
+        let iota = self.pending_iota.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64));
+        let rt_skip = std::mem::take(&mut self.rt_skip);
+        let facts = (std::mem::take(&mut self.below), std::mem::take(&mut self.ge), std::mem::take(&mut self.kinded));
+        let rt_facts = (self.iota_param.take(), std::mem::take(&mut self.rt_caps), std::mem::take(&mut self.hdr_pre));
+        let outer_split = self.split.take();
+        let r = self.in_new_fn(f, |cg| {
             cg.cur_ret = rt;
             cg.ret_what = "lambda result".into();
             // the kernel already runs in parallel: calls stay native (not the
@@ -3434,16 +5618,81 @@ impl<'ctx> Cg<'ctx, '_> {
                 if owned {
                     let sites = owned::move_site(name, &[body.as_ref()]).map(|s| vec![s]).or_else(|| owned::tail_with_sites_expr(name, body)).unwrap_or_default();
                     cg.move_at.extend(sites);
+                    if matches!(pt, Ty::Tup(_)) {
+                        cg.take_fields = tuple_takes(name, body);
+                    }
                 }
-                locals.push(Local { name: name.clone(), slot, ty: *pt, owned, mutable: false, moves: owned });
+                if let Some(r) = cap_elems[i] {
+                    cg.elem_slots.insert(slot, r);
+                }
+                if let Some(xs) = cap_consts[i].clone() {
+                    cg.const_slots.insert(slot, xs);
+                }
+                locals.push(Local { name: name.clone(), slot, ty: *pt, owned, mutable: false, moves: owned, range: ranges[i] });
+            }
+            if let Some((k, kinded)) = below_of {
+                cg.below.push((locals[0].slot, locals[k].slot));
+                if kinded {
+                    cg.kinded.push(locals[k].slot);
+                    // and so known to LLVM: the lambda runs for an element,
+                    // so the list is not empty, and its kind was checked;
+                    // reads of it in functions inlined here lose that test
+                    if let Some(el) = fuse::index_el(locals[k].ty) {
+                        let p = f.get_nth_param(k as u32).unwrap();
+                        if p.is_pointer_value() {
+                            let i64t = cg.ctx.i64_type();
+                            let kp = cg.b.build_struct_gep(cg.val_ty(), p.into_pointer_value(), 1, "").s()?;
+                            let kind = cg.b.build_load(i64t, kp, "kind").s()?;
+                            cg.tbaa(kind, "header")?;
+                            let eq = cg.b.build_int_compare(IntPredicate::EQ, kind.into_int_value(), i64t.const_int(cg.kind_want(el), false), "").s()?;
+                            let a = Intrinsic::find("llvm.assume").ok_or("no llvm.assume")?.get_declaration(&cg.module, &[]).ok_or("no llvm.assume")?;
+                            cg.b.build_call(a, &[eq.into()], "").s()?;
+                        }
+                    }
+                }
+            }
+            // a captured list lives through the kernel: its header may be
+            // read early, and its checks leave the loop
+            for (i, pt) in all.iter().enumerate().skip(params.len()) {
+                cg.assume_params_live(f.get_nth_param(i as u32).unwrap(), *pt)?;
+                let p = f.get_nth_param(i as u32).unwrap();
+                if fuse::index_el(*pt).is_some() && p.is_pointer_value() {
+                    let (i64t, p) = (cg.ctx.i64_type(), p.into_pointer_value());
+                    let kp = cg.b.build_struct_gep(cg.val_ty(), p, 1, "").s()?;
+                    let kind = cg.b.build_load(i64t, kp, "kind").s()?;
+                    cg.tbaa(kind, "header")?;
+                    let lp = cg.b.build_struct_gep(cg.val_ty(), p, 3, "").s()?;
+                    let len = cg.b.build_load(i64t, lp, "len").s()?;
+                    cg.tbaa(len, "header")?;
+                    cg.hdr_pre.insert(locals[i].slot, (kind.into_int_value(), len.into_int_value()));
+                }
+            }
+            if !own_first && !rt_skip {
+                cg.rt_caps = locals[params.len()..].iter().map(|l| l.slot).collect();
+                cg.iota_param = iota.map(|(a, n)| (locals[0].slot, a, n));
+            }
+            if let Some(k) = split_w {
+                let n = all.len() as u32;
+                let (si, sj) = (f.get_nth_param(n).unwrap().into_int_value(), f.get_nth_param(n + 1).unwrap().into_int_value());
+                cg.split = Some((locals[0].slot, locals[params.len() + k].slot, si, sj));
             }
             cg.scopes = vec![locals];
-            let v = cg.expr(body)?;
+            if let Some(cap) = stack_cap {
+                let buf = f.get_nth_param(sig.len() as u32 - 1).unwrap().into_pointer_value();
+                cg.stack_out = Some((buf, cap));
+            }
+            let v = cg.expr(body);
+            cg.stack_out = None;
+            let v = v?;
             if !cg.terminated() {
                 cg.ret(v)?;
             }
             Ok(())
-        })?;
+        });
+        self.split = outer_split;
+        (self.below, self.ge, self.kinded) = facts;
+        (self.iota_param, self.rt_caps, self.hdr_pre) = rt_facts;
+        r?;
         Ok((f, pts, rt))
     }
 
@@ -3464,7 +5713,7 @@ impl<'ctx> Cg<'ctx, '_> {
             for (i, (name, pt)) in params.iter().zip(&pts).enumerate() {
                 let slot = cg.entry_alloca(*pt, name)?;
                 cg.b.build_store(slot, f.get_nth_param(i as u32).unwrap()).s()?;
-                locals.push(Local { name: name.clone(), slot, ty: *pt, owned: false, mutable: false, moves: false });
+                locals.push(Local { name: name.clone(), slot, ty: *pt, owned: false, mutable: false, moves: false, range: None });
             }
             cg.scopes = vec![locals];
             let v = cg.expr(body)?;
@@ -3500,11 +5749,17 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         // a record on the heap is handed to the step, which may change it
         // in place (it holds the only reference); anything else is lent
-        let own_state = matches!(st, Ty::Obj(_)) && self.flat(st).is_none() && self.in_place_ok();
+        // (and a list of flat records: `ps ¨ move` then writes each record
+        // over the old one)
+        let own_state = ((matches!(st, Ty::Obj(_) | Ty::Tup(_)) && self.flat(st).is_none()) || self.flat_list(st)) && self.in_place_ok();
         let (f, _, _) = self.lambda_fn_owning(step, &caps, own_state)?;
         let fun = self.cur_fn.unwrap();
         let pre = self.b.get_insert_block().unwrap();
         let head = self.ctx.append_basic_block(fun, "evolve");
+        let spares = matches!(st, Ty::Arr(..)) || (matches!(st, Ty::Obj(_)) && self.flat(st).is_none());
+        if spares {
+            self.loop_spares(true)?;
+        }
         let count_flag = self.count_loop()?;
         let body_bb = self.ctx.append_basic_block(fun, "evolve_step");
         let done = self.ctx.append_basic_block(fun, "evolve_done");
@@ -3533,6 +5788,9 @@ impl<'ctx> Cg<'ctx, '_> {
         ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
         xp.add_incoming(&[(&self.basic(x0), pre), (&self.basic(next), latch)]);
         self.b.position_at_end(done);
+        if spares {
+            self.loop_spares(false)?;
+        }
         for v in capv {
             self.drop_tmp(v)?;
         }
@@ -3543,7 +5801,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// gives back x's type (a known one).
     fn state_type(&self, x: &Expr, step: &Expr) -> Option<Ty> {
         let t = self.ty_of(x);
-        if matches!(t, Ty::Dyn | Ty::Never | Ty::Unit) {
+        if matches!(t, Ty::Dyn | Ty::Map(_) | Ty::Never | Ty::Unit) {
             return None;
         }
         let (pts, rt) = self.cur_spec.as_ref()?.lambdas.get(&id(step)).cloned()?;
@@ -3581,12 +5839,16 @@ impl<'ctx> Cg<'ctx, '_> {
         let dcaps = self.captures(dp, db);
         let sv = load_caps(self, &scaps)?;
         let dv = load_caps(self, &dcaps)?;
-        let own_state = matches!(st, Ty::Obj(_)) && self.flat(st).is_none() && self.in_place_ok();
+        let own_state = matches!(st, Ty::Obj(_) | Ty::Tup(_)) && self.flat(st).is_none() && self.in_place_ok();
         let (sf, _, _) = self.lambda_fn_owning(step, &scaps, own_state)?;
         let (df, _, _) = self.lambda_fn_with(done, &dcaps)?;
         let fun = self.cur_fn.unwrap();
         let pre = self.b.get_insert_block().unwrap();
         let head = self.ctx.append_basic_block(fun, "settle");
+        let spares = matches!(st, Ty::Arr(..)) || (matches!(st, Ty::Obj(_)) && self.flat(st).is_none());
+        if spares {
+            self.loop_spares(true)?;
+        }
         let count_flag = self.count_loop()?;
         let body_bb = self.ctx.append_basic_block(fun, "settle_step");
         let out_bb = self.ctx.append_basic_block(fun, "settle_done");
@@ -3615,6 +5877,9 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.build_unconditional_branch(head).s()?;
         xp.add_incoming(&[(&self.basic(x0), pre), (&self.basic(next), latch)]);
         self.b.position_at_end(out_bb);
+        if spares {
+            self.loop_spares(false)?;
+        }
         for v in sv.into_iter().chain(dv) {
             self.drop_tmp(v)?;
         }
@@ -3858,7 +6123,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let owned = matches!(v, V::P(_, true));
                 let slot = cg.entry_alloca(t, name)?;
                 cg.b.build_store(slot, cg.basic(v)).s()?;
-                locals.push(Local { name: name.to_string(), slot, ty: t, owned, mutable: false, moves: false });
+                locals.push(Local { name: name.to_string(), slot, ty: t, owned, mutable: false, moves: false, range: None });
                 Ok(())
             };
             for (i, name) in params2.iter().enumerate() {
@@ -4129,7 +6394,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// A list of screen parts (`[ui::Node[M]]`): what `xs ¨ row` makes in
     /// a `view`.
-    fn screen_rows(&self, t: Ty) -> bool {
+    pub(crate) fn screen_rows(&self, t: Ty) -> bool {
         let Ty::Arr(El::Obj(id), _) = t else { return false };
         let td = &self.p.types[types::obj_tid(id)];
         let m = &self.p.mods[td.module];
@@ -4176,6 +6441,289 @@ impl<'ctx> Cg<'ctx, '_> {
             Ok(())
         })?;
         Ok(f)
+    }
+
+    /// The argument of a call to the prelude's intrinsic `name` taking one
+    /// `match parse_int(s) { Some(v) => a, None => b }` (base 10; `_` for
+    /// either arm's pattern): `if is_int(s) { let v = to_int(s); a } else
+    /// { b }`, which is what parse_int does, with no `Some` made to be
+    /// taken apart at once (a CSV's fields, a million of them). Anything
+    /// else: `None`.
+    fn match_parse_int(&mut self, scrut: &Expr, arms: &[Arm], ty: Ty) -> R<Option<V<'ctx>>> {
+        let ExprKind::Call { callee, args } = &scrut.kind else { return Ok(None) };
+        let ExprKind::Path(path) = &callee.kind else { return Ok(None) };
+        let Ok(Resolved::Fn(fid)) = self.p.resolve(self.cur_mod, path) else { return Ok(None) };
+        let m = &self.p.mods[self.p.fns[fid].module];
+        if self.p.fns[fid].name != "parse_int" || m.name != "prelude" || m.package != "std" || !matches!(self.p.fns[fid].kind, FnKind::User(_)) {
+            return Ok(None);
+        }
+        let base10 = match args.len() {
+            1 => true,
+            2 => matches!(args[1].kind, ExprKind::Int(10)),
+            _ => false,
+        };
+        if !base10 || self.ty_of(&args[0]) != Ty::Arr(El::Char, 0) || arms.len() != 2 || arms.iter().any(|a| a.guard.is_some()) {
+            return Ok(None);
+        }
+        // which arm is `Some(…)` and which `None` (or `_`)
+        let variant = |cg: &Self, pat: &Pattern| -> Option<&'static str> {
+            let Pattern::Variant { path, .. } = pat else { return None };
+            let Ok(Resolved::Variant(t, v)) = cg.p.resolve(cg.cur_mod, path) else { return None };
+            let td = &cg.p.types[t];
+            if td.decl.name != "Option" || cg.p.mods[td.module].name != "prelude" {
+                return None;
+            }
+            match td.variants()[v].name.as_str() {
+                "Some" => Some("Some"),
+                "None" => Some("None"),
+                _ => None,
+            }
+        };
+        let (some, none) = match (variant(self, &arms[0].pat), variant(self, &arms[1].pat), &arms[0].pat, &arms[1].pat) {
+            (Some("Some"), Some("None") | None, _, p1) if variant(self, p1).is_some() || matches!(p1, Pattern::Wild(_)) => (&arms[0], &arms[1]),
+            (Some("None") | None, Some("Some"), p0, _) if variant(self, p0).is_some() || matches!(p0, Pattern::Wild(_)) => (&arms[1], &arms[0]),
+            _ => return Ok(None),
+        };
+        let Pattern::Variant { args: sargs, .. } = &some.pat else { return Ok(None) };
+        let [inner] = &sargs[..] else { return Ok(None) };
+        if !matches!(inner, Pattern::Bind(..) | Pattern::Wild(_)) {
+            return Ok(None);
+        }
+        let sv = self.expr(&args[0])?;
+        let sv = self.boxed(sv)?;
+        let sp = self.basic(sv);
+        let i64t = self.ctx.i64_type();
+        let ok = self.call_rt("mim_is_int_raw", &[sp.into()])?.unwrap().into_int_value();
+        let ok = self.b.build_int_compare(IntPredicate::NE, ok, i64t.const_zero(), "").s()?;
+        let f = self.cur_fn.unwrap();
+        let (some_bb, none_bb, merge) = (self.ctx.append_basic_block(f, "parsed"), self.ctx.append_basic_block(f, "not_parsed"), self.ctx.append_basic_block(f, "parse_end"));
+        self.b.build_conditional_branch(ok, some_bb, none_bb).s()?;
+        let rt = if ty == Ty::Never { Ty::Dyn } else { ty };
+        let mut incoming = Vec::new();
+        for (arm, bb, is_some) in [(some, some_bb, true), (none, none_bb, false)] {
+            self.b.position_at_end(bb);
+            self.scopes.push(Vec::new());
+            if is_some && let Pattern::Bind(n, _) = inner {
+                let x = self.call_rt("mim_to_int_raw", &[sp.into()])?.unwrap().into_int_value();
+                self.bind_local(n, id(inner), V::I(x))?;
+            }
+            let v = self.expr(&arm.body)?;
+            if !self.terminated() {
+                let v = self.as_ty(v, rt, "match value")?;
+                let v = self.own(v)?;
+                let scope = self.scopes.pop().unwrap();
+                self.release_scope(&scope)?;
+                incoming.push((self.basic(v), self.b.get_insert_block().unwrap()));
+                self.b.build_unconditional_branch(merge).s()?;
+            } else {
+                self.scopes.pop();
+            }
+        }
+        self.b.position_at_end(merge);
+        if incoming.is_empty() {
+            self.b.build_unreachable().s()?;
+            self.dead_block();
+            return Ok(Some(self.null()));
+        }
+        let phi = self.b.build_phi(self.repr(rt), "parsev").s()?;
+        for (v, bb) in &incoming {
+            phi.add_incoming(&[(v, *bb)]);
+        }
+        self.drop_tmp(sv)?;
+        Ok(Some(self.val_of(phi.as_basic_value(), rt, true)))
+    }
+
+    fn prelude_call<'e>(&self, e: &'e Expr, name: &str) -> Option<&'e Expr> {
+        let ExprKind::Call { callee, args } = &e.kind else { return None };
+        let ExprKind::Path(path) = &callee.kind else { return None };
+        let Ok(Resolved::Fn(fid)) = self.p.resolve(self.cur_mod, path) else { return None };
+        let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind else { return None };
+        (decl.intrinsic && decl.name == name && self.p.mods[self.p.fns[fid].module].name == "prelude" && args.len() == 1).then(|| &args[0])
+    }
+
+    /// `a + b` on texts, `a` owned: `b`'s bytes copied after `a`'s right
+    /// here when `a` is held once, its room is known and `b` is short, else
+    /// mim_text_add_own. (A text built one piece at a time, as caesar's 10
+    /// million letters, called the runtime for each piece, and the loop
+    /// read everything again after each call.)
+    fn text_add_inline(&mut self, a: PointerValue<'ctx>, b: PointerValue<'ctx>) -> R<V<'ctx>> {
+        let (i64t, i8t, vt) = (self.ctx.i64_type(), self.ctx.i8_type(), self.val_ty());
+        let f = self.cur_fn.ok_or("internal compiler error: an append outside a function")?;
+        let hdr = |s: &mut Self, p: PointerValue<'ctx>, k: u32, name: &str| -> R<IntValue<'ctx>> {
+            let v = s.b.build_load(i64t, s.b.build_struct_gep(vt, p, k, "").s()?, name).s()?;
+            s.tbaa(v, "header")?;
+            Ok(v.into_int_value())
+        };
+        let rc = self.b.build_load(i64t, self.b.build_struct_gep(vt, a, 0, "").s()?, "rc").s()?;
+        inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+        let (ka, la) = (hdr(self, a, 1, "kind")?, hdr(self, a, 3, "len")?);
+        let (kb, lb) = (hdr(self, b, 1, "kind")?, hdr(self, b, 3, "len")?);
+        let room = self.b.build_load(self.ptr, self.b.build_struct_gep(vt, a, 4, "").s()?, "room").s()?;
+        self.tbaa(room, "header")?;
+        let room_p = room.into_pointer_value();
+        let room = self.b.build_ptr_to_int(room_p, i64t, "").s()?;
+        // (none recorded: a text in a pool block, whose size its length
+        // gives, as the runtime's text_room reads it: pools of 16, 64 and
+        // 256 payload bytes, the NUL counted. pieces' `body + frags[k]`
+        // called the runtime for every piece)
+        let used = self.b.build_int_add(la, i64t.const_int(1, false), "used").s()?;
+        let mut pool = i64t.const_zero();
+        for cap in [256u64, 64, 16] {
+            let fits = self.b.build_int_compare(IntPredicate::ULE, used, i64t.const_int(cap, false), "").s()?;
+            pool = self.b.build_select(fits, i64t.const_int(cap, false), pool, "").s()?.into_int_value();
+        }
+        let none = self.b.build_is_null(room_p, "").s()?;
+        let room = self.b.build_select(none, pool, room, "room").s()?.into_int_value();
+        // a text: dtype MIM_CHAR (3), rank 1
+        let text = i64t.const_int(3 | (1 << 32), false);
+        let total = self.b.build_int_add(la, lb, "total").s()?;
+        let need = self.b.build_int_add(total, i64t.const_int(1, false), "").s()?;
+        let conds = [
+            self.b.build_int_compare(IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?,
+            self.b.build_int_compare(IntPredicate::EQ, ka, text, "").s()?,
+            self.b.build_int_compare(IntPredicate::EQ, kb, text, "").s()?,
+            self.b.build_int_compare(IntPredicate::NE, a, b, "").s()?,
+            self.b.build_int_compare(IntPredicate::ULE, lb, i64t.const_int(16, false), "").s()?,
+            // (need is at least 1: a room not recorded, 0, never passes)
+            self.b.build_int_compare(IntPredicate::ULE, need, room, "").s()?,
+        ];
+        let mut ok = conds[0];
+        for c in &conds[1..] {
+            ok = self.b.build_and(ok, *c, "").s()?;
+        }
+        let (fast, one, many, copy, tail, slow, done) = (
+            self.ctx.append_basic_block(f, "add_fast"),
+            self.ctx.append_basic_block(f, "add_one"),
+            self.ctx.append_basic_block(f, "add_many"),
+            self.ctx.append_basic_block(f, "add_copy"),
+            self.ctx.append_basic_block(f, "add_end"),
+            self.ctx.append_basic_block(f, "add_slow"),
+            self.ctx.append_basic_block(f, "add_done"),
+        );
+        self.b.build_conditional_branch(ok, fast, slow).s()?;
+        // in place: one byte (a letter) stored, else at most 16 one at a time
+        self.b.position_at_end(fast);
+        let da = self.data_of(V::P(a, false))?.into_pointer_value();
+        let db = self.data_of(V::P(b, false))?.into_pointer_value();
+        let dst = unsafe { self.b.build_in_bounds_gep(i8t, da, &[la], "").s()? };
+        let single = self.b.build_int_compare(IntPredicate::EQ, lb, i64t.const_int(1, false), "").s()?;
+        self.b.build_conditional_branch(single, one, many).s()?;
+        self.b.position_at_end(one);
+        let byte = self.b.build_load(i8t, db, "").s()?;
+        self.tbaa(byte, "elem")?;
+        let st = self.b.build_store(dst, byte).s()?;
+        self.tbaa(st, "elem")?;
+        self.b.build_unconditional_branch(tail).s()?;
+        self.b.position_at_end(many);
+        let any = self.b.build_int_compare(IntPredicate::NE, lb, i64t.const_zero(), "").s()?;
+        self.b.build_conditional_branch(any, copy, tail).s()?;
+        self.b.position_at_end(copy);
+        let j = self.b.build_phi(i64t, "j").s()?;
+        let jv = j.as_basic_value().into_int_value();
+        let byte = self.b.build_load(i8t, unsafe { self.b.build_in_bounds_gep(i8t, db, &[jv], "").s()? }, "").s()?;
+        self.tbaa(byte, "elem")?;
+        let st = self.b.build_store(unsafe { self.b.build_in_bounds_gep(i8t, dst, &[jv], "").s()? }, byte).s()?;
+        self.tbaa(st, "elem")?;
+        let jn = self.b.build_int_add(jv, i64t.const_int(1, false), "").s()?;
+        let more = self.b.build_int_compare(IntPredicate::ULT, jn, lb, "").s()?;
+        j.add_incoming(&[(&i64t.const_zero(), many), (&jn, copy)]);
+        self.b.build_conditional_branch(more, copy, tail).s()?;
+        self.b.position_at_end(tail);
+        let st = self.b.build_store(self.b.build_struct_gep(vt, a, 3, "").s()?, total).s()?;
+        self.tbaa(st, "header")?;
+        let st = self.b.build_store(unsafe { self.b.build_in_bounds_gep(i8t, da, &[total], "").s()? }, i8t.const_zero()).s()?;
+        self.tbaa(st, "elem")?;
+        self.b.build_unconditional_branch(done).s()?;
+        // shared, a pooled text whose room is not recorded, or a long piece
+        self.b.position_at_end(slow);
+        let r = self.call_rt_ptr("mim_text_add_own", &[a.into(), b.into()])?;
+        let r = self.basic(r).into_pointer_value();
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let phi = self.b.build_phi(self.ptr, "added").s()?;
+        phi.add_incoming(&[(&a, tail), (&r, slow_end)]);
+        Ok(V::P(phi.as_basic_value().into_pointer_value(), true))
+    }
+
+    /// `contains(lit, x)`, x text: when x is one ASCII letter (a code
+    /// given to `char_of`, a letter of a chars view, any text of one byte),
+    /// whether `lit` holds it, from two words of bits made when compiling;
+    /// else the runtime's `contains` (any other text, or a code that is not
+    /// a character, which stops the program as `char_of` does).
+    fn letter_in(&mut self, lit: &str, hay: &Expr, x: &Expr) -> R<IntValue<'ctx>> {
+        let (i64t, i8t, i32t) = (self.ctx.i64_type(), self.ctx.i8_type(), self.ctx.i32_type());
+        let (mut lo, mut hi) = (0u64, 0u64);
+        for b in lit.bytes().filter(|b| *b < 128) {
+            if b < 64 { lo |= 1 << b } else { hi |= 1 << (b - 64) }
+        }
+        let f = self.cur_fn.ok_or("internal compiler error: contains outside a function")?;
+        // (the byte, whether it is one ASCII letter, and the text when it
+        // was made)
+        let (c, one, held): (IntValue<'ctx>, IntValue<'ctx>, Option<V<'ctx>>) = if let Some(code) = self.char_of_arg(x) {
+            let v = self.expr(code)?;
+            let c = self.to_i64(v)?;
+            let one = self.b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(128, false), "").s()?;
+            (c, one, None)
+        } else if let ExprKind::Index { base, index } = &x.kind
+            && self.chars_view(base)
+            && self.ty_of(index) == Ty::I64
+        {
+            let c = self.chars_byte(index)?;
+            (c, self.ctx.bool_type().const_int(1, false), None)
+        } else {
+            let v = self.expr(x)?;
+            let v = self.boxed(v)?;
+            let p = self.basic(v).into_pointer_value();
+            let n = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?.into_int_value();
+            let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+            let b0 = self.b.build_load(i8t, data, "b0").s()?.into_int_value();
+            let c = self.b.build_int_z_extend(b0, i64t, "").s()?;
+            let len1 = self.b.build_int_compare(IntPredicate::EQ, n, i64t.const_int(1, false), "").s()?;
+            let ascii = self.b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(128, false), "").s()?;
+            (c, self.b.build_and(len1, ascii, "").s()?, Some(v))
+        };
+        let (fast, slow, done) = (self.ctx.append_basic_block(f, "letter_in"), self.ctx.append_basic_block(f, "letter_in_text"), self.ctx.append_basic_block(f, "letter_in_done"));
+        self.b.build_conditional_branch(one, fast, slow).s()?;
+        self.b.position_at_end(fast);
+        let low = self.b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(64, false), "").s()?;
+        let word = self.b.build_select(low, i64t.const_int(lo, false), i64t.const_int(hi, false), "").s()?.into_int_value();
+        let sh = self.b.build_and(c, i64t.const_int(63, false), "").s()?;
+        let bit = self.b.build_right_shift(word, sh, false, "").s()?;
+        let bit = self.b.build_and(bit, i64t.const_int(1, false), "").s()?;
+        let yes = self.b.build_int_compare(IntPredicate::NE, bit, i64t.const_zero(), "").s()?;
+        let fast_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(slow);
+        let h = self.expr(hay)?;
+        let h = self.boxed(h)?;
+        let needle = match held {
+            Some(v) => self.basic(v).into_pointer_value(),
+            None => self.call_rt_ptr("mim_char_of_i64", &[c.into()]).map(|v| self.basic(v).into_pointer_value())?,
+        };
+        let cf = self.module.get_function("mim_std_contains").unwrap_or_else(|| self.module.add_function("mim_std_contains", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false), Some(Linkage::External)));
+        let r = self.b.build_call(cf, &[self.basic(h).into(), needle.into()], "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: contains")?;
+        let r = self.as_ty(V::P(r.into_pointer_value(), true), Ty::Bool, "result of `contains`")?;
+        let V::B(r) = r else { return Err("internal compiler error: contains gave no truth value".into()) };
+        if held.is_none() {
+            self.release(needle)?;
+        }
+        self.drop_tmp(h)?;
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let phi = self.b.build_phi(self.ctx.bool_type(), "letter_in").s()?;
+        phi.add_incoming(&[(&yes, fast_end), (&r, slow_end)]);
+        if let Some(v) = held {
+            self.drop_tmp(v)?;
+        }
+        Ok(phi.as_basic_value().into_int_value())
+    }
+
+    /// The code given to the prelude's `char_of` when `e` is that call
+    /// with a number
+    fn char_of_arg<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
+        self.prelude_call(e, "char_of").filter(|a| self.ty_of(a) == Ty::I64)
     }
 
     fn resolve_fn(&self, path: &[String]) -> R<usize> {
@@ -4340,38 +6888,37 @@ impl<'ctx> Cg<'ctx, '_> {
         gp
     }
 
-    /// A variant without fields: one immortal value per variant, made once
-    /// and cached in a global (no allocation, no counting afterwards).
+    /// A variant without fields: one immortal value per variant, a constant
+    /// global of the program (no allocation, no counting).
     fn unit_variant(&mut self, t: TypeId, v: usize) -> R<V<'ctx>> {
         if !self.field_tys(t, v).is_empty() {
             return self.construct(t, Some(v), vec![]);
         }
-        let name = format!("unit_variant.{t}.{v}");
-        let g = self.module.get_global(&name).unwrap_or_else(|| {
-            let g = self.module.add_global(self.ptr, None, &name);
-            g.set_linkage(Linkage::Internal);
-            g.set_initializer(&self.ptr.const_null());
-            g
-        });
-        let slot = self.gaddr(g);
-        let cur = self.b.build_load(self.ptr, slot, "").s()?;
-        inkwell::values::BasicValue::as_instruction_value(&cur).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
-        let cur = cur.into_pointer_value();
-        let f = self.cur_fn.unwrap();
-        let have = self.b.build_is_not_null(cur, "").s()?;
-        let pre = self.b.get_insert_block().unwrap();
-        let make = self.ctx.append_basic_block(f, "variant_make");
-        let done = self.ctx.append_basic_block(f, "variant_done");
-        self.b.build_conditional_branch(have, done, make).s()?;
-        self.b.position_at_end(make);
-        let d = self.desc(t, Some(v));
-        let made = self.call_rt("mim_lit_variant", &[slot.into(), d.into()])?.unwrap().into_pointer_value();
-        let make_end = self.b.get_insert_block().unwrap();
-        self.b.build_unconditional_branch(done).s()?;
-        self.b.position_at_end(done);
-        let phi = self.b.build_phi(self.ptr, "variant").s()?;
-        phi.add_incoming(&[(&cur, pre), (&made, make_end)]);
-        Ok(V::P(phi.as_basic_value().into_pointer_value(), false))
+        // a constant in the program, immortal: no load, no making, nothing
+        // to count (`Leaf` in a tree built node by node)
+        let name = format!("mim.unit.{t}.{v}");
+        let g = match self.module.get_global(&name) {
+            Some(g) => g,
+            None => {
+                let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+                let ty = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+                let d = self.desc(t, Some(v));
+                let val = ty.const_named_struct(&[
+                    i64t.const_int(1 << 62, false).into(), // MIM_IMMORTAL
+                    i32t.const_int(5, false).into(),       // MIM_OBJ
+                    i32t.const_zero().into(),
+                    i64t.const_zero().into(),
+                    d.into(),
+                ]);
+                let g = self.module.add_global(ty, None, &name);
+                g.set_linkage(Linkage::Internal);
+                g.set_initializer(&val);
+                g.set_constant(true);
+                g.set_alignment(8);
+                g
+            }
+        };
+        Ok(V::P(self.gaddr(g), false))
     }
 
     fn construct(&mut self, t: TypeId, variant: Option<usize>, vals: Vec<V<'ctx>>) -> R<V<'ctx>> {
@@ -4383,8 +6930,9 @@ impl<'ctx> Cg<'ctx, '_> {
         let i64t = self.ctx.i64_type();
         // optimised builds: allocate inline and move the fields in (a value
         // owned here becomes the record's; a borrowed one is retained;
-        // numbers are stored raw, never boxed first)
-        if self.heap_ok() && t != usize::MAX {
+        // numbers are stored raw, never boxed first; a tuple's fields are
+        // all handles, see raw_field)
+        if self.heap_ok() {
             let i32t = self.ctx.i32_type();
             let n = vals.len() as u64;
             let V::P(r, _) = self.alloc_vec(5, i64t.const_int(n, false))? else { unreachable!() }; // MIM_OBJ
@@ -4707,6 +7255,9 @@ impl<'ctx> Cg<'ctx, '_> {
     fn obj_tag(&mut self, b: V<'ctx>) -> R<IntValue<'ctx>> {
         let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
         let p = self.basic(b).into_pointer_value();
+        if let Some((g, q, tag)) = self.match_tag && q == p && Some(g) == self.cur_fn {
+            return Ok(tag);
+        }
         let vt = self.val_ty();
         // dtype OBJ (5) and rank 0, as one 64-bit word
         let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
@@ -4791,6 +7342,83 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// A new local `n` holding (a retained copy of) `val`; its type was recorded under `key`.
+    /// An arm `Ctor(a, b, …) => Ctor(…)` on a node of our own (owned.rs
+    /// reuse_match): when nothing else holds it, its named fields move out
+    /// into the arm's names (each slot left null), the new fields are
+    /// written into the node itself, and that is the arm's value (sent to
+    /// `merge`); else the code after this, the usual way, runs.
+    #[allow(clippy::too_many_arguments)]
+    fn reuse_node(&mut self, arm: &Arm, node: PointerValue<'ctx>, sslot: PointerValue<'ctx>, t: TypeId, vi: usize, merge: inkwell::basic_block::BasicBlock<'ctx>, incoming: &mut Vec<(BasicValueEnum<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)>) -> R<()> {
+        let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let f = self.cur_fn.unwrap();
+        let rc = self.b.build_load(i64t, node, "rc").s()?;
+        inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+        let once = self.b.build_int_compare(IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+        let reuse = self.ctx.append_basic_block(f, "reuse_node");
+        let usual = self.ctx.append_basic_block(f, "usual_node");
+        self.b.build_conditional_branch(once, reuse, usual).s()?;
+        self.b.position_at_end(reuse);
+        let saved_scope = self.scopes.last().cloned().unwrap_or_default();
+        let saved_moves = self.move_at.clone();
+        let vt = self.val_ty();
+        let fields = unsafe { self.b.build_in_bounds_gep(vt, node, &[i32t.const_int(1, false)], "fields").s()? };
+        let field = |cg: &Self, i: usize| unsafe { cg.b.build_in_bounds_gep(cg.ptr, fields, &[i64t.const_int(i as u64, false)], "").s() };
+        let Pattern::Variant { args: pats, .. } = &arm.pat else { unreachable!() };
+        for (i, a) in pats.iter().enumerate() {
+            let Pattern::Bind(n, _) = a else { continue };
+            if self.raw_field(t, Some(vi), i).is_some() {
+                continue;
+            }
+            // (only a name holding the field's handle itself: a generic
+            // field read as a number, `v` of a `Tree[i64]`, holds a copy,
+            // and the field keeps its own)
+            let Some(lt) = self.scopes.last().unwrap().iter().rev().find(|l| l.name == *n).map(|l| l.ty) else { continue };
+            if !self.repr(lt).is_pointer_type() || self.flat(lt).is_some() {
+                continue;
+            }
+            // the field now the name's own
+            let fp = field(self, i)?;
+            self.b.build_store(fp, self.ptr.const_null()).s()?;
+            if let Some(l) = self.scopes.last_mut().unwrap().iter_mut().rev().find(|l| l.name == *n) {
+                l.owned = true;
+                l.moves = true;
+            }
+            if let Some(site) = owned::move_site(n, &[&arm.body]) {
+                self.move_at.insert(site);
+            }
+        }
+        let ExprKind::Call { args: made, .. } = &arm.body.kind else { unreachable!() };
+        let ftys = self.field_tys(t, vi);
+        let mut vals = Vec::new();
+        for (i, e) in made.iter().enumerate() {
+            let v = self.expr(e)?;
+            let v = if self.raw_field(t, Some(vi), i).is_some() { v } else { self.as_ty(v, ftys.get(i).copied().unwrap_or(Ty::Dyn), "field")? };
+            vals.push(v);
+        }
+        for (i, v) in vals.into_iter().enumerate() {
+            let fp = field(self, i)?;
+            if let Some(el) = self.raw_field(t, Some(vi), i) {
+                self.store_raw(fp, v, el)?;
+                continue;
+            }
+            let b = self.boxed(v)?;
+            let b = self.own(b)?;
+            let old = self.b.build_load(self.ptr, fp, "old").s()?.into_pointer_value();
+            self.b.build_store(fp, self.basic(b)).s()?;
+            self.release(old)?;
+        }
+        // the node is the arm's value now, not the match's to release
+        self.b.build_store(sslot, self.ptr.const_null()).s()?;
+        let scope = self.scopes.pop().unwrap();
+        self.release_scope(&scope)?;
+        incoming.push((node.into(), self.b.get_insert_block().unwrap()));
+        self.b.build_unconditional_branch(merge).s()?;
+        self.move_at = saved_moves;
+        self.scopes.push(saved_scope);
+        self.b.position_at_end(usual);
+        Ok(())
+    }
+
     fn bind_local(&mut self, n: &str, key: usize, val: V<'ctx>) -> R<()> {
         let t = self.cur_spec.as_ref().and_then(|s| s.binds.get(&key).copied()).unwrap_or(Ty::Dyn);
         // part of a scrutinee that outlives the arm: borrowed, like a parameter
@@ -4801,7 +7429,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let slot = self.entry_alloca(t, n)?;
             self.b.build_store(slot, self.basic(v)).s()?;
             let owned = matches!(v, V::P(_, true));
-            self.scopes.last_mut().unwrap().push(Local { name: n.to_string(), slot, ty: t, owned, mutable: false, moves: false });
+            self.scopes.last_mut().unwrap().push(Local { name: n.to_string(), slot, ty: t, owned, mutable: false, moves: false, range: None });
             return Ok(());
         }
         let v = match val {
@@ -4815,7 +7443,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let slot = self.entry_alloca(t, n)?;
         self.b.build_store(slot, self.basic(v)).s()?;
         let owned = matches!(v, V::P(..));
-        self.scopes.last_mut().unwrap().push(Local { name: n.to_string(), slot, ty: t, owned, mutable: false, moves: false });
+        self.scopes.last_mut().unwrap().push(Local { name: n.to_string(), slot, ty: t, owned, mutable: false, moves: false, range: None });
         Ok(())
     }
 
@@ -4892,7 +7520,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         let lslot = self.entry_alloca(t, name)?;
                         self.b.build_store(lslot, self.basic(v)).s()?;
                         let owned = matches!(v, V::P(..));
-                        self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot: lslot, ty: t, owned, mutable: false, moves: false });
+                        self.scopes.last_mut().unwrap().push(Local { name: name.clone(), slot: lslot, ty: t, owned, mutable: false, moves: false, range: None });
                         k += 1;
                     }
                 }
@@ -4930,6 +7558,14 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn scalar_binary(&self, op: BinOp, a: V<'ctx>, b: V<'ctx>) -> R<V<'ctx>> {
+        self.scalar_binary_known(op, a, b, None)
+    }
+
+    /// `known`, for `div` and `%`: a truth value that, when true, says the
+    /// dividend is not negative and the divisor positive (range.rs): a
+    /// constant (no test, no check for zero) or one the same at every step
+    /// of a loop (made once, before it, instead of a test at each step).
+    pub(crate) fn scalar_binary_known(&self, op: BinOp, a: V<'ctx>, b: V<'ctx>, known: Option<IntValue<'ctx>>) -> R<V<'ctx>> {
         use BinOp::*;
         let (a, b) = (self.widen(a)?, self.widen(b)?);
         let bld = &self.b;
@@ -4993,8 +7629,15 @@ impl<'ctx> Cg<'ctx, '_> {
             Add => Ok(V::I(bld.build_int_add(x, y, "").s()?)),
             Sub => Ok(V::I(bld.build_int_sub(x, y, "").s()?)),
             Mul => Ok(V::I(bld.build_int_mul(x, y, "").s()?)),
+            IntDiv | Mod if known.and_then(|k| k.get_zero_extended_constant()) == Some(1) => {
+                Ok(V::I(if op == IntDiv { bld.build_int_unsigned_div(x, y, "").s()? } else { bld.build_int_unsigned_rem(x, y, "").s()? }))
+            }
             IntDiv | Mod => {
-                let z = bld.build_int_compare(IntPredicate::EQ, y, zero, "").s()?;
+                let mut z = bld.build_int_compare(IntPredicate::EQ, y, zero, "").s()?;
+                if let Some(k) = known {
+                    let not_k = bld.build_not(k, "").s()?;
+                    z = bld.build_and(z, not_k, "").s()?;
+                }
                 self.panic_if(z, if op == IntDiv { "integer division by zero" } else { "integer modulo by zero" })?;
                 // x >= 0 and y > 0 (indices, sizes: nearly always): floored
                 // and truncated division agree, and an unsigned divide needs
@@ -5003,9 +7646,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 // for every element); else it is one well-predicted branch.
                 let bld = &self.b;
                 let f = self.cur_fn.unwrap();
-                let xp = bld.build_int_compare(IntPredicate::SGE, x, zero, "").s()?;
-                let yp = bld.build_int_compare(IntPredicate::SGT, y, zero, "").s()?;
-                let pos = bld.build_and(xp, yp, "").s()?;
+                let pos = match known {
+                    Some(k) => k,
+                    None => {
+                        let xp = bld.build_int_compare(IntPredicate::SGE, x, zero, "").s()?;
+                        let yp = bld.build_int_compare(IntPredicate::SGT, y, zero, "").s()?;
+                        bld.build_and(xp, yp, "").s()?
+                    }
+                };
                 let (fast, slow, done) = (self.ctx.append_basic_block(f, "div_pos"), self.ctx.append_basic_block(f, "div_floor"), self.ctx.append_basic_block(f, "div_done"));
                 bld.build_conditional_branch(pos, fast, slow).s()?;
                 bld.position_at_end(fast);
@@ -5115,7 +7763,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             let slot = self.entry_alloca(*t, n)?;
             self.b.build_store(slot, v).s()?;
-            self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: *t, owned: false, mutable: false, moves: false });
+            self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: *t, owned: false, mutable: false, moves: false, range: None });
         }
         Ok(true)
     }
@@ -5158,7 +7806,59 @@ impl<'ctx> Cg<'ctx, '_> {
     /// A call of user function `fid` with its arguments already computed,
     /// from the call at `site` (its syntax node: the callee's
     /// specialisation and the version to run are keyed by it).
+    /// Which arguments of the call at `site` (of `fid`) may be made in a
+    /// stack block of this function instead of on the heap: the callee is a
+    /// pure user function giving a number, a truth value or nothing, or one
+    /// that only borrows that parameter (borrow.rs), so nothing it is lent
+    /// can outlive the call; it runs here, not forked or
+    /// on the net; the argument is lent (not taken over, not converted).
+    /// None in a function of a cycle of the call graph (each frame would
+    /// hold the blocks), nor where there is no stack to spare.
+    fn lend_on_stack(&mut self, site: usize, fid: FnId) -> Vec<bool> {
+        let none = Vec::new();
+        if self.stack_budget_bytes() == 0 || !matches!(self.p.fns[fid].kind, FnKind::User(_)) || self.fj.kinds.contains_key(&site) {
+            return none;
+        }
+        if self.cur_fid.is_none_or(|f| mimic_ir::Hints::in_cycle(self, f)) {
+            return none;
+        }
+        let pure = self.purity.fns.get(fid).copied().unwrap_or(false) && !self.purity.fn_params.get(fid).is_some_and(|ps| ps.iter().any(|x| *x));
+        if !matches!(self.kind_for(fid), Kind::Plain | Kind::Native | Kind::Seq | Kind::NativeSeq) {
+            return none;
+        }
+        let Some(cur) = self.cur_spec.clone() else { return none };
+        let Some(k) = cur.calls.get(&site).cloned() else { return none };
+        let Ok(spec) = self.spec(&k) else { return none };
+        // (a pure callee giving a number, a truth value or nothing keeps
+        // nothing it is lent; else a parameter it only borrows, borrow.rs)
+        let plain = pure && matches!(spec.ret, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit);
+        let consumed = self.consumed(&k);
+        (0..spec.params.len())
+            .map(|i| {
+                matches!(spec.params[i], Ty::Arr(El::I64 | El::F64 | El::Bool, _))
+                    && fixed(spec.params[i]).is_none()
+                    && !consumed.get(i).copied().unwrap_or(false)
+                    && !cur.converts.contains(&(site, i))
+                    && (plain || self.lends_at(&cur, site, i))
+            })
+            .collect()
+    }
+
+    /// A list of numbers in registers written in the stack block `buf` (a
+    /// list's header, its count immortal: never counted, never freed), in
+    /// runs of 4, 2 and 1 as [`Cg::boxed_in_runs`] writes them.
+    fn stacked(&self, a: inkwell::values::ArrayValue<'ctx>, el: El, buf: PointerValue<'ctx>) -> R<V<'ctx>> {
+        let n = a.get_type().len();
+        let i64t = self.ctx.i64_type();
+        self.stack_header(&self.b, buf, fuse::dtype_of(el), i64t.const_int(n as u64, false))?;
+        self.store_runs(a, el, buf)?;
+        Ok(V::P(buf, true))
+    }
+
     pub(crate) fn call_user(&mut self, site: usize, fid: FnId, vals: Vec<V<'ctx>>) -> R<V<'ctx>> {
+        let chars_alt = self.chars_alt.take();
+        let regs_alt = self.regs_alt.take();
+        let into_alt = self.into_alt.take();
         let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&site).cloned()) else {
             // the call's argument types never became known (it cannot be reached)
             let m = self.cstring("internal error: unreachable call")?;
@@ -5190,7 +7890,25 @@ impl<'ctx> Cg<'ctx, '_> {
         let converts: Vec<bool> = (0..vals.len()).map(|i| self.cur_spec.as_ref().is_some_and(|s| s.converts.contains(&(site, i)))).collect();
         // (converted copies of lent lists, released after the call)
         let mut copies = Vec::new();
+        // a variable at its last use, also read by another argument, handed
+        // to a parameter the callee takes: its own reference handed over
+        // (its slot emptied below), not a new one taken for the callee and
+        // the variable's dropped (brackets' `check(…, grown, max(d, ≢ grown))`:
+        // two runtime calls at every push)
+        let mut handed: Vec<(usize, PointerValue<'ctx>)> = Vec::new();
+        // (a short list in registers lent to a callee that cannot keep it:
+        // written in a stack block, not on the heap)
+        let lend = self.lend_on_stack(site, fid);
         for (i, v) in vals.into_iter().enumerate() {
+            if lend.get(i).copied().unwrap_or(false)
+                && let V::A(a, el) = v
+                && matches!(spec.params[i], Ty::Arr(pe, _) if pe == el)
+            {
+                let buf = self.stack_block(a.get_type().len() as u64)?;
+                let c = self.stacked(a, el, buf)?;
+                argv.push(self.basic(c).into());
+                continue;
+            }
             // a list of unknown type for a parameter declared a typed list:
             // converted here (the callee is compiled for the declared type)
             let what = format!("argument `{}` of `{path_s}`", pnames[i]);
@@ -5204,6 +7922,16 @@ impl<'ctx> Cg<'ctx, '_> {
             } else {
                 self.as_ty(v, spec.params[i], &what)?
             };
+            if takes
+                && !converts[i]
+                && let (V::P(p, false), V::P(q, false)) = (v, c)
+                && p == q
+                && self.after_args.iter().any(|(j, name)| *j == i && self.lookup(name).is_some_and(|l| l.owned))
+            {
+                handed.push((i, p));
+                argv.push(p.into());
+                continue;
+            }
             if takes {
                 let c = self.hand_over(c)?; // the callee takes it
                 argv.push(self.basic(c).into());
@@ -5251,12 +7979,29 @@ impl<'ctx> Cg<'ctx, '_> {
         // in place instead of copying it at every level of a `find`)
         for (j, name) in std::mem::take(&mut self.after_args) {
             if consumed.get(j).copied().unwrap_or(false)
-                && let Some(slot) = self.lookup(&name).filter(|l| l.owned).map(|l| l.slot)
+                && let Some((slot, lty)) = self.lookup(&name).filter(|l| l.owned).map(|l| (l.slot, l.ty))
             {
+                if let Some(&(_, p)) = handed.iter().find(|(i, _)| *i == j) {
+                    // (its reference is the callee's now; should the slot
+                    // hold another value, the callee is given one of its own
+                    // and the slot's goes, as before)
+                    let cur = self.b.build_load(self.ptr, slot, "").s()?.into_pointer_value();
+                    self.b.build_store(slot, self.ptr.const_null()).s()?;
+                    let fun = self.cur_fn.ok_or("internal compiler error: a call outside a function")?;
+                    let (fix, done) = (self.ctx.append_basic_block(fun, "handed_other"), self.ctx.append_basic_block(fun, "handed"));
+                    let same = self.b.build_int_compare(IntPredicate::EQ, cur, p, "").s()?;
+                    self.b.build_conditional_branch(same, done, fix).s()?;
+                    self.b.position_at_end(fix);
+                    self.call_rt("mim_retain", &[p.into()])?;
+                    self.release_typed(cur, lty)?;
+                    self.b.build_unconditional_branch(done).s()?;
+                    self.b.position_at_end(done);
+                    continue;
+                }
                 // (checked for null: a variable that moved into the call
                 // left one, and the release then folds away)
                 let cur = self.b.build_load(self.ptr, slot, "").s()?;
-                self.release_out(cur.into_pointer_value())?;
+                self.release_typed(cur.into_pointer_value(), lty)?;
                 self.b.build_store(slot, self.ptr.const_null()).s()?;
             }
         }
@@ -5288,19 +8033,67 @@ impl<'ctx> Cg<'ctx, '_> {
             };
             // (a number held in a register borrows nothing)
             let borrows = keep.iter().any(|n| !params.contains(n) && self.lookup(n).is_some_and(|l| !l.owned && self.repr(l.ty).is_pointer_type()));
-            let early: Vec<(PointerValue<'ctx>, bool)> =
-                if borrows { Vec::new() } else { self.scopes.iter().flatten().filter(|l| l.owned && !keep.contains(&l.name)).map(|l| (l.slot, l.moves)).collect() };
-            for (slot, moves) in early {
+            let early: Vec<(PointerValue<'ctx>, bool, Ty)> =
+                if borrows { Vec::new() } else { self.scopes.iter().flatten().filter(|l| l.owned && !keep.contains(&l.name)).map(|l| (l.slot, l.moves, l.ty)).collect() };
+            for (slot, moves, lty) in early {
                 let cur = self.b.build_load(self.ptr, slot, "").s()?;
                 if moves {
                     self.release(cur.into_pointer_value())?;
                 } else {
-                    self.release_out(cur.into_pointer_value())?;
+                    self.release_typed(cur.into_pointer_value(), lty)?;
                 }
                 self.b.build_store(slot, self.ptr.const_null()).s()?;
             }
         }
-        let r = self.b.build_call(f, &argv, "").s()?.try_as_basic_value().basic().unwrap();
+        let r = match chars_alt {
+            // (a function keeping a list in registers calling itself: its
+            // version handed the list's length and room, regs.rs)
+            None if let Some((len, room)) = regs_alt => {
+                if fork_depth.is_some() || parts {
+                    return Err("internal compiler error: a call with a list in registers of the wrong kind".into());
+                }
+                let fv = self.request_regs(&k, kind, self.regs_param.ok_or("internal compiler error: no list in registers")?)?;
+                let mut av = argv.clone();
+                av.push(len.into());
+                av.push(room.into());
+                self.b.build_call(fv, &av, "").s()?.try_as_basic_value().basic().unwrap()
+            }
+            // (the list it gives made in a block of the caller's: into.rs)
+            None if let Some(buf) = into_alt.filter(|_| kind == Kind::Plain && fork_depth.is_none() && !parts) => {
+                let fv = self.request_into(&k)?;
+                let mut av = argv.clone();
+                av.push(buf.into());
+                self.b.build_call(fv, &av, "").s()?.try_as_basic_value().basic().unwrap()
+            }
+            None => self.b.build_call(f, &argv, "").s()?.try_as_basic_value().basic().unwrap(),
+            // (a function reading the view so too: its version over it)
+            Some(chars::CharsAlt::View(j)) => {
+                if fork_depth.is_some() {
+                    return Err("internal compiler error: a chars view call of the wrong kind".into());
+                }
+                let fv = self.request_chars(&k, kind, j, parts)?;
+                self.b.build_call(fv, &argv, "").s()?.try_as_basic_value().basic().unwrap()
+            }
+            Some(chars::CharsAlt::Branch(j, ascii)) => {
+                if fork_depth.is_some() {
+                    return Err("internal compiler error: a chars view call of the wrong kind".into());
+                }
+                let fv = self.request_chars(&k, kind, j, parts)?;
+                let fun = self.cur_fn.unwrap();
+                let (vb, lb, done) = (self.ctx.append_basic_block(fun, "call_view"), self.ctx.append_basic_block(fun, "call_list"), self.ctx.append_basic_block(fun, "called"));
+                self.b.build_conditional_branch(ascii, vb, lb).s()?;
+                self.b.position_at_end(vb);
+                let rv = self.b.build_call(fv, &argv, "").s()?.try_as_basic_value().basic().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(lb);
+                let rl = self.b.build_call(f, &argv, "").s()?.try_as_basic_value().basic().unwrap();
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(done);
+                let ph = self.b.build_phi(rv.get_type(), "").s()?;
+                ph.add_incoming(&[(&rv, vb), (&rl, lb)]);
+                ph.as_basic_value()
+            }
+        };
         if parts {
             self.parts_result = Some(r.into_struct_value());
         }
@@ -5482,7 +8275,7 @@ impl<'ctx> Cg<'ctx, '_> {
             Ok(())
         };
         match t {
-            Ty::Arr(El::F64 | El::I64 | El::Bool, 0) => assume(p, self.live_bytes(t))?,
+            Ty::Arr(El::F64 | El::I64 | El::Bool | El::U8 | El::I32 | El::F32, 0) => assume(p, self.live_bytes(t))?,
             Ty::Obj(_) if self.flat(t).is_some() => {}
             Ty::Obj(id) => {
                 assume(p, self.live_bytes(t))?;
@@ -5491,13 +8284,16 @@ impl<'ctx> Cg<'ctx, '_> {
                 let fields = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "fields").s()? };
                 for (i, (_, ft, _)) in fs.iter().enumerate() {
                     let fty = types::ann_in(self.p, td.module, ft).unwrap_or(Ty::Dyn);
-                    if !matches!(fty, Ty::Arr(El::F64 | El::I64 | El::Bool, 0)) {
+                    if !matches!(fty, Ty::Arr(El::F64 | El::I64 | El::Bool | El::U8 | El::I32 | El::F32, 0)) {
                         continue;
                     }
                     let fp = unsafe { self.b.build_in_bounds_gep(self.ptr, fields, &[i64t.const_int(i as u64, false)], "").s()? };
                     let fv = self.b.build_load(self.ptr, fp, "field").s()?;
                     self.tbaa(fv, "slot")?;
-                    self.assume_live(fv, fty)?;
+                    // (the bundle alone says it: with the same fact on the
+                    // load too, LLVM drops the bundle as said twice, then
+                    // the load as unused, and the field's reads in a loop,
+                    // hoisted, lose it: their header checks stayed inside)
                     assume(fv.into_pointer_value(), self.live_bytes(fty))?;
                 }
             }
@@ -5524,7 +8320,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// tell LLVM its header can be read anywhere, so checks on it may leave
     /// loops.
     fn assume_live(&self, load: BasicValueEnum<'ctx>, t: Ty) -> R<()> {
-        if !matches!(t, Ty::Arr(El::F64 | El::I64 | El::Bool, 0) | Ty::Obj(_)) {
+        if !matches!(t, Ty::Arr(El::F64 | El::I64 | El::Bool | El::U8 | El::I32 | El::F32, 0) | Ty::Obj(_)) {
             return Ok(());
         }
         let i = inkwell::values::BasicValue::as_instruction_value(&load).ok_or("not an instruction")?;
@@ -5638,6 +8434,9 @@ impl<'ctx> Cg<'ctx, '_> {
         self.call_rt("mim_index_fail", &[self.basic(bx).into(), i.into()])?;
         self.b.build_unreachable().s()?;
         self.b.position_at_end(good);
+        if n >= DYN_IN_MEMORY && self.tapes_on() {
+            return Ok(V::A(self.tape_put(arr, i, x)?, el));
+        }
         let mut out = arr;
         for k in 0..n {
             let is_k = self.b.build_int_compare(IntPredicate::EQ, i, i64t.const_int(k as u64, false), "").s()?;
@@ -5651,9 +8450,34 @@ impl<'ctx> Cg<'ctx, '_> {
     /// Element `i` (in bounds) of a list in registers, chosen with compares
     /// and selects: no memory, and it folds to one register once `i` is
     /// known (after inlining and unrolling).
-    fn select_elem(&self, arr: inkwell::values::ArrayValue<'ctx>, el: El, i: IntValue<'ctx>) -> R<V<'ctx>> {
+    /// Compiling for 64-bit ARM (Apple's cores, Linux and Windows on arm64).
+    fn arm64(&self) -> bool {
+        let triple = self.module.get_triple().as_str().to_string_lossy().into_owned();
+        triple.starts_with("aarch64") || triple.starts_with("arm64")
+    }
+
+    fn select_elem(&mut self, arr: inkwell::values::ArrayValue<'ctx>, el: El, i: IntValue<'ctx>) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
         let n = arr.get_type().len();
+        if n >= DYN_IN_MEMORY && self.tapes_on() {
+            let x = self.tape_get(arr, i)?;
+            return Ok(match el {
+                El::F64 => V::F(x.into_float_value()),
+                El::Bool => V::B(x.into_int_value()),
+                _ => V::I(x.into_int_value()),
+            });
+        }
+        if n >= DYN_IN_MEMORY && self.arm64() {
+            let slot = self.entry_alloca_ty(arr.get_type().into(), "dyn_list")?;
+            self.b.build_store(slot, arr).s()?;
+            let at = unsafe { self.b.build_in_bounds_gep(arr.get_type(), slot, &[i64t.const_zero(), i], "").s()? };
+            let x = self.b.build_load(arr.get_type().get_element_type(), at, "").s()?;
+            return Ok(match el {
+                El::F64 => V::F(x.into_float_value()),
+                El::Bool => V::B(x.into_int_value()),
+                _ => V::I(x.into_int_value()),
+            });
+        }
         let mut x = self.b.build_extract_value(arr, 0, "").s()?;
         for k in 1..n {
             let is_k = self.b.build_int_compare(IntPredicate::EQ, i, i64t.const_int(k as u64, false), "").s()?;
@@ -5800,6 +8624,146 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// `sort(e)` where e is a fusible list of numbers of a small length the
     /// program states (`⍳ 9 ¨ f`, up to 64): (e, element type, length).
+    /// `sort(xs)` of numbers: `xs`.
+    /// `sort(xs) == ⍳ n + c` (either side, `+ c` either side of `⍳ n` or
+    /// none), `xs` a list of integers, `n` known not negative: inside
+    /// `all(…)`, whether xs holds c … c + n - 1 once each (that is what its
+    /// sorted copy equalling the range means), checked in one pass with
+    /// no sort (sudokucheck's groups). Lengths that differ stop the program
+    /// as the comparison would. Anything else: `None`.
+    fn perm_range_all(&mut self, e: &Expr) -> R<Option<V<'ctx>>> {
+        let ExprKind::Binary { op: BinOp::Eq, lhs, rhs } = &e.kind else { return Ok(None) };
+        let int_list = |cg: &Self, x: &Expr| -> Option<Expr> {
+            let a = cg.sort_call_arg(x)?;
+            (fuse::num_el(cg.ty_of(a)) == Some(El::I64)).then(|| a.clone())
+        };
+        // `⍳ n`, `⍳ n + c`, `c + ⍳ n`: (n, c)
+        let range = |cg: &Self, x: &Expr| -> Option<(Expr, Option<Expr>)> {
+            let iota = |y: &Expr| match &y.kind {
+                ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1 && cg.ty_of(&ia[0]) == Ty::I64 && cg.range_of(&ia[0]).is_some_and(|(lo, _)| lo >= 0) => Some(ia[0].clone()),
+                _ => None,
+            };
+            if let Some(n) = iota(x) {
+                return Some((n, None));
+            }
+            let ExprKind::Binary { op: BinOp::Add, lhs: a, rhs: b } = &x.kind else { return None };
+            if let Some(n) = iota(a)
+                && cg.ty_of(b) == Ty::I64
+            {
+                return Some((n, Some(b.as_ref().clone())));
+            }
+            if let Some(n) = iota(b)
+                && cg.ty_of(a) == Ty::I64
+            {
+                return Some((n, Some(a.as_ref().clone())));
+            }
+            None
+        };
+        let (xs_e, (n_e, c_e), xs_first) = match (int_list(self, lhs), range(self, rhs), int_list(self, rhs), range(self, lhs)) {
+            (Some(x), Some(r), _, _) => (x, r, true),
+            (_, _, Some(x), Some(r)) => (x, r, false),
+            _ => return Ok(None),
+        };
+        let i64t = self.ctx.i64_type();
+        // (in the order written)
+        let eval_range = |cg: &mut Self| -> R<(IntValue<'ctx>, IntValue<'ctx>)> {
+            let n = cg.expr(&n_e)?;
+            let n = cg.as_ty(n, Ty::I64, "length")?;
+            let c = match &c_e {
+                Some(c) => {
+                    let v = cg.expr(c)?;
+                    cg.as_ty(v, Ty::I64, "number")?
+                }
+                None => V::I(i64t.const_zero()),
+            };
+            Ok((cg.basic(n).into_int_value(), cg.basic(c).into_int_value()))
+        };
+        let (xs, (n, c)) = if xs_first {
+            let xs = self.expr(&xs_e)?;
+            let xs = self.boxed(xs)?;
+            (xs, eval_range(self)?)
+        } else {
+            let r = eval_range(self)?;
+            let xs = self.expr(&xs_e)?;
+            (self.boxed(xs)?, r)
+        };
+        let p = self.basic(xs).into_pointer_value();
+        let len = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?.into_int_value();
+        let ne = self.b.build_int_compare(IntPredicate::NE, len, n, "").s()?;
+        self.panic_if(ne, "length mismatch between arrays in an elementwise operation")?;
+        // a list of i64 (rank 1) of at most 64: the runtime's bit loop here
+        // (a sudoku's 27 groups per grid: the call was a sixth of the time)
+        let f = self.cur_fn.ok_or("internal compiler error: a check outside a function")?;
+        let kind = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 1, "").s()?, "kind").s()?.into_int_value();
+        let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+        let ik = if little { 1u64 << 32 } else { 1 }; // dtype MIM_I64 (0), rank 1
+        let is_i = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(ik, false), "").s()?;
+        let small = self.b.build_int_compare(IntPredicate::ULE, n, i64t.const_int(64, false), "").s()?;
+        let fast = self.b.build_and(is_i, small, "").s()?;
+        let (fast_bb, head, step, tail, slow_bb, join) = (
+            self.ctx.append_basic_block(f, "perm_fast"),
+            self.ctx.append_basic_block(f, "perm_head"),
+            self.ctx.append_basic_block(f, "perm_step"),
+            self.ctx.append_basic_block(f, "perm_tail"),
+            self.ctx.append_basic_block(f, "perm_slow"),
+            self.ctx.append_basic_block(f, "perm_done"),
+        );
+        self.b.build_conditional_branch(fast, fast_bb, slow_bb).s()?;
+        self.b.position_at_end(fast_bb);
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i64t.const_int(1, false)], "elems").s()? };
+        self.b.build_unconditional_branch(head).s()?;
+        self.b.position_at_end(head);
+        let (ip, sp, op) = (self.b.build_phi(i64t, "i").s()?, self.b.build_phi(i64t, "seen").s()?, self.b.build_phi(i64t, "out").s()?);
+        let (i, seen, out) = (ip.as_basic_value().into_int_value(), sp.as_basic_value().into_int_value(), op.as_basic_value().into_int_value());
+        let more = self.b.build_int_compare(IntPredicate::SLT, i, n, "").s()?;
+        self.b.build_conditional_branch(more, step, tail).s()?;
+        self.b.position_at_end(step);
+        let ep = unsafe { self.b.build_in_bounds_gep(i64t, data, &[i], "").s()? };
+        let x = self.b.build_load(i64t, ep, "x").s()?.into_int_value();
+        let k = self.b.build_int_sub(x, c, "").s()?;
+        let outside = self.b.build_int_compare(IntPredicate::UGE, k, n, "").s()?;
+        let out1 = self.b.build_or(out, self.b.build_int_z_extend(outside, i64t, "").s()?, "").s()?;
+        let bit = self.b.build_left_shift(i64t.const_int(1, false), self.b.build_and(k, i64t.const_int(63, false), "").s()?, "").s()?;
+        let seen1 = self.b.build_or(seen, bit, "").s()?;
+        let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+        self.b.build_unconditional_branch(head).s()?;
+        ip.add_incoming(&[(&i64t.const_zero(), fast_bb), (&i1, step)]);
+        sp.add_incoming(&[(&i64t.const_zero(), fast_bb), (&seen1, step)]);
+        op.add_incoming(&[(&i64t.const_zero(), fast_bb), (&out1, step)]);
+        self.b.position_at_end(tail);
+        // all n bits: (1 << n) - 1, all ones at 64 (the shift by 64 avoided)
+        let is64 = self.b.build_int_compare(IntPredicate::EQ, n, i64t.const_int(64, false), "").s()?;
+        let sh = self.b.build_and(n, i64t.const_int(63, false), "").s()?;
+        let want = self.b.build_int_sub(self.b.build_left_shift(i64t.const_int(1, false), sh, "").s()?, i64t.const_int(1, false), "").s()?;
+        let want = self.b.build_select(is64, i64t.const_all_ones(), want, "").s()?.into_int_value();
+        let none_out = self.b.build_int_compare(IntPredicate::EQ, out, i64t.const_zero(), "").s()?;
+        let all_seen = self.b.build_int_compare(IntPredicate::EQ, seen, want, "").s()?;
+        let ok_fast = self.b.build_and(none_out, all_seen, "").s()?;
+        let tail_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(join).s()?;
+        self.b.position_at_end(slow_bb);
+        let r = self.call_rt("mim_perm_range", &[p.into(), n.into(), c.into()])?.unwrap().into_int_value();
+        let ok_slow = self.b.build_int_compare(IntPredicate::NE, r, i64t.const_zero(), "").s()?;
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(join).s()?;
+        self.b.position_at_end(join);
+        let okp = self.b.build_phi(self.ctx.bool_type(), "perm_ok").s()?;
+        okp.add_incoming(&[(&ok_fast, tail_end), (&ok_slow, slow_end)]);
+        self.drop_tmp(xs)?;
+        Ok(Some(V::B(okp.as_basic_value().into_int_value())))
+    }
+
+    pub(crate) fn sort_call_arg<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
+        let ExprKind::Call { callee, args } = &e.kind else { return None };
+        let ExprKind::Path(path) = &callee.kind else { return None };
+        let Some(Resolved::Fn(fid)) = self.p.lookup(self.cur_mod, path) else { return None };
+        let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind else { return None };
+        if !decl.intrinsic || decl.name != "sort" || self.p.mods[self.p.fns[fid].module].name != "prelude" || args.len() != 1 {
+            return None;
+        }
+        matches!(fuse::num_el(self.ty_of(&args[0])), Some(El::I64 | El::F64)).then_some(&args[0])
+    }
+
     fn small_sort_arg<'e>(&self, base: &'e Expr) -> Option<(&'e Expr, El, u32)> {
         let ExprKind::Call { callee, args } = &base.kind else { return None };
         let ExprKind::Path(path) = &callee.kind else { return None };
@@ -5866,11 +8830,79 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(phi.as_basic_value().into_int_value())
     }
 
-    fn index_fast(&mut self, arr: V<'ctx>, i: IntValue<'ctx>, el: El, ty: Ty) -> R<V<'ctx>> {
+    /// A vector of `el`'s dtype and rank 1, as the 64-bit word they make
+    /// side by side in a value's header.
+    fn kind_want(&self, el: El) -> u64 {
+        let want: u64 = match el {
+            El::F64 => 1,
+            El::Bool => 2,
+            El::U8 => 8,
+            El::F32 => 9,
+            El::I32 => 10,
+            _ => 0,
+        };
+        let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+        if little { (1u64 << 32) | want } else { (want << 32) | 1 }
+    }
+
+    /// The list `p`, read by a kernel's every element (`⍳ (≢ xs) ¨ (c =>
+    /// … xs[c] …)`), checked once before it to be a vector of `el`: else
+    /// the program stops as its first read would (an empty one is never
+    /// read).
+    /// A list's kind is `el`'s vector, or it is empty (an index of an
+    /// empty list is out of bounds whatever its kind).
+    pub(crate) fn kind_ok(&self, p: PointerValue<'ctx>, el: El) -> R<IntValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let i32t = self.ctx.i32_type();
+        let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+        let kp = self.b.build_struct_gep(hdr, p, 1, "").s()?;
+        let kind = self.b.build_load(i64t, kp, "kind").s()?;
+        self.tbaa(kind, "header")?;
+        let lp = self.b.build_struct_gep(hdr, p, 3, "").s()?;
+        let len = self.b.build_load(i64t, lp, "len").s()?;
+        self.tbaa(len, "header")?;
+        let ok_k = self.b.build_int_compare(IntPredicate::EQ, kind.into_int_value(), i64t.const_int(self.kind_want(el), false), "").s()?;
+        let empty = self.b.build_int_compare(IntPredicate::EQ, len.into_int_value(), i64t.const_zero(), "").s()?;
+        self.b.build_or(ok_k, empty, "").s()
+    }
+
+    pub(crate) fn kind_check_once(&mut self, p: PointerValue<'ctx>, el: El) -> R<()> {
+        let i64t = self.ctx.i64_type();
+        let ok = self.kind_ok(p, el)?;
+        let f = self.cur_fn.ok_or("internal compiler error: a kernel outside a function")?;
+        let go = self.ctx.append_basic_block(f, "kind_ok");
+        let bad = self.ctx.append_basic_block(f, "kind_bad");
+        self.b.build_conditional_branch(ok, go, bad).s()?;
+        self.b.position_at_end(bad);
+        self.call_rt("mim_index_fail", &[p.into(), i64t.const_zero().into()])?;
+        self.b.build_unreachable().s()?;
+        self.b.position_at_end(go);
+        Ok(())
+    }
+
+    fn index_fast(&mut self, arr: V<'ctx>, i: IntValue<'ctx>, mut bound: range::Bound<'ctx>, el: El, ty: Ty) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
         let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
         let p = self.basic(arr).into_pointer_value();
+        // a value's elements always follow its header (alloc in mimic_rt.c)
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+        // checked before the loop: that check's result tested, the header
+        // read (and the exact check made) only when it failed
+        let mut pre_ok = None;
+        if let range::Bound::Pre(ok) = bound {
+            let f = self.cur_fn.ok_or("internal compiler error: index outside a function")?;
+            let (skip, exact) = (self.ctx.append_basic_block(f, "idx_pre"), self.ctx.append_basic_block(f, "idx_exact"));
+            let expect = self.module.get_function("llvm.expect.i1").unwrap_or_else(|| {
+                let bt = self.ctx.bool_type();
+                self.module.add_function("llvm.expect.i1", bt.fn_type(&[bt.into(), bt.into()], false), None)
+            });
+            let ok = self.b.build_call(expect, &[ok.into(), self.ctx.bool_type().const_int(1, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value();
+            self.b.build_conditional_branch(ok, skip, exact).s()?;
+            self.b.position_at_end(exact);
+            pre_ok = Some(skip);
+            bound = range::Bound::Unknown;
+        }
         // (the header's loads are plain: a list's length changes when it
         // grows in place, and a list's memory is used again once it is
         // freed; marked invariant, a length read was moved past the release
@@ -5883,23 +8915,16 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         // dtype and rank sit side by side: one 64-bit load and compare checks
         // both (little-endian: dtype in the low half)
-        let kind_p = self.b.build_struct_gep(hdr, p, 1, "").s()?;
-        let kind = self.b.build_load(i64t, kind_p, "").s()?;
-        self.tbaa(kind, "header")?;
-        let kind = kind.into_int_value();
-        let len = field(self, 3, i64t.into())?.into_int_value();
-        // a value's elements always follow its header (alloc in mimic_rt.c)
-        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
-        let want: u64 = match el {
-            El::F64 => 1,
-            El::Bool => 2,
-            El::U8 => 8,
-            El::F32 => 9,
-            El::I32 => 10,
-            _ => 0,
+        let (kind, len) = match self.hdr_use.take() {
+            Some(kl) => kl,
+            None => {
+                let kind_p = self.b.build_struct_gep(hdr, p, 1, "").s()?;
+                let kind = self.b.build_load(i64t, kind_p, "").s()?;
+                self.tbaa(kind, "header")?;
+                (kind.into_int_value(), field(self, 3, i64t.into())?.into_int_value())
+            }
         };
-        let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
-        let want = if little { (1u64 << 32) | want } else { (want << 32) | 1 };
+        let want = self.kind_want(el);
         let b = &self.b;
         let ok_k = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
         // one unsigned compare checks 0 <= i < len
@@ -5913,13 +8938,93 @@ impl<'ctx> Cg<'ctx, '_> {
             let bt = self.ctx.bool_type();
             self.module.add_function("llvm.expect.i1", bt.fn_type(&[bt.into(), bt.into()], false), None)
         });
-        let go = self.b.build_call(expect, &[go.into(), self.ctx.bool_type().const_int(1, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value();
-        self.b.build_conditional_branch(go, fast, bad).s()?;
+        let likely = |cg: &Self, c: IntValue<'ctx>| -> R<IntValue<'ctx>> { Ok(cg.b.build_call(expect, &[c.into(), cg.ctx.bool_type().const_int(1, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value()) };
+        match bound {
+            // proven below the length (range.rs): only the kind, the same
+            // at every step
+            // and its kind checked before the kernel: nothing
+            range::Bound::Proven { kinded: true } => {
+                self.b.build_unconditional_branch(fast).s()?;
+            }
+            range::Bound::Proven { kinded: false } => {
+                let ok = likely(self, ok_k)?;
+                self.b.build_conditional_branch(ok, fast, bad).s()?;
+            }
+            // the index's range known (range.rs): checked by its largest
+            // value, the same at every step of a loop, so made once before
+            // it; the exact check only when that fails
+            range::Bound::Max(_) | range::Bound::Rt(_) => {
+                let ok_h = match bound {
+                    range::Bound::Max(h) => self.b.build_int_compare(IntPredicate::ULT, i64t.const_int(h as u64, false), len, "").s()?,
+                    range::Bound::Rt(r) => {
+                        // both ends in 0 … len - 1 (unsigned: a negative
+                        // end is too large)
+                        let lo = self.b.build_int_compare(IntPredicate::ULT, r.lo, len, "").s()?;
+                        let hi = self.b.build_int_compare(IntPredicate::ULT, r.hi, len, "").s()?;
+                        let both = self.b.build_and(lo, hi, "").s()?;
+                        self.b.build_and(both, r.ok, "").s()?
+                    }
+                    _ => unreachable!(),
+                };
+                let go_h = self.b.build_and(ok_k, ok_h, "").s()?;
+                let go_h = likely(self, go_h)?;
+                let exact = self.ctx.append_basic_block(f, "idx_exact");
+                self.b.build_conditional_branch(go_h, fast, exact).s()?;
+                self.b.position_at_end(exact);
+                // the index passed through an empty piece of assembly keeps
+                // the two checks apart: merged into `h < len or i < len`,
+                // the first is dropped (it implies the second) and the exact
+                // check is back in the loop. (Not a volatile read: that is a
+                // write to LLVM, and keeps the list's header loads in the
+                // loop; it stays for targets other than x86-64 and arm64.)
+                let triple = self.module.get_triple();
+                let arch = triple.as_str().to_string_lossy();
+                let go = if arch.starts_with("x86_64") || arch.starts_with("aarch64") || arch.starts_with("arm64") {
+                    let fty = i64t.fn_type(&[i64t.into()], false);
+                    let asm = self.ctx.create_inline_asm(fty, String::new(), "=r,0".into(), false, false, None, false);
+                    let call = self.b.build_indirect_call(fty, asm, &[i.into()], "").s()?;
+                    // it reads and writes no memory (memory(none)), and frees
+                    // none: the kernel around it stays `nofree`, so headers
+                    // read in its loop may be read once before it
+                    for (name, v) in [("memory", 0), ("nounwind", 0), ("willreturn", 0), ("nofree", 0), ("nosync", 0)] {
+                        call.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(name), v));
+                    }
+                    let i2 = call.try_as_basic_value().basic().unwrap().into_int_value();
+                    let ok_i = self.b.build_int_compare(IntPredicate::ULT, i2, len, "").s()?;
+                    self.b.build_and(ok_k, ok_i, "").s()?
+                } else {
+                    let gate = self.module.get_global("mim.index.gate").unwrap_or_else(|| {
+                        let g = self.module.add_global(self.ctx.i8_type(), None, "mim.index.gate");
+                        g.set_linkage(Linkage::Private);
+                        g.set_initializer(&self.ctx.i8_type().const_zero());
+                        g
+                    });
+                    let v = self.b.build_load(self.ctx.i8_type(), gate.as_pointer_value(), "").s()?;
+                    use inkwell::values::AnyValue;
+                    v.as_any_value_enum().into_int_value().as_instruction().unwrap().set_volatile(true).s()?;
+                    go
+                };
+                self.b.build_conditional_branch(go, fast, bad).s()?;
+            }
+            range::Bound::Unknown | range::Bound::Pre(_) => {
+                let go = likely(self, go)?;
+                self.b.build_conditional_branch(go, fast, bad).s()?;
+            }
+        }
         // anything else stops the program (out of bounds, or a matrix): a
         // value's type says how it is stored, so a [f64] always holds f64s
+        // (or, read ahead of an `if`'s choice, the `if` made the usual way)
         self.b.position_at_end(bad);
-        self.call_rt("mim_index_fail", &[p.into(), i.into()])?;
-        self.b.build_unreachable().s()?;
+        if let Some(slow) = self.spec_slow {
+            self.b.build_unconditional_branch(slow).s()?;
+        } else {
+            self.call_rt("mim_index_fail", &[p.into(), i.into()])?;
+            self.b.build_unreachable().s()?;
+        }
+        if let Some(skip) = pre_ok {
+            self.b.position_at_end(skip);
+            self.b.build_unconditional_branch(fast).s()?;
+        }
         // fast: the element itself
         self.b.position_at_end(fast);
         let fv: V<'ctx> = match el {
@@ -5962,9 +9067,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 let ep = unsafe { self.b.build_in_bounds_gep(i64t, data, &[i], "").s()? };
                 let x = self.b.build_load(i64t, ep, "").s()?;
                 self.tbaa(x, "elem")?;
+                // the numbers the list holds (elems.rs): known to LLVM too
+                if let Some(r) = self.elem_hint.take() {
+                    self.range_md(x, r)?;
+                }
                 V::I(x.into_int_value())
             }
         };
+        self.elem_hint = None;
         self.as_ty(fv, ty, "element")
     }
 
@@ -5974,8 +9084,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
         let vt = self.val_ty();
         let p = self.basic(arr).into_pointer_value();
-        let kind = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 1, "").s()?, "kind").s()?.into_int_value();
-        let len = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 3, "").s()?, "len").s()?.into_int_value();
+        let kind = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 1, "").s()?, "kind").s()?;
+        self.tbaa(kind, "header")?;
+        let len = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 3, "").s()?, "len").s()?;
+        self.tbaa(len, "header")?;
+        let (kind, len) = (kind.into_int_value(), len.into_int_value());
         let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
         let want = if little { (1u64 << 32) | 4 } else { (4u64 << 32) | 1 }; // MIM_BOXED, rank 1
         let ok_k = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
@@ -5991,13 +9104,29 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(fast);
         let data = unsafe { self.b.build_in_bounds_gep(vt, p, &[i32t.const_int(1, false)], "data").s()? };
         let ep = unsafe { self.b.build_in_bounds_gep(self.ptr, data, &[i], "").s()? };
-        Ok(V::P(self.b.build_load(self.ptr, ep, "elem").s()?.into_pointer_value(), false))
+        let x = self.b.build_load(self.ptr, ep, "elem").s()?;
+        self.tbaa(x, "handle")?;
+        Ok(V::P(x.into_pointer_value(), false))
     }
 
     /// An expression's value, in the form its type asks for: a list of known
     /// length in registers (V::A), any other list as a pointer.
     fn expr(&mut self, e: &Expr) -> R<V<'ctx>> {
+        // (reading a chars variable not known to be text or list: made for
+        // each, chars.rs)
+        if self.dual_mentions(e) {
+            return self.dual_expr(e);
+        }
         self.dbg_at(e.span);
+        // `m[k]` where `m[k] = …` keeps its place (map_cells)
+        if let Some((_, c, vk)) = self.map_cells.iter().rev().find(|c| c.0.contains(&id(e))) {
+            let (c, vk) = (*c, *vk);
+            let w = match c {
+                Cell::At(p) => self.b.build_load(self.ctx.i64_type(), p, "").s()?.into_int_value(),
+                Cell::Word(w) => w,
+            };
+            return self.of_word(w, vk);
+        }
         // computed ahead, in parallel with its siblings (forkjoin.rs)
         if let Some(v) = self.fj.pre.remove(&id(e)) {
             return Ok(v);
@@ -6012,6 +9141,27 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn expr_plain(&mut self, e: &Expr) -> R<V<'ctx>> {
+        // a chars variable that is its text, mapped or taken from: over its
+        // bytes (chars.rs)
+        if matches!(&self.dual, Some((_, chars::Dual::View)))
+            && let Some(v) = self.chars_view_prim(e, self.ty_of(e))?
+        {
+            return Ok(v);
+        }
+        // a `let` computed where it is read (see sink_candidate)
+        if let ExprKind::Path(p) = &e.kind
+            && p.len() == 1
+            && let Some(k) = self.sunk.iter().rposition(|(n, _)| *n == p[0])
+        {
+            let (_, value) = self.sunk.remove(k);
+            // SAFETY: sunk expressions point into the Program's AST, which outlives codegen
+            return self.expr(unsafe { &*value });
+        }
+        if !self.view_lens.is_empty()
+            && let Some(v) = self.view_local_expr(e)?
+        {
+            return Ok(v);
+        }
         let v = self.expr_raw(e)?;
         let ty = self.ty_of(e);
         match (self.in_regs(ty), v) {
@@ -6042,9 +9192,51 @@ impl<'ctx> Cg<'ctx, '_> {
                 let l = self.own(self.boxed(l)?)?;
                 let k = self.expr(&args[1])?;
                 let k = self.to_i64(k)?;
+                // (its last element left off, a stack's pop: in place here, stack.rs)
+                let pops = match (&args[1].kind, *p) {
+                    (ExprKind::Int(-1), Prim::Drop) => true,
+                    (ExprKind::Unary { op: UnOp::Neg, expr }, Prim::Drop) => matches!(expr.kind, ExprKind::Int(1)),
+                    (ExprKind::Binary { op: BinOp::Sub, lhs, rhs }, Prim::Take) => {
+                        matches!(rhs.kind, ExprKind::Int(1)) && matches!(&lhs.kind, ExprKind::Prim { prim: Prim::Len, args: la } if la.len() == 1 && matches!((&la[0].kind, &args[0].kind), (ExprKind::Path(a), ExprKind::Path(b)) if a == b))
+                    }
+                    _ => false,
+                };
+                if pops && self.heap_ok() && self.size.get_bit_width() == 64 {
+                    let r = self.pop_inline(self.basic(l).into_pointer_value(), k, *p == Prim::Drop)?;
+                    return self.as_ty(r, ty, "take/drop");
+                }
                 let drop = self.i32c((*p == Prim::Drop) as i32);
                 let r = self.call_rt_ptr("mim_shrink_own", &[self.basic(l).into(), k.into(), drop])?;
                 return self.as_ty(r, ty, "take/drop");
+            }
+            // `xs ↑ k` / `xs ↓ k` of a list not made element by element
+            // here (a list lent, `xs ↑ mid`): the runtime's, its count an
+            // integer, not boxed first
+            ExprKind::Prim { prim: p @ (Prim::Take | Prim::Drop), args }
+                if args.len() == 2 && matches!(self.ty_of(&args[0]), Ty::Arr(..)) && self.ty_of(&args[1]) == Ty::I64 && !self.fusible_root(e) =>
+            {
+                let l = self.expr(&args[0])?;
+                let l = self.boxed(l)?;
+                let k = self.expr(&args[1])?;
+                let k = self.to_i64(k)?;
+                let drop = self.i32c((*p == Prim::Drop) as i32);
+                let r = self.call_rt_ptr("mim_take_drop_i", &[self.basic(l).into(), k.into(), drop])?;
+                self.drop_tmp(l)?;
+                return self.as_ty(r, ty, "take/drop");
+            }
+            // `≢ cs` of a chars view (chars.rs): its text's length
+            ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 && self.chars_view(&args[0]) => {
+                let n = self.chars_len()?;
+                return self.as_ty(V::I(n), ty, "length");
+            }
+            // `≢ words(s)`: the words counted, none made
+            ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 && self.prelude_call(&args[0], "words").is_some() => {
+                let s = self.prelude_call(&args[0], "words").unwrap();
+                let v = self.expr(s)?;
+                let v = self.boxed(v)?;
+                let n = self.call_rt("mim_word_count", &[self.basic(v).into()])?.ok_or("internal compiler error: word count")?.into_int_value();
+                self.drop_tmp(v)?;
+                return self.as_ty(V::I(n), ty, "length");
             }
             // `≢ xs` of a list: its length, from the header (or known)
             ExprKind::Prim { prim: Prim::Len, args } if matches!(self.ty_of(&args[0]), Ty::Arr(..)) && !self.is_fae(&args[0]) && !self.keep_fusible(Prim::Len, &args[0]) => {
@@ -6054,9 +9246,10 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 let v = self.boxed(v)?;
                 let p = self.basic(v).into_pointer_value();
-                let n = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?.into_int_value();
+                let n = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?;
+                self.tbaa(n, "header")?;
                 self.drop_tmp(v)?;
-                return self.as_ty(V::I(n), ty, "length");
+                return self.as_ty(V::I(n.into_int_value()), ty, "length");
             }
             // `(xs × 2) ⌿ (xs > 0)`: counted, then filled; nothing else built
             ExprKind::Prim { prim: Prim::Keep, .. } if self.keep_list_fusible(e) => {
@@ -6073,6 +9266,17 @@ impl<'ctx> Cg<'ctx, '_> {
             {
                 let r = self.fused_reduce(*p, &args[0])?;
                 return self.as_ty(r, ty, "reduction");
+            }
+            // `xs ▷ gather((a, b) => a | b)` over a fusible expression of
+            // integers: combined as computed, no list made
+            ExprKind::Prim { prim: Prim::Gather, args }
+                if args.len() == 2
+                    && fuse::num_el(self.ty_of(&args[0])) == Some(El::I64)
+                    && self.is_fae(&args[0])
+                    && let Some(op) = fuse::int_operator(&args[1]) =>
+            {
+                let r = self.fused_gather(op, &args[0])?;
+                return self.as_ty(r, ty, "gather");
             }
             // `xs ▷ trail(+ × max min)` over a fusible expression of numbers
             ExprKind::Prim { prim: Prim::Trail, args }
@@ -6091,9 +9295,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 return self.fused_trail(prim, &args[0]);
             }
             ExprKind::Path(p) if p.len() == 1 && self.lazies.iter().any(|(n, _)| *n == p[0]) => return self.fused_map(e),
+            // `⍳ k ¨ (b => +/ (xs == b))`: counted in one pass
+            ExprKind::Prim { prim: Prim::Each, .. } if self.count_each_of(e).is_some() => {
+                let r = self.count_each(e)?.ok_or("internal compiler error: counts")?;
+                return self.as_ty(r, self.ty_of(e), "counts");
+            }
             _ if self.fusible_root(e) => return self.fused_map(e),
             // numbers into records: one fused pass
-            ExprKind::Prim { prim: Prim::Each, .. } if self.each_obj_fusible(e) => return self.fused_each_obj(e),
+            ExprKind::Prim { prim: Prim::Each, .. } if self.each_obj_fusible(e) && !self.heavy_text_each(e) => return self.fused_each_obj(e),
             _ => {}
         }
         match &e.kind {
@@ -6105,15 +9314,10 @@ impl<'ctx> Cg<'ctx, '_> {
             ExprKind::Int(i) => Ok(V::I(i64t.const_int(*i as u64, true))),
             ExprKind::Float(f) => Ok(V::F(self.ctx.f64_type().const_float(*f))),
             ExprKind::Bool(b) => Ok(V::B(self.ctx.bool_type().const_int(*b as u64, false))),
+            ExprKind::Str(s) if ty == Ty::Char && s.len() == 1 => Ok(V::P(self.lit_char(s.as_bytes()[0]), false)),
             ExprKind::Str(s) => {
-                // an immortal literal created once and cached in a global slot
-                let g = self.module.add_global(self.ptr, None, "lit");
-                g.set_linkage(Linkage::Internal);
-                g.set_initializer(&self.ptr.const_null());
-                let p = self.cstring(s)?;
-                let v = self.call_rt_ptr("mim_lit_str", &[self.gaddr(g).into(), p.into(), i64t.const_int(s.len() as u64, false).into()])?;
-                let V::P(x, _) = v else { unreachable!() };
-                Ok(V::P(x, false))
+                // an immortal value in the program itself
+                Ok(V::P(self.lit_text(s), false))
             }
             // a list of literals (a table of names, of constants): built the
             // first time, then the same immortal list every time after (a
@@ -6252,6 +9456,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.as_ty(v, ty, "function value")
             }
             ExprKind::Path(path) => {
+                if path.len() == 1
+                    && let Some(v) = self.dual_path(&path[0])?
+                {
+                    return self.as_ty(v, ty, "value");
+                }
                 let l = self.lookup(&path[0]).ok_or_else(|| format!("unknown variable `{}`", path.join("::")))?;
                 let (slot, lt, mutable, moves) = (l.slot, l.ty, l.mutable, l.owned && l.moves && self.move_at.contains(&id(e)));
                 let bv = self.b.build_load(self.repr(lt), slot, &path[0]).s()?;
@@ -6309,6 +9518,16 @@ impl<'ctx> Cg<'ctx, '_> {
                     return self.construct(t, Some(v), vals);
                 }
                 let fid = self.resolve_fn(path)?;
+                // a function that only looks into its texts: over views
+                // (view.rs), its result made a text once
+                if let FnKind::User(_) = &self.p.fns[fid].kind
+                    && let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&id(e)).cloned())
+                    && args.len() == k.1.len()
+                    && self.view_ok(&k)
+                {
+                    let r = self.view_call(&k, args)?;
+                    return self.as_ty(r, ty, "result");
+                }
                 // join(chars(t) ¨ (c => …), sep): one pass over t's bytes
                 if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
                     && decl.intrinsic
@@ -6318,6 +9537,144 @@ impl<'ctx> Cg<'ctx, '_> {
                     && let Some(v) = self.chars_map_join(&args[0], &args[1])?
                 {
                     return self.as_ty(v, ty, "result of `join`");
+                }
+                // all(sort(xs) == ⍳ n + c): whether xs holds c … c + n - 1
+                // once each, without sorting it
+                if let FnKind::User(_) = &self.p.fns[fid].kind
+                    && self.p.fns[fid].name == "all"
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && self.p.mods[self.p.fns[fid].module].package == "std"
+                    && args.len() == 1
+                    && let Some(v) = self.perm_range_all(&args[0])?
+                {
+                    return self.as_ty(v, ty, "result of `all`");
+                }
+                // all(rows ¨ ok), any(…): a pure test of each row, stopping
+                // at the first that decides (rows made as they are tested)
+                if let FnKind::User(_) = &self.p.fns[fid].kind
+                    && matches!(self.p.fns[fid].name.as_str(), "all" | "any")
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && self.p.mods[self.p.fns[fid].module].package == "std"
+                    && args.len() == 1
+                    && let Some(v) = self.rows_all_any(self.p.fns[fid].name == "all", &args[0])?
+                {
+                    return self.as_ty(v, ty, "result of `all`");
+                }
+                // all(e), any(e) over truth values worked out element by
+                // element: counted as they are computed, no list of them
+                if let FnKind::User(_) = &self.p.fns[fid].kind
+                    && matches!(self.p.fns[fid].name.as_str(), "all" | "any")
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && self.p.mods[self.p.fns[fid].module].package == "std"
+                    && args.len() == 1
+                    && matches!(self.ty_of(&args[0]), Ty::Arr(El::Bool, _))
+                    && self.is_fae(&args[0])
+                {
+                    let v = self.fused_all_any(self.p.fns[fid].name == "all", &args[0])?;
+                    return self.as_ty(v, ty, "result of `all`");
+                }
+                // flatten(⍳ n ¨ (k => …list…)): the lists appended as they
+                // are made, no list of them
+                if let FnKind::User(_) = &self.p.fns[fid].kind
+                    && self.p.fns[fid].name == "flatten"
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && self.p.mods[self.p.fns[fid].module].package == "std"
+                    && args.len() == 1
+                    && let Some(v) = self.flatten_iota_map(&args[0])?
+                {
+                    return self.as_ty(v, ty, "result of `flatten`");
+                }
+                // join(⍳ n ¨ (k => …text…), sep): the texts appended as they
+                // are made, no list of them (translit's input: 8 million).
+                // With a pure function and several workers, the parallel map
+                // and a join after can be faster (aho's pieces: 0.21 s on all
+                // cores against 0.32 s in one loop): chosen when running
+                if !self.no_iota_join
+                    && let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
+                    && decl.intrinsic
+                    && decl.name == "join"
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && args.len() == 2
+                    && self.iota_join_shape(&args[0], &args[1])
+                {
+                    let pure = matches!(&args[0].kind, ExprKind::Prim { args: ea, .. } if self.purity.operand_is_pure(self.p, self.cur_mod, self.cur_fid, &ea[1]));
+                    // (light work per element, as reading a list, is fastest
+                    // in the one loop on any number of cores, as translit's;
+                    // a call of the program's own functions may be heavy
+                    // enough to share out, as aho's pieces)
+                    let heavy = matches!(&args[0].kind, ExprKind::Prim { args: ea, .. } if {
+                        let mut calls = false;
+                        ea[1].walk(&mut |y| {
+                            if let ExprKind::Call { callee, .. } = &y.kind
+                                && let ExprKind::Path(cp) = &callee.kind
+                                && let Some(Resolved::Fn(g)) = self.p.lookup(self.cur_mod, cp)
+                                && matches!(self.p.fns[g].kind, FnKind::User(_))
+                            {
+                                calls = true;
+                            }
+                        });
+                        calls
+                    });
+                    let fun = self.cur_fn.unwrap();
+                    if !pure || !heavy {
+                        let v = self.iota_map_join(&args[0], &args[1])?.ok_or("internal compiler error: join shape")?;
+                        return self.as_ty(v, ty, "result of `join`");
+                    }
+                    let th = self.call_rt("mim_thread_count", &[])?.unwrap().into_int_value();
+                    let one = self.b.build_int_compare(IntPredicate::SLE, th, self.ctx.i64_type().const_int(1, false), "").s()?;
+                    let (seq_bb, par_bb, done_bb) = (self.ctx.append_basic_block(fun, "join_seq"), self.ctx.append_basic_block(fun, "join_par"), self.ctx.append_basic_block(fun, "join_done"));
+                    self.b.build_conditional_branch(one, seq_bb, par_bb).s()?;
+                    self.b.position_at_end(seq_bb);
+                    let v1 = self.iota_map_join(&args[0], &args[1])?.ok_or("internal compiler error: join shape")?;
+                    let v1 = self.boxed(self.as_ty(v1, ty, "result of `join`")?)?;
+                    let seq_end = self.b.get_insert_block().unwrap();
+                    self.b.build_unconditional_branch(done_bb).s()?;
+                    self.b.position_at_end(par_bb);
+                    self.no_iota_join = true;
+                    let v2 = self.expr(e);
+                    self.no_iota_join = false;
+                    let v2 = self.boxed(self.as_ty(v2?, ty, "result of `join`")?)?;
+                    let par_end = self.b.get_insert_block().unwrap();
+                    self.b.build_unconditional_branch(done_bb).s()?;
+                    self.b.position_at_end(done_bb);
+                    let phi = self.b.build_phi(self.ptr, "joined").s()?;
+                    phi.add_incoming(&[(&self.basic(v1), seq_end), (&self.basic(v2), par_end)]);
+                    return Ok(V::P(phi.as_basic_value().into_pointer_value(), true));
+                }
+                // is_int / to_int of text (parse_int: one, then the other):
+                // the answer as a number, not a boxed truth value or number
+                // made and checked per call
+                if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
+                    && decl.intrinsic
+                    && (decl.name == "is_int" || decl.name == "to_int")
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && args.len() == 1
+                    && self.ty_of(&args[0]) == Ty::Arr(El::Char, 0)
+                {
+                    let is = decl.name == "is_int";
+                    let v = self.expr(&args[0])?;
+                    let b = self.boxed(v)?;
+                    let r = self.call_rt(if is { "mim_is_int_raw" } else { "mim_to_int_raw" }, &[self.basic(b).into()])?.ok_or("internal compiler error: no integer parsed")?.into_int_value();
+                    self.drop_tmp(b)?;
+                    let r = if is { V::B(self.b.build_int_compare(IntPredicate::NE, r, self.ctx.i64_type().const_zero(), "").s()?) } else { V::I(r) };
+                    return self.as_ty(r, ty, if is { "result of `is_int`" } else { "result of `to_int`" });
+                }
+                // contains("aeiou", c) with c one letter: a test of its byte
+                // against the literal's letters, two words of bits (a
+                // letter's text made, a call and a search per test
+                // otherwise: `soundex`'s classes); any other text, the
+                // runtime's
+                if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
+                    && decl.intrinsic
+                    && decl.name == "contains"
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && args.len() == 2
+                    && let ExprKind::Str(lit) = &args[0].kind
+                    && self.ty_of(&args[1]) == Ty::Arr(El::Char, 0)
+                    && matches!(ty, Ty::Bool | Ty::Dyn)
+                {
+                    let r = self.letter_in(lit, &args[0], &args[1])?;
+                    return self.as_ty(V::B(r), ty, "result of `contains`");
                 }
                 // char_of of a number: the runtime's with it as it is (a
                 // boxed number made and checked per character otherwise)
@@ -6354,6 +9711,25 @@ impl<'ctx> Cg<'ctx, '_> {
                     let r = self.char_code_inline(b)?;
                     self.drop_tmp(b)?;
                     return self.as_ty(V::I(r), ty, "result of `char_code`");
+                }
+                // has(m, k) of a map with whole-number keys: the key as a
+                // number, nothing boxed
+                if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
+                    && decl.intrinsic
+                    && decl.name == "has"
+                    && self.p.mods[self.p.fns[fid].module].name == "prelude"
+                    && args.len() == 2
+                    && map_key_class(self.ty_of(&args[0])).is_some_and(|c| key_fits(c, self.ty_of(&args[1])))
+                {
+                    let class = map_key_class(self.ty_of(&args[0])).unwrap();
+                    let (m, k, held) = self.map_and_key(&args[0], class, &args[1])?;
+                    let r = self.call_rt(&format!("mim_map_has_{class}"), &[self.basic(m).into(), k])?.ok_or("internal compiler error: mim_map_has gave nothing")?.into_int_value();
+                    if let Some(h) = held {
+                        self.drop_tmp(h)?;
+                    }
+                    self.drop_tmp(m)?;
+                    let b = self.b.build_int_compare(IntPredicate::NE, r, self.ctx.i64_type().const_zero(), "").s()?;
+                    return self.as_ty(V::B(b), ty, "result of `has`");
                 }
                 // sort of a list kept in registers (a 3×3 neighbourhood):
                 // sorted on the stack, back in registers, no heap list
@@ -6392,9 +9768,83 @@ impl<'ctx> Cg<'ctx, '_> {
                 {
                     return self.fused_bytes(&args[0]);
                 }
+                // bytes::from(flatten(xs ¨ (x => …))), the function giving
+                // lists of i64: each list written as bytes in turn, where
+                // the lists were joined into one list of i64 first
+                // (chacha20's 64 MB, for 8 MB of bytes)
+                if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
+                    && decl.intrinsic
+                    && decl.name == "from"
+                    && self.p.mods[self.p.fns[fid].module].name == "bytes"
+                    && args.len() == 1
+                    && self.ty_of(&args[0]) == Ty::Arr(El::I64, 0)
+                    && let ExprKind::Call { callee: fc, args: fargs } = &args[0].kind
+                    && fargs.len() == 1
+                    && matches!(&fargs[0].kind, ExprKind::Prim { prim: Prim::Each, .. })
+                    && let ExprKind::Path(fp) = &fc.kind
+                    && let Some(Resolved::Fn(ff)) = self.p.lookup(self.cur_mod, fp)
+                    && let FnKind::User(_) = &self.p.fns[ff].kind
+                    && self.p.fns[ff].name == "flatten"
+                    && self.p.mods[self.p.fns[ff].module].name == "prelude"
+                    && self.p.mods[self.p.fns[ff].module].package == "std"
+                {
+                    // the map's function a value (a lambda capturing, as
+                    // `b => block(key, nonce, 1 + b)`): each range of the
+                    // map writes its lists as bytes and releases them as it
+                    // goes, where every list was kept until the last
+                    if let ExprKind::Prim { args: each, .. } = &fargs[0].kind
+                        && each.len() == 2
+                        && matches!(&each[1].kind, ExprKind::Lambda { params, body } if !self.captures(params, body).is_empty())
+                        && self.purity.operand_is_pure(self.p, self.cur_mod, self.cur_fid, &each[1])
+                    {
+                        let a = self.expr(&each[0])?;
+                        let a = self.boxed(a)?;
+                        let f = self.closure_value(&each[1])?;
+                        let f = self.boxed(f)?;
+                        let r = self.call_rt_ptr("mim_std_bytes_from_each", &[self.basic(a).into(), self.basic(f).into()])?;
+                        self.drop_tmp(f)?;
+                        self.drop_tmp(a)?;
+                        return self.as_ty(r, ty, "result of `bytes::from`");
+                    }
+                    let xs = self.expr(&fargs[0])?;
+                    let b = self.boxed(xs)?;
+                    let r = self.call_rt_ptr("mim_std_bytes_from_lists", &[self.basic(b).into()])?;
+                    self.drop_tmp(b)?;
+                    return self.as_ty(r, ty, "result of `bytes::from`");
+                }
+                // (`f(chars(s), …)`: the text itself, when f reads it as a
+                // view; a view version handing its view on to itself)
+                let chars_at = self.chars_site(e, fid, args);
+                let passed = if chars_at.is_none() { self.chars_passed(id(e), fid, args) } else { None };
+                let mut chars_alt = passed.map(chars::CharsAlt::View);
                 let mut vals = Vec::new();
-                for a in args {
-                    vals.push(self.expr(a)?);
+                // (a map of numbers lent to a callee that cannot keep it:
+                // made in a stack block, a longer one on the heap)
+                let lend = self.lend_on_stack(id(e), fid);
+                for (i, a) in args.iter().enumerate() {
+                    if chars_at == Some(i) {
+                        let (v, ascii) = self.chars_arg(a)?;
+                        chars_alt = Some(chars::CharsAlt::Branch(i, ascii));
+                        vals.push(v);
+                    } else if passed == Some(i) && self.chars_mode.is_none() {
+                        // (a chars variable that is its text: handed on as it is)
+                        let ExprKind::Path(p) = &a.kind else { return Err("internal compiler error: chars view argument".into()) };
+                        let slot = self.lookup(&p[0]).ok_or("internal compiler error: chars variable")?.slot;
+                        vals.push(V::P(self.b.build_load(self.ptr, slot, &p[0]).s()?.into_pointer_value(), false));
+                    } else if lend.get(i).copied().unwrap_or(false)
+                        && matches!(a.kind, ExprKind::Prim { prim: Prim::Each, .. })
+                        && matches!(self.ty_of(a), Ty::Arr(El::I64 | El::F64, _))
+                        && fixed(self.ty_of(a)).is_none()
+                    {
+                        let cap = mimic_ir::escape::expr_len(a).unwrap_or(LEND_SHORT).min(LEND_SHORT);
+                        let buf = self.stack_block(cap)?;
+                        self.stack_out = Some((buf, cap));
+                        let v = self.expr(a);
+                        self.stack_out = None;
+                        vals.push(v?);
+                    } else {
+                        vals.push(self.expr(a)?);
+                    }
                 }
                 // math:: on numbers: an LLVM intrinsic or a libm call, no boxing
                 if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
@@ -6478,6 +9928,8 @@ impl<'ctx> Cg<'ctx, '_> {
                         && matches!(decl.name.as_str(), "push" | "put" | "concat")
                         && matches!(vals.first(), Some(V::P(_, true)))
                         && (matches!(args.first().map(|a| &a.kind), Some(ExprKind::Path(_)))
+                            // (or a field taken out of a loop step's state)
+                            || args.first().is_some_and(|a| self.take_fields.contains(&id(a)))
                             // (or a list another `push` just gave back:
                             // `push(push(pieces, word), sep)` held nowhere else;
                             // copied, a text built by such a recursion took
@@ -6485,6 +9937,70 @@ impl<'ctx> Cg<'ctx, '_> {
                             || (decl.name == "push"
                                 && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Call { callee, .. })
                                     if matches!(&callee.kind, ExprKind::Path(p) if p.last().is_some_and(|l| l == "push")))));
+                    // `push(acc, x)` of a raw float onto a list of f64 taken
+                    // here: the number appended as it is, not boxed first
+                    if own_first
+                        && decl.name == "push"
+                        && let [V::P(list, true), V::F(x)] = vals.as_slice()
+                        && matches!(args.first().map(|a| self.ty_of(a)), Some(Ty::Arr(El::F64, 0)))
+                    {
+                        // (in place here when it has room: stack.rs)
+                        let r = if self.heap_ok() && self.size.get_bit_width() == 64 {
+                            self.push_f64_inline(*list, *x)?
+                        } else {
+                            let f = self.module.get_function("mim_push_f64_own").unwrap_or_else(|| {
+                                self.module.add_function("mim_push_f64_own", self.ptr.fn_type(&[self.ptr.into(), self.ctx.f64_type().into()], false), Some(Linkage::External))
+                            });
+                            V::P(self.b.build_call(f, &[(*list).into(), (*x).into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value(), true)
+                        };
+                        return self.as_ty(r, ty, "result of `push`");
+                    }
+                    // `push(stack, x)` of a reference onto a list of them: in
+                    // place here when it is held once and has room (stack.rs)
+                    if own_first
+                        && decl.name == "push"
+                        && self.heap_ok()
+                        && self.size.get_bit_width() == 64
+                        && let [V::P(list, true), V::P(x, x_owned)] = vals.as_slice()
+                        && matches!(args.first().map(|a| self.ty_of(a)), Some(Ty::Arr(El::Str | El::Obj(_) | El::Rows(_), 0)))
+                        && matches!(args.get(1).map(|a| self.ty_of(a)), Some(Ty::Arr(El::Char, 0) | Ty::Obj(_) | Ty::Arr(_, 0)))
+                    {
+                        let r = self.push_handle_inline(*list, *x, *x_owned)?;
+                        return self.as_ty(r, ty, "result of `push`");
+                    }
+                    // the same for a whole number onto a list of i64 (it
+                    // was boxed, then pushed as a value of any kind)
+                    if own_first
+                        && decl.name == "push"
+                        && let [V::P(list, true), V::I(x)] = vals.as_slice()
+                        && x.get_type().get_bit_width() == 64
+                        && matches!(args.first().map(|a| self.ty_of(a)), Some(Ty::Arr(El::I64, 0)))
+                        && matches!(args.get(1).map(|a| self.ty_of(a)), Some(Ty::I64))
+                    {
+                        let i64t = self.ctx.i64_type();
+                        let f = self.module.get_function("mim_push_i64_own").unwrap_or_else(|| {
+                            self.module.add_function("mim_push_i64_own", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(Linkage::External))
+                        });
+                        let r = self.b.build_call(f, &[(*list).into(), (*x).into()], "").s()?.try_as_basic_value().basic().unwrap();
+                        return self.as_ty(V::P(r.into_pointer_value(), true), ty, "result of `push`");
+                    }
+                    // `concat(xs, ys)` with ys a list of numbers of our own
+                    // (a temporary): handed over, xs put in front of it in
+                    // place when it is held once (mim_std_concat_onto)
+                    if !own_first
+                        && m.name == "prelude"
+                        && decl.name == "concat"
+                        && let [xs, V::P(ys, true)] = vals.as_slice()
+                        && matches!(args.get(1).map(|a| self.ty_of(a)), Some(Ty::Arr(El::I64 | El::F64, 0)))
+                    {
+                        let xb = self.boxed(*xs)?;
+                        let f = self.module.get_function("mim_std_concat_onto").unwrap_or_else(|| {
+                            self.module.add_function("mim_std_concat_onto", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false), Some(Linkage::External))
+                        });
+                        let r = self.b.build_call(f, &[self.basic(xb).into(), (*ys).into()], "").s()?.try_as_basic_value().basic().unwrap();
+                        self.drop_tmp(xb)?;
+                        return self.as_ty(V::P(r.into_pointer_value(), true), ty, "result of `concat`");
+                    }
                     let name = if own_first {
                         format!("mim_take_{}", decl.name)
                     } else if m.name == "prelude" {
@@ -6514,6 +10030,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind {
                     let decl = decl.clone();
                     let f = self.extern_fn(&decl);
+                    // a C call that can replace or end the process (execl,
+                    // fork, _exit, …): what the program printed goes out
+                    // first. Output not to a terminal is buffered, and was
+                    // lost before an exec (reported by a user)
+                    let symbol = decl.link_name.as_deref().unwrap_or(&decl.name);
+                    if symbol.starts_with("exec") || symbol.starts_with("posix_spawn") || matches!(symbol, "fork" | "vfork" | "_exit" | "_Exit" | "abort" | "system" | "popen") {
+                        self.call_rt("mim_std_io_flush", &[])?;
+                    }
                     // C reads lists through a pointer: lists in registers go
                     // to the heap first (released below with the others).
                     // C may fill such a buffer: a local list passed this way
@@ -6582,6 +10106,8 @@ impl<'ctx> Cg<'ctx, '_> {
                             // its slot is empty already)
                             && !self.move_at.contains(&id(a))
                             && self.lookup(&p[0]).is_some_and(|l| l.owned)
+                            && !self.view_pins.contains(&p[0])
+                            && !self.is_dual(&p[0])
                             && owned::last_in_call(&p[0], body, id(e), id(a))
                         {
                             after.push((j, p[0].clone()));
@@ -6589,7 +10115,13 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                 }
                 self.after_args = after;
+                self.chars_alt = chars_alt;
                 self.call_user(id(e), fid, vals)
+            }
+            // `cs[i]` of a chars view (chars.rs): the letter of its byte i
+            ExprKind::Index { base, index } if self.chars_view(base) && self.ty_of(index) == Ty::I64 => {
+                let r = self.chars_at(index)?;
+                self.as_ty(r, ty, "element")
             }
             // an element of a list in registers
             ExprKind::Index { base, index } if fixed(self.ty_of(base)).is_some() && self.ty_of(index) == Ty::I64 && ty.is_unboxed() => {
@@ -6629,6 +10161,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 let i = self.expr(index)?;
                 let i = self.to_i64(i)?;
                 let r = self.index_fixed(b, i)?;
+                self.as_ty(r, ty, "element")
+            }
+            // `(⍳ n ⌿ (xs == m))[0]` (where the first is): the k-th kept
+            // element found by one scan that stops there; the filtered list
+            // is not built
+            ExprKind::Index { base, index } if self.ty_of(index) == Ty::I64 && ty.is_unboxed() && self.keep_nth_fusible(base) => {
+                let r = self.fused_keep_nth(base, index)?;
                 self.as_ty(r, ty, "element")
             }
             // `sort(⍳ 9 ¨ f)[4]` (a median): the few elements on the stack,
@@ -6677,7 +10216,16 @@ impl<'ctx> Cg<'ctx, '_> {
                 let b = self.boxed(b)?;
                 let i = self.expr(index)?;
                 let i = self.to_i64(i)?;
-                let r = self.index_fast(b, i, fuse::index_el(self.ty_of(base)).unwrap(), ty)?;
+                let bound = self.bound_of(base, index)?;
+                self.elem_hint = self.elems_of(base);
+                self.hdr_use = match &base.kind {
+                    ExprKind::Path(p) if p.len() == 1 && lent.is_none() => self.lookup(&p[0]).and_then(|l| self.hdr_pre.get(&l.slot).copied()),
+                    _ => None,
+                };
+                let r = self.index_fast(b, i, bound, fuse::index_el(self.ty_of(base)).unwrap(), ty);
+                self.hdr_use = None;
+                self.elem_hint = None;
+                let r = r?;
                 self.drop_tmp(b)?;
                 Ok(r)
             }
@@ -6746,6 +10294,19 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.drop_tmp(b)?;
                 self.as_ty(e, ty, "element")
             }
+            // m[k] of a map of whole numbers to whole numbers: numbers in
+            // and out
+            ExprKind::Index { base, index } if map_key_class(self.ty_of(base)).is_some_and(|c| key_fits(c, self.ty_of(index))) && map_val_word(self.ty_of(base)).is_some_and(|(vt, _)| vt == ty) => {
+                let class = map_key_class(self.ty_of(base)).unwrap();
+                let (_, vk) = map_val_word(self.ty_of(base)).unwrap();
+                let (b, k, held) = self.map_and_key(base, class, index)?;
+                let r = self.call_rt(&format!("mim_map_get_{class}w"), &[self.basic(b).into(), k, self.ctx.i64_type().const_int(vk, false).into()])?.ok_or("internal compiler error: mim_map_get gave nothing")?.into_int_value();
+                if let Some(h) = held {
+                    self.drop_tmp(h)?;
+                }
+                self.drop_tmp(b)?;
+                self.of_word(r, vk)
+            }
             ExprKind::Index { base, index } => {
                 let b = self.expr(base)?;
                 let b = self.boxed(b)?;
@@ -6770,13 +10331,54 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.drop_tmp(a)?;
                 self.as_ty(r, ty, "operator result")
             }
+            // a byte of a text and a one-letter literal (`w[i] == "("`):
+            // the byte compared, no value made
+            ExprKind::Binary { op, lhs, rhs }
+                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                    && self.ty_of(lhs) == Ty::Char
+                    && self.ty_of(rhs) == Ty::Char
+                    && (char_lit(lhs).is_some() || char_lit(rhs).is_some()) =>
+            {
+                Ok(V::B(self.char_cmp_lit(*op, lhs, rhs)?))
+            }
             ExprKind::Binary { op, lhs, rhs }
                 if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
                     && self.ty_of(lhs) == Ty::Arr(El::Char, 0)
                     && self.ty_of(rhs) == Ty::Arr(El::Char, 0) =>
             {
+                if let Some(r) = self.text_cmp_char(*op, lhs, rhs)? {
+                    return Ok(V::B(r));
+                }
+                // two letters of a chars view (chars.rs): their bytes
+                if let (ExprKind::Index { base: lb, index: li }, ExprKind::Index { base: rb, index: ri }) = (&lhs.kind, &rhs.kind)
+                    && self.chars_view(lb)
+                    && self.chars_view(rb)
+                    && self.ty_of(li) == Ty::I64
+                    && self.ty_of(ri) == Ty::I64
+                {
+                    let a = self.chars_byte(li)?;
+                    let b = self.chars_byte(ri)?;
+                    let pred = match op {
+                        BinOp::Eq => IntPredicate::EQ,
+                        BinOp::Ne => IntPredicate::NE,
+                        BinOp::Lt => IntPredicate::ULT,
+                        BinOp::Le => IntPredicate::ULE,
+                        BinOp::Gt => IntPredicate::UGT,
+                        _ => IntPredicate::UGE,
+                    };
+                    return Ok(V::B(self.b.build_int_compare(pred, a, b, "").s()?));
+                }
                 let a = self.expr(lhs)?;
                 let b = self.expr(rhs)?;
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    let pa = self.basic(a).into_pointer_value();
+                    let pb = self.basic(b).into_pointer_value();
+                    let eq = self.text_eq_inline(pa, pb)?;
+                    self.drop_tmp(a)?;
+                    self.drop_tmp(b)?;
+                    let r = if *op == BinOp::Eq { eq } else { self.b.build_not(eq, "").s()? };
+                    return Ok(V::B(r));
+                }
                 let (f, pred) = match op {
                     BinOp::Eq => ("mim_str_eq", IntPredicate::NE),
                     BinOp::Ne => ("mim_str_eq", IntPredicate::EQ),
@@ -6875,8 +10477,49 @@ impl<'ctx> Cg<'ctx, '_> {
                 phi.add_incoming(&[(&self.basic(sv), short_end), (&self.basic(r), more_end)]);
                 self.as_ty(V::P(phi.as_basic_value().into_pointer_value(), true), ty, "operator result")
             }
+            // `p div w`, `p % w` where the kernel gives the row and column
+            ExprKind::Binary { op: op @ (BinOp::IntDiv | BinOp::Mod), lhs, rhs }
+                if let Some((ps, ws, si, sj)) = self.split
+                    && self.fixed_slot(lhs) == Some(ps)
+                    && self.fixed_slot(rhs) == Some(ws) =>
+            {
+                Ok(V::I(if *op == BinOp::IntDiv { si } else { sj }))
+            }
             ExprKind::Binary { op, lhs, rhs } => {
                 let a = self.expr(lhs)?;
+                // `acc + char_of(code)` on texts, `acc` handed over as below:
+                // the character's bytes appended as they are, no
+                // one-character text made and let go per character
+                if *op == BinOp::Add
+                    && matches!(self.ty_of(lhs), Ty::Arr(El::Char, _))
+                    && matches!(a, V::P(_, true))
+                    && matches!(&lhs.kind, ExprKind::Path(_) | ExprKind::Binary { op: BinOp::Add, .. })
+                    && let Some(code) = self.char_of_arg(rhs)
+                {
+                    let n = self.expr(code)?;
+                    let n = self.to_i64(n)?;
+                    let r = if self.heap_ok() {
+                        self.text_add_char_inline(self.basic(a).into_pointer_value(), n)?
+                    } else {
+                        self.call_rt_ptr("mim_text_add_char_own", &[self.basic(a).into(), n.into()])?
+                    };
+                    return self.as_ty(r, ty, "operator result");
+                }
+                // `acc + cs[i]`, cs a chars view (an ASCII text): the letter
+                // is byte i, appended as `acc + char_of(byte)` is
+                if *op == BinOp::Add
+                    && matches!(self.ty_of(lhs), Ty::Arr(El::Char, _))
+                    && matches!(a, V::P(_, true))
+                    && matches!(&lhs.kind, ExprKind::Path(_) | ExprKind::Binary { op: BinOp::Add, .. })
+                    && self.heap_ok()
+                    && let ExprKind::Index { base, index } = &rhs.kind
+                    && self.chars_view(base)
+                    && self.ty_of(index) == Ty::I64
+                {
+                    let n = self.chars_byte(index)?;
+                    let r = self.text_add_char_inline(self.basic(a).into_pointer_value(), n)?;
+                    return self.as_ty(r, ty, "operator result");
+                }
                 let b = self.expr(rhs)?;
                 let (ta, tb) = (self.ty_of(lhs), self.ty_of(rhs));
                 let small = |t: Ty| matches!(t, Ty::F32 | Ty::I32);
@@ -6884,7 +10527,24 @@ impl<'ctx> Cg<'ctx, '_> {
                     return self.narrow_binary(*op, a, ta, b, tb, ty);
                 }
                 if Self::is_unboxed(&a) && Self::is_unboxed(&b) && ty.is_unboxed() {
-                    return self.scalar_binary(*op, a, b);
+                    let known = if matches!(op, BinOp::IntDiv | BinOp::Mod) && ta == Ty::I64 && tb == Ty::I64 { self.div_known(lhs, rhs)? } else { None };
+                    return self.scalar_binary_known(*op, a, b, known);
+                }
+                // `acc + part` on texts with `acc` a variable at its last use
+                // (handed down a recursion), a text another `+` just made or
+                // one a call just gave (`repeat("(", k) + body`):
+                // handed over to the runtime, which appends in place when
+                // nothing else holds it, where each step copied the whole text
+                if *op == BinOp::Add
+                    && matches!(ta, Ty::Arr(El::Char, _))
+                    && matches!(tb, Ty::Arr(El::Char, _))
+                    && matches!(a, V::P(_, true))
+                    && matches!(&lhs.kind, ExprKind::Path(_) | ExprKind::Binary { op: BinOp::Add, .. } | ExprKind::Call { .. })
+                {
+                    let b = self.boxed(b)?;
+                    let r = self.text_add_inline(self.basic(a).into_pointer_value(), self.basic(b).into_pointer_value())?;
+                    self.drop_tmp(b)?;
+                    return self.as_ty(r, ty, "operator result");
                 }
                 let a = self.boxed(a)?;
                 let b = self.boxed(b)?;
@@ -6935,6 +10595,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 let r = match prim {
                     Prim::Gather => self.call_rt_ptr("mim_gather", &[self.basic(vals[0]).into(), self.basic(vals[1]).into()])?,
+                    // (a list of our own handed over: scanned in place when
+                    // held once; the runtime releases it)
+                    Prim::Trail if matches!(vals[0], V::P(_, true)) => {
+                        let r = self.call_rt_ptr("mim_trail_own", &[self.basic(vals[0]).into(), self.basic(vals[1]).into()])?;
+                        vals[0] = V::P(self.ptr.const_null(), false);
+                        r
+                    }
                     Prim::Trail => self.call_rt_ptr("mim_trail", &[self.basic(vals[0]).into(), self.basic(vals[1]).into()])?,
                     Prim::Evolve => {
                         let n = self.to_i64(vals[1])?;
@@ -6968,7 +10635,18 @@ impl<'ctx> Cg<'ctx, '_> {
                         held.push(xv);
                     }
                 }
-                let r = self.call_rt_ptr("mim_map_lit", &[i64t.const_int(n as u64, false).into(), karr.into(), varr.into()])?;
+                // (a map whose key or value type is a number or a truth
+                // value keeps them unboxed)
+                let r = match map_kinds(ty) {
+                    Some(kinds) if n == 0 => self.call_rt_ptr("mim_map_new_k", &[i64t.const_int(kinds, false).into()])?,
+                    kinds => {
+                        let r = self.call_rt_ptr("mim_map_lit", &[i64t.const_int(n as u64, false).into(), karr.into(), varr.into()])?;
+                        match kinds {
+                            Some(kinds) => self.call_rt_ptr("mim_map_typed", &[self.basic(r).into(), i64t.const_int(kinds, false).into()])?,
+                            None => r,
+                        }
+                    }
+                };
                 for x in held {
                     self.drop_tmp(x)?;
                 }
@@ -6982,7 +10660,29 @@ impl<'ctx> Cg<'ctx, '_> {
                     return Ok(r);
                 }
                 let a = self.expr(&args[0])?;
+                // +/ ×/ ⌈/ ⌊/ of a short list kept in registers: folded there,
+                // in the runtime's order (left to right, wrapping), not put
+                // on the heap for the runtime's reduction
+                if args.len() == 1
+                    && matches!(prim, Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum)
+                    && let V::A(arr, el) = a
+                    && !arr.get_type().is_empty()
+                    && let Some(r) = self.fold_regs(*prim, arr, el, ty)?
+                {
+                    return Ok(r);
+                }
                 let a = self.boxed(a)?;
+                // +/ ×/ ⌈/ ⌊/ of a list of integers or truth values to an
+                // integer: in a register, not boxed (`all(mask)` of a few)
+                if matches!(prim, Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum)
+                    && args.len() == 1
+                    && ty == Ty::I64
+                    && matches!(self.ty_of(&args[0]), Ty::Arr(El::I64 | El::Bool | El::U8, _))
+                {
+                    let r = self.call_rt("mim_reduce_i64", &[self.i32c(*prim as i32), self.basic(a).into()])?.unwrap().into_int_value();
+                    self.drop_tmp(a)?;
+                    return Ok(V::I(r));
+                }
                 let r = if *prim == Prim::Each {
                     // a function value (variable, capturing lambda, any expression): mim_each_fn
                     let value_fn = match &args[1].kind {
@@ -7075,6 +10775,13 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     self.call_rt_ptr("mim_each", &[self.basic(a).into(), self.fn_addr(f).into(), self.i32c(pure)])?
                 } else if prim.arity() == 2 {
+                    if *prim == Prim::MatMul {
+                        self.note(
+                            e.span,
+                            "parallel",
+                            "a matrix product: of floats, with 32,768 multiply-adds or more, through the platform's BLAS (Accelerate on Apple, on its matrix units; OpenBLAS on Linux when installed), else Mimic's own kernel, its columns split over the cores".into(),
+                        );
+                    }
                     let b = self.expr(&args[1])?;
                     let b = self.boxed(b)?;
                     let r = self.call_rt_ptr("mim_prim2", &[self.i32c(*prim as i32), self.basic(a).into(), self.basic(b).into()])?;
@@ -7153,10 +10860,67 @@ impl<'ctx> Cg<'ctx, '_> {
                     return self.as_ty(self.val_of(x, fs[k], false), ty, &format!("field `{name}`"));
                 }
                 let b = self.boxed(b)?;
+                // a number or truth value of a tuple on the heap (its fields
+                // are always handles): read through its handle here when it
+                // holds that kind, else the runtime as below (`count(results,
+                // r => r.0)` over brackets' 200,000 results: 9% on Linux in
+                // the runtime's checks, boxing and counts)
+                if let Ty::Tup(_) = self.ty_of(base)
+                    && matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool)
+                    && !self.take_fields.contains(&id(e))
+                    && let Some(f) = self.cur_fn
+                    && let Ok(i) = name.parse::<u64>()
+                {
+                    let p = self.basic(b).into_pointer_value();
+                    let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i64t.const_int(1, false)], "fields").s()? };
+                    let hp = unsafe { self.b.build_in_bounds_gep(self.ptr, data, &[i64t.const_int(i, false)], "").s()? };
+                    let h = self.b.build_load(self.ptr, hp, "field").s()?.into_pointer_value();
+                    let kind = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), h, 1, "").s()?, "kind").s()?.into_int_value();
+                    let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+                    // (dtype, rank 0): MIM_I64 0, MIM_F64 1, MIM_BOOL 2
+                    let dt: u64 = match ty {
+                        Ty::I64 => 0,
+                        Ty::F64 => 1,
+                        _ => 2,
+                    };
+                    let want = if little { dt } else { dt << 32 };
+                    let is = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
+                    let (fast_bb, slow_bb, join) = (self.ctx.append_basic_block(f, "tup_fast"), self.ctx.append_basic_block(f, "tup_slow"), self.ctx.append_basic_block(f, "tup_done"));
+                    self.b.build_conditional_branch(is, fast_bb, slow_bb).s()?;
+                    self.b.position_at_end(fast_bb);
+                    let vp = unsafe { self.b.build_in_bounds_gep(self.val_ty(), h, &[i64t.const_int(1, false)], "").s()? };
+                    let fast: BasicValueEnum<'ctx> = match ty {
+                        Ty::I64 => self.b.build_load(i64t, vp, "").s()?,
+                        Ty::F64 => self.b.build_load(self.ctx.f64_type(), vp, "").s()?,
+                        _ => {
+                            let x = self.b.build_load(self.ctx.i8_type(), vp, "").s()?.into_int_value();
+                            self.b.build_int_compare(IntPredicate::NE, x, self.ctx.i8_type().const_zero(), "").s()?.into()
+                        }
+                    };
+                    let fast_end = self.b.get_insert_block().unwrap();
+                    self.b.build_unconditional_branch(join).s()?;
+                    self.b.position_at_end(slow_bb);
+                    let x = self.call_rt_ptr("mim_obj_get", &[p.into(), i64t.const_int(i, false).into()])?;
+                    let sv = self.as_ty(x, ty, &format!("field `{name}`"))?;
+                    let slow = self.basic(sv);
+                    let slow_end = self.b.get_insert_block().unwrap();
+                    self.b.build_unconditional_branch(join).s()?;
+                    self.b.position_at_end(join);
+                    let phi = self.b.build_phi(fast.get_type(), "tup_field").s()?;
+                    phi.add_incoming(&[(&fast, fast_end), (&slow, slow_end)]);
+                    self.drop_tmp(b)?;
+                    let r = phi.as_basic_value();
+                    return Ok(match ty {
+                        Ty::I64 => V::I(r.into_int_value()),
+                        Ty::F64 => V::F(r.into_float_value()),
+                        _ => V::B(r.into_int_value()),
+                    });
+                }
                 let r = match self.ty_of(base) {
                     Ty::Tup(_) => {
                         let i: u64 = name.parse().map_err(|_| "bad tuple index")?;
-                        self.call_rt_ptr("mim_obj_get", &[self.basic(b).into(), i64t.const_int(i, false).into()])?
+                        let f = if self.take_fields.contains(&id(e)) { "mim_obj_take" } else { "mim_obj_get" };
+                        self.call_rt_ptr(f, &[self.basic(b).into(), i64t.const_int(i, false).into()])?
                     }
                     Ty::Obj(t) => {
                         let tid = types::obj_tid(t);
@@ -7193,15 +10957,64 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.as_ty(r, ty, &format!("field `{name}`"))
             }
             ExprKind::With { base, fields } if self.flat(ty).is_some() && fields.iter().all(|(n, _, _)| !n.contains(['.', '['])) => {
+                // a variable as the base: the new values first, as they may
+                // read it and the base may move (owned.rs: reads inside the
+                // `with` come before its move); reading a variable has no
+                // effects, so the order is not observable
+                let path_base = matches!(base.kind, ExprKind::Path(_));
+                let mut early = Vec::new();
+                if path_base {
+                    for (_, x, _) in fields {
+                        early.push(self.expr(x)?);
+                    }
+                }
                 let b = self.expr(base)?;
                 let fs = self.flat(ty).unwrap();
                 let Ty::Obj(id) = ty else { unreachable!() };
                 let tid = types::obj_tid(id);
-                let cur = self.as_ty(b, ty, "record")?;
-                let V::R(mut r, _) = cur else { return Err("internal compiler error: flat record".into()) };
-                for (n, x, _) in fields {
+                let bt = self.ty_of(base);
+                let r = if bt != ty
+                    && let Some(bs) = self.flat(bt)
+                {
+                    // the base has another shape (a list field of another
+                    // length, which this `with` replaces): the fields kept are
+                    // converted one by one, the replaced ones written below
+                    let V::R(br, _) = self.as_ty(b, bt, "record")? else { return Err("internal compiler error: flat record".into()) };
+                    let mut out = self.repr(ty).into_struct_type().get_undef();
+                    for (k, ft) in fs.iter().enumerate() {
+                        if fields.iter().any(|(n, _, _)| self.p.types[tid].field_index(n) == Some(k)) {
+                            continue;
+                        }
+                        let x = self.b.build_extract_value(br, k as u32, "").s()?;
+                        let x = self.as_ty(self.val_of(x, bs[k], false), *ft, "record")?;
+                        out = self.b.build_insert_value(out, self.basic(x), k as u32, "").s()?.into_struct_value();
+                    }
+                    out
+                } else if bt != ty && !matches!(b, V::R(..)) {
+                    // a record on the heap of another shape (a list field of
+                    // unknown length, which this `with` replaces): the fields
+                    // kept read one by one and converted, as above
+                    let hb = self.boxed(b)?;
+                    let i64t = self.ctx.i64_type();
+                    let mut out = self.repr(ty).into_struct_type().get_undef();
+                    for (k, ft) in fs.iter().enumerate() {
+                        if fields.iter().any(|(n, _, _)| self.p.types[tid].field_index(n) == Some(k)) {
+                            continue;
+                        }
+                        let x = self.call_rt_ptr("mim_obj_get", &[self.basic(hb).into(), i64t.const_int(k as u64, false).into()])?;
+                        let x = self.as_ty(x, *ft, "record")?;
+                        out = self.b.build_insert_value(out, self.basic(x), k as u32, "").s()?.into_struct_value();
+                    }
+                    self.drop_tmp(hb)?;
+                    out
+                } else {
+                    let V::R(r, _) = self.as_ty(b, ty, "record")? else { return Err("internal compiler error: flat record".into()) };
+                    r
+                };
+                let mut r = r;
+                for (j, (n, x, _)) in fields.iter().enumerate() {
                     let k = self.p.types[tid].field_index(n).ok_or("unknown field")?;
-                    let v = self.expr(x)?;
+                    let v = if path_base { early[j] } else { self.expr(x)? };
                     let v = self.convert_slot(v, self.ty_of(x), fs[k], &format!("field `{n}`"))?;
                     r = self.b.build_insert_value(r, self.basic(v), k as u32, "").s()?.into_struct_value();
                 }
@@ -7273,8 +11086,17 @@ impl<'ctx> Cg<'ctx, '_> {
                         }
                     }
                 }
-                let b = self.expr(base)?;
-                let cur = self.own(self.boxed(b)?)?;
+                let cur = match &base.kind {
+                    ExprKind::Path(p) if p.len() == 1 && self.take_var.as_deref() == Some(p[0].as_str()) => {
+                        let slot = self.lookup(&p[0]).ok_or("unknown variable")?.slot;
+                        self.took_var = true;
+                        V::P(self.b.build_load(self.ptr, slot, "taken").s()?.into_pointer_value(), true)
+                    }
+                    _ => {
+                        let b = self.expr(base)?;
+                        self.own(self.boxed(b)?)?
+                    }
+                };
                 // the only reference (the common case after a move): used as
                 // it is, no call; else the runtime copies it
                 let V::P(p0, _) = cur else { unreachable!() };
@@ -7432,17 +11254,26 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             ExprKind::With { base, fields } => {
                 let Ty::Obj(t) = self.ty_of(base) else { return Err("`with` needs a record".into()) };
+                // a variable as the base: the new values first (they may read
+                // it, and it may move: see the flat case above)
+                let path_base = matches!(base.kind, ExprKind::Path(_));
+                let mut early = Vec::new();
+                if path_base {
+                    for (_, x, _) in fields {
+                        early.push(self.expr(x)?);
+                    }
+                }
                 let b = self.expr(base)?;
                 // mim_obj_with consumes its record: hand it an owned reference
                 let mut cur = self.own(self.boxed(b)?)?;
-                for (n, x, _) in fields {
+                for (j, (n, x, _)) in fields.iter().enumerate() {
                     let tid = types::obj_tid(t);
                     let i = self.p.types[tid].field_index(n).ok_or("unknown field")?;
                     let ft = match &self.p.types[tid].decl.kind {
                         mimic_syntax::ast::TypeKind::Record(fs) => fs.get(i).and_then(|(_, ft, _)| types::ann_in(self.p, self.p.types[tid].module, ft)).unwrap_or(Ty::Dyn),
                         _ => Ty::Dyn,
                     };
-                    let v = self.expr(x)?;
+                    let v = if path_base { early[j] } else { self.expr(x)? };
                     let v = if matches!(ft, Ty::Arr(El::F64 | El::I64, _)) { self.convert_slot(v, self.ty_of(x), ft, &format!("field `{n}`"))? } else { v };
                     let v = self.boxed(v)?;
                     cur = self.call_rt_ptr("mim_obj_with", &[self.basic(cur).into(), i64t.const_int(i as u64, false).into(), self.basic(v).into()])?;
@@ -7458,12 +11289,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 for (i, part) in parts.iter().enumerate() {
                     let s = match part {
                         InterpPart::Text(t) => {
-                            let g = self.module.add_global(self.ptr, None, "lit");
-                            g.set_linkage(Linkage::Internal);
-                            g.set_initializer(&self.ptr.const_null());
-                            let p = self.cstring(t)?;
-                            let V::P(x, _) = self.call_rt_ptr("mim_lit_str", &[self.gaddr(g).into(), p.into(), i64t.const_int(t.len() as u64, false).into()])? else { unreachable!() };
-                            V::P(x, false)
+                            V::P(self.lit_text(t), false)
                         }
                         InterpPart::Expr(x) => match self.expr(x)? {
                             // an integer: straight to text
@@ -7487,6 +11313,9 @@ impl<'ctx> Cg<'ctx, '_> {
                 Ok(r)
             }
             ExprKind::Match { scrut, arms } => {
+                if let Some(v) = self.match_parse_int(scrut, arms, ty)? {
+                    return Ok(v);
+                }
                 let sv = self.expr(scrut)?;
                 // patterns read lists through the runtime: a list in registers
                 // is boxed once (and released with the match)
@@ -7500,13 +11329,32 @@ impl<'ctx> Cg<'ctx, '_> {
                 let f = self.cur_fn.unwrap();
                 // keep an owned scrutinee in a scope so early `return`s release it
                 self.scopes.push(Vec::new());
+                let mut scrut_slot = None;
                 if let V::P(p, true) = sv {
                     let slot = self.entry_alloca(Ty::Dyn, "scrutinee")?;
                     self.b.build_store(slot, p).s()?;
-                    self.scopes.last_mut().unwrap().push(Local { name: "\u{0}scrutinee".into(), slot, ty: Ty::Dyn, owned: true, mutable: false, moves: false });
+                    // (`moves`: a node reused or given up leaves a null, and
+                    // the release at the end folds away there)
+                    self.scopes.last_mut().unwrap().push(Local { name: "\u{0}scrutinee".into(), slot, ty: Ty::Dyn, owned: true, mutable: false, moves: true, range: None });
+                    scrut_slot = Some(slot);
                 }
+                // a variant parameter taken over to be reused (owned.rs
+                // reuse_match): its name, which moved into the scrutinee
+                let taken_name = match (&scrut.kind, sv) {
+                    (ExprKind::Path(q), V::P(_, true)) if q.len() == 1 => Some(q[0].clone()),
+                    _ => None,
+                };
                 let merge = self.ctx.append_basic_block(f, "match_end");
                 let mut incoming = Vec::new();
+                // the first arm tests the variant: its tag read here, once,
+                // in a block every later arm's test follows
+                let outer_tag = self.match_tag;
+                if let (Some(first), V::P(p, _)) = (arms.first(), sv)
+                    && matches!(first.pat, Pattern::Variant { .. })
+                {
+                    let tag = self.obj_tag(sv)?;
+                    self.match_tag = Some((f, p, tag));
+                }
                 for arm in arms {
                     let next = self.ctx.append_basic_block(f, "next_arm");
                     self.pattern_test(&arm.pat, sv, next)?;
@@ -7531,7 +11379,24 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.b.build_unconditional_branch(next).s()?;
                         self.b.position_at_end(pass);
                     }
-                    let v = self.expr(&arm.body)?;
+                    // the node held once: the arm's new fields written into it
+                    if let (V::P(node, true), Some(sslot)) = (sv, scrut_slot)
+                        && taken_name.is_some()
+                        && self.heap_ok()
+                        && let Some((t, vi)) = owned::reuse_arm(self.p, self.cur_mod, arm)
+                    {
+                        self.reuse_node(arm, node, sslot, t, vi, merge, &mut incoming)?;
+                    }
+                    // the scrutinee itself as the arm's value (`_ => t`): it
+                    // moved into the match, which now gives it up
+                    let whole = taken_name.as_ref().is_some_and(|n| matches!(&arm.body.kind, ExprKind::Path(q) if q.len() == 1 && q[0] == *n));
+                    let v = match (whole, sv, scrut_slot) {
+                        (true, V::P(node, true), Some(sslot)) => {
+                            self.b.build_store(sslot, self.ptr.const_null()).s()?;
+                            V::P(node, true)
+                        }
+                        _ => self.expr(&arm.body)?,
+                    };
                     if !self.terminated() {
                         let v = self.as_ty(v, rt, "match value")?;
                         let v = self.own(v)?;
@@ -7544,6 +11409,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     self.b.position_at_end(next);
                 }
+                self.match_tag = outer_tag;
                 let m = self.cstring("no `match` arm matched")?;
                 self.call_rt("mim_panic", &[m.into()])?;
                 self.b.build_unreachable().s()?;
@@ -7562,9 +11428,45 @@ impl<'ctx> Cg<'ctx, '_> {
                 Ok(self.val_of(phi.as_basic_value(), rt, true))
             }
             ExprKind::Block(b) | ExprKind::Unsafe(b) => self.block(b),
+            // `if has(m, k) { m[k] } else { d }` on a typed map: one probe
+            ExprKind::If { cond, then, els: Some(els) } if self.map_get_or(cond, then, els, ty).is_some() => {
+                let (m, k, d, class, vk) = self.map_get_or(cond, then, els, ty).unwrap();
+                let (mv, kv, held) = self.map_and_key(m, class, k)?;
+                let d = self.expr(d)?;
+                let dw = self.to_word(d, vk)?;
+                let i64t = self.ctx.i64_type();
+                let r = self
+                    .call_rt(&format!("mim_map_get_or_{class}w"), &[self.basic(mv).into(), kv, i64t.const_int(vk, false).into(), dw.into()])?
+                    .ok_or("internal compiler error: mim_map_get_or gave nothing")?
+                    .into_int_value();
+                if let Some(h) = held {
+                    self.drop_tmp(h)?;
+                }
+                self.drop_tmp(mv)?;
+                self.of_word(r, vk)
+            }
+            ExprKind::If { cond, then, els: Some(els) } if matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool) && self.spec_slow.is_none() && cond_reads_elem(cond) && self.spec_arms(then, els) => self.spec_if(cond, then, els, ty),
             ExprKind::If { cond, then, els } => {
-                let c = self.expr(cond)?;
-                let bit = self.truth(c)?;
+                // `if has(m, k) { … m[k] … }`: k looked up once, the branch
+                // reading its value where it was found
+                // (the entry's index, then its value read once in the
+                // branch: no slot whose address the runtime is given, which
+                // kept LLVM from making a call after it a tail call)
+                let (bit, cell) = match self.has_then_reads(cond, then) {
+                    Some((m, k, class, vk, cells)) => {
+                        let (mv, kv, held) = self.map_and_key(m, class, k)?;
+                        let e = self.call_rt(&format!("mim_map_entry_{class}"), &[self.basic(mv).into(), kv])?.ok_or("internal compiler error: mim_map_entry gave nothing")?.into_int_value();
+                        if let Some(h) = held {
+                            self.drop_tmp(h)?;
+                        }
+                        let found = self.b.build_int_compare(IntPredicate::SGE, e, self.ctx.i64_type().const_zero(), "").s()?;
+                        (found, Some((cells, mv, e, vk)))
+                    }
+                    None => {
+                        let c = self.expr(cond)?;
+                        (self.truth(c)?, None)
+                    }
+                };
                 let f = self.cur_fn.unwrap();
                 let then_bb = self.ctx.append_basic_block(f, "then");
                 let else_bb = self.ctx.append_basic_block(f, "else");
@@ -7574,7 +11476,23 @@ impl<'ctx> Cg<'ctx, '_> {
                 let rt = if ty == Ty::Never { Ty::Dyn } else { ty };
                 let mut incoming = Vec::new();
                 self.b.position_at_end(then_bb);
-                let tv = self.block(then)?;
+                let fact = self.ge_fact(cond);
+                self.ge.extend(fact);
+                let cells = cell.is_some();
+                if let Some((ids, mv, e, vk)) = cell {
+                    let vkc = self.ctx.i64_type().const_int(vk, false);
+                    let w = self.call_rt("mim_map_word_at", &[self.basic(mv).into(), e.into(), vkc.into()])?.ok_or("internal compiler error: mim_map_word_at gave nothing")?.into_int_value();
+                    self.drop_tmp(mv)?;
+                    self.map_cells.push((ids, Cell::Word(w), vk));
+                }
+                let tv = self.block(then);
+                if cells {
+                    self.map_cells.pop();
+                }
+                if fact.is_some() {
+                    self.ge.pop();
+                }
+                let tv = tv?;
                 if !self.terminated() {
                     let tv = self.as_ty(tv, rt, "branch value")?;
                     let tv = self.own(tv)?;
@@ -7608,9 +11526,148 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 }
 
+impl<'ctx> Cg<'ctx, '_> {
+    /// Whether both arms of an `if` giving a number are cheap enough to
+    /// make both and pick one (a select, no branch): numbers, variables,
+    /// arithmetic that cannot stop the program, and at most a few elements
+    /// of lists of numbers, one arm at least reading one (without one,
+    /// LLVM makes the select itself). A branch on data it cannot guess
+    /// (`if a[i] == b[j - 1] { prev[j - 1] + 1 } else { prev[j] }` over
+    /// random letters) costs more than both arms.
+    fn spec_arms(&self, then: &Block, els: &Expr) -> bool {
+        let (mut ops, mut loads) = (0u32, 0u32);
+        let arm = |cg: &Self, b: &Block, ops: &mut u32, loads: &mut u32| b.stmts.is_empty() && b.tail.as_ref().is_some_and(|t| cg.spec_expr(t, ops, loads));
+        arm(self, then, &mut ops, &mut loads)
+            && match &els.kind {
+                ExprKind::Block(b) => arm(self, b, &mut ops, &mut loads),
+                _ => self.spec_expr(els, &mut ops, &mut loads),
+            }
+            && loads > 0
+    }
+
+    /// `ops`: the operators both arms compute; `loads`: the elements they read.
+    fn spec_expr(&self, e: &Expr, ops: &mut u32, loads: &mut u32) -> bool {
+        let scalar = |t: Ty| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool);
+        if !scalar(self.ty_of(e)) {
+            return false;
+        }
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => true,
+            ExprKind::Path(p) => p.len() == 1 && !self.move_at.contains(&id(e)),
+            ExprKind::Unary { op, expr } => {
+                *ops += 1;
+                *ops <= SPEC_OPS && matches!(op, UnOp::Neg | UnOp::Not | UnOp::Abs | UnOp::BitNot) && self.spec_expr(expr, ops, loads)
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                use BinOp::*;
+                *ops += 1;
+                *ops <= SPEC_OPS && matches!(op, Add | Sub | Mul | Eq | Ne | Lt | Le | Gt | Ge | Max | Min | BitAnd | BitOr | BitXor | Shl | Shr | UShr) && self.spec_expr(lhs, ops, loads) && self.spec_expr(rhs, ops, loads)
+            }
+            // an element of a list variable lent here (one moved at its
+            // last use is not read twice)
+            ExprKind::Index { base, index } => {
+                let bt = self.ty_of(base);
+                *loads += 1;
+                *loads <= SPEC_LOADS
+                    && matches!(&base.kind, ExprKind::Path(p) if p.len() == 1 && self.lookup(&p[0]).is_some())
+                    && !self.move_at.contains(&id(base))
+                    && fuse::index_el(bt).is_some()
+                    && fixed(bt).is_none()
+                    && !self.chars_view(base)
+                    && self.ty_of(index) == Ty::I64
+                    && self.spec_expr(index, ops, loads)
+            }
+            _ => false,
+        }
+    }
+
+    /// `if c { a } else { b }` with both arms cheap (spec_arms): both made,
+    /// then one picked. An element read out of bounds in either goes to the
+    /// `if` made the usual way (where only the arm taken reads, and stops
+    /// the program if it must); that check is the kind LLVM takes out of a
+    /// loop (IRCE), so a loop's body is left without a branch.
+    fn spec_if(&mut self, cond: &Expr, then: &Block, els: &Expr, ty: Ty) -> R<V<'ctx>> {
+        let c = self.expr(cond)?;
+        let bit = self.truth(c)?;
+        let f = self.cur_fn.unwrap();
+        let slow = self.ctx.append_basic_block(f, "spec_slow");
+        let merge = self.ctx.append_basic_block(f, "spec_merge");
+        // (no fact from the condition: each arm is made whichever holds)
+        self.spec_slow = Some(slow);
+        let both = (|| -> R<(V<'ctx>, V<'ctx>)> {
+            let tv = self.block(then)?;
+            let tv = self.as_ty(tv, ty, "branch value")?;
+            let ev = self.expr(els)?;
+            let ev = self.as_ty(ev, ty, "branch value")?;
+            Ok((tv, ev))
+        })();
+        self.spec_slow = None;
+        let (tv, ev) = both?;
+        let picked = self.b.build_select(bit, self.basic(tv), self.basic(ev), "spec").s()?;
+        let mut incoming = vec![(picked, self.b.get_insert_block().unwrap())];
+        self.b.build_unconditional_branch(merge).s()?;
+        // the usual way
+        self.b.position_at_end(slow);
+        let then_bb = self.ctx.append_basic_block(f, "then");
+        let else_bb = self.ctx.append_basic_block(f, "else");
+        self.b.build_conditional_branch(bit, then_bb, else_bb).s()?;
+        self.b.position_at_end(then_bb);
+        let fact = self.ge_fact(cond);
+        self.ge.extend(fact);
+        let tv = self.block(then);
+        if fact.is_some() {
+            self.ge.pop();
+        }
+        let tv = self.as_ty(tv?, ty, "branch value")?;
+        incoming.push((self.basic(tv), self.b.get_insert_block().unwrap()));
+        self.b.build_unconditional_branch(merge).s()?;
+        self.b.position_at_end(else_bb);
+        let ev = self.expr(els)?;
+        let ev = self.as_ty(ev, ty, "branch value")?;
+        incoming.push((self.basic(ev), self.b.get_insert_block().unwrap()));
+        self.b.build_unconditional_branch(merge).s()?;
+        self.b.position_at_end(merge);
+        let phi = self.b.build_phi(self.repr(ty), "ifv").s()?;
+        for (v, bb) in &incoming {
+            phi.add_incoming(&[(v, *bb)]);
+        }
+        Ok(self.val_of(phi.as_basic_value(), ty, true))
+    }
+}
+
+/// Whether an `if`'s condition reads a list's element (directly, or
+/// through arithmetic on one): data a branch on it may not guess (`x ==
+/// b[j - 1]` over random letters), unlike indices, lengths and values the
+/// same at every step (`c >= w`), which it guesses right. Only then are both
+/// arms made ahead of the choice (spec_if).
+fn cond_reads_elem(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Index { .. } => true,
+        ExprKind::Binary { lhs, rhs, .. } => cond_reads_elem(lhs) || cond_reads_elem(rhs),
+        ExprKind::Unary { expr, .. } => cond_reads_elem(expr),
+        ExprKind::Block(b) => b.stmts.is_empty() && b.tail.as_ref().is_some_and(|t| cond_reads_elem(t)),
+        _ => false,
+    }
+}
+
+/// The most elements and operators both arms of an `if` may read and
+/// compute together to be made ahead of its choice (spec_if): about what
+/// a branch guessed wrong costs, so a branch guessed right (a condition
+/// the same at every step) is not made much slower.
+pub(crate) const SPEC_LOADS: u32 = 3;
+pub(crate) const SPEC_OPS: u32 = 4;
+
 /// An expression with no effects and no calls, cheap to make where it is
 /// needed: a literal, a variable, a field of one, arithmetic of such, or
 /// text formatted from them (`"-alpha.{k}"`).
+/// The byte of a one-letter text literal (`"("`).
+fn char_lit(e: &Expr) -> Option<u8> {
+    match &e.kind {
+        ExprKind::Str(s) if s.len() == 1 => Some(s.as_bytes()[0]),
+        _ => None,
+    }
+}
+
 fn pure_simple(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) => true,
@@ -7642,6 +11699,30 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// A step begins (given the loop's flag): what [`Self::count_step_end`]
     /// needs.
+    /// A loop over a state holding lists begins (`on`) or ends: big lists
+    /// freed in it are kept for the lists it makes next (mim_loop_open in
+    /// mimic_rt.c), so a step making its row from the last one reuses the
+    /// row the step before let go.
+    pub(crate) fn loop_spares(&mut self, on: bool) -> R<()> {
+        let name = if on { "mim_loop_open" } else { "mim_loop_close" };
+        let f = self.module.get_function(name).unwrap_or_else(|| {
+            let f = self.module.add_function(name, self.ctx.void_type().fn_type(&[], false), Some(Linkage::External));
+            let attr = |n: &str, v: u64| self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(n), v);
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nounwind", 0));
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("willreturn", 0));
+            // it touches only the runtime's own memory (a count) and frees
+            // nothing: memory(inaccessiblemem: readwrite), nofree, nosync,
+            // so values stay in registers around it and a kernel calling it
+            // stays nofree (its header reads leave its loops)
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("memory", 3 << 2));
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nofree", 0));
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nosync", 0));
+            f
+        });
+        self.b.build_call(f, &[], "").s()?;
+        Ok(())
+    }
+
     pub(crate) fn count_step(&mut self, flag: Option<PointerValue<'ctx>>) -> R<Option<IntValue<'ctx>>> {
         let Some(slot) = flag else { return Ok(None) };
         let i32t = self.ctx.i32_type();
@@ -7658,6 +11739,189 @@ impl<'ctx> Cg<'ctx, '_> {
         let f = self.module.get_function("mim_step_exit").unwrap_or_else(|| self.module.add_function("mim_step_exit", self.ctx.void_type().fn_type(&[i32t.into()], false), Some(Linkage::External)));
         self.b.build_call(f, &[old.into()], "").s()?;
         Ok(())
+    }
+
+    /// `w[i] == "("` (the checker typed the literal `char`): the byte of
+    /// the other side compared with the literal's. A text indexed by a
+    /// number is read in place (checked against its length, the error of
+    /// any index past it); any other `char` is a value holding its byte.
+    fn char_cmp_lit(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> R<IntValue<'ctx>> {
+        let (other, c, op) = match (char_lit(lhs), char_lit(rhs)) {
+            (_, Some(c)) => (lhs, c, op),
+            (Some(c), None) => (
+                rhs,
+                c,
+                match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::Ge => BinOp::Le,
+                    o => o,
+                },
+            ),
+            _ => return Err("internal compiler error: no one-letter literal".into()),
+        };
+        let pred = match op {
+            BinOp::Eq => IntPredicate::EQ,
+            BinOp::Ne => IntPredicate::NE,
+            BinOp::Lt => IntPredicate::ULT,
+            BinOp::Le => IntPredicate::ULE,
+            BinOp::Gt => IntPredicate::UGT,
+            _ => IntPredicate::UGE,
+        };
+        let (i64t, i32t, i8t) = (self.ctx.i64_type(), self.ctx.i32_type(), self.ctx.i8_type());
+        let byte = if let ExprKind::Index { base, index } = &other.kind
+            && matches!(self.ty_of(base), Ty::Arr(El::Char, _))
+            && self.ty_of(index) == Ty::I64
+        {
+            let t = self.expr(base)?;
+            let t = self.boxed(t)?;
+            let i = self.expr(index)?;
+            let i = self.to_i64(i)?;
+            let p = self.basic(t).into_pointer_value();
+            let n = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?;
+            self.tbaa(n, "header")?;
+            let ok = self.b.build_int_compare(IntPredicate::ULT, i, n.into_int_value(), "").s()?;
+            let f = self.cur_fn.unwrap();
+            let fast = self.ctx.append_basic_block(f, "byte_at");
+            let bad = self.ctx.append_basic_block(f, "byte_bad");
+            self.b.build_conditional_branch(ok, fast, bad).s()?;
+            self.b.position_at_end(bad);
+            self.call_rt("mim_text_index_fail", &[p.into(), i.into()])?;
+            self.b.build_unreachable().s()?;
+            self.b.position_at_end(fast);
+            let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+            let bp = unsafe { self.b.build_in_bounds_gep(i8t, data, &[i], "").s()? };
+            let c = self.b.build_load(i8t, bp, "byte").s()?.into_int_value();
+            self.drop_tmp(t)?;
+            c
+        } else {
+            let v = self.expr(other)?;
+            let v = self.boxed(v)?;
+            let p = self.basic(v).into_pointer_value();
+            let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+            let c = self.b.build_load(i8t, data, "byte").s()?.into_int_value();
+            self.drop_tmp(v)?;
+            c
+        };
+        self.b.build_int_compare(pred, byte, i8t.const_int(c as u64, false), "").s()
+    }
+
+    /// Whether two texts are equal, mostly without a call: the same text
+    /// (a shared one-letter text, `cs[l] == cs[r]` over `chars`), or a
+    /// length or a first byte that differ, decide at once (a text always
+    /// ends in a 0 byte, so the first byte of an empty one can be read);
+    /// one byte long and the same: equal; longer ones the runtime compares.
+    /// Text compared with a one-letter literal (`c >= "0"`, `c == " "`):
+    /// its length and first byte read in place, no literal made and no
+    /// call (each character of a tokenizer checked this way). Anything
+    /// else: `None`, the usual way.
+    fn text_cmp_char(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> R<Option<IntValue<'ctx>>> {
+        let one_byte = |e: &Expr| match &e.kind {
+            ExprKind::Str(s) if s.len() == 1 => Some(s.as_bytes()[0]),
+            _ => None,
+        };
+        // (the literal on the left: the order turned around)
+        let (other, c, op) = match (one_byte(lhs), one_byte(rhs)) {
+            (_, Some(c)) => (lhs, c, op),
+            (Some(c), None) => (
+                rhs,
+                c,
+                match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::Ge => BinOp::Le,
+                    o => o,
+                },
+            ),
+            _ => return Ok(None),
+        };
+        let pred = match op {
+            BinOp::Eq => IntPredicate::EQ,
+            BinOp::Ne => IntPredicate::NE,
+            BinOp::Lt => IntPredicate::SLT,
+            BinOp::Le => IntPredicate::SLE,
+            BinOp::Gt => IntPredicate::SGT,
+            _ => IntPredicate::SGE,
+        };
+        let (i64t, i8t) = (self.ctx.i64_type(), self.ctx.i8_type());
+        // (a letter of a chars view: its byte, compared as it is)
+        if let ExprKind::Index { base, index } = &other.kind
+            && self.chars_view(base)
+            && self.ty_of(index) == Ty::I64
+        {
+            let b = self.chars_byte(index)?;
+            return Ok(Some(self.b.build_int_compare(pred, b, i64t.const_int(c as u64, false), "").s()?));
+        }
+        let fun = self.cur_fn.ok_or("internal compiler error: text comparison outside a function")?;
+        let a = self.expr(other)?;
+        let pa = self.basic(a).into_pointer_value();
+        // -1, 0 or 1: the text against the letter
+        let start = self.b.get_insert_block().unwrap();
+        let byte_bb = self.ctx.append_basic_block(fun, "text_ch_byte");
+        let done_bb = self.ctx.append_basic_block(fun, "text_ch_done");
+        let len = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), pa, 3, "").s()?, "").s()?.into_int_value();
+        let empty = self.b.build_int_compare(IntPredicate::EQ, len, i64t.const_zero(), "").s()?;
+        self.b.build_conditional_branch(empty, done_bb, byte_bb).s()?;
+        self.b.position_at_end(byte_bb);
+        let one = self.ctx.i32_type().const_int(1, false);
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), pa, &[one], "").s()? };
+        let b0 = self.b.build_load(i8t, data, "").s()?.into_int_value();
+        let ch = i8t.const_int(c as u64, false);
+        let lt = self.b.build_int_compare(IntPredicate::ULT, b0, ch, "").s()?;
+        let gt = self.b.build_int_compare(IntPredicate::UGT, b0, ch, "").s()?;
+        let longer = self.b.build_int_compare(IntPredicate::SGT, len, i64t.const_int(1, false), "").s()?;
+        let after = self.b.build_or(gt, longer, "").s()?;
+        let pos = self.b.build_select(after, i64t.const_int(1, false), i64t.const_zero(), "").s()?.into_int_value();
+        let byte_r = self.b.build_select(lt, i64t.const_all_ones(), pos, "").s()?.into_int_value();
+        self.b.build_unconditional_branch(done_bb).s()?;
+        self.b.position_at_end(done_bb);
+        let ph = self.b.build_phi(i64t, "text_ch").s()?;
+        ph.add_incoming(&[(&i64t.const_all_ones(), start), (&byte_r, byte_bb)]);
+        let r = self.b.build_int_compare(pred, ph.as_basic_value().into_int_value(), i64t.const_zero(), "").s()?;
+        self.drop_tmp(a)?;
+        Ok(Some(r))
+    }
+
+    fn text_eq_inline(&mut self, pa: PointerValue<'ctx>, pb: PointerValue<'ctx>) -> R<IntValue<'ctx>> {
+        let (i64t, i8t) = (self.ctx.i64_type(), self.ctx.i8_type());
+        let bool_t = self.ctx.bool_type();
+        let fun = self.cur_fn.ok_or("internal compiler error: text comparison outside a function")?;
+        let start = self.b.get_insert_block().unwrap();
+        let lens_bb = self.ctx.append_basic_block(fun, "text_eq_len");
+        let bytes_bb = self.ctx.append_basic_block(fun, "text_eq_byte");
+        let more_bb = self.ctx.append_basic_block(fun, "text_eq_more");
+        let call_bb = self.ctx.append_basic_block(fun, "text_eq_call");
+        let done_bb = self.ctx.append_basic_block(fun, "text_eq_done");
+        let same = self.b.build_int_compare(IntPredicate::EQ, pa, pb, "").s()?;
+        self.b.build_conditional_branch(same, done_bb, lens_bb).s()?;
+        self.b.position_at_end(lens_bb);
+        let la = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), pa, 3, "").s()?, "").s()?.into_int_value();
+        let lb = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), pb, 3, "").s()?, "").s()?.into_int_value();
+        let same_len = self.b.build_int_compare(IntPredicate::EQ, la, lb, "").s()?;
+        self.b.build_conditional_branch(same_len, bytes_bb, done_bb).s()?;
+        self.b.position_at_end(bytes_bb);
+        let one = self.ctx.i32_type().const_int(1, false);
+        let da = unsafe { self.b.build_in_bounds_gep(self.val_ty(), pa, &[one], "").s()? };
+        let db = unsafe { self.b.build_in_bounds_gep(self.val_ty(), pb, &[one], "").s()? };
+        let ca = self.b.build_load(i8t, da, "").s()?.into_int_value();
+        let cb = self.b.build_load(i8t, db, "").s()?.into_int_value();
+        let same_first = self.b.build_int_compare(IntPredicate::EQ, ca, cb, "").s()?;
+        self.b.build_conditional_branch(same_first, more_bb, done_bb).s()?;
+        self.b.position_at_end(more_bb);
+        let short = self.b.build_int_compare(IntPredicate::SLE, la, i64t.const_int(1, false), "").s()?;
+        self.b.build_conditional_branch(short, done_bb, call_bb).s()?;
+        self.b.position_at_end(call_bb);
+        let r = self.call_rt("mim_str_eq", &[pa.into(), pb.into()])?.unwrap().into_int_value();
+        let called = self.b.build_int_compare(IntPredicate::NE, r, i64t.const_zero(), "").s()?;
+        let call_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done_bb).s()?;
+        self.b.position_at_end(done_bb);
+        let ph = self.b.build_phi(bool_t, "text_eq").s()?;
+        let (t, f) = (bool_t.const_int(1, false), bool_t.const_zero());
+        ph.add_incoming(&[(&t, start), (&f, lens_bb), (&f, bytes_bb), (&t, more_bb), (&called, call_end)]);
+        Ok(ph.as_basic_value().into_int_value())
     }
 
     /// `join(chars(t) ¨ (c => …), sep)` with a function giving text: one
@@ -7766,8 +12030,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.b.position_at_end(have_bb);
                 let piece = self.b.build_phi(self.ptr, "piece").s()?;
                 piece.add_incoming(&[(&known, ascii_bb), (&r, ask_end)]);
-                let a1 = self.b.build_call(add, &[acc.into(), piece.as_basic_value().into(), self.basic(s).into(), first.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
-                let i_ascii = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+                // (this piece, then the run of ASCII characters after it
+                // whose texts the table holds, in one call)
+                let run = decl(self, "mim_text_join_run", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), self.ptr.into(), i64t.into(), self.ptr.into(), self.ptr.into(), i32t.into(), self.ptr.into()], false));
+                let a1 = self.b.build_call(run, &[acc.into(), piece.as_basic_value().into(), tp.into(), i.into(), tab.into(), self.basic(s).into(), first.into(), next.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                let i_ascii = self.b.build_load(i64t, next, "after_run").s()?.into_int_value();
                 let have_end = self.b.get_insert_block().unwrap();
                 self.b.build_unconditional_branch(join_bb).s()?;
                 self.b.position_at_end(other_bb);
@@ -7801,6 +12068,625 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(Some(V::P(acc, true)))
     }
 
+    /// `join(⍳ n ¨ (k => …), sep)` with a function from an integer to text:
+    /// a loop over 0 … n-1, each text appended to the result as it is made
+    /// and released, instead of a list of n texts joined after.
+    /// Whether `join(xs, sep)` has the shape iota_map_join compiles: ⍳ of an
+    /// integer mapped by a one-argument lambda from an integer to text.
+    fn iota_join_shape(&self, xs: &Expr, sep: &Expr) -> bool {
+        let text = Ty::Arr(El::Char, 0);
+        let ExprKind::Prim { prim: Prim::Each, args } = &xs.kind else { return false };
+        args.len() == 2
+            && self.cur_fn.is_some()
+            && self.ty_of(sep) == text
+            && self.ty_of(xs) == Ty::Arr(El::Str, 0)
+            && matches!(&args[0].kind, ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1 && self.ty_of(&ia[0]) == Ty::I64)
+            && matches!(&args[1].kind, ExprKind::Lambda { params, .. } if params.len() == 1)
+            && self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&args[1]))).is_some_and(|(pts, rt)| pts.first() == Some(&Ty::I64) && *rt == text)
+    }
+
+    /// A body of `join(⍳ n ¨ (k => body), sep)` worked out in the loop
+    /// itself, as the pieces it appends: `char_of(code)` (its code), a
+    /// text of a list the function holds (`letters[i]`), a literal, or
+    /// several of these added (`cons[a] + vowels[b]`, `words[i] + " "`),
+    /// where each code or index is plain arithmetic, reads and calls
+    /// (nothing that could return from or capture in the function it is
+    /// put in).
+    fn letter_body<'e>(&self, param: &str, body: &'e Expr) -> Option<Vec<LetterBody<'e>>> {
+        let mut n = 0;
+        let r = self.letter_pieces(param, body, &mut n)?;
+        (n <= 16).then_some(r)
+    }
+
+    fn letter_pieces<'e>(&self, param: &str, body: &'e Expr, n: &mut usize) -> Option<Vec<LetterBody<'e>>> {
+        let text = Ty::Arr(El::Char, 0);
+        let plain = |x: &Expr| {
+            let mut ok = true;
+            x.walk(&mut |y| {
+                ok &= matches!(
+                    y.kind,
+                    ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Path(_) | ExprKind::Call { .. } | ExprKind::Index { .. } | ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::Field { .. } | ExprKind::Prim { .. }
+                )
+            });
+            ok
+        };
+        if self.ty_of(body) != text {
+            return None;
+        }
+        *n += 1;
+        // (a block of its value alone)
+        let tail = |e: &'e Expr| -> Option<&'e Expr> {
+            match &e.kind {
+                ExprKind::Block(b) if b.stmts.is_empty() => b.tail.as_deref(),
+                _ => Some(e),
+            }
+        };
+        match &body.kind {
+            ExprKind::Binary { op: BinOp::Add, lhs, rhs } => {
+                let mut a = self.letter_pieces(param, lhs, n)?;
+                a.extend(self.letter_pieces(param, rhs, n)?);
+                Some(a)
+            }
+            ExprKind::Str(_) => Some(vec![LetterBody::Text(body)]),
+            ExprKind::Block(b) if b.stmts.is_empty() => self.letter_pieces(param, b.tail.as_deref()?, n),
+            ExprKind::If { cond, then, els: Some(els) } if then.stmts.is_empty() && self.ty_of(cond) == Ty::Bool && plain(cond) => {
+                let a = self.letter_pieces(param, then.tail.as_deref()?, n)?;
+                let b = self.letter_pieces(param, tail(els)?, n)?;
+                Some(vec![LetterBody::If(cond, a, b)])
+            }
+            ExprKind::Interp(parts) => {
+                let mut out = Vec::new();
+                for p in parts {
+                    *n += 1;
+                    match p {
+                        InterpPart::Text(t) => out.push(LetterBody::Lit(t)),
+                        InterpPart::Expr(x) if self.ty_of(x) == text => out.extend(self.letter_pieces(param, x, n)?),
+                        InterpPart::Expr(x) if self.ty_of(x) == Ty::I64 && plain(x) => out.push(LetterBody::Num(x)),
+                        InterpPart::Expr(x) if matches!(self.ty_of(x), Ty::F64 | Ty::Bool) && plain(x) => out.push(LetterBody::Fmt(x)),
+                        _ => return None,
+                    }
+                }
+                (!out.is_empty()).then_some(out)
+            }
+            _ => {
+                if let Some(c) = self.char_of_arg(body) {
+                    return plain(c).then(|| vec![LetterBody::Code(c)]);
+                }
+                let _ = param;
+                plain(body).then(|| vec![LetterBody::Text(body)])
+            }
+        }
+    }
+
+    /// The pieces of a join's body (letter_body) appended to `acc`, the
+    /// first after the separator unless `first`: the text it gives.
+    #[allow(clippy::too_many_arguments)]
+    fn join_pieces(&mut self, pieces: &[LetterBody<'_>], mut acc: PointerValue<'ctx>, first: IntValue<'ctx>, s: V<'ctx>, add: FunctionValue<'ctx>, add_char: FunctionValue<'ctx>, add_int: FunctionValue<'ctx>) -> R<PointerValue<'ctx>> {
+        let i32t = self.ctx.i32_type();
+        for (k, piece) in pieces.iter().enumerate() {
+            let fst = if k == 0 { first } else { i32t.const_int(1, false) };
+            let call = |cg: &Self, f: FunctionValue<'ctx>, x: BasicMetadataValueEnum<'ctx>| -> R<PointerValue<'ctx>> {
+                Ok(cg.b.build_call(f, &[acc.into(), x, cg.basic(s).into(), fst.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value())
+            };
+            acc = match piece {
+                LetterBody::Code(c) => {
+                    let c = self.expr(c)?;
+                    let c = self.to_i64(c)?;
+                    call(self, add_char, c.into())?
+                }
+                LetterBody::Num(x) => {
+                    let v = self.expr(x)?;
+                    let v = self.to_i64(v)?;
+                    call(self, add_int, v.into())?
+                }
+                LetterBody::Lit(t) => {
+                    let p = self.lit_text(t);
+                    call(self, add, p.into())?
+                }
+                LetterBody::Text(t) => {
+                    let v = self.expr(t)?;
+                    let v = self.boxed(v)?;
+                    let r = call(self, add, self.basic(v).into())?;
+                    self.drop_tmp(v)?;
+                    r
+                }
+                LetterBody::Fmt(x) => {
+                    let v = self.expr(x)?;
+                    let v = self.boxed(v)?;
+                    let t = self.call_rt_ptr("mim_format", &[self.basic(v).into()])?;
+                    self.drop_tmp(v)?;
+                    let r = call(self, add, self.basic(t).into())?;
+                    self.drop_tmp(t)?;
+                    r
+                }
+                LetterBody::If(cond, a, b) => {
+                    let c = self.expr(cond)?;
+                    let bit = self.truth(c)?;
+                    let fun = self.cur_fn.ok_or("internal compiler error: no function")?;
+                    let (tb, eb, done) = (self.ctx.append_basic_block(fun, "piece_then"), self.ctx.append_basic_block(fun, "piece_else"), self.ctx.append_basic_block(fun, "piece_done"));
+                    self.b.build_conditional_branch(bit, tb, eb).s()?;
+                    self.b.position_at_end(tb);
+                    let x = self.join_pieces(a, acc, fst, s, add, add_char, add_int)?;
+                    let xb = self.b.get_insert_block().unwrap();
+                    self.b.build_unconditional_branch(done).s()?;
+                    self.b.position_at_end(eb);
+                    let y = self.join_pieces(b, acc, fst, s, add, add_char, add_int)?;
+                    let yb = self.b.get_insert_block().unwrap();
+                    self.b.build_unconditional_branch(done).s()?;
+                    self.b.position_at_end(done);
+                    let phi = self.b.build_phi(self.ptr, "acc").s()?;
+                    phi.add_incoming(&[(&x, xb), (&y, yb)]);
+                    phi.as_basic_value().into_pointer_value()
+                }
+            };
+        }
+        Ok(acc)
+    }
+
+    fn iota_map_join(&mut self, xs: &Expr, sep: &Expr) -> R<Option<V<'ctx>>> {
+        let text = Ty::Arr(El::Char, 0);
+        let ExprKind::Prim { prim: Prim::Each, args } = &xs.kind else { return Ok(None) };
+        if args.len() != 2 || self.ty_of(sep) != text || self.ty_of(xs) != Ty::Arr(El::Str, 0) {
+            return Ok(None);
+        }
+        let ExprKind::Prim { prim: Prim::Iota, args: ia } = &args[0].kind else { return Ok(None) };
+        if ia.len() != 1 || self.ty_of(&ia[0]) != Ty::I64 {
+            return Ok(None);
+        }
+        let Some(fun) = self.cur_fn else { return Ok(None) };
+        let ExprKind::Lambda { params, body } = &args[1].kind else { return Ok(None) };
+        if params.len() != 1 {
+            return Ok(None);
+        }
+        let Some((pts, rt)) = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&args[1])).cloned()) else { return Ok(None) };
+        if pts.first() != Some(&Ty::I64) || rt != text {
+            return Ok(None);
+        }
+        // a letter at a time (`j => char_of(…)`, `k => letters[…]`): the
+        // body worked out in the loop itself, a code's character written as
+        // its byte and a list's text appended as it is lent, with no call,
+        // one-letter text or count of it per element
+        let inline = self.letter_body(&params[0], body);
+        let caps = self.captures(params, body);
+        let f = if inline.is_some() { None } else { Some(self.lambda_fn_with(&args[1], &caps)?.0) };
+        let nv = self.expr(&ia[0])?;
+        let n = self.to_i64(nv)?;
+        // (as ⍳ itself: a negative count stops the program)
+        let neg = self.b.build_int_compare(IntPredicate::SLT, n, self.ctx.i64_type().const_zero(), "").s()?;
+        let bad_bb = self.ctx.append_basic_block(fun, "iota_join_negative");
+        let ok_bb = self.ctx.append_basic_block(fun, "iota_join_count");
+        self.b.build_conditional_branch(neg, bad_bb, ok_bb).s()?;
+        self.b.position_at_end(bad_bb);
+        let m = self.global_cstr("⍳ (iota) of a negative number");
+        self.call_rt("mim_panic", &[m.into()])?;
+        self.b.build_unreachable().s()?;
+        self.b.position_at_end(ok_bb);
+        let s = self.expr(sep)?;
+        let s = self.boxed(s)?;
+        let mut capv: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
+        if f.is_some() {
+            for (name, _) in &caps {
+                let l = self.lookup(name).ok_or("internal compiler error: captured variable")?;
+                let (slot, lt) = (l.slot, l.ty);
+                capv.push(self.b.build_load(self.repr(lt), slot, name).s()?.into());
+            }
+        }
+        let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let decl = |cg: &Self, name: &str, ft: inkwell::types::FunctionType<'ctx>| cg.module.get_function(name).unwrap_or_else(|| cg.module.add_function(name, ft, Some(Linkage::External)));
+        let add = decl(self, "mim_text_join_add", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), self.ptr.into(), i32t.into()], false));
+        let add_char = decl(self, "mim_text_join_char", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), self.ptr.into(), i32t.into()], false));
+        let add_int = decl(self, "mim_text_join_i64", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), self.ptr.into(), i32t.into()], false));
+        let mk = decl(self, "mim_str", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false));
+        let empty = self.global_cstr("");
+        let acc0 = self.b.build_call(mk, &[empty.into(), i64t.const_zero().into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        // (the inline body's parameter)
+        let kslot = if inline.is_some() { Some(self.entry_alloca(Ty::I64, &params[0])?) } else { None };
+        let pre = self.b.get_insert_block().unwrap();
+        let head = self.ctx.append_basic_block(fun, "iota_join");
+        let body_bb = self.ctx.append_basic_block(fun, "iota_join_step");
+        let done = self.ctx.append_basic_block(fun, "iota_join_done");
+        self.b.build_unconditional_branch(head).s()?;
+        self.b.position_at_end(head);
+        let ip = self.b.build_phi(i64t, "i").s()?;
+        let accp = self.b.build_phi(self.ptr, "acc").s()?;
+        let i = ip.as_basic_value().into_int_value();
+        let acc = accp.as_basic_value().into_pointer_value();
+        let more = self.b.build_int_compare(IntPredicate::SLT, i, n, "").s()?;
+        self.b.build_conditional_branch(more, body_bb, done).s()?;
+        self.b.position_at_end(body_bb);
+        let first = self.b.build_int_compare(IntPredicate::EQ, i, i64t.const_zero(), "").s()?;
+        let first = self.b.build_int_z_extend(first, i32t, "").s()?;
+        let a1 = if let (Some(lb), Some(kslot)) = (&inline, kslot) {
+            self.b.build_store(kslot, i).s()?;
+            self.scopes.push(vec![Local { name: params[0].clone(), slot: kslot, ty: Ty::I64, owned: false, mutable: false, moves: false, range: None }]);
+            let r = self.join_pieces(lb, acc, first, s, add, add_char, add_int);
+            self.scopes.pop();
+            r?
+        } else {
+            let f = f.ok_or("internal compiler error: no join function")?;
+            let mut fargs: Vec<BasicMetadataValueEnum<'ctx>> = vec![i.into()];
+            fargs.extend(capv.iter().copied());
+            let r = self.b.build_call(f, &fargs, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the function gave nothing")?.into_pointer_value();
+            let a1 = self.b.build_call(add, &[acc.into(), r.into(), self.basic(s).into(), first.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+            self.release(r)?;
+            a1
+        };
+        let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+        let latch = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(head).s()?;
+        ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
+        accp.add_incoming(&[(&acc0, pre), (&a1, latch)]);
+        self.b.position_at_end(done);
+        self.drop_tmp(s)?;
+        Ok(Some(V::P(acc, true)))
+    }
+
+    /// `flatten(⍳ n ¨ (k => …))` with the prelude's `flatten` and a
+    /// function from an integer to a list of numbers: a loop over 0 … n-1,
+    /// each list appended to the result as it is made and released, where
+    /// the runtime's map made a list of n lists and `flatten` copied them
+    /// out again (`rle`'s pairs, a million runs: 16× C). A function that
+    /// may be a lot of work per element (mimic_ir::heavy_body: chacha20's
+    /// blocks, ten double rounds each) keeps the parallel map.
+    /// Anything else: `None`, the usual way, with nothing emitted.
+    fn flatten_iota_map(&mut self, xs: &Expr) -> R<Option<V<'ctx>>> {
+        let ExprKind::Prim { prim: Prim::Each, args } = &xs.kind else { return Ok(None) };
+        if args.len() != 2 {
+            return Ok(None);
+        }
+        let ExprKind::Prim { prim: Prim::Iota, args: ia } = &args[0].kind else { return Ok(None) };
+        if ia.len() != 1 || self.ty_of(&ia[0]) != Ty::I64 {
+            return Ok(None);
+        }
+        let Some(fun) = self.cur_fn else { return Ok(None) };
+        let ExprKind::Lambda { params, body } = &args[1].kind else { return Ok(None) };
+        if params.len() != 1 {
+            return Ok(None);
+        }
+        let Some((pts, rt)) = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&args[1])).cloned()) else { return Ok(None) };
+        // (the runtime's MIM_I64, MIM_F64 and MIM_BOXED, for lists of
+        // texts, records and lists, their references appended; a short list
+        // of i64 of a length known when compiling, `[a, b]`, comes back as
+        // its numbers)
+        let (dt, short): (u64, Option<u32>) = match rt {
+            Ty::Arr(El::I64, 0) => (0, None),
+            Ty::Arr(El::F64, 0) => (1, None),
+            Ty::Arr(El::Str | El::Obj(_) | El::Rows(_), 0) => (4, None),
+            _ => match fixed(rt) {
+                Some((El::I64, k)) => (0, Some(k)),
+                _ => return Ok(None),
+            },
+        };
+        let in_regs = matches!(self.repr(rt), BasicTypeEnum::ArrayType(_));
+        if pts.first() != Some(&Ty::I64) || in_regs != short.is_some() {
+            return Ok(None);
+        }
+        if mimic_ir::heavy_body(self.p, self.cur_mod, body) {
+            return Ok(None);
+        }
+        let caps = self.captures(params, body);
+        let (f, _, _) = self.lambda_fn_with(&args[1], &caps)?;
+        let nv = self.expr(&ia[0])?;
+        let n = self.to_i64(nv)?;
+        // (as ⍳ itself: a negative count stops the program)
+        let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let neg = self.b.build_int_compare(IntPredicate::SLT, n, i64t.const_zero(), "").s()?;
+        let bad_bb = self.ctx.append_basic_block(fun, "iota_flat_negative");
+        let ok_bb = self.ctx.append_basic_block(fun, "iota_flat_count");
+        self.b.build_conditional_branch(neg, bad_bb, ok_bb).s()?;
+        self.b.position_at_end(bad_bb);
+        let m = self.global_cstr("⍳ (iota) of a negative number");
+        self.call_rt("mim_panic", &[m.into()])?;
+        self.b.build_unreachable().s()?;
+        self.b.position_at_end(ok_bb);
+        let mut capv: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
+        for (name, _) in &caps {
+            let l = self.lookup(name).ok_or("internal compiler error: captured variable")?;
+            let (slot, lt) = (l.slot, l.ty);
+            capv.push(self.b.build_load(self.repr(lt), slot, name).s()?.into());
+        }
+        let decl = |cg: &Self, name: &str, ft: inkwell::types::FunctionType<'ctx>| cg.module.get_function(name).unwrap_or_else(|| cg.module.add_function(name, ft, Some(Linkage::External)));
+        let mk = decl(self, "mim_alloc_vec", self.ptr.fn_type(&[i32t.into(), i64t.into()], false));
+        let add = decl(self, if dt == 4 { "mim_take_concat" } else { "mim_std_concat_own" }, self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false));
+        // pieces of k numbers each: the whole list made at once, n × k
+        // long, each piece's numbers stored at their place (no list grown
+        // piece by piece)
+        let total = match short {
+            Some(k) => {
+                let big = self.b.build_int_compare(IntPredicate::SGT, n, i64t.const_int((i64::MAX / k as i64) as u64, false), "").s()?;
+                self.panic_if(big, "flatten: too many elements")?;
+                self.b.build_int_mul(n, i64t.const_int(k as u64, false), "").s()?
+            }
+            None => i64t.const_zero(),
+        };
+        let acc0 = self.b.build_call(mk, &[i32t.const_int(dt, false).into(), total.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        let acc_data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), acc0, &[i32t.const_int(1, false)], "data").s()? };
+        let pre = self.b.get_insert_block().unwrap();
+        let head = self.ctx.append_basic_block(fun, "iota_flat");
+        let body_bb = self.ctx.append_basic_block(fun, "iota_flat_step");
+        let done = self.ctx.append_basic_block(fun, "iota_flat_done");
+        self.b.build_unconditional_branch(head).s()?;
+        self.b.position_at_end(head);
+        let ip = self.b.build_phi(i64t, "i").s()?;
+        let accp = self.b.build_phi(self.ptr, "acc").s()?;
+        let i = ip.as_basic_value().into_int_value();
+        let acc = accp.as_basic_value().into_pointer_value();
+        let more = self.b.build_int_compare(IntPredicate::SLT, i, n, "").s()?;
+        self.b.build_conditional_branch(more, body_bb, done).s()?;
+        self.b.position_at_end(body_bb);
+        let mut fargs: Vec<BasicMetadataValueEnum<'ctx>> = vec![i.into()];
+        fargs.extend(capv.iter().copied());
+        let r = self.b.build_call(f, &fargs, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the function gave nothing")?;
+        let a1 = match short {
+            Some(k) => {
+                let r = r.into_array_value();
+                let at = self.b.build_int_mul(i, i64t.const_int(k as u64, false), "").s()?;
+                for j in 0..k {
+                    let x = self.b.build_extract_value(r, j, "").s()?;
+                    let ix = self.b.build_int_add(at, i64t.const_int(j as u64, false), "").s()?;
+                    let ep = unsafe { self.b.build_in_bounds_gep(i64t, acc_data, &[ix], "").s()? };
+                    let st = self.b.build_store(ep, x).s()?;
+                    self.tbaa(st, "elem")?;
+                }
+                acc
+            }
+            None => {
+                let r = r.into_pointer_value();
+                let a1 = self.b.build_call(add, &[acc.into(), r.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                self.release(r)?;
+                a1
+            }
+        };
+        let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+        let latch = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(head).s()?;
+        ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
+        accp.add_incoming(&[(&acc0, pre), (&a1, latch)]);
+        self.b.position_at_end(done);
+        Ok(Some(V::P(acc, true)))
+    }
+
+    /// `⍳ k ¨ (b => +/ (xs == b))` (or `b == xs`), `xs` a variable's list
+    /// of integers: how many times each of 0 … k - 1 is in it, counted in
+    /// one pass over it (mim_count_values) where the map made k passes.
+    /// Anything else: `None`, nothing emitted.
+    pub(crate) fn count_each(&mut self, e: &Expr) -> R<Option<V<'ctx>>> {
+        let Some((k, xs)) = self.count_each_of(e) else { return Ok(None) };
+        let kv = self.expr(k)?;
+        let k = self.to_i64(kv)?;
+        let x = self.expr(xs)?;
+        let x = self.boxed(x)?;
+        let i64t = self.ctx.i64_type();
+        let f = self.module.get_function("mim_count_values").unwrap_or_else(|| self.module.add_function("mim_count_values", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(Linkage::External)));
+        let r = self.b.build_call(f, &[self.basic(x).into(), k.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        self.drop_tmp(x)?;
+        Ok(Some(V::P(r, true)))
+    }
+
+    /// count_each's shape: its `k` and `xs`.
+    fn count_each_of<'e>(&self, e: &'e Expr) -> Option<(&'e Expr, &'e Expr)> {
+        let ExprKind::Prim { prim: Prim::Each, args } = &e.kind else { return None };
+        if args.len() != 2 || !matches!(self.ty_of(e), Ty::Arr(El::I64, _)) {
+            return None;
+        }
+        let ExprKind::Prim { prim: Prim::Iota, args: ia } = &args[0].kind else { return None };
+        let ExprKind::Lambda { params, body } = &args[1].kind else { return None };
+        if ia.len() != 1 || self.ty_of(&ia[0]) != Ty::I64 || params.len() != 1 {
+            return None;
+        }
+        let ExprKind::Prim { prim: Prim::Sum, args: sa } = &body.kind else { return None };
+        let Some(ExprKind::Binary { op: BinOp::Eq, lhs, rhs }) = sa.first().map(|x| &x.kind) else { return None };
+        let is_b = |x: &Expr| matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == params[0]);
+        let xs: &Expr = if is_b(rhs) {
+            lhs
+        } else if is_b(lhs) {
+            rhs
+        } else {
+            return None;
+        };
+        let ExprKind::Path(xp) = &xs.kind else { return None };
+        (sa.len() == 1 && xp.len() == 1 && xp[0] != params[0] && self.lookup(&xp[0]).is_some() && matches!(self.ty_of(xs), Ty::Arr(El::I64 | El::U8 | El::I32, _))).then_some((&ia[0], xs))
+    }
+
+    /// `all(xs ¨ f)` / `any(xs ¨ f)`, `xs` a list of lists of numbers and
+    /// `f` a pure test of one: a loop stopping at the first row that
+    /// decides, as C's `for … if (!ok(row)) return 0` does, with no list of
+    /// truth values. `xs` written (or sunk, see sink_candidate) as
+    /// `⍳ n ¨ (k => …row…)`: each row made, tested and released in turn,
+    /// no list of rows either (sudokucheck's columns and boxes: one box
+    /// made of nine when the first is wrong). `f` pure, so not running it
+    /// on the rows after changes nothing but the time (and a row's own
+    /// failure, as a lazy `let`'s). Anything else: `None`, nothing emitted.
+    fn rows_all_any(&mut self, all: bool, arg: &Expr) -> R<Option<V<'ctx>>> {
+        let ExprKind::Prim { prim: Prim::Each, args } = &arg.kind else { return Ok(None) };
+        if args.len() != 2 || !matches!(self.ty_of(arg), Ty::Arr(El::Bool, _)) || !self.rows_in(self.ty_of(&args[0])) {
+            return Ok(None);
+        }
+        let Some(fun) = self.cur_fn else { return Ok(None) };
+        if !self.purity.operand_is_pure(self.p, self.cur_mod, self.cur_fid, &args[1]) {
+            return Ok(None);
+        }
+        let Ty::Arr(El::Rows(rid), _) = self.ty_of(&args[0]) else { return Ok(None) };
+        let row_t = types::rows_of(rid);
+        // rows of a stated length (`⍳ 9 ¨ …`) made one at a time too, and a
+        // list of rows held released inline: not on x86, where gridcheck
+        // measured 3-13% slower on Zen 3 (the rows stored just before the
+        // test's wide loads read them); arm64 7-17% faster
+        let sized_ok = !self.is_x86();
+        // (each row lent to the test alone, which is pure and gives a truth
+        // value: made in a stack block, not on the heap)
+        let on_stack = self.stack_budget_bytes() > 0 && !self.cur_fid.is_none_or(|f| mimic_ir::Hints::in_cycle(self, f));
+        // the test: its function, what it captures, and an i32 0 when it is
+        // the native kind (a fresh native stack)
+        let (test, tcaps, native): (FunctionValue<'ctx>, Vec<(String, Ty)>, bool) = match &args[1].kind {
+            ExprKind::Lambda { params, body } if params.len() == 1 => {
+                let Some((pts, rt)) = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&args[1])).cloned()) else { return Ok(None) };
+                if pts.first() != Some(&row_t) || rt != Ty::Bool {
+                    return Ok(None);
+                }
+                let caps = self.captures(params, body);
+                let (f, _, _) = self.lambda_fn_with(&args[1], &caps)?;
+                (f, caps, false)
+            }
+            ExprKind::Path(path) => {
+                let Ok(tfid) = self.resolve_fn(path) else { return Ok(None) };
+                if !matches!(self.p.fns[tfid].kind, FnKind::User(_)) {
+                    return Ok(None);
+                }
+                let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&id(arg)).cloned()) else { return Ok(None) };
+                let spec = self.spec(&k)?;
+                if spec.params.len() != 1 || spec.params[0] != row_t || spec.ret != Ty::Bool {
+                    return Ok(None);
+                }
+                let kind = if self.plan.entered.contains(&tfid) { Kind::Native } else { Kind::Plain };
+                (self.request(&k, kind)?, Vec::new(), kind == Kind::Native)
+            }
+            _ => return Ok(None),
+        };
+        // where the rows come from: `⍳ n ¨ (k => row)` (written there or
+        // in a sunk `let`), or a list held
+        let sunk = match &args[0].kind {
+            ExprKind::Path(p) if p.len() == 1 => self.sunk.iter().rposition(|(n, _)| *n == p[0]),
+            _ => None,
+        };
+        // SAFETY: sunk expressions point into the Program's AST, which outlives codegen
+        let src: &Expr = match sunk {
+            Some(k) => unsafe { &*self.sunk[k].1 },
+            None => &args[0],
+        };
+        let maker = match &src.kind {
+            ExprKind::Prim { prim: Prim::Each, args: ma }
+                if ma.len() == 2
+                    && matches!(&ma[0].kind, ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1 && self.ty_of(&ia[0]) == Ty::I64)
+                    && matches!(&ma[1].kind, ExprKind::Lambda { params, body } if params.len() == 1 && !mimic_ir::heavy_body(self.p, self.cur_mod, body))
+                    && self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&ma[1]))).is_some_and(|(pts, rt)| pts.first() == Some(&Ty::I64) && (*rt == row_t || (sized_ok && same_rows(*rt, row_t)))) =>
+            {
+                Some(ma)
+            }
+            _ => None,
+        };
+        let load_caps = |cg: &mut Self, caps: &[(String, Ty)]| -> R<Vec<BasicMetadataValueEnum<'ctx>>> {
+            let mut out = Vec::new();
+            for (name, _) in caps {
+                let l = cg.lookup(name).ok_or("internal compiler error: captured variable")?;
+                let (slot, lt) = (l.slot, l.ty);
+                out.push(cg.b.build_load(cg.repr(lt), slot, name).s()?.into());
+            }
+            Ok(out)
+        };
+        let i64t = self.ctx.i64_type();
+        // (rows made here: the maker and its captures; else the list)
+        let (n, made, held) = match maker {
+            Some(ma) => {
+                if let Some(k) = sunk {
+                    self.sunk.remove(k);
+                }
+                let ExprKind::Prim { args: ia, .. } = &ma[0].kind else { unreachable!() };
+                let ExprKind::Lambda { params, body } = &ma[1].kind else { unreachable!() };
+                let caps = self.captures(params, body);
+                let mt = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&ma[1]))).map(|(_, rt)| *rt).unwrap_or(row_t);
+                // (a row of a length known only when running: made in a stack
+                // block handed to the maker, the test being pure)
+                let cap = mimic_ir::escape::expr_len(body).unwrap_or(LEND_SHORT).min(LEND_SHORT);
+                let stack_row = on_stack && fixed(mt).is_none() && matches!(body.kind, ExprKind::Prim { prim: Prim::Each, .. }) && matches!(mt, Ty::Arr(El::I64 | El::F64, _));
+                if stack_row {
+                    self.pending_stack = Some(cap);
+                }
+                let made_fn = self.lambda_fn_with(&ma[1], &caps);
+                self.pending_stack = None;
+                let (mf, _, _) = made_fn?;
+                let buf = if stack_row { Some(self.stack_block(cap)?) } else { None };
+                let nv = self.expr(&ia[0])?;
+                let n = self.to_i64(nv)?;
+                // (as ⍳ itself: a negative count stops the program)
+                let neg = self.b.build_int_compare(IntPredicate::SLT, n, i64t.const_zero(), "").s()?;
+                let bad_bb = self.ctx.append_basic_block(fun, "rows_test_negative");
+                let ok_bb = self.ctx.append_basic_block(fun, "rows_test_count");
+                self.b.build_conditional_branch(neg, bad_bb, ok_bb).s()?;
+                self.b.position_at_end(bad_bb);
+                let m = self.global_cstr("⍳ (iota) of a negative number");
+                self.call_rt("mim_panic", &[m.into()])?;
+                self.b.build_unreachable().s()?;
+                self.b.position_at_end(ok_bb);
+                let mut mcaps = load_caps(self, &caps)?;
+                mcaps.extend(buf.map(BasicMetadataValueEnum::from));
+                (n, Some((mf, mcaps, mt)), None)
+            }
+            None => {
+                let v = self.expr(&args[0])?;
+                let v = self.boxed(v)?;
+                let (n, data) = self.vec_header(v, El::Rows(rid))?;
+                (n, None, Some((v, data.into_pointer_value())))
+            }
+        };
+        let tcapv = load_caps(self, &tcaps)?;
+        let pre = self.b.get_insert_block().unwrap();
+        let head = self.ctx.append_basic_block(fun, "rows_test");
+        let step = self.ctx.append_basic_block(fun, "rows_test_step");
+        let done = self.ctx.append_basic_block(fun, "rows_test_done");
+        self.b.build_unconditional_branch(head).s()?;
+        self.b.position_at_end(head);
+        let ip = self.b.build_phi(i64t, "i").s()?;
+        let i = ip.as_basic_value().into_int_value();
+        let more = self.b.build_int_compare(IntPredicate::SLT, i, n, "").s()?;
+        self.b.build_conditional_branch(more, step, done).s()?;
+        self.b.position_at_end(step);
+        let row = match (&made, &held) {
+            (Some((mf, mcaps, mt)), _) => {
+                let mut a: Vec<BasicMetadataValueEnum<'ctx>> = vec![i.into()];
+                a.extend(mcaps.iter().copied());
+                let r = self.b.build_call(*mf, &a, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the function gave nothing")?;
+                // (a row of a length the program states comes in registers:
+                // put on the heap for the test, released after it)
+                let r = match self.val_of(r, *mt, true) {
+                    V::A(a, el) if on_stack => {
+                        let buf = self.stack_block(a.get_type().len() as u64)?;
+                        self.stacked(a, el, buf)?
+                    }
+                    V::A(a, el) => self.boxed_in_runs(a, el)?,
+                    v => self.boxed(v)?,
+                };
+                self.basic(r).into_pointer_value()
+            }
+            (None, Some((_, data))) => {
+                let p = unsafe { self.b.build_in_bounds_gep(self.ptr, *data, &[i], "").s()? };
+                let x = self.b.build_load(self.ptr, p, "row").s()?;
+                self.tbaa(x, "handle")?;
+                x.into_pointer_value()
+            }
+            _ => unreachable!(),
+        };
+        let mut a: Vec<BasicMetadataValueEnum<'ctx>> = vec![row.into()];
+        a.extend(tcapv.iter().copied());
+        if native {
+            a.push(self.ctx.i32_type().const_zero().into());
+        }
+        let r = self.b.build_call(test, &a, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the test gave nothing")?;
+        let r = self.val_of(r, Ty::Bool, false);
+        let r = self.truth(r)?;
+        if made.is_some() {
+            self.release(row)?;
+        }
+        // all: on while true; any: on while false
+        let on = if all { r } else { self.b.build_not(r, "").s()? };
+        let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+        let latch = self.b.get_insert_block().unwrap();
+        self.b.build_conditional_branch(on, head, done).s()?;
+        ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
+        self.b.position_at_end(done);
+        // reached the end: every row passed (all) / none did (any)
+        let ended = self.b.build_int_compare(IntPredicate::SGE, i, n, "").s()?;
+        let res = if all { ended } else { self.b.build_not(ended, "").s()? };
+        // (a list of rows made here: its rows and itself given back inline)
+        if let Some((v, _)) = held {
+            match v {
+                V::P(p, true) if sized_ok => self.release_typed(p, self.ty_of(&args[0]))?,
+                _ => self.drop_tmp(v)?,
+            }
+        }
+        Ok(Some(V::B(res)))
+    }
+
     /// One character the general way: made (or shared), given to the
     /// function, its text appended, both released; the text and where the
     /// next character starts.
@@ -7824,6 +12710,166 @@ impl<'ctx> Cg<'ctx, '_> {
 fn counting_rc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("MIMIC_COUNT_RC").is_ok_and(|v| v == "1"))
+}
+
+
+/// A map whose key the typed entry points take as itself: `'i'` a whole
+/// number, `'f'` a float, `'s'` a text (`mim_map_*_{i,f,s}…`).
+fn map_key_class(t: Ty) -> Option<char> {
+    match t {
+        Ty::Map(id) => match mimic_check::types::map_kv(id).0 {
+            Ty::I64 => Some('i'),
+            Ty::F64 => Some('f'),
+            Ty::Arr(El::Char, _) => Some('s'),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The kind of a number kept unboxed in a map (the runtime's MK_…): 1 an
+/// i64, 2 an f64, 3 a bool.
+fn word_kind(t: Ty) -> Option<u64> {
+    match t {
+        Ty::I64 => Some(1),
+        Ty::F64 => Some(2),
+        Ty::Bool => Some(3),
+        _ => None,
+    }
+}
+
+/// The kinds a map of this type keeps (key | value << 8), when it keeps
+/// either side unboxed.
+fn map_kinds(t: Ty) -> Option<u64> {
+    let Ty::Map(id) = t else { return None };
+    let (k, v) = mimic_check::types::map_kv(id);
+    let kinds = word_kind(k).unwrap_or(0) | word_kind(v).unwrap_or(0) << 8;
+    (kinds != 0).then_some(kinds)
+}
+
+/// A map's value type and its word kind, when its values are numbers or
+/// truth values.
+fn map_val_word(t: Ty) -> Option<(Ty, u64)> {
+    let Ty::Map(id) = t else { return None };
+    let v = mimic_check::types::map_kv(id).1;
+    word_kind(v).map(|k| (v, k))
+}
+
+/// Where `m[k]` is read in place of a lookup (`map_cells`): the value's
+/// place in the map (an update computing it there), or the value itself
+/// (`if has(m, k) { … m[k] … }`, read once where the branch starts).
+#[derive(Clone, Copy)]
+enum Cell<'ctx> {
+    At(PointerValue<'ctx>),
+    Word(IntValue<'ctx>),
+}
+
+/// The expressions a statement holds directly.
+fn stmt_exprs(s: &Stmt) -> Vec<&Expr> {
+    match s {
+        Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } | Stmt::LetElse { value, .. } | Stmt::Expr(value) => vec![value],
+        Stmt::Assign { index, value, .. } => index.iter().chain(std::iter::once(value)).collect(),
+        Stmt::Return(x, _) => x.iter().collect(),
+        Stmt::While { cond, .. } => vec![cond],
+        Stmt::Break(_) => vec![],
+    }
+}
+
+/// Whether nothing in `b` assigns or binds again any of `names`, and no
+/// lambda (which could read them later) or `match` is there.
+fn block_keeps(b: &Block, names: &[&str]) -> bool {
+    let binds = |n: &str| names.contains(&n);
+    for s in &b.stmts {
+        let ok = match s {
+            Stmt::Assign { name, .. } => !binds(name),
+            Stmt::Let { name, .. } => !binds(name),
+            Stmt::LetElse { name, els, .. } => !binds(name) && block_keeps(els, names),
+            Stmt::LetTuple { names: ns, .. } => !ns.iter().any(|n| binds(n)),
+            Stmt::While { body, .. } => block_keeps(body, names),
+            Stmt::Return(..) | Stmt::Expr(_) | Stmt::Break(_) => true,
+        };
+        if !ok || !stmt_exprs(s).into_iter().all(|x| expr_keeps(x, names)) {
+            return false;
+        }
+    }
+    b.tail.as_deref().is_none_or(|t| expr_keeps(t, names))
+}
+
+fn expr_keeps(e: &Expr, names: &[&str]) -> bool {
+    let mut ok = true;
+    e.walk(&mut |x| match &x.kind {
+        ExprKind::Lambda { .. } => ok = false,
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::If { then: b, .. } => ok &= block_keeps(b, names),
+        // (a match's patterns bind names of their own)
+        ExprKind::Match { .. } => ok = false,
+        _ => {}
+    });
+    ok
+}
+
+/// Whether `k`'s type is the one the map's key class takes.
+fn key_fits(class: char, k: Ty) -> bool {
+    match class {
+        'i' => k == Ty::I64,
+        'f' => k == Ty::F64,
+        _ => matches!(k, Ty::Arr(El::Char, _)),
+    }
+}
+
+/// Two list types holding the same kind of element, whatever lengths they
+/// state (`[i64 × 9]` made where `[i64]` is tested).
+fn same_rows(a: Ty, b: Ty) -> bool {
+    matches!((a, b), (Ty::Arr(x, _), Ty::Arr(y, _)) if x == y)
+}
+
+/// Where `e` reads `name`, through operators, calls, primitives and indexing
+/// only: `Some(true)` on the right of an `and` / `or` (computed only when the
+/// left side leaves it open), `Some(false)` elsewhere, `None` when not reached.
+fn cond_use(e: &Expr, name: &str, cond: bool) -> Option<bool> {
+    match &e.kind {
+        ExprKind::Path(p) => (p.len() == 1 && p[0] == name).then_some(cond),
+        ExprKind::Binary { op: BinOp::And | BinOp::Or, lhs, rhs } => cond_use(lhs, name, cond).or_else(|| cond_use(rhs, name, true)),
+        ExprKind::Binary { lhs, rhs, .. } => cond_use(lhs, name, cond).or_else(|| cond_use(rhs, name, cond)),
+        ExprKind::Unary { expr, .. } => cond_use(expr, name, cond),
+        ExprKind::Call { callee, args } => cond_use(callee, name, cond).or_else(|| args.iter().find_map(|a| cond_use(a, name, cond))),
+        ExprKind::Prim { args, .. } => args.iter().find_map(|a| cond_use(a, name, cond)),
+        ExprKind::Index { base, index } => cond_use(base, name, cond).or_else(|| cond_use(index, name, cond)),
+        _ => None,
+    }
+}
+
+/// Whether a function's blocks form a loop (a block reaching itself).
+fn has_cycle(f: inkwell::values::FunctionValue) -> bool {
+    use inkwell::basic_block::BasicBlock;
+    fn succs<'c>(b: BasicBlock<'c>) -> Vec<BasicBlock<'c>> {
+        let Some(t) = b.get_terminator() else { return Vec::new() };
+        (0..t.get_num_operands()).filter_map(|k| t.get_operand(k).and_then(|o| o.block())).collect()
+    }
+    // depth first, iteratively: 1 on the path, 2 done
+    let blocks = f.get_basic_blocks();
+    let mut state: std::collections::HashMap<BasicBlock, u8> = std::collections::HashMap::new();
+    let Some(entry) = blocks.first().copied() else { return false };
+    let mut stack = vec![(entry, succs(entry), 0usize)];
+    state.insert(entry, 1);
+    while let Some((b, ss, k)) = stack.last_mut() {
+        if *k == ss.len() {
+            state.insert(*b, 2);
+            stack.pop();
+            continue;
+        }
+        let n = ss[*k];
+        *k += 1;
+        match state.get(&n) {
+            Some(1) => return true,
+            Some(_) => {}
+            None => {
+                state.insert(n, 1);
+                let ns = succs(n);
+                stack.push((n, ns, 0));
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -1,0 +1,21 @@
+(24, 24, "(([a]c(d(e(f(g(h(i(j(k(l")
+(0, 0, "")
+(40, 1601)
+(0, 0, "")
+(3, 9, "ghijdefbc")
+(6, 15, "defbcaghijde")
+(7, 19, "ghijdefbcagh")
+(8, 20, "aghijdefbcag")
+(15, 39, "ghijdefbcagh")
+(16, 40, "aghijdefbcag")
+(30, 75, "defbcaghijde")
+(31, 79, "ghijdefbcagh")
+(32, 80, "aghijdefbcag")
+(100, 250, "aghijdefbcag")
+(101, 252, "bcaghijdefbc")
+(200, 500, "aghijdefbcag")
+301
+aghijdefbcaghijdefbc
+[2 5 9 11 14]
+bcaghijdefbc
+bcaghijdefbczz

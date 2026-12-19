@@ -60,7 +60,7 @@ fn run_fixtures() {
             (&["--release"], &[]),
             (&["--debug"], &[("MIMIC_THREADS", "8"), ("MIMIC_PAR_GRAIN", "1")]),
             // (and every map the GPU can do on the GPU, where there is one)
-            (&["--release"], &[("MIMIC_THREADS", "1"), ("MIMIC_GPU", "1")]),
+            (&["--release"], &[("MIMIC_THREADS", "1"), ("MIMIC_GPU", "always")]),
             (&["--debug", "--no-net"], &[]),
         ];
         for (k, (profile, env)) in runs.into_iter().enumerate() {
@@ -87,10 +87,41 @@ fn fail_fixtures() {
         let src = std::fs::read_to_string(&f).unwrap();
         let first = src.lines().next().unwrap();
         if let Some(w) = first.strip_prefix("// expect-panic: ") {
-            let out = mimic().arg("run").arg(&f).output().unwrap();
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if out.status.success() || !stderr.contains(w) {
-                failures.push(format!("{}: expected a panic containing {w:?}, got status {:?}\n{stderr}", f.display(), out.status.code()));
+            // as built, and on 8 threads with one element per chunk: a stop
+            // in a parallel pass names what one core meets first
+            // (with a time limit: a stop waiting for chunks that will never
+            // finish hangs, it does not fail)
+            for (k, env) in [&[][..], &[("MIMIC_THREADS", "8"), ("MIMIC_PAR_GRAIN", "1")][..]].into_iter().enumerate() {
+                let errf = std::env::temp_dir().join(format!("mimic-golden-panic-{}-{k}-{}", std::process::id(), f.file_stem().unwrap().to_string_lossy()));
+                let mut child = mimic()
+                    .arg("run")
+                    .arg(&f)
+                    .envs(env.iter().copied())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::fs::File::create(&errf).unwrap())
+                    .spawn()
+                    .unwrap();
+                let start = std::time::Instant::now();
+                let status = loop {
+                    if let Some(s) = child.try_wait().unwrap() {
+                        break Some(s);
+                    }
+                    if start.elapsed() > std::time::Duration::from_secs(120) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                };
+                let stderr = std::fs::read_to_string(&errf).unwrap_or_default();
+                let _ = std::fs::remove_file(&errf);
+                match status {
+                    None => failures.push(format!("{} {env:?}: still running after 120 s (a stop that hangs)\n{stderr}", f.display())),
+                    Some(s) if s.success() || !stderr.contains(w) => {
+                        failures.push(format!("{} {env:?}: expected a panic containing {w:?}, got status {:?}\n{stderr}", f.display(), s.code()))
+                    }
+                    _ => {}
+                }
             }
             continue;
         }
@@ -371,7 +402,7 @@ fn manual() {
     let (ok, text, _) = man(&["E0303"]);
     assert!(ok && text.contains("unresolved-name"), "{text}");
     let (ok, text, _) = man(&["4"]);
-    assert!(ok && text.starts_with("No loops"), "chapter 4: {text}");
+    assert!(ok && text.starts_with("Loops and loop words"), "chapter 4: {text}");
     let (ok, text, _) = man(&["json"]);
     assert!(ok && text.contains("json::decode"), "the module, not the chapter: {text}");
     let (ok, text, _) = man(&["coming-from-python"]);
@@ -422,6 +453,81 @@ fn deep_recursion_on_a_big_stack() {
     let exe = v["artifacts"][0]["path"].as_str().unwrap().to_string();
     let run = Command::new(&exe).arg("1000000").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&run.stdout), "1000000 [7]\n", "{}", String::from_utf8_lossy(&run.stderr));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Output printed before a C call that replaces the process (`execl`) is
+/// written first: buffered when not to a terminal, it was lost (reported by
+/// a user)
+#[cfg(unix)]
+#[test]
+fn output_flushed_before_exec() {
+    let dir = std::env::temp_dir().join(format!("mimic-exec-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("ex.mim");
+    std::fs::write(&f, "module main\n\nextern \"C\" {\n    fn execl(path: cstr, arg0: cstr, ...) -> i32\n}\n\npub fn main() {\n    print(\"before exec\")\n    let r = unsafe { c::execl(\"/bin/echo\", \"echo\", \"from echo\", 0) }\n    print(r)\n}\n").unwrap();
+    let out = mimic().args(["build", "--release", "--emit-json"]).arg(&f).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+    let exe = v["artifacts"][0]["path"].as_str().unwrap().to_string();
+    let run = Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "before exec\nfrom echo\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `mimic check --copies` gives the same answer with the build cached: its
+/// notes come from compiling, and a reused build said "none left"
+/// (reported by a user)
+#[test]
+fn copies_report_does_not_depend_on_the_cache() {
+    // (field_take's `both` keeps one copy on purpose: bwt's `double`, which
+    // kept one, is now inlined into its loop and copies nothing)
+    // (a copy of its own: field_take_copies_nothing checks the same file,
+    // and the two would share its cached build)
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("mimic-copies-cache-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("copies_cache.mim");
+    std::fs::copy(root.join("tests/fixtures/run/field_take.mim"), &f).unwrap();
+    let count = || {
+        let out = mimic().args(["check", "--copies", "--emit-json"]).arg(&f).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        v["count"].as_u64().unwrap()
+    };
+    let (first, second) = (count(), count());
+    assert!(first >= 1, "field_take keeps one copy to report");
+    assert_eq!(first, second, "the second run (the build cached) reported differently");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `term::poll_key(ms)`: a key when one is there, None when none comes in
+/// time, so a real-time program reads keys without stopping (reported by a
+/// user's game); read here from a pipe
+#[cfg(unix)]
+#[test]
+fn poll_key_waits_at_most_its_time() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("mimic-pollkey-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("pollkey.mim");
+    std::fs::write(&f, "module main\n\npub fn main() {\n    print(term::poll_key(100))\n    print(term::read_key())\n    print(term::poll_key(0))\n}\n").unwrap();
+    let out = mimic().args(["build", "--release", "--emit-json"]).arg(&f).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let exe = v["artifacts"][0]["path"].as_str().unwrap().to_string();
+    // nothing typed: None after 100 ms (read_key, waiting next, writes it
+    // out first); then a key, then none left
+    use std::io::{BufRead, Read};
+    let mut child = Command::new(&exe).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    output.read_line(&mut first).unwrap();
+    assert_eq!(first, "None\n");
+    input.write_all(b"k").unwrap();
+    drop(input);
+    let mut rest = String::new();
+    output.read_to_string(&mut rest).unwrap();
+    child.wait().unwrap();
+    assert_eq!(rest, "Some(\"k\")\nNone\n");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -844,13 +950,14 @@ fn where_code_runs() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("w.mim");
-    std::fs::write(&f, "module main\n\nfn fib(n: i64) -> i64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\n\nfn square(x: i64) -> i64 { x * x }\n\nfn shout(x: i64) -> i64 {\n    print(x)\n    x\n}\n\nfn load(path: str) -> Result[str, str] { fs::read(path) }\n\nfn main() {\n    let xs = ⍳ 1000\n    print(xs × 2 ▷ +/)\n    print(xs ¨ square ▷ +/)\n    print([1 2] ¨ (n => upper(\"x{n}\")))\n    print([1 2] ¨ shout)\n    let text = load(\"w.mim\")\n    print(fib(20))\n    print(text)\n}\n").unwrap();
+    std::fs::write(&f, "module main\n\nfn fib(n: i64) -> i64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\n\nfn square(x: i64) -> i64 { x * x }\n\nfn shout(x: i64) -> i64 {\n    print(x)\n    x\n}\n\nfn load(path: str) -> Result[str, str] { fs::read(path) }\n\nfn main() {\n    let xs = ⍳ 1000\n    print(xs × 2 ▷ +/)\n    print(xs ¨ square ▷ +/)\n    print([1 2] ¨ (n => upper(\"x{fib(n)}\")))\n    print(xs ¨ (n => \"v{n}\") ▷ len)\n    print([1 2] ¨ shout)\n    let text = load(\"w.mim\")\n    print(fib(20))\n    print(text)\n}\n").unwrap();
     let out = mimic().args(["why", "--in"]).arg(&f).arg("--json").output().unwrap();
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
     let has = |func: &str, kind: &str, code: &str| v.as_array().unwrap().iter().any(|d| d["function"] == func && d["kind"] == kind && d["code"].as_str().unwrap().contains(code));
     assert!(has("fib", "parallel", "fib(n - 1)"), "fork-join: {v}");
     assert!(has("main", "fused", "xs ¨ square") && has("main", "simd", "square"), "fused, with SIMD across elements: {v}");
     assert!(has("main", "parallel", "upper"), "¨ on all cores: {v}");
+    assert!(has("main", "fused", "(n => \"v{n}\")"), "text from numbers by a light function: one fused loop: {v}");
     assert!(has("main", "ordered", "shout"), "¨ with printing stays in order: {v}");
     assert!(has("main", "task", "load("), "an implicit task: {v}");
     assert!(has("main", "fused", "xs × 2"), "fused: {v}");
@@ -859,6 +966,31 @@ fn where_code_runs() {
     let out = mimic().args(["why", "main", "--in"]).arg(&f).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("∥ parallel") && text.contains("→ ordered") && text.contains("would run on all cores"), "{text}");
+    // why a map stays off the GPU, not only which go there (reported by a
+    // user; GPU kernels are made on macOS)
+    if cfg!(target_os = "macos") {
+        let g = dir.join("g.mim");
+        std::fs::write(&g, "module main\n\nfn main() {\n    let n = parse_int(\"100000\") else { 0 }\n    let w: [f32] = ⍳ n ¨ (i => i × 0.5)\n    let a = ⍳ n ¨ (i => i × 0.25)\n    let c: [f32] = w ¨ (x => x × x)\n    print(+/ a + +/ c)\n}\n").unwrap();
+        let out = mimic().args(["why", "--json", "--in"]).arg(&g).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let has = |kind: &str, code: &str, why: &str| v.as_array().unwrap().iter().any(|d| d["kind"] == kind && d["code"].as_str().unwrap().contains(code) && d["why"].as_str().unwrap().contains(why));
+        assert!(has("cpu", "i × 0.25", "computes in f64"), "the reason a map stays on the CPU: {v}");
+        assert!(has("gpu", "x × x", "GPU"), "an f32 map goes to the GPU: {v}");
+    }
+    // a matrix product, of record fields too: how it runs ("nothing to
+    // decide" before, reported by a user)
+    let m = dir.join("m.mim");
+    std::fs::write(&m, "module main\n\ntype L = { w: [f64], b: [f64] }\n\nfn forward(l: L, x) {\n    l.w ⊠ x\n}\n\nfn main() {\n    let l = L { w: ⍳ 4 ¨ (i => 1.0 * i) ⥊ [2 2], b: [0.0 0.0] }\n    print(forward(l, ⍳ 4 ¨ (i => 2.0 * i) ⥊ [2 2]))\n}\n").unwrap();
+    let out = mimic().args(["why", "forward", "--in"]).arg(&m).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("l.w ⊠ x") && text.contains("matrix product") && text.contains("BLAS"), "{text}");
+    // where code falls back to dynamic types, with the reason
+    let d = dir.join("d.mim");
+    std::fs::write(&d, "module main\n\nfn main() {\n    let seen = []\n    let mixed = [1 \"two\" 3]\n    print(\"{≢ seen} {≢ mixed}\")\n}\n").unwrap();
+    let out = mimic().args(["why", "--json", "--in"]).arg(&d).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let dynamic = |code: &str, why: &str| v.as_array().unwrap().iter().any(|x| x["kind"] == "dynamic" && x["code"].as_str().unwrap().contains(code) && x["why"].as_str().unwrap().contains(why));
+    assert!(dynamic("let seen = []", "⍬[i64]") && dynamic("let mixed", "different kinds"), "{v}");
     // every run fixture's decisions are explained
     let mut failed = Vec::new();
     for fx in fixtures("run") {
@@ -961,6 +1093,24 @@ fn contracts() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["signature"], "fn isqrt(n: i64) -> i64\n    requires n >= 0\n    ensures result * result <= n and (result + 1) * (result + 1) > n");
     assert!(mimic().args(["fmt", "--check"]).arg(&f).status().unwrap().success(), "contract lines stay indented");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A program's arguments arrive as they were given: spaces, quotes,
+/// backslashes (on Windows the runtime splits the command line itself, by
+/// the system's rules), letters past ASCII and an empty one.
+#[test]
+fn program_arguments() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-args-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("a.mim");
+    std::fs::write(&f, "module main\n\nfn main() {\n    os::args() ¨ (a => print(\"[{a}]\"))\n}\n").unwrap();
+    let given = ["plain", "two words", "say \"hi\"", "back\\slash", "end\\", "tab\there", "", "héllo 日本", "a\\\"b", "\"\""];
+    let out = mimic().arg("run").arg(&f).arg("--").args(given).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want: String = given.iter().map(|a| format!("[{a}]\n")).collect();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1186,9 +1336,21 @@ fn wasi_fixtures() {
          process.exitCode = wasi.start(await WebAssembly.instantiate(m, wasi.getImportObject()));\n",
     )
     .unwrap();
+    // programs that recurse deeper than a WebAssembly engine's call stack
+    // allows (Node's is far smaller than a native thread's), one name a line
+    let skip: Vec<String> = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run/not-yet-wasi.txt"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect();
     let mut failures = Vec::new();
     for f in fixtures("run") {
         let stem = f.file_stem().unwrap().to_string_lossy().to_string();
+        if skip.contains(&stem) {
+            continue;
+        }
         let out = mimic().arg("build").arg(&f).args(["--target", "wasm32-wasi", "--emit-json"]).output().unwrap();
         let v: serde_json::Value = match serde_json::from_slice(&out.stdout) {
             Ok(v) => v,
@@ -2155,8 +2317,21 @@ fn test_command() {
     }
     let only = mimic().current_dir(&proj).args(["test", "square"]).output().unwrap();
     assert!(only.status.success() && String::from_utf8_lossy(&only.stdout).contains("1 passed, 0 failed"), "{}", String::from_utf8_lossy(&only.stdout));
+    // one file of the project: its tests only (it was refused, E0903), from
+    // anywhere
+    let one = mimic().arg("test").arg(proj.join("src/test.mim")).output().unwrap();
+    let t = String::from_utf8_lossy(&one.stdout);
+    assert!(one.status.success() && t.contains("✓ test › from test.mim") && t.contains("1 passed, 0 failed") && !t.contains("square"), "{t}{}", String::from_utf8_lossy(&one.stderr));
     let run = mimic().current_dir(&proj).arg("run").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&run.stdout), "9\n");
+    // a module of the project with its own `fn main`, run by itself from
+    // anywhere (E0903 before): it reaches the project's other modules
+    std::fs::write(proj.join("src/util.mim"), "module util\n\npub fn inc(x: i64) -> i64 { x + 1 }\n").unwrap();
+    std::fs::write(proj.join("src/probe.mim"), "module probe\n\nfn main() { print(util::inc(49)) }\n").unwrap();
+    let probe = mimic().arg("run").arg(proj.join("src/probe.mim")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&probe.stdout), "50\n", "{}", String::from_utf8_lossy(&probe.stderr));
+    let again = mimic().current_dir(&proj).arg("run").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&again.stdout), "9\n", "the project's own main is unchanged");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2413,6 +2588,77 @@ fn test_coverage() {
     assert_eq!(v["files"][0]["lines"], serde_json::json!([[4, 2], [5, 0], [7, 1], [9, 1], [14, 0], [15, 0], [18, 0]]), "{v}");
     let lcov = std::fs::read_to_string(std::path::Path::new(json).with_file_name("lcov.info")).unwrap();
     assert!(lcov.contains("DA:4,2") && lcov.contains("LF:7"), "{lcov}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `mimic check --copies`: a record's list read through a `let` and an
+/// `if` on its way back into the record is taken out of it, not copied;
+/// the one copy left is `both`'s, which reads the field again after
+/// changing the record (line 21, on purpose)
+#[test]
+fn field_take_copies_nothing() {
+    let f = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run/field_take.mim");
+    let out = mimic().args(["check", "--copies", "--emit-json"]).arg(&f).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("{e}: {text}"));
+    assert_eq!(v["count"], 1, "{v}");
+    assert_eq!(v["copies"][0]["line"], 21, "{v}");
+}
+
+/// `let out = if c { concat(s.out, xs) } else { s.out }` in a loop's step:
+/// the list taken out of the record, the concat in place. Copied each
+/// step, 20,000 steps allocated 3.1 GB; in place, well under a megabyte.
+#[test]
+fn concat_taken_field_in_place() {
+    let f = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run/concat_taken_field.mim");
+    let out = mimic().args(["profile", "--json"]).arg(&f).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    let j = &text[text.find('{').unwrap_or_else(|| panic!("no report: {text}"))..];
+    let v: serde_json::Value = serde_json::from_str(j.trim()).unwrap_or_else(|e| panic!("{e}: {j}"));
+    let bytes = v["memory"]["allocated_bytes"].as_f64().unwrap();
+    assert!(bytes < 64e6, "allocated {bytes} bytes: {v}");
+}
+
+/// A loop's state a tuple holding a list, `let (i, out) = s` then a push:
+/// the tuple is taken over and the list grows in place. Copied each step,
+/// 20,000 steps allocated 1.6 GB; in place, well under a megabyte.
+#[test]
+fn tuple_state_push_in_place() {
+    let f = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run/tuple_state_push.mim");
+    let out = mimic().args(["profile", "--json"]).arg(&f).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    let j = &text[text.find('{').unwrap_or_else(|| panic!("no report: {text}"))..];
+    let v: serde_json::Value = serde_json::from_str(j.trim()).unwrap_or_else(|e| panic!("{e}: {j}"));
+    let bytes = v["memory"]["allocated_bytes"].as_f64().unwrap();
+    assert!(bytes < 64e6, "allocated {bytes} bytes: {v}");
+}
+
+/// `mimic check --copies`: an argument copied because the callee builds its
+/// result from it says so, with the line that reuses it (two calls deep),
+/// not that the callee "changes" it (values never change; reported by a
+/// user whose pure function was blamed)
+#[test]
+fn copies_names_where_the_callee_reuses_its_argument() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-copies-reuse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("reuse.mim");
+    std::fs::write(
+        &f,
+        "module main\n\nfn add(xs: [i64], n: i64) -> [i64] {\n    if n == 0 { xs } else { add(push(xs, n), n - 1) }\n}\n\nfn pilot(xs: [i64]) -> [i64] {\n    add(xs, 3)\n}\n\n\
+         fn twice(k: i64) -> i64 {\n    let xs = ⍳ 1000 ¨ (i => i * k)\n    let ys = pilot(xs)\n    ≢ ys + xs[0]\n}\n\nfn main() {\n    print(twice(2) + twice(3))\n}\n",
+    )
+    .unwrap();
+    let out = mimic().args(["check", "--copies", "--emit-json"]).arg(&f).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("{e}: {text}"));
+    let c = v["copies"].as_array().unwrap().iter().find(|c| c["line"] == 13).unwrap_or_else(|| panic!("{v}"));
+    let m = c["message"].as_str().unwrap();
+    assert!(m.contains("`pilot` builds its result from argument 1 (`push(xs, n)` in `add`, line 4)") && m.contains("used again after this (line 14)"), "{m}");
+    assert!(!m.contains("changes"), "{m}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

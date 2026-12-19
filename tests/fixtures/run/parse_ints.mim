@@ -1,0 +1,23 @@
+module main
+
+// parse_int, is_int and to_int on text: plain decimals and everything at
+// their edges give what they always gave
+
+fn show(s: str) -> str {
+    match parse_int(s) {
+        Some(v) => "{v}",
+        None => "none",
+    }
+}
+
+fn main() {
+    let cases = ["0" "7" "-7" "007" "-0" "" "-" "+5" " 5" "5 " "12a" "1.5" "--3" "-+3" "١٢"
+        "123456789012345678" "-123456789012345678" "1234567890123456789" "9223372036854775807"
+        "-9223372036854775808" "9223372036854775808" "-9223372036854775809" "00000000000000000001"]
+    print(cases ¨ show)
+    print(cases ¨ (s => is_int(s)))
+    print(["1" "22" "-333"] ¨ (s => to_int(s)) ▷ +/)
+    let row = "284,37877,999979,33"
+    print(split(row, ",") ¨ (f => match parse_int(f) { Some(v) => v, None => 0 }))
+    print(parse_int("ff", 16))
+}

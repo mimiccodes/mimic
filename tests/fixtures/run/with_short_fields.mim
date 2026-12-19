@@ -1,0 +1,36 @@
+module main
+
+// a record's list field whose length is known (a 12-cell stack) changed in
+// place by put and push in a `with`; a field set to a sorted copy of another
+// and to an empty list
+
+type Walk = { k: i64, made: i64, stack: [i64], depth: i64, steps: [i64] }
+
+fn walk(w: Walk) -> Walk {
+    if w.k % 3 != 0 and w.depth < 11 or w.depth == 0 {
+        let tag = w.k % 5
+        { w with k: w.k + 1, made: w.made + 1, stack: put(w.stack, w.depth, tag), depth: w.depth + 1, steps: push(w.steps, w.k * 16 + tag) }
+    } else {
+        let tag = w.stack[w.depth - 1]
+        { w with k: w.k + 1, depth: w.depth - 1, steps: push(w.steps, 8 + tag) }
+    }
+}
+
+type K = { i: i64, level: [i64], next: [i64], levels: i64 }
+
+fn step(k: K) -> K {
+    if k.i == ≢ k.level {
+        { k with i: 0, level: sort(k.next), next: [], levels: k.levels + 1 }
+    } else {
+        let v = k.level[k.i]
+        { k with i: k.i + 1, next: push(k.next, (v * 7 + 3) % 10) }
+    }
+}
+
+fn main() {
+    let w0 = Walk { k: 0, made: 0, stack: ⍳ 12 ¨ (_ => 0), depth: 0, steps: ⍳ 0 }
+    let w = w0 ▷ settle(walk, w => w.made == 40)
+    print((w.k, w.depth, w.stack, +/ w.steps))
+    let k = K { i: 0, level: [5 1 4], next: ⍳ 0, levels: 0 } ▷ evolve(11, step)
+    print((k.i, k.level, k.next, k.levels))
+}

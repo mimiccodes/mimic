@@ -1,0 +1,46 @@
+module main
+
+// a function calling itself last, its record (in any position) kept in
+// registers as a loop: numbers carried, lists handed on as they are, a
+// record holding a list changed in place, several ways out
+
+type Count = { i: i64, bins: [i64] }
+
+fn tally(img: [u8], end: i64, c: Count) -> Count {
+    if c.i == end { c } else {
+        let v = img[c.i]
+        let k = c.bins[v % 8]
+        tally(img, end, { c with i: c.i + 1, bins: put(c.bins, v % 8, k + 1) })
+    }
+}
+
+type Walk = { at: i64, seen: [i64], sum: i64 }
+
+// the record first, a number that changes each call, a list handed on
+fn walk(w: Walk, step: i64, xs: [i64]) -> Walk {
+    if w.sum > 500 { { w with seen: push(w.seen, ¯1) } }
+    else if w.at >= ≢ xs { w }
+    else {
+        let x = xs[w.at]
+        walk({ w with at: w.at + step, seen: push(w.seen, x), sum: w.sum + x }, step + 1, xs)
+    }
+}
+
+// the record in the middle, nothing carried but the list
+fn grow(xs: [i64], s: Count, limit: i64) -> Count {
+    if ≢ s.bins >= limit { s } else { grow(xs, { s with bins: push(s.bins, xs[s.i % ≢ xs] * s.i), i: s.i + 1 }, limit) }
+}
+
+fn main() {
+    let img = bytes::from(⍳ 1000 ¨ (i => (i * 37 + 11) % 256))
+    let c = tally(img, 1000, Count { i: 0, bins: ⍳ 8 ¨ (_ => 0) })
+    print((c.i, c.bins, c.bins ▷ +/))
+    let rows = ⍳ 4 ¨ (y => tally(img, (y + 1) * 250, Count { i: y * 250, bins: ⍳ 8 ¨ (_ => 0) }))
+    print(rows ¨ (r => r.bins[3]))
+    let w = walk(Walk { at: 0, seen: ⍳ 0, sum: 0 }, 1, ⍳ 60 ¨ (k => k * 3 % 17))
+    print((w.at, w.seen, w.sum))
+    let w2 = walk(Walk { at: 0, seen: ⍳ 0, sum: 0 }, 2, [5 4 3])
+    print((w2.at, w2.seen, w2.sum))
+    let g = grow([3 1 4 1 5], Count { i: 0, bins: [] }, 9)
+    print((g.i, g.bins))
+}

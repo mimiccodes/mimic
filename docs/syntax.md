@@ -74,7 +74,15 @@ fn isqrt(n: i64) -> i64
 | `let mut x = e` | `mut x ← e` | mutable binding |
 | `x = e` | `x ↩ e` | reassign (`mut` only) |
 | `xs[i] = v` | `xs[i] ↩ v` | copy-on-write element store |
+| `g[r][c] = v`, `s.pos.x = v` | `g[r][c] ↩ v` | a place inside a `mut` variable's lists and records (`s.items[i].done = true`); each level written in place unless shared |
+| `x += e` | `x +↩ e` | `x = x + e`; also `-=` `×=` `÷=` (`-↩` `×↩` `÷↩`, ASCII `*=` `/=`), on any place an `=` can assign (an index computed once) |
 | `return e` | | early return |
+| `for x in a ‥ b { … }`, `for x in xs { … }` | `∀ x in … { … }` | a loop over a range (`b` left out) or a list's elements |
+| `while cond { … }` | `⟳ cond { … }` | a loop while `cond` holds |
+| `break` | `↯` | leaves the innermost loop (E0216 outside one, or inside a lambda) |
+| `const name: T = e` | `≝ name: T = e` | a module-level constant (`pub` too): one value, worked out once, its name usable wherever an expression is; its value must have no effects (E0606) |
+
+A loop's body may reassign only its function's `let mut` variables; loops are sequential (parallel work is `¨` and the array primitives). `for` is a `while` over a hidden counter: the range's bounds, or the list and its length, are taken once, before the loop. Each bound is a whole expression: `for j in 1 ‥ n + 1` counts up to `n + 1` (as an expression, `1 ‥ n + 1` is `(1 ‥ n) + 1`, the range binding tighter; in a `for`, parentheses keep that meaning).
 
 Statements end at a newline or `;`. A block's last expression is its value. A pipeline may continue on the next line if that line starts with `▷`/`|>`.
 
@@ -99,14 +107,14 @@ Statements end at a newline or `;`. A block's last expression is its value. A pi
 
 **Trains read left to right.** `⍳ 10 ⌽ ↑ 3 +/` means "iota 10, reversed, take 3, sum", which is 24. A prefix primitive binds to the next operand only, so `⍳ 5 + 1` is `(⍳ 5) + 1`. After a pipeline stage, reading continues left to right: `xs ▷ +/ ÷ 2` is `(sum xs) ÷ 2`.
 
-**Literals.** `⍬` (digraph `\z`) is an empty list of `i64`, and `⍬[f64]`, `⍬[str]`, `⍬[Point]` an empty list of that element type. A bare `[]` has no element type of its own and takes one from where it is used; where nothing gives it one (a loop's first state, a list grown from it), it is a list of unknown type, read the slow, generic way, so write `⍬` or `⍬[T]` there. `` `a` `` is a character's code, a number (97), as `char_code("a")` gives, with the escapes `` `\n` ``, `` `\t` ``, `` `\`` ``, `` `\x1b` `` and `` `\u{e9}` ``. Work on bytes compares and computes with it, `` c >= `a` and c <= `z` ``, with no one-letter string made. Inside `[ ]`, elements are separated by spaces or commas. A `-` with a space before it and a digit right after starts a negative element, so `[256 -1 255]` is three numbers; `[a - 1]` and `[a-1]` subtract, as does `xs[n -1]` (an index, not a list) and anything in parentheses inside the list. `¯3` is a negative number everywhere.
+**Literals.** `⍬` (digraph `\z`) is an empty list of `i64`, and `⍬[f64]`, `⍬[str]`, `⍬[Point]` an empty list of that element type. A bare `[]` has no element type of its own and takes one from where it is used; where nothing gives it one (a loop's first state, a list grown from it), it is a list of unknown type, read the slow, generic way, so write `⍬` or `⍬[T]` there. `` `a` `` is a character's code, a number (97), as `char_code("a")` gives, with the escapes `` `\n` ``, `` `\t` ``, `` `\`` ``, `` `\x1b` `` and `` `\u{e9}` ``. Work on bytes compares and computes with it, `` c >= `a` and c <= `z` ``, with no one-letter string made. Indexing a text, `w[i]`, gives its byte `i` (a `char`); compared with a text literal of one ASCII character, `w[i] == "("`, it is a byte test giving one truth value, and with an empty, longer or multi-byte literal (`"é"`) an error when checking (E0412). Inside `[ ]`, elements are separated by spaces or commas. A `-` with a space before it and a digit right after starts a negative element, so `[256 -1 255]` is three numbers; `[a - 1]` and `[a-1]` subtract, as does `xs[n -1]` (an index, not a list) and anything in parentheses inside the list. `¯3` is a negative number everywhere.
 
 **Integer literals** can be written in hexadecimal `0xFF`, binary `0b1010` or octal `0o17`, with `_` separators anywhere: `1_000_000`, `0xFFFF_0000`. A hex/binary/octal literal may use all 64 bits, so `0xFFFF_FFFF_FFFF_FFFF` is `-1`.
 
 **Bitwise operators** work on integers, elementwise on arrays, and in fused kernels, nets and `¨` like every other operator:
 * **Where they bind.** They bind tighter than comparisons, unlike C, so `x & mask == 0` means `(x & mask) == 0`. They bind looser than `+` and `*`, so `1 + 2 << 3` is `24`.
 * **Shifts.** `>>` is arithmetic and keeps the sign: `¯16 >> 2` is `-4`. `>>>` is logical and fills with zeros. A shift amount uses its low 6 bits, exactly as the hardware does, so every shift is a single instruction and `x << 64` is `x`.
-* **Bools.** `& | ^ ~` also work on bools, without short-circuiting, which is handy for masks: `(xs > 2) & (xs < 6)`. `and` and `or` short-circuit on single truth values (the right side runs only when it decides) and work element by element on lists.
+* **Bools.** `& | ^ ~` also work on bools, without short-circuiting, which is handy for masks: `(xs > 2) & (xs < 6)`. `and` and `or` short-circuit on single truth values (the right side runs only when it decides) and work element by element on lists. A pure `let` (no effects) read once, on the right of an `and` / `or` (through operators, calls and indexing), is computed there, only when that side runs.
 * **Floats and text** are a compile error (E0407).
 
 **Loops are words.** Mimic has no loop statements. These words, and recursion, replace them:
@@ -244,7 +252,9 @@ Every keyword has a glyph, and every glyph a digraph (`\U` types `⇑`). Words a
 | `⋄` | `else` | `\:` | `✓` | `trusted` | `\V` |
 | `⏎` | `return` | `\L` | `⎘` | `include` | `\C` |
 | `●` | `true` | `\1` | `⊢` | `test` | `\H` |
-| `○` | `false` | `\0` | `∀` | `for` (property tests) | `\F` |
+| `○` | `false` | `\0` | `∀` | `for` (loops, property tests) | `\F` |
+| `⟳` | `while` | `\O` | `↯` | `break` | `\B` |
+| `≝` | `const` | `\c` | | | |
 | `▷` | `\|>` | `\>` | `→` | `->` | |
 | `⇒` | `=>` | | `⍝` | `//` comment | |
 
@@ -450,9 +460,10 @@ The annotation types are:
 * numbers: `i64`, `f64`, `i32`, `f32`, `bool` (and C's `i8`, `i16`, `u8 … u64`, `isize`, `usize`, which are `i64` in Mimic code);
 * `str`;
 * arrays: `[i64]`, `[f64]`, `[bool]`, `[str]`, `[Point]`, and the compact `[f32]`, `[i32]`, `[u8]`;
+* sized lists: `[f64 × 3]`, `[i64 × 9]` (also `[i64 * 9]`): a list with its length in its type. A list of up to 16 numbers lives in registers; a longer one made with its length written out (`⍳ 81 ¨ f`) and kept in the function that makes it lives on that function's stack (up to 64 KB); its length is carried in its type at any size, so a list of another known length bound to one, passed for one or returned as one is refused when checking (E0401; written out, E0217), and so is a constant index outside it, on a name declared sized or bound to a call of a function declared to return one (E0217); a list of unknown length is checked where it is bound, and integers become floats in `[f64 × n]` of up to 16 (a longer one keeps integers given to it as they are: gaps row on sized lists);
 * records and unions by name, and generic ones with type arguments: `Option[i64]`, `Pair[str, f64]`, `[Tree[str]]`;
 * tuples: `(i64, str)`;
-* maps: `[str: i64]`;
+* maps: `[str: i64]`, a map's key and value types, also worked out from a literal (`["ada": 1815]` is `[str: i64]`). A lookup has the value's type, `keys`/`values` give typed lists, and a key or value of another type is refused when checking (E0401); an integer value next to floats is promoted, as in a list;
 * types from other modules by path: `http::Response`, `time::DateTime`;
 * function types: `fn(i64) -> i64`.
 

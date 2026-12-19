@@ -159,8 +159,11 @@ static int64_t floordiv(int64_t x, int64_t y) {
 enum { TY_INT = 1, TY_FLOAT, TY_BOOL, TY_CHAR, TY_STR, TY_INTVEC, TY_FLOATVEC, TY_BOOLVEC, TY_FN, TY_BYTES, TY_F32, TY_I32, TY_F32VEC, TY_I32VEC };
 
 static void park_forever(void);
+static void stop_in_order(void);
 
 void mim_panic(const char *msg) {
+    /* in a parallel pass: the stop of the lowest chunk is the one reported */
+    stop_in_order();
     /* Several worker threads may panic at once: only the first reports and
      * exits (exit() is not safe to call concurrently); the rest park. */
     static int panicking = 0;
@@ -266,6 +269,7 @@ static void prof_unregister(void);
 static void prof_start(const char *path);
 static void prof_dump(void);
 void mim_rt_init(int32_t argc, char **argv);
+void mim_big_pages(void *p, size_t n); /* (below: 2 MB pages for big blocks) */
 
 /* ==== thread pool ======================================================== */
 
@@ -314,18 +318,28 @@ typedef struct {
     int64_t active;    /* workers attached (guarded by g_mu) */
 } mim_job;
 
+/* The job and chunk this thread is running (job NULL outside a parallel
+ * pass): plain stores, read only by a stop on this thread (stop_in_order) */
+typedef struct {
+    mim_job *job;
+    int64_t chunk;
+} run_slot;
+static _Thread_local run_slot t_run;
+
 static mim_mutex g_mu;
 static mim_cond g_work, g_done;
 static mim_job *g_job = NULL;
 static uint64_t g_gen = 0;
 static int g_started = 0;
 
-static void run_chunks(mim_job *j) {
+static void run_chunks(mim_job *j, run_slot *slot) {
+    slot->job = j;
     for (;;) {
         int64_t c = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED);
-        if (c >= j->nchunks) return;
+        if (c >= j->nchunks) break;
         int64_t lo = c * j->grain, hi = lo + j->grain;
         if (hi > j->n) hi = j->n;
+        slot->chunk = c;
         j->fn(j->ctx, lo, hi);
         if (__atomic_sub_fetch(&j->remaining, 1, __ATOMIC_ACQ_REL) == 0) {
             mutex_lock(&g_mu);
@@ -333,6 +347,48 @@ static void run_chunks(mim_job *j) {
             mutex_unlock(&g_mu);
         }
     }
+    slot->job = NULL;
+}
+
+/* A stop (a panic) inside a chunk of a parallel pass names what the
+ * program met first in order, as on one core: an index out of bounds, a
+ * value not a byte. Chunks run their elements in order and are claimed in
+ * order, so the lowest chunk that stops has the first one, and every chunk
+ * before it has been claimed. The chunk records itself, takes the chunks
+ * nobody has claimed out of the pass (none of them starts), and waits for
+ * the chunks claimed before it to finish (or stop too); the lowest then
+ * reports, the others park. A pass that does not stop pays nothing for
+ * this beyond plain stores of its job and chunk: all the bookkeeping is
+ * here, and a stop always ends the program, so it is never reset. There
+ * is no time limit: a chunk before it that never finishes would keep one
+ * core from reaching the stop too, and the runtime holds no lock while it
+ * stops. (Fork-join's chunks are its workers, not elements in order: a
+ * stop there reports at once.) */
+static int64_t g_stop_chunk = INT64_MAX; /* atomic: the lowest chunk stopped */
+static int64_t g_stop_parked = 0;        /* atomic: chunks stopped, waiting here */
+static void fj_worker(void *ctx, int64_t lo, int64_t hi);
+
+static void stop_in_order(void) {
+    mim_job *j = t_run.job;
+    if (!j || j->fn == fj_worker) return;
+    t_run.job = NULL; /* a stop while stopping reports at once */
+    int64_t c = t_run.chunk;
+    int64_t s = __atomic_load_n(&g_stop_chunk, __ATOMIC_ACQUIRE);
+    while (c < s && !__atomic_compare_exchange_n(&g_stop_chunk, &s, c, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    }
+    __atomic_add_fetch(&g_stop_parked, 1, __ATOMIC_ACQ_REL);
+    /* the chunks nobody has claimed: never started, no longer waited for */
+    int64_t from = __atomic_exchange_n(&j->next, j->nchunks, __ATOMIC_ACQ_REL);
+    if (from < j->nchunks) __atomic_sub_fetch(&j->remaining, j->nchunks - from, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&j->remaining, __ATOMIC_ACQUIRE) > __atomic_load_n(&g_stop_parked, __ATOMIC_ACQUIRE)) {
+#ifdef _WIN32
+        Sleep(1);
+#else
+        struct timespec ms = {0, 1000000};
+        nanosleep(&ms, NULL);
+#endif
+    }
+    if (__atomic_load_n(&g_stop_chunk, __ATOMIC_ACQUIRE) != c) park_forever();
 }
 
 #ifdef _WIN32
@@ -344,6 +400,7 @@ static void *worker(void *arg)
     (void)arg;
     t_in_parallel = 1;
     prof_register("worker");
+    run_slot *slot = &t_run;
     uint64_t seen = 0;
     mutex_lock(&g_mu);
     for (;;) {
@@ -357,7 +414,7 @@ static void *worker(void *arg)
         mim_job *j = g_job;
         j->active++;
         mutex_unlock(&g_mu);
-        run_chunks(j);
+        run_chunks(j, slot);
         mutex_lock(&g_mu);
         if (--j->active == 0) cond_broadcast(&g_done);
     }
@@ -391,6 +448,7 @@ typedef int mim_mutex;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
 #define mutex_trylock(m) ((void)(m), 1)
+static void stop_in_order(void) {}
 #endif /* MIM_THREADS */
 
 /* Run fn over [0, n) in chunks of `grain`, in parallel when worthwhile.
@@ -411,7 +469,7 @@ static void parallel_for_grain(int64_t n, int64_t grain, mim_task fn, void *ctx)
         cond_broadcast(&g_work);
         mutex_unlock(&g_mu);
         t_in_parallel = 1;
-        run_chunks(&j);
+        run_chunks(&j, &t_run);
         t_in_parallel = 0;
         mutex_lock(&g_mu);
         PROF_IDLE(1);
@@ -780,7 +838,7 @@ int32_t mim_fj_enter(void) {
 void mim_fj_leave(void) {
 #if MIM_THREADS
     __atomic_store_n(&g_fj_done, 1, __ATOMIC_RELEASE);
-    run_chunks(&g_fj_job); /* workers that never came: their parts end at once */
+    run_chunks(&g_fj_job, &t_run); /* workers that never came: their parts end at once */
     mutex_lock(&g_mu);
     while (__atomic_load_n(&g_fj_job.remaining, __ATOMIC_ACQUIRE) > 0) cond_wait(&g_done, &g_mu);
     g_job = NULL;
@@ -818,8 +876,8 @@ static size_t elsize(int dt) {
     case MIM_I32: return 4;
     case MIM_BOXED:
     case MIM_OBJ:
-    case MIM_FN:
-    case MIM_MAP: return sizeof(void *);
+    case MIM_FN: return sizeof(void *);
+    case MIM_MAP: return sizeof(uint64_t); /* (a map's words: 8 bytes on every target, mimic_std.c) */
     default: return 1;
     }
 }
@@ -857,8 +915,9 @@ static padded_count *live_of(heap_state *h) {
 
 static padded_count *live_slot(void) { return live_of(&t_heap); }
 
-/* This thread's heap, for compiled code: a function fetches it once and
- * then allocates and frees short vectors inline (codegen: alloc_vec_fn and
+/* This thread's heap, for compiled code: a function fetches it where it
+ * allocates or frees (the compiler merges the fetches and lifts them out of
+ * loops), and then allocates and frees short vectors inline (codegen: alloc_vec_fn and
  * release_fn mirror alloc and dealloc below for that case). A coroutine
  * never moves between threads, so the pointer stays right for the whole
  * call. The layout is shared with the compiler: keep them in step. */
@@ -1271,6 +1330,11 @@ static inline size_t payload_bytes(int dtype, int64_t len) {
  * and an empty one takes a batch from there before it carves a new chunk.
  * (Threads never contend in malloc for small values.) */
 #define CHUNK_BYTES (256 * 1024)
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+#define HUGE_CHUNK ((size_t)2 << 20) /* (a 2 MB page; chunks of two) */
+#define HUGE_AFTER 4                 /* chunks of 256 KB first */
+static __thread int t_chunks[SIZE_CLASSES];
+#endif
 #define POOL_BATCH 4096
 typedef struct {
     int32_t lock;
@@ -1327,7 +1391,21 @@ static void refill(heap_state *h, int c) {
     }
     size_t block = sizeof(mim_val) + class_bytes[c];
     size_t nb = CHUNK_BYTES / block;
-    char *chunk = (char *)malloc(nb * block);
+    char *chunk = NULL;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    /* a thread past a megabyte of one size's blocks: chunks of 4 MB on 2 MB
+     * pages, as big blocks have (mim_big_pages). Each 4 KB of a chunk
+     * faulted on its first touch, the kernel zeroing it: brackets' 57 MB of
+     * texts and tuples, 8% of its time on Linux */
+    if (++t_chunks[c] > HUGE_AFTER) {
+        chunk = (char *)aligned_alloc(HUGE_CHUNK, HUGE_CHUNK * 2);
+        if (chunk) {
+            madvise(chunk, HUGE_CHUNK * 2, MADV_HUGEPAGE);
+            nb = HUGE_CHUNK * 2 / block;
+        }
+    }
+#endif
+    if (!chunk) chunk = (char *)malloc(nb * block);
     if (!chunk) mim_panic("out of memory");
     for (size_t i = nb; i-- > 0;) {
         mim_val *b = (mim_val *)(chunk + i * block);
@@ -1358,22 +1436,272 @@ void mim_step_exit(int32_t old) {
 }
 #endif
 
+/* Blocks of values past the pools: malloc's, except on Windows, where a
+ * block of a megabyte or more gets address space of its own, reserved four
+ * times over (64 MB at least) and committed as it is used. Growing it
+ * (push, concat onto it) then commits more pages in place: Windows' heap
+ * moved such a block at every doubling, copying it and touching fresh
+ * pages for it (a list of 10 million numbers built by push: twice its
+ * size in page faults, and its size again in copies). The blocks are
+ * listed, so that freeing or growing one can tell them from malloc's. */
+#ifdef _WIN32
+#include <malloc.h>
+#define VM_MIN ((size_t)1 << 20)
+#define VM_GRAIN ((size_t)64 << 10)
+typedef struct {
+    char *base;
+    size_t reserved, committed;
+} vm_block;
+static vm_block *g_vm;
+static int g_vm_n, g_vm_cap;
+static int32_t g_vm_lock;
+static void vm_lock(void) {
+    while (__atomic_exchange_n(&g_vm_lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&g_vm_lock, __ATOMIC_RELAXED)) YieldProcessor();
+}
+static void vm_unlock(void) { __atomic_store_n(&g_vm_lock, 0, __ATOMIC_RELEASE); }
+static size_t vm_round(size_t n) { return (n + VM_GRAIN - 1) & ~(VM_GRAIN - 1); }
+/* (under the lock) the index of p's block, or -1 */
+static int vm_find(const void *p) {
+    for (int i = 0; i < g_vm_n; i++)
+        if (g_vm[i].base == (const char *)p) return i;
+    return -1;
+}
+static void *vm_new(size_t n) {
+    size_t res = vm_round(n > (SIZE_MAX / 4) ? n : n * 4);
+    if (res < ((size_t)64 << 20)) res = (size_t)64 << 20;
+    char *base = (char *)VirtualAlloc(NULL, res, MEM_RESERVE, PAGE_READWRITE);
+    if (!base) return NULL;
+    size_t com = vm_round(n);
+    if (!VirtualAlloc(base, com, MEM_COMMIT, PAGE_READWRITE)) {
+        VirtualFree(base, 0, MEM_RELEASE);
+        return NULL;
+    }
+    vm_lock();
+    if (g_vm_n == g_vm_cap) {
+        int cap = g_vm_cap ? g_vm_cap * 2 : 64;
+        vm_block *nb = (vm_block *)realloc(g_vm, sizeof(vm_block) * (size_t)cap);
+        if (!nb) {
+            vm_unlock();
+            VirtualFree(base, 0, MEM_RELEASE);
+            return NULL;
+        }
+        g_vm = nb;
+        g_vm_cap = cap;
+    }
+    g_vm[g_vm_n++] = (vm_block){base, res, com};
+    vm_unlock();
+    return base;
+}
+/* A fresh block of a few megabytes comes from malloc: a list made at its
+ * full size and dropped again (a new grid each step) is served from the
+ * heap's freed pages, where a reservation of its own would fault every page
+ * anew each time. Past VM_FRESH the heap maps and unmaps the block itself
+ * anyway, so it gets a reservation, with room to grow in place. */
+#define VM_FRESH ((size_t)16 << 20)
+static void *big_malloc(size_t n) {
+    if (n >= VM_FRESH) {
+        void *p = vm_new(n);
+        if (p) return p;
+    }
+    return malloc(n);
+}
+static void big_free(void *p) {
+    if (!p) return;
+    vm_lock();
+    int i = vm_find(p);
+    if (i >= 0) {
+        g_vm[i] = g_vm[--g_vm_n];
+        vm_unlock();
+        VirtualFree(p, 0, MEM_RELEASE);
+        return;
+    }
+    vm_unlock();
+    free(p);
+}
+/* the bytes p may use without growing */
+static size_t big_usable(void *p) {
+    vm_lock();
+    int i = vm_find(p);
+    size_t n = i >= 0 ? g_vm[i].committed : 0;
+    vm_unlock();
+    return i >= 0 ? n : _msize(p);
+}
+static void *big_realloc(void *p, size_t n) {
+    if (!p) return big_malloc(n);
+    vm_lock();
+    int i = vm_find(p);
+    if (i >= 0) {
+        vm_block b = g_vm[i];
+        if (n <= b.committed) {
+            vm_unlock();
+            return p;
+        }
+        if (n <= b.reserved) {
+            size_t com = vm_round(n);
+            if (com > b.reserved) com = b.reserved;
+            if (VirtualAlloc(b.base + b.committed, com - b.committed, MEM_COMMIT, PAGE_READWRITE)) {
+                g_vm[i].committed = com;
+                vm_unlock();
+                return p;
+            }
+        }
+        vm_unlock();
+        /* past its reservation: a new block, the old one copied and freed */
+        void *q = vm_new(n);
+        if (!q) q = malloc(n);
+        if (!q) return NULL;
+        memcpy(q, p, b.committed < n ? b.committed : n);
+        big_free(p);
+        return q;
+    }
+    vm_unlock();
+    if (n >= VM_MIN) {
+        size_t old = _msize(p);
+        void *q = vm_new(n);
+        if (q) {
+            memcpy(q, p, old < n ? old : n);
+            free(p);
+            return q;
+        }
+    }
+    return realloc(p, n);
+}
+#else
+#define big_malloc malloc
+#define big_free free
+#define big_realloc realloc
+#endif
+
+/* A block of megabytes on Linux: backed by 2 MB pages where the system
+ * allows it (transparent huge pages, `madvise` mode): its first touch
+ * faults once per 2 MB instead of once per 4 KB, each fault zeroing a page
+ * (a program keeping lists of tens of megabytes spent as long in the
+ * kernel as in its own code). */
+void mim_big_pages(void *p, size_t n) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (n < ((size_t)4 << 20)) return;
+    uintptr_t lo = ((uintptr_t)p + ((2u << 20) - 1)) & ~(uintptr_t)((2u << 20) - 1);
+    uintptr_t hi = ((uintptr_t)p + n) & ~(uintptr_t)((2u << 20) - 1);
+    if (hi > lo) madvise((void *)lo, hi - lo, MADV_HUGEPAGE);
+#else
+    (void)p;
+    (void)n;
+#endif
+}
+
+/* Loops' spare lists: while a loop over a state holding lists runs on this
+ * thread (the compiled code opens and closes it), a list of numbers too big
+ * for the free lists, freed in it, is kept (two at most) for the next list
+ * of its kind and about its size made in the same loop: a step making its
+ * row from the last one (`evolve(n, s => { s with row: ⍳ (≢ s.row) ¨ … })`)
+ * writes into the row the step before let go, two rows in turn, as C keeps
+ * them; the loop's steady state makes nothing. */
+#define SPARES 2
+typedef struct {
+    mim_val *v;
+    size_t bytes;
+    int32_t depth;
+} spare_t;
+static __thread int32_t t_loop_depth;
+static __thread spare_t t_spare[SPARES];
+
+/* (opening and closing free nothing, so the compiled code around a loop
+ * stays `nofree` and its reads may still leave loops: spares left by a loop
+ * that ended are freed by the next big block made or freed outside loops) */
+void mim_loop_open(void) { t_loop_depth++; }
+
+void mim_loop_close(void) {
+    if (t_loop_depth > 0) t_loop_depth--;
+}
+
+/* the spares smaller than this freed */
+static void spares_drop_below(size_t bytes) {
+    for (int k = 0; k < SPARES; k++)
+        if (t_spare[k].v && t_spare[k].bytes < bytes) {
+            big_free(t_spare[k].v);
+            t_spare[k].v = NULL;
+        }
+}
+
+/* outside every loop: the spares left behind freed */
+static void spares_drop(void) {
+    for (int k = 0; k < SPARES; k++)
+        if (t_spare[k].v) {
+            big_free(t_spare[k].v);
+            t_spare[k].v = NULL;
+        }
+}
+
+/* a spare of this size (up to twice it), from the loop running: taken */
+static inline mim_val *spare_take(size_t bytes) {
+    for (int k = 0; k < SPARES; k++) {
+        spare_t *s = &t_spare[k];
+        if (s->v && s->bytes >= bytes && s->bytes / 2 <= bytes) {
+            mim_val *v = s->v;
+            s->v = NULL;
+            return v;
+        }
+    }
+    return NULL;
+}
+
+/* a big list of numbers freed in a loop: kept when a slot is free */
+static inline int spare_keep(mim_val *v, size_t bytes) {
+#ifdef MIM_MEMCHECK
+    /* (the memory check frees everything, to catch a late read) */
+    (void)v;
+    (void)bytes;
+    return 0;
+#endif
+    if (t_loop_depth <= 0 || v->rank != 1) return 0;
+#if defined(__linux__) && defined(__GLIBC__)
+    /* a block glibc mapped on its own (16 bytes into a page) is let go:
+     * freeing it raises glibc's threshold for mapping, so the next rows come
+     * from its heap; kept, two such rows sit at the same place in their pages
+     * and a step's reads of one wait on its writes to the other (x86's 4 KB
+     * aliasing: lcs 14% slower on Linux) */
+    if (((uintptr_t)v & 4095) == 16) return 0;
+#endif
+    for (int k = 0; k < SPARES; k++) {
+        spare_t *s = &t_spare[k];
+        if (!s->v) {
+            s->v = v;
+            s->bytes = bytes;
+            s->depth = t_loop_depth;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static mim_val *alloc(int dtype, int rank, int64_t len) {
     size_t bytes = payload_bytes(dtype, len);
-#ifdef MIM_COUNT_RC
-    if (t_in_step && !t_first) __atomic_fetch_add(&g_step_made, 1, __ATOMIC_RELAXED);
-#endif
     heap_state *h = &t_heap;
     int c = size_class(bytes);
-    mim_val *v;
-    if (c < SIZE_CLASSES) {
+    mim_val *v = NULL;
+    if (c >= SIZE_CLASSES) {
+        if (t_loop_depth > 0) {
+            v = spare_take(bytes);
+            /* a spare too small for the lists this loop makes now (they
+             * grow a little each step, as catalan's) is let go, not held:
+             * held, it kept the system's heap from growing a list in place */
+            if (!v) spares_drop_below(bytes);
+        } else if (t_spare[0].v || t_spare[1].v) spares_drop();
+    }
+#ifdef MIM_COUNT_RC
+    if (!v && t_in_step && !t_first) __atomic_fetch_add(&g_step_made, 1, __ATOMIC_RELAXED);
+#endif
+    if (v) {
+    } else if (c < SIZE_CLASSES) {
         if (!h->free[c]) refill(h, c);
         v = h->free[c];
         h->free[c] = *(mim_val **)v;
         h->free_len[c]--;
     } else {
-        v = (mim_val *)malloc(sizeof(mim_val) + bytes);
+        v = (mim_val *)big_malloc(sizeof(mim_val) + bytes);
         if (!v) mim_panic("out of memory");
+        mim_big_pages(v, sizeof(mim_val) + bytes);
     }
     v->rc = 1;
     v->dtype = dtype;
@@ -1392,7 +1720,10 @@ static mim_val *alloc(int dtype, int rank, int64_t len) {
 
 void mim_release(mim_val *v);
 
-static void map_dealloc_meta(mim_val *m);
+static void map_dealloc_meta(mim_val *m); /* (a map's own release: mimic_std.c) */
+static mim_val *map_key_box(const mim_val *m, int64_t e); /* owned */
+static mim_val *map_val_box(const mim_val *m, int64_t e); /* owned */
+static int64_t map_ent(const mim_val *m, int64_t i); /* the i-th entry in order */
 
 static void dealloc_in(heap_state *h, mim_val *v);
 
@@ -1439,12 +1770,20 @@ static inline int drop_ref(mim_val *v) {
     return rc == 1 || (rc < MIM_IMMORTAL && __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0);
 }
 
-/* Give one value's block back (what it holds is released already). */
-static void free_block(heap_state *h, mim_val *v) {
+/* Give one value's block back (what it holds is released already). Never
+ * inlined (as it was not: a map's release in it made it look small enough
+ * to inline into the release walk, which lists and records then paid for) */
+static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
     int dt = v->dtype;
     if (dt == MIM_MAP) map_dealloc_meta(v);
     if (v->rank >= 2 && dt != MIM_MAP) free((void *)v->desc); /* the shape of a matrix */
     size_t bytes = payload_bytes(dt, v->len);
+    /* a list or text that knows its room (grown into a block of its own, or
+     * shrunk past its pool's edge, mim_shrink_own): freed by that room, not
+     * by its length. (By its length, a stack popped back to empty gave its
+     * 64-byte block to the 16-byte pool, and every stack after took a fresh
+     * block from new memory: brackets' checks) */
+    if (__builtin_expect(v->desc != NULL, 0) && v->rank == 1 && dt != MIM_MAP && dt != MIM_OBJ && dt != MIM_FN && (size_t)(uintptr_t)v->desc > bytes) bytes = (size_t)(uintptr_t)v->desc;
     padded_count *lc = live_of(h);
     __atomic_store_n(&lc->n, lc->n - 1, __ATOMIC_RELAXED);
 #ifdef MIM_MEMCHECK
@@ -1458,8 +1797,9 @@ static void free_block(heap_state *h, mim_val *v) {
         *(mim_val **)v = h->free[c];
         h->free[c] = v;
         h->free_len[c]++;
-    } else {
-        free(v);
+    } else if (!spare_keep(v, bytes)) {
+        if (t_loop_depth <= 0 && (t_spare[0].v || t_spare[1].v)) spares_drop();
+        big_free(v);
     }
 }
 
@@ -1561,6 +1901,17 @@ static void free_list_drain(void) {
     for (int c = 0; c < SIZE_CLASSES; c++) pool_give(h, c);
 }
 
+/* `let xs: [i64 × 81] = …`, a sized list longer than registers hold: its
+ * length, else the program stops naming the binding */
+void mim_sized_len(mim_val *v, int64_t n, const char *what) {
+    int64_t got = v ? v->len : 0;
+    if (!v || v->rank != 1 || got != n) {
+        char buf[256];
+        snprintf(buf, sizeof buf, "%s: expected a list of %lld, found a list of %lld", what, (long long)n, (long long)got);
+        mim_panic(buf);
+    }
+}
+
 /* A fresh vector for a fused kernel's output. */
 mim_val *mim_alloc_vec(int32_t dtype, int64_t n) { return alloc(dtype, 1, n); }
 
@@ -1598,7 +1949,71 @@ static int g_rt_state = 0; /* 0 = not started, 1 = starting, 2 = ready */
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
-#include <shellapi.h>
+/* The command line split as CommandLineToArgvW splits it (the program up
+ * to its closing quote or first blank; then 2n backslashes and a quote are
+ * n backslashes and a quote that opens or closes, 2n + 1 are n and a
+ * literal quote, and three quotes in a row are a literal one), without
+ * that function's shell32.dll: loading it, and what it loads, cost every
+ * program milliseconds before main. */
+static wchar_t **win_split_args(const wchar_t *s, int *argc) {
+    size_t len = wcslen(s);
+    wchar_t **av = (wchar_t **)malloc(sizeof(wchar_t *) * (len / 2 + 3));
+    wchar_t *d = (wchar_t *)malloc(sizeof(wchar_t) * (len + 2));
+    if (!av || !d) {
+        free(av);
+        free(d);
+        return NULL;
+    }
+    int n = 0;
+    av[n++] = d;
+    if (*s == L'"') {
+        s++;
+        while (*s && *s != L'"') *d++ = *s++;
+        if (*s) s++;
+    } else {
+        while (*s && *s != L' ' && *s != L'\t') *d++ = *s++;
+    }
+    *d++ = 0;
+    for (;;) {
+        while (*s == L' ' || *s == L'\t') s++;
+        if (!*s) break;
+        av[n++] = d;
+        int q = 0;
+        size_t bs = 0;
+        while (*s && (q || (*s != L' ' && *s != L'\t'))) {
+            if (*s == L'\\') {
+                *d++ = *s++;
+                bs++;
+            } else if (*s == L'"') {
+                if ((bs & 1) == 0) {
+                    d -= bs / 2;
+                    q++;
+                } else {
+                    d -= bs / 2 + 1;
+                    *d++ = L'"';
+                }
+                s++;
+                bs = 0;
+                while (*s == L'"') {
+                    if (++q == 3) {
+                        *d++ = L'"';
+                        q = 0;
+                    }
+                    s++;
+                }
+                if (q == 2) q = 0;
+            } else {
+                *d++ = *s++;
+                bs = 0;
+            }
+        }
+        *d++ = 0;
+    }
+    av[n] = NULL;
+    *argc = n;
+    return av;
+}
+
 /* Windows: bytes out as they are (no \n → \r\n), UTF-8 on the console, and
  * the arguments as UTF-8 (the C runtime's argv uses the local code page). */
 static void win_start(int32_t *argc, char ***argv) {
@@ -1612,7 +2027,9 @@ static void win_start(int32_t *argc, char ***argv) {
     if (out != INVALID_HANDLE_VALUE && GetConsoleMode(out, &mode)) SetConsoleMode(out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
     if (*argc <= 0) return;
     int n = 0;
-    wchar_t **w = CommandLineToArgvW(GetCommandLineW(), &n);
+    const wchar_t *line = GetCommandLineW();
+    if (!line || !*line) return;
+    wchar_t **w = win_split_args(line, &n);
     if (!w || n <= 0) return;
     char **a = (char **)calloc((size_t)n + 1, sizeof(char *));
     for (int i = 0; i < n; i++) {
@@ -1621,7 +2038,8 @@ static void win_start(int32_t *argc, char ***argv) {
         if (len > 0) WideCharToMultiByte(CP_UTF8, 0, w[i], -1, a[i], len, NULL, NULL);
         else a[i][0] = 0;
     }
-    LocalFree(w);
+    free(w[0]);
+    free(w);
     *argc = n;
     *argv = a;
 }
@@ -1882,6 +2300,13 @@ mim_val *mim_bool(int64_t x) {
 
 /* Literals: created once, immortal, cached in a compiler-emitted slot. */
 static mim_val *publish(mim_val **slot, mim_val *v) {
+    /* (a value already immortal, as a constant that is a literal list:
+     * stored as it is, counted once) */
+    if (__atomic_load_n(&v->rc, __ATOMIC_ACQUIRE) >= MIM_IMMORTAL) {
+        mim_val *expected = NULL;
+        if (!__atomic_compare_exchange_n(slot, &expected, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return expected;
+        return v;
+    }
     v = immortal(v);
     mim_val *expected = NULL;
     if (!__atomic_compare_exchange_n(slot, &expected, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -2364,6 +2789,11 @@ static void fmt_elem(sbuf *b, const mim_val *v, int64_t i) {
     case MIM_F32: {
         /* the shortest text that reads back as the same f32 */
         float x = ((const float *)v->data)[i];
+        if (isnan(x) || isinf(x)) { /* (as fmt_f64) */
+            fmt_f64(buf, sizeof buf, (double)x);
+            sb_str(b, buf);
+            break;
+        }
         for (int prec = 6; prec <= 9; prec++) {
             snprintf(buf, sizeof buf, "%.*g", prec, (double)x);
             if (strtof(buf, NULL) == x) break;
@@ -2380,14 +2810,16 @@ static void fmt_val(sbuf *b, const mim_val *v, int quoted) {
     if (!v) { sb_str(b, "()"); return; }
     if (v->dtype == MIM_MAP) {
         int64_t n = ((const int64_t *)(const void *)v->desc)[0]; /* map_meta.count */
-        mim_val **h = (mim_val **)v->data;
         if (n == 0) { sb_str(b, "[:]"); return; }
         sb_str(b, "[");
         for (int64_t e = 0; e < n; e++) {
             if (e) sb_str(b, ", ");
-            fmt_val(b, h[2 * e], 1);
+            mim_val *k = map_key_box(v, map_ent(v, e)), *x = map_val_box(v, map_ent(v, e));
+            fmt_val(b, k, 1);
             sb_str(b, ": ");
-            fmt_val(b, h[2 * e + 1], 1);
+            fmt_val(b, x, 1);
+            mim_release(k);
+            mim_release(x);
         }
         sb_str(b, "]");
         return;
@@ -2655,6 +3087,21 @@ mim_val *mim_obj_get(mim_val *o, int64_t i) {
     return slot_get(o, i);
 }
 
+/* Field i taken out of a record or tuple held nowhere else (owned): its
+ * slot left empty, so the value is not shared with it and can be changed in
+ * place (a loop step's `put(s.1, …)` on its tuple state, the state's last
+ * use of that field; the compiler sees to it that the slot is not read
+ * again). Held elsewhere too: a reference, as mim_obj_get. */
+mim_val *mim_obj_take(mim_val *o, int64_t i) {
+    obj_check(o, "field access");
+    if (i < 0 || i >= o->len) mim_panic("field index out of range");
+    if (slot_raw(o, i) || __atomic_load_n(&o->rc, __ATOMIC_ACQUIRE) != 1) return slot_get(o, i);
+    mim_val **h = (mim_val **)o->data;
+    mim_val *v = h[i];
+    h[i] = NULL;
+    return v;
+}
+
 /* Field by name, when the record type is only known at run time (owned). */
 mim_val *mim_obj_get_named(mim_val *o, const char *name) {
     obj_check(o, "field access");
@@ -2850,12 +3297,36 @@ static void reduce_range(void *vc, int64_t lo, int64_t hi) {
         case P_MIN: for (int64_t i = lo + 1; i < hi; i++) acc = (int64_t)x[i] < acc ? (int64_t)x[i] : acc; break; \
         }                                                                                                   \
     } while (0)
-        switch (c->a->dtype) {
-        case MIM_I64: REDUCE_INT(int64_t); break;
-        case MIM_I32: REDUCE_INT(int32_t); break;
-        case MIM_U8: REDUCE_INT(uint8_t); break;
-        default: REDUCE_INT(uint8_t); break; /* bool: 0 or 1, one byte each */
-        }
+        /* bytes (and truth values, 0 or 1, one byte each): a sum in 32-bit
+         * blocks of 2^24 (255 × 2^24 < 2^32), the largest and least in
+         * bytes, so the vector loop takes 4 and 16 times the lanes */
+        int byte = c->a->dtype != MIM_I64 && c->a->dtype != MIM_I32;
+        if (byte && c->prim == P_SUM) {
+            const uint8_t *x = (const uint8_t *)c->a->data;
+            uint64_t s = (uint64_t)acc;
+            for (int64_t b = lo + 1; b < hi;) {
+                int64_t e = hi - b > ((int64_t)1 << 24) ? b + ((int64_t)1 << 24) : hi;
+                uint32_t t = 0;
+                for (int64_t i = b; i < e; i++) t += x[i];
+                s += t;
+                b = e;
+            }
+            acc = (int64_t)s;
+        } else if (byte && (c->prim == P_MAX || c->prim == P_MIN)) {
+            const uint8_t *x = (const uint8_t *)c->a->data;
+            uint8_t m = x[lo];
+            if (c->prim == P_MAX)
+                for (int64_t i = lo + 1; i < hi; i++) m = x[i] > m ? x[i] : m;
+            else
+                for (int64_t i = lo + 1; i < hi; i++) m = x[i] < m ? x[i] : m;
+            acc = m;
+        } else
+            switch (c->a->dtype) {
+            case MIM_I64: REDUCE_INT(int64_t); break;
+            case MIM_I32: REDUCE_INT(int32_t); break;
+            case MIM_U8: REDUCE_INT(uint8_t); break;
+            default: REDUCE_INT(uint8_t); break; /* bool: 0 or 1, one byte each */
+            }
 #undef REDUCE_INT
         c->pi[slot] = acc;
     } else {
@@ -2932,9 +3403,19 @@ static mim_val *reduce(int prim, mim_val *a) {
     int f = IS_FLOAT(a->dtype), r32 = a->dtype == MIM_F32;
     int64_t nc = nchunks_of(a->len);
     reduce_ctx c = {prim, a, NULL, NULL};
-    if (f) c.pf = (double *)malloc(sizeof(double) * (size_t)nc);
-    else c.pi = (int64_t *)malloc(sizeof(int64_t) * (size_t)nc);
-    parallel_for(a->len, reduce_range, &c);
+    /* one chunk (a short list, `all` of 9 truth values): its one partial
+     * result on the stack, the loop run here */
+    double one_f;
+    int64_t one_i;
+    if (nc == 1) {
+        if (f) c.pf = &one_f;
+        else c.pi = &one_i;
+        reduce_range(&c, 0, a->len);
+    } else {
+        if (f) c.pf = (double *)malloc(sizeof(double) * (size_t)nc);
+        else c.pi = (int64_t *)malloc(sizeof(int64_t) * (size_t)nc);
+        parallel_for(a->len, reduce_range, &c);
+    }
     mim_val *r;
     if (f) {
         double acc = c.pf[0];
@@ -2949,7 +3430,7 @@ static mim_val *reduce(int prim, mim_val *a) {
             if (r32) acc = (double)(float)acc;
         }
         r = r32 ? mim_float32(acc) : mim_float(acc);
-        free(c.pf);
+        if (nc > 1) free(c.pf);
     } else {
         int64_t acc = c.pi[0];
         for (int64_t k = 1; k < nc; k++) {
@@ -2962,7 +3443,7 @@ static mim_val *reduce(int prim, mim_val *a) {
             }
         }
         r = a->dtype == MIM_I32 ? mim_int32(acc) : mim_int(acc); /* (i32: wrapping, as each step would) */
-        free(c.pi);
+        if (nc > 1) free(c.pi);
     }
     return r;
 }
@@ -3134,6 +3615,29 @@ static dgemm_fn blas_dgemm(void) {
     __atomic_store_n(&tried, 1, __ATOMIC_RELEASE);
     return fn;
 }
+
+/* cblas_sgemm, from the same library */
+typedef void (*sgemm_fn)(int, int, int, int, int, int, float, const float *, int, const float *, int, float, float *, int);
+static sgemm_fn blas_sgemm(void) {
+    static sgemm_fn fn;
+    static int tried;
+    if (__atomic_load_n(&tried, __ATOMIC_ACQUIRE)) return fn;
+    if (!getenv("MIMIC_NO_BLAS")) {
+        const char *libs[] = {
+#ifdef __APPLE__
+            "/System/Library/Frameworks/Accelerate.framework/Accelerate",
+#else
+            "libopenblas.so.0", "libopenblas.so", "libblis.so.4",
+#endif
+            NULL};
+        for (int i = 0; libs[i] && !fn; i++) {
+            void *h = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
+            if (h) fn = (sgemm_fn)dlsym(h, "cblas_sgemm");
+        }
+    }
+    __atomic_store_n(&tried, 1, __ATOMIC_RELEASE);
+    return fn;
+}
 #endif
 
 /* the elements of v as a dense f64 or i64 buffer (borrowed when already so) */
@@ -3162,14 +3666,28 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
         snprintf(buf, sizeof buf, "⊠ (matmul): shapes %s and %s do not fit (%lld columns vs %lld rows)", sa, sb, (long long)k, (long long)k2);
         mim_panic(buf);
     }
-    int f = a->dtype == MIM_F64 || b->dtype == MIM_F64;
-    int oa, ob;
-    void *x = dense(a, f, &oa), *y = dense(b, f, &ob);
-    /* result shape: [n m], dropping the axes that came from vectors */
+    /* floats when either side is f64 or f32 (an f32 matrix was taken for
+     * integers and its fractions dropped); f32 times f32 gives f32 */
+    int f = IS_FLOAT(a->dtype) || IS_FLOAT(b->dtype);
+    int f32 = a->dtype == MIM_F32 && b->dtype == MIM_F32;
     int64_t dims[2];
     int R = 0;
     if (a->rank == 2) dims[R++] = n;
     if (b->rank == 2) dims[R++] = m;
+#ifdef MIM_DLBLAS
+    /* large f32 products: the platform BLAS in f32 (on Apple: the matrix units) */
+    if (f32 && n * k * m >= 32768 && n < INT32_MAX && k < INT32_MAX && m < INT32_MAX) {
+        sgemm_fn g = blas_sgemm();
+        if (g) {
+            mim_val *r = R == 0 ? alloc(MIM_F32, 0, 1) : alloc_shaped(MIM_F32, R, dims);
+            g(101, 111, 111, (int)n, (int)m, (int)k, 1.0f, (const float *)a->data, (int)k, (const float *)b->data, (int)m, 0.0f, (float *)r->data, (int)m);
+            return r;
+        }
+    }
+#endif
+    int oa, ob;
+    void *x = dense(a, f, &oa), *y = dense(b, f, &ob);
+    /* result shape: [n m], dropping the axes that came from vectors */
     mim_val *r = R == 0 ? alloc(f ? MIM_F64 : MIM_I64, 0, 1) : alloc_shaped(f ? MIM_F64 : MIM_I64, R, dims);
     int done = 0;
 #ifdef MIM_DLBLAS
@@ -3198,7 +3716,80 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
     }
     if (oa) free(x);
     if (ob) free(y);
+    if (f32) {
+        /* computed in f64, rounded once to f32 */
+        mim_val *r32 = R == 0 ? alloc(MIM_F32, 0, 1) : alloc_shaped(MIM_F32, R, dims);
+        for (int64_t i = 0; i < r->len; i++) ((float *)r32->data)[i] = (float)((double *)r->data)[i];
+        mim_release(r);
+        return r32;
+    }
     return r;
+}
+
+/* +/ ×/ ⌈/ ⌊/ of a list of integers (or bytes, or truth values) to a
+ * number in a register: a short one reduced right here, nothing boxed (`all`
+ * of 9 truth values); the rest as ⌿ would, unboxed after */
+/* The bytes in [lo, hi] (hi - lo < 256) among b[0 … n): 16 compared at once,
+ * counted in byte lanes emptied before they can overflow */
+typedef uint8_t mim_u8x16 __attribute__((vector_size(16)));
+static int64_t count_byte_range(const uint8_t *b, int64_t n, uint8_t lo, uint8_t width) {
+    int64_t s = 0, i = 0;
+    mim_u8x16 vlo, vw;
+    memset(&vlo, lo, 16);
+    memset(&vw, width, 16);
+    while (i + 16 <= n) {
+        mim_u8x16 acc = {0};
+        int64_t lim = i + 16 * 255 < n ? i + 16 * 255 : n;
+        for (; i + 16 <= lim; i += 16) {
+            mim_u8x16 x;
+            memcpy(&x, b + i, 16);
+            acc -= (mim_u8x16)((mim_u8x16)(x - vlo) <= vw);
+        }
+        for (int j = 0; j < 16; j++) s += acc[j];
+    }
+    for (; i < n; i++) s += (uint8_t)(b[i] - lo) <= width;
+    return s;
+}
+
+/* count(b, f) over bytes with f's answer for each byte in tab (0 or 1):
+ * the bytes f holds for, when they are one range (`c == k`, `c >= 97 and
+ * c <= 122`) or all but one range, counted 16 at once; else looked up */
+int64_t mim_count_u8_table(const uint8_t *b, int64_t n, const uint8_t *tab) {
+    int first = -1, last = -1, runs = 0;
+    for (int v = 0; v < 256; v++)
+        if (tab[v] && (v == 0 || !tab[v - 1])) runs++;
+    for (int v = 0; v < 256; v++)
+        if (tab[v]) { if (first < 0) first = v; last = v; }
+    if (first < 0) return 0;
+    if (runs == 1) return count_byte_range(b, n, (uint8_t)first, (uint8_t)(last - first));
+    /* true at both ends, false in one range between: n less that range */
+    if (runs == 2 && tab[0] && tab[255]) {
+        int lo = 0, hi = 255;
+        while (tab[lo]) lo++;
+        while (tab[hi]) hi--;
+        return n - count_byte_range(b, n, (uint8_t)lo, (uint8_t)(hi - lo));
+    }
+    int64_t s0 = 0, s1 = 0, i = 0;
+    for (; i + 2 <= n; i += 2) { s0 += tab[b[i]]; s1 += tab[b[i + 1]]; }
+    if (i < n) s0 += tab[b[i]];
+    return s0 + s1;
+}
+
+int64_t mim_reduce_i64(int32_t prim, mim_val *a) {
+    need(a, "primitive");
+    if (a->rank == 1 && !IS_HANDLES(a) && !IS_FLOAT(a->dtype) && a->dtype != MIM_I32) {
+        if (a->len == 0 && (prim == P_SUM || prim == P_PRODUCT)) return prim == P_SUM ? 0 : 1;
+        if (a->len > 0 && nchunks_of(a->len) == 1) {
+            int64_t acc;
+            reduce_ctx c = {prim, a, NULL, &acc};
+            reduce_range(&c, 0, a->len);
+            return acc;
+        }
+    }
+    mim_val *r = reduce(prim, a);
+    int64_t v = geti(r, 0);
+    mim_release(r);
+    return v;
 }
 
 mim_val *mim_prim1(int32_t prim, mim_val *a) {
@@ -3306,10 +3897,35 @@ mim_val *mim_prim2(int32_t prim, mim_val *a, mim_val *b) {
         }
         mim_val *r = alloc(a->dtype, 1, total);
         size_t es = elsize(a->dtype);
-        int64_t o = 0;
-        for (int64_t i = 0; i < a->len; i++)
-            for (int64_t c = geti(b, i); c > 0; c--, o++)
-                memcpy((char *)r->data + o * es, (char *)a->data + i * es, es);
+        int64_t o = 0, m = a->len;
+        /* counts read as their kind, each element stored as its size: a
+         * copy of an element whose size is known only when running was a
+         * call to memmove (rle's decoding: a million runs, 8 million bytes) */
+#define KEEP_LOOP(T, COUNT)                                                     \
+    do {                                                                        \
+        const T *src = (const T *)a->data;                                      \
+        T *dst = (T *)r->data;                                                  \
+        for (int64_t i = 0; i < m; i++) {                                       \
+            T x = src[i];                                                       \
+            for (int64_t c = (COUNT); c > 0; c--) dst[o++] = x;                 \
+        }                                                                       \
+    } while (0)
+#define KEEP_BY(T)                                                              \
+    do {                                                                        \
+        if (b->dtype == MIM_I64) KEEP_LOOP(T, ((const int64_t *)b->data)[i]);   \
+        else if (b->dtype == MIM_BOOL || b->dtype == MIM_U8)                    \
+            KEEP_LOOP(T, ((const uint8_t *)b->data)[i]);                        \
+        else KEEP_LOOP(T, geti(b, i));                                          \
+    } while (0)
+        if (es == 8) KEEP_BY(uint64_t);
+        else if (es == 4) KEEP_BY(uint32_t);
+        else if (es == 1) KEEP_BY(uint8_t);
+        else
+            for (int64_t i = 0; i < m; i++)
+                for (int64_t c = geti(b, i); c > 0; c--, o++)
+                    memcpy((char *)r->data + o * es, (char *)a->data + i * es, es);
+#undef KEEP_BY
+#undef KEEP_LOOP
         retain_children(r);
         return r;
     }
@@ -3657,16 +4273,31 @@ typedef struct {
     int64_t base; /* the ranges count from here */
 } each_fn_ctx;
 
+/* xs[i] boxed to hand to a function, `last` (the box handed before, or
+ * NULL) used again when nothing kept it: a map over a list of numbers
+ * makes one box a range, not one an element (chacha20's blocks) */
+static mim_val *scalar_again(const mim_val *xs, int64_t i, mim_val *last) {
+    if (last && xs->dtype == MIM_I64 && last->dtype == MIM_I64 && last->rank == 0 && __atomic_load_n(&last->rc, __ATOMIC_ACQUIRE) == 1) {
+        int64_t x = geti(xs, i);
+        if (!(x >= SMALL_INT_MIN && x <= SMALL_INT_MAX && g_small_ints[0])) {
+            ((int64_t *)last->data)[0] = x;
+            return last;
+        }
+    }
+    if (last) mim_release(last);
+    return scalar_at(xs, i);
+}
+
 static void each_fn_range(void *vc, int64_t lo, int64_t hi) {
     each_fn_ctx *c = (each_fn_ctx *)vc;
     lo += c->base;
     hi += c->base;
+    mim_val *e = NULL;
     for (int64_t i = lo; i < hi; i++) {
-        mim_val *e = scalar_at(c->xs, i);
-        mim_val *r = mim_call(c->f, 1, &e);
-        mim_release(e);
-        c->out[i] = r;
+        e = scalar_again(c->xs, i, e);
+        c->out[i] = mim_call(c->f, 1, &e);
     }
+    if (e) mim_release(e);
 }
 
 /* `xs ¨ f` with a function value: parallel when the function is pure. */
@@ -3720,6 +4351,153 @@ mim_val *mim_each_fn(mim_val *xs, mim_val *f) {
     return r;
 }
 
+/* bytes::from(flatten(xs ¨ f)), f giving lists of integers: each range of
+ * elements writes its lists' numbers as bytes into a buffer of its own,
+ * releasing each list as soon as it is written, where the lists were all
+ * kept until the last was made (chacha20: 131,072 lists of 64 i64, 70 MB,
+ * for 8 MB of bytes). The buffers are joined in order; the first number
+ * that is not a byte, in order, stops the program as bytes::from does,
+ * its index counted over the whole. */
+mim_val *mim_std_bytes_from_lists(mim_val *xss);
+mim_val *mim_shrink_own(mim_val *xs, int64_t k, int32_t drop);
+
+typedef struct {
+    mim_val *xs, *f;
+    mim_val **buf;   /* by the range's first element: its bytes */
+    int64_t *end;    /* by the range's first element: one past its last */
+    int64_t *bad;    /* by the range's first element: the bad number's place in its bytes, or -1 */
+    int64_t *badv;   /* … and the number */
+    int64_t base;
+} bytes_each_ctx;
+
+static void bytes_each_range(void *vc, int64_t lo, int64_t hi) {
+    bytes_each_ctx *c = (bytes_each_ctx *)vc;
+    lo += c->base;
+    hi += c->base;
+    /* written straight into the range's own list of bytes (room for 64 a
+     * list to start with, doubled when that is not enough) */
+    int64_t cap = 64 * (hi - lo) + 64, len = 0;
+    mim_val *r = alloc(MIM_U8, 1, cap);
+    int64_t bad = -1, badv = 0;
+    mim_val *e = NULL;
+    for (int64_t i = lo; i < hi && bad < 0; i++) {
+        e = scalar_again(c->xs, i, e);
+        mim_val *x = mim_call(c->f, 1, &e);
+        if (!x || x->rank != 1 || IS_HANDLES(x) || IS_FLOAT(x->dtype)) mim_panic("bytes::from: expected a list of integers");
+        int64_t n = x->len;
+        if (len + n > cap) {
+            while (len + n > cap) cap *= 2;
+            mim_val *g = alloc(MIM_U8, 1, cap);
+            if (len) memcpy(g->data, r->data, (size_t)len);
+            mim_release(r);
+            r = g;
+        }
+        uint8_t *out = (uint8_t *)r->data + len;
+        if (x->dtype == MIM_U8) {
+            if (n) memcpy(out, x->data, (size_t)n);
+            len += n;
+        } else {
+            uint64_t any = 0;
+            if (x->dtype == MIM_I64) {
+                const int64_t *d = (const int64_t *)x->data;
+                for (int64_t k = 0; k < n; k++) {
+                    any |= (uint64_t)d[k];
+                    out[k] = (uint8_t)d[k];
+                }
+            }
+            if (x->dtype == MIM_I64 && !(any >> 8)) {
+                len += n;
+            } else {
+                for (int64_t k = 0; k < n; k++) {
+                    int64_t v = geti(x, k);
+                    if (v < 0 || v > 255) {
+                        bad = len + k;
+                        badv = v;
+                        break;
+                    }
+                    out[k] = (uint8_t)v;
+                }
+                if (bad < 0) len += n;
+            }
+        }
+        mim_release(x);
+    }
+    if (e) mim_release(e);
+    c->buf[lo] = mim_shrink_own(r, len, 0); /* (in place within its size class) */
+    c->end[lo] = hi;
+    c->bad[lo] = bad;
+    c->badv[lo] = badv;
+}
+
+mim_val *mim_std_bytes_from_each(mim_val *xs, mim_val *f) {
+    need(xs, "¨ (each)");
+    if (xs->rank != 1 || f->dtype != MIM_FN || FN_DESC(f)->pure != 1) {
+        mim_val *l = mim_each_fn(xs, f);
+        mim_val *r = mim_std_bytes_from_lists(l);
+        mim_release(l);
+        return r;
+    }
+    int64_t n = xs->len;
+    if (n == 0) return alloc(MIM_U8, 1, 0);
+    mim_val **buf = (mim_val **)calloc((size_t)n, sizeof(mim_val *));
+    int64_t *end = (int64_t *)malloc(sizeof(int64_t) * (size_t)n * 3);
+    bytes_each_ctx c = {xs, f, buf, end, end + n, end + 2 * n, 0};
+    if (n > 1 && g_nthreads > 1 && !t_in_parallel) {
+        /* as mim_each_fn: the first elements timed, the rest shared out
+         * once that is worth waking the threads */
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        int64_t done = 0, step = 1;
+        while (done < n) {
+            int64_t hi = done + step < n ? done + step : n;
+            bytes_each_range(&c, done, hi);
+            done = hi;
+            if (done == n) break;
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            int64_t spent = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
+            if (each_worth_sharing(spent, done, n - done)) {
+                c.base = done;
+                parallel_for_grain(n - done, fine_grain(n - done), bytes_each_range, &c);
+                break;
+            }
+            step *= 2;
+        }
+    } else {
+        bytes_each_range(&c, 0, n);
+    }
+    int64_t total = 0, ranges = 0;
+    for (int64_t i = 0; i < n; i = end[i]) {
+        ranges++;
+        if (c.bad[i] >= 0) {
+            int64_t at = total + c.bad[i], v = c.badv[i];
+            for (int64_t j = 0; j < n; j = end[j]) mim_release(buf[j]);
+            free(buf);
+            free(end);
+            char msg[128];
+            snprintf(msg, sizeof msg, "bytes::from: %lld at index %lld is not a byte (0 … 255)", (long long)v, (long long)at);
+            mim_panic(msg);
+        }
+        total += buf[i]->len;
+    }
+    if (ranges == 1) { /* one range (one core): its list is the result */
+        mim_val *r = buf[0];
+        free(buf);
+        free(end);
+        return r;
+    }
+    mim_val *r = alloc(MIM_U8, 1, total);
+    int64_t at = 0;
+    for (int64_t i = 0; i < n; i = end[i]) {
+        int64_t k = buf[i]->len;
+        if (k) memcpy((uint8_t *)r->data + at, buf[i]->data, (size_t)k);
+        at += k;
+        mim_release(buf[i]);
+    }
+    free(buf);
+    free(end);
+    return r;
+}
+
 /* ==== loop words: gather, trail, evolve, settle ========================== */
 
 int64_t mim_truthy(mim_val *v);
@@ -3768,7 +4546,7 @@ static int64_t loop_chunks(int64_t n) {
 /* xs ▷ gather(f): combine every element with f. A pure f is applied as a
  * parallel tree (chunks fold on all cores, partial results combine in
  * order), which gives the same result as a left fold when f is associative. */
-static mim_val *num_scan(mim_val *xs, mim_val *f, int scan);
+static mim_val *num_scan(mim_val *xs, mim_val *f, int scan, mim_val *into);
 
 mim_val *mim_gather(mim_val *xs, mim_val *f) {
     need(xs, "gather");
@@ -3779,7 +4557,7 @@ mim_val *mim_gather(mim_val *xs, mim_val *f) {
     }
     int64_t n = xs->len;
     if (n == 0) mim_panic("gather of an empty array: there is no first value to start from");
-    mim_val *fast = num_scan(xs, f, 0);
+    mim_val *fast = num_scan(xs, f, 0, NULL);
     if (fast) return fast;
     if (!fn_pure(f) || g_nthreads < 2 || n < 64) return fold_range(xs, f, 0, n);
     int64_t nch = loop_chunks(n);
@@ -3872,14 +4650,16 @@ static void nscan_fix(void *vc, int64_t lo, int64_t hi) {
 
 /* trail (scan = 1) or gather (scan = 0) of a non-empty number vector with
  * a fast operator; NULL when this does not apply */
-static mim_val *num_scan(mim_val *xs, mim_val *f, int scan) {
+/* (into: the list the running results go to, xs itself when the caller
+ * hands over a list held once (mim_trail_own); NULL, a new one) */
+static mim_val *num_scan(mim_val *xs, mim_val *f, int scan, mim_val *into) {
     int op = fast_op(f);
     if (op == SOP_NONE || xs->rank != 1 || xs->len == 0 || (xs->dtype != MIM_I64 && xs->dtype != MIM_F64)) return NULL;
     int64_t n = xs->len, nch = (n + SCAN_CHUNK - 1) / SCAN_CHUNK;
     nscan_ctx c = {xs->data, NULL, n, op, xs->dtype == MIM_F64, malloc(8 * (size_t)nch), malloc(8 * (size_t)nch)};
     mim_val *r = NULL;
     if (scan) {
-        r = alloc(xs->dtype, 1, n);
+        r = into ? into : alloc(xs->dtype, 1, n);
         c.dst = r->data;
     }
     parallel_for_grain(nch, 1, nscan_local, &c);
@@ -3953,7 +4733,7 @@ mim_val *mim_trail(mim_val *xs, mim_val *f) {
     }
     int64_t n = xs->len;
     if (n == 0) return alloc(xs->dtype == MIM_F64 ? MIM_F64 : MIM_I64, 1, 0);
-    mim_val *fast = num_scan(xs, f, 1);
+    mim_val *fast = num_scan(xs, f, 1, NULL);
     if (fast) return fast;
     trail_ctx c = {xs, f, n, n, NULL, NULL};
     c.out = (mim_val **)malloc(sizeof(mim_val *) * (size_t)n);
@@ -3985,26 +4765,44 @@ mim_val *mim_trail(mim_val *xs, mim_val *f) {
     return r;
 }
 
+/* xs ▷ trail(f), xs handed over: the running results written over xs when
+ * nothing else holds it and f is + × max or min of numbers (each element is
+ * read before its result is written); else mim_trail's, xs released. */
+mim_val *mim_trail_own(mim_val *xs, mim_val *f) {
+    if (xs && xs->rank == 1 && xs->len > 0 && (xs->dtype == MIM_I64 || xs->dtype == MIM_F64) && fast_op(f) != SOP_NONE
+        && __atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) == 1)
+        return num_scan(xs, f, 1, xs);
+    mim_val *r = mim_trail(xs, f);
+    mim_release(xs);
+    return r;
+}
+
 /* x ▷ evolve(n, step): apply step n times. */
 mim_val *mim_evolve(mim_val *x, int64_t n, mim_val *step) {
     if (n < 0) mim_panic("evolve: the number of steps cannot be negative");
     mim_retain(x);
+    mim_loop_open();
     for (int64_t i = 0; i < n; i++) {
         mim_val *nx = call1(step, x);
         mim_release(x);
         x = nx;
     }
+    mim_loop_close();
     return x;
 }
 
 /* x ▷ settle(step, done): apply step until done(x) holds (checked first). */
 mim_val *mim_settle(mim_val *x, mim_val *step, mim_val *done) {
     mim_retain(x);
+    mim_loop_open();
     for (;;) {
         mim_val *d = call1(done, x);
         int64_t stop = mim_truthy(d);
         mim_release(d);
-        if (stop) return x;
+        if (stop) {
+            mim_loop_close();
+            return x;
+        }
         mim_val *nx = call1(step, x);
         mim_release(x);
         x = nx;
@@ -4092,6 +4890,14 @@ static int64_t multi_offset(mim_val *xs, mim_val *t, int *nidx, int64_t *cell) {
 
 /* compiled `xs[i]` on a vector of numbers that is not in bounds (or not
  * such a vector): the error, as mim_index would give it; never returns */
+/* `(xs ⌿ mask)[k]` found no k-th kept element: the message indexing the
+ * filtered list would give */
+void mim_bounds_fail(int64_t i, int64_t len) {
+    char buf[128];
+    snprintf(buf, sizeof buf, "index %lld out of bounds for length %lld", (long long)i, (long long)len);
+    mim_panic(buf);
+}
+
 void mim_index_fail(mim_val *xs, int64_t i) {
     need(xs, "index");
     if (xs->rank == 1 && (i < 0 || i >= xs->len)) {
@@ -4275,6 +5081,8 @@ mim_val *mim_pat_rest(mim_val *v, int64_t start) { return slice(v, start, v->len
 void mim_set_cell(mim_val **slot, int64_t off, int64_t cell, mim_val *v); /* mimic_own.c */
 
 /* Copy-on-write element store: mutates in place when uniquely owned. */
+static void set_flat(mim_val **slot, int64_t k, mim_val *v);
+
 void mim_set_index(mim_val **slot, mim_val *i, mim_val *v) {
     if (*slot && (*slot)->dtype == MIM_MAP) {
         map_set(slot, i, v);
@@ -4306,6 +5114,28 @@ void mim_set_index(mim_val **slot, mim_val *i, mim_val *v) {
         }
         k = check_index(xs, i);
     }
+    set_flat(slot, k, v);
+}
+
+/* xs[i] = v on a list of handles (records, texts, lists), compiled by the
+ * Mimic IR: xs owned, changed in place when held once (else a copy, its
+ * handles retained), v owned and stored as it is; the list out */
+mim_val *mim_put_handle_own(mim_val *xs, int64_t i, mim_val *v) {
+    if (xs->rank != 1 || i < 0 || i >= xs->len) mim_index_fail(xs, i);
+    if (__atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) > 1) {
+        mim_val *c = copy_whole(xs);
+        mim_release(xs);
+        xs = c;
+    }
+    mim_val **h = (mim_val **)xs->data;
+    mim_release(h[i]);
+    h[i] = v;
+    return xs;
+}
+
+/* xs[k] = v for a flat position already checked (copy-on-write) */
+static void set_flat(mim_val **slot, int64_t k, mim_val *v) {
+    mim_val *xs = *slot;
     need(v, "indexed assignment");
     if (xs->dtype == MIM_BOXED) { /* a list of handles: replace one (copy-on-write) */
         if (__atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) > 1) {
@@ -4332,7 +5162,12 @@ void mim_set_index(mim_val **slot, mim_val *i, mim_val *v) {
     }
     int newdt = xs->dtype;
     if (IS_FLOAT(v->dtype) && !IS_FLOAT(xs->dtype)) newdt = MIM_F64;
-    if (__atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) > 1 || newdt != xs->dtype) {
+    if (newdt == xs->dtype && __atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) > 1) {
+        /* shared, same kind of number: one copy of the bytes */
+        mim_val *c = copy_whole(xs);
+        mim_release(xs);
+        *slot = xs = c;
+    } else if (newdt != xs->dtype) {
         mim_val *c = alloc_like(newdt, xs);
         for (int64_t j = 0; j < xs->len; j++) {
             if (IS_FLOAT(newdt)) setf(c, j, getf(xs, j));
@@ -4345,7 +5180,68 @@ void mim_set_index(mim_val **slot, mim_val *i, mim_val *v) {
     else seti(xs, k, geti(v, 0));
 }
 
+/* xs[i0][i1]…[i(n-1)] = v on a variable's value (`g[r][c] = v`): the value
+ * owned in, the value out. Each level is copied only where it is shared and
+ * written in place otherwise: a list of lists has its element taken out,
+ * changed and put back (so the row is not shared with the list while it
+ * changes); an array of n or more dimensions has the element (or the cell)
+ * written at its offset. */
+mim_val *mim_set_in_v(mim_val *xs, int64_t n, mim_val **idx, mim_val *v) {
+    MEMCHECK(xs, "write");
+    if (n == 1) {
+        mim_val *slot = xs;
+        mim_set_index(&slot, idx[0], v);
+        return slot;
+    }
+    need(xs, "indexed assignment");
+    if (xs->dtype == MIM_BOXED && xs->rank == 1) {
+        int64_t k = check_index(xs, idx[0]);
+        if (__atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) > 1) {
+            mim_val *c = copy_whole(xs);
+            mim_release(xs);
+            xs = c;
+        }
+        mim_val **h = (mim_val **)xs->data;
+        /* the list's reference to the element passes to the inner write and
+         * comes back as its result */
+        h[k] = mim_set_in_v(h[k], n - 1, idx + 1, v);
+        return xs;
+    }
+    if (xs->rank >= n && !IS_HANDLES(xs) && xs->dtype != MIM_MAP) {
+        int64_t off = 0;
+        for (int64_t j = 0; j < n; j++) {
+            mim_val *i = idx[j];
+            need(i, "index");
+            if (i->rank != 0 || IS_FLOAT(i->dtype) || IS_HANDLES(i)) mim_panic("index must be an integer scalar");
+            int64_t d = dim_of(xs, (int)j), r = geti(i, 0);
+            if (r < 0 || r >= d) {
+                char buf[160];
+                snprintf(buf, sizeof buf, "index %lld out of bounds for dimension %lld of length %lld", (long long)r, (long long)j, (long long)d);
+                mim_panic(buf);
+            }
+            off = off * d + r;
+        }
+        int64_t cell = 1;
+        for (int j = (int)n; j < xs->rank; j++) cell *= dim_of(xs, j);
+        mim_val *slot = xs;
+        if (n == xs->rank) set_flat(&slot, off, v);
+        else mim_set_cell(&slot, off * cell, cell, v);
+        return slot;
+    }
+    /* anything else (a map, a list of mixed values): the element read, written
+     * and stored back, copy-on-write */
+    mim_val *inner = mim_index(xs, idx[0]);
+    inner = mim_set_in_v(inner, n - 1, idx + 1, v);
+    mim_val *slot = xs;
+    mim_set_index(&slot, idx[0], inner);
+    mim_release(inner);
+    return slot;
+}
+
 int64_t mim_par_grain(void) { return g_grain; }
+/* the worker count (MIMIC_THREADS, else the CPUs online): compiled code
+ * picks a sequential or a parallel way of doing something with it */
+int64_t mim_thread_count(void) { return g_nthreads; }
 
 /* Length of a vector a fused kernel reads directly (its element type must be
  * exactly the one the compiler inferred; an empty one has none to read, so
@@ -4463,3 +5359,14 @@ void *mim_dataptr(mim_val *v) {
 /* lists and maps handed over by compiled code, changed in place (last, so
  * the code of everything above stays where it is) */
 #include "mimic_own.c"
+
+/* (last in the runtime, so that adding them moves no other function:
+ * programs that never call them keep their code where it was) */
+/* `if has(m, k) { … m[k] … }`: the index of k's entry, or -1; the branch
+ * then reads the value once (mim_map_word_at) */
+int64_t mim_map_entry_i(mim_val *m, int64_t k) { return map_find_i(map_check(m, "has"), k, NULL); }
+int64_t mim_map_entry_f(mim_val *m, double k) { return map_find_f(map_check(m, "has"), k, NULL); }
+int64_t mim_map_entry_s(mim_val *m, mim_val *k) { return map_find_s(map_check(m, "has"), k, NULL, NULL); }
+
+/* entry e's value as a word of kind vk */
+uint64_t mim_map_word_at(mim_val *m, int64_t e, int64_t vk) { return val_word_as(m, e, (int)vk); }

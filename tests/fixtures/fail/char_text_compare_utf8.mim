@@ -1,0 +1,7 @@
+// expect-error: E0412 comparing a byte of a text with `é`, a character of 2 bytes
+module main
+
+fn main() {
+    let w = "café"
+    print(w[3] == "é")
+}

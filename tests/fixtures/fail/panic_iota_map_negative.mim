@@ -1,0 +1,10 @@
+// expect-panic: ⍳ (iota) of a negative number
+module main
+
+// ⍳ n ¨ f, fused into one loop, stops on a negative count, as ⍳ does
+// (it made a list of that length: a crash)
+
+fn main() {
+    let n = parse_int("-3") else { 0 }
+    print(⍳ n ¨ (k => k * 2))
+}

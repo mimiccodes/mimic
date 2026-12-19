@@ -1,0 +1,29 @@
+module main
+
+// == and != on text, decided without a call where they can be: the same
+// text, different lengths, different first bytes, one byte long; anything
+// longer compared in full.
+
+fn eq(a: str, b: str) -> [bool] { [(a == b) (a != b)] }
+
+fn main() {
+    let cs = chars("abcab")
+    print(eq(cs[0], cs[3]))
+    print(eq(cs[0], cs[1]))
+    print(eq("", ""))
+    print(eq("", "a"))
+    print(eq("a", ""))
+    // the same letters made apart (not one shared text)
+    let made = slice("xa", 1, 2)
+    print(eq(made, cs[0]))
+    print(eq("abc" + "d", "abcd"))
+    print(eq("abcd", "abce"))
+    print(eq("abcd", "abc"))
+    print(eq("é", "è"))
+    print(eq("éa", "éa"))
+    print(eq("☕", slice("x☕", 1, 4)))
+    let long = ⍳ 300 ¨ (k => char_of(97 + k % 26)) ▷ join("")
+    print(eq(long, ⍳ 300 ¨ (k => char_of(97 + k % 26)) ▷ join("")))
+    print(eq(long, long + "z"))
+    print(cs ¨ (c => c == "a"))
+}

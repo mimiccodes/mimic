@@ -1,0 +1,32 @@
+module main
+
+// +/ ×/ ⌈/ ⌊/ of short lists kept in registers (lists of a length the
+// program states, made by `⍳ 9 ¨ …` or written out): folded in registers,
+// with the runtime's results: integers wrapping, truth values as 0 and 1,
+// f64 left to right. One per pixel of a small image, as a bilateral
+// filter's weights are.
+
+fn w() -> i64 { 40 }
+
+fn main() {
+    let img = ⍳ (w() * w()) ¨ (i => (i * 7919 + 13) % 256)
+    let out = ⍳ (w() * w()) ¨ (i => {
+        let (x, y) = (i % w(), i div w())
+        let q = ⍳ 9 ¨ (j => img[((y + j div 3 - 1) ⌈ 0 ⌊ (w() - 1)) * w() + ((x + j % 3 - 1) ⌈ 0 ⌊ (w() - 1))])
+        let wt = ⍳ 9 ¨ (j => (32 - ∣ (q[j] - img[i]) div 2) ⌈ 1)
+        let den = wt ▷ +/
+        (wt * q ▷ +/) div den + (q ▷ ⌈/) - (q ▷ ⌊/)
+    })
+    print("{out ▷ +/} {out ▷ ⌈/}")
+    let big = ⍳ 9 ¨ (k => 9223372036854775807 - k)
+    let ps = ⍳ 9 ¨ (k => k + 3)
+    print("{big ▷ +/} {ps ▷ ×/} {big ▷ ⌊/} {big ▷ ⌈/}")
+    let tie = [3 ¯7 3 ¯7 0]
+    print("{tie ▷ ⌈/} {tie ▷ ⌊/} {tie ▷ +/} {tie ▷ ×/}")
+    let bs = ⍳ 9 ¨ (k => k % 3 == 0)
+    print("{bs ▷ +/} {bs ▷ ⌈/} {bs ▷ ⌊/}")
+    let fs = ⍳ 9 ¨ (k => 0.1 * k)
+    print("{fs ▷ +/} {fs ▷ ×/} {fs ▷ ⌈/} {fs ▷ ⌊/}")
+    let gs = [0.5 2.5 ¯1.0 4.0]
+    print("{gs ▷ +/} {gs ▷ ×/} {gs ▷ ⌈/} {gs ▷ ⌊/}")
+}

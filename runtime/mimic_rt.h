@@ -78,15 +78,19 @@ mim_val *mim_binop(int32_t op, mim_val *a, mim_val *b);
 mim_val *mim_unop(int32_t op, mim_val *a);
 /* primitives: opcodes match mimic_syntax::glyphs::Prim */
 mim_val *mim_prim1(int32_t prim, mim_val *a);
+int64_t mim_reduce_i64(int32_t prim, mim_val *a);
+int64_t mim_count_u8_table(const uint8_t *b, int64_t n, const uint8_t *tab);
 mim_val *mim_prim2(int32_t prim, mim_val *a, mim_val *b);
 /* pure != 0: f has no side effects, so elements may be processed in parallel */
 mim_val *mim_each(mim_val *xs, mim_fn1 f, int32_t pure);
 mim_val *mim_index(mim_val *xs, mim_val *i);
 void mim_index_fail(mim_val *xs, int64_t i) __attribute__((noreturn));
+void mim_bounds_fail(int64_t i, int64_t len) __attribute__((noreturn));
 void mim_byte_fail(int64_t v, int64_t i) __attribute__((noreturn));
 void mim_sort_i64_small(int64_t *a, int64_t n);
 void mim_sort_f64_small(double *a, int64_t n);
 void mim_set_index(mim_val **slot, mim_val *i, mim_val *v);
+mim_val *mim_set_in_v(mim_val *xs, int64_t n, mim_val **idx, mim_val *v);
 int64_t mim_truthy(mim_val *v);
 void mim_check_type(mim_val *v, int32_t ty, const char *what);
 
@@ -101,6 +105,7 @@ mim_val *mim_call(mim_val *f, int32_t argc, mim_val **args);
 mim_val *mim_each_fn(mim_val *xs, mim_val *f);
 int64_t mim_obj_tag(mim_val *o);
 mim_val *mim_obj_get(mim_val *o, int64_t i);
+mim_val *mim_obj_take(mim_val *o, int64_t i);
 mim_val *mim_obj_get_named(mim_val *o, const char *name);
 mim_val *mim_obj_with(mim_val *o, int64_t i, mim_val *v);
 int64_t mim_unwrap_ok(mim_val *v);

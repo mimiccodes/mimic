@@ -1,0 +1,32 @@
+module main
+
+// A local named like a prelude function is the local where it stands, in a
+// lambda, a `for` body or a match arm too; elsewhere in the same function
+// the name is still the function.
+
+fn twice(sort: [i64]) -> i64 { sort[0] * 2 }
+
+fn main() {
+    let a = ⍳ 2 ¨ (i => {
+        let sort = [5, 6]
+        sort[1] + i
+    })
+    print(a)
+    print([[3, 1], [2, 0]] ¨ sort)
+    for i in ⍳ 2 {
+        let words = [7, 8]
+        print(words[1] + i)
+    }
+    let f = (n: i64) => {
+        let sort = n * 10
+        sort + 1
+    }
+    print(f(4))
+    let r = match Some([9, 4]) {
+        Some(words) => words[1],
+        None => 0,
+    }
+    print(r)
+    print(twice([21]))
+    print(words("one two  three"))
+}

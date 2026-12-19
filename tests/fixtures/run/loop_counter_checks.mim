@@ -1,0 +1,53 @@
+module main
+
+// a pass over lists by a counter in a loop's state, read at the counter
+// (its range known: checked once, before the loop) and at a number in a
+// known range (`& 255`, `% m`): the same results, whatever the lists'
+// lengths, and an index past a list's end still stops the program there
+
+fn table() -> [i64] {
+    ⍳ 256 ¨ (n => n ▷ evolve(8, c => if c & 1 == 1 { 0xEDB88320 ^ (c >>> 1) } else { c >>> 1 }))
+}
+
+fn crc(data: [i64], t: [i64]) -> i64 {
+    let n = ≢ data
+    let (_, c) = (0, 0xFFFFFFFF) ▷ settle(s => (s.0 + 1, t[(s.1 ^ data[s.0]) & 255] ^ (s.1 >>> 8)), s => s.0 == n)
+    c ^ 0xFFFFFFFF
+}
+
+fn adler(data: [i64]) -> i64 {
+    let (_, a, b) = (0, 1, 0) ▷ settle(s => {
+        let a = (s.1 + data[s.0]) % 65521
+        (s.0 + 1, a, (s.2 + a) % 65521)
+    }, s => s.0 >= ≢ data)
+    b << 16 | a
+}
+
+fn main() {
+    let n = 100000
+    let data = ⍳ n ¨ (i => (i * 2654435761 >> 13) & 255)
+    let t = table()
+    print(crc(data, t))
+    print(adler(data))
+    let k = 1000
+    let (_, c) = (0, 0xFFFFFFFF) ▷ settle(s => (s.0 + 1, t[(s.1 ^ data[s.0]) & 255] ^ (s.1 >>> 8)), s => s.0 == k)
+    print(c)
+    let short = data ↑ 10
+    let (_, a, b) = (0, 1, 0) ▷ settle(s => {
+        let a = (s.1 + short[s.0]) % 65521
+        (s.0 + 1, a, (s.2 + a) % 65521)
+    }, s => s.0 == 10)
+    print(b << 16 | a)
+    let neg = ⍳ 50 ¨ (i => 25 - i)
+    let (_, m) = (0, 0) ▷ settle(s => (s.0 + 1, (s.1 + neg[s.0]) % 7), s => s.0 > 48)
+    print(m)
+    let upto = 3 ▷ settle(i => i + 1, i => i == 40)
+    print(upto)
+    // a counter whose end is not known when compiling, and one starting
+    // past where it ends: checked as before
+    let ends = [3 7]
+    let (_, y) = (0, 0) ▷ settle(s => (s.0 + 1, s.1 + short[s.0]), s => s.0 == ends[1])
+    print(y)
+    let (_, w) = (12, 0) ▷ settle(s => (s.0 - 1, s.1 + short[s.0 - 3]), s => s.0 == 3)
+    print(w)
+}

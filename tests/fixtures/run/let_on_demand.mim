@@ -1,0 +1,60 @@
+module main
+
+// A `let` read once, on the right of `and` / `or`, is computed only when
+// that side is: no panic from an index that is never needed, the same
+// results otherwise.
+
+fn ok(cells: [i64]) -> bool { all(sort(cells) == ⍳ (≢ cells) + 1) }
+
+fn checked(g: [[i64]]) -> bool {
+    let columns = ⍳ (≢ g) ¨ (c => g ¨ (row => row[c]))
+    let corner = g[0][0] + g[1][1]
+    all(g ¨ ok) and all(columns ¨ ok) and corner > 0
+}
+
+fn guarded(xs: [i64], k: i64) -> bool {
+    let at = xs[k]
+    k < ≢ xs and at > 0
+}
+
+fn either(xs: [i64], k: i64) -> bool {
+    let tail = xs ↓ k
+    k >= ≢ xs or +/ tail > 10
+}
+
+fn twice(xs: [i64]) -> i64 {
+    let s = +/ xs
+    if s > 3 and s < 100 { s } else { 0 }
+}
+
+fn noisy(n: i64) -> i64 {
+    print("computed {n}")
+    n * 2
+}
+
+fn effect(n: i64) -> bool {
+    let v = noisy(n)
+    n > 5 and v > 0
+}
+
+fn texts(words: [str], k: i64) -> bool {
+    let joined = join(words, "-")
+    k > 0 and len(joined) > 4
+}
+
+fn main() {
+    print(checked([[1 2] [2 1]]))
+    print(checked([[1 2] [1 2]]))
+    print(checked([[2 2] [1 1]]))
+    print(guarded([1 2 3], 7))
+    print(guarded([1 2 3], 1))
+    print(either([1 2 3], 5))
+    print(either([4 5 6], 1))
+    print(either([1 2 3], 1))
+    print(twice([1 2 3]))
+    print(twice([1 1]))
+    print(effect(1))
+    print(effect(9))
+    print(texts(["ab" "cd"], 0))
+    print(texts(["ab" "cd"], 1))
+}

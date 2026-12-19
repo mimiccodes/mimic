@@ -1,0 +1,56 @@
+module main
+
+// `if has(m, k) { … m[k] … }` reads k's value where the lookup found it:
+// read several times, with an `else`, as the branch's value, on float and
+// text keys, on a map whose values are boxed, and with the branch changing
+// the map (then read as usual)
+
+fn main() {
+    let mut m: [i64: i64] = [:]
+    for i in 0 ‥ 1000 {
+        m[i × 7 % 101] = i
+    }
+    let mut found = 0
+    let mut got = 0
+    for q in 0 ‥ 300 {
+        let k = q % 150
+        if has(m, k) {
+            found += 1
+            got += m[k] + m[k] × 2
+        } else {
+            got -= 1
+        }
+    }
+    print("{found} {got}")
+    let k = 5
+    let v = if has(m, k) { m[k] + 1 } else { 0 }
+    let w = if has(m, 500) { m[500] } else { ¯1 }
+    print("{v} {w}")
+    let f: [f64: f64] = [0.5: 1.5, 2.0: 4.0]
+    let x = 2.0
+    if has(f, x) {
+        print(f[x] × 2.0)
+    }
+    let s: [str: bool] = ["yes": true, "no": false]
+    for word in ["yes" "no" "maybe"] {
+        if has(s, word) {
+            print("{word} {s[word]}")
+        } else {
+            print("{word} ?")
+        }
+    }
+    let mut b = map_of([1 2 3], [10 20 30])
+    let j = 2
+    if has(b, j) {
+        print(b[j] + 1)
+    }
+    let mut c: [i64: i64] = [1: 1]
+    let one = 1
+    if has(c, one) {
+        c[one] = c[one] + 10
+        c = put(c, 2, c[one])
+        print("{c[one]} {c}")
+    }
+    b[j] = 0
+    print(b)
+}

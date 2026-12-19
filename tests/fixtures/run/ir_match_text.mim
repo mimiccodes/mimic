@@ -1,0 +1,135 @@
+module main
+
+// `match` on text (literal patterns) compiled through the Mimic IR: as a
+// value, and as a statement changing variables, leaving a loop or
+// returning from it; the empty text, text beyond ASCII, guards, `|`, a
+// name binding the text and the default arm
+
+fn command(s: str) -> i64 {
+    match s {
+        "go" | "run" => 1,
+        "stop" => 2,
+        "" => 3,
+        "héllo" => 4,
+        "日本" => 5,
+        _ => 0,
+    }
+}
+
+fn shout(s: str) -> str {
+    match s {
+        "hi" => "HI",
+        other => "{other}!",
+    }
+}
+
+fn guarded(s: str, n: i64) -> i64 {
+    match s {
+        "add" if n > 0 => n + 1,
+        "add" => 0 - n,
+        w if ≢ w > 3 => 100,
+        _ => ¯1,
+    }
+}
+
+// a statement match changing variables
+fn tally(words: [str]) -> [i64] {
+    let mut go = 0
+    let mut stop = 0
+    let mut other = 0
+    for w in words {
+        match w {
+            "go" => { go += 1 }
+            "stop" => { stop += 1 }
+            _ => { other += ≢ w }
+        }
+    }
+    [go stop other]
+}
+
+// one that breaks out of the loop
+fn until_end(words: [str]) -> i64 {
+    let mut n = 0
+    for w in words {
+        match w {
+            "end" => { break }
+            "" => { n += 100 }
+            _ => { n += 1 }
+        }
+    }
+    n
+}
+
+// one that returns from inside the loop
+fn position(words: [str], want: i64) -> i64 {
+    let mut i = 0
+    for w in words {
+        match w {
+            "ö" => { return 1000 + i }
+            "x" if want > 0 => { return i }
+            _ => { i += 1 }
+        }
+    }
+    ¯1
+}
+
+// outside a loop, changing a variable
+fn score(s: str) -> i64 {
+    let mut k = 10
+    match s {
+        "double" => { k = k * 2 }
+        "none" => { k = 0 }
+        _ => {}
+    }
+    k + 1
+}
+
+// an interpreter's step: a state of a stack, its words matched
+fn run(prog: [str]) -> i64 {
+    let mut stack = [0]
+    let mut pc = 0
+    while pc < ≢ prog {
+        match prog[pc] {
+            "dup" => { stack = push(stack, stack[≢ stack - 1]) }
+            "add" => {
+                let b = stack[≢ stack - 1]
+                let a = stack[≢ stack - 2]
+                stack = push(stack, a + b)
+            }
+            "halt" => { return stack[≢ stack - 1] }
+            w => { stack = push(stack, ≢ w) }
+        }
+        pc += 1
+    }
+    ¯1
+}
+
+// a text made for the match (owned), released after it
+fn digits(n: i64) -> i64 {
+    match "{n}" {
+        "1" => 10,
+        "22" | "333" => 20,
+        t if ≢ t > 4 => ≢ t,
+        _ => 0,
+    }
+}
+
+fn main() {
+    print([command("go"), command("run"), command("stop"), command(""), command("héllo"), command("hello"), command("日本"), command("日"), command("gox")])
+    print(shout("hi"))
+    print(shout(""))
+    print(shout("ünï"))
+    print([guarded("add", 5), guarded("add", ¯2), guarded("sub", 1), guarded("ab", 1), guarded("", 0)])
+    print(tally(["go", "stop", "go", "maybe", "", "goo"]))
+    print(tally([]))
+    print(until_end(["a", "", "b", "end", "c"]))
+    print(until_end(["a"]))
+    print(position(["a", "b", "x", "c"], 1))
+    print(position(["a", "x"], 0))
+    print(position(["a", "ö"], 0))
+    print(position([], 1))
+    print([score("double"), score("none"), score(""), score("doubles")])
+    print(run(["ab", "dup", "add", "halt"]))
+    print(run(["abc", "dup"]))
+    print([digits(1), digits(22), digits(333), digits(12345), digits(7)])
+}

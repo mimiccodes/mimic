@@ -1,0 +1,50 @@
+module main
+
+// `{ s with … }` whose new values read `s` itself, `s` used for the last
+// time there (so the record may move into the result): the new values are
+// computed first. A list literal of another length than the base's list
+// makes the result a record of another shape (the case that crashed), and
+// tuples, records, calls, nested `with`s and the replaced list itself read
+// the base the same way
+
+type S = { i: i64, last: [i64] }
+type P = { x: i64, y: i64 }
+type T = { i: i64, last: [i64], total: i64, p: (i64, i64), q: P }
+
+fn step(s: T) -> T {
+    if s.i % 3 == 0 { { s with i: s.i + 1, last: [s.i, s.i * 2, s.i * 3], total: s.total + +/ s.last } }
+    else { { s with i: s.i + 1, total: s.total + s.i } }
+}
+
+fn pair(s: S) -> [i64] { [s.i, s.i + 1] }
+
+fn grown(s: T) -> T { { s with last: concat(s.last, [s.i]), p: (s.p.1, s.p.0) } }
+
+fn moved(s: T) -> T { { s with q: { s.q with x: s.i + s.q.y }, last: [s.last[0], s.i] } }
+
+fn main() {
+    // the base's list empty, the new one of two
+    let v = S { i: 4, last: [] }
+    let w = { v with last: [7, v.i * 2] }
+    print(w)
+    let a = S { i: 3, last: [] }
+    print({ a with last: [a.i, a.i * 2] }.last)
+    // a call reading the base
+    let b = S { i: 5, last: [] }
+    print({ b with last: pair(b) })
+    // through a function, in a state stepped many times
+    let t0 = T { i: 0, last: [], total: 0, p: (1, 2), q: P { x: 0, y: 10 } }
+    let t = t0 ▷ evolve(1000, step)
+    print("{t.i} {t.last} {t.total}")
+    // a tuple and a record read from the base, a nested `with`
+    let c = T { i: 6, last: [], total: 0, p: (0, 0), q: P { x: 0, y: 1 } }
+    let d = { c with p: (c.i, c.i + 1), q: P { x: c.i, y: c.q.y + c.i } }
+    print((d.p, d.q))
+    let e = { d with q: { d.q with y: d.i * 10 } }
+    print(e.q)
+    // the list replaced built from itself
+    let g = grown(T { i: 9, last: [1, 2], total: 0, p: (3, 4), q: P { x: 0, y: 2 } })
+    print((g.last, g.p))
+    let h = moved(g)
+    print((h.last, h.q))
+}

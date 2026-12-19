@@ -1,0 +1,36 @@
+module main
+
+// all and any over truth values worked out element by element, and sort
+// of short lists (every length to 17, duplicates and negative numbers).
+
+fn next(x: i64) -> i64 { (x * 1103515245 + 12345) % 2147483648 }
+
+fn shuffled(n: i64, x: i64, acc: [i64]) -> [i64] {
+    if n == 0 { acc } else { shuffled(n - 1, next(x), push(acc, next(x) % 11 - 5)) }
+}
+
+fn perm_ok(cells: [i64]) -> bool { all(sort(cells) == ⍳ 9 + 1) }
+
+fn main() {
+    let xs = [3 1 4 1 5 9 2 6 5]
+    print(all(xs > 0))
+    print(all(xs > 1))
+    print(any(xs > 8))
+    print(any(xs > 9))
+    print(all(⍳ 0 > 5))
+    print(any(⍳ 0 > 5))
+    print(all(⍳ 100000 ¨ (i => i * i >= 0)))
+    print(any(⍳ 100000 ¨ (i => i == 99999)))
+    print(perm_ok([9 8 7 6 5 4 3 2 1]))
+    print(perm_ok([1 2 3 4 5 6 7 9 9]))
+    print(perm_ok([5 3 4 6 7 8 9 1 2]))
+    print(⍳ 18 ¨ (n => {
+        let s = sort(shuffled(n, n * 7 + 1, []))
+        let ok = ⍳ n ¨ (i => i == 0 or s[i - 1] <= s[i])
+        all(ok)
+    }))
+    print(sort(shuffled(9, 3, [])))
+    print(sort(shuffled(16, 5, [])))
+    print(sort(shuffled(17, 8, [])))
+    print(sort([2 -1 2 -1 0]))
+}

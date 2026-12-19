@@ -38,7 +38,7 @@ tea time
 
 Integers are 64-bit `i64`, floats are `f64` and truth values are `bool`. Text is `str`.
 
-`and` and `or` look at their right side only when it decides the answer, as in C and Rust: `len(xs) > 0 and xs[0] == "x"` never reads `xs[0]` of an empty list. On lists of truth values they work element by element.
+`and` and `or` look at their right side only when it decides the answer, as in C and Rust: `len(xs) > 0 and xs[0] == "x"` never reads `xs[0]` of an empty list. On lists of truth values they work element by element. A `let` read only there is computed only then too, when its value has no effects (no printing, files or programs): with `let first = xs[0]` before it, `len(xs) > 0 and first == "x"` is just as safe, and `all(rows ¨ ok) and all(columns ¨ ok)` builds no `columns` once a row fails.
 
 ## Let bindings
 
@@ -61,6 +61,30 @@ fn main() {
 ```
 
 Mimic has no shadowing: you cannot declare the same name twice in one function. To change a value, ask for it explicitly with `let mut`.
+
+`area += 1` is a shorter `area = area + 1`; `-=`, `×=` and `÷=` work the same way.
+
+A value the whole module shares is a constant, written at the top level with `const` (glyph `≝`). It is worked out once and its name can be used anywhere an expression can:
+
+```mimic run
+module main
+
+const width: f64 = 80.0
+const height = 24
+const area: f64 = width * height
+
+fn main() {
+    print(area)
+    print(width / 2.0)
+}
+```
+
+```output
+1920.0
+40.0
+```
+
+A constant's value can use other constants and pure functions, but nothing with effects (no printing, files or random numbers): that is a function's job.
 
 ## Functions
 

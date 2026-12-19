@@ -1,0 +1,12 @@
+module main
+
+// bytes::from(flatten(⍳ n ¨ f)) with a lambda capturing: the blocks' bytes in
+// order, blocks of different lengths, an empty one
+
+fn block(key: [i64], b: i64) -> [i64] { ⍳ (b % 5) ¨ (j => (key[j % 3] * b + j) % 256) }
+
+fn main() {
+    let key = [7 11 13]
+    let bs = bytes::from(flatten(⍳ 20000 ¨ (b => block(key, b))))
+    print((≢ bs, ⍳ (≢ bs) ¨ (i => bs[i] * (i % 7 + 1)) ▷ +/, bs ↑ 12))
+}

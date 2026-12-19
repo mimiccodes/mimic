@@ -1,0 +1,21 @@
+// expect-panic: bytes::from: 510 at index 0 is not a byte (0 … 255)
+module main
+
+// a weighted mean with a negative weight may leave its values' range:
+// still checked
+fn at(img: [u8], x: i64, y: i64) -> i64 {
+    img[clamp(y, 0, 59) * 80 + clamp(x, 0, 79)]
+}
+
+fn main() {
+    let img = bytes::from(⍳ 4800 ¨ (i => if i % 2 == 0 { 255 } else { 0 }))
+    let w = [2 ¯1]
+    let out = bytes::from(⍳ 4800 ¨ (i => {
+        let (x, y) = (i % 80, i div 80)
+        let q = ⍳ 2 ¨ (j => at(img, x + j, y))
+        let num = w * q ▷ +/
+        let den = w ▷ +/
+        num div den
+    }))
+    print(out ▷ +/)
+}

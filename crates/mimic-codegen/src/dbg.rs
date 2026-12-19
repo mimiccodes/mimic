@@ -174,7 +174,20 @@ impl<'ctx> Cg<'ctx, '_> {
             None => d.b.create_auto_variable(scope, name, file, line, ty, true, DIFlags::ZERO, 0),
         };
         let loc = d.b.create_debug_location(self.ctx, line.max(1), 0, scope, None);
-        d.b.insert_declare_at_end(slot, Some(var), Some(d.b.create_expression(vec![])), loc, bb);
+        // (straight through LLVM's C interface: since LLVM 19 this makes a
+        // debug record, not an instruction, and inkwell's wrapper takes it
+        // for an instruction: an assertion fails in a debug build)
+        use inkwell::values::AsValueRef;
+        unsafe {
+            inkwell::llvm_sys::debuginfo::LLVMDIBuilderInsertDeclareRecordAtEnd(
+                d.b.as_mut_ptr(),
+                slot.as_value_ref(),
+                var.as_mut_ptr(),
+                d.b.create_expression(vec![]).as_mut_ptr(),
+                loc.as_mut_ptr(),
+                bb.as_mut_ptr(),
+            );
+        }
     }
 
     /// The debug type of a value kept in registers, with its size and

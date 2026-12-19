@@ -1,0 +1,7 @@
+// expect-error: E0412 this pattern is a text of 2 bytes, but the value is one byte of a text
+module main
+
+fn main() {
+    let w = "->"
+    print(match w[0] { "->" => 1, _ => 0 })
+}

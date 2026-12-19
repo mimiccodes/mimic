@@ -1,0 +1,267 @@
+module main
+
+// loops compiled through the Mimic IR: a `for` over a range or a list, a
+// `while`, `break` (from the body and from inside its branches), `+=`, and
+// the `let mut` variables they change (numbers, truth values, a short list
+// in registers, lists and text on the heap, alone or with numbers), with
+// `if`s changing them
+
+type P = { x: i64, ys: [i64] }
+
+fn sum_range(a: i64, b: i64) -> i64 {
+    let mut s = 0
+    for i in a ‥ b {
+        s += i * i
+    }
+    s
+}
+
+fn sum_list(xs: [i64]) -> i64 {
+    let mut s = 0
+    let mut odd = 0
+    for x in xs {
+        s += x
+        if x % 2 == 1 { odd += 1 }
+    }
+    s * 100 + odd
+}
+
+fn mean(xs: [f64]) -> f64 {
+    let mut t = 0.0
+    for i in 0 ‥ ≢ xs {
+        t += xs[i]
+    }
+    t / (≢ xs)
+}
+
+fn first_div(n: i64) -> i64 {
+    let mut d = 2
+    let mut found = n
+    while d * d <= n {
+        if n % d == 0 {
+            found = d
+            break
+        }
+        d += 1
+    }
+    found
+}
+
+// the condition is not asked again once it broke (xs[i] past the end)
+fn find(xs: [i64], want: i64) -> i64 {
+    let mut i = 0
+    let mut at = ¯1
+    while xs[i] != want {
+        i += 1
+        if i == ≢ xs {
+            break
+        } else if xs[i] == want {
+            at = i
+        }
+    }
+    if at < 0 and xs[0] == want { 0 } else { at }
+}
+
+fn classify(xs: [i64]) -> i64 {
+    let mut neg = 0
+    let mut small = 0
+    let mut big = 0
+    let mut seen_big = false
+    for x in xs {
+        if x < 0 {
+            neg += 1
+        } else if x < 10 {
+            small += 1
+        } else {
+            big += x
+            seen_big = true
+        }
+    }
+    if seen_big { neg * 10000 + small * 100 + big } else { ¯1 }
+}
+
+fn evens(n: i64) -> [i64] {
+    let mut out = [0]
+    for i in 1 ‥ n {
+        if i % 2 == 0 {
+            out = push(out, i * 3)
+        }
+    }
+    out
+}
+
+fn squares(n: i64) -> [i64] {
+    let mut xs = 0 ⥊ [n]
+    for i in 0 ‥ n {
+        xs[i] = i * i
+    }
+    xs
+}
+
+fn table(n: i64) -> i64 {
+    let mut t = 0 ⥊ [n * n]
+    for r in 0 ‥ n {
+        for c in 0 ‥ n {
+            t[r * n + c] = r * 10 + c
+        }
+    }
+    let mut s = 0
+    for r in 1 ‥ n - 1 {
+        for c in 1 ‥ n - 1 {
+            s += t[r * n + c] * 4 - t[(r - 1) * n + c] - t[(r + 1) * n + c] - t[r * n + c - 1] - t[r * n + c + 1]
+        }
+    }
+    s + t[n * n - 1]
+}
+
+fn hist(xs: [i64]) -> [i64] {
+    let mut h = [0 0 0 0]
+    for x in xs {
+        h[x % 4] += 1
+    }
+    h
+}
+
+fn join(ws: [str]) -> str {
+    let mut out = ""
+    for w in ws {
+        out += w + ","
+    }
+    out
+}
+
+fn collatz(n0: i64) -> i64 {
+    let mut n = n0
+    let mut steps = 0
+    while n > 1 {
+        if n % 2 == 0 { n = n div 2 } else { n = 3 * n + 1 }
+        steps += 1
+    }
+    steps
+}
+
+fn count_to(limit: i64) -> i64 {
+    let mut k = 0
+    while true {
+        k += 1
+        if k == limit { break }
+    }
+    k
+}
+
+fn pairs(n: i64) -> i64 {
+    let mut count = 0
+    for a in 0 ‥ n {
+        for b in a ‥ n {
+            if a + b > n { break }
+            count += 1
+        }
+    }
+    count
+}
+
+
+fn build(xs: [i64]) -> [i64] {
+    let mut out = xs
+    let mut i = 0
+    while i < ≢ xs {
+        let pair = [xs[i], xs[i] * 10]
+        if xs[i] < 0 { break }
+        out = concat(out, pair)
+        i = i + 1
+    }
+    out
+}
+
+fn split(xs: [i64]) -> i64 {
+    let mut pos = [0]
+    let mut neg = [0]
+    let mut zeros = 0
+    for x in xs {
+        if x > 0 {
+            pos = push(pos, x)
+        } else if x < 0 {
+            neg = push(neg, x)
+        } else {
+            zeros += 1
+        }
+    }
+    ≢ pos * 10000 + ≢ neg * 100 + zeros + pos[≢ pos - 1] - neg[≢ neg - 1]
+}
+
+fn upto(n: i64) -> [i64] {
+    let mut out = [1]
+    let mut k = 1
+    while k < n {
+        k *= 2
+        out = push(out, k)
+    }
+    out
+}
+
+fn text(ws: [str]) -> str {
+    let mut t = "start"
+    for w in ws {
+        let piece = t + "/" + w
+        if w == "stop" { break }
+        t = piece
+    }
+    t
+}
+
+fn rec(n: i64) -> i64 {
+    let mut p = P { x: 0, ys: [0] }
+    let mut s = 0
+    for i in 0 ‥ n {
+        p = { p with x: p.x + i, ys: push(p.ys, i) }
+        s += i
+    }
+    p.x + ≢ p.ys + s
+}
+
+fn swap(n: i64) -> [i64] {
+    let mut a = [1]
+    let mut b = [2]
+    for i in 0 ‥ n {
+        let t = a
+        a = push(b, i)
+        b = t
+    }
+    concat(a, b)
+}
+
+fn main() {
+    print(sum_range(0, 10))
+    print(sum_range(5, 3))
+    print(sum_list([1 2 3 4 5]))
+    print(sum_list([]))
+    print(mean([1.0 2.0 4.5]))
+    print(first_div(91))
+    print(first_div(97))
+    print(find([4 8 15 16 23 42], 16))
+    print(find([4 8 15], 99))
+    print(find([4 8 15], 4))
+    print(classify([¯3 5 12 ¯1 7 30]))
+    print(classify([1 2]))
+    print(evens(11))
+    print(squares(5))
+    print(table(4))
+    print(hist([1 2 3 4 5 6 7 8 9]))
+    print(join(["a" "bb" "ccc"]))
+    print(collatz(27))
+    print(count_to(5))
+    print(pairs(6))
+    for i in 0 ‥ 3 {
+        print(i * 7)
+    }
+    let base = [1 2 ¯3 4]
+    print(build(base))
+    print(base)
+    print(build([5 6]))
+    print(split([3 ¯1 0 4 ¯7 0 9]))
+    print(upto(100))
+    print(text(["x" "y" "stop" "z"]))
+    print(text(["x"]))
+    print(rec(5))
+    print(swap(5))
+}

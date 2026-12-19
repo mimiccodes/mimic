@@ -1,14 +1,16 @@
 ---
-title: No loops
-description: How Mimic replaces for and while with each, gather, trail, evolve, settle, arms and recursion.
+title: Loops and loop words
+description: Iteration with each, gather, trail, evolve, settle, arms and recursion, and the plain loops for, while and break.
 order: 4
 ---
 
-# No loops
+# Loops and loop words
 
-Mimic has no `for` or `while`. That is deliberate:
+Most iteration in Mimic is written with array operations and a handful of loop *words*, and it pays to reach for them first:
 * **Parallelism.** A loop forces one step after another. Array operations and the loop words below say *what* to compute, which leaves the compiler free to spread the work over every core.
 * **Safety.** Many bug types simply can't happen: off-by-one indices, forgotten increments, loops that never end by accident.
+
+For work that really is one step after another (a parser walking its input, a simulation's state, a search), there are also plain loops: `for`, `while` and `break` ([below](#for-while-and-break)). They run on one core, in order.
 
 | You want to… | Use |
 |---|---|
@@ -19,6 +21,7 @@ Mimic has no `for` or `while`. That is deliberate:
 | repeat until a condition holds | `x ▷ settle(step, done)` |
 | split work in two, recursively | `arms (…) { … arm(…) … }` |
 | anything else | a recursive function |
+| step by step, changing variables | `for`, `while`, `break` |
 
 ## each: `¨`
 
@@ -64,7 +67,7 @@ fn gcd(a: i64, b: i64) -> i64 { if b == 0 { a } else { gcd(b, a % b) } }
 6
 ```
 
-`gather` may combine elements in any grouping to work in parallel, so the function must be **associative**: `f(f(a, b), c)` must equal `f(a, f(b, c))`. `+`, `×`, `max` and `min` all are. The glyph form is `∕`.
+`gather` may combine elements in any grouping to work in parallel, so the function must be **associative**: `f(f(a, b), c)` must equal `f(a, f(b, c))`. `+`, `×`, `max` and `min` all are. The glyph form is `∕`. Over integers, `gather` with an operator (`gather(|)`, or `(a, b) => a | b`; also `+ × max min & ^`) of a list computed element by element (`xs ¨ f ▷ gather(…)`) makes no list: each element is combined as it is computed.
 
 ## trail: running results
 
@@ -151,6 +154,53 @@ fn main() {
 ```
 
 The glyph form is `⋔`.
+
+## for, while and break
+
+A loop changes `let mut` variables of its function, one step after another:
+
+```mimic run
+module main
+
+fn main() {
+    let mut total = 0
+    for i in 1 ‥ 11 {
+        total += i
+    }
+    print(total)
+
+    let mut n = 27
+    let mut steps = 0
+    while n > 1 {
+        if n % 2 == 0 { n = n div 2 } else { n = 3 * n + 1 }
+        steps += 1
+    }
+    print(steps)
+
+    let mut first = ¯1
+    for x in [4 9 16 25] {
+        if x > 10 {
+            first = x
+            break
+        }
+    }
+    print(first)
+}
+```
+
+```output
+55
+111
+16
+```
+
+* `for i in a ‥ b` counts from `a` up to, not including, `b`; `for x in xs` takes each element of a list.
+* `while cond { … }` runs while `cond` holds; `break` leaves the innermost loop.
+* The glyphs are `∀` (`for`), `⟳` (`while`) and `↯` (`break`).
+* `total += i` is `total = total + i`; `-=`, `×=` (`*=`) and `÷=` (`/=`) work the same way, and on an element too: `counts[k] += 1`. The glyph spellings are `+↩ -↩ ×↩ ÷↩`.
+* A loop may change only its own function's `let mut` variables, and a lambda is a function of its own: a `break` inside one is an error (E0216).
+
+A loop is sequential. When the steps don't depend on each other, `¨` and the reductions above do the same work on every core.
 
 ## Recursion
 

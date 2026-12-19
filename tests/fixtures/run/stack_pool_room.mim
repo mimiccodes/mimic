@@ -1,0 +1,39 @@
+module main
+
+// stacks popped back past a pool's edge keep their block's room: pushed
+// again they grow in place, into the next pool and past the pools, and
+// freed they go back to their own pool (many stacks made one after another)
+
+fn fill(s: [str], i: i64, n: i64) -> [str] {
+    if i == n { s } else { fill(push(s, "w{i}"), i + 1, n) }
+}
+
+fn empty(s: [str], k: i64) -> [str] {
+    if k == 0 { s } else { empty(s ↓ ¯1, k - 1) }
+}
+
+fn trim(t: str, k: i64) -> str {
+    if k == 0 { t } else { trim(t ↓ ¯1, k - 1) }
+}
+
+// up to 9, down to 2, up to n, down to 0, `rounds` times over
+fn churn(rounds: i64, n: i64, total: i64) -> i64 {
+    if rounds == 0 { total } else {
+        let a = empty(fill([], 0, 9), 7)
+        let b = fill(a, 2, n)
+        let c = empty(b, n)
+        churn(rounds - 1, n, total + ≢ b + ≢ c + ≢ a)
+    }
+}
+
+fn main() {
+    print(churn(20000, 5, 0))
+    print(churn(2000, 40, 0))
+    let s = empty(fill([], 0, 9), 7)
+    print(s)
+    let t = fill(s, 2, 12)
+    print("{≢ t} {t[11]} {t[0]}")
+    let w = trim("abcdefghijklmnopqrstuvwxyz", 24)
+    print(w)
+    print(w + "-and-more-text-than-sixteen-bytes" + "!")
+}

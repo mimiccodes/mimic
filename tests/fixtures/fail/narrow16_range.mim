@@ -1,0 +1,10 @@
+// expect-panic: bytes::from: 400 at index 77777 is not a byte (0 … 255)
+module main
+
+// a map over bytes in 16-bit code still stops at a number that is not a
+// byte, with its value and index
+fn main() {
+    let img = bytes::from(⍳ 100000 ¨ (i => if i == 77777 { 200 } else { i % 100 }))
+    let out = bytes::from(img ¨ (p => p * 2))
+    print(out ▷ +/)
+}

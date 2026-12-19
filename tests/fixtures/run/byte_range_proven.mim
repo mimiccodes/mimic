@@ -1,0 +1,118 @@
+module main
+
+// A map writing bytes whose result range analysis proves 0 … 255 stores it
+// without a check: a byte of a list of bytes is 0 … 255 (in a function
+// called too), a blend `a × (k - f) + b × f` with f in 0 … k lies between
+// k times the least and k times the largest of a and b (bilinear scaling's
+// weights), and `⍳ n ¨ (j => e) ▷ +/` between n times e's ends
+
+fn blend(a: [u8], b: [u8], n: i64) -> [u8] {
+    bytes::from(⍳ n ¨ (i => {
+        let f = i % 256
+        (a[i] * (256 - f) + b[i] * f) >> 8
+    }))
+}
+
+// either way round, and a blend of blends (two passes of bilinear scaling)
+fn bilinear(src: [u8], n: i64) -> [u8] {
+    bytes::from(⍳ n ¨ (i => {
+        let fx = i * 7 & 255
+        let fy = i * 13 & 255
+        let top = (256 - fx) * src[i] + fx * src[(i + 1) % n]
+        let bot = src[(i + 2) % n] * (256 - fx) + src[(i + 3) % n] * fx
+        (top * (256 - fy) + bot * fy + 32768) >> 16
+    }))
+}
+
+// a byte read through another list of bytes (a table)
+fn mapped(img: [u8], lut: [u8], n: i64) -> [u8] {
+    bytes::from(⍳ n ¨ (i => lut[img[i]]))
+}
+
+// weights in 0 … 300 (proven), and a blend whose two weights have other
+// names (not proven: checked as before, with the same results)
+fn wide(a: [u8], b: [u8], n: i64) -> [u8] {
+    bytes::from(⍳ n ¨ (i => {
+        let f = i % 301
+        (a[i] * (300 - f) + b[i] * f) div 300
+    }))
+}
+
+fn named(a: [u8], b: [u8], n: i64) -> [u8] {
+    bytes::from(⍳ n ¨ (i => {
+        let f = i % 256
+        let g = i % 256
+        (a[i] * (256 - f) + b[i] * g) >> 8
+    }))
+}
+
+// values that may be negative
+fn centred(a: [u8], b: [u8], n: i64) -> [u8] {
+    bytes::from(⍳ n ¨ (i => {
+        let f = i % 256
+        ((a[i] - 128) * (256 - f) + (b[i] - 128) * f) div 256 + 128
+    }))
+}
+
+fn at(img: [u8], x: i64, y: i64) -> i64 {
+    img[clamp(y, 0, 299) * 300 + clamp(x, 0, 299)]
+}
+
+// a 3×3 box (a sum of 9 bytes, divided by 9), a 5×5 Gaussian (weights of
+// a list of numbers), a Sobel magnitude
+fn boxed(img: [u8], n: i64) -> [u8] {
+    bytes::from(⍳ n ¨ (i => {
+        let (x, y) = (i % 300, i div 300)
+        (⍳ 9 ¨ (j => at(img, x + j % 3 - 1, y + j div 3 - 1)) ▷ +/) div 9
+    }))
+}
+
+fn gauss(img: [u8], n: i64) -> [u8] {
+    let g = [1 4 6 4 1]
+    bytes::from(⍳ n ¨ (i => {
+        let (x, y) = (i % 300, i div 300)
+        (⍳ 25 ¨ (j => g[j div 5] * g[j % 5] * at(img, x + j % 5 - 2, y + j div 5 - 2)) ▷ +/) div 256
+    }))
+}
+
+fn sobel(img: [u8], n: i64) -> [u8] {
+    let sx = [¯1 0 1 ¯2 0 2 ¯1 0 1]
+    let sy = [¯1 ¯2 ¯1 0 0 0 1 2 1]
+    bytes::from(⍳ n ¨ (i => {
+        let (x, y) = (i % 300, i div 300)
+        let a = ⍳ 9 ¨ (j => sx[j] * at(img, x + j % 3 - 1, y + j div 3 - 1)) ▷ +/
+        let b = ⍳ 9 ¨ (j => sy[j] * at(img, x + j % 3 - 1, y + j div 3 - 1)) ▷ +/
+        (∣ a + ∣ b) ⌊ 255
+    }))
+}
+
+fn sums(out: [u8]) -> str {
+    let check = ⍳ (≢ out) ¨ (i => out[i] * (i % 7 + 1)) ▷ +/
+    "{≢ out} {out ▷ +/} {check}"
+}
+
+fn main() {
+    let n = 100000
+    let a = bytes::from(⍳ n ¨ (i => i * 31 % 256))
+    let b = bytes::from(⍳ n ¨ (i => (i * 17 + i div 256) % 256))
+    let lut = bytes::from(⍳ 256 ¨ (v => 255 - v))
+    print(sums(blend(a, b, n)))
+    print(sums(bilinear(a, n)))
+    print(sums(mapped(a, lut, n)))
+    print(sums(wide(a, b, n)))
+    print(sums(named(a, b, n)))
+    print(sums(centred(a, b, n)))
+    let img = bytes::from(⍳ 90000 ¨ (i => (i % 300 * 7 + i div 300 * 13 + i * i % 31) % 256))
+    print(sums(boxed(img, 90000)))
+    print(sums(gauss(img, 90000)))
+    print(sums(sobel(img, 90000)))
+    // the ends: all 0, all 255
+    let zero = bytes::from(⍳ n ¨ (_ => 0))
+    let full = bytes::from(⍳ n ¨ (_ => 255))
+    print(sums(blend(zero, full, n)))
+    print(sums(blend(full, full, n)))
+    print(sums(bilinear(full, n)))
+    let white = bytes::from(⍳ 90000 ¨ (_ => 255))
+    print(sums(boxed(white, 90000)))
+    print(sums(gauss(white, 90000)))
+}

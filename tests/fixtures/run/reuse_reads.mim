@@ -1,0 +1,66 @@
+module main
+
+// Reads made again from the same values are reused (the IR's reuse pass):
+// a queue's head read by each of several helpers that take the state whole,
+// across pushes onto that queue. What must not be reused: a read after a
+// `put` to the same list, a field a `with` sets or one branch changes, a
+// read of an element a `push` added, and a call with effects.
+
+fn w() -> i64 { 4 }
+
+type Q = { head: i64, queue: [i64], seen: [i64], sum: i64, scale: f64 }
+
+// neighbour d of the cell at the head, queued when not seen yet
+fn look(s: Q, d: i64) -> Q {
+    let c = s.queue[s.head]
+    let (x, y) = (c % w(), c div w())
+    let (nx, ny) = if d == 0 { (x - 1, y) } else if d == 1 { (x + 1, y) } else if d == 2 { (x, y - 1) } else { (x, y + 1) }
+    if nx < 0 or ny < 0 or nx >= w() or ny >= w() { s } else {
+        let t = ny * w() + nx
+        if s.seen[t] >= 0 { s } else {
+            { s with seen: put(s.seen, t, s.seen[c] + 1), queue: push(s.queue, t), sum: s.sum + c }
+        }
+    }
+}
+
+fn expand(s: Q) -> Q { { look(look(look(look(s, 0), 1), 2), 3) with head: s.head + 1 } }
+
+// a put between two reads of the same element: the second sees the put
+fn bump(s: Q) -> Q {
+    let c = s.queue[s.head]
+    let before = s.seen[c]
+    let s2 = { s with seen: put(s.seen, c, before + 100) }
+    { s2 with sum: s2.sum + s2.seen[c] - before }
+}
+
+// a field one branch changes and the other leaves: read after, not reused
+fn maybe(s: Q, k: i64) -> Q {
+    let a = s.sum
+    let s2 = if k % 2 == 0 { { s with sum: a + 7 } } else { s }
+    { s2 with sum: s2.sum + a, scale: s2.scale * 1.5 }
+}
+
+// the element a push adds, read after a read of the list before it
+fn grown(xs: [i64], i: i64) -> i64 {
+    let a = xs[i]
+    let ys = push(xs, 50)
+    a + ys[i] + ys[≢ xs]
+}
+
+fn shout(x: i64) -> i64 {
+    print("shout {x}")
+    x * 2
+}
+
+fn main() {
+    let n = w() * w()
+    let s0 = Q { head: 0, queue: [5], seen: put(⍳ n ¨ (_ => ¯1), 5, 0), sum: 0, scale: 1.0 }
+    let s = s0 ▷ settle(expand, s => s.head == ≢ s.queue)
+    print("{s.queue} {s.seen} {s.sum}")
+    let b = bump({ s with head: 3 })
+    print("{b.seen[s.queue[3]]} {b.sum}")
+    let m = (s ▷ evolve(3, t => maybe(t, t.sum)))
+    print("{m.sum} {m.scale}")
+    print(grown([1 2 3], 1))
+    print(shout(3) + shout(3))
+}

@@ -1,0 +1,23 @@
+module main
+
+// ≢ words(s), counted without making the words, against the words made;
+// and lines, with \r\n endings and a last line without one.
+
+fn check(s: str) {
+    let ws = words(s)
+    print("{≢ words(s)} {≢ ws} [{join(ws, "|")}]")
+}
+
+fn main() {
+    check("")
+    check("   ")
+    check("one")
+    check("  two  words  ")
+    check("tab\tsep\nnew line\r\nand\x0bvertical\x0cfeed")
+    check("héllo wörld ✓ 😀")
+    check("a" + char_of(0) + "b")
+    let ls = lines("first\r\nsecond\n\nfourth")
+    print("{≢ ls} [{join(ls, "|")}]")
+    print(≢ lines("only\n"))
+    print(lines("x\ny") ¨ (l => ≢ l))
+}

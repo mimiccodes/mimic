@@ -62,7 +62,7 @@ jobs:
       # closes only when there are none), not a reason to block a merge
       - name: The held-out set
         continue-on-error: true
-        run: '"$(command -v python3 || command -v python)" bench/run.py --heldout --runs 3 --json heldout.json'
+        run: '"$(command -v python3 || command -v python)" bench/run.py --heldout --system-cc --runs 3 --json heldout.json'
 
       - name: Results
         if: always()

@@ -1,0 +1,66 @@
+module main
+
+// Rows and records read from a parameter, compiled by the Mimic IR: borrowed
+// from the parameter while it lives (the whole call), and kept with a
+// reference of their own wherever they leave the call or outlive a read.
+
+type Pair = { a: [i64], b: i64 }
+type Box = { row: [i64], tag: str }
+
+fn cell(grid: [[i64]], r: i64, c: i64) -> i64 {
+    let n = ≢ grid
+    if r >= 0 and r < n and c >= 0 and c < ≢ grid[r] { grid[r][c] } else { 0 }
+}
+
+fn around(grid: [[i64]], r: i64, c: i64) -> i64 {
+    cell(grid, r - 1, c) + cell(grid, r + 1, c) + cell(grid, r, c - 1) + cell(grid, r, c + 1)
+}
+
+// a row yielded by an `if`, after it was read
+fn pick(grid: [[i64]], k: i64) -> [i64] {
+    let first = grid[0]
+    let s = first ▷ +/
+    if s > k { first } else { grid[≢ grid - 1] }
+}
+
+// a row put in a record, and a row changed by `put` and `push`
+fn boxed(grid: [[i64]], r: i64) -> Pair {
+    let row = grid[r]
+    Pair { a: row, b: row ▷ +/ }
+}
+
+fn bumped(grid: [[i64]], r: i64) -> [i64] {
+    let row = grid[r]
+    push(put(row, 0, row[0] + 100), 7)
+}
+
+fn rows_of(grid: [[i64]]) -> [[i64]] {
+    push(push([], grid[1]), grid[0])
+}
+
+// a record's list read from a list of records parameter
+fn tags(bs: [Box], i: i64) -> i64 {
+    let b = bs[i]
+    (b.row ▷ +/) + ≢ b.tag
+}
+
+fn total(grid: [[i64]]) -> i64 {
+    (Pair { a: [], b: 0 } ▷ evolve(≢ grid, p => { p with b: p.b + (grid[≢ p.a] ▷ +/), a: push(p.a, 0) })).b
+}
+
+fn main() {
+    let grid = ⍳ 4 ¨ (r => ⍳ 5 ¨ (c => r * 5 + c))
+    print(⍳ 4 ¨ (r => ⍳ 5 ¨ (c => around(grid, r, c))))
+    print(pick(grid, 5))
+    print(pick(grid, 100))
+    let p = boxed(grid, 2)
+    print(p.a)
+    print(p.b)
+    print(bumped(grid, 1))
+    print(grid[1])
+    print(rows_of(grid))
+    let bs = [Box { row: [1, 2, 3], tag: "ab" }, Box { row: [4], tag: "xyz" }]
+    print(tags(bs, 0) + tags(bs, 1))
+    print(total(grid))
+    print(grid)
+}

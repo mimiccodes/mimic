@@ -1,0 +1,50 @@
+module main
+
+// A function calling itself for a tuple, then storing into the list it
+// got back (`let mut c = p` then `c[i] = root`): the list keeps its type,
+// and the tuple from each branch is returned as its parts.
+
+fn find(parent: [i64], i: i64) -> ([i64], i64) {
+    if parent[i] == i { (parent, i) } else {
+        let (p, root) = find(parent, parent[i])
+        let mut compressed = p
+        compressed[i] = root
+        (compressed, root)
+    }
+}
+
+fn scaled(xs: [f64], k: i64) -> ([f64], f64) {
+    match k {
+        0 => (xs, 0.0),
+        _ => {
+            let (ys, total) = scaled(xs, k - 1)
+            let mut zs = ys
+            zs[k - 1] = zs[k - 1] * 2.0
+            (zs, total + zs[k - 1])
+        }
+    }
+}
+
+fn names(ws: [str], k: i64) -> ([str], i64) {
+    if k == 0 { (ws, 0) } else {
+        let (vs, n) = names(ws, k - 1)
+        let mut us = vs
+        us[k - 1] = us[k - 1] + "!"
+        (us, n + len(us[k - 1]))
+    }
+}
+
+fn main() {
+    let (p, r) = find([1 2 3 4 4 0], 0)
+    print(r)
+    print(p)
+    let (p2, r2) = find(p, 5)
+    print(r2)
+    print(p2)
+    let (ys, t) = scaled([1.5 2.0 3.0], 3)
+    print(ys)
+    print(t)
+    let (vs, n) = names(["a" "bc"], 2)
+    print(vs)
+    print(n)
+}

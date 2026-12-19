@@ -47,8 +47,21 @@ mim_val *mim_take_put(mim_val *xs, mim_val *k, mim_val *v) {
     return mim_std_put_own(xs, k, v);
 }
 
-/* concat(xs, ys), xs owned */
+/* concat(xs, ys), xs owned: a list of references held once grows in place
+ * by ys's references (a list of texts, records or lists put together piece
+ * by piece, as `flatten(⍳ n ¨ f)` does, was copied whole for each piece) */
 mim_val *mim_take_concat(mim_val *xs, mim_val *ys) {
+    if (own_handles(xs) && ys && ys != xs && ys->rank == 1 && (ys->dtype == MIM_BOXED || ys->len == 0)) {
+        int64_t n = xs->len, m = ys->len;
+        if (m == 0) return xs;
+        xs = grow_owned(xs, n + m);
+        mim_val **d = (mim_val **)xs->data + n, **s = (mim_val **)ys->data;
+        for (int64_t j = 0; j < m; j++) {
+            mim_retain(s[j]);
+            d[j] = s[j];
+        }
+        return xs;
+    }
     return mim_std_concat_own(xs, ys);
 }
 
@@ -258,7 +271,10 @@ mim_val *mim_shrink_own(mim_val *xs, int64_t k, int32_t drop) {
         int64_t from = (!drop && k < 0) || (drop && k >= 0) ? len - keep : 0;
         int dt = xs->dtype;
         int c_old = size_class(payload_bytes(dt, len)), c_new = size_class(payload_bytes(dt, keep));
-        if (c_old == c_new || (c_old >= SIZE_CLASSES && c_new >= SIZE_CLASSES)) {
+        /* (a pooled block into a smaller pool: the block is bigger than
+         * that pool's, which is no harm there; a stack popped back and
+         * forth over a pool's edge was copied at each pop) */
+        if (c_old == c_new || (c_old >= SIZE_CLASSES && c_new >= SIZE_CLASSES) || c_old < SIZE_CLASSES) {
             size_t es = elsize(dt);
             if (IS_HANDLES(xs)) {
                 mim_val **h = (mim_val **)xs->data;
@@ -266,6 +282,10 @@ mim_val *mim_shrink_own(mim_val *xs, int64_t k, int32_t drop) {
                 for (int64_t i = from + keep; i < len; i++) mim_release(h[i]);
             }
             if (from) memmove(xs->data, (char *)xs->data + from * es, (size_t)keep * es);
+            /* a pooled block into a smaller pool's length: its own pool's
+             * room recorded, so it goes back there when freed (numbers of
+             * 8 bytes are freed by the compiled code, by length: as before) */
+            if (c_new < c_old && c_old < SIZE_CLASSES && !xs->desc && dt != MIM_I64 && dt != MIM_F64) xs->desc = (const mim_desc *)(uintptr_t)class_bytes[c_old];
             xs->len = keep;
             if (es == 1) ((char *)xs->data)[keep] = 0;
             return xs;
@@ -276,6 +296,54 @@ mim_val *mim_shrink_own(mim_val *xs, int64_t k, int32_t drop) {
     mim_release(kv);
     mim_release(xs);
     return r;
+}
+/* `xs ↑ k` and `xs ↓ k` of a list the compiled code lends, the count a
+ * plain integer: what mim_prim2 gives, with no box made for the count (a
+ * merge sort's halves, `xs ↑ mid` and `xs ↓ mid`, made one per call). */
+mim_val *mim_take_drop_i(mim_val *a, int64_t n, int32_t drop) {
+    need(a, "primitive");
+    if (a->rank == 0) mim_panic("take/drop expects a vector on the left");
+    int64_t len = dim_of(a, 0), k = n < 0 ? -n : n;
+    if (k > len) k = len;
+    if (a->rank >= 2) {
+        if (!drop) return n >= 0 ? slice_rows(a, 0, k) : slice_rows(a, len - k, k);
+        return n >= 0 ? slice_rows(a, k, len - k) : slice_rows(a, 0, len - k);
+    }
+    if (!drop) return n >= 0 ? slice(a, 0, k) : slice(a, len - k, k);
+    return n >= 0 ? slice(a, k, len - k) : slice(a, 0, len - k);
+}
+/* `f(chars(s), …)` where f only reads the list (codegen's chars views):
+ * whether s is all ASCII, so that its i-th character is its i-th byte and
+ * f can read s itself (s is text: the compiler checked its type) */
+static mim_val *ascii1(unsigned char c);
+static mim_val **g_ascii1;
+int64_t mim_text_ascii(mim_val *s) {
+    const unsigned char *a = (const unsigned char *)s->data;
+    int64_t n = s->len, i = 0;
+    uint64_t acc = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, a + i, 8);
+        acc |= w;
+    }
+    for (; i < n; i++) acc |= a[i];
+    return (acc & 0x8080808080808080ull) == 0;
+}
+/* the shared one-letter strings, every ASCII one made: what such a view's
+ * `cs[i]` reads (byte i of the text, an index into this table) */
+static int g_ascii_full;
+mim_val **mim_ascii_table(void) {
+    if (!__atomic_load_n(&g_ascii_full, __ATOMIC_ACQUIRE)) {
+        for (int c = 0; c < 128; c++) ascii1((unsigned char)c);
+        __atomic_store_n(&g_ascii_full, 1, __ATOMIC_RELEASE);
+    }
+    return __atomic_load_n(&g_ascii1, __ATOMIC_ACQUIRE);
+}
+/* `cs[i]` of such a view out of bounds: the list's own error */
+void mim_text_index_fail(mim_val *s, int64_t i) {
+    char buf[128];
+    snprintf(buf, sizeof buf, "index %lld out of bounds for length %lld", (long long)i, (long long)s->len);
+    mim_panic(buf);
 }
 /* ==== a float's bits, and floats as bytes ================================
  * (math::to_bits and the rest, bytes::of_f64s and bytes::to_f64s: weights
@@ -359,6 +427,13 @@ mim_val *mim_std_bytes_to_f64s(mim_val *b) {
  * significant digits where those do, as before; 16 or 17 where they do not:
  * "{x}" then parses back to x, as in Rust, Go, JavaScript and Python) */
 static void fmt_f64(char *buf, size_t n, double x) {
+    /* NaN is `nan` whatever its sign bit and payload, and the infinities
+     * `inf` and `-inf`, on every C library (glibc prints `-nan`, Windows
+     * `-nan(ind)`) */
+    if (isnan(x) || isinf(x)) {
+        snprintf(buf, n, "%s", isnan(x) ? "nan" : x > 0 ? "inf" : "-inf");
+        return;
+    }
     for (int prec = 15; prec <= 17; prec++) {
         snprintf(buf, n, "%.*g", prec, x);
         if (!isfinite(x) || strtod(buf, NULL) == x) return;
@@ -558,3 +633,43 @@ static void mim_grow_stack(void) {
 #else
 static void mim_grow_stack(void) {}
 #endif
+
+/* ⍳ k ¨ (b => +/ (xs == b)): how many times each of 0 … k - 1 is in xs,
+ * in one pass over xs, where the map made k passes (huffman's 256 byte
+ * counts over 256 KiB: 67 million comparisons for 262,144 elements).
+ * A list of other numbers: each count as the map makes it. */
+mim_val *mim_count_values(mim_val *xs, int64_t k) {
+    if (k < 0) mim_panic("⍳ (iota) of a negative number");
+    if (!xs || xs->rank != 1 || (xs->dtype != MIM_I64 && xs->dtype != MIM_U8 && xs->dtype != MIM_I32)) {
+        mim_val *r = alloc(MIM_I64, 1, k);
+        for (int64_t b = 0; b < k; b++) {
+            mim_val *bv = mim_int(b), *eq = mim_binop(OP_EQ, xs, bv), *s = mim_prim1(P_SUM, eq);
+            ((int64_t *)r->data)[b] = mim_as_i64(s);
+            mim_release(bv);
+            mim_release(eq);
+            mim_release(s);
+        }
+        return r;
+    }
+    mim_val *r = alloc(MIM_I64, 1, k);
+    int64_t *c = (int64_t *)r->data, n = xs->len;
+    memset(c, 0, sizeof(int64_t) * (size_t)k);
+    if (xs->dtype == MIM_U8) {
+        const uint8_t *d = (const uint8_t *)xs->data;
+        if (k >= 256) {
+            for (int64_t i = 0; i < n; i++) c[d[i]]++;
+        } else {
+            for (int64_t i = 0; i < n; i++)
+                if (d[i] < k) c[d[i]]++;
+        }
+    } else if (xs->dtype == MIM_I32) {
+        const int32_t *d = (const int32_t *)xs->data;
+        for (int64_t i = 0; i < n; i++)
+            if ((uint64_t)(int64_t)d[i] < (uint64_t)k) c[d[i]]++;
+    } else {
+        const int64_t *d = (const int64_t *)xs->data;
+        for (int64_t i = 0; i < n; i++)
+            if ((uint64_t)d[i] < (uint64_t)k) c[d[i]]++;
+    }
+    return r;
+}

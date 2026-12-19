@@ -1,0 +1,8 @@
+// expect-panic: index 3 out of bounds for length 3
+module main
+// `c` is below `≢ xs`, not `≢ ys`: the read of `ys` keeps its check
+fn main() {
+    let xs = [1 2 3 4 5]
+    let ys = [7 8 9]
+    print(⍳ (≢ xs) ¨ (c => ys[c]))
+}

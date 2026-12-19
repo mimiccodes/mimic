@@ -43,9 +43,17 @@ impl Input {
             }
         }
     }
+    /// The executable's name: the package's, or `<package>-<module>` when
+    /// another module's `main` is the entry point.
+    pub fn exe_name(&self) -> String {
+        match self {
+            Input::Project(p) if let Some(m) = &p.entry => format!("{}-{m}", p.manifest.name),
+            _ => self.name(),
+        }
+    }
     pub fn is_bin(&self) -> bool {
         match self {
-            Input::Project(p) => p.manifest.bin,
+            Input::Project(p) => p.manifest.bin || p.entry.is_some(),
             Input::File(_) => true,
         }
     }
@@ -93,7 +101,7 @@ impl Profile {
         // a real slowdown on purpose, to show the speed gate catches one
         // (bench/run.py --gate); part of the build's cache key like any opt
         let opt = if debug_disabled("optimizer") { 0 } else { p.opt };
-        Profile { release, net: true, opt, leak_check: p.leak_check, cpu: None, emit_header: false, strict_math: false, fast_math: false, tests: false, shared: false, frame_pointers: false, coverage: false }
+        Profile { release, net: true, opt, leak_check: p.leak_check, cpu: None, emit_header: false, strict_math: p.strict_math, fast_math: false, tests: false, shared: false, frame_pointers: false, coverage: false }
     }
     pub fn name(&self) -> &'static str {
         if self.coverage {
@@ -278,8 +286,14 @@ pub fn unique(xs) { keys(map_of(xs, xs)) }
 // `xs` ordered by `key(x)`; equal keys keep their order. `descending: true`
 // for the largest first.
 pub fn sort_by(xs, key, descending: bool = false) {
-    let picked = sort_index(xs ¨ key) ¨ (i => xs[i])
-    if descending { ⌽ picked } else { picked }
+    if descending {
+        // (sorted from the end, then turned round: equal keys keep their
+        // order, as ascending)
+        let r = ⌽ xs
+        ⌽ (sort_index(r ¨ key) ¨ (i => r[i]))
+    } else {
+        sort_index(xs ¨ key) ¨ (i => xs[i])
+    }
 }
 
 // Pairs of elements at the same position, as long as the shorter list.
@@ -429,6 +443,10 @@ pub module fs {
 pub module bytes {
     pub extern \"mimic\" pure {
         fn from(values: [i64]) -> [u8]
+        // Err naming the first value outside 0 … 255, instead of stopping
+        fn try_from(values: [i64]) -> Result[[u8], str]
+        // each value limited to 0 … 255 (a float rounded to the nearest)
+        fn clamped(values: any) -> [u8]
         fn of_text(text: str) -> [u8]
         fn to_text(data: [u8]) -> Result[str, str]
         fn hex(data: [u8]) -> str
@@ -478,6 +496,8 @@ pub module term {
         fn is_terminal(stream: i64) -> bool
         // \"up\", \"enter\", \"ctrl-c\", … or the character typed
         fn read_key() -> Option[str]
+        // the same, or None when no key comes within `ms` milliseconds
+        fn poll_key(ms: i64) -> Option[str]
         fn clear()
         // from 0, the top left
         fn move_to(column: i64, row: i64)
@@ -505,6 +525,7 @@ pub module os {
 
     pub extern \"mimic\" sync {
         fn set_env(name: str, value: str) -> Result[bool, str]
+        fn unset_env(name: str) -> Result[bool, str]
         fn run(program: str, arguments: [str]) -> Result[Output, str]
         // the same, in the working directory `dir` (a relative program
         // path, like ./tool, is found from there)
@@ -562,6 +583,19 @@ pub module random {
 
     // The elements in a random order.
     pub fn shuffle(xs) { permutation(≢ xs) ¨ (i => xs[i]) }
+
+    // The `i`-th number from `seed`, the same on every core and every run,
+    // with no state: `⍳ n ¨ (i => random::at(seed, i))` makes `n` numbers
+    // in parallel. A number in `[0, 2^63)` (SplitMix64 on a counter).
+    pub fn at(seed: i64, i: i64) -> i64 {
+        let z0 = seed × ¯3335678366873096957 + (i + 1) × ¯7046029254386353131
+        let z1 = (z0 ^ (z0 >>> 30)) × ¯4658895280553007687
+        let z2 = (z1 ^ (z1 >>> 27)) × ¯7723592293110705685
+        (z2 ^ (z2 >>> 31)) >>> 1
+    }
+
+    // `at` as a float in `[0, 1)`.
+    pub fn at_float(seed: i64, i: i64) -> f64 { (at(seed, i) >>> 10) × 0.00000000000000011102230246251565 }
 }
 
 // JSON text ↔ values: `json::encode(user)`, `json::decode[User](text)`,
@@ -1016,6 +1050,11 @@ pub fn load_with(input: &Input, target: &Target, tests: bool) -> Result<Program,
     files.push(prelude_file());
     clock.mark("prelude");
     let (mut program, diags) = Program::build(files, &pkg);
+    if let Input::Project(p) = input
+        && let Some(m) = &p.entry
+    {
+        program.entry_module = m.clone();
+    }
     clock.mark("resolve");
     if !wrappers.is_empty() {
         // one C file with every struct wrapper, named by its content
@@ -1330,6 +1369,77 @@ fn header_dirs(input: &Input, file: Option<&Path>) -> Vec<PathBuf> {
 /// Mimic's own. Functions taking or returning structs by value get generated
 /// Mimic wrappers and C wrappers (collected in `wrappers`); they are only
 /// generated for `trusted` imports, since the wrapper hides the C call.
+/// The C header of a hand-written block's structs and of its functions that
+/// use them (taken out of the block: the header's import gives them back,
+/// taking records); its path, written in the cache.
+fn hand_header(b: &mut mimic_syntax::ast::ExternBlock) -> Result<String, (String, mimic_syntax::Span)> {
+    use mimic_syntax::ast::Type;
+    let names: std::collections::HashSet<String> = b.structs.iter().map(|s| s.name.clone()).collect();
+    fn ct(t: &Type, names: &std::collections::HashSet<String>) -> Option<String> {
+        Some(match t {
+            Type::Named(n, _) => match n.as_str() {
+                "i8" => "int8_t".into(),
+                "u8" => "uint8_t".into(),
+                "i16" => "int16_t".into(),
+                "u16" => "uint16_t".into(),
+                "i32" => "int32_t".into(),
+                "u32" => "uint32_t".into(),
+                "i64" => "int64_t".into(),
+                "u64" => "uint64_t".into(),
+                "isize" => "intptr_t".into(),
+                "usize" => "size_t".into(),
+                "f32" => "float".into(),
+                "f64" => "double".into(),
+                "bool" => "_Bool".into(),
+                "c_char" => "char".into(),
+                "cstr" => "const char *".into(),
+                "cptr" => "void *".into(),
+                s if names.contains(s) => format!("struct {s}"),
+                _ => return None,
+            },
+            Type::Ptr(inner, _) => format!("{} *", ct(inner, names)?),
+            _ => return None,
+        })
+    }
+    let mentions = |t: &Type| t.to_string().split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| names.contains(w));
+    let mut h = String::from("/* generated by mimic from a hand-written extern block */\n#include <stdint.h>\n#include <stddef.h>\n");
+    for s in &b.structs {
+        h += &format!("struct {} {{ ", s.name);
+        for (f, t) in &s.fields {
+            let c = ct(t, &names).ok_or_else(|| (format!("field `{f}` of the C struct `{}` needs a C type (i8 … u64, f32, f64, bool, c_char, cstr, cptr, ptr[T] or a struct of this block), not `{t}`", s.name), s.span))?;
+            h += &format!("{c} {f}; ");
+        }
+        h += "};\n";
+    }
+    let (uses, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut b.fns).into_iter().partition(|f| f.params.iter().any(|(_, t)| mentions(t)) || f.ret.as_ref().is_some_and(&mentions));
+    b.fns = rest;
+    for f in &uses {
+        let bad = |what: &str| (format!("`{}`: {what} needs a C type", f.name), f.span);
+        let ret = match &f.ret {
+            Some(t) => ct(t, &names).ok_or_else(|| bad("its result"))?,
+            None => "void".into(),
+        };
+        let mut ps = Vec::new();
+        for (p, t) in &f.params {
+            ps.push(format!("{} {p}", ct(t, &names).ok_or_else(|| bad(&format!("parameter `{p}`")))?));
+        }
+        if f.variadic {
+            ps.push("...".into());
+        }
+        if ps.is_empty() {
+            ps.push("void".into());
+        }
+        h += &format!("{ret} {}({});\n", f.name, ps.join(", "));
+    }
+    let dir = mimic_project::packages::cache_dir().join("cimport").join("hand");
+    std::fs::create_dir_all(&dir).map_err(|e| (e.to_string(), b.span))?;
+    let path = dir.join(format!("hand-{:016x}.h", mimic_syntax::fnv1a(h.as_bytes())));
+    if !path.is_file() {
+        std::fs::write(&path, &h).map_err(|e| (e.to_string(), b.span))?;
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
 fn import_headers(
     items: &mut Vec<mimic_syntax::ast::Item>,
     dirs: &[PathBuf],
@@ -1340,6 +1450,26 @@ fn import_headers(
     use mimic_syntax::ast::{Item, ModuleDecl};
     use std::collections::{BTreeMap, HashSet};
     let ns_of = |b: &mimic_syntax::ast::ExternBlock| b.alias.clone().unwrap_or_else(|| "c".to_string());
+    // C structs written in a hand-written block (`struct pollfd { … }`): a
+    // header of the block's own declarations (the structs and the functions
+    // that use them), imported as a trusted header is, so the structs are
+    // records and those functions take them; only what the block declares
+    // (a user could not declare `struct pollfd` without trusting all of
+    // poll.h, which the audit warns about)
+    let mut hand_headers: HashSet<String> = HashSet::new();
+    for item in items.iter_mut() {
+        let Item::Extern(b) = item else { continue };
+        if b.abi != "C" || b.structs.is_empty() {
+            continue;
+        }
+        match hand_header(b) {
+            Ok(path) => {
+                hand_headers.insert(path.clone());
+                b.includes.push((path, b.span));
+            }
+            Err((m, sp)) => errs.push((m, sp)),
+        }
+    }
     // per namespace: the names it has (hand-written declarations win over
     // imported ones; each name is imported once) and its generated Mimic code
     let mut taken: BTreeMap<String, HashSet<String>> = BTreeMap::new();
@@ -1392,7 +1522,7 @@ fn import_headers(
                             // trusted: a function that takes plain structs by
                             // pointer is the record-taking wrapper, not the
                             // opaque-pointer extern
-                            let wrapped: HashSet<&str> = if b.trusted { imp.struct_fns.iter().map(|f| f.name.as_str()).collect() } else { HashSet::new() };
+                            let wrapped: HashSet<&str> = if b.trusted || hand_headers.contains(&header) { imp.struct_fns.iter().map(|f| f.name.as_str()).collect() } else { HashSet::new() };
                             for f in imp.extern_fns(true, b.effect, span) {
                                 if wrapped.contains(f.name.as_str()) && referenced.contains(&(ns.clone(), f.name.clone())) {
                                     continue;
@@ -1445,8 +1575,8 @@ fn import_headers(
                             if !used_callbacks.is_empty() {
                                 wrappers.push(format!("{}\n{CALLBACK_PRELUDE}{used_callbacks}", imp.include_line));
                             }
-                            if !b.trusted {
-                                continue; // struct wrappers hide the unsafe call: trusted imports only
+                            if !b.trusted && !hand_headers.contains(&header) {
+                                continue; // struct wrappers hide the unsafe call: trusted imports only (and the block's own structs)
                             }
                             let generated = generated.entry(ns.clone()).or_default();
                             let mut c = String::new();
@@ -1626,6 +1756,13 @@ pub fn build(input: &Input, profile: &Profile, target: &Target, emit_ir: bool, e
     {
         crate::modfile::sync(p, &program)?;
     }
+    // a function given a function, called from another module: copied for
+    // it. Only here, for the code: every tool that loads a program (check,
+    // the language server, doc, audit) sees it as written.
+    let mut program = program;
+    let mut clock = Phases::new();
+    program.specialise_across_modules();
+    clock.mark("copies");
     codegen_and_link(input, &program, profile, target, emit_ir, emit_net).map_err(|e| Report::from_text(&C::BUILD, &e))
 }
 
@@ -1649,7 +1786,7 @@ fn codegen_and_link(
     let dir = out_dir(input, profile, target);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     // a test build is a program of its own (also for a library)
-    let name = if profile.tests { format!("{}-tests", input.name()) } else { input.name() };
+    let name = if profile.tests { format!("{}-tests", input.name()) } else { input.exe_name() };
     let obj = dir.join(format!("{name}.o"));
     let ir = dir.join(format!("{name}.ll"));
     let net = dir.join(format!("{name}.mnet"));
@@ -1704,7 +1841,9 @@ fn codegen_and_link(
     let stamp = dir.join(format!("{name}.stamp"));
     let key = build_key(input, program, profile, target, &cpu, &features, &abi);
     let header_ok = !profile.emit_header || dir.join(format!("{name}.h")).exists();
-    if !emit_ir && !emit_net && header_ok && out.exists() && obj.exists() && fs::read_to_string(&stamp).is_ok_and(|k| k == key) {
+    // (not while `mimic check --copies` collects its notes: they come from
+    // compiling, and a build reused said "none left", reported by a user)
+    if !emit_ir && !emit_net && !mimic_ir::copies::active() && header_ok && out.exists() && obj.exists() && fs::read_to_string(&stamp).is_ok_and(|k| k == key) {
         let kind = if is_exe { ArtifactKind::Executable } else if profile.shared { ArtifactKind::SharedLibrary } else { ArtifactKind::StaticLibrary };
         return Ok(Artifact { path: out, kind, note: None });
     }
@@ -1836,7 +1975,7 @@ fn build_key(input: &Input, p: &Program, profile: &Profile, target: &Target, cpu
         text.push_str(&format!("{:?}{:?}", pr.manifest.ffi_link, pr.manifest.ffi_search));
     }
     // switches that change the code made (the IR, parts turned off for tests)
-    for v in ["MIMIC_IR", "MIMIC_IR_ONLY", "MIMIC_DEBUG_DISABLE", "MIMIC_COUNT_RC"] {
+    for v in ["MIMIC_IR", "MIMIC_IR_ONLY", "MIMIC_DEBUG_DISABLE", "MIMIC_COUNT_RC", "MIMIC_INLINE"] {
         text.push_str(&format!("|{v}={}", std::env::var(v).unwrap_or_default()));
     }
     let exe = std::env::current_exe().ok().and_then(|e| fs::metadata(e).ok());
@@ -2027,6 +2166,29 @@ pub fn input_for_check(file: Option<&Path>) -> Result<Input, String> {
         return Ok(Input::Project(Box::new(Project::load(&root)?)));
     }
     input_from(file)
+}
+
+/// `mimic run <file>`: a file of a project's `src/` whose module is not
+/// `main` runs with its project, from that module's `fn main` (a probe or
+/// a tool kept beside the program); any other file as [`input_from`] has it.
+pub fn input_for_run(file: Option<&Path>) -> Result<Input, String> {
+    if let Some(f) = file
+        && let Ok(Input::Project(mut p)) = input_for_check(Some(f))
+        && let Some(m) = fs::read_to_string(f).ok().and_then(|src| module_of(&src))
+        && m != "main"
+    {
+        p.entry = Some(m);
+        return Ok(Input::Project(p));
+    }
+    input_from(file)
+}
+
+/// The module a source file declares (`module m` or `§ m`), from its text.
+pub fn module_of(src: &str) -> Option<String> {
+    src.lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix("module ").or_else(|| l.strip_prefix("§ ")).map(|m| m.split_whitespace().next().unwrap_or("").to_string()))
+        .filter(|m| !m.is_empty())
 }
 
 /// Compile a raw `.mnet` interaction-net file into an executable that reduces `@main`.

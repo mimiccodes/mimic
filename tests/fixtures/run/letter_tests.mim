@@ -1,0 +1,33 @@
+module main
+
+// a letter tested against a literal's letters (`contains("aeiou", c)`)
+// as a byte; a slice of one ASCII letter the shared text of it
+
+fn class(c: i64) -> i64 {
+    let l = char_of(c)
+    if contains("bfpv", l) { 1 } else if contains("cgjkqsxz", l) { 2 } else if contains("dt", l) { 3 } else { 0 }
+}
+
+fn vowel(t: str) -> bool { contains("aeiouéü", t) }
+
+fn main() {
+    print(⍳ 26 ¨ (k => class(97 + k)))
+    print(class(233))
+    print(class(0x4E2D))
+    print(["a", "b", "é", "ü", "ae", "", "io", "日", "u"] ¨ vowel)
+    print(contains("", "a"))
+    print(contains("abc", ""))
+    print(contains("a~", "~") and contains("\{\}", "\}") and not contains("az", "{char_of(127)}"))
+    let ws = split("**bold** `code` [link](x) plain é日 a", " ")
+    let first = ws ¨ (w => slice(w, 0, 1))
+    print(first)
+    print(count(first, f => f == "*"))
+    print(slice("añb", 1, 2))
+    print(slice("añb", 1, 3))
+    print(slice("abc", 2, 3) + slice("abc", 0, 1))
+    let mut acc = slice("xyz", 0, 1)
+    acc = acc + "!"
+    print(acc)
+    print(slice("xyz", 0, 1))
+}
+

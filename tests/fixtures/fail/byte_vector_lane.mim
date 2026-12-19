@@ -1,0 +1,9 @@
+// expect-panic: bytes::from: 260 at index 13 is not a byte (0 … 255)
+module main
+
+// lanes made 8 (or 4) at a time and stored as bytes at once: the first
+// lane that is not a byte stops the program, with its own index
+fn main() {
+    let k = 20
+    print(⍳ 40 ¨ (i => i * k) ▷ bytes::from ▷ +/)
+}

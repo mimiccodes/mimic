@@ -346,6 +346,28 @@ fn mut_copies(name: &str, body: &Block) -> Vec<usize> {
     out
 }
 
+/// Each `let (a, b, …) = name` anywhere in `body`: the id of its value and
+/// the names it binds.
+fn tuple_lets(name: &str, body: &Block) -> Vec<(usize, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut of = |b: &Block| {
+        for st in &b.stmts {
+            if let Stmt::LetTuple { names, value, .. } = st
+                && matches!(&value.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name)
+            {
+                out.push((id(value), names.clone()));
+            }
+        }
+    };
+    of(body);
+    body.walk(&mut |e| match &e.kind {
+        ExprKind::If { then, .. } => of(then),
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => of(b),
+        _ => {}
+    });
+    out
+}
+
 /// One argument of a tail call to the function itself.
 #[derive(Clone)]
 pub(crate) struct TailArg {
@@ -432,12 +454,68 @@ pub(crate) fn tail_self_calls(p: &Program, module: ModId, fid: usize, body: &Blo
     out
 }
 
+/// Whether a loop (`while`, `for`) among `stmts`, or in a block inside
+/// them, reads or changes `name`. Such a value is read again at every turn
+/// of the loop: it never moves inside it, and is never fused into a read
+/// there (a lazy `let`).
+pub(crate) fn in_loop(name: &str, stmts: &[Stmt], tail: Option<&Expr>) -> bool {
+    fn names_it(b: &Block, name: &str) -> bool {
+        let mut hit = false;
+        b.walk(&mut |x| {
+            if matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name) {
+                hit = true;
+            }
+        });
+        hit || assigns(&b.stmts, name)
+    }
+    fn assigns(stmts: &[Stmt], name: &str) -> bool {
+        stmts.iter().any(|s| match s {
+            Stmt::Assign { name: n, .. } => n == name,
+            Stmt::While { body, .. } => assigns(&body.stmts, name),
+            Stmt::LetElse { els, .. } => assigns(&els.stmts, name),
+            _ => false,
+        })
+    }
+    fn in_stmts(stmts: &[Stmt], tail: Option<&Expr>, name: &str) -> bool {
+        let mut found = false;
+        for s in stmts {
+            if let Stmt::While { cond, body, .. } = s {
+                let mut reads = false;
+                cond.walk(&mut |x| {
+                    if matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name) {
+                        reads = true;
+                    }
+                });
+                if reads || names_it(body, name) {
+                    return true;
+                }
+            }
+        }
+        let mut roots = Vec::new();
+        block_roots(stmts, tail, &mut roots);
+        for r in roots {
+            r.walk(&mut |x| {
+                if let ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::If { then: b, .. } = &x.kind
+                    && in_stmts(&b.stmts, None, name)
+                {
+                    found = true;
+                }
+            });
+        }
+        found
+    }
+    in_stmts(stmts, tail, name)
+}
+
 /// Every expression of a block's statements and tail, as roots to walk.
 /// Where `let mut name` can move: its one read after the last statement of
 /// this block that changes it (`name = …`, `name[i] = …`), when no change
 /// is further in (inside an `if`, a loop's body, a lambda) and none of the
 /// statements after that last change does anything with it but that read.
 pub(crate) fn mut_move_site(name: &str, rest: &[Stmt], tail: Option<&Expr>) -> Option<usize> {
+    if in_loop(name, rest, tail) {
+        return None;
+    }
     let mut nested = false;
     let mut roots = Vec::new();
     block_roots(rest, tail, &mut roots);
@@ -484,6 +562,11 @@ pub(crate) fn block_roots<'a>(stmts: &'a [Stmt], tail: Option<&'a Expr>, out: &m
                 out.push(value);
                 block_roots(&els.stmts, els.tail.as_deref(), out);
             }
+            Stmt::While { cond, body, .. } => {
+                out.push(cond);
+                block_roots(&body.stmts, body.tail.as_deref(), out);
+            }
+            Stmt::Break(_) => {}
         }
     }
     if let Some(t) = tail {
@@ -515,13 +598,41 @@ impl<'ctx> Cg<'ctx, '_> {
             return out;
         }
         stack.push(k.clone());
+        // a function calling itself last (a training loop written as a
+        // recursion): its lists and records taken, so each step's is
+        // released in the call that reads it last, not held by every caller
+        // until the recursion ends (`train(next, k - 1, …)` kept them all)
+        // (only a parameter each call gives a value of its own, `next`: one
+        // handed on as it is, `go(xs, i + 1, …)`, stays lent, its reads
+        // free to leave loops, and costs no reference counting)
+        let module = self.p.fns[k.0].module;
+        let mut self_calls = Vec::new();
+        if let Some(t) = d.body.tail.as_deref() {
+            calls_self_last(self.p, module, k.0, t, &mut self_calls);
+        }
         for (i, prm) in d.params.iter().enumerate() {
-            // (a list of any kind, or a value of unknown type: a map, a list)
-            if !out[i] && matches!(spec.params[i], Ty::Arr(_, 0) | Ty::Dyn) {
+            let heap = matches!(spec.params[i], Ty::Arr(_, 0)) || (matches!(spec.params[i], Ty::Obj(_)) && self.flat(spec.params[i]).is_none());
+            // (a call's result counts as a value of its own though it reads
+            // the parameter: `fill(items, i + 1, add_item(row, items[i]))`
+            // lent each new row to the next call, every row alive until the
+            // recursion ended: 1,000 rows of 800 KB)
+            let fresh = !self_calls.is_empty()
+                && self_calls.iter().all(|args| args.get(i).is_some_and(|a| !mentions(a, &prm.name) || matches!(&a.kind, ExprKind::Call { .. } | ExprKind::Prim { .. })));
+            if !out[i] && fresh && heap && !UseOrder::new(&prm.name, &d.body).in_closure {
+                out[i] = true;
+            }
+            // (a list of any kind, a map, or a value of unknown type. A map
+            // typed `[str: i64]` is taken too: left out, a recursion
+            // threading one, `tally(ws, i + 1, put(counts, w, c))`, copied
+            // the whole map at every `put`)
+            if !out[i] && matches!(spec.params[i], Ty::Arr(_, 0) | Ty::Map(_) | Ty::Dyn) {
                 out[i] = self.list_taken(k, &prm.name, &d.body, &spec, stack);
             }
             if !out[i] && matches!(spec.params[i], Ty::Obj(_)) && self.flat(spec.params[i]).is_none() {
                 out[i] = self.record_taken(k, &prm.name, &d.body, &spec, stack);
+            }
+            if !out[i] && matches!(spec.params[i], Ty::Tup(_)) && self.flat(spec.params[i]).is_none() {
+                out[i] = self.tuple_taken(k, &prm.name, &d.body, &spec, stack);
             }
         }
         stack.pop();
@@ -545,7 +656,16 @@ impl<'ctx> Cg<'ctx, '_> {
             _ => None,
         };
         let mut found = false;
+        // (a text: `acc + part` at its last use, which appends in place)
+        let text = pos.is_some_and(|i| matches!(spec.params.get(i), Some(Ty::Arr(El::Char, 0))));
         body.walk(&mut |x| {
+            if text
+                && let ExprKind::Binary { op: BinOp::Add, lhs, .. } = &x.kind
+                && is_name(lhs)
+                && order.last(lhs)
+            {
+                found = true;
+            }
             let ExprKind::Call { callee, args } = &x.kind else { return };
             if found || !args.iter().any(|a| is_name(a) && order.last(a)) {
                 return;
@@ -595,6 +715,21 @@ impl<'ctx> Cg<'ctx, '_> {
             // j + 1)`, stay borrowed: `bipartite` 1.2-1.5x otherwise)
             || (changes_a_list(body) && !result_uses(name, body).is_empty() && self_handed(k, pos, name, body, spec).into_iter().any(|v| order.last_id(v)))
             || (changes_a_list(body) && result_uses(name, body).into_iter().any(|v| order.last_id(v)))
+    }
+
+    /// Whether the tuple parameter `name` of `k` (one on the heap) ends, at
+    /// a last use, as the value of `let (a, b, …) = name` with a part that
+    /// is a list taken as above (`push(out, x)`), or handed to a function
+    /// that takes it (`s => step(s)`). Taken over, the tuple is released
+    /// right after its parts are read, so the list is held once and changes
+    /// in place: a loop's `(i, out)` state copied `out` every step before.
+    fn tuple_taken(&self, k: &Key, name: &str, body: &Block, spec: &Spec, stack: &mut Vec<Key>) -> bool {
+        let order = UseOrder::new(name, body);
+        if order.in_closure {
+            return false;
+        }
+        tuple_lets(name, body).into_iter().any(|(v, names)| order.last_id(v) && names.iter().any(|n| n != "_" && self.list_taken(k, n, body, spec, stack)))
+            || self.list_taken(k, name, body, spec, stack)
     }
 
     /// Whether the record parameter `name` of `k` ends, at a last use, as the
@@ -697,6 +832,12 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                 });
             }
+            // a variant taken apart and built again from its parts, its
+            // node then reused (see reuse_match)
+            if let Some(s) = reuse_match(self.p, self.p.fns[k.0].module, &prm.name, &d.body) {
+                out[i] = vec![s];
+                continue;
+            }
             out[i] = match site.filter(|_| is_base) {
                 Some(s) => vec![s],
                 // a state machine's step: `{ s with … }` in every branch
@@ -719,6 +860,9 @@ impl<'ctx> Cg<'ctx, '_> {
         if !self.heap_ok_target() {
             return None;
         }
+        if in_loop(name, rest, tail) {
+            return None;
+        }
         let mut roots = Vec::new();
         block_roots(rest, tail, &mut roots);
         move_site(name, &roots)
@@ -735,6 +879,9 @@ impl<'ctx> Cg<'ctx, '_> {
 /// that ends with it), or none when a use is inside a lambda: where a
 /// parameter the function takes over can move on.
 pub(crate) fn last_use_sites(name: &str, body: &Block) -> Vec<usize> {
+    if in_loop(name, &body.stmts, body.tail.as_deref()) {
+        return Vec::new();
+    }
     let order = UseOrder::new(name, body);
     if order.in_closure {
         return Vec::new();
@@ -779,6 +926,10 @@ struct UseOrder {
     branches: Vec<Vec<(usize, usize)>>,
     /// a use inside a lambda (it may run any number of times, any time)
     in_closure: bool,
+    /// uses inside the lambda of a `¨`: it runs, as often as there are
+    /// elements, before what comes after the map, and is gone then; such a
+    /// use is never a last use, nor does it count as one in a closure
+    in_map: Vec<usize>,
 }
 
 impl UseOrder {
@@ -798,12 +949,19 @@ impl UseOrder {
         let mut uses = Vec::new();
         let mut closures = Vec::new();
         let mut branches = Vec::new();
+        let mut maps = Vec::new();
+        let mut map_fns = Vec::new();
         let mut n = 0;
         body.walk(&mut |x| {
             if is_name(x) {
                 uses.push((id(x), n));
             }
             match &x.kind {
+                // (`⍳ n ¨ (i => if done[i] { inf } else { dist[i] })`, then
+                // `put(done, u, true)`: the put took a copy of `done` each
+                // step, as if the lambda could still read it later)
+                ExprKind::Prim { prim: Prim::Each, args } if args.len() == 2 && matches!(args[1].kind, ExprKind::Lambda { .. }) => map_fns.push(id(&args[1])),
+                ExprKind::Lambda { body: lb, .. } if map_fns.contains(&id(x)) && !has_lambda(lb) => maps.push((n, n + size(x))),
                 ExprKind::Lambda { .. } | ExprKind::Arms { .. } => closures.push((n, n + size(x))),
                 ExprKind::If { cond, then, els } => {
                     let t = n + 1 + size(cond);
@@ -831,13 +989,17 @@ impl UseOrder {
             n += 1;
         });
         let in_closure = uses.iter().any(|(_, p)| closures.iter().any(|(s, e)| p > s && p < e));
-        UseOrder { uses, branches, in_closure }
+        let in_map = uses.iter().filter(|(_, p)| maps.iter().any(|(s, e)| p > s && p < e)).map(|(i, _)| *i).collect();
+        UseOrder { uses, branches, in_closure, in_map }
     }
 
     /// `last` for the use with id `u`, where a later use `allow(id,
     /// position)` accepts does not count.
     fn last_but(&self, u: usize, allow: impl Fn(usize, usize) -> bool) -> bool {
         let Some(&(_, at)) = self.uses.iter().find(|(i, _)| *i == u) else { return false };
+        if self.in_map.contains(&u) {
+            return false;
+        }
         self.uses.iter().filter(|(_, w)| *w > at).all(|&(wi, w)| {
             allow(wi, w)
                 || self.branches.iter().any(|bs| {
@@ -855,6 +1017,9 @@ impl UseOrder {
 
     fn last_id(&self, e: usize) -> bool {
         let Some(&(_, u)) = self.uses.iter().find(|(i, _)| *i == e) else { return false };
+        if self.in_map.contains(&e) {
+            return false;
+        }
         self.uses.iter().filter(|(_, w)| *w > u).all(|(_, w)| {
             self.branches.iter().any(|bs| {
                 let at = |p: usize| bs.iter().position(|(s, t)| p >= *s && p < *t);
@@ -862,4 +1027,92 @@ impl UseOrder {
             })
         })
     }
+}
+
+/// The arguments of each call `e`, a function's tail, makes to function `f`
+/// itself last (through an `if`'s branches and blocks' last expressions).
+fn calls_self_last<'e>(p: &Program, module: usize, f: usize, e: &'e Expr, out: &mut Vec<&'e [Expr]>) {
+    match &e.kind {
+        ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Path(path) if matches!(p.lookup(module, path), Some(Resolved::Fn(g)) if g == f)) => out.push(args),
+        ExprKind::If { then, els, .. } => {
+            if let Some(t) = then.tail.as_deref() {
+                calls_self_last(p, module, f, t, out);
+            }
+            if let Some(x) = els.as_deref() {
+                calls_self_last(p, module, f, x, out);
+            }
+        }
+        ExprKind::Block(b) => {
+            if let Some(t) = b.tail.as_deref() {
+                calls_self_last(p, module, f, t, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `e` reads the variable `name`.
+fn mentions(e: &Expr, name: &str) -> bool {
+    let mut seen = false;
+    e.walk(&mut |x| {
+        if let ExprKind::Path(p) = &x.kind
+            && p.len() == 1
+            && p[0] == name
+        {
+            seen = true;
+        }
+    });
+    seen
+}
+
+/// Whether `e` makes a closure (a lambda or arms) anywhere in it.
+fn has_lambda(e: &Expr) -> bool {
+    let mut found = false;
+    e.walk(&mut |x| found |= matches!(x.kind, ExprKind::Lambda { .. } | ExprKind::Arms { .. }));
+    found
+}
+
+/// The arm `Ctor(a, b, …) => Ctor(…)`: the variant it takes apart into
+/// names (or `_`) and builds again with as many fields; (type, variant).
+pub(crate) fn reuse_arm(p: &Program, module: ModId, arm: &Arm) -> Option<(TypeId, usize)> {
+    let Pattern::Variant { path, args, .. } = &arm.pat else { return None };
+    if args.is_empty() || !args.iter().all(|a| matches!(a, Pattern::Bind(..) | Pattern::Wild(_))) {
+        return None;
+    }
+    let ExprKind::Call { callee, args: made } = &arm.body.kind else { return None };
+    let ExprKind::Path(cpath) = &callee.kind else { return None };
+    let Ok(Resolved::Variant(t, v)) = p.resolve(module, path) else { return None };
+    let Ok(Resolved::Variant(t2, v2)) = p.resolve(module, cpath) else { return None };
+    (t == t2 && v == v2 && made.len() == args.len()).then_some((t, v))
+}
+
+/// A function whose result is `match name { … }`, `name` a variant it
+/// can take over: an arm takes the variant apart into names and builds the
+/// same variant again (`Node(l, v, r) if key < v => Node(insert(l, key),
+/// v, r)`), so the node, held once, takes the new fields in place (no node
+/// made, none freed, no field counted up and down). `name` is used nowhere
+/// else but as a whole arm's value (`_ => t`), and no arm binds that name
+/// again. The scrutinee's id: where it moves.
+pub(crate) fn reuse_match(p: &Program, module: ModId, name: &str, body: &Block) -> Option<usize> {
+    let tail = body.tail.as_deref()?;
+    let ExprKind::Match { scrut, arms } = &tail.kind else { return None };
+    let is_name = |x: &Expr| matches!(&x.kind, ExprKind::Path(q) if q.len() == 1 && q[0] == name);
+    if !is_name(scrut) || !arms.iter().any(|a| reuse_arm(p, module, a).is_some()) {
+        return None;
+    }
+    if arms.iter().any(|a| {
+        let mut ns = Vec::new();
+        a.pat.bound_names(&mut ns);
+        ns.iter().any(|n| n == name)
+    }) {
+        return None;
+    }
+    let whole: usize = arms.iter().filter(|a| is_name(&a.body)).count();
+    let mut uses = 0;
+    body.walk(&mut |x| {
+        if is_name(x) {
+            uses += 1;
+        }
+    });
+    (uses == 1 + whole).then(|| id(scrut.as_ref()))
 }

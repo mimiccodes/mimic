@@ -1,0 +1,27 @@
+module main
+
+// A loop over a tuple whose step reads the state inside a lambda of its own
+// cannot keep the state as parts: it is lowered again with the tuple on the
+// heap, nothing from the first attempt left behind (a `let` read only in
+// array expressions, a list, a nested lambda).
+
+fn mixed(xs: [i64]) -> [i64] {
+    let (_, out) = (0, ⍬) ▷ settle(s => {
+        let ys = xs × 2
+        let (i, acc) = s
+        (i + 1, push(acc, ys[i] + (⍳ 3 ¨ (j => j * s.0) ▷ +/)))
+    }, s => s.0 == ≢ xs)
+    out
+}
+
+fn counted(n: i64) -> (i64, [f64]) {
+    (0, [0.5]) ▷ evolve(n, s => {
+        let w = ⍳ 4 ¨ (k => k * 1.5)
+        (s.0 + 1, push(s.1, (w ▷ +/) + (s.1 ¨ (v => v + s.0) ▷ +/)))
+    })
+}
+
+fn main() {
+    print(mixed([3 1 4 1 5 9 2 6]))
+    print(counted(4))
+}

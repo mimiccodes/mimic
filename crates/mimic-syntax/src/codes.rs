@@ -130,7 +130,7 @@ To change a parameter, bind a copy: `let mut y = x`.";
 `let (a, b) = tuple`, or `let name = option else { return … }`.
 `let … else` unwraps a value and cannot be `mut`.";
 
-    BAD_ASSIGN_TARGET = "E0208" "invalid-assignment-target" "assigning to something that is not a variable or `name[index]`"
+    BAD_ASSIGN_TARGET = "E0208" "invalid-assignment-target" "assigning to something that is not a variable or a place inside one (`xs[i]`, `g[r][c]`, `s.pos.x`)"
 "Only `let mut` variables and their elements can be assigned:
 
     xs[2] = 7        // ok if `xs` is `let mut`
@@ -177,11 +177,27 @@ cannot name variables, parameters or functions.
 
     let sum = 3        // error: `sum` is `+/`
 
-Pick another name (`total`). Run `mimic glyphs` for the reserved words.";
+The error offers free names made from the word (`sum_`, `sums`); a name
+that says what the value is (`total`) reads better still. Run `mimic glyphs`
+for the reserved words.";
 
     PRIM_USAGE = "E0215" "primitive-usage" "a primitive used with the wrong form"
 "Dyadic primitives take a left and a right argument: write `xs ↑ 3` or
 `take(xs, 3)`, not `↑ xs`. Monadic ones take one: `⌽ xs` or `reverse(xs)`.";
+
+    BREAK_OUTSIDE_LOOP = "E0216" "break-outside-loop" "`break` outside a loop"
+"`break` (`↯`) leaves the innermost `while` or `for` loop of the function it
+is written in. Outside a loop, and inside a lambda (a function of its own,
+even when the lambda sits in a loop), there is nothing to leave: use
+`return` to leave a function, or `settle` with a `done` test to stop a loop
+written as a step.";
+
+    BAD_SIZED_LIST = "E0217" "sized-list" "a sized list `[T × n]` with a wrong length"
+"A sized list's type says how many elements it holds: `[i64 × 9]` is nine
+integers, `[f64 × 3]` three floats. The length is a whole number of at least
+one. A list written out with another count, or an index the compiler can see
+is outside it (`p[3]` on `[f64 × 3]`), is refused when checking; a list whose
+length is known only when running is checked when it is bound.";
 
     // ---- E03xx names and modules ---------------------------------------------
     DUPLICATE_DEFINITION = "E0301" "duplicate-definition" "two items with the same name in one module"
@@ -306,6 +322,19 @@ parameters:
 
 Written without arguments (`Pair`), a generic type means any instance.";
 
+    CHAR_TEXT_COMPARE = "E0412" "char-text-compare" "a byte of a text compared with a text literal that is not one byte"
+"Indexing a text, `w[i]`, gives one byte (a `char`). Compared with a text of
+one ASCII character it is a byte test with one truth value:
+
+    if w[i] == \"(\" { depth = depth + 1 }
+
+A literal that is empty, longer, or a character of several bytes in UTF-8
+(`\"é\"` is 2 bytes) can never equal one byte, so it is an error. Compare a
+slice of the text instead, or its characters:
+
+    slice(w, i, i + 2) == \"é\"      // the bytes at i
+    chars(w)[k] == \"é\"             // the k-th character";
+
     // ---- E05xx patterns and match ----------------------------------------------
     NON_EXHAUSTIVE = "E0501" "non-exhaustive-match" "a `match` that does not cover every case"
 "Every possible value must be handled. For unions, every variant needs an arm
@@ -383,6 +412,12 @@ run in parallel, so their effects could happen at any time and in any order.
     ui::input(s.draft, on_input: Typed)                         // ok
 
 Do the effect in the code that handles the message instead.";
+
+    IMPURE_CONST = "E0606" "effectful-constant" "a constant whose value has effects"
+"A constant (`const width: f64 = 80.0`, `≝`) stands for one value, worked
+out from other constants and pure functions. Printing, reading files,
+drawing random numbers or calling C in its value would happen once or at
+every use, depending on its type: write a function for that instead.";
 
     // ---- E07xx calls and arguments ----------------------------------------------
     ARG_COUNT = "E0701" "argument-count" "a call with the wrong number of arguments"

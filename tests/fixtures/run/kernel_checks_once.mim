@@ -1,0 +1,54 @@
+module main
+
+// A kernel's tests that are the same at every step (a list's kind and
+// length against the largest index the clamps allow, a divisor's sign) made
+// once, before its loop: a copy of the loop without them runs when all
+// hold, the loop with them otherwise, with the same results.
+
+fn at(img: [u8], x: i64, y: i64) -> i64 {
+    img[clamp(y, 0, 7) * 8 + clamp(x, 0, 7)]
+}
+
+fn image(n: i64) -> [u8] {
+    bytes::from(⍳ n ¨ (i => (i * 37 + i div 8 * 11) % 256))
+}
+
+// a 5×5 window (25 reads)
+fn blur(img: [u8], n: i64) -> [u8] {
+    let g = [1 4 6 4 1]
+    bytes::from(⍳ n ¨ (i => {
+        let (x, y) = (i % 8, i div 8 % 8)
+        (⍳ 25 ¨ (j => g[j div 5] * g[j % 5] * at(img, x + j % 5 - 2, y + j div 5 - 2)) ▷ +/) div 256
+    }))
+}
+
+// a median of 9 (a sort in the loop)
+fn median(img: [u8], n: i64) -> [u8] {
+    bytes::from(⍳ n ¨ (i => {
+        let (x, y) = (i % 8, i div 8 % 8)
+        sort(⍳ 9 ¨ (j => at(img, x + j % 3 - 1, y + j div 3 - 1)))[4]
+    }))
+}
+
+// rows 0 … 5 and those above them: an image of 6 rows is read inside
+// it, though the clamps allow 8 (the loop with its checks)
+fn above(img: [u8], n: i64) -> [u8] {
+    bytes::from(⍳ n ¨ (i => {
+        let (x, y) = (i % 8, i div 8 % 6)
+        (at(img, x - 1, y - 1) + at(img, x, y - 1) + at(img, x + 1, y) + at(img, x, y)) div 4
+    }))
+}
+
+fn sums(out: [u8]) -> str {
+    let check = ⍳ (≢ out) ¨ (i => out[i] * (i % 7 + 1)) ▷ +/
+    "{out ▷ +/} {check}"
+}
+
+fn main() {
+    // (maps of 100000 steps: kernels, each image read over and over)
+    let full = image(64)
+    print(sums(blur(full, 100000)))
+    print(sums(median(full, 100000)))
+    print(sums(above(full, 100000)))
+    print(sums(above(image(48), 100000)))
+}

@@ -1,0 +1,80 @@
+module main
+
+// A function calling itself last with a list of i64 it changes: the list
+// kept in registers through the calls. Lists still held elsewhere stay as
+// they were; merging branches choose the value pushed.
+
+fn merge(a: [i64], b: [i64], i: i64, j: i64, out: [i64]) -> [i64] {
+    if i == ≢ a {
+        concat(out, b ↓ j)
+    } else if j == ≢ b {
+        concat(out, a ↓ i)
+    } else if a[i] <= b[j] {
+        merge(a, b, i + 1, j, push(out, a[i]))
+    } else {
+        merge(a, b, i, j + 1, push(out, b[j]))
+    }
+}
+
+fn merge_sort(xs: [i64]) -> [i64] {
+    let n = ≢ xs
+    if n <= 1 { xs } else {
+        let mid = n div 2
+        merge(merge_sort(xs ↑ mid), merge_sort(xs ↓ mid), 0, 0, [])
+    }
+}
+
+fn insert(xs: [i64], j: i64, v: i64) -> [i64] {
+    if j >= 0 and xs[j] > v {
+        insert(put(xs, j + 1, xs[j]), j - 1, v)
+    } else {
+        put(xs, j + 1, v)
+    }
+}
+
+fn insertion_sort(xs: [i64], i: i64) -> [i64] {
+    if i >= ≢ xs { xs } else { insertion_sort(insert(xs, i - 1, xs[i]), i + 1) }
+}
+
+// a base case giving the list as it came
+fn count_up(n: i64, acc: [i64]) -> [i64] {
+    if n <= 0 { acc } else { count_up(n - 1, push(acc, ≢ acc * 10 + n)) }
+}
+
+// differing numbers chosen with the value: three arguments change
+fn zigzag(k: i64, lo: i64, hi: i64, out: [i64]) -> [i64] {
+    if k == 0 { out } else if k % 2 == 0 {
+        zigzag(k - 1, lo + 1, hi, push(out, lo))
+    } else {
+        zigzag(k - 1, lo, hi - 1, push(out, hi))
+    }
+}
+
+// a list read as it goes (the one kept is the one pushed onto)
+fn walk(xs: [i64], i: i64, out: [i64]) -> [i64] {
+    if i > 3 { out } else { walk(xs, i + 1, push(out, xs[i] * 2)) }
+}
+
+fn main() {
+    let kept = [5, 3, 9, 1, 7]
+    print(merge_sort(kept))
+    print(kept)
+    print(insertion_sort(kept, 1))
+    print(kept)
+    print(merge([1, 4, 9], [2, 3, 10, 11], 0, 0, []))
+    print(merge([], [2, 3], 0, 0, []))
+    print(merge([1], [], 0, 0, [8]))
+    let base = [100, 200]
+    print(count_up(5, base))
+    print(base)
+    print(count_up(0, base))
+    print(count_up(40, []) ▷ +/)
+    print(zigzag(7, 0, 100, []))
+    let big = ⍳ 3000 ¨ (k => (k * 7919) % 3001)
+    let s = merge_sort(big)
+    print(s ↑ 5)
+    print(s ▷ +/)
+    let t = insertion_sort(big ↑ 500, 1)
+    print(t ↓ 495)
+    print(walk([1, 2, 3, 4], 0, []))
+}

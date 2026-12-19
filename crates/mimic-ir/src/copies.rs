@@ -44,6 +44,12 @@ pub(crate) fn on() -> bool {
 
 /// The report, sorted by place; a function is listed as left to the old
 /// path only when none of its versions goes through the IR.
+/// Whether a report is being collected (a build must then compile, not
+/// reuse what it built before: the notes come from compiling).
+pub fn active() -> bool {
+    REPORT.lock().map(|r| r.is_some()).unwrap_or(false)
+}
+
 pub fn finish() -> Vec<Note> {
     let Some(r) = REPORT.lock().unwrap().take() else { return Vec::new() };
     let mut out: BTreeSet<Note> = r.copies;
@@ -106,14 +112,27 @@ fn walk(p: &Program, fid: FnId, f: &Function, r: &Region, step: Option<&BTreeSet
         let lent = |v: Val| why(f, r, j, v, step);
         let at = |what: String| note(p, fid, i.span, what);
         match &i.op {
+            Op::Put { list, moved: false, .. } if matches!(i.ty, crate::Ty::Rec(_)) => out.push(at(format!("`{}` copies the map: {}", source(p, fid, i.span), lent(*list)))),
             Op::Put { list, moved: false, .. } => out.push(at(format!("`{}` copies the list: {}", source(p, fid, i.span), lent(*list)))),
-            Op::Push { list, moved: false, .. } => out.push(at(format!("`{}` copies the list: {}", source(p, fid, i.span), lent(*list)))),
+            Op::Push { list, moved: false, .. } | Op::Concat { list, moved: false, .. } => out.push(at(format!("`{}` copies the list: {}", source(p, fid, i.span), lent(*list)))),
             Op::With { base, moved: false, .. } => out.push(at(format!("`{}` copies the record: {}", source(p, fid, i.span), lent(*base)))),
             Op::Call { args, takes, moves, callee, .. } => {
                 for (k, a) in args.iter().enumerate() {
                     if takes[k] && !moves[k] {
                         let name = &p.fns[*callee].name;
-                        out.push(at(format!("`{name}` changes argument {} in place, so it copies it here: {}", k + 1, lent(*a))));
+                        // nothing is changed: the callee builds its result
+                        // from the argument, reusing its memory when it is
+                        // held once; held here too, it is copied first
+                        let site = match reuse_site(p, *callee, k, 4) {
+                            Some((g, line, what)) if g == *callee => format!(" (`{what}`, line {line})"),
+                            Some((g, line, what)) => format!(" (`{what}` in `{}`, line {line})", p.fns[g].name),
+                            None => String::new(),
+                        };
+                        out.push(at(format!(
+                            "`{name}` builds its result from argument {}{site}, reusing its memory when nothing else holds it; here {}, so it is copied",
+                            k + 1,
+                            lent(*a)
+                        )));
                     }
                 }
             }
@@ -125,8 +144,9 @@ fn walk(p: &Program, fid: FnId, f: &Function, r: &Region, step: Option<&BTreeSet
             if let Some(d) = done {
                 defs(d, &mut inside);
             }
-            if let Op::Loop { var, .. } = &i.op {
+            if let Op::Loop { var, index, .. } = &i.op {
                 inside.insert(*var);
+                inside.extend(*index);
             }
             if let Some(d) = done {
                 walk(p, fid, f, d, Some(&inside), out);
@@ -138,6 +158,53 @@ fn walk(p: &Program, fid: FnId, f: &Function, r: &Region, step: Option<&BTreeSet
             }
         }
     }
+}
+
+/// Where function `f` builds something from its parameter `k` reusing its
+/// memory, as written: a `{ … with … }`, `push`, `put` or `concat` on it
+/// (or on one of its fields), else a call that hands it to a function doing
+/// so (followed `depth` calls deep). The function, the line and the source.
+fn reuse_site(p: &Program, f: FnId, k: usize, depth: usize) -> Option<(FnId, u32, String)> {
+    use mimic_syntax::ast::{Expr, ExprKind};
+    let mimic_check::FnKind::User(d) = &p.fns[f].kind else { return None };
+    let name = &d.params.get(k)?.name;
+    fn rooted(e: &Expr, name: &str) -> bool {
+        match &e.kind {
+            ExprKind::Path(q) => q.len() == 1 && q[0] == name,
+            ExprKind::Field { base, .. } => rooted(base, name),
+            _ => false,
+        }
+    }
+    let mut here = None;
+    let mut calls = Vec::new();
+    d.body.walk(&mut |e| {
+        if here.is_some() {
+            return;
+        }
+        match &e.kind {
+            ExprKind::With { base, .. } if rooted(base, name) => here = Some(e.span),
+            ExprKind::Call { callee, args } => {
+                let ExprKind::Path(q) = &callee.kind else { return };
+                let word = q.last().map(String::as_str).unwrap_or("");
+                if matches!(word, "push" | "put" | "concat") && q.len() == 1 && args.first().is_some_and(|a| rooted(a, name)) {
+                    here = Some(e.span);
+                } else if let Some(i) = args.iter().position(|a| rooted(a, name))
+                    && let Ok(mimic_check::Resolved::Fn(g)) = p.resolve(p.fns[f].module, q)
+                    && g != f
+                {
+                    calls.push((g, i));
+                }
+            }
+            _ => {}
+        }
+    });
+    if let Some(sp) = here {
+        return Some((f, sp.line, source(p, f, sp)));
+    }
+    if depth == 0 {
+        return None;
+    }
+    calls.into_iter().find_map(|(g, i)| reuse_site(p, g, i, depth - 1))
 }
 
 fn defs(r: &Region, out: &mut BTreeSet<Val>) {

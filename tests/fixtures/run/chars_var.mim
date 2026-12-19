@@ -1,0 +1,88 @@
+module main
+
+// `let cs = chars(s)` kept as the text itself where it is ASCII: read by
+// index, length and comparison, in lambdas and through a helper reading it
+// as a view; any other text the list of one-letter texts as before; a use
+// no view answers (shown, pushed onto, sliced, returned) made a list there
+
+fn grow(cs: [str], l: i64, r: i64, k: i64) -> i64 {
+    if l >= 0 and r < ≢ cs and cs[l] == cs[r] { grow(cs, l - 1, r + 1, k + 1) } else { k }
+}
+
+fn runs(s: str) -> i64 {
+    let cs = chars(s)
+    ⍳ (≢ cs) ¨ (c => grow(cs, c, c, 0) + grow(cs, c, c + 1, 0)) ▷ +/
+}
+
+fn stats(s: str) -> str {
+    let cs = chars(s)
+    let n = ≢ cs
+    let pairs = count(⍳ max(n - 1, 0), i => cs[i] == cs[i + 1])
+    let vowels = count(⍳ n, i => cs[i] == "a" or cs[i] == "e" or cs[i] == "é")
+    let firsts = if n > 0 { cs[0] + cs[n - 1] } else { "-" }
+    "{n} {pairs} {vowels} {firsts}"
+}
+
+// the one other use: shown whole
+fn shown(s: str) -> str {
+    let cs = chars(s)
+    let k = ≢ cs
+    "{k}:{cs}"
+}
+
+// pushed onto: a new list, the text's own letters unchanged
+fn grown(s: str) -> [str] {
+    let cs = chars(s)
+    let n = ≢ cs
+    push(cs, "{n}")
+}
+
+// returned as it is
+fn back(s: str) -> [str] {
+    let cs = chars(s)
+    if ≢ cs > 2 and cs[1] == "b" { cs } else { [] }
+}
+
+// read in a loop of the function itself
+fn digits(s: str) -> i64 {
+    let cs = chars(s)
+    let mut i = 0
+    let mut d = 0
+    while i < ≢ cs {
+        if cs[i] >= "0" and cs[i] <= "9" { d = d + 1 }
+        i = i + 1
+    }
+    d
+}
+
+// two uses no view answers: the list as before
+fn twice(s: str) -> str {
+    let cs = chars(s)
+    let a = cs ¨ (c => c + c)
+    let b = reverse(cs)
+    join(a, "") + join(b, "") + cs[0]
+}
+
+fn main() {
+    print(runs("abbaxyzzyabcba"))
+    print(runs("añña"))
+    print(runs(""))
+    print(stats("aabbceeea"))
+    print(stats("éaé日本語ee"))
+    print(stats(""))
+    print(stats("z"))
+    print(shown("hey"))
+    print(shown("ñu"))
+    print(grown("ab"))
+    print(grown("日"))
+    print(back("abc"))
+    print(back("ñbc"))
+    print(back("xyz"))
+    print(digits("a1b22c333"))
+    print(digits("ñ1日2"))
+    print(digits(""))
+    print(twice("abc"))
+    print(twice("añ"))
+    let long = join(⍳ 3000 ¨ (k => if (k * 2654435761 >> 7) % 5 == 0 { "a" } else { "b" }), "")
+    print(runs(long))
+}

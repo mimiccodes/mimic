@@ -1,0 +1,31 @@
+module main
+
+// bytes::from(flatten(…)) of a map giving lists of i64: each list written as
+// bytes in turn, with no joined list of i64; lists of any length, none, all
+// empty, and pieces that are work (a loop of steps) all give what
+// bytes::from of the joined list gives
+
+fn rotl(x: i64, r: i64) -> i64 { (x << r | x >>> (32 - r)) & 0xFFFFFFFF }
+
+fn mix(c: i64) -> [i64] {
+    let v = [c 1 2 3] ▷ evolve(6, s => [rotl(s[0] + s[1], 7) s[2] s[3] (s[0] ^ s[3])])
+    ⍳ 16 ¨ (j => v[j div 4] >>> (8 * (j % 4)) & 255)
+}
+
+fn piece(k: i64) -> [i64] {
+    if k % 4 == 0 { [] } else { ⍳ k ¨ (j => (j * 13 + k) % 256) }
+}
+
+fn main() {
+    let a = bytes::from(flatten(⍳ 7 ¨ (k => piece(k))))
+    print("{≢ a} {a ▷ +/} {bytes::hex(a ↑ 12)}")
+    let none = bytes::from(flatten(⍳ 0 ¨ (k => piece(k))))
+    print("{≢ none} [{bytes::hex(none)}]")
+    let empties = bytes::from(flatten(⍳ 5 ¨ (k => piece(4 * k))))
+    print("{≢ empties} [{bytes::hex(empties)}]")
+    let stream = bytes::from(flatten(⍳ 4000 ¨ (b => mix(b))))
+    let check = ⍳ (≢ stream) ¨ (i => stream[i] * (i % 251 + 1)) ▷ +/
+    print("{≢ stream} {check} {bytes::hex(stream ↑ 16)}")
+    let joined = bytes::from(flatten(⍳ 4000 ¨ (b => mix(b))) ¨ (x => x))
+    print(bytes::hex(joined) == bytes::hex(stream))
+}

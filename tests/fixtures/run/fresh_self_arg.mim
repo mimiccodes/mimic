@@ -1,0 +1,44 @@
+module main
+
+// A function calling itself last with a list made from its own parameter
+// (a dynamic-programming row): the row handed over, the last one returned.
+// Also a call that gives its argument back, a list read after the call that
+// makes the next, and a caller keeping the list it started with.
+
+type Item = { weight: i64, value: i64 }
+
+fn add_item(prev: [i64], item: Item) -> [i64] {
+    ⍳ (≢ prev) ¨ (c => if item.weight <= c { max(prev[c], prev[c - item.weight] + item.value) } else { prev[c] })
+}
+
+fn fill(items: [Item], i: i64, row: [i64]) -> [i64] {
+    if i == ≢ items { row } else { fill(items, i + 1, add_item(row, items[i])) }
+}
+
+fn same(xs: [i64]) -> [i64] { xs }
+
+fn spin(n: i64, xs: [i64]) -> [i64] {
+    if n == 0 { xs } else { spin(n - 1, same(xs)) }
+}
+
+fn grow(n: i64, xs: [i64]) -> [i64] {
+    if n == 0 { xs } else { grow(n - 1, push(xs, ≢ xs * 2)) }
+}
+
+fn shifted(n: i64, xs: [i64], total: i64) -> i64 {
+    if n == 0 { total + (xs ▷ +/) } else { shifted(n - 1, xs ¨ (x => x + 1), total + xs[0]) }
+}
+
+fn main() {
+    let items = [Item { weight: 3, value: 4 }, Item { weight: 4, value: 5 }, Item { weight: 2, value: 3 }, Item { weight: 5, value: 8 }]
+    let start = 0 ⥊ [11]
+    let best = fill(items, 0, start)
+    print(best)
+    print(start)
+    let base = [1 2 3]
+    print(spin(5, base))
+    print(base)
+    print(grow(6, [7]))
+    print(shifted(4, base, 0))
+    print(base)
+}

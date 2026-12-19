@@ -1,0 +1,31 @@
+module main
+
+// sort(xs) read in an elementwise expression: a few numbers are sorted on
+// the stack, more by the runtime; both give the same answers
+
+fn is_perm(cells: [i64]) -> bool {
+    all(sort(cells) == ⍳ 9 + 1)
+}
+
+fn spread(xs: [f64]) -> [f64] {
+    sort(xs) - xs
+}
+
+fn ranks(xs: [i64], n: i64) -> [i64] {
+    sort(xs) * 10 + ⍳ n
+}
+
+fn main() {
+    print(is_perm([9 8 7 6 5 4 3 2 1]))
+    print(is_perm([1 2 3 4 5 6 7 8 8]))
+    print([[3 1 2 9 8 7 6 5 4] [1 1 1 1 1 1 1 1 1]] ¨ is_perm)
+    print(spread([2.5 -1.0 0.0 -0.0 7.25 -3.5]))
+    print(ranks([5 3 9 1], 4))
+    let big = ⍳ 100 ¨ (i => (i * 37) % 101)
+    print(+/ (sort(big) - ⍳ 100))
+    print(ranks(⍳ 70 ¨ (i => 70 - i), 70)[0] + ranks(⍳ 70 ¨ (i => 70 - i), 70)[69])
+    print(ranks([], 0))
+    print(ranks([4], 1))
+    let mixed = ⍳ 65 ¨ (i => (i * 7) % 65)
+    print(all(sort(mixed) == ⍳ 65))
+}

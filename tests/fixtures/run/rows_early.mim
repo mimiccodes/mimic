@@ -1,0 +1,51 @@
+module main
+
+// all / any of a pure test over rows, stopping at the first that decides;
+// a group check inlined; lists of rows released inline.
+
+fn ok(cells: [i64]) -> bool {
+    all(sort(cells) == ⍳ 9 + 1)
+}
+
+fn small(row: [i64]) -> bool { +/ row < 10 }
+
+fn checks(g: [[i64]], lim: i64) -> (bool, bool, bool, bool) {
+    let columns = ⍳ 9 ¨ (c => g ¨ (row => row[c]))
+    let a = all(g ¨ ok) and all(columns ¨ ok)
+    let b = any(⍳ 3 ¨ (k => g[k] ¨ (x => x * k))  ¨ (r => +/ r > lim))
+    let c = all(g ¨ small)
+    let d = any(g ¨ small)
+    (a, b, c, d)
+}
+
+fn main() {
+    let good = ⍳ 9 ¨ (r => ⍳ 9 ¨ (c => (r * 3 + r div 3 + c) % 9 + 1))
+    print(checks(good, 50))
+    print(checks(good, 1000))
+    let bad = ⍳ 9 ¨ (r => ⍳ 9 ¨ (c => (r * 3 + c) % 9 + 1))
+    print(checks(bad, 50))
+    let empty: [[i64]] = []
+    print(all(empty ¨ small))
+    print(any(empty ¨ small))
+    print(all(⍳ 0 ¨ (k => [k]) ¨ small))
+    print(any(⍳ 4 ¨ (k => [k, k]) ¨ small))
+    // the group check: edges
+    print(all(sort([3, 1, 2]) == ⍳ 3 + 1))
+    print(all(sort([3, 1, 1]) == ⍳ 3 + 1))
+    print(all(sort([0, 1, 2]) == ⍳ 3 + 1))
+    print(all(sort([-5, 7, 2]) == ⍳ 3 + 1))
+    let big = ⍳ 64 ¨ (i => 63 - i)
+    print(all(sort(big) == ⍳ 64))
+    let big2 = ⍳ 65 ¨ (i => 64 - i)
+    print(all(sort(big2) == ⍳ 65))
+    let none: [i64] = []
+    print(all(sort(none) == ⍳ 0))
+    // lists of rows made and dropped (texts and numbers inside)
+    let mut total = 0
+    for i in ⍳ 2000 {
+        let rows = ⍳ 5 ¨ (r => ⍳ 3 ¨ (c => r * c + i))
+        let ws = ⍳ 3 ¨ (k => "w" + string(k + i))
+        total = total + +/ (rows ¨ (r => +/ r)) + ≢ ws[2]
+    }
+    print(total)
+}

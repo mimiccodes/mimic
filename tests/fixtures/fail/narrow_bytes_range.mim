@@ -1,0 +1,10 @@
+// expect-panic: bytes::from: 256 at index 6 is not a byte (0 … 255)
+module main
+
+// a map writing bytes in 32-bit code still stops at a number that is not a
+// byte, at its index
+
+fn main() {
+    let bs = bytes::from(⍳ 1000 ¨ (i => i % 200 + 250))
+    print(≢ bs)
+}

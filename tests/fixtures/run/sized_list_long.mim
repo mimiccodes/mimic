@@ -1,0 +1,10 @@
+module main
+
+// a sized list longer than 16, of the right length: bound as it is
+fn total(b: [i64 × 81]) -> i64 { b ▷ +/ }
+
+fn main() {
+    let n = parse_int("81") else { 0 }
+    let board: [i64 × 81] = ⍳ n
+    print(total(board))
+}

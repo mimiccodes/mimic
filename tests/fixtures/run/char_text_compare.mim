@@ -1,0 +1,52 @@
+module main
+
+// indexing a text gives a byte (a char); compared with a one-letter text
+// literal, on either side, it is a byte test giving one truth value
+
+// a bracket counter over the bytes of a text: the deepest nesting, or -1
+// when a `)` closes nothing
+fn depth(w: str) -> i64 {
+    let mut d = 0
+    let mut best = 0
+    for i in 0 ‥ ≢ w {
+        if w[i] == "(" {
+            d = d + 1
+            best = max(best, d)
+        } else if ")" == w[i] {
+            d = d - 1
+            if d < 0 { return -1 }
+        }
+    }
+    if d == 0 { best } else { -1 }
+}
+
+fn spaces(w: str) -> i64 {
+    ⍳ (≢ w) ¨ (i => if w[i] != " " { 0 } else { 1 }) ▷ +/
+}
+
+fn kind(c: char) -> str {
+    match c {
+        "(" => "open",
+        ")" => "close",
+        _ => "other",
+    }
+}
+
+fn main() {
+    let w = "(a (b) ((c)))"
+    print(w[0] == "(")
+    print(w[1] == "(")
+    print("a" == w[1])
+    print(w[1] != "(")
+    print(w[1] >= "a" and w[1] <= "z")
+    print(depth(w))
+    print(depth("(()"))
+    print(depth("())("))
+    print(depth("no brackets"))
+    print(spaces(w))
+    print("{kind(w[0])} {kind(w[5])} {kind(w[1])}")
+    let c = w[3]
+    print(if c == "(" { "yes" } else { "no" })
+    // a byte above 127: the first byte of `é` is not a one-letter text
+    print("é"[0] == "e")
+}

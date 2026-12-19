@@ -1,0 +1,71 @@
+module main
+
+// A list of texts only pushed onto and joined with "" is built as one
+// text; anything else keeps the list.
+
+fn next(x: i64) -> i64 { (x * 1103515245 + 12345) % 2147483648 }
+
+// joined inside, at the end, in a tuple
+fn word(n: i64, x: i64, letters: [str]) -> (str, i64) {
+    if n == 0 { (join(letters, ""), x) } else {
+        let y = next(x)
+        word(n - 1, y, push(letters, char_of(97 + y % 26)))
+    }
+}
+
+// two pushes at once, joined inside with ▷
+fn line(k: i64, x: i64, pieces: [str]) -> str {
+    if k == 0 { pieces ▷ join("") } else {
+        let (w, y) = word(1 + x % 5, x, [])
+        line(k - 1, y, push(push(pieces, w), if y % 3 == 0 { "-" } else { " " }))
+    }
+}
+
+// the result, joined by every caller
+fn spell(alphabet: [str], n: i64, x: i64, acc: [str]) -> [str] {
+    if n == 0 { acc } else {
+        let y = next(x)
+        spell(alphabet, n - 1, y, push(acc, alphabet[y % ≢ alphabet]))
+    }
+}
+
+// left as lists: the list read (`≢`), another separator, a list given
+// that is not empty, a caller that does not join
+fn counted(n: i64, acc: [str]) -> str {
+    if n == 0 { join(acc, "") + "/" + "{≢ acc}" } else { counted(n - 1, push(acc, "x")) }
+}
+
+fn commas(n: i64, acc: [str]) -> str {
+    if n == 0 { join(acc, ",") } else { commas(n - 1, push(acc, "{n}")) }
+}
+
+fn seeded(n: i64, acc: [str]) -> str {
+    if n == 0 { join(acc, "") } else { seeded(n - 1, push(acc, "s")) }
+}
+
+fn kept(n: i64, acc: [str]) -> [str] {
+    if n == 0 { acc } else { kept(n - 1, push(acc, "k{n}")) }
+}
+
+pub fn shown(n: i64, acc: [str]) -> str {
+    if n == 0 { join(acc, "") } else { shown(n - 1, push(acc, "p")) }
+}
+
+fn main() {
+    let (w, _) = word(8, 42, [])
+    print(w)
+    print(line(6, 7, []))
+    let alphabet = chars("abcXYZ .,")
+    let t = spell(alphabet, 40, 3, []) ▷ join("")
+    print(t)
+    print(join(spell(alphabet, 5, 9, []), ""))
+    print(counted(3, []))
+    print(commas(4, []))
+    print(seeded(2, ["a" "b"]))
+    print(kept(3, []))
+    print(join(kept(2, []), ""))
+    print(shown(3, []))
+    let big = spell(alphabet, 200000, 1, []) ▷ join("")
+    print(≢ big)
+    print(slice(big, 1000, 1020))
+}

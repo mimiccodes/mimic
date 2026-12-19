@@ -22,6 +22,24 @@ pub(crate) fn num_el(t: Ty) -> Option<El> {
     }
 }
 
+/// The operator a function of two integers is (`(a, b) => a | b`, either
+/// way round, or the parser's lambda for `gather(|)`): one of `+ × ⌈ ⌊ &
+/// | ^`, each associative and commutative on integers.
+pub(crate) fn int_operator(f: &Expr) -> Option<BinOp> {
+    let ExprKind::Lambda { params, body } = &f.kind else { return None };
+    let [a, b] = params.as_slice() else { return None };
+    if a == b {
+        return None;
+    }
+    let ExprKind::Binary { op: op @ (BinOp::Add | BinOp::Mul | BinOp::Max | BinOp::Min | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor), lhs, rhs } = &body.kind else { return None };
+    let name = |x: &Expr| match &x.kind {
+        ExprKind::Path(p) if p.len() == 1 => Some(p[0].clone()),
+        _ => None,
+    };
+    let (l, r) = (name(lhs)?, name(rhs)?);
+    ((l == *a && r == *b) || (l == *b && r == *a)).then_some(*op)
+}
+
 /// A list whose elements an index reads directly: the numeric ones, and
 /// bytes (each reads as an i64).
 pub(crate) fn index_el(t: Ty) -> Option<El> {
@@ -70,7 +88,18 @@ pub(crate) enum Node {
     /// work however few elements there are (see `timed_apply`).
     /// `msl`: the function for a GPU kernel (gpufn.rs), when there is one.
     /// `simd`: its vector version (simd.rs), when there is one.
-    Apply { f: String, arg: Box<Node>, caps: Vec<usize>, pt: Ty, rt: Ty, depth: bool, heavy: bool, msl: Option<std::rc::Rc<super::gpufn::MslFn>>, simd: Option<(String, Vec<usize>)> },
+    /// `split`: a version of `f` taking the row and column (`p div w`,
+    /// `p % w`, `w` > 0 in the slot) as two more arguments (pending_split)
+    /// `narrow`: a version of `f` in 16- or 32-bit machine code with the
+    /// same result (narrow.rs), for a kernel writing bytes
+    /// `total`: a truth value of a byte that cannot stop the program for
+    /// any byte (it has a GPU version with nothing to guard), so it may be
+    /// worked out for all 256 bytes ahead (`count` over bytes)
+    /// `bytes`: its result proven 0 … 255 (range.rs), so a kernel writing
+    /// bytes stores it without a check
+    /// `range`: its result's range, when range.rs knows it (a reduction
+    /// over it adds in 32 bits where that range allows, `node_range`)
+    Apply { f: String, arg: Box<Node>, caps: Vec<usize>, pt: Ty, rt: Ty, depth: bool, heavy: bool, msl: Option<std::rc::Rc<super::gpufn::MslFn>>, simd: Option<(String, Vec<usize>)>, split: Option<(String, usize)>, narrow: Option<String>, total: bool, bytes: bool, range: Option<crate::range::Range> },
     /// `⌽ xs`: element `last - index` of the inner computation (slot: last)
     Rev(usize, Box<Node>),
     /// `xs ↑ n`, `xs ↓ n`: element `index + offset` (slot: offset)
@@ -82,6 +111,40 @@ pub(crate) enum Node {
     /// and i64 and narrow where the type says so, which is exactly f32 and
     /// i32 arithmetic for + - × ÷ (and what the runtime does)
     Narrow(El, Box<Node>),
+}
+
+/// The slot of the row width when the map's function takes row and column
+/// (Node::Apply's `split`) of the index itself.
+fn split_of(n: &Node) -> Option<usize> {
+    match n {
+        Node::Apply { arg, split: Some((_, w)), .. } if matches!(**arg, Node::Index) => Some(*w),
+        Node::Narrow(_, a) => split_of(a),
+        _ => None,
+    }
+}
+
+/// The fewest elements a block of a sum in 32 bits holds (`narrow_acc`).
+const MIN_BLOCK: u64 = 1024;
+
+/// The range of every element a kernel's computation gives, when known:
+/// bytes, truth values, numbers written in the program, a map's function
+/// whose range range.rs knows, and operators on these (`img × 2`, `out[i]
+/// × (i % 251 + 1)`).
+fn node_range(n: &Node) -> Option<crate::range::Range> {
+    match n {
+        Node::Leaf(_, El::U8) => Some((0, 255)),
+        Node::Leaf(_, El::Bool) => Some((0, 1)),
+        Node::ConstI(c) => Some((*c, *c)),
+        Node::Bin(op, a, b) => crate::range::binary(*op, node_range(a), node_range(b)),
+        Node::Un(UnOp::Neg, a) => {
+            let (lo, hi) = node_range(a)?;
+            Some((hi.checked_neg()?, lo.checked_neg()?))
+        }
+        Node::Apply { rt: Ty::Bool, .. } => Some((0, 1)),
+        Node::Apply { range, .. } => *range,
+        Node::Rev(_, a) | Node::Shift(_, a) => node_range(a),
+        _ => None,
+    }
 }
 
 /// Does the computation call a function that can reach recursion?
@@ -143,18 +206,30 @@ pub(crate) struct Plan<'ctx> {
     leaf_lens: Vec<(usize, IntValue<'ctx>)>,
     /// variables already read as leaves: name, slot
     named: Vec<(String, usize)>,
+    /// slots holding a captured list or record, by type: alive through
+    /// the kernel, so its header may be read early (checks leave the loop)
+    live: Vec<(usize, Ty)>,
+}
+
+/// What a reduction combines its elements with: a primitive's operation
+/// (`+/ ×/ ⌈/ ⌊/`), or a bitwise operator's over integers (`xs ▷
+/// gather(|)`, `gather((a, b) => a ^ b)`).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Red {
+    Prim(Prim),
+    Bits(BinOp),
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Map(El),
-    Reduce(Prim, bool), // primitive, float accumulator
+    Reduce(Red, bool), // operation, float accumulator
     /// running results: each chunk starts from its offset (slot after the grain)
     Scan(Prim, El),
 }
 
 impl<'ctx> Cg<'ctx, '_> {
-    fn lazy_expr(&self, name: &str) -> Option<&Expr> {
+    pub(crate) fn lazy_expr(&self, name: &str) -> Option<&Expr> {
         // SAFETY: lazy expressions point into the Program's AST, which outlives codegen
         self.lazies.iter().rev().find(|(n, _)| n == name).map(|(_, e)| unsafe { &**e })
     }
@@ -195,10 +270,12 @@ impl<'ctx> Cg<'ctx, '_> {
     /// (no `⍳` list, no boxed call per element), in parallel.
     pub(crate) fn each_obj_fusible(&self, e: &Expr) -> bool {
         let ExprKind::Prim { prim: Prim::Each, args } = &e.kind else { return false };
-        // (strings made from strings only: a list of numbers mapped to
-        // strings is often a few heavy calls, `⍳ 6 ¨ equalize`, which the
-        // runtime's each spreads better)
-        (matches!(self.ty_of(e), Ty::Arr(El::Obj(_), _)) || (self.ty_of(e) == Ty::Arr(El::Str, 0) && args.len() == 2 && self.ty_of(&args[0]) == Ty::Arr(El::Str, 0)))
+        // (strings from anything it reads; from numbers or records by a
+        // function that may be a lot of work, `⍳ 6 ¨ equalize`, the
+        // runtime's each spreads them better: see heavy_text_each)
+        // (and rows of numbers, each a list made for its element: a grid
+        // `⍳ 9 ¨ (r => ⍳ 9 ¨ (c => …))`, its columns `⍳ 9 ¨ (c => g ¨ (row => row[c]))`)
+        (matches!(self.ty_of(e), Ty::Arr(El::Obj(_) | El::Tup(_), _)) || self.ty_of(e) == Ty::Arr(El::Str, 0) || (num_rows(self.ty_of(e)) && self.few_rows(args)))
             // (rows of a screen keep their own path: reused when unchanged)
             && !self.screen_rows(self.ty_of(e))
             && args.len() == 2
@@ -206,14 +283,65 @@ impl<'ctx> Cg<'ctx, '_> {
             && self.each_fusible_to(e, args, true)
     }
 
+    /// `xs ¨ f` making text from anything but text, `f` maybe a lot of
+    /// work per element (it reaches recursion or loops over arrays, as
+    /// histeq's `⍳ 6 ¨ equalize`): such a map stays with the runtime's
+    /// each, 15-18% faster there on all cores than as one fused loop. A
+    /// light `f` (`⍳ n ¨ (k => words[k % 3])`) is the fused loop's.
+    pub(crate) fn heavy_text_each(&mut self, e: &Expr) -> bool {
+        let ExprKind::Prim { prim: Prim::Each, args } = &e.kind else { return false };
+        let text = Ty::Arr(El::Str, 0);
+        if args.len() != 2 || self.ty_of(e) != text || self.ty_of(&args[0]) == text {
+            return false;
+        }
+        match &args[1].kind {
+            ExprKind::Lambda { body, .. } => {
+                let mut called = Vec::new();
+                body.walk(&mut |x| {
+                    if let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&id(x)).cloned()) {
+                        called.push(k);
+                    }
+                });
+                array_work(body) || self.reaches_heavy(called)
+            }
+            _ => match self.cur_spec.as_ref().and_then(|s| s.calls.get(&id(e)).cloned()) {
+                Some(k) => self.reaches_heavy(vec![k]),
+                None => true,
+            },
+        }
+    }
+
+    /// `⍳ k ¨ f` with `k` at most 16 when compiling: a few rows (a
+    /// sudoku's 9). Many rows (`life`'s 300 of 300 cells) keep the
+    /// runtime's map: as one loop with each row's own loop inlined into it,
+    /// `life` measured 9-12% slower on Linux (no change on Windows or macOS).
+    fn few_rows(&self, args: &[Expr]) -> bool {
+        matches!(args.first().map(|a| &a.kind), Some(ExprKind::Prim { prim: Prim::Iota, args: ia })
+            if ia.len() == 1 && self.range_of(&ia[0]).is_some_and(|(_, hi)| hi <= 16))
+    }
+
+    /// Whether `xs ¨ f`'s function may reach recursion (its calls, or
+    /// itself when named).
+    fn each_recurses(&mut self, e: &Expr) -> bool {
+        let ExprKind::Prim { prim: Prim::Each, args } = &e.kind else { return true };
+        let mut called = Vec::new();
+        let at = if let ExprKind::Lambda { body, .. } = &args[1].kind { &**body } else { e };
+        at.walk(&mut |x| {
+            if let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&id(x)).cloned()) {
+                called.push(k);
+            }
+        });
+        self.reaches_heavy(called)
+    }
+
     /// A list of lists whose rows are lists of numbers on the heap (each
     /// row lent to the element's function as it is).
-    fn rows_in(&self, t: Ty) -> bool {
+    pub(crate) fn rows_in(&self, t: Ty) -> bool {
         matches!(t, Ty::Arr(El::Rows(id), _) if matches!(types::rows_of(id), Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool, 0)))
     }
 
     /// A list of flat records (each read into registers as it is used).
-    fn flat_list(&self, t: Ty) -> bool {
+    pub(crate) fn flat_list(&self, t: Ty) -> bool {
         matches!(t, Ty::Arr(el @ El::Obj(_), _) if self.flat(Ty::of_el(el)).is_some())
     }
 
@@ -231,7 +359,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// (`records`: `f` may return a record)
     fn each_fusible_to(&self, e: &Expr, args: &[Expr], records: bool) -> bool {
-        if args.len() != 2 || !(self.is_fae(&args[0]) || index_el(self.ty_of(&args[0])).is_some() || matches!(self.ty_of(&args[0]), Ty::Arr(El::Obj(_) | El::Str, _)) || self.rows_in(self.ty_of(&args[0]))) {
+        if args.len() != 2 || !(self.is_fae(&args[0]) || index_el(self.ty_of(&args[0])).is_some() || matches!(self.ty_of(&args[0]), Ty::Arr(El::Obj(_) | El::Str | El::Tup(_), _)) || self.rows_in(self.ty_of(&args[0]))) {
             return false;
         }
         if !self.purity.operand_is_pure(self.p, self.cur_mod, self.cur_fid, &args[1]) {
@@ -242,10 +370,12 @@ impl<'ctx> Cg<'ctx, '_> {
         // of lists too)
         let text = |t: Ty| t == Ty::Arr(El::Char, 0);
         let heap_row = |t: Ty| matches!(t, Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool, 0));
-        let simple = |t: Ty| simple_num(t) || (records && (matches!(t, Ty::Obj(_)) || text(t)));
+        // (a list of numbers made for each element: a row of a list of lists)
+        let num_list = |t: Ty| matches!(t, Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool, _));
+        let simple = |t: Ty| simple_num(t) || (records && (matches!(t, Ty::Obj(_) | Ty::Tup(_)) || text(t) || (num_rows(self.ty_of(e)) && num_list(t))));
         // a record on the heap (or a string) comes in lent, as a pointer; a
         // flat one is read into registers first
-        let simple_in = |t: Ty| simple_num(t) || matches!(t, Ty::Obj(_)) || text(t) || heap_row(t);
+        let simple_in = |t: Ty| simple_num(t) || matches!(t, Ty::Obj(_) | Ty::Tup(_)) || text(t) || heap_row(t);
         match &args[1].kind {
             ExprKind::Lambda { params, body } => {
                 let Some((pts, rt)) = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&args[1])).cloned()) else { return false };
@@ -288,7 +418,49 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// Evaluate the parts of a fusible expression that are computed once
     /// (leaves and scalars), producing the per-element computation.
+    /// `⍳ m ¨ (p => …)` whose lambda divides its index by a captured
+    /// number (`p div w`, `p % w`, `w` not `mut`): the capture divided by
+    /// most often. The element's row and column then come from two loops
+    /// (a division per row, not per element), as C's nested loops do.
+    fn split_divisor(&self, xs: &Expr, params: &[String], body: &Expr, caps: &[(String, Ty)]) -> Option<usize> {
+        if params.len() != 1 || !matches!(&xs.kind, ExprKind::Prim { prim: Prim::Iota, args } if args.len() == 1) {
+            return None;
+        }
+        let mut uses = vec![0usize; caps.len()];
+        body.walk(&mut |x| {
+            if let ExprKind::Binary { op: BinOp::IntDiv | BinOp::Mod, lhs, rhs } = &x.kind
+                && let (ExprKind::Path(a), ExprKind::Path(w)) = (&lhs.kind, &rhs.kind)
+                && a.len() == 1
+                && w.len() == 1
+                && a[0] == params[0]
+                && let Some(k) = caps.iter().position(|(n, t)| *n == w[0] && *t == Ty::I64)
+                && self.lookup(&w[0]).is_some_and(|l| !l.mutable)
+            {
+                uses[k] += 1;
+            }
+        });
+        let k = (0..caps.len()).max_by_key(|k| uses[*k])?;
+        (uses[k] > 0).then_some(k)
+    }
+
     fn build(&mut self, e: &Expr, plan: &mut Plan<'ctx>) -> R<Node> {
+        // a chars variable that is its text, mapped or taken from: the list
+        // its bytes give, a leaf (chars.rs; no list of its letters made)
+        if matches!(&self.dual, Some((_, crate::chars::Dual::View)))
+            && matches!(&e.kind, ExprKind::Prim { prim: Prim::Each | Prim::Take | Prim::Drop, .. })
+            && let Some(v) = self.chars_view_prim(e, self.ty_of(e))?
+        {
+            return match self.ty_of(e) {
+                Ty::Arr(el @ (El::I64 | El::F64), _) => self.leaf(v, el, plan),
+                _ => {
+                    let (len, data) = self.vec_header(v, El::Str)?;
+                    plan.lens.push(len);
+                    plan.slots.push(data);
+                    plan.temps.push(v);
+                    Ok(Node::LeafObj(plan.slots.len() - 1))
+                }
+            };
+        }
         if let ExprKind::Path(p) = &e.kind
             && let Some(inner) = self.lazy_expr(&p[0])
         {
@@ -300,6 +472,9 @@ impl<'ctx> Cg<'ctx, '_> {
             ExprKind::Prim { prim: Prim::Iota, args } => {
                 let n = self.expr(&args[0])?;
                 let n = self.to_i64(n)?;
+                // (as ⍳ itself: a negative count stops the program, where a
+                // fused loop over it made a list of that length: a crash)
+                self.iota_count_check(n)?;
                 plan.lens.push(n);
                 Ok(Node::Index)
             }
@@ -347,7 +522,40 @@ impl<'ctx> Cg<'ctx, '_> {
                 let arg = Box::new(self.operand(&args[0], plan)?);
                 match &args[1].kind {
                     ExprKind::Lambda { params, body } => {
-                        let caps = self.captures(params, body);
+                        let mut caps = self.captures(params, body);
+                        // `lo ‥ hi ¨ (i => …)`: the variables of `lo` and `hi`
+                        // (numbers, not `mut`) captured too, so the lambda knows
+                        // `i`'s range and checks `xs[i]`, `ys[k - i]` once,
+                        // before its loop (range.rs)
+                        let range_caps = match &args[0].kind {
+                            ExprKind::Prim { prim: Prim::Range, args: ra } if ra.len() == 2 && ra.iter().all(|a| self.ty_of(a) == Ty::I64) && params.len() == 1 => {
+                                let mut names = Vec::new();
+                                let mut ok = true;
+                                for a in ra {
+                                    a.walk(&mut |x| match &x.kind {
+                                        ExprKind::Path(p) if p.len() == 1 => match self.lookup(&p[0]) {
+                                            Some(l) if !l.mutable && l.ty == Ty::I64 => {
+                                                if !names.contains(&p[0]) {
+                                                    names.push(p[0].clone());
+                                                }
+                                            }
+                                            _ => ok = false,
+                                        },
+                                        ExprKind::Path(_) | ExprKind::Call { .. } | ExprKind::Lambda { .. } | ExprKind::Index { .. } => ok = false,
+                                        _ => {}
+                                    });
+                                }
+                                ok.then_some(names)
+                            }
+                            _ => None,
+                        };
+                        if let Some(names) = &range_caps {
+                            for n in names {
+                                if *n != params[0] && !caps.iter().any(|(c, _)| c == n) {
+                                    caps.push((n.clone(), Ty::I64));
+                                }
+                            }
+                        }
                         let mut slots = Vec::new();
                         for (name, t) in &caps {
                             let l = self.lookup(name).ok_or("internal compiler error: captured variable")?;
@@ -355,6 +563,7 @@ impl<'ctx> Cg<'ctx, '_> {
                             let v = self.b.build_load(self.repr(lt), slot, name).s()?;
                             plan.slots.push(v);
                             slots.push(plan.slots.len() - 1);
+                            plan.live.push((plan.slots.len() - 1, lt));
                             let _ = t;
                         }
                         let mut called = Vec::new();
@@ -364,14 +573,112 @@ impl<'ctx> Cg<'ctx, '_> {
                             }
                         });
                         let heavy = array_work(body) || self.reaches_heavy(called);
-                        let (f, pts, rt) = self.lambda_fn_with(&args[1], &caps)?;
+                        // `⍳ (≢ xs) ¨ (c => …)`, `xs` not `mut`: `c` is below its length
+                        self.pending_below = match &args[0].kind {
+                            ExprKind::Prim { prim: Prim::Iota, args: ia } => match &ia[0].kind {
+                                ExprKind::Prim { prim: Prim::Len, args: la } => match &la[0].kind {
+                                    // (not a chars variable that may be its text)
+                                    ExprKind::Path(p) if p.len() == 1 && self.lookup(&p[0]).is_some_and(|l| !l.mutable) && !matches!(&self.dual, Some((n, d)) if *n == p[0] && *d != crate::chars::Dual::List) => Some((p[0].clone(), false)),
+                                    _ => None,
+                                },
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        // `⍳ n ¨ (c => …)`: `c` is in 0 … n - 1, `n` (its
+                        // variables not `mut`) recomputed in the lambda
+                        // from its captures, for runtime ranges (range.rs)
+                        // a few steps (`⍳ 5`) unroll, their checks folded:
+                        // a check made once would only double the code
+                        self.rt_skip = matches!(&args[0].kind, ExprKind::Prim { prim: Prim::Iota, args: ia }
+                            if ia.len() == 1 && self.range_of(&ia[0]).is_some_and(|(_, hi)| hi <= 16));
+                        let fixed = |e: &Expr| {
+                            let mut fixed = true;
+                            e.walk(&mut |x| {
+                                if let ExprKind::Path(p) = &x.kind
+                                    && p.len() == 1
+                                    && self.lookup(&p[0]).is_some_and(|l| l.mutable)
+                                {
+                                    fixed = false;
+                                }
+                            });
+                            fixed
+                        };
+                        self.pending_iota = match &args[0].kind {
+                            ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1 && self.ty_of(&ia[0]) == Ty::I64 => fixed(&ia[0]).then(|| (None, ia[0].clone())),
+                            // `lo ‥ hi ¨ (i => …)`: `i` in lo … hi - 1, the
+                            // variables of `lo` and `hi` captured for it
+                            ExprKind::Prim { prim: Prim::Range, args: ra } if ra.len() == 2 && range_caps.is_some() => Some((Some(ra[0].clone()), ra[1].clone())),
+                            _ => None,
+                        };
+                        // its kind checked here, once, when it is a vector of numbers
+                        if let Some((l, kinded)) = self.pending_below.as_mut() {
+                            let k = caps.iter().position(|(n, _)| n == l);
+                            let el = k.and_then(|k| index_el(caps[k].1));
+                            if let (Some(k), Some(el)) = (k, el) {
+                                let p = plan.slots[slots[k]];
+                                if p.is_pointer_value() {
+                                    let p = p.into_pointer_value();
+                                    *kinded = true;
+                                    self.kind_check_once(p, el)?;
+                                }
+                            }
+                        }
+                        let again = (self.pending_below.clone(), self.pending_iota.clone(), self.rt_skip);
+                        let made = self.lambda_fn_with(&args[1], &caps);
+                        self.pending_iota = None;
+                        self.rt_skip = false;
+                        let (f, pts, rt) = made?;
+                        // SIMD across elements for work that loops (`mandelbrot`'s
+                        // escape, 51% slower as rows and columns)
+                        let lanes = if self.opt_level >= 2 && heavy { self.simd_lambda(&args[1], &caps) } else { None };
+                        // rows and columns: a second version taking them
+                        let split = match self.split_divisor(&args[0], params, body, &caps) {
+                            Some(k) if self.opt_level >= 2 && lanes.is_none() => {
+                                (self.pending_below, self.pending_iota, self.rt_skip) = again;
+                                self.pending_split = Some(caps[k].0.clone());
+                                let made = self.lambda_fn_with(&args[1], &caps);
+                                (self.pending_iota, self.rt_skip, self.pending_split) = (None, false, None);
+                                let f2 = made?.0;
+                                (f2.count_params() as usize == caps.len() + 3).then(|| (f2.get_name().to_str().unwrap().to_string(), slots[k]))
+                            }
+                            _ => None,
+                        };
                         let msl = self.gpu_wanted().then(|| self.msl_lambda(&args[1], &caps)).flatten().map(std::rc::Rc::new);
+                        let total = matches!(*arg, Node::Leaf(_, El::U8))
+                            && rt == Ty::Bool
+                            && match &msl {
+                                Some(m) => m.guards.is_empty(),
+                                None => self.msl_lambda(&args[1], &caps).is_some_and(|m| m.guards.is_empty()),
+                            };
                         // (the captures it divides by: as slots)
-                        let simd = if self.opt_level >= 2 { self.simd_lambda(&args[1], &caps).map(|(f, g)| (f.get_name().to_str().unwrap().to_string(), g.iter().map(|k| slots[*k]).collect())) } else { None };
+                        let lanes = if lanes.is_none() && self.opt_level >= 2 && split.is_none() { self.simd_lambda(&args[1], &caps) } else { lanes };
+                        let simd = lanes.map(|(f, g)| (f.get_name().to_str().unwrap().to_string(), g.iter().map(|k| slots[*k]).collect()));
                         if simd.is_some() {
                             self.note(args[1].span, "simd", format!("SIMD across elements: the function runs on {} elements at once (vector instructions)", crate::simd::lanes()));
                         }
-                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: slots, pt: pts[0], rt, depth: false, heavy, msl, simd })
+                        // in 16- or 32-bit machine code, over `⍳ n` with n's
+                        // range known, or over bytes
+                        let narrow_param = match &args[0].kind {
+                            _ if heavy || self.opt_level < 2 => None,
+                            ExprKind::Prim { prim: Prim::Iota, args: ia } => match self.range_of(&ia[0]) {
+                                Some((_, hi)) if hi >= 1 && hi <= i32::MAX as i64 => Some((0, hi - 1)),
+                                _ => None,
+                            },
+                            _ if matches!(*arg, Node::Leaf(_, El::U8)) => Some((0, 255)),
+                            _ => None,
+                        };
+                        let narrow = narrow_param.and_then(|r| self.narrow_lambda(&args[1], &caps, r, f)).map(|g| g.get_name().to_str().unwrap().to_string());
+                        // its result's range: a byte map's check left out
+                        // (over bytes: its parameter a byte)
+                        let param = match &args[0].kind {
+                            ExprKind::Prim { prim: Prim::Iota, args: ia } => self.range_of(&ia[0]).filter(|r| r.1 >= 1).map(|(_, hi)| (0, hi - 1)),
+                            _ if matches!(*arg, Node::Leaf(_, El::U8)) => Some((0, 255)),
+                            _ => None,
+                        };
+                        let range = if rt == Ty::I64 { self.lambda_range(&args[1], &caps, param) } else { None };
+                        let bytes = range.is_some_and(|(lo, hi)| lo >= 0 && hi <= 255);
+                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: slots, pt: pts[0], rt, depth: false, heavy, msl, simd, split, narrow, total, bytes, range })
                     }
                     ExprKind::Path(path) => {
                         let fid = self.resolve_fn(path)?;
@@ -385,7 +692,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         if simd.is_some() {
                             self.note(args[1].span, "simd", format!("SIMD across elements: the function runs on {} elements at once (vector instructions)", crate::simd::lanes()));
                         }
-                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: vec![], pt: spec.params[0], rt: spec.ret, depth: kind == Kind::Native, heavy, msl, simd })
+                        Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: vec![], pt: spec.params[0], rt: spec.ret, depth: kind == Kind::Native, heavy, msl, simd, split: None, narrow: None, total: false, bytes: false, range: None })
                     }
                     _ => Err("internal compiler error: not a fusible ¨".into()),
                 }
@@ -445,7 +752,7 @@ impl<'ctx> Cg<'ctx, '_> {
             return self.build(x, plan);
         }
         let t = self.ty_of(x);
-        if let Ty::Arr(el @ (El::Obj(_) | El::Str | El::Rows(_)), _) = t
+        if let Ty::Arr(el @ (El::Obj(_) | El::Str | El::Tup(_) | El::Rows(_)), _) = t
             && (!matches!(el, El::Rows(_)) || self.rows_in(t))
         {
             let v = self.expr(x)?;
@@ -471,6 +778,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 plan.lens.push(len);
                 return Ok(Node::Leaf(s, el));
             }
+            if matches!(el, El::I64 | El::F64)
+                && let Some(arg) = self.sort_call_arg(x)
+            {
+                return self.sorted_leaf(arg, el, plan);
+            }
             let v = self.expr(x)?;
             let node = self.leaf(v, el, plan)?;
             if let (Some(n), Node::Leaf(s, _)) = (name, &node) {
@@ -482,6 +794,69 @@ impl<'ctx> Cg<'ctx, '_> {
         let v = self.as_ty(v, t, "operand")?;
         plan.slots.push(self.basic(v));
         Ok(Node::Scalar(plan.slots.len() - 1, t))
+    }
+
+    /// `sort(xs)` read at the index (`all(sort(cells) == ⍳ 9 + 1)`): up to
+    /// 64 numbers are copied to the stack and sorted there, as sort() orders
+    /// them; no sorted list is allocated. More, or anything not a plain
+    /// vector of the element type: the runtime's sort, read as a list.
+    fn sorted_leaf(&mut self, arg: &Expr, el: El, plan: &mut Plan<'ctx>) -> R<Node> {
+        const CAP: u64 = 64;
+        let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
+        let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+        let v = self.expr(arg)?;
+        let v = self.boxed(v)?;
+        let p = self.basic(v).into_pointer_value();
+        let load = |cg: &Self, k: u32, t: BasicTypeEnum<'ctx>| -> R<BasicValueEnum<'ctx>> {
+            let fp = cg.b.build_struct_gep(hdr, p, k, "").s()?;
+            let v = cg.b.build_load(t, fp, "").s()?;
+            cg.tbaa(v, "header")?;
+            Ok(v)
+        };
+        let dtype = load(self, 1, i32t.into())?.into_int_value();
+        let rank = load(self, 2, i32t.into())?.into_int_value();
+        let len = load(self, 3, i64t.into())?.into_int_value();
+        let ok_t = self.b.build_int_compare(IntPredicate::EQ, dtype, i32t.const_int(dtype_of(el) as u64, false), "").s()?;
+        let ok_r = self.b.build_int_compare(IntPredicate::EQ, rank, i32t.const_int(1, false), "").s()?;
+        let few = self.b.build_int_compare(IntPredicate::ULE, len, i64t.const_int(CAP, false), "").s()?;
+        let ok = self.b.build_and(self.b.build_and(ok_t, ok_r, "").s()?, few, "").s()?;
+        let f = self.cur_fn.unwrap();
+        let fast = self.ctx.append_basic_block(f, "sort_stack");
+        let slow = self.ctx.append_basic_block(f, "sort_heap");
+        let join = self.ctx.append_basic_block(f, "sort_done");
+        self.b.build_conditional_branch(ok, fast, slow).s()?;
+        // on the stack
+        self.b.position_at_end(fast);
+        let buf = self.entry_alloca_ty(self.el_ty(el).array_type(CAP as u32).into(), "sort_buf")?;
+        // (the elements follow the header)
+        let dp = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "").s()? };
+        let bytes = self.b.build_left_shift(len, i64t.const_int(3, false), "").s()?;
+        self.b.build_memcpy(buf, 8, dp, 8, bytes).map_err(|e| e.to_string())?;
+        let small = self.rt(if el == El::F64 { "mim_sort_f64_small" } else { "mim_sort_i64_small" });
+        self.b.build_call(small, &[buf.into(), len.into()], "").s()?;
+        let fast_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(join).s()?;
+        // by the runtime
+        self.b.position_at_end(slow);
+        let r = self.call_rt_ptr("mim_std_sort", &[p.into()])?;
+        let (rlen, rdata) = self.vec_header(r, el)?;
+        let rp = self.basic(r).into_pointer_value();
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(join).s()?;
+        self.b.position_at_end(join);
+        let n = self.b.build_phi(i64t, "sorted_len").s()?;
+        n.add_incoming(&[(&len, fast_end), (&rlen, slow_end)]);
+        let data = self.b.build_phi(self.ptr, "sorted").s()?;
+        data.add_incoming(&[(&buf, fast_end), (&rdata.into_pointer_value(), slow_end)]);
+        let owned = self.b.build_phi(self.ptr, "sorted_list").s()?;
+        owned.add_incoming(&[(&self.ptr.const_null(), fast_end), (&rp, slow_end)]);
+        self.drop_tmp(v)?;
+        let n = n.as_basic_value().into_int_value();
+        plan.lens.push(n);
+        plan.slots.push(data.as_basic_value());
+        plan.temps.push(V::P(owned.as_basic_value().into_pointer_value(), true));
+        plan.leaf_lens.push((plan.slots.len() - 1, n));
+        Ok(Node::Leaf(plan.slots.len() - 1, el))
     }
 
     /// A numeric list read at the index.
@@ -614,7 +989,9 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             Node::LeafObj(s) => {
                 let p = unsafe { self.b.build_in_bounds_gep(self.ptr, slots[*s].into_pointer_value(), &[i], "").s()? };
-                V::P(self.b.build_load(self.ptr, p, "elem").s()?.into_pointer_value(), false)
+                let x = self.b.build_load(self.ptr, p, "elem").s()?;
+                self.tbaa(x, "handle")?;
+                V::P(x.into_pointer_value(), false)
             }
             Node::Scalar(s, t) => self.val_of(slots[*s], *t, false),
             Node::ConstI(v) => V::I(self.ctx.i64_type().const_int(*v as u64, true)),
@@ -665,8 +1042,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 let j = self.b.build_int_add(i, slots[*s].into_int_value(), "").s()?;
                 self.eval_node(a, j, slots)?
             }
-            Node::Apply { f, arg, caps, pt, rt, depth, heavy, .. } => {
+            Node::Apply { f, arg, caps, pt, rt, depth, heavy, split, narrow, .. } => {
                 let x = self.eval_node(arg, i, slots)?;
+                // in a kernel's row loop: the version taking row and column;
+                // in one writing bytes: the narrow version (narrow.rs)
+                let (f, ij) = match (split, self.split_ij, narrow) {
+                    (Some((f2, _)), Some(ij), _) => (f2, Some(ij)),
+                    (_, None, Some(g)) if self.narrow_bytes => (g, None),
+                    _ => (f, None),
+                };
                 let x: BasicMetadataValueEnum = match pt {
                     Ty::F64 => self.to_f64(x)?.into(),
                     Ty::F32 | Ty::I32 => {
@@ -675,18 +1059,22 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     Ty::Bool => self.truth(x)?.into(),
                     // a flat record in registers (read from the heap when it is there)
-                    Ty::Obj(_) if let Some(fs) = self.flat(*pt) => {
+                    Ty::Obj(_) | Ty::Tup(_) if let Some(fs) = self.flat(*pt) => {
                         // (an element of a list of these records: no check)
                         let r = self.as_flat_in(x, *pt, &fs, "argument", false)?;
                         self.basic(r).into()
                     }
                     // a record, a string or a row of a list of lists, lent
-                    Ty::Obj(_) | Ty::Arr(El::Char | El::I64 | El::F64 | El::U8 | El::Bool, 0) => self.basic(x).into(),
+                    Ty::Obj(_) | Ty::Tup(_) | Ty::Arr(El::Char | El::I64 | El::F64 | El::U8 | El::Bool, 0) => self.basic(x).into(),
                     _ => self.to_i64(x)?.into(),
                 };
                 let mut args = vec![x];
                 for c in caps {
                     args.push(slots[*c].into());
+                }
+                if let Some((ri, cj)) = ij {
+                    args.push(ri.into());
+                    args.push(cj.into());
                 }
                 if *depth {
                     args.push(self.ctx.i32_type().const_zero().into()); // a fresh native stack
@@ -700,10 +1088,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 if !*heavy && !*depth {
                     let always = self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0);
                     call.add_attribute(inkwell::attributes::AttributeLoc::Function, always);
+                    self.elem_fns.borrow_mut().push(f.clone());
                 }
                 let r = call.try_as_basic_value().basic().ok_or("internal compiler error: ¨ function returns nothing")?;
-                // (a record made by the function is ours)
-                self.val_of(r, *rt, matches!(rt, Ty::Obj(_) | Ty::Arr(El::Char, 0)))
+                // (a record, a string or a list on the heap made by the
+                // function is ours)
+                self.val_of(r, *rt, matches!(rt, Ty::Obj(_) | Ty::Tup(_) | Ty::Arr(El::Char | El::I64 | El::F64 | El::U8 | El::Bool, 0)))
             }
         })
     }
@@ -723,6 +1113,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let kinds: Vec<BasicTypeEnum<'ctx>> = plan.slots.iter().map(|v| v.get_type()).collect();
         let nslots = kinds.len();
         let root = root.clone();
+        let live = plan.live.clone();
         self.in_new_fn(f, |cg| {
             let ctxp = f.get_nth_param(0).unwrap().into_pointer_value();
             let lo = f.get_nth_param(1).unwrap().into_int_value();
@@ -744,7 +1135,13 @@ impl<'ctx> Cg<'ctx, '_> {
             };
             let mut slots = Vec::new();
             for (k, t) in kinds.iter().enumerate() {
-                slots.push(load(cg, k, *t)?);
+                let v = load(cg, k, *t)?;
+                if let Some((_, lt)) = live.iter().find(|(s, _)| *s == k)
+                    && v.is_pointer_value()
+                {
+                    cg.assume_live(v, *lt)?;
+                }
+                slots.push(v);
             }
             let out: BasicValueEnum = load(cg, nslots, cg.ptr.into())?;
             let mask = {
@@ -795,11 +1192,38 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             args.push(mask.into());
             let r = cg.b.build_call(vf, &args, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: simd result")?.into_vector_value();
+            // bytes: every lane 0 … 255, then stored as W bytes at once (the
+            // lanes one by one only to stop at the first that is not)
+            let rti = r.get_type().get_element_type();
+            let vnext = if el == El::U8 && rti.is_int_type() && rti.into_int_type().get_bit_width() == 64 {
+                let lim = inkwell::types::VectorType::const_vector(&vec![i64t.const_int(255, false); w as usize]);
+                let big = cg.b.build_int_compare(IntPredicate::UGT, r, lim, "").s()?;
+                let bad = cg.any(big)?;
+                let vstore = cg.ctx.append_basic_block(f, "vbytes");
+                let vlanes = cg.ctx.append_basic_block(f, "vbytes_bad");
+                let vnext = cg.ctx.append_basic_block(f, "vbytes_done");
+                cg.b.build_conditional_branch(bad, vlanes, vstore).s()?;
+                cg.b.position_at_end(vstore);
+                let bytes = cg.b.build_int_truncate(r, cg.ctx.i8_type().vec_type(w as u32), "").s()?;
+                let p = unsafe { cg.b.build_in_bounds_gep(cg.ctx.i8_type(), out.into_pointer_value(), &[i], "").s()? };
+                let st = cg.b.build_store(p, bytes).s()?;
+                st.set_alignment(1).map_err(|e| e.to_string())?;
+                cg.tbaa(st, "elem")?;
+                cg.b.build_unconditional_branch(vnext).s()?;
+                cg.b.position_at_end(vlanes);
+                Some(vnext)
+            } else {
+                None
+            };
             for j in 0..w {
                 let ij = cg.b.build_int_add(i, i64t.const_int(j, false), "").s()?;
                 let x = cg.b.build_extract_element(r, cg.ctx.i32_type().const_int(j, false), "").s()?;
                 let v = cg.val_of(x, rt, false);
                 cg.store_elem(out, el, ij, v)?;
+            }
+            if let Some(vnext) = vnext {
+                cg.b.build_unconditional_branch(vnext).s()?;
+                cg.b.position_at_end(vnext);
             }
             let vlatch = cg.b.get_insert_block().unwrap();
             cg.b.build_unconditional_branch(vhead).s()?;
@@ -852,21 +1276,145 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// Generate `void kernel(ptr ctx, i64 lo, i64 hi)`.
     fn emit_kernel(&mut self, root: &Node, plan: &Plan<'ctx>, mode: Mode) -> R<FunctionValue<'ctx>> {
+        // a kernel writing bytes: a map's function as its narrow version,
+        // which LLVM runs in vectors of 16- or 32-bit lanes (narrow.rs)
+        let saved = std::mem::replace(&mut self.narrow_bytes, matches!(mode, Mode::Map(El::U8)));
+        // (and one whose function's result is proven a byte: stored as it is)
+        let known = std::mem::replace(&mut self.bytes_known, matches!(mode, Mode::Map(El::U8)) && matches!(root, Node::Apply { bytes: true, .. }));
+        let k = self.emit_kernel_(root, plan, mode);
+        // its index in 32 bits where its end allows (a second copy, chosen
+        // when the kernel starts)
+        let k = match k {
+            Ok(k64) if self.index32_pays(root, plan, mode) => {
+                self.iv32 = true;
+                let k32 = self.emit_kernel_(root, plan, mode);
+                self.iv32 = false;
+                k32.and_then(|k32| self.kernel_pick(k32, k64))
+            }
+            k => k,
+        };
+        self.narrow_bytes = saved;
+        self.bytes_known = known;
+        k
+    }
+
+    /// Whether a kernel whose length is not known when compiling gains a
+    /// copy counting in 32 bits: its function divides by a constant (`i %
+    /// 251`, `i div w()`), which vector units do on 32-bit lanes (a high
+    /// multiply), and on 64-bit ones not at all. A known length already counts so (below);
+    /// a map with a vector version has its own loop.
+    fn index32_pays(&self, root: &Node, plan: &Plan<'ctx>, mode: Mode) -> bool {
+        if self.opt_level < 2 || self.iv32 || plan.lens.iter().any(|l| l.get_zero_extended_constant().is_some()) || split_of(root).is_some() {
+            return false;
+        }
+        let Node::Apply { f, simd, heavy, .. } = root else { return false };
+        if *heavy || matches!(mode, Mode::Scan(..)) || (matches!(mode, Mode::Map(_)) && simd.is_some()) {
+            return false;
+        }
+        let Some(fv) = self.module.get_function(f) else { return false };
+        // (a function calling others, which loop or may: no vector loop
+        // either way, and the copy only grew `hashmap`'s probes, +23%)
+        let calls = fv.get_basic_blocks().iter().any(|b| {
+            let mut i = b.get_first_instruction();
+            while let Some(x) = i {
+                // (intrinsics, and the failures that end the program, aside)
+                let callee = x.get_operand(x.get_num_operands() - 1).and_then(|o| o.value()).filter(|v| v.is_pointer_value()).map(|v| v.into_pointer_value().get_name().to_bytes().to_vec());
+                let quiet = callee.as_deref().is_some_and(|n| n.starts_with(b"llvm.") || n.ends_with(b"_fail") || n == b"mim_panic");
+                if x.get_opcode() == inkwell::values::InstructionOpcode::Call && !quiet {
+                    return true;
+                }
+                i = x.get_next_instruction();
+            }
+            false
+        });
+        !calls && fv.get_basic_blocks().iter().any(|b| {
+            let mut i = b.get_first_instruction();
+            while let Some(x) = i {
+                // (by a number written in the program, not a power of two:
+                // a multiply by its inverse; a runtime divisor stays a
+                // division in either width, and a power of two a shift)
+                let divides = { use inkwell::values::InstructionOpcode as O; matches!(x.get_opcode(), O::SRem | O::URem | O::SDiv | O::UDiv) };
+                let k = x.get_operand(1).and_then(|o| o.value()).filter(|v| v.is_int_value()).and_then(|v| v.into_int_value().get_sign_extended_constant());
+                if divides && k.is_some_and(|k| k.unsigned_abs() > 1 && !k.unsigned_abs().is_power_of_two()) {
+                    return true;
+                }
+                i = x.get_next_instruction();
+            }
+            false
+        })
+    }
+
+    /// A kernel running `k32` (its index counted in 32 bits) when its chunk
+    /// ends at or below 2^32 - 1, else `k64`: both put in it.
+    fn kernel_pick(&mut self, k32: FunctionValue<'ctx>, k64: FunctionValue<'ctx>) -> R<FunctionValue<'ctx>> {
+        self.lambdas += 1;
+        let f = self.module.add_function(&self.kernel_name(), k64.get_type(), Some(Linkage::Internal));
+        self.kernels.push(f.get_name().to_string_lossy().into_owned());
+        let inline = self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0);
+        for k in [k32, k64] {
+            k.add_attribute(inkwell::attributes::AttributeLoc::Function, inline);
+        }
+        self.in_new_fn(f, |cg| {
+            let args: Vec<BasicMetadataValueEnum<'ctx>> = f.get_param_iter().map(|p| p.into()).collect();
+            let hi = f.get_nth_param(2).unwrap().into_int_value();
+            let small = cg.b.build_int_compare(IntPredicate::ULE, hi, cg.ctx.i64_type().const_int(u32::MAX as u64, false), "").s()?;
+            let (a, b) = (cg.ctx.append_basic_block(f, "i32"), cg.ctx.append_basic_block(f, "i64"));
+            cg.b.build_conditional_branch(small, a, b).s()?;
+            for (bb, k) in [(a, k32), (b, k64)] {
+                cg.b.position_at_end(bb);
+                cg.b.build_call(k, &args, "").s()?;
+                cg.b.build_return(None).s()?;
+            }
+            Ok(())
+        })?;
+        Ok(f)
+    }
+
+    fn emit_kernel_(&mut self, root: &Node, plan: &Plan<'ctx>, mode: Mode) -> R<FunctionValue<'ctx>> {
+        // (writing bytes with a narrow version: that, rather than vectors
+        // of 64-bit lanes)
+        let narrow = self.narrow_bytes && matches!(root, Node::Apply { narrow: Some(_), .. });
         if let Mode::Map(el) = mode
+            && !narrow
             && let Some(k) = self.emit_simd_kernel(root, plan, el)?
         {
             return Ok(k);
         }
+        // a map over `⍳ m` whose function takes row and column: the slot
+        // holding the row's width
+        let split_w = match mode {
+            Mode::Map(_) => split_of(root),
+            _ => None,
+        };
         self.lambdas += 1;
         let i64t = self.ctx.i64_type();
         let ft = self.ctx.void_type().fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false);
         let f = self.module.add_function(&self.kernel_name(), ft, Some(Linkage::Internal));
+        self.kernels.push(f.get_name().to_string_lossy().into_owned());
         // slot types in the kernel mirror the caller's values
         let kinds: Vec<BasicTypeEnum<'ctx>> = plan.slots.iter().map(|v| v.get_type()).collect();
         let nslots = kinds.len();
         let root = root.clone();
+        let live = plan.live.clone();
         // the length, when the program says it (⍳ 100000000): a known bound
-        let known_len = plan.lens.iter().find_map(|l| l.get_zero_extended_constant());
+        // (or, in the copy `index32_pays` asks for, one that fits in 32 bits)
+        let known_len = if self.iv32 { Some(u32::MAX as u64) } else { plan.lens.iter().find_map(|l| l.get_zero_extended_constant()) };
+        // a sum, largest or least of numbers whose range fits in 32 bits:
+        // in a 32-bit accumulator, so a vector holds twice the lanes (and
+        // a product of two narrow numbers is a 32-bit multiply, which
+        // vector units have and 64-bit ones mostly do not); a sum in blocks
+        // of as many elements as cannot pass 2³¹ - 1, each block's sum
+        // added into the 64-bit total. Blocks of at least 1024: numbers
+        // larger than 2³¹ / 1024 summed in 64 bits as before (blocks of a few
+        // made `catalan`'s and `bigmul`'s sums of products twice as slow)
+        let narrow_acc = match mode {
+            Mode::Reduce(Red::Prim(p @ (Prim::Sum | Prim::Maximum | Prim::Minimum)), false) if self.opt_level >= 2 => node_range(&root).and_then(|(l, h)| {
+                let m = l.unsigned_abs().max(h.unsigned_abs());
+                let kb = if p == Prim::Sum { i32::MAX as u64 / m.max(1) } else { 1 << 62 };
+                (m <= i32::MAX as u64 && kb >= MIN_BLOCK).then_some(kb)
+            }),
+            _ => None,
+        };
         self.in_new_fn(f, |cg| {
             let ctxp = f.get_nth_param(0).unwrap().into_pointer_value();
             let lo = f.get_nth_param(1).unwrap().into_int_value();
@@ -888,7 +1436,13 @@ impl<'ctx> Cg<'ctx, '_> {
             };
             let mut slots = Vec::new();
             for (k, t) in kinds.iter().enumerate() {
-                slots.push(load(cg, k, *t)?);
+                let v = load(cg, k, *t)?;
+                if let Some((_, lt)) = live.iter().find(|(s, _)| *s == k)
+                    && v.is_pointer_value()
+                {
+                    cg.assume_live(v, *lt)?;
+                }
+                slots.push(v);
             }
             let out = load(cg, nslots, cg.ptr.into())?.into_pointer_value();
             // chunks start at 0 or later: indices are never negative, which
@@ -898,6 +1452,10 @@ impl<'ctx> Cg<'ctx, '_> {
                 .and_then(|i| i.get_declaration(&cg.module, &[]))
                 .ok_or("internal compiler error: llvm.assume")?;
             cg.b.build_call(assume, &[nonneg.into()], "").s()?;
+            // (and end there or later: what lets LLVM split off a loop's
+            // middle, where it reads nothing past an edge)
+            let hi_ok = cg.b.build_int_compare(IntPredicate::SGE, hi, i64t.const_zero(), "").s()?;
+            cg.b.build_call(assume, &[hi_ok.into()], "").s()?;
             // a scan's chunk starts from what the chunks before it combine to
             let scan_start: Option<BasicValueEnum<'ctx>> = match mode {
                 Mode::Scan(_, el) => {
@@ -909,6 +1467,28 @@ impl<'ctx> Cg<'ctx, '_> {
                     Some(cg.b.build_load(t, p, "").s()?)
                 }
                 _ => None,
+            };
+            if let (Some(kb), Mode::Reduce(Red::Prim(prim), _)) = (narrow_acc, mode) {
+                let accd = cg.narrow_reduce(&root, &slots, prim, (lo, hi), kb, known_len)?;
+                let grain = load(cg, nslots + 1, i64t.into())?.into_int_value();
+                let k = cg.b.build_int_signed_div(lo, grain, "").s()?;
+                let p = unsafe { cg.b.build_in_bounds_gep(i64t, out, &[k], "").s()? };
+                cg.b.build_store(p, accd).s()?;
+                cg.b.build_return(None).s()?;
+                return Ok(());
+            }
+            // a width above 0: rows and columns as two loops (below); else
+            // the one loop, the function computing them
+            let nest = match split_w {
+                Some(w) => {
+                    let wv = slots[w].into_int_value();
+                    let pos = cg.b.build_int_compare(IntPredicate::SGT, wv, i64t.const_zero(), "").s()?;
+                    let (nest, flat) = (cg.ctx.append_basic_block(f, "rows"), cg.ctx.append_basic_block(f, "flat"));
+                    cg.b.build_conditional_branch(pos, nest, flat).s()?;
+                    cg.b.position_at_end(flat);
+                    Some((nest, wv))
+                }
+                None => None,
             };
             let entry = cg.b.get_insert_block().unwrap();
             let body = cg.ctx.append_basic_block(f, "body");
@@ -941,9 +1521,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     cg.store_elem(out.into(), el, i, v)?;
                     acc
                 }
-                Mode::Reduce(prim, _) => cg.combine(prim, float, acc, v)?,
+                Mode::Reduce(red, _) => cg.combine(red, float, acc, v)?,
                 Mode::Scan(prim, el) => {
-                    let next = cg.combine(prim, float, acc, v)?;
+                    let next = cg.combine(Red::Prim(prim), float, acc, v)?;
                     let (t, p): (BasicTypeEnum, _) = if el == El::F64 {
                         (cg.ctx.f64_type().into(), unsafe { cg.b.build_in_bounds_gep(cg.ctx.f64_type(), out, &[i], "").s()? })
                     } else {
@@ -955,7 +1535,20 @@ impl<'ctx> Cg<'ctx, '_> {
                     next
                 }
             };
-            let i1 = cg.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+            // (no overflow, either way: i < hi; which keeps i known not
+            // negative when LLVM folds the loop's end into an index check)
+            // (but a scan's left for LLVM to find so: told, it keeps the
+            // loop's end a `<`, and the running total then waits on a
+            // multiply its `%` folds in)
+            let i1 = if matches!(mode, Mode::Scan(..)) {
+                cg.b.build_int_add(i, i64t.const_int(1, false), "").s()?
+            } else {
+                let i1 = cg.b.build_int_nsw_add(i, i64t.const_int(1, false), "").s()?;
+                if let Some(a) = i1.as_instruction() {
+                    a.set_no_unsigned_wrap_flag(true).s()?;
+                }
+                i1
+            };
             let more = cg.b.build_int_compare(IntPredicate::SLT, i1, hi, "").s()?;
             let latch = cg.b.get_insert_block().unwrap();
             cg.b.build_conditional_branch(more, body, done).s()?;
@@ -973,9 +1566,156 @@ impl<'ctx> Cg<'ctx, '_> {
                 cg.b.build_store(p, accd.as_basic_value()).s()?;
             }
             cg.b.build_return(None).s()?;
+            if let (Some((nest, w)), Mode::Map(el)) = (nest, mode) {
+                cg.b.position_at_end(nest);
+                cg.row_loops(f, &root, &slots, out, el, lo, hi, w, known_len, done)?;
+            }
             Ok(())
         })?;
         Ok(f)
+    }
+
+    /// The map's elements lo … hi - 1 as rows of `w` (> 0): a loop over the
+    /// rows, each a loop over its columns, the function given the row and
+    /// the column (one division per chunk, none per element; the inner loop
+    /// a plain count, which LLVM can vectorise).
+    #[allow(clippy::too_many_arguments)]
+    fn row_loops(&mut self, f: FunctionValue<'ctx>, root: &Node, slots: &[BasicValueEnum<'ctx>], out: PointerValue<'ctx>, el: El, lo: IntValue<'ctx>, hi: IntValue<'ctx>, w: IntValue<'ctx>, known_len: Option<u64>, done: inkwell::basic_block::BasicBlock<'ctx>) -> R<()> {
+        let i64t = self.ctx.i64_type();
+        let start = self.b.get_insert_block().unwrap();
+        let (outer, inner, latch) = (self.ctx.append_basic_block(f, "row"), self.ctx.append_basic_block(f, "col"), self.ctx.append_basic_block(f, "row_next"));
+        // (lo ≥ 0, w > 0)
+        let i0 = self.b.build_int_unsigned_div(lo, w, "").s()?;
+        let j0 = self.b.build_int_unsigned_rem(lo, w, "").s()?;
+        let empty = self.b.build_int_compare(IntPredicate::SGE, lo, hi, "").s()?;
+        self.b.build_conditional_branch(empty, done, outer).s()?;
+        self.b.position_at_end(outer);
+        let p0 = self.b.build_phi(i64t, "p0").s()?;
+        let ri = self.b.build_phi(i64t, "r").s()?;
+        let js = self.b.build_phi(i64t, "c0").s()?;
+        let (p0v, riv, jsv) = (p0.as_basic_value().into_int_value(), ri.as_basic_value().into_int_value(), js.as_basic_value().into_int_value());
+        // the row ends at its width or at hi (no overflow: both > p0)
+        let left = self.b.build_int_sub(hi, p0v, "").s()?;
+        let room = self.b.build_int_sub(w, jsv, "").s()?;
+        let less = self.b.build_int_compare(IntPredicate::SLT, left, room, "").s()?;
+        let take = self.b.build_select(less, left, room, "").s()?.into_int_value();
+        let end = self.b.build_int_add(p0v, take, "row_end").s()?;
+        self.b.build_unconditional_branch(inner).s()?;
+        self.b.position_at_end(inner);
+        let pp = self.b.build_phi(i64t, "p").s()?;
+        let cj = self.b.build_phi(i64t, "c").s()?;
+        let (p, c) = (pp.as_basic_value().into_int_value(), cj.as_basic_value().into_int_value());
+        let iv = match known_len {
+            Some(n) if n <= u32::MAX as u64 => {
+                let t = self.b.build_int_truncate(p, self.ctx.i32_type(), "").s()?;
+                self.b.build_int_z_extend(t, i64t, "i32").s()?
+            }
+            _ => p,
+        };
+        self.split_ij = Some((riv, c));
+        let v = self.eval_node(root, iv, slots);
+        self.split_ij = None;
+        self.store_elem(out.into(), el, p, v?)?;
+        let one = i64t.const_int(1, false);
+        // (no overflow: p < hi, c < w)
+        let (p1, c1) = (self.b.build_int_nsw_add(p, one, "").s()?, self.b.build_int_nsw_add(c, one, "").s()?);
+        for a in [p1, c1].iter().filter_map(|v| v.as_instruction()) {
+            a.set_no_unsigned_wrap_flag(true).s()?;
+        }
+        let more = self.b.build_int_compare(IntPredicate::SLT, p1, end, "").s()?;
+        let tail = self.b.get_insert_block().unwrap();
+        self.b.build_conditional_branch(more, inner, latch).s()?;
+        pp.add_incoming(&[(&p0v, outer), (&p1, tail)]);
+        cj.add_incoming(&[(&jsv, outer), (&c1, tail)]);
+        self.b.position_at_end(latch);
+        let r1 = self.b.build_int_add(riv, one, "").s()?;
+        let rest = self.b.build_int_compare(IntPredicate::SLT, end, hi, "").s()?;
+        self.b.build_conditional_branch(rest, outer, done).s()?;
+        p0.add_incoming(&[(&lo, start), (&end, latch)]);
+        ri.add_incoming(&[(&i0, start), (&r1, latch)]);
+        js.add_incoming(&[(&j0, start), (&i64t.const_zero(), latch)]);
+        Ok(())
+    }
+
+    /// A reduction kernel's loop over `lo … hi - 1` with a 32-bit
+    /// accumulator (`narrow_acc`): blocks of at most `kb` elements, each
+    /// summed (or its largest or least found) in 32 bits, then combined into
+    /// the 64-bit result (the identity for an empty chunk).
+    fn narrow_reduce(&mut self, root: &Node, slots: &[BasicValueEnum<'ctx>], prim: Prim, (lo, hi): (IntValue<'ctx>, IntValue<'ctx>), kb: u64, known_len: Option<u64>) -> R<IntValue<'ctx>> {
+        let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let f = self.cur_fn.unwrap();
+        let entry = self.b.get_insert_block().unwrap();
+        let (outer, body, bdone, done) = (self.ctx.append_basic_block(f, "nb_outer"), self.ctx.append_basic_block(f, "nb_body"), self.ctx.append_basic_block(f, "nb_block_done"), self.ctx.append_basic_block(f, "nb_done"));
+        let ident = self.identity(Mode::Reduce(Red::Prim(prim), false), false);
+        let ident32 = match prim {
+            Prim::Maximum => i32t.const_int(i32::MIN as u64, true),
+            Prim::Minimum => i32t.const_int(i32::MAX as u64, true),
+            _ => i32t.const_zero(),
+        };
+        let empty = self.b.build_int_compare(IntPredicate::SGE, lo, hi, "").s()?;
+        self.b.build_conditional_branch(empty, done, outer).s()?;
+        // a block: b … min(b + kb, hi) - 1
+        self.b.position_at_end(outer);
+        let bphi = self.b.build_phi(i64t, "nb_b").s()?;
+        let tphi = self.b.build_phi(i64t, "nb_total").s()?;
+        let b0 = bphi.as_basic_value().into_int_value();
+        // (a block starts at 0 or later, as the chunk does: LLVM then drops
+        // the sign fix-ups of floored `%` and `div` of the index)
+        let nonneg = self.b.build_int_compare(IntPredicate::SGE, b0, i64t.const_zero(), "").s()?;
+        let assume = Intrinsic::find("llvm.assume").and_then(|i| i.get_declaration(&self.module, &[])).ok_or("internal compiler error: llvm.assume")?;
+        self.b.build_call(assume, &[nonneg.into()], "").s()?;
+        let room = self.b.build_int_sub(hi, b0, "").s()?;
+        let short = self.b.build_int_compare(IntPredicate::ULE, room, i64t.const_int(kb, false), "").s()?;
+        let kbv = self.b.build_int_nsw_add(b0, i64t.const_int(kb, false), "").s()?;
+        let bend = self.b.build_select(short, hi, kbv, "nb_end").s()?.into_int_value();
+        self.b.build_unconditional_branch(body).s()?;
+        self.b.position_at_end(body);
+        let iphi = self.b.build_phi(i64t, "i").s()?;
+        let aphi = self.b.build_phi(i32t, "acc32").s()?;
+        let i = iphi.as_basic_value().into_int_value();
+        let iv = match known_len {
+            Some(n) if n <= u32::MAX as u64 => {
+                let t = self.b.build_int_truncate(i, i32t, "").s()?;
+                self.b.build_int_z_extend(t, i64t, "i32").s()?
+            }
+            _ => i,
+        };
+        let v = self.eval_node(root, iv, slots)?;
+        let x = self.to_i64(v)?;
+        let x = self.b.build_int_truncate(x, i32t, "").s()?;
+        let a = aphi.as_basic_value().into_int_value();
+        let next = match prim {
+            // (no block's sum passes 2³¹ - 1: kb was chosen so)
+            Prim::Sum => self.b.build_int_nsw_add(a, x, "").s()?,
+            Prim::Maximum => {
+                let c = self.b.build_int_compare(IntPredicate::SGT, x, a, "").s()?;
+                self.b.build_select(c, x, a, "").s()?.into_int_value()
+            }
+            _ => {
+                let c = self.b.build_int_compare(IntPredicate::SLT, x, a, "").s()?;
+                self.b.build_select(c, x, a, "").s()?.into_int_value()
+            }
+        };
+        let i1 = self.b.build_int_nsw_add(i, i64t.const_int(1, false), "").s()?;
+        if let Some(a) = i1.as_instruction() {
+            a.set_no_unsigned_wrap_flag(true).s()?;
+        }
+        let more = self.b.build_int_compare(IntPredicate::SLT, i1, bend, "").s()?;
+        let latch = self.b.get_insert_block().unwrap();
+        self.b.build_conditional_branch(more, body, bdone).s()?;
+        iphi.add_incoming(&[(&b0, outer), (&i1, latch)]);
+        aphi.add_incoming(&[(&ident32, outer), (&next, latch)]);
+        self.b.position_at_end(bdone);
+        let wide = self.b.build_int_s_extend(next, i64t, "").s()?;
+        let t1 = self.combine(Red::Prim(prim), false, tphi.as_basic_value(), V::I(wide))?;
+        let more_b = self.b.build_int_compare(IntPredicate::SLT, bend, hi, "").s()?;
+        self.b.build_conditional_branch(more_b, outer, done).s()?;
+        bphi.add_incoming(&[(&lo, entry), (&bend, bdone)]);
+        tphi.add_incoming(&[(&ident, entry), (&t1, bdone)]);
+        self.b.position_at_end(done);
+        let res = self.b.build_phi(i64t, "nb_red").s()?;
+        res.add_incoming(&[(&ident, entry), (&t1, bdone)]);
+        Ok(res.as_basic_value().into_int_value())
     }
 
     fn identity(&self, mode: Mode, float: bool) -> BasicValueEnum<'ctx> {
@@ -983,7 +1723,9 @@ impl<'ctx> Cg<'ctx, '_> {
         let f64t = self.ctx.f64_type();
         match mode {
             Mode::Map(_) => i64t.const_zero().into(),
-            Mode::Scan(p, _) | Mode::Reduce(p, _) => match (p, float) {
+            Mode::Reduce(Red::Bits(BinOp::BitAnd), _) => i64t.const_all_ones().into(),
+            Mode::Reduce(Red::Bits(_), _) => i64t.const_zero().into(),
+            Mode::Scan(p, _) | Mode::Reduce(Red::Prim(p), _) => match (p, float) {
                 (Prim::Product, true) => f64t.const_float(1.0).into(),
                 (Prim::Product, false) => i64t.const_int(1, false).into(),
                 (Prim::Maximum, true) => f64t.const_float(f64::NEG_INFINITY).into(),
@@ -997,8 +1739,20 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// acc ⊕ v, with the same semantics as the runtime's reductions.
-    fn combine(&self, prim: Prim, float: bool, acc: BasicValueEnum<'ctx>, v: V<'ctx>) -> R<BasicValueEnum<'ctx>> {
+    fn combine(&self, red: Red, float: bool, acc: BasicValueEnum<'ctx>, v: V<'ctx>) -> R<BasicValueEnum<'ctx>> {
         let b = &self.b;
+        let prim = match red {
+            Red::Prim(p) => p,
+            Red::Bits(op) => {
+                let (a, x) = (acc.into_int_value(), self.to_i64(v)?);
+                return Ok(match op {
+                    BinOp::BitAnd => b.build_and(a, x, "").s()?,
+                    BinOp::BitOr => b.build_or(a, x, "").s()?,
+                    _ => b.build_xor(a, x, "").s()?,
+                }
+                .into());
+            }
+        };
         if float {
             let a = acc.into_float_value();
             let x = self.to_f64(v)?;
@@ -1094,20 +1848,46 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(())
     }
 
+    /// Stops the program when `n`, a count given to `⍳`, is negative.
+    fn iota_count_check(&mut self, n: IntValue<'ctx>) -> R<()> {
+        if n.get_sign_extended_constant().is_some_and(|k| k >= 0) {
+            return Ok(());
+        }
+        let f = self.cur_fn.ok_or("internal compiler error: ⍳ outside a function")?;
+        let neg = self.b.build_int_compare(IntPredicate::SLT, n, self.ctx.i64_type().const_zero(), "").s()?;
+        let bad = self.ctx.append_basic_block(f, "iota_negative");
+        let ok = self.ctx.append_basic_block(f, "iota_count");
+        self.b.build_conditional_branch(neg, bad, ok).s()?;
+        self.b.position_at_end(bad);
+        let m = self.global_cstr("⍳ (iota) of a negative number");
+        self.call_rt("mim_panic", &[m.into()])?;
+        self.b.build_unreachable().s()?;
+        self.b.position_at_end(ok);
+        Ok(())
+    }
+
     /// Materialise a fusible array expression with one fused pass.
     pub(crate) fn fused_map(&mut self, e: &Expr) -> R<V<'ctx>> {
         self.fused_at.set(Some(e.span));
         self.note(e.span, "fused", "the whole chain of array operations is one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
         let el = num_el(self.ty_of(e)).ok_or("internal compiler error: fused_map on a non-numeric array")?;
+        // (a stack block for this map's list: taken here, so nothing the
+        // tree's own computation makes can land in it)
+        let stack = self.stack_out.take();
         let mut plan = Plan::default();
-        let root = self.build(e, &mut plan)?;
+        let root = self.build(e, &mut plan);
+        self.stack_out = stack;
+        let root = root?;
         let fixed = super::fixed(self.ty_of(e)).map(|(_, len)| len);
-        self.map_root(root, plan, el, fixed)
+        let r = self.map_root(root, plan, el, fixed, None);
+        self.stack_out = None;
+        r
     }
 
     /// The list of the elements `root` computes (of a length the program
     /// states: on the stack, in registers).
-    fn map_root(&mut self, root: Node, plan: Plan<'ctx>, el: El, fixed: Option<u32>) -> R<V<'ctx>> {
+    fn map_root(&mut self, root: Node, plan: Plan<'ctx>, el: El, fixed: Option<u32>, over: Option<PointerValue<'ctx>>) -> R<V<'ctx>> {
+        let stack = self.stack_out.take();
         let n = self.plan_len(&plan)?;
         // elements that may each be much work: timed, then shared out
         if heavy(&root) {
@@ -1123,7 +1903,10 @@ impl<'ctx> Cg<'ctx, '_> {
                     V::A(a, el)
                 }
                 None => {
-                    let out = self.alloc_vec(dtype_of(el), n)?;
+                    let out = match stack {
+                        Some((buf, cap)) => self.stack_vec(buf, cap, el, n)?,
+                        None => self.out_vec(el, n, over)?,
+                    };
                     let data = self.data_of(out)?;
                     self.gpu_or(&root, &plan, el, n, data, |cg| {
                         let ctx = cg.pack_ctx(&plan, &[data, cg.ctx.i64_type().const_zero().into()])?;
@@ -1146,7 +1929,10 @@ impl<'ctx> Cg<'ctx, '_> {
             let a = self.b.build_load(at, buf, "").s()?.into_array_value();
             return Ok(V::A(a, el));
         }
-        let out = self.alloc_vec(dtype_of(el), n)?;
+        let out = match stack {
+            Some((buf, cap)) => self.stack_vec(buf, cap, el, n)?,
+            None => self.out_vec(el, n, over)?,
+        };
         let data = self.data_of(out)?;
         let mode = Mode::Map(el);
         self.small_or_kernel(&root, &plan, n, mode, data, |cg| {
@@ -1159,6 +1945,122 @@ impl<'ctx> Cg<'ctx, '_> {
         })?;
         self.release_plan(&plan)?;
         Ok(out)
+    }
+
+    /// A list of `n` elements of `el` in the stack block `buf` (room for
+    /// `cap`, see Cg::stack_block) when it fits, else on the heap: laid out
+    /// as a list on the heap, its count immortal (never counted, never
+    /// freed), so whatever holds it treats it as any list. A length known
+    /// here decides now; else `_mimic_stack_vec` decides, a call whose
+    /// result LLVM knows aliases nothing, as a new list's does (chosen
+    /// inline, the pointer was a phi of two: a loop reading such a list
+    /// next to one it writes, huffman's encoder, was 13% slower).
+    pub(crate) fn stack_vec(&mut self, buf: PointerValue<'ctx>, cap: u64, el: El, n: IntValue<'ctx>) -> R<V<'ctx>> {
+        let dt = dtype_of(el);
+        match n.get_zero_extended_constant() {
+            Some(k) if k <= cap => {
+                self.stack_header(&self.b, buf, dt, n)?;
+                Ok(V::P(buf, true))
+            }
+            Some(_) => self.alloc_vec(dt, n),
+            None => {
+                let h = self.heap()?;
+                let f = self.stack_vec_fn(h.is_some());
+                let i64t = self.ctx.i64_type();
+                let mut args: Vec<inkwell::values::BasicMetadataValueEnum> = vec![buf.into(), i64t.const_int(cap, false).into(), self.i32c(dt), n.into()];
+                if let Some(h) = h {
+                    args.push(h.into());
+                }
+                let r = self.b.build_call(f, &args, "list").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                Ok(V::P(r, true))
+            }
+        }
+    }
+
+    /// The header of a list of `n` elements of kind `dt` written at `buf`,
+    /// its count immortal.
+    pub(crate) fn stack_header(&self, b: &inkwell::builder::Builder<'ctx>, buf: PointerValue<'ctx>, dt: i32, n: IntValue<'ctx>) -> R<()> {
+        let (i64t, i32t, vt) = (self.ctx.i64_type(), self.ctx.i32_type(), self.val_ty());
+        b.build_store(b.build_struct_gep(vt, buf, 0, "").s()?, i64t.const_int(1 << 62, false)).s()?; // MIM_IMMORTAL
+        b.build_store(b.build_struct_gep(vt, buf, 1, "").s()?, i32t.const_int(dt as u64, false)).s()?;
+        b.build_store(b.build_struct_gep(vt, buf, 2, "").s()?, i32t.const_int(1, false)).s()?;
+        b.build_store(b.build_struct_gep(vt, buf, 3, "").s()?, n).s()?;
+        b.build_store(b.build_struct_gep(vt, buf, 4, "").s()?, self.ptr.const_null()).s()?;
+        Ok(())
+    }
+
+    /// `_mimic_stack_vec(buf, cap, dt, n[, heap])`: the list in `buf` when
+    /// `n <= cap`, else a new one on the heap. Not inlined, its result
+    /// marked as aliasing nothing.
+    fn stack_vec_fn(&self, with_heap: bool) -> inkwell::values::FunctionValue<'ctx> {
+        let name = if with_heap { "_mimic_stack_vec_h" } else { "_mimic_stack_vec" };
+        if let Some(f) = self.module.get_function(name) {
+            return f;
+        }
+        let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let mut params: Vec<inkwell::types::BasicMetadataTypeEnum> = vec![self.ptr.into(), i64t.into(), i32t.into(), i64t.into()];
+        if with_heap {
+            params.push(self.ptr.into());
+        }
+        let f = self.module.add_function(name, self.ptr.fn_type(&params, false), Some(inkwell::module::Linkage::Internal));
+        let kind = |n: &str| inkwell::attributes::Attribute::get_named_enum_kind_id(n);
+        f.add_attribute(inkwell::attributes::AttributeLoc::Return, self.ctx.create_enum_attribute(kind("noalias"), 0));
+        f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(kind("noinline"), 0));
+        let build = || -> R<()> {
+            let b = self.ctx.create_builder();
+            let (entry, on, off) = (self.ctx.append_basic_block(f, "entry"), self.ctx.append_basic_block(f, "on_stack"), self.ctx.append_basic_block(f, "on_heap"));
+            let p = |k: u32| f.get_nth_param(k).unwrap();
+            let (buf, cap, dt, n) = (p(0).into_pointer_value(), p(1).into_int_value(), p(2).into_int_value(), p(3).into_int_value());
+            b.position_at_end(entry);
+            let fits = b.build_int_compare(IntPredicate::ULE, n, cap, "fits").s()?;
+            b.build_conditional_branch(fits, on, off).s()?;
+            b.position_at_end(on);
+            let (i64t, i32t, vt) = (self.ctx.i64_type(), self.ctx.i32_type(), self.val_ty());
+            b.build_store(b.build_struct_gep(vt, buf, 0, "").s()?, i64t.const_int(1 << 62, false)).s()?; // MIM_IMMORTAL
+            b.build_store(b.build_struct_gep(vt, buf, 1, "").s()?, dt).s()?;
+            b.build_store(b.build_struct_gep(vt, buf, 2, "").s()?, i32t.const_int(1, false)).s()?;
+            b.build_store(b.build_struct_gep(vt, buf, 3, "").s()?, n).s()?;
+            b.build_store(b.build_struct_gep(vt, buf, 4, "").s()?, self.ptr.const_null()).s()?;
+            b.build_return(Some(&buf)).s()?;
+            b.position_at_end(off);
+            let r = if with_heap {
+                b.build_call(self.alloc_vec_fn(), &[p(4).into(), dt.into(), n.into()], "").s()?
+            } else {
+                b.build_call(self.rt("mim_alloc_vec"), &[dt.into(), n.into()], "").s()?
+            };
+            b.build_return(Some(&r.try_as_basic_value().basic().unwrap())).s()?;
+            Ok(())
+        };
+        build().expect("building _mimic_stack_vec");
+        f
+    }
+
+    /// The list an elementwise map writes: `over` itself when it is held
+    /// once (a list the map reads element `i` of and that dies with it, see
+    /// ir.rs map_over; its reference kept for the drop that follows), else
+    /// a new one.
+    fn out_vec(&mut self, el: El, n: IntValue<'ctx>, over: Option<PointerValue<'ctx>>) -> R<V<'ctx>> {
+        let Some(p) = over else { return self.alloc_vec(dtype_of(el), n) };
+        let f = self.cur_fn.ok_or("internal compiler error: a map outside a function")?;
+        let (reuse, fresh, done) = (self.ctx.append_basic_block(f, "map_over"), self.ctx.append_basic_block(f, "map_new"), self.ctx.append_basic_block(f, "map_out"));
+        let once = self.held_once(p)?;
+        let kind = self.list_header_kind(p)?;
+        let list = self.b.build_int_compare(IntPredicate::EQ, kind, self.ctx.i64_type().const_int(self.list_kind(dtype_of(el) as u64), false), "").s()?;
+        let go = self.b.build_and(once, list, "").s()?;
+        self.b.build_conditional_branch(go, reuse, fresh).s()?;
+        self.b.position_at_end(reuse);
+        self.call_rt("mim_retain", &[p.into()])?;
+        let reuse_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(fresh);
+        let q = self.alloc_vec(dtype_of(el), n)?;
+        let qp = self.basic(q).into_pointer_value();
+        let fresh_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let phi = self.b.build_phi(self.ptr, "map_out").s()?;
+        phi.add_incoming(&[(&p, reuse_end), (&qp, fresh_end)]);
+        Ok(V::P(phi.as_basic_value().into_pointer_value(), true))
     }
 
     /// An IR tree (mimic-ir's element-by-element computation) as the
@@ -1198,20 +2100,42 @@ impl<'ctx> Cg<'ctx, '_> {
             T::Un(op, a) => Node::Un(*op, Box::new(self.ir_node(a, val, plan)?)),
             // the engine's own computation of the syntax, its variables
             // the IR's values (lent, in slots of their own)
-            T::Ast { expr, uses, lazies } => {
+            T::Ast { expr, uses, lazies, ctx } => {
                 let mut locals = Vec::new();
                 for (name, v, t) in uses {
                     let ct = super::ir::checker_ty(*t);
                     let x = val(*v)?;
                     let slot = self.entry_alloca(ct, name)?;
                     self.b.build_store(slot, self.basic(x)).s()?;
-                    locals.push(super::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false });
+                    if let Some(r) = self.ir_elems.get(&v.0).copied() {
+                        self.elem_slots.insert(slot, r);
+                    }
+                    if let Some(xs) = self.ir_consts.get(&v.0).cloned() {
+                        self.const_slots.insert(slot, xs);
+                    }
+                    // a number keeps its range (range.rs), as an embedding's
+                    let range = if ct == Ty::I64 { self.ir_ranges0.get(&v.0).copied() } else { None };
+                    locals.push(super::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false, range });
                 }
                 self.scopes.push(locals);
                 let mark = self.lazies.len();
                 self.lazies.extend(lazies.iter().cloned());
+                // (in a body inlined in the IR: with that function's types)
+                let saved = match *ctx {
+                    0 => None,
+                    k => {
+                        let (fid, spec) = self.ir_inlined.get(k as usize - 1).cloned().ok_or("internal compiler error: an IR map in a body not inlined")?;
+                        let s = (self.cur_spec.replace(spec), self.cur_mod, self.cur_fid);
+                        self.cur_mod = self.p.fns[fid].module;
+                        self.cur_fid = Some(fid);
+                        Some(s)
+                    }
+                };
                 // SAFETY: the syntax tree outlives the compile
                 let node = self.build(unsafe { &**expr }, plan);
+                if let Some((spec, m, f)) = saved {
+                    (self.cur_spec, self.cur_mod, self.cur_fid) = (spec, m, f);
+                }
                 self.lazies.truncate(mark);
                 self.scopes.pop();
                 node?
@@ -1220,12 +2144,40 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// The IR's map: the list of the elements `t` computes, in one loop.
-    pub(crate) fn map_tree(&mut self, t: &mimic_ir::Tree, val: &dyn Fn(mimic_ir::Val) -> R<V<'ctx>>, el: El, span: mimic_syntax::Span) -> R<V<'ctx>> {
+    pub(crate) fn map_tree(&mut self, t: &mimic_ir::Tree, val: &dyn Fn(mimic_ir::Val) -> R<V<'ctx>>, el: El, span: mimic_syntax::Span, over: Option<PointerValue<'ctx>>) -> R<V<'ctx>> {
+        // `⍳ k ¨ (b => +/ (xs == b))`: counted in one pass (count_each)
+        if let mimic_ir::Tree::Ast { expr, uses, lazies, ctx: 0 } = t
+            && lazies.is_empty()
+            && el == El::I64
+            && over.is_none()
+        {
+            let mut locals = Vec::new();
+            for (name, v, t) in uses {
+                let ct = super::ir::checker_ty(*t);
+                let x = val(*v)?;
+                let slot = self.entry_alloca(ct, name)?;
+                self.b.build_store(slot, self.basic(x)).s()?;
+                locals.push(super::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false, range: None });
+            }
+            self.scopes.push(locals);
+            // SAFETY: the syntax tree outlives the compile
+            let r = self.count_each(unsafe { &**expr });
+            self.scopes.pop();
+            if let Some(r) = r? {
+                return Ok(r);
+            }
+        }
         self.fused_at.set(Some(span));
         self.note(span, "fused", "the whole chain of array operations is one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
+        // (a stack block for this map's list: taken here, so nothing the
+        // tree's own computation makes can land in it)
+        let stack = self.stack_out.take();
         let mut plan = Plan::default();
         let root = self.ir_node(t, val, &mut plan)?;
-        self.map_root(root, plan, el, None)
+        self.stack_out = stack;
+        let r = self.map_root(root, plan, el, None, over);
+        self.stack_out = None;
+        r
     }
 
     /// A fusible list of a length the program states (`⍳ 9 ¨ f`): its
@@ -1272,24 +2224,97 @@ impl<'ctx> Cg<'ctx, '_> {
     /// `xs ¨ f` making records (see each_obj_fusible).
     pub(crate) fn fused_each_obj(&mut self, e: &Expr) -> R<V<'ctx>> {
         self.fused_at.set(Some(e.span));
-        let made = if self.ty_of(e) == Ty::Arr(El::Str, 0) { "strings" } else { "records" };
+        let made = match self.ty_of(e) {
+            Ty::Arr(El::Str, _) => "strings",
+            Ty::Arr(El::Rows(_), _) => "lists",
+            Ty::Arr(El::Tup(_), _) => "tuples",
+            _ => "records",
+        };
         self.note(e.span, "fused", format!("`¨` building {made} is one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it"));
-        let Ty::Arr(el @ (El::Obj(_) | El::Str), _) = self.ty_of(e) else { return Err("internal compiler error: not a list of records".into()) };
+        let Ty::Arr(el @ (El::Obj(_) | El::Str | El::Tup(_) | El::Rows(_)), _) = self.ty_of(e) else { return Err("internal compiler error: not a list of records".into()) };
         let mut plan = Plan::default();
         let root = self.build(e, &mut plan)?;
         let n = self.plan_len(&plan)?;
+        if let Some(r) = self.each_obj_over(e, el, &root, &plan, n)? {
+            return Ok(r);
+        }
         let out = self.alloc_vec(4, n)?; // MIM_BOXED: a list of handles
         let data = self.data_of(out)?;
         let mode = Mode::Map(el);
         let k = self.emit_kernel(&root, &plan, mode)?;
         let ctx = self.pack_ctx(&plan, &[data, self.ctx.i64_type().const_zero().into()])?;
-        if heavy(&root) {
+        // a few rows (a sudoku's 9, `⍳ 9 ¨ (r => ⍳ 9 ¨ …)`), each a short
+        // list made with no recursion: run here, not timed for the pool
+        let few = n.get_sign_extended_constant().is_some_and(|c| (0..=16).contains(&c));
+        if few && matches!(el, El::Rows(_)) && !self.each_recurses(e) {
+            self.b.build_call(k, &[ctx.into(), self.ctx.i64_type().const_zero().into(), n.into()], "").s()?;
+        } else if heavy(&root) {
             self.timed_apply(n, k, ctx)?;
         } else {
             self.par_for(n, k, ctx)?;
         }
         self.release_plan(&plan)?;
         Ok(out)
+    }
+
+    /// `ps ¨ f` at the last use of a list of flat records held here, `f`
+    /// making records of the same kind: when the list is held once, each
+    /// new record is written over the one it was made from (when that one
+    /// is held once too), and the list is the result. A simulation's step
+    /// (`ps ▷ evolve(n, ps => ps ¨ move)`) then neither makes nor frees a
+    /// record. Else (None) the map makes a new list.
+    fn each_obj_over(&mut self, e: &Expr, el: El, root: &Node, plan: &Plan<'ctx>, n: IntValue<'ctx>) -> R<Option<V<'ctx>>> {
+        let ExprKind::Prim { args, .. } = &e.kind else { return Ok(None) };
+        let El::Obj(oid) = el else { return Ok(None) };
+        let tid = types::obj_tid(oid);
+        let fields = self.flat(Ty::of_el(el)).map(|f| f.len()).unwrap_or(0);
+        let same = matches!(self.ty_of(&args[0]), Ty::Arr(a, _) if a == el);
+        let over_list = matches!(root, Node::Apply { arg, .. } if matches!(**arg, Node::LeafObj(0)));
+        if !self.in_place_ok() || !self.heap_ok() || fields == 0 || !same || !over_list || plan.temps.len() != 1 || !(0..fields).all(|i| self.raw_field(tid, None, i).is_some()) {
+            return Ok(None);
+        }
+        let V::P(list, true) = plan.temps[0] else { return Ok(None) };
+        let i64t = self.ctx.i64_type();
+        let f = self.cur_fn.ok_or("internal compiler error: a map outside a function")?;
+        let rc = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), list, 0, "").s()?, "rc").s()?;
+        inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+        let once = self.b.build_int_compare(IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+        let (over, fresh, join) = (self.ctx.append_basic_block(f, "map_over"), self.ctx.append_basic_block(f, "map_new"), self.ctx.append_basic_block(f, "map_done"));
+        self.b.build_conditional_branch(once, over, fresh).s()?;
+        let mode = Mode::Map(el);
+        // held once: the kernel writes into the list itself
+        self.b.position_at_end(over);
+        self.reuse_obj = true;
+        let k = self.emit_kernel(root, plan, mode);
+        self.reuse_obj = false;
+        let k = k?;
+        let ctx = self.pack_ctx(plan, &[plan.slots[0], i64t.const_zero().into()])?;
+        if heavy(root) {
+            self.timed_apply(n, k, ctx)?;
+        } else {
+            self.par_for(n, k, ctx)?;
+        }
+        let over_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(join).s()?;
+        // shared: a new list, the old one let go
+        self.b.position_at_end(fresh);
+        let out = self.alloc_vec(4, n)?;
+        let data = self.data_of(out)?;
+        let k = self.emit_kernel(root, plan, mode)?;
+        let ctx = self.pack_ctx(plan, &[data, i64t.const_zero().into()])?;
+        if heavy(root) {
+            self.timed_apply(n, k, ctx)?;
+        } else {
+            self.par_for(n, k, ctx)?;
+        }
+        self.release_plan(plan)?;
+        let fresh_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(join).s()?;
+        self.b.position_at_end(join);
+        let phi = self.b.build_phi(self.ptr, "mapped").s()?;
+        let V::P(outp, _) = out else { return Err("internal compiler error: a list not on the heap".into()) };
+        phi.add_incoming(&[(&list, over_end), (&outp, fresh_end)]);
+        Ok(Some(V::P(phi.as_basic_value().into_pointer_value(), true)))
     }
 
     /// Bytes per element of a kernel's vector.
@@ -1314,7 +2339,15 @@ impl<'ctx> Cg<'ctx, '_> {
 
     fn gpu_or(&mut self, root: &Node, plan: &Plan<'ctx>, el: El, n: IntValue<'ctx>, data: BasicValueEnum<'ctx>, cpu: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
         let gk = if self.gpu_wanted() { gpu::map_kernel(root, el, plan.slots.len()) } else { None };
-        let Some(gk) = gk else { return cpu(self) };
+        let Some(gk) = gk else {
+            // (why not: for `mimic why`, a note but no label)
+            if self.gpu_wanted()
+                && let Some(sp) = self.fused_at.get()
+            {
+                self.note(sp, "cpu", format!("on the CPU cores, not the GPU: {}", gpu::why_not(root, el)));
+            }
+            return cpu(self);
+        };
         if let Some(sp) = self.fused_at.get() {
             self.note(sp, "gpu", "also compiled for the GPU (Metal): it runs there when the arrays are large enough to pay for the copy, on the CPU otherwise".into());
         }
@@ -1494,6 +2527,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.tbaa(st, "elem")?;
             }
             // a byte (bytes::from): 0 … 255, else the program stops
+            // (proven so: stored as it is)
+            El::U8 if self.bytes_known => {
+                let n = self.to_i64(v)?;
+                let p = unsafe { self.b.build_in_bounds_gep(self.ctx.i8_type(), base, &[i], "").s()? };
+                let st = self.b.build_store(p, self.b.build_int_truncate(n, self.ctx.i8_type(), "").s()?).s()?;
+                self.tbaa(st, "elem")?;
+            }
             El::U8 => {
                 let n = self.to_i64(v)?;
                 let bad = self.b.build_int_compare(IntPredicate::UGT, n, i64t.const_int(255, false), "").s()?;
@@ -1509,13 +2549,50 @@ impl<'ctx> Cg<'ctx, '_> {
                 let st = self.b.build_store(p, self.b.build_int_truncate(n, self.ctx.i8_type(), "").s()?).s()?;
                 self.tbaa(st, "elem")?;
             }
-            // a record or a string: the list takes a reference of its own
-            El::Obj(_) | El::Str => {
+            // a record, a string or a row: the list takes a reference of its own
+            // written over the record it was made from (each_obj_over): in
+            // place when that one is held once, else it is let go
+            El::Obj(oid) if self.reuse_obj => {
+                let p = unsafe { self.b.build_in_bounds_gep(self.ptr, base, &[i], "").s()? };
+                let old = self.b.build_load(self.ptr, p, "old").s()?.into_pointer_value();
+                let f = self.cur_fn.unwrap();
+                if let V::R(r, _) = v {
+                    let tid = types::obj_tid(oid);
+                    let rc = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), old, 0, "").s()?, "rc").s()?;
+                    inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+                    let once = self.b.build_int_compare(IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+                    let (inplace, fresh, done) = (self.ctx.append_basic_block(f, "rec_over"), self.ctx.append_basic_block(f, "rec_new"), self.ctx.append_basic_block(f, "rec_done"));
+                    self.b.build_conditional_branch(once, inplace, fresh).s()?;
+                    self.b.position_at_end(inplace);
+                    let fields = unsafe { self.b.build_in_bounds_gep(self.val_ty(), old, &[self.ctx.i32_type().const_int(1, false)], "fields").s()? };
+                    let fts = self.flat(Ty::Obj(oid)).ok_or("internal compiler error: not a flat record")?;
+                    for (k, ft) in fts.iter().enumerate() {
+                        let el = self.raw_field(tid, None, k).ok_or("internal compiler error: a field not raw")?;
+                        let x = self.b.build_extract_value(r, k as u32, "").s()?;
+                        let fp = unsafe { self.b.build_in_bounds_gep(self.ptr, fields, &[i64t.const_int(k as u64, false)], "").s()? };
+                        self.store_raw(fp, self.val_of(x, *ft, false), el)?;
+                    }
+                    self.b.build_unconditional_branch(done).s()?;
+                    self.b.position_at_end(fresh);
+                    let b = self.own(self.boxed(v)?)?;
+                    let st = self.b.build_store(p, self.basic(b)).s()?;
+                    self.tbaa(st, "elem")?;
+                    self.release(old)?;
+                    self.b.build_unconditional_branch(done).s()?;
+                    self.b.position_at_end(done);
+                } else {
+                    let b = self.own(self.boxed(v)?)?;
+                    let st = self.b.build_store(p, self.basic(b)).s()?;
+                    self.tbaa(st, "elem")?;
+                    self.release(old)?;
+                }
+            }
+            El::Obj(_) | El::Str | El::Tup(_) | El::Rows(_) => {
                 let p = unsafe { self.b.build_in_bounds_gep(self.ptr, base, &[i], "").s()? };
                 let b = self.boxed(v)?;
                 let b = self.own(b)?;
                 let st = self.b.build_store(p, self.basic(b)).s()?;
-                self.tbaa(st, "elem")?;
+                self.tbaa(st, "handle")?;
             }
             _ => {
                 let p = unsafe { self.b.build_in_bounds_gep(i64t, base, &[i], "").s()? };
@@ -1552,7 +2629,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.store_elem(out, el, i, v)?;
                 acc
             }
-            Mode::Reduce(prim, _) => self.combine(prim, float, acc, v)?,
+            Mode::Reduce(red, _) => self.combine(red, float, acc, v)?,
             Mode::Scan(..) => return Err("internal compiler error: inline scan".into()),
         };
         let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
@@ -1596,6 +2673,19 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     pub(crate) fn fused_keep_list(&mut self, e: &Expr) -> R<V<'ctx>> {
+        /// Whether reading the element can never stop the program (no
+        /// division, remainder, shift nor call): safe to compute for
+        /// elements the mask drops.
+        fn cannot_fail(n: &Node) -> bool {
+            match n {
+                Node::Index | Node::Offset(_) | Node::Leaf(..) | Node::Scalar(..) | Node::ConstI(_) | Node::ConstF(_) => true,
+                Node::Bin(op, a, b) => {
+                    !matches!(op, BinOp::Div | BinOp::Mod | BinOp::IntDiv | BinOp::Shl | BinOp::Shr | BinOp::UShr) && cannot_fail(a) && cannot_fail(b)
+                }
+                Node::Un(_, a) => cannot_fail(a),
+                _ => false,
+            }
+        }
         self.fused_at.set(Some(e.span));
         self.note(e.span, "fused", "filtering is fused into one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
         let ExprKind::Prim { args, .. } = &e.kind else { return Err("internal compiler error: not a keep".into()) };
@@ -1612,7 +2702,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // 1. how many are kept
         let count_root = Node::Sel(Box::new(m.clone()), Box::new(Node::ConstI(1)), Box::new(Node::ConstI(0)));
         let unit = i64t.const_zero().into();
-        let count = self.inline_loop(&count_root, &plan, lx, Mode::Reduce(Prim::Sum, false), unit)?.ok_or("internal compiler error: keep count")?;
+        let count = self.inline_loop(&count_root, &plan, lx, Mode::Reduce(Red::Prim(Prim::Sum), false), unit)?.ok_or("internal compiler error: keep count")?;
         let V::I(count) = count else { return Err("internal compiler error: keep count".into()) };
         // 2. those, in order
         let out = self.alloc_vec(dtype_of(el), count)?;
@@ -1632,6 +2722,34 @@ impl<'ctx> Cg<'ctx, '_> {
         let slots = plan.slots.clone();
         let c = self.eval_node(&m, i, &slots)?;
         let c = self.truth(c)?;
+        if cannot_fail(&xs) {
+            // (an element that cannot stop the program: written whether
+            // kept or not, the place moving on only when kept; no branch to
+            // guess wrong half the time on a mask of random data. Past the
+            // last kept one, the writes go to a slot of their own.)
+            let v = self.eval_node(&xs, i, &slots)?;
+            let spare = self.entry_alloca_ty(i64t.into(), "keep_spare")?;
+            let inside = self.b.build_int_compare(IntPredicate::ULT, kk, count, "").s()?;
+            let at = self.b.build_select(inside, data.into_pointer_value(), spare, "").s()?;
+            let ix = self.b.build_select(inside, kk, i64t.const_zero(), "").s()?.into_int_value();
+            self.store_elem(at, el, ix, v)?;
+            let step = self.b.build_int_z_extend(c, i64t, "").s()?;
+            let kn = self.b.build_int_add(kk, step, "").s()?;
+            let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+            let more = self.b.build_int_compare(IntPredicate::SLT, i1, lx, "").s()?;
+            let latch = self.b.get_insert_block().unwrap();
+            self.b.build_conditional_branch(more, body, done).s()?;
+            iphi.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
+            kphi.add_incoming(&[(&i64t.const_zero(), pre), (&kn, latch)]);
+            // (the blocks of the branchy loop are left unused)
+            for bb in [put, next] {
+                self.b.position_at_end(bb);
+                self.b.build_unreachable().s()?;
+            }
+            self.b.position_at_end(done);
+            self.release_plan(&plan)?;
+            return Ok(out);
+        }
         let test_end = self.b.get_insert_block().unwrap(); // (the mask may add blocks)
         self.b.build_conditional_branch(c, put, next).s()?;
         self.b.position_at_end(put);
@@ -1654,6 +2772,80 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(done);
         self.release_plan(&plan)?;
         Ok(out)
+    }
+
+    /// `(xs ⌿ mask)[k]`, numbers on the left and truth values on the right,
+    /// neither side calling a function: one scan of the mask that stops at
+    /// the k-th truth value, where the filter counted all of them, built the
+    /// list, and the index read one element of it.
+    pub(crate) fn keep_nth_fusible(&self, base: &Expr) -> bool {
+        let ExprKind::Prim { prim: Prim::Keep, args } = &base.kind else { return false };
+        args.len() == 2
+            && matches!(num_el(self.ty_of(&args[0])), Some(El::I64 | El::F64))
+            && num_el(self.ty_of(&args[1])) == Some(El::Bool)
+            && num_el(self.ty_of(base)).is_some()
+            && !args.iter().any(calls)
+    }
+
+    pub(crate) fn fused_keep_nth(&mut self, base: &Expr, index: &Expr) -> R<V<'ctx>> {
+        self.fused_at.set(Some(base.span));
+        self.note(base.span, "fused", "the filter stops at the element read: one scan, the filtered list never built".into());
+        let ExprKind::Prim { args, .. } = &base.kind else { return Err("internal compiler error: not a keep".into()) };
+        let i64t = self.ctx.i64_type();
+        let mut plan = Plan::default();
+        let xs = self.operand(&args[0], &mut plan)?;
+        let lx = self.common_len(&plan.lens)?;
+        let k = plan.lens.len();
+        let m = self.operand(&args[1], &mut plan)?;
+        let lm = self.common_len(&plan.lens[k..])?;
+        let ne = self.b.build_int_compare(IntPredicate::NE, lx, lm, "").s()?;
+        self.panic_if(ne, "⌿ (keep): length mismatch")?;
+        let want = self.expr(index)?;
+        let want = self.to_i64(want)?;
+        let f = self.cur_fn.unwrap();
+        let pre = self.b.get_insert_block().unwrap();
+        let body = self.ctx.append_basic_block(f, "nth_body");
+        let hit = self.ctx.append_basic_block(f, "nth_hit");
+        let count = self.ctx.append_basic_block(f, "nth_count");
+        let next = self.ctx.append_basic_block(f, "nth_next");
+        let fail = self.ctx.append_basic_block(f, "nth_fail");
+        let found = self.ctx.append_basic_block(f, "nth_found");
+        let none = self.b.build_int_compare(IntPredicate::SLE, lx, i64t.const_zero(), "").s()?;
+        self.b.build_conditional_branch(none, fail, body).s()?;
+        self.b.position_at_end(body);
+        let iphi = self.b.build_phi(i64t, "ni").s()?;
+        let kphi = self.b.build_phi(i64t, "nk").s()?;
+        let (i, kk) = (iphi.as_basic_value().into_int_value(), kphi.as_basic_value().into_int_value());
+        let slots = plan.slots.clone();
+        let c = self.eval_node(&m, i, &slots)?;
+        let c = self.truth(c)?;
+        let test_end = self.b.get_insert_block().unwrap();
+        self.b.build_conditional_branch(c, hit, next).s()?;
+        self.b.position_at_end(hit);
+        let at = self.b.build_int_compare(IntPredicate::EQ, kk, want, "").s()?;
+        self.b.build_conditional_branch(at, found, count).s()?;
+        self.b.position_at_end(count);
+        let k1 = self.b.build_int_add(kk, i64t.const_int(1, false), "").s()?;
+        self.b.build_unconditional_branch(next).s()?;
+        self.b.position_at_end(next);
+        let kn = self.b.build_phi(i64t, "nkn").s()?;
+        kn.add_incoming(&[(&kk, test_end), (&k1, count)]);
+        let kn = kn.as_basic_value().into_int_value();
+        let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+        let more = self.b.build_int_compare(IntPredicate::SLT, i1, lx, "").s()?;
+        self.b.build_conditional_branch(more, body, fail).s()?;
+        iphi.add_incoming(&[(&i64t.const_zero(), pre), (&i1, next)]);
+        kphi.add_incoming(&[(&i64t.const_zero(), pre), (&kn, next)]);
+        // past the end: as indexing the filtered list (of `kept` elements)
+        self.b.position_at_end(fail);
+        let kept = self.b.build_phi(i64t, "nkept").s()?;
+        kept.add_incoming(&[(&i64t.const_zero(), pre), (&kn, next)]);
+        self.call_rt("mim_bounds_fail", &[want.into(), kept.as_basic_value().into()])?;
+        self.b.build_unreachable().s()?;
+        self.b.position_at_end(found);
+        let v = self.eval_node(&xs, i, &slots)?;
+        self.release_plan(&plan)?;
+        Ok(v)
     }
 
     /// `+/ ×/ ≢` over `xs ⌿ mask` (a list of truth values): one pass, the
@@ -1706,6 +2898,25 @@ impl<'ctx> Cg<'ctx, '_> {
         self.fused_reduce_root(prim, root, plan, float)
     }
 
+    /// `all(e)` and `any(e)` (the prelude's: `+/ mask` against `≢ mask` or
+    /// 0) over truth values computed element by element: counted in one
+    /// loop, no list of them made (a sudoku's `all(sort(row) == ⍳ 9 + 1)`)
+    pub(crate) fn fused_all_any(&mut self, all: bool, arg: &Expr) -> R<V<'ctx>> {
+        self.fused_at.set(Some(arg.span));
+        self.note(arg.span, "fused", "the operations and the reduction are one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
+        let mut plan = Plan::default();
+        let root = self.build(arg, &mut plan)?;
+        let n = self.plan_len(&plan)?;
+        let s = self.fused_reduce_root(Prim::Sum, root, plan, false)?;
+        let s = self.to_i64(s)?;
+        let r = if all {
+            self.b.build_int_compare(IntPredicate::EQ, s, n, "all").s()?
+        } else {
+            self.b.build_int_compare(IntPredicate::SGT, s, self.ctx.i64_type().const_zero(), "any").s()?
+        };
+        Ok(V::B(r))
+    }
+
     /// The IR's reduction: `+/ ×/ ⌈/ ⌊/` of the elements `t` computes, in
     /// one loop (SIMD, split over the cores when large). Of a list alone,
     /// `⌈/` and `⌊/` of an empty one stop the program, as the runtime's
@@ -1732,13 +2943,78 @@ impl<'ctx> Cg<'ctx, '_> {
             self.release_plan(&plan)?;
             return Ok(V::I(n));
         }
+        // `count(b, c => …)` over bytes, the function unable to fail: its
+        // answer for each of the 256 bytes in a table, and the runtime
+        // counts with it (a byte or a range of bytes: 16 compared at once)
+        if prim == Prim::Sum
+            && !float
+            && let Node::Apply { arg, rt: Ty::Bool, total: true, depth: false, heavy: false, .. } = &root
+            && let Node::Leaf(s, El::U8) = **arg
+        {
+            let i64t = self.ctx.i64_type();
+            let f = self.cur_fn.unwrap();
+            let (table_bb, loop_bb, done_bb) = (self.ctx.append_basic_block(f, "count_table"), self.ctx.append_basic_block(f, "count_loop"), self.ctx.append_basic_block(f, "count_done"));
+            let big = self.b.build_int_compare(IntPredicate::SGE, n, i64t.const_int(4096, false), "").s()?;
+            self.b.build_conditional_branch(big, table_bb, loop_bb).s()?;
+            self.b.position_at_end(table_bb);
+            let tab = self.entry_alloca_ty(self.ctx.i8_type().array_type(256).into(), "bytes_table")?;
+            let mut each = root.clone();
+            if let Node::Apply { arg, .. } = &mut each {
+                **arg = Node::Index;
+            }
+            self.inline_loop(&each, &plan, i64t.const_int(256, false), Mode::Map(El::Bool), tab.into())?;
+            let data = plan.slots[s];
+            let c = self.call_rt("mim_count_u8_table", &[data.into(), n.into(), tab.into()])?.ok_or("internal compiler error: count")?.into_int_value();
+            self.release_plan(&plan)?;
+            let table_end = self.b.get_insert_block().unwrap();
+            self.b.build_unconditional_branch(done_bb).s()?;
+            self.b.position_at_end(loop_bb);
+            let r = self.fused_reduce_loop(Red::Prim(prim), root, plan, float)?;
+            let r = self.to_i64(r)?;
+            let loop_end = self.b.get_insert_block().unwrap();
+            self.b.build_unconditional_branch(done_bb).s()?;
+            self.b.position_at_end(done_bb);
+            let phi = self.b.build_phi(i64t, "count").s()?;
+            phi.add_incoming(&[(&c, table_end), (&r, loop_end)]);
+            return Ok(V::I(phi.as_basic_value().into_int_value()));
+        }
+        self.fused_reduce_loop(Red::Prim(prim), root, plan, float)
+    }
+
+    /// `xs ▷ gather(f)` over a fusible expression of integers, `f` an
+    /// operator (`(a, b) => a | b`, `gather(^)`, `+ × ⌈ ⌊ & | ^`): one loop
+    /// combining the elements as they are computed, no list made (an
+    /// automaton's step, `⍳ ≢ n.kind ¨ (s => …) ▷ gather((a, b) => a | b)`,
+    /// made and freed a list for every character). The operators are
+    /// associative on integers, so the result is the same in any grouping;
+    /// an empty list stops the program, as the runtime's `gather` does.
+    pub(crate) fn fused_gather(&mut self, op: BinOp, arg: &Expr) -> R<V<'ctx>> {
+        self.fused_at.set(Some(arg.span));
+        self.note(arg.span, "fused", "the operations and the reduction are one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
+        let mut plan = Plan::default();
+        let root = self.build(arg, &mut plan)?;
+        let n = self.plan_len(&plan)?;
+        let z = self.b.build_int_compare(IntPredicate::EQ, n, self.ctx.i64_type().const_zero(), "").s()?;
+        self.panic_if(z, "gather of an empty array: there is no first value to start from")?;
+        let red = match op {
+            BinOp::Add => Red::Prim(Prim::Sum),
+            BinOp::Mul => Red::Prim(Prim::Product),
+            BinOp::Max => Red::Prim(Prim::Maximum),
+            BinOp::Min => Red::Prim(Prim::Minimum),
+            op => Red::Bits(op),
+        };
+        self.fused_reduce_loop(red, root, plan, false)
+    }
+
+    fn fused_reduce_loop(&mut self, red: Red, root: Node, plan: Plan<'ctx>, float: bool) -> R<V<'ctx>> {
+        let n = self.plan_len(&plan)?;
         let i64t = self.ctx.i64_type();
         let acc_ty: BasicTypeEnum = if float { self.ctx.f64_type().into() } else { i64t.into() };
-        if matches!(prim, Prim::Maximum | Prim::Minimum) {
+        if matches!(red, Red::Prim(Prim::Maximum | Prim::Minimum)) {
             let z = self.b.build_int_compare(IntPredicate::EQ, n, i64t.const_zero(), "").s()?;
             self.panic_if(z, "maximum/minimum of an empty array")?;
         }
-        let mode = Mode::Reduce(prim, float);
+        let mode = Mode::Reduce(red, float);
         // elements that may each be much work: computed timed (and shared
         // out) into a buffer, then combined here in order
         if heavy(&root) {
@@ -1771,7 +3047,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let bytes = cg.b.build_int_mul(nc, i64t.const_int(8, false), "").s()?;
             let bytes = cg.b.build_int_add(bytes, i64t.const_int(8, false), "").s()?;
             let (partials, heap) = cg.partials_buf(nc, bytes)?;
-            let k = cg.emit_kernel(&root, &plan, Mode::Reduce(prim, float))?;
+            let k = cg.emit_kernel(&root, &plan, mode)?;
             let ctx = cg.pack_ctx(&plan, &[partials.into(), grain.into()])?;
             cg.par_for(n, k, ctx)?;
             // combine the partials in order
@@ -1779,7 +3055,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let pre = cg.b.get_insert_block().unwrap();
             let body = cg.ctx.append_basic_block(f, "comb");
             let done = cg.ctx.append_basic_block(f, "comb_done");
-            let ident = cg.identity(Mode::Reduce(prim, float), float);
+            let ident = cg.identity(mode, float);
             let none = cg.b.build_int_compare(IntPredicate::EQ, nc, i64t.const_zero(), "").s()?;
             cg.b.build_conditional_branch(none, done, body).s()?;
             cg.b.position_at_end(body);
@@ -1789,7 +3065,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let p = unsafe { cg.b.build_in_bounds_gep(acc_ty, partials, &[kk], "").s()? };
             let part = cg.b.build_load(acc_ty, p, "").s()?;
             let pv = if float { V::F(part.into_float_value()) } else { V::I(part.into_int_value()) };
-            let next = cg.combine(prim, float, aphi.as_basic_value(), pv)?;
+            let next = cg.combine(red, float, aphi.as_basic_value(), pv)?;
             let k1 = cg.b.build_int_add(kk, i64t.const_int(1, false), "").s()?;
             let more = cg.b.build_int_compare(IntPredicate::SLT, k1, nc, "").s()?;
             let latch = cg.b.get_insert_block().unwrap();
@@ -1837,7 +3113,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let f = self.cur_fn.unwrap();
         // one chunk (one core, or a short list): it starts from nothing, so
         // the first pass (each chunk's total) is skipped
-        let ident = self.identity(Mode::Reduce(prim, float), float);
+        let ident = self.identity(Mode::Reduce(Red::Prim(prim), float), float);
         let one = self.b.build_int_compare(IntPredicate::SLE, nc, i64t.const_int(1, false), "").s()?;
         let th = self.threads()?;
         let one_thread = self.b.build_int_compare(IntPredicate::SLE, th, i64t.const_int(1, false), "").s()?;
@@ -1851,7 +3127,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.build_unconditional_branch(scan).s()?;
         self.b.position_at_end(multi);
         // 1: each chunk's own total
-        let k1 = self.emit_kernel(&root, &plan, Mode::Reduce(prim, float))?;
+        let k1 = self.emit_kernel(&root, &plan, Mode::Reduce(Red::Prim(prim), float))?;
         let ctx1 = self.pack_ctx(&plan, &[parts.into(), grain.into()])?;
         self.par_for_grain(n, grain, k1, ctx1)?;
         // 2: totals → starting offsets (in place, in chunk order)
@@ -1868,7 +3144,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let total = self.b.build_load(acc_ty, p, "").s()?;
         self.b.build_store(p, rphi.as_basic_value()).s()?;
         let tv = if float { V::F(total.into_float_value()) } else { V::I(total.into_int_value()) };
-        let next = self.combine(prim, float, rphi.as_basic_value(), tv)?;
+        let next = self.combine(Red::Prim(prim), float, rphi.as_basic_value(), tv)?;
         let k1n = self.b.build_int_add(kk, i64t.const_int(1, false), "").s()?;
         let more = self.b.build_int_compare(IntPredicate::SLT, k1n, nc, "").s()?;
         let latch = self.b.get_insert_block().unwrap();
@@ -1939,7 +3215,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let dtype = load(self, 1, i32t.into())?.into_int_value();
         let rank = load(self, 2, i32t.into())?.into_int_value();
         // a list of records holds handles (an empty list has no elements to read)
-        let want = if matches!(el, El::Obj(_) | El::Str | El::Rows(_)) { 4 } else { dtype_of(el) };
+        let want = if matches!(el, El::Obj(_) | El::Str | El::Tup(_) | El::Rows(_)) { 4 } else { dtype_of(el) };
         let mut ok_t = self.b.build_int_compare(IntPredicate::EQ, dtype, i32t.const_int(want as u64, false), "").s()?;
         if want == 4 {
             let n = load(self, 3, i64t.into())?.into_int_value();
@@ -2074,6 +3350,11 @@ impl<'ctx> Cg<'ctx, '_> {
         if !self.is_fae(value) || !self.trivially_pure(value) {
             return false;
         }
+        // (a loop after it may change what it reads, or read it at every
+        // turn: computed where it is bound)
+        if rest.iter().any(|s| matches!(s, Stmt::While { .. })) || super::owned::in_loop(name, rest, tail) {
+            return false;
+        }
         // substituted at every use: once, or cheap enough to compute again
         // (else a chain `b = a × a`, `c = b × b`, … doubles at each step)
         let mut roots = Vec::new();
@@ -2115,7 +3396,9 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             ExprKind::Binary { lhs, rhs, .. } => self.trivially_pure(lhs) && self.trivially_pure(rhs),
             ExprKind::Unary { expr, .. } => self.trivially_pure(expr),
-            ExprKind::Prim { prim: Prim::Iota | Prim::Range | Prim::Reverse | Prim::Take | Prim::Drop, args } => args.iter().all(|a| self.trivially_pure(a)),
+            // (`≢ b` too: a variable's length, read again at each use, is
+            // the same; `(⍳ (≢ b)) % 255 + 1` was made as a list of its own)
+            ExprKind::Prim { prim: Prim::Iota | Prim::Range | Prim::Reverse | Prim::Take | Prim::Drop | Prim::Len, args } => args.iter().all(|a| self.trivially_pure(a)),
             _ => false,
         }
     }
@@ -2126,6 +3409,8 @@ impl<'ctx> Cg<'ctx, '_> {
             Stmt::Assign { name: n, index, value, .. } => n != name && index.as_ref().is_none_or(|i| self.uses_ok(name, i, false)) && self.uses_ok(name, value, false),
             Stmt::Return(e, _) => e.as_ref().is_none_or(|e| self.uses_ok(name, e, false)),
             Stmt::LetElse { value, els, .. } => self.uses_ok(name, value, false) && self.block_uses_ok(name, els),
+            Stmt::While { cond, body, .. } => self.uses_ok(name, cond, false) && self.block_uses_ok(name, body),
+            Stmt::Break(_) => true,
         }
     }
 
@@ -2174,4 +3459,9 @@ impl<'ctx> Cg<'ctx, '_> {
             _ => true,
         }
     }
+}
+
+/// A list of lists whose rows are lists of numbers (of any length).
+fn num_rows(t: Ty) -> bool {
+    matches!(t, Ty::Arr(El::Rows(id), _) if matches!(types::rows_of(id), Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool, _)))
 }

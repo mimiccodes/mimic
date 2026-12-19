@@ -1,0 +1,67 @@
+module main
+
+// this thread's heap fetched only where a value is made or freed: a
+// recursive insert whose way down makes nothing (the tree held elsewhere
+// before an insert stays as it was), values made in one branch of a
+// loop's step, made and freed on another thread's elements, and freed on
+// the way back of a recursion
+
+type Tree = Leaf | Node(Tree, i64, Tree)
+
+fn insert(t: Tree, k: i64) -> Tree {
+    match t {
+        Leaf => Node(Leaf, k, Leaf),
+        Node(l, v, r) => if k < v { Node(insert(l, k), v, r) } else if k > v { Node(l, v, insert(r, k)) } else { t },
+    }
+}
+
+fn keys(t: Tree) -> [i64] {
+    match t {
+        Leaf => [],
+        Node(l, v, r) => concat(push(keys(l), v), keys(r)),
+    }
+}
+
+fn depth(t: Tree) -> i64 {
+    match t {
+        Leaf => 0,
+        Node(l, _, r) => 1 + max(depth(l), depth(r)),
+    }
+}
+
+fn fill(t: Tree, n: i64, x: i64) -> Tree {
+    if n == 0 { t } else { fill(insert(t, x % 1009), n - 1, (x * 75 + 74) % 65537) }
+}
+
+// a short list made only on some steps, dropped on the next
+type S = { i: i64, last: [i64], total: i64 }
+
+fn step(s: S) -> S {
+    let k = s.i
+    if k % 3 == 0 { S { i: k + 1, last: ⍳ 3 ¨ (j => k * (j + 1)), total: s.total + +/ s.last } }
+    else { { s with i: s.i + 1, total: s.total + s.i } }
+}
+
+// lists made on the way down, freed on the way back
+fn down(n: i64) -> i64 {
+    if n == 0 { 0 } else {
+        let xs = ⍳ (n % 5 + 1) ¨ (k => k * n)
+        let below = down(n - 1)
+        if n % 2 == 0 { below + +/ xs } else { below + ≢ xs }
+    }
+}
+
+fn main() {
+    let t = fill(Leaf, 300, 1)
+    let before = keys(t)
+    let u = insert(insert(t, 2000), 1500)
+    print("{≢ before} {≢ keys(t)} {all(keys(t) == before)} {+/ keys(t) == +/ before} {≢ keys(u)} {depth(t) <= depth(u)}")
+    print(take(keys(u), 5))
+    let v = fill(u, 200, 7)
+    print("{≢ keys(v)} {≢ keys(u)} {≢ keys(t)}")
+    let s = S { i: 0, last: [], total: 0 } ▷ evolve(1000, step)
+    print("{s.i} {s.last} {s.total}")
+    print(down(400))
+    print(⍳ 2000 ¨ (i => if i % 4 == 0 { +/ (⍳ (i % 7 + 1) ¨ (k => k + i)) } else { i }) ▷ +/)
+    print(⍳ 64 ¨ (i => ≢ keys(fill(Leaf, 50 + i, i + 1))) ▷ +/)
+}

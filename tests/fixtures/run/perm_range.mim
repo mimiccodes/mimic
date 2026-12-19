@@ -1,0 +1,28 @@
+module main
+
+// all(sort(xs) == ⍳ n + c): a permutation of c … c + n - 1 or not,
+// with the range on either side, its offset on either side of `⍳`,
+// repeated, missing and outside values, negative numbers, no values,
+// and more than 64
+
+fn ok9(xs: [i64]) -> bool { all(sort(xs) == ⍳ 9 + 1) }
+
+fn main() {
+    print(ok9([9 8 7 6 5 4 3 2 1]))
+    print(ok9([1 2 3 4 5 6 7 8 8]))
+    print(ok9([1 2 3 4 5 6 7 8 10]))
+    print(ok9([0 2 3 4 5 6 7 8 9]))
+    print(all(⍳ 4 == sort([3 0 2 1])))
+    print(all(⍳ 4 == sort([3 0 2 2])))
+    print(all(sort([-1 -3 -2]) == -3 + ⍳ 3))
+    print(all(sort([-1 -3 -4]) == -3 + ⍳ 3))
+    let k = 5
+    print(all(sort([7 5 6]) == ⍳ 3 + k))
+    print(all(sort(⍬[i64]) == ⍳ 0))
+    let big = ⍳ 100 ¨ (i => (i * 37) % 100)
+    print(all(sort(big) == ⍳ 100))
+    print(all(sort(push(big ↓ 1, 5)) == ⍳ 100))
+    print(all(sort(big) == ⍳ 100 + 1))
+    let rows = ⍳ 9 ¨ (r => ⍳ 9 ¨ (c => (r * 3 + r div 3 + c) % 9 + 1))
+    print(rows ¨ ok9 ▷ ∧/)
+}

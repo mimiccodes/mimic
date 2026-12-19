@@ -1,0 +1,15 @@
+module main
+
+// Rows written out as whole numbers, of different lengths or with a `[]`
+// row, handed to a `[[f64]]` parameter or bound as one: converted there.
+
+fn tf(rows: [[f64]]) -> f64 { +/ (rows ¨ (r => +/ r)) }
+fn one(r: [f64]) -> f64 { +/ r }
+fn main() {
+    print(tf([[1 2] [3]]))
+    print(tf([[1 2] []]))
+    print(tf([[] [1.5]]))
+    let m = [[1 2] []]
+    print(one(m[0]))
+    print(one(m[1]))
+}

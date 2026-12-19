@@ -1,0 +1,36 @@
+module main
+
+// Rows read in a loop over columns, read once before it: neighbours
+// above and below the grid, rows of different lengths, empty rows, a grid
+// of one row and one of none.
+
+fn at(grid: [[i64]], r: i64, c: i64) -> i64 {
+    if r >= 0 and r < ≢ grid and c >= 0 and c < ≢ grid[r] { grid[r][c] } else { 0 }
+}
+
+fn around(grid: [[i64]], r: i64, c: i64) -> i64 {
+    let above = at(grid, r - 1, c - 1) + at(grid, r - 1, c) + at(grid, r - 1, c + 1)
+    let beside = at(grid, r, c - 1) + at(grid, r, c + 1)
+    let below = at(grid, r + 1, c - 1) + at(grid, r + 1, c) + at(grid, r + 1, c + 1)
+    above + beside + below
+}
+
+fn sums(grid: [[i64]], width: i64) -> [[i64]] {
+    ⍳ (≢ grid) ¨ (r => ⍳ width ¨ (c => around(grid, r, c) * 10 + at(grid, r, c)))
+}
+
+fn wide(grid: [[i64]], r: i64, width: i64) -> [i64] {
+    ⍳ width ¨ (c => at(grid, r - 1, c) + at(grid, r + 1, c) * 100)
+}
+
+fn main() {
+    let square = [[1 2 3] [4 5 6] [7 8 9]]
+    print(sums(square, 3))
+    let ragged = [[1 2 3 4 5] [6] [] [7 8] [9 10 11 12]]
+    print(sums(ragged, 6))
+    print(sums([[5 6 7 8]], 5))
+    print(sums([], 3))
+    print(⍳ 7 ¨ (r => wide(ragged, r - 1, 6) ▷ +/))
+    let big = ⍳ 40 ¨ (r => ⍳ (r % 7 + 30) ¨ (c => (r * 31 + c * 17) % 5))
+    print(sums(big, 38) ¨ (row => row ▷ +/) ▷ +/)
+}

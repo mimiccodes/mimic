@@ -2536,19 +2536,18 @@ mim_val *mim_std_http_request(mim_val *method, mim_val *url, mim_val *headers, m
  * Cookie, Proxy-Authorization): what a redirect to another server keeps */
 static mim_val *without_credentials(mim_val *headers) {
     if (!headers || headers->dtype != MIM_MAP) return mim_map_lit(0, NULL, NULL);
-    mim_val **h = (mim_val **)headers->data;
     int64_t count = ((const int64_t *)(const void *)headers->desc)[0], n = 0;
     mim_val **keys = (mim_val **)malloc(sizeof(mim_val *) * (size_t)(count + 1));
     mim_val **vals = (mim_val **)malloc(sizeof(mim_val *) * (size_t)(count + 1));
     for (int64_t i = 0; i < count; i++) {
-        mim_val *k = h[2 * i];
+        mim_val *k = map_key_handle(headers, map_ent(headers, i));
         if (k->dtype == MIM_CHAR) {
             const char *s = (const char *)k->data;
             int64_t len = k->len;
             if ((len == 13 && ieq(s, "authorization", 13)) || (len == 6 && ieq(s, "cookie", 6)) || (len == 19 && ieq(s, "proxy-authorization", 19))) continue;
         }
         keys[n] = k;
-        vals[n] = h[2 * i + 1];
+        vals[n] = map_val_handle(headers, map_ent(headers, i));
         n++;
     }
     mim_val *m = mim_map_lit(n, keys, vals);
@@ -2594,10 +2593,9 @@ static mim_val *http_do(const char *m, const char *u, mim_val *headers, mim_val 
     sb_put(&q, line, strlen(line));
     int has_len = 0;
     if (headers && headers->dtype == MIM_MAP) {
-        mim_val **h = (mim_val **)headers->data;
         int64_t count = ((const int64_t *)(const void *)headers->desc)[0];
         for (int64_t i = 0; i < count; i++) {
-            mim_val *k = h[2 * i], *v = h[2 * i + 1];
+            mim_val *k = map_key_handle(headers, map_ent(headers, i)), *v = map_val_handle(headers, map_ent(headers, i));
             if (k->dtype != MIM_CHAR || v->dtype != MIM_CHAR) continue;
             if (k->len == 14 && ieq((const char *)k->data, "content-length", 14)) has_len = 1;
             sb_put(&q, (const char *)k->data, (size_t)k->len);
@@ -2651,7 +2649,7 @@ static mim_val *http_do(const char *m, const char *u, mim_val *headers, mim_val 
                 mim_release(bodyv);
                 return err_of("too many redirects");
             }
-            mim_val *loc = ((mim_val **)hm->data)[2 * at + 1];
+            mim_val *loc = map_val_handle(hm, at);
             /* an absolute URL, one without its scheme (//host/path: this
              * request's scheme), or a path on the same server */
             char next[2048];
@@ -2786,10 +2784,9 @@ static int http_answer(mconn *c, mim_val *handler, sbuf *bp, int64_t off, int ke
     /* keep the connection: HTTP/1.1, no `Connection: close`, a body of known length */
     int keep = keep_ok && !chunked && (size_t)(line_end - sp2) == 9 && memcmp(sp2 + 1, "HTTP/1.1", 8) == 0;
     if (keep) {
-        mim_val **h = (mim_val **)hm->data;
         int64_t count = ((const int64_t *)(const void *)hm->desc)[0];
         for (int64_t i = 0; i < count; i++) {
-            mim_val *k = h[2 * i], *v = h[2 * i + 1];
+            mim_val *k = map_key_handle(hm, map_ent(hm, i)), *v = map_val_handle(hm, map_ent(hm, i));
             if (k->len == 10 && memcmp(k->data, "connection", 10) == 0 && v->len >= 5 && ieq((const char *)v->data, "close", 5)) keep = 0;
         }
     }
@@ -2828,10 +2825,9 @@ static int http_answer(mconn *c, mim_val *handler, sbuf *bp, int64_t off, int ke
     sb_put(&out, "\r\n", 2);
     int has_type = 0;
     if (rh && rh->dtype == MIM_MAP) {
-        mim_val **h = (mim_val **)rh->data;
         int64_t count = ((const int64_t *)(const void *)rh->desc)[0];
         for (int64_t i = 0; i < count; i++) {
-            mim_val *k = h[2 * i], *v = h[2 * i + 1];
+            mim_val *k = map_key_handle(rh, map_ent(rh, i)), *v = map_val_handle(rh, map_ent(rh, i));
             if (k->dtype != MIM_CHAR || v->dtype != MIM_CHAR) continue;
             if (k->len == 12 && ieq((const char *)k->data, "content-type", 12)) has_type = 1;
             if (k->len == 14 && ieq((const char *)k->data, "content-length", 14)) continue;
@@ -3253,7 +3249,7 @@ mim_val *mim_std_ws_connect(mim_val *url) {
         mim_val *k = mim_str("sec-websocket-accept", 20);
         int64_t at = map_find(hm, k, NULL);
         mim_release(k);
-        ok = sp && atoll(sp + 1) == 101 && at >= 0 && strcmp((const char *)((mim_val **)hm->data)[2 * at + 1]->data, want) == 0;
+        ok = sp && atoll(sp + 1) == 101 && at >= 0 && strcmp((const char *)map_val_handle(hm, at)->data, want) == 0;
         mim_release(hm);
     }
     if (!ok) {
@@ -3395,7 +3391,7 @@ static void ws_after_head(mconn *c, mim_val *handler, sbuf b, int64_t off) {
         conn_close(c);
         return;
     }
-    mim_val *key = ((mim_val **)hm->data)[2 * at + 1];
+    mim_val *key = map_val_handle(hm, at);
     char acc[32], resp[256];
     ws_accept_of((const char *)key->data, (size_t)key->len, acc);
     mim_release(hm);

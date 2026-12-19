@@ -20,8 +20,12 @@ pub fn function(f: &mut Function) {
     collect(&f.body, &mut defs);
     // (the last value of a chain → (record, field, changes innermost first, the chain's values))
     let mut plans: HashMap<Val, (Val, u32, Vec<Change>, Vec<Val>)> = HashMap::new();
+    // (a change of a list of numbers: one of records or lists keeps
+    // references, which a record's change does not make)
+    let mut handles: Vec<Val> = Vec::new();
+    holds_handles(&f.body, &mut handles);
     for (&t, op) in &defs {
-        if !matches!(op, Op::Put { .. } | Op::Push { .. }) {
+        if !matches!(op, Op::Put { .. } | Op::Push { .. }) || handles.contains(&t) {
             continue;
         }
         let mut chain = Vec::new();
@@ -85,6 +89,21 @@ fn count(r: &Region, uses: &mut HashMap<Val, usize>) {
     }
     if let Some(v) = r.result {
         *uses.entry(v).or_default() += 1;
+    }
+}
+
+/// The puts and pushes on lists of records, texts or lists (and the puts
+/// into maps: not a list's change at all), and on lists of f64 (a record's
+/// changes are of numbers of i64).
+fn holds_handles(r: &Region, out: &mut Vec<Val>) {
+    use mimic_check::types::{El, Ty as C};
+    for i in &r.insts {
+        if matches!(i.op, Op::Put { .. } | Op::Push { .. }) && matches!(i.ty, crate::Ty::List(C::Arr(El::Obj(_) | El::Str | El::Rows(_) | El::Tup(_) | El::F64, _)) | crate::Ty::Rec(C::Map(_))) {
+            out.push(i.dst);
+        }
+        for g in i.op.regions() {
+            holds_handles(g, out);
+        }
     }
 }
 

@@ -1,0 +1,112 @@
+module main
+
+// Lists of lists typed by their rows: literals whose rows differ in length
+// or include `[]`, `¨` over them, rows pushed onto a `[]` in a `settle`
+// over a tuple, and empty outer lists. Each is read back and summed.
+
+fn total(rows: [[i64]]) -> i64 { +/ (rows ¨ (r => +/ r)) }
+
+fn widths(rows: [[i64]]) -> [i64] { rows ¨ (r => ≢ r) }
+
+fn ftotal(rows: [[f64]]) -> f64 { +/ (rows ¨ (r => +/ r)) }
+
+// [op, arg] pairs taken apart into two columns
+fn columns(program: [[i64]]) -> (i64, i64) {
+    let code = program ¨ (p => p[0])
+    let arg = program ¨ (p => p[1])
+    (+/ code, +/ (⍳ ≢ arg ¨ (i => arg[i] * (i + 1))))
+}
+
+// the rows of a triangle pushed onto `[]` in a settle over a tuple
+fn triangle(n: i64) -> [[i64]] {
+    let (_, rows) = (0, []) ▷ settle(s => (s.0 + 1, push(s.1, ⍳ (s.0 + 1) ¨ (j => j + s.0))), s => s.0 == n)
+    rows
+}
+
+type P = { x: i64, y: i64 }
+
+// records pushed onto a list of them in a settle over a tuple
+fn points(n: i64) -> [P] {
+    let (_, ps) = (0, [P { x: 0, y: 0 }]) ▷ settle(s => (s.0 + 1, push(s.1, P { x: s.0, y: s.0 * s.0 })), s => s.0 == n)
+    ps
+}
+
+// rows pushed onto a list of rows held elsewhere too (the first list kept)
+fn grow(rows: [[i64]], k: i64) -> ([[i64]], [[i64]]) {
+    let more = push(rows, [k, k + 1])
+    (rows, push(more, rows[0]))
+}
+
+// a stack of open positions and a table of partners, as brackets are matched
+fn partners(prog: [i64]) -> [i64] {
+    let (_, _, jump) = (0, [], ⍳ ≢ prog ¨ (_ => 0)) ▷ settle(s => {
+        let (i, open, jump) = s
+        if prog[i] == 1 { (i + 1, push(open, i), jump) }
+        else if prog[i] == 2 {
+            let j = open[≢ open - 1]
+            (i + 1, open ↓ ¯1, put(put(jump, i, j), j, i))
+        } else { (i + 1, open, jump) }
+    }, s => s.0 == ≢ prog)
+    jump
+}
+
+// rows kept apart by the parity of their length, both starting `[]`
+fn split(rows: [[i64]]) -> ([[i64]], [[i64]]) {
+    let (_, even, odd) = (0, [], []) ▷ settle(s => {
+        let (i, even, odd) = s
+        let r = rows[i]
+        if ≢ r % 2 == 0 { (i + 1, push(even, r), odd) } else { (i + 1, even, push(odd, r)) }
+    }, s => s.0 == ≢ rows)
+    (even, odd)
+}
+
+fn main() {
+    // rows of the same length, of different lengths, and with `[]`
+    let same = [[1 2] [3 4] [5 6]]
+    let ragged = [[1 2 3] [4] [5 6]]
+    let holes = [[7 8] [] [9]]
+    let first_empty = [[] [10 11 12]]
+    let made = [⍳ 3, ⍳ 5, [9]]
+    print("{total(same)} {total(ragged)} {total(holes)} {total(first_empty)} {total(made)}")
+    print("{widths(ragged)} {widths(holes)} {widths(first_empty)} {widths(made)}")
+    print("{ragged[0]} {ragged[1]} {holes[1]} {≢ holes[1]} {first_empty[1][2]}")
+    let floats = [[1.5 2] [0.25] []]
+    print("{ftotal(floats)} {≢ floats} {floats[0]}")
+
+    // `¨` over a list of lists: a column, sums, rows changed
+    let program = [[0 5] [2 0] [0 7] [3 0] [9 0]]
+    let (cs, ws) = columns(program)
+    print("{cs} {ws}")
+    let firsts = ragged ¨ (r => r[0])
+    let lasts = ragged ¨ (r => r[≢ r - 1])
+    let doubled = ragged ¨ (r => r ¨ (x => x * 2))
+    print("{firsts} {lasts} {total(doubled)} {doubled[2]}")
+    let counts = ⍳ 6 ¨ (i => [i, i * i, i % 3])
+    let per = ⍳ 3 ¨ (k => +/ (counts ¨ (c => c[k])))
+    print("{per}")
+
+    // a settle over a tuple of lists, one starting as `[]`
+    let t = triangle(5)
+    print("{≢ t} {total(t)} {t[4]} {widths(t)}")
+    let t0 = triangle(0)
+    print("{≢ t0} {total(t0)} {widths(t0)}")
+    print("{partners([0 1 0 1 2 2 0 1 2])}")
+    let (even, odd) = split(concat(concat(ragged, holes), same))
+    print("{≢ even} {≢ odd} {total(even)} {total(odd)}")
+    let (e0, o0) = split(⍳ 0 ¨ (i => [i]))
+    print("{≢ e0} {≢ o0} {total(e0)}")
+
+    // records and rows pushed, with the list shared or not
+    let ps = points(4)
+    print("{≢ ps} {+/ (ps ¨ (p => p.x + p.y))} {ps[4].y}")
+    let (old, both) = grow(ragged, 20)
+    print("{≢ old} {≢ both} {both[3]} {both[4]} {total(old)} {total(both)}")
+    let big = triangle(300)
+    print("{≢ big} {total(big)} {big[299][299]}")
+
+    // empty outer lists
+    let none = ⍳ 0 ¨ (i => [i, i])
+    print("{total(none)} {≢ none} {widths(none)}")
+    let none2 = none ¨ (r => r[0])
+    print("{≢ none2} {+/ none2}")
+}

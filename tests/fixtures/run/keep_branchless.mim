@@ -1,0 +1,17 @@
+module main
+
+// A filter whose elements cannot fail writes every one and moves on only
+// past kept ones; the elements after the last kept one must not land in
+// the list (nor past its end).
+
+fn main() {
+    let xs = ⍳ 12 × 3
+    print(xs ⌿ (xs % 2 == 0))
+    print(xs ⌿ (xs < 7))
+    print((xs + 1) ⌿ (xs > 100))
+    let fs = ⍳ 6 / 2
+    print((fs × 2) ⌿ (fs >= 1.5))
+    // an element that can fail: only where kept
+    let ds = [0 2 0 4]
+    print((8 div ds) ⌿ (ds != 0))
+}

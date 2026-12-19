@@ -1,0 +1,56 @@
+module main
+
+// a list used as a stack: push and pop in place when held once, across the
+// pools' edges (2, 8, 32 references) and past them; shared, it is copied
+
+type P = { x: i64, name: str }
+
+fn fill(s: [str], i: i64, n: i64) -> [str] {
+    if i == n { s } else { fill(push(s, "w{i}"), i + 1, n) }
+}
+
+fn empty(s: [str], k: i64) -> [str] {
+    if k == 0 { s } else { empty(s ↓ ¯1, k - 1) }
+}
+
+// up to n, down to m, up again: popped back and forth over each edge
+fn seesaw(s: [str], n: i64) -> [str] {
+    let up = fill(s, ≢ s, n)
+    empty(up, n - 3)
+}
+
+fn pts(s: [P], i: i64, n: i64) -> [P] {
+    if i == n { s } else { pts(push(s, P { x: i, name: "p{i}" }), i + 1, n) }
+}
+
+fn pop_pts(s: [P], k: i64) -> [P] {
+    if k == 0 { s } else { pop_pts(s ↓ ¯1, k - 1) }
+}
+
+fn ints(s: [i64], k: i64) -> [i64] {
+    if k == 0 { s } else { ints(s ↑ (≢ s - 1), k - 1) }
+}
+
+fn floats(s: [f64], k: i64) -> [f64] {
+    if k == 0 { s } else { floats(s ↑ (≢ s - 1), k - 1) }
+}
+
+fn letters(s: [str], cs: [str], i: i64) -> [str] {
+    if i == ≢ cs { s } else if cs[i] == ")" { letters(s ↓ ¯1, cs, i + 1) } else { letters(push(s, cs[i]), cs, i + 1) }
+}
+
+fn main() {
+    [1 2 3 7 8 9 31 32 33 34 40] ¨ (n => print("{n}: {fill([], 0, n) ▷ ≢} {empty(fill([], 0, n), n) ▷ ≢}"))
+    print(seesaw([], 40))
+    print(seesaw(["a"], 12))
+    let kept = fill([], 0, 9)
+    let more = push(kept, "x")
+    let less = kept ↓ ¯1
+    print("{≢ kept} {≢ more} {≢ less} {kept[8]} {more[9]}")
+    print(empty([], 3))
+    let ps = pop_pts(pts([], 0, 35), 4)
+    print("{≢ ps} {ps[30].name} {ps[30].x}")
+    print(ints(⍳ 40, 7))
+    print(floats(⍳ 10 ¨ (i => i × 0.5), 3))
+    print(letters([], chars("ab)cd))e)"), 0))
+}

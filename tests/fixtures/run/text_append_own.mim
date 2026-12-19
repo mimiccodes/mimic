@@ -1,0 +1,52 @@
+module main
+
+// `acc + part` on text with `acc` at its last use: appended in place where
+// nothing else holds it, a new text where something does.
+
+fn grow(n: i64, acc: str) -> str {
+    if n == 0 { acc } else { grow(n - 1, acc + "ab") }
+}
+
+fn grow3(n: i64, acc: str) -> str {
+    if n == 0 { acc } else { grow3(n - 1, acc + char_of(97 + n % 26) + "-") }
+}
+
+// the text held elsewhere too: the copy keeps its value
+fn hold(n: i64, acc: str, seen: [str]) -> [str] {
+    if n == 0 { push(seen, acc) } else { hold(n - 1, acc + "x", push(seen, acc)) }
+}
+
+// added to itself
+fn twice(n: i64, acc: str) -> str {
+    if n == 0 { acc } else { twice(n - 1, acc + acc) }
+}
+
+// read after the append
+fn both(n: i64, acc: str) -> (str, i64) {
+    if n == 0 { (acc, ≢ acc) } else {
+        let next = acc + "z"
+        let m = ≢ acc
+        if m > 100 { (next, m) } else { both(n - 1, next) }
+    }
+}
+
+fn main() {
+    let g = grow(100000, "")
+    print(≢ g)
+    print(g ↑ 6)
+    print(grow3(30, "start:"))
+    print(hold(4, "k", []))
+    print(twice(5, "ab"))
+    print(both(3, "q"))
+    let base = "shared"
+    let a = grow(2, base)
+    print(base)
+    print(a)
+    let s = "" ▷ evolve(5, t => t + "e")
+    print(s)
+    let mut m = "m"
+    m = m + "1"
+    m = m + "2"
+    print(m)
+    print(⍳ 3 ¨ (i => grow(i, "w")))
+}

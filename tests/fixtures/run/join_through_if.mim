@@ -1,0 +1,89 @@
+module main
+
+// a list made whole and grown in either branch of an `if` (a push chain in
+// one, a concat in the other, or nothing): made in each branch that grows
+// it, on the stack when what the `if` gives stays in the function, else on
+// the heap (returned, stored, lent to one that keeps it, chosen with a list
+// from outside). Each result is read after later calls made lists of their
+// own.
+
+type Box = { xs: [i64], n: i64 }
+
+fn branchy(k: i64) -> i64 {
+    let mut xs = [k, k + 1]
+    if k % 3 == 0 {
+        xs = push(xs, k * 2)
+        xs = push(xs, 7)
+    } else {
+        xs = concat(xs, [k, k * k])
+    }
+    (xs ▷ +/) + ≢ xs
+}
+
+fn one_side(k: i64) -> i64 {
+    let mut xs = [k, 2 * k, 3]
+    if k % 2 == 0 {
+        xs = push(xs, k)
+    }
+    (xs ▷ +/) * 10 + ≢ xs
+}
+
+fn nested(k: i64) -> i64 {
+    let mut xs = [k]
+    if k % 2 == 0 {
+        xs = push(xs, 1)
+        if k % 4 == 0 { xs = push(xs, 2) } else { xs = push(xs, 3) }
+    } else {
+        xs = push(xs, 4)
+    }
+    (xs ▷ +/) * 10 + ≢ xs
+}
+
+fn floats(k: i64) -> f64 {
+    let mut v = [k * 0.5, 1.5]
+    if k % 2 == 0 { v = push(v, 2.25) } else { v = push(push(v, 0.5), 0.25) }
+    (v ▷ +/) + ≢ v
+}
+
+fn returned(k: i64) -> [i64] {
+    let mut xs = [k, k]
+    if k % 2 == 0 { xs = push(xs, 1) } else { xs = concat(xs, [2, 3]) }
+    xs
+}
+
+fn stored(k: i64) -> Box {
+    let mut xs = [k]
+    if k > 2 { xs = push(xs, k) }
+    Box { xs: xs, n: ≢ xs }
+}
+
+fn same(xs: [i64]) -> [i64] { xs }
+
+fn kept(k: i64) -> [i64] {
+    let mut xs = [k, 1]
+    if k > 0 { xs = push(xs, 5) }
+    same(xs)
+}
+
+fn mixed(k: i64, ys: [i64]) -> [i64] {
+    let mut xs = [k, 9]
+    let zs = if k % 2 == 0 { push(xs, 1) } else { ys }
+    zs
+}
+
+fn main() {
+    print(⍳ 1000 ¨ branchy ▷ +/)
+    print(⍳ 1000 ¨ one_side ▷ +/)
+    print(⍳ 1000 ¨ nested ▷ +/)
+    print(⍳ 1000 ¨ floats ▷ +/)
+    let a = returned(2)
+    let b = returned(3)
+    let s = stored(5)
+    let t = stored(1)
+    print("{a} {b} {s.xs} {s.n} {t.xs}")
+    let c = kept(4)
+    let d = kept(0)
+    let e = mixed(2, [7, 7])
+    let g = mixed(3, [8, 8])
+    print("{c} {d} {e} {g}")
+}

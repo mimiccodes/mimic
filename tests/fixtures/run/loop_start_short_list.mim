@@ -1,0 +1,30 @@
+module main
+
+// a loop whose start is a record written out with a short list (`[x]`,
+// `[a b]`) where its type declares a list that grows: the record made on
+// the heap once, the loop compiled with the state's fields in registers
+
+type Row = { j: i64, cur: [i64] }
+type Two = { n: i64, xs: [f64], tag: str, ys: [i64] }
+
+fn cell(r: Row, prev: [i64]) -> Row {
+    let j = r.j
+    { r with j: j + 1, cur: push(r.cur, prev[j] + r.cur[j - 1]) }
+}
+
+fn grow(t: Two) -> Two {
+    { t with n: t.n + 1, xs: push(t.xs, 0.5 * t.xs[t.n]), ys: push(t.ys, t.ys[t.n] * 3) }
+}
+
+fn main() {
+    let prev = ⍳ 8
+    let x = 100
+    let r = Row { j: 1, cur: [x + 1] } ▷ settle(s => cell(s, prev), s => s.j == 8)
+    print("{r.cur}")
+    let t = Two { tag: "t", ys: [1 2], n: 0, xs: [4.0] } ▷ evolve(4, grow)
+    print("{t.n} {t.xs} {t.ys} {t.tag}")
+    // the start shared with another use: still its own value afterwards
+    let start = Row { j: 1, cur: [7] }
+    let s2 = start ▷ settle(s => cell(s, prev), s => s.j == 4)
+    print("{start.cur} {s2.cur}")
+}

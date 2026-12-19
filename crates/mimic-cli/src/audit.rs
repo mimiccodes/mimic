@@ -28,6 +28,7 @@ pub const RULES: &[Rule] = &[
     Rule { id: "Q06", name: "duplicated-code", category: "quality", severity: "note", help: "Two functions with the same body. Keep one and call it from both places." },
     Rule { id: "Q07", name: "wider-effects", category: "quality", severity: "note", help: "C functions that only take and return numbers, declared with C's default effect (`sync`): if they have no effects (as in math.h), `extern \"C\" pure` lets calls run in parallel." },
     Rule { id: "Q08", name: "trusted-pointer", category: "quality", severity: "warning", help: "A `trusted` C function that takes a pointer or a C string: `trusted` says calling it can never break memory safety, which a pointer argument usually cannot promise. Leave it untrusted (calls need `unsafe`) unless you have checked it." },
+    Rule { id: "Q09", name: "dynamic-type", category: "quality", severity: "note", help: "Code whose type is not known when compiling: its values are boxed and checked as the program runs, through the runtime's generic paths, several times slower than typed code. Give the value a type where it starts (the note says where and why): a parameter's type, `⍬[T]` for an empty list, `let x: T = …` for what a C function or a decoder returns." },
     Rule { id: "S01", name: "shell-injection", category: "security", severity: "error", help: "`os::shell` with a command built from data: a value containing `;` or `$(…)` runs other commands. Use `os::run(program, [arguments])`, which passes arguments without a shell." },
     Rule { id: "S02", name: "path-from-request", category: "security", severity: "error", help: "A file opened with a path taken from an HTTP request: `../` in it reaches any file. Map requests to known files, or check the path with `path::` first." },
     Rule { id: "S03", name: "secret-in-source", category: "security", severity: "error", help: "A password, token or private key written in the code: anyone with the source (or the program) has it. Read it from the environment (`os::env`) or a file kept out of version control." },
@@ -79,6 +80,36 @@ pub fn run(p: &Program) -> Vec<Finding> {
         for prm in &d.params {
             if let Some(dv) = &prm.default {
                 dv.walk(&mut visit);
+            }
+        }
+    }
+    // a function copied for a function argument (`run·spec3`, desugar's
+    // specialise_fn_args): the original is used where its copies are
+    for f in &p.fns {
+        if let Some((base, rest)) = f.name.split_once('·')
+            && rest.starts_with("spec")
+            && let Some(&g) = p.mods[f.module].fns.get(base)
+        {
+            used.insert(g);
+        }
+    }
+    // Q09: where code falls back to dynamic types (each specialisation of
+    // the program's own functions, each place once)
+    {
+        let roots = mimic_check::types::default_roots(p, p.entry().is_none());
+        let ti = mimic_check::types::infer(p, &roots);
+        let mut keys: Vec<_> = ti.specs.keys().filter(|k| mine(&p.fns[k.0])).cloned().collect();
+        keys.sort_by_key(|k| (k.0, format!("{:?}", k.1)));
+        let mut seen: HashSet<(usize, usize)> = HashSet::new();
+        for k in keys {
+            let f = &p.fns[k.0];
+            if f.name.contains('·') || f.name.starts_with('$') || crate::engine::is_generated(&f.name) {
+                continue;
+            }
+            for (span, why) in mimic_check::types::dynamic_origins(p, k.0, &ti.specs[&k]) {
+                if seen.insert((f.file, span.start)) {
+                    a.add("Q09", f.file, span, format!("dynamic in `{}`: {why}", f.name));
+                }
             }
         }
     }
@@ -172,6 +203,12 @@ impl BlockEnd for Block {
                         visit(e);
                     }
                 }
+                Stmt::While { cond, body, span } => {
+                    end.set(end.get().max(span.end));
+                    visit(cond);
+                    body.walk(&mut |x: &Expr| end.set(end.get().max(x.span.end)));
+                }
+                Stmt::Break(span) => end.set(end.get().max(span.end)),
             }
         }
         if let Some(t) = &self.tail {
@@ -221,6 +258,11 @@ fn unused_lets(a: &mut Audit, file: usize, body: &Block, src: &str) {
                         count(e, uses);
                     }
                 }
+                Stmt::While { cond, body, .. } => {
+                    count(cond, uses);
+                    collect(body, lets, uses);
+                }
+                Stmt::Break(_) => {}
             }
         }
         if let Some(t) = &b.tail {
@@ -268,6 +310,11 @@ fn unchecked(a: &mut Audit, module: usize, file: usize, body: &Block) {
         let e = match s {
             Stmt::Let { value, .. } | Stmt::LetElse { value, .. } | Stmt::LetTuple { value, .. } | Stmt::Expr(value) | Stmt::Assign { value, .. } => Some(value),
             Stmt::Return(e, _) => e.as_ref(),
+            Stmt::While { cond, body, .. } => {
+                visit_block(body, &mut found);
+                Some(cond)
+            }
+            Stmt::Break(_) => None,
         };
         if let Some(e) = e {
             e.walk(&mut |x: &Expr| {

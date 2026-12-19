@@ -212,7 +212,9 @@ How channels behave:
 
 | Function | Result |
 |---|---|
-| `bytes::from(xs)` | `[u8]` from a list of integers 0 … 255 |
+| `bytes::from(xs)` | `[u8]` from a list of integers 0 … 255; another value stops the program (written out in the code: E0401 when checking) |
+| `bytes::try_from(xs)` | as `from`, a `Result`: `Err` names the first value that is not a byte |
+| `bytes::clamped(xs)` | `[u8]` with each value limited to 0 … 255, integers or floats (rounded to the nearest; NaN is 0) |
 | `bytes::of_text(s)` | the UTF-8 bytes of a string |
 | `bytes::to_text(b)` | `Result[str, str]`: `Err` unless the bytes are valid UTF-8 |
 | `bytes::hex(b)`, `bytes::from_hex(s)` | `"486921"` ↔ bytes; `from_hex` returns a `Result` |
@@ -247,7 +249,7 @@ Nodes are numbered `0` … `n - 1`; edge `e` goes from `from[e]` to `to[e]`, wit
 | `graph::bfs(n, from, to, start)` | `[i64]`: the number of edges from `start` to each node along directed edges (breadth-first search); `¯1` where it cannot be reached |
 | `graph::shortest(n, from, to, w, start)` | `[i64]`: the length of the shortest path from `start` to each node along directed edges of weights `w` (none negative), by Dijkstra's algorithm with a binary heap; `¯1` where it cannot be reached |
 | `graph::components(n, a, b)` | `[i64]`: the connected components of the undirected graph, each node labelled with the smallest node of its component (union-find) |
-| `graph::topo(n, from, to)` | `Option[[i64]]`: an order in which every edge goes forwards (Kahn's algorithm, first come first served from the smallest node), or `None` if the edges make a cycle |
+| `graph::topo(n, from, to)` | `Option[[i64]]`: an order in which every edge goes forwards (Kahn's algorithm, first come first served from the smallest node), or `None` if the edges make a cycle (an edge from outside 0 … n - 1 leads nowhere; one to outside them, or `from` and `to` of different lengths, stops the program) |
 | `graph::mst(n, a, b, w)` | `[i64]`: the edges of a minimum spanning forest of the undirected graph, by number (Kruskal's algorithm; equal weights by their place in the lists) |
 
 ### `order`: searching sorted lists (pure)
@@ -312,8 +314,9 @@ The 32-bit results are from 0 to 2^32 - 1; the 64-bit ones use every bit, so as 
 
 | Function | Result |
 |---|---|
-| `term::raw(on)` | `Result[bool, str]`. Raw mode: keys arrive one at a time, without echo or line editing. `\n` still starts a new line, and Ctrl-C still stops the program (or calls `os::on_interrupt`). The terminal is restored when the program ends. |
+| `term::raw(on)` | `Result[bool, str]`. Raw mode: keys arrive one at a time, without echo or line editing. `\n` still starts a new line, and Ctrl-C still stops the program (or calls `os::on_interrupt`). The terminal is restored when the program ends, and on Ctrl-C or `SIGTERM` too (the cursor shown and the normal screen back), unless the program set `os::on_interrupt`. |
 | `term::read_key()` | `Option[str]`: one key, as a word (`"up"`, `"down"`, `"left"`, `"right"`, `"enter"`, `"tab"`, `"backspace"`, `"escape"`, `"delete"`, `"home"`, `"end"`, `"page_up"`, `"page_down"`, `"insert"`, `"f1"`… `"f12"`, `"ctrl-a"`… `"ctrl-z"`) or the character typed. It reads the keyboard directly, so do not mix it with `io::read_line` on the same input. |
+| `term::poll_key(ms)` | `Option[str]`: a key as `read_key` gives it, or `None` when none comes within `ms` milliseconds (`0`: only a key already waiting); for a loop that must not stop, as a game's. |
 | `term::size()` | `Option[term::Size]`: `{ columns, rows }`, or `None` without a terminal |
 | `term::is_terminal(stream)` | `bool`: 0 standard input, 1 standard output, 2 standard error |
 | `term::clear()`, `term::move_to(column, row)` | Clear the screen; move the cursor (from 0, top left) |
@@ -330,6 +333,7 @@ Colours and other effects are ANSI codes in strings: `"\x1b[1;32mgreen\x1b[0m"`.
 | `os::env_all()` | Every environment variable: a map from name to value, sorted by name | concurrent |
 | `os::pid()` | This process's id | concurrent |
 | `os::set_env(name, value)` | `Result[bool, str]` | sync |
+| `os::unset_env(name)` | `Result[bool, str]`: the variable removed (so a child process, or the runtime reading it later, sees it unset) | sync |
 | `os::run(program, arguments)` | `Result[os::Output, str]`: `program` is looked up through `PATH`; `Output { status, stdout, stderr }` holds the exit status (128 + n when killed by signal n) and both outputs, captured completely | sync |
 | `os::on_interrupt(f)` | Ctrl-C calls `f` (on a thread of its own) instead of stopping the program; `f` decides, for example with `os::exit(0)` | sync |
 | `os::run_in(dir, program, arguments)` | `os::run` with `dir` as the program's working directory (a relative program path, such as `./tool`, is found from there); `Err` when `dir` is not a folder | sync |
@@ -364,6 +368,8 @@ The calendar is the proleptic Gregorian one, correct for any year, before 1970 i
 | `random::seed(n)` | Make the sequence repeatable (per thread) |
 | `random::choice(xs)` | `Option`: one element at random, `None` for no elements |
 | `random::shuffle(xs)` | The elements in a random order |
+| `random::at(seed, i)` | The `i`-th number from `seed`, in `[0, 2^63)`: no state, the same on every run and every core, so `⍳ n ¨ (i => random::at(seed, i))` makes `n` numbers in parallel (SplitMix64 on a counter) |
+| `random::at_float(seed, i)` | `random::at` as a float in `[0, 1)` |
 
 The generator is xoshiro256**, seeded from the operating system's entropy. Each thread has its own. Drawing a number changes the generator's state, so random draws run in order and never in parallel. It is not for cryptography.
 

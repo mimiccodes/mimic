@@ -1,0 +1,7 @@
+// expect-panic: index 2 out of bounds for length 2
+module main
+fn main() {
+    let xs = [5 3 9 3 7]
+    print((xs ⌿ (xs > 4))[1])
+    print((⍳ 5 ⌿ (xs == 3))[2])
+}

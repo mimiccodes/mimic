@@ -1,0 +1,7 @@
+// expect-error: E0401 `math::pi` is a function, not a value: `*` needs numbers
+module main
+
+fn main() {
+    let r = 2.0
+    print(math::pi * r * r)
+}

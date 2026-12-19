@@ -1,0 +1,25 @@
+module main
+
+// An index whose range is known (here 0 … 7, from `clamp`) is checked once
+// by its largest value; a list shorter than that is checked exactly
+fn w() -> i64 { 8 }
+
+fn at(xs: [i64], x: i64) -> i64 {
+    xs[clamp(x, 0, w() - 1)]
+}
+
+fn pick(bs: [u8], i: i64) -> i64 {
+    bs[i % 4]
+}
+
+fn main() {
+    let xs = ⍳ 8 ¨ (i => i * 10)
+    print(⍳ 12 ¨ (i => at(xs, i - 2)) ▷ +/)
+    let short = [1 2 3 4 5 6]
+    print(at(short, 3))
+    print(⍳ 6 ¨ (i => at(short, i)) ▷ +/)
+    let bs = [1 2 3 4 5] ▷ bytes::from
+    print(⍳ 10 ¨ (i => pick(bs, i)) ▷ +/)
+    let k = 3 ⌊ (≢ xs)
+    print(xs[k])
+}

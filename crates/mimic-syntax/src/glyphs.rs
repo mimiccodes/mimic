@@ -100,6 +100,7 @@ pub const SYNTAX_GLYPHS: &[SyntaxGlyph] = &[
     SyntaxGlyph { glyph: "ƒ", word: "fn", digraph: Some("\\f"), doc: "function declaration" },
     SyntaxGlyph { glyph: "←", word: "let … =", digraph: Some("\\<"), doc: "x ← 5  ≡  let x = 5" },
     SyntaxGlyph { glyph: "↩", word: "=", digraph: Some("\\="), doc: "x ↩ x + 1  (reassign a mut binding)" },
+    SyntaxGlyph { glyph: "+↩", word: "+=", digraph: Some("+\\="), doc: "x +↩ 1  (x ↩ x + 1; also -↩ ×↩ ÷↩, -= *= /=)" },
     SyntaxGlyph { glyph: "▷", word: "|>", digraph: Some("\\>"), doc: "left-to-right pipeline" },
     SyntaxGlyph { glyph: "→", word: "->", digraph: None, doc: "return type" },
     SyntaxGlyph { glyph: "⇒", word: "=>", digraph: None, doc: "lambda arrow" },
@@ -132,7 +133,10 @@ pub const SYNTAX_GLYPHS: &[SyntaxGlyph] = &[
     SyntaxGlyph { glyph: "●", word: "true", digraph: Some("\\1"), doc: "true" },
     SyntaxGlyph { glyph: "○", word: "false", digraph: Some("\\0"), doc: "false" },
     SyntaxGlyph { glyph: "⊢", word: "test", digraph: Some("\\H"), doc: "a test block (⊢ \"adds\" { expect(1 + 1 == 2) })" },
-    SyntaxGlyph { glyph: "∀", word: "for", digraph: Some("\\F"), doc: "a property test's inputs (⊢ \"…\" ∀ x: i64 { … })" },
+    SyntaxGlyph { glyph: "∀", word: "for", digraph: Some("\\F"), doc: "a loop over a range or a list (∀ i in 0 ‥ n { … }); a property test's inputs (⊢ \"…\" ∀ x: i64 { … })" },
+    SyntaxGlyph { glyph: "≝", word: "const", digraph: Some("\\c"), doc: "≝ width: f64 = 80.0  (a module-level constant)" },
+    SyntaxGlyph { glyph: "⟳", word: "while", digraph: Some("\\O"), doc: "a loop while a condition holds (⟳ i < n { … })" },
+    SyntaxGlyph { glyph: "↯", word: "break", digraph: Some("\\B"), doc: "leave the innermost loop" },
     SyntaxGlyph { glyph: "⎘", word: "include", digraph: Some("\\C"), doc: "a C header in an extern block (⎘ \"math.h\")" },
 ];
 

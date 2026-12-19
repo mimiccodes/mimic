@@ -45,6 +45,9 @@ pub struct FnDecl {
     pub requires: Vec<Expr>,
     /// `ensures result >= 0`: checked when it returns, `result` its value
     pub ensures: Vec<Expr>,
+    /// `const width: f64 = 80.0` (`≝`): a module-level value, written as a
+    /// function of no arguments whose name stands for its result
+    pub is_const: bool,
     pub span: Span,
 }
 
@@ -154,6 +157,8 @@ pub enum Type {
     /// `Option[i64]`, `Pair[str, f64]`: a generic type with arguments
     App(String, Vec<Type>, Span),
     Array(Box<Type>, Span),
+    /// `[i64 × 9]`: a list with its length in its type
+    Sized(Box<Type>, u64, Span),
     /// `[str: i64]`: a map from keys to values
     Map(Box<Type>, Box<Type>, Span),
     /// `(i64, str)`: a tuple
@@ -166,7 +171,7 @@ pub enum Type {
 impl Type {
     pub fn span(&self) -> Span {
         match self {
-            Type::Named(_, s) | Type::App(_, _, s) | Type::Array(_, s) | Type::Map(_, _, s) | Type::Tuple(_, s) | Type::Ptr(_, s) | Type::Fn(_, _, s) => *s,
+            Type::Named(_, s) | Type::App(_, _, s) | Type::Array(_, s) | Type::Sized(_, _, s) | Type::Map(_, _, s) | Type::Tuple(_, s) | Type::Ptr(_, s) | Type::Fn(_, _, s) => *s,
         }
     }
 }
@@ -180,6 +185,7 @@ impl std::fmt::Display for Type {
                 write!(f, "{n}[{}]", a.join(", "))
             }
             Type::Array(t, _) => write!(f, "[{t}]"),
+            Type::Sized(t, n, _) => write!(f, "[{t} × {n}]"),
             Type::Map(k, v, _) => write!(f, "[{k}: {v}]"),
             Type::Tuple(ts, _) => {
                 let a: Vec<String> = ts.iter().map(|t| t.to_string()).collect();
@@ -226,6 +232,18 @@ pub struct ExternBlock {
     /// `extern "C" include "sqlite3.h" as sql`: the namespace the names live
     /// in (`sql::…`); `c::` when not given.
     pub alias: Option<String>,
+    /// `struct pollfd { fd: i32, events: i16, revents: i16 }` written in a
+    /// hand-written block: a C struct, imported as a header of the block's
+    /// own declarations would be (a record; functions taking it by value or
+    /// by pointer take and give the record)
+    pub structs: Vec<CStruct>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct CStruct {
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
     pub span: Span,
 }
 
@@ -312,6 +330,12 @@ pub enum Stmt {
     LetTuple { names: Vec<String>, value: Expr, span: Span },
     /// `let x = value else { … }`: unwraps `Some`/`Ok`; otherwise the block runs and must leave
     LetElse { name: String, ty: Option<Type>, value: Expr, els: Block, span: Span },
+    /// `while cond { … }` (`⟳`): runs the body while `cond` holds; the body
+    /// may reassign only its function's `let mut` variables. (`for` is
+    /// written as one by the parser.)
+    While { cond: Expr, body: Block, span: Span },
+    /// `break` (`↯`): leaves the innermost loop.
+    Break(Span),
 }
 
 #[derive(Clone, Debug)]
@@ -526,6 +550,11 @@ impl Block {
                     value.walk(f);
                     els.walk(f);
                 }
+                Stmt::While { cond, body, .. } => {
+                    cond.walk(f);
+                    body.walk(f);
+                }
+                Stmt::Break(_) => {}
             }
         }
         if let Some(t) = &self.tail {
@@ -615,6 +644,11 @@ impl Block {
                     value.walk_mut(f);
                     els.walk_mut(f);
                 }
+                Stmt::While { cond, body, .. } => {
+                    cond.walk_mut(f);
+                    body.walk_mut(f);
+                }
+                Stmt::Break(_) => {}
             }
         }
         if let Some(t) = &mut self.tail {
@@ -633,6 +667,9 @@ impl Block {
             }
             if let Stmt::LetElse { els, .. } = s {
                 els.bound_names(out);
+            }
+            if let Stmt::While { body, .. } = s {
+                body.bound_names(out);
             }
         }
         self.walk(&mut |e| match &e.kind {

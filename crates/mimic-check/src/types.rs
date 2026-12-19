@@ -34,6 +34,25 @@ pub fn tuple_elems(id: u32) -> Vec<Ty> {
     TUPLES.lock().unwrap()[id as usize].clone()
 }
 
+/// The map type of keys `k` and values `v`.
+pub fn map_ty(k: Ty, v: Ty) -> Ty {
+    Ty::Map(tuple_id(&[k, v]))
+}
+
+/// A list of `t` (a list of anything for a type not known yet).
+fn list_of(t: Ty) -> Ty {
+    match t {
+        Ty::Never | Ty::Dyn => Ty::Arr(El::Dyn, 0),
+        t => Ty::Arr(t.el(), 0),
+    }
+}
+
+/// A map type's key and value types.
+pub fn map_kv(id: u32) -> (Ty, Ty) {
+    let t = tuple_elems(id);
+    (t[0], t[1])
+}
+
 /// The row types of lists of lists (`[[i64]]`: rows `[i64]`), interned as
 /// tuples are, so `El::Rows` stays a small copyable id.
 static ROWS: Mutex<Vec<Ty>> = Mutex::new(Vec::new());
@@ -205,7 +224,7 @@ pub fn unify(p: &Program, module: ModId, t: &Type, got: Ty, params: &[String], e
                 }
             }
         }
-        Type::Array(inner, _) => {
+        Type::Array(inner, _) | Type::Sized(inner, _, _) => {
             if let Ty::Arr(el, _) = got
                 && el != El::Dyn
             {
@@ -254,23 +273,68 @@ pub enum El {
 /// 3×3 kernel (9) or a 4×4 matrix stays in registers.
 pub const MAX_FIXED: usize = 16;
 
+thread_local! {
+    /// While [`infer`] runs: lengths of any size are carried (see [`fixed_len`]).
+    static LONG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The known length of a list of `el` with `n` elements: lists of numbers
 /// and truth values of 1..=MAX_FIXED elements; else 0 (not known).
-pub fn fixed_len(el: El, n: usize) -> u8 {
-    if matches!(el, El::I64 | El::F64 | El::Bool) && (1..=MAX_FIXED).contains(&n) { n as u8 } else { 0 }
+///
+/// While types are inferred, a longer list's length is carried too (a
+/// sized list `[i64 × 81]`, `⍳ 81`, what `¨` and elementwise operations
+/// make of them), so a list of another length bound to one, passed for
+/// one or returned as one is an error when checking, as for a short one.
+/// Those lengths stay inside a function: a call's arguments and the types
+/// the compiler is handed have them dropped ([`regs_only`]), so a list
+/// longer than 16 is never taken as one kept in registers.
+pub fn fixed_len(el: El, n: usize) -> u32 {
+    let most = if LONG.with(|l| l.get()) { u32::MAX as usize } else { MAX_FIXED };
+    if matches!(el, El::I64 | El::F64 | El::Bool) && (1..=most).contains(&n) { n as u32 } else { 0 }
+}
+
+/// `t` with the lengths of lists longer than [`MAX_FIXED`] dropped (in
+/// tuples, rows and type arguments too): the lengths the compiler keeps.
+pub fn regs_only(t: Ty) -> Ty {
+    match t {
+        Ty::Arr(El::Rows(r), n) => Ty::Arr(El::Rows(rows_id(regs_only(rows_of(r)))), if n as usize > MAX_FIXED { 0 } else { n }),
+        Ty::Arr(el, n) if n as usize > MAX_FIXED => Ty::Arr(el, 0),
+        Ty::Tup(id) => Ty::Tup(tuple_id(&tuple_elems(id).into_iter().map(regs_only).collect::<Vec<_>>())),
+        Ty::Map(id) => {
+            let (k, v) = map_kv(id);
+            map_ty(regs_only(k), regs_only(v))
+        }
+        Ty::Obj(id) if id & INST != 0 => obj_shaped(obj_tid(id), &obj_args(id).into_iter().map(regs_only).collect::<Vec<_>>(), &obj_lens(id)),
+        _ => t,
+    }
 }
 
 /// A record field's known length: declared as a list of numbers, given a
 /// list of known length (its elements are converted to the declared type).
+/// (At most [`MAX_FIXED`]: a record's shape is kept in registers.)
 fn shape_len(declared: Ty, given: Option<Ty>) -> u8 {
     match (declared, given) {
-        (Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), 0), Some(Ty::Arr(g, n))) if n > 0 && matches!(g, El::I64 | El::F64 | El::Bool) => fixed_len(el, n as usize),
+        (Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), 0), Some(Ty::Arr(g, n))) if n > 0 && n as usize <= MAX_FIXED && matches!(g, El::I64 | El::F64 | El::Bool) => {
+            fixed_len(el, n as usize) as u8
+        }
         _ => 0,
     }
 }
 
+/// `t` with no list lengths in it: `[i64 × 3]` is `[i64]`, in tuples, rows
+/// and type arguments too (a record's shape is dropped).
+pub fn no_lens(t: Ty) -> Ty {
+    match t {
+        Ty::Arr(El::Rows(r), _) => Ty::Arr(El::Rows(rows_id(no_lens(rows_of(r)))), 0),
+        Ty::Arr(el, _) => Ty::Arr(el, 0),
+        Ty::Tup(id) => Ty::Tup(tuple_id(&tuple_elems(id).into_iter().map(no_lens).collect::<Vec<_>>())),
+        Ty::Obj(id) if id & INST != 0 => obj(obj_tid(id), &obj_args(id).into_iter().map(no_lens).collect::<Vec<_>>()),
+        _ => t,
+    }
+}
+
 /// The length an elementwise operation on `a` and `b` gives, when known.
-fn same_len(a: Ty, b: Ty) -> u8 {
+fn same_len(a: Ty, b: Ty) -> u32 {
     match (a, b) {
         (Ty::Arr(_, n), Ty::Arr(_, m)) => if n == m { n } else { 0 },
         (Ty::Arr(_, n), _) | (_, Ty::Arr(_, n)) => n,
@@ -293,12 +357,16 @@ pub enum Ty {
     /// numbers whose length the compiler knows (a literal, `⍳ 5`, and what
     /// elementwise operations and `¨` make of them); 0 when it is not known.
     /// Functions are specialised on it like on any other type, so code for a
-    /// list of 5 numbers can keep them in registers.
-    Arr(El, u8),
+    /// list of 5 numbers can keep them in registers. (While types are
+    /// inferred, inside a function, any length: see [`fixed_len`].)
+    Arr(El, u32),
     /// A record or union value of a user-declared type.
     Obj(u32),
     /// A tuple (interned element types, see [`tuple_elems`]).
     Tup(u32),
+    /// A map with its key and value types (`[str: i64]`; the two interned
+    /// as a tuple, see [`map_kv`]). Held as a pointer, as `Dyn` is.
+    Map(u32),
     /// Unknown statically: a boxed runtime value.
     Dyn,
     /// 32-bit float and integer scalars (for now boxed: their arithmetic is
@@ -367,6 +435,10 @@ impl Ty {
                 let j: Vec<Ty> = x.iter().zip(&y).map(|(p, q)| p.join(*q)).collect();
                 obj_shaped(obj_tid(a), &j, &lens)
             }
+            (Ty::Map(a), Ty::Map(b)) => {
+                let ((k1, v1), (k2, v2)) = (map_kv(a), map_kv(b));
+                map_ty(k1.join(k2), v1.join(v2))
+            }
             (Ty::Tup(a), Ty::Tup(b)) => {
                 let (x, y) = (tuple_elems(a), tuple_elems(b));
                 if x.len() != y.len() {
@@ -412,6 +484,10 @@ impl std::fmt::Display for Ty {
             Ty::Tup(id) => {
                 let e: Vec<String> = tuple_elems(*id).iter().map(|t| t.to_string()).collect();
                 write!(f, "({})", e.join(", "))
+            }
+            Ty::Map(id) => {
+                let (k, v) = map_kv(*id);
+                write!(f, "[{k}: {v}]")
             }
             Ty::Dyn => write!(f, "dynamic"),
         }
@@ -539,6 +615,10 @@ fn ann_ty(t: &Type) -> Option<Ty> {
             _ => return None,
         },
         Type::Array(inner, _) if matches!(&**inner, Type::Named(n, _) if n == "u8") => Ty::Arr(El::U8, 0),
+        Type::Sized(inner, n, s) => match ann_ty(&Type::Array(inner.clone(), *s))? {
+            Ty::Arr(el, _) => Ty::Arr(el, fixed_len(el, *n as usize)),
+            t => t,
+        },
         Type::Array(inner, _) => match ann_ty(inner)? {
             Ty::I64 => Ty::Arr(El::I64, 0),
             Ty::F64 => Ty::Arr(El::F64, 0),
@@ -548,7 +628,8 @@ fn ann_ty(t: &Type) -> Option<Ty> {
             _ => return None,
         },
         Type::Ptr(..) | Type::App(..) | Type::Tuple(..) => return None,
-        Type::Fn(..) | Type::Map(..) => Ty::Dyn, // function values and maps are handles
+        Type::Fn(..) => Ty::Dyn, // function values are handles
+        Type::Map(..) => return None, // maps: typed by ann_env
     })
 }
 
@@ -585,7 +666,11 @@ pub fn ann_env(p: &Program, module: ModId, t: &Type, env: &[(String, Ty)]) -> Op
             _ => None,
         },
         Type::Array(inner, _) => Some(Ty::Arr(ann_env(p, module, inner, env)?.el(), 0)),
-        Type::Map(..) => Some(Ty::Dyn),
+        Type::Sized(inner, n, _) => {
+            let el = ann_env(p, module, inner, env)?.el();
+            Some(Ty::Arr(el, fixed_len(el, *n as usize)))
+        }
+        Type::Map(k, v, _) => Some(map_ty(ann_env(p, module, k, env).unwrap_or(Ty::Dyn), ann_env(p, module, v, env).unwrap_or(Ty::Dyn))),
         Type::Tuple(ts, _) => {
             let elems: Vec<Ty> = ts.iter().map(|t| ann_env(p, module, t, env).unwrap_or(Ty::Dyn)).collect();
             Some(Ty::Tup(tuple_id(&elems)))
@@ -603,6 +688,33 @@ pub fn coerce_in(p: &Program, module: ModId, ann: Option<&Type>, got: Ty) -> Res
 /// [`coerce_in`] with type parameters bound by `env`.
 pub fn coerce_env(p: &Program, module: ModId, ann: Option<&Type>, got: Ty, env: &[(String, Ty)]) -> Result<Ty, String> {
     let Some(t) = ann else { return Ok(got) };
+    // a sized list declared (`[f64 × 3]`): a list of another known length is
+    // refused; any other list becomes one of that length (its length
+    // checked, and integers made floats, where it is bound). (Only where it
+    // is written: a length the compiler worked out, as a record's built
+    // from a literal, stays a fact about that value, not a rule.)
+    if let Type::Sized(..) = t
+        && let Some(a @ Ty::Arr(el, n)) = ann_env(p, module, t, env)
+        && n > 0
+    {
+        if let Ty::Arr(_, m) = got
+            && m > 0
+            && m != n
+        {
+            return Err(format!("expected a list of {n}, found a list of {m}"));
+        }
+        let r = coerce_ty(Ty::Arr(el, 0), got)?;
+        // longer than registers hold: integers bound to `[f64 × n]` are
+        // not made floats (that conversion is the one of a list in
+        // registers); the list stays as it was given, with its length
+        if n as usize > MAX_FIXED {
+            return Ok(match r {
+                Ty::Arr(e, _) => Ty::Arr(e, fixed_len(e, n as usize)),
+                r => r,
+            });
+        }
+        return Ok(a);
+    }
     match ann_env(p, module, t, env) {
         Some(a) => coerce_to(p, a, got),
         None => coerce(ann, got),
@@ -613,6 +725,21 @@ pub fn coerce_env(p: &Program, module: ModId, ann: Option<&Type>, got: Ty, env: 
 pub fn coerce_to(p: &Program, a: Ty, got: Ty) -> Result<Ty, String> {
     match a {
         Ty::Dyn => Ok(Ty::Dyn),
+        // a map: its keys and values each as the annotation says
+        Ty::Map(ia) => match got {
+            Ty::Never | Ty::Dyn => Ok(a),
+            Ty::Map(ig) => {
+                let ((ka, va), (kg, vg)) = (map_kv(ia), map_kv(ig));
+                let k = if kg == Ty::Never { Ok(ka) } else { coerce_to(p, ka, kg) };
+                let v = if vg == Ty::Never { Ok(va) } else { coerce_to(p, va, vg) };
+                match (k, v) {
+                    (Ok(_), Ok(_)) => Ok(a),
+                    (Err(m), _) => Err(format!("{}: its keys: {m}", show(p, a))),
+                    (_, Err(m)) => Err(format!("{}: its values: {m}", show(p, a))),
+                }
+            }
+            g => Err(format!("expected {}, found {}", show(p, a), show(p, g))),
+        },
         Ty::Obj(_) | Ty::Tup(_) | Ty::Arr(El::Obj(_) | El::Str | El::Tup(_) | El::Rows(_), _) => match got {
             Ty::Never | Ty::Dyn => Ok(a),
             Ty::Arr(El::Dyn, _) if matches!(a, Ty::Arr(_, _)) => Ok(a),
@@ -621,6 +748,14 @@ pub fn coerce_to(p: &Program, a: Ty, got: Ty) -> Result<Ty, String> {
         },
         _ => coerce_ty(a, got),
     }
+}
+
+/// The function and parameter a lambda lifted by desugar was given to
+/// (`apply·fn3·f`: `apply`, `f`).
+fn hidden_lambda(name: &str) -> Option<(String, String)> {
+    let mut it = name.split('·');
+    let (g, n, prm) = (it.next()?, it.next()?, it.next()?);
+    (n.starts_with("fn") && it.next().is_none()).then(|| (g.to_string(), prm.to_string()))
 }
 
 /// A type for messages, naming user types.
@@ -640,6 +775,10 @@ pub fn show(p: &Program, t: Ty) -> String {
         Ty::Arr(El::Rows(r), _) => format!("[{}]", show(p, rows_of(r))),
         Ty::Arr(El::Str, _) => "[str]".into(),
         Ty::Tup(id) => format!("({})", tuple_elems(id).iter().map(|t| show(p, *t)).collect::<Vec<_>>().join(", ")),
+        Ty::Map(id) => {
+            let (k, v) = map_kv(id);
+            format!("[{}: {}]", show(p, k), show(p, v))
+        }
         other => other.to_string(),
     }
 }
@@ -708,6 +847,36 @@ fn ctype_ty(t: Option<&Type>) -> Ty {
 
 /// Infer types for every specialisation reachable from `roots`.
 pub fn infer(p: &Program, roots: &[Key]) -> TypeInfo {
+    let long = LONG.with(|l| l.replace(true));
+    let mut info = infer_long(p, roots);
+    LONG.with(|l| l.set(long));
+    // the lengths the compiler keeps: none longer than MAX_FIXED
+    if !long {
+        for s in info.specs.values_mut() {
+            regs_only_spec(s);
+        }
+    }
+    info
+}
+
+/// The types of a specialisation with [`regs_only`] lengths. (Its key's
+/// arguments have them already: see `call_user`.)
+fn regs_only_spec(s: &mut Spec) {
+    let r = |t: &mut Ty| *t = regs_only(*t);
+    s.params.iter_mut().for_each(r);
+    r(&mut s.ret);
+    s.exprs.values_mut().for_each(r);
+    s.lets.values_mut().for_each(r);
+    s.binds.values_mut().for_each(r);
+    s.tuple_lets.values_mut().for_each(r);
+    s.route_binds.values_mut().for_each(r);
+    for (ps, t) in s.lambdas.values_mut() {
+        ps.iter_mut().for_each(r);
+        r(t);
+    }
+}
+
+fn infer_long(p: &Program, roots: &[Key]) -> TypeInfo {
     let mut inf = Infer { p, specs: HashMap::new(), order: Vec::new(), errors: Vec::new(), report: false };
     for r in roots {
         inf.ensure(r.clone());
@@ -800,7 +969,17 @@ impl Infer<'_> {
             let FnKind::User(d) = &p.fns[k.0].kind else { continue };
             let prev = self.specs[&k].clone();
             let (module, file) = (self.p.fns[k.0].module, self.p.fns[k.0].file);
-            let path = self.p.fn_path(k.0).join("::");
+            // (a copy desugar made for a function argument, `apply·spec3`,
+            // or a lambda it lifted, `apply·fn3·f`: named as the user's
+            // function in messages)
+            let mut fp = self.p.fn_path(k.0);
+            let lambda = hidden_lambda(&self.p.fns[k.0].name);
+            if let Some(last) = fp.last_mut()
+                && let Some((base, _)) = last.split_once('·')
+            {
+                *last = base.to_string();
+            }
+            let path = fp.join("::");
             let mut w = Walk {
                 inf: self,
                 module,
@@ -809,6 +988,17 @@ impl Infer<'_> {
                 scopes: vec![HashMap::new()],
                 ret: Ty::Never,
                 fn_vals: HashMap::new(),
+                fn_rets: d
+                    .params
+                    .iter()
+                    .filter_map(|prm| match &prm.ty {
+                        Some(Type::Fn(_, Some(rt), _)) => match ann_in(p, module, rt) {
+                            Some(t @ (Ty::I64 | Ty::F64 | Ty::Bool)) => Some((prm.name.clone(), t)),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect(),
             };
             // type parameters: bound from the argument types of this specialisation
             let mut env: Vec<(String, Ty)> = Vec::new();
@@ -866,7 +1056,22 @@ impl Infer<'_> {
             if let Some(rt) = &d.ret {
                 match coerce_env(p, module, Some(rt), ret, &env) {
                     Ok(t) => ret = t,
-                    Err(m) => w.err(Diag::new(&C::TYPE_MISMATCH, format!("return value of `{path}`: {m}"), d.span)),
+                    Err(m) => {
+                        let msg = match &lambda {
+                            Some((g, prm)) => {
+                                let ps: Vec<String> = d.params.iter().filter_map(|q| q.ty.as_ref().map(|t| t.to_string())).collect();
+                                let m = format!("this lambda gives `{}` where `{g}`'s parameter `{prm}` expects `fn({}) -> {rt}`", show(p, ret), ps.join(", "));
+                                // (the declared type from here: the call of it
+                                // reports nothing more)
+                                if let Some(t) = ann_env(p, module, rt, &env) {
+                                    ret = t;
+                                }
+                                m
+                            }
+                            None => format!("return value of `{path}`: {m}"),
+                        };
+                        w.err(Diag::new(&C::TYPE_MISMATCH, msg, d.span))
+                    }
                 }
                 // `-> [i64]` (or `[f64]`) whose body gives a list of unknown
                 // type (`if … { [] } else { [x] }`): the declared list, the
@@ -903,9 +1108,19 @@ struct Walk<'a, 'p> {
     /// expressions that name a function as a value (`run`, not `run(x)`):
     /// expression id → the function
     fn_vals: HashMap<usize, FnId>,
+    /// parameters declared as functions with a number or truth value as
+    /// their result (`more: fn(i64) -> bool`): a call of one has that type
+    fn_rets: HashMap<String, Ty>,
 }
 
 impl Walk<'_, '_> {
+    /// Whether a value of type `got` can stand where `want` is expected, or
+    /// the other way round (an i64 key or value next to f64 ones is promoted
+    /// as in a list); unknown types always can.
+    fn compatible_with(&self, want: Ty, got: Ty) -> bool {
+        matches!(want, Ty::Dyn | Ty::Never) || matches!(got, Ty::Dyn | Ty::Never) || coerce_to(self.inf.p, want, got).is_ok() || coerce_to(self.inf.p, got, want).is_ok()
+    }
+
     fn err(&mut self, d: Diag) {
         if self.inf.report {
             self.inf.errors.push(FileDiag { file: self.file, diag: d });
@@ -956,16 +1171,35 @@ impl Walk<'_, '_> {
                     self.out.lets.insert(key, t);
                     self.scopes.last_mut().unwrap().insert(name.clone(), (key, t));
                 }
-                Stmt::Assign { name, index, value, .. } => {
+                Stmt::Assign { name, index, value, span } => {
                     let v = self.expr(value);
-                    if let Some(i) = index {
-                        self.expr(i);
-                    }
+                    let it = index.as_ref().map(|i| self.expr(i));
                     if let Some((key, cur)) = self.lookup(name) {
                         let nt = match index {
                             None => cur.join(v),
+                            // `m[k] = v` on a typed map: the key and the value
+                            // of its types (or one they become)
+                            Some(i) if let Ty::Map(id) = cur => {
+                                let (mk, mv) = map_kv(id);
+                                let kt = it.unwrap_or(Ty::Dyn);
+                                if !self.compatible_with(mk, kt) {
+                                    self.err(Diag::new(&C::TYPE_MISMATCH, format!("a key of `{name}`: expected {}, found {}", show(self.inf.p, mk), show(self.inf.p, kt)), i.span));
+                                    cur
+                                } else if !self.compatible_with(mv, v) {
+                                    self.err(Diag::new(&C::TYPE_MISMATCH, format!("a value of `{name}`: expected {}, found {}", show(self.inf.p, mv), show(self.inf.p, v)), *span));
+                                    cur
+                                } else {
+                                    map_ty(mk.join(kt), mv.join(v))
+                                }
+                            }
                             // element store: an f64 into an int array promotes it
                             Some(_) => match (cur, v) {
+                                // a variable whose type is not known yet (the
+                                // result of a call to the function being
+                                // typed, `let mut c = p` after `let (p, r) =
+                                // find(…)`): known in a later pass, not made
+                                // dynamic for good now
+                                (Ty::Never, _) => Ty::Never,
                                 (Ty::Arr(e, _), s) if Ty::of_el(e) == s || s == Ty::Never => cur,
                                 (Ty::Arr(El::I64 | El::Bool, _), Ty::F64) => Ty::Arr(El::Dyn, 0),
                                 (Ty::Arr(_, _), _) => Ty::Arr(El::Dyn, 0),
@@ -994,6 +1228,16 @@ impl Walk<'_, '_> {
                     self.ret = self.ret.join(t);
                     diverged = true;
                 }
+                // a loop: its body walked twice, so a variable an assignment
+                // in it widens is seen widened at the top as well (the
+                // function is typed until nothing changes anyway)
+                Stmt::While { cond, body, .. } => {
+                    for _ in 0..2 {
+                        self.expr(cond);
+                        self.block(body);
+                    }
+                }
+                Stmt::Break(_) => {}
                 Stmt::LetTuple { names, value, span } => {
                     let vt = self.expr(value);
                     let elems = match vt {
@@ -1147,12 +1391,31 @@ impl Walk<'_, '_> {
                         // concat of two lists of one kind of number: that
                         // kind of list (the runtime copies them as they are)
                         ("concat", [Ty::Arr(e1 @ (El::I64 | El::F64 | El::Bool | El::U8), _), Ty::Arr(e2, _)]) if e1 == e2 => return Ty::Arr(*e1, 0),
+                        // and of two lists of the same kind of rows
+                        ("concat", [Ty::Arr(e1 @ El::Rows(_), _), Ty::Arr(e2, _)]) if e1 == e2 => return Ty::Arr(*e1, 0),
                         ("put", [a @ Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), _), Ty::I64 | Ty::Bool, x])
                             if *x == Ty::of_el(*el) || (*el == El::F64 && *x == Ty::I64) =>
                         {
                             return *a;
                         }
+                        // a number into a list of bytes: still bytes (one
+                        // outside 0 … 255 stops the program where it is stored)
+                        ("put", [a @ Ty::Arr(El::U8, _), Ty::I64 | Ty::Bool, Ty::I64]) => return *a,
                         ("sort", [a @ Ty::Arr(El::I64 | El::F64, _)]) => return *a,
+                        // a typed map: its keys, its values, itself back
+                        ("keys", [Ty::Map(id)]) => return list_of(map_kv(*id).0),
+                        ("values", [Ty::Map(id)]) => return list_of(map_kv(*id).1),
+                        ("has", [Ty::Map(_), _]) => return Ty::Bool,
+                        ("put", [Ty::Map(id), k, v]) => {
+                            let (mk, mv) = map_kv(*id);
+                            return map_ty(mk.join(*k), mv.join(*v));
+                        }
+                        ("remove", [m @ Ty::Map(_), _]) => return *m,
+                        // map_of(keys, values) of two lists of known types:
+                        // a map of those types (`{ m[k] with … }` then needs
+                        // no `let` with a type)
+                        ("map_of", a) if a.contains(&Ty::Never) => return Ty::Never,
+                        ("map_of", [Ty::Arr(ek, _), Ty::Arr(ev, _)]) if *ek != El::Dyn && *ev != El::Dyn => return map_ty(Ty::of_el(*ek), Ty::of_el(*ev)),
                         _ => {}
                     }
                 }
@@ -1184,7 +1447,7 @@ impl Walk<'_, '_> {
             for (i, prm) in d.params.iter().enumerate() {
                 if i < args.len()
                     && matches!(args[i], Ty::Dyn | Ty::Arr(El::Dyn, _))
-                    && let Some(t) = prm.ty.as_ref().and_then(|t| ann_in(self.inf.p, m, t))
+                    && let Some(t) = prm.ty.as_ref().and_then(|t| ann_in(self.inf.p, m, t)).map(regs_only)
                     && matches!(t, Ty::Arr(El::I64 | El::F64 | El::Bool, 0))
                 {
                     args[i] = t;
@@ -1192,7 +1455,9 @@ impl Walk<'_, '_> {
                 }
             }
         }
-        let k: Key = (fid, args);
+        // (a function is not specialised on a length longer than MAX_FIXED:
+        // that length was checked against the parameter's at the call)
+        let k: Key = (fid, args.into_iter().map(regs_only).collect());
         self.inf.ensure(k.clone());
         self.out.calls.insert(at, k.clone());
         self.inf.specs[&k].ret
@@ -1217,7 +1482,9 @@ impl Walk<'_, '_> {
     }
 
     /// `push(xs, x)` with the prelude's `push`, xs a list of i64 or f64 and
-    /// x a number of the same kind: that list, of any length.
+    /// x a number of the same kind, or xs a list of text and x text: that
+    /// list, of any length. (Not a number onto bytes: one that is not a
+    /// byte makes a list of i64.)
     fn push_of_numbers(&self, f: FnId, argt: &[Ty]) -> Option<Ty> {
         let p = self.inf.p;
         let m = &p.mods[p.fns[f].module];
@@ -1227,6 +1494,13 @@ impl Walk<'_, '_> {
         match (argt[0], argt[1]) {
             (Ty::Arr(El::I64, _), Ty::I64) => Some(Ty::Arr(El::I64, 0)),
             (Ty::Arr(El::F64, _), Ty::F64) => Some(Ty::Arr(El::F64, 0)),
+            (Ty::Arr(El::Str, 0), Ty::Arr(El::Char, 0)) => Some(Ty::Arr(El::Str, 0)),
+            // a row onto a list of such rows (of any lengths): still one
+            (Ty::Arr(El::Rows(r), _), Ty::Arr(e, _)) if rows_of(r) == Ty::Arr(e, 0) => Some(Ty::Arr(El::Rows(r), 0)),
+            (Ty::Arr(El::Rows(_), _), Ty::Never) => Some(Ty::Never),
+            // and a record onto a list of records of its type
+            (Ty::Arr(El::Obj(t), _), Ty::Obj(u)) if t == u => Some(Ty::Arr(El::Obj(t), 0)),
+            (Ty::Arr(El::Obj(_), _), Ty::Never) => Some(Ty::Never),
             // the number not known yet (a call whose result a later pass
             // finds): not known yet either, rather than a list of anything,
             // which would settle a loop's state as dynamic for good
@@ -1236,8 +1510,9 @@ impl Walk<'_, '_> {
     }
 
     /// `flatten(xs ¨ (x => …))` with the prelude's `flatten`, the lambda's
-    /// result (already typed) a list of i64 or f64: that element type.
-    fn flatten_of_numbers(&self, f: FnId, args: &[Expr]) -> Option<El> {
+    /// result (already typed) a list of i64, f64 or bytes, of texts, of
+    /// records or of lists of a known type: that element type.
+    fn flatten_of_lists(&self, f: FnId, args: &[Expr]) -> Option<El> {
         let p = self.inf.p;
         let m = &p.mods[p.fns[f].module];
         if p.fns[f].name != "flatten" || m.name != "prelude" || m.package != "std" || args.len() != 1 {
@@ -1246,7 +1521,7 @@ impl Walk<'_, '_> {
         let ExprKind::Prim { prim: Prim::Each, args: each } = &args[0].kind else { return None };
         let lam = each.get(1).filter(|x| matches!(x.kind, ExprKind::Lambda { .. }))?;
         match self.out.lambdas.get(&id(lam))?.1 {
-            Ty::Arr(el @ (El::I64 | El::F64), _) => Some(el),
+            Ty::Arr(el @ (El::I64 | El::F64 | El::U8 | El::Str | El::Obj(_) | El::Rows(_)), _) => Some(el),
             _ => None,
         }
     }
@@ -1282,14 +1557,46 @@ impl Walk<'_, '_> {
             ExprKind::Str(_) => Ty::Arr(El::Char, 0),
             ExprKind::Array(xs) => {
                 let mut el = Ty::Never;
+                let mut empties = Vec::new();
+                // (rows written out as numbers, `[[1 2] [3]]`, stay of
+                // unknown type when their lengths differ, as before: such a
+                // literal handed to a `[[f64]]` is converted where it goes,
+                // which a list of lists of i64 is not)
+                let written = xs.iter().all(|x| matches!(&x.kind, ExprKind::Array(r) if r.iter().all(is_literal)));
                 for x in xs {
                     let t = self.expr(x);
+                    // a row that is `[]` takes the other rows' type (below)
+                    if !written && is_empty_list(x) && matches!(t, Ty::Arr(El::Dyn, _)) {
+                        empties.push(x);
+                        continue;
+                    }
                     el = match (el, t) {
                         (Ty::Never, t) => t,
                         (a, b) if a == b => a,
                         (a, b) if a.is_scalar() && b.is_scalar() => num_join(a, false, b, false),
+                        // rows of one kind of element and different lengths
+                        // (`[[1 2 3] [4]]`, `[⍳ 3, ⍳ 5]`): a list of lists of
+                        // that kind, not a list of unknown type
+                        (Ty::Arr(a, _), Ty::Arr(b, _)) if a == b && a != El::Dyn && !written => Ty::Arr(a, 0),
                         _ => Ty::Dyn,
                     };
+                }
+                // `[]` rows next to rows of numbers (`[[7 8] [] [9]]`): empty
+                // lists of those numbers; else, as before, a list of unknown
+                // type
+                if !empties.is_empty() {
+                    let lone = empties.len() == xs.len();
+                    match empty_branch_as(el) {
+                        Some(nt) => {
+                            for x in empties {
+                                self.out.exprs.insert(id(x), nt);
+                            }
+                            el = nt;
+                        }
+                        None if lone => el = Ty::Arr(El::Dyn, 0),
+                        None if el == Ty::Never => {}
+                        None => el = Ty::Dyn,
+                    }
                 }
                 match el {
                     // `[]` has no element type of its own: it fits any list
@@ -1313,19 +1620,22 @@ impl Walk<'_, '_> {
             },
             ExprKind::OpRef(_) => Ty::Dyn,
             ExprKind::Arms { .. } => Ty::Dyn, // lifted after parsing
+            // `["ada": 1815]`: a map of the keys' and values' types
             ExprKind::Map(kvs) => {
+                let (mut kt, mut vt) = (Ty::Never, Ty::Never);
                 for (k, v) in kvs {
-                    self.expr(k);
-                    self.expr(v);
+                    kt = kt.join(self.expr(k));
+                    vt = vt.join(self.expr(v));
                 }
-                Ty::Dyn
+                if kvs.is_empty() { Ty::Dyn } else { map_ty(kt, vt) }
             }
             ExprKind::Call { callee, args } => {
                 let mut argt: Vec<Ty> = args.iter().map(|a| self.expr(a)).collect();
                 match &callee.kind {
                     ExprKind::Lambda { .. } => self.lambda(callee, argt.clone()),
                     // a function value in a variable: its result is dynamic
-                    ExprKind::Path(path) if path.len() == 1 && self.lookup(&path[0]).is_some() => Ty::Dyn,
+                    // (a parameter declared `fn(…) -> bool`: its result's type)
+                    ExprKind::Path(path) if path.len() == 1 && self.lookup(&path[0]).is_some() => self.fn_rets.get(&path[0]).copied().unwrap_or(Ty::Dyn),
                     ExprKind::Path(path) => match self.inf.p.resolve(self.module, path) {
                         Ok(Resolved::Fn(f)) => {
                             // an intrinsic with type parameters: `json::decode[User](…)`
@@ -1368,7 +1678,51 @@ impl Walk<'_, '_> {
                                     None => Ty::Unit,
                                 };
                             }
+                            // `[]` given to a parameter declared a list of
+                            // numbers (`merge(a, b, 0, 0, [])`) is that list:
+                            // the shared empty one, not a list of unknown type
+                            // converted at every call
+                            if let FnKind::User(d) = &self.inf.p.fns[f].kind {
+                                let m = self.inf.p.fns[f].module;
+                                for (i, prm) in d.params.iter().enumerate() {
+                                    if let (Some(t), Some(a)) = (&prm.ty, args.get(i))
+                                        && is_empty_list(a)
+                                        && matches!(argt[i], Ty::Arr(El::Dyn, _))
+                                        && let Some(nt) = ann_in(self.inf.p, m, t).and_then(empty_branch_as)
+                                    {
+                                        self.out.exprs.insert(id(a), nt);
+                                        argt[i] = nt;
+                                    }
+                                }
+                            }
                             self.check_args_at_call(e, path, f, args, &mut argt);
+                            // a lambda passed where the callee declares the
+                            // function's parameter types (`more: fn(i64) -> bool`):
+                            // typed with them, so its body works on numbers
+                            // (it was typed with unknown ones, its arithmetic
+                            // the runtime's generic operators: tokenize)
+                            if let FnKind::User(d) = &self.inf.p.fns[f].kind {
+                                let m = self.inf.p.fns[f].module;
+                                for (i, prm) in d.params.iter().enumerate() {
+                                    if let (Some(Type::Fn(want, ..)), Some(a)) = (&prm.ty, args.get(i))
+                                        && let ExprKind::Lambda { params, .. } = &a.kind
+                                        && params.len() == want.len()
+                                    {
+                                        let ts: Vec<Ty> = want
+                                            .iter()
+                                            .map(|t| match ann_in(self.inf.p, m, t) {
+                                                Some(t @ (Ty::I64 | Ty::F64 | Ty::Bool)) => t,
+                                                _ => Ty::Dyn,
+                                            })
+                                            .collect();
+                                        if ts.iter().any(|t| *t != Ty::Dyn) {
+                                            self.lambda(a, ts);
+                                            // (the lambda itself is a function value)
+                                            self.out.exprs.insert(id(a), Ty::Dyn);
+                                        }
+                                    }
+                                }
+                            }
                             // the prelude's `push(xs, x)`: a number onto a list of
                             // that kind of number gives such a list (the runtime
                             // keeps it typed), so a list grown in a loop stays typed
@@ -1419,10 +1773,10 @@ impl Walk<'_, '_> {
                                 return t;
                             }
                             // the prelude's `flatten(xs ¨ (x => …))` whose lambda gives a
-                            // list of numbers: a list of those numbers (the result is
-                            // checked and made typed once, here; everything after it
-                            // then runs typed instead of on values of unknown type)
-                            if let Some(el) = self.flatten_of_numbers(f, args)
+                            // list of numbers, texts, records or lists: a list of those
+                            // (the result is made typed once, here; everything after
+                            // it then runs typed instead of on values of unknown type)
+                            if let Some(el) = self.flatten_of_lists(f, args)
                                 && matches!(r, Ty::Dyn | Ty::Arr(El::Dyn, _))
                             {
                                 return Ty::Arr(el, 0);
@@ -1462,12 +1816,34 @@ impl Walk<'_, '_> {
             }
             ExprKind::Index { base, index } => {
                 let b = self.expr(base);
-                self.expr(index);
+                let kt = self.expr(index);
                 if matches!(index.kind, ExprKind::Tuple(_)) {
                     return if b == Ty::Never { Ty::Never } else { Ty::Dyn }; // m[i, j]
                 }
+                // a number has no elements: `px[0]` where `m ¨ (px => …)`
+                // hands each number of a matrix, not its rows, stopped the
+                // program when it ran
+                if matches!(b, Ty::I64 | Ty::F64 | Ty::Bool | Ty::I32 | Ty::F32) {
+                    let p = self.inf.p;
+                    self.err(
+                        Diag::new(&C::TYPE_MISMATCH, format!("cannot index a number: this is `{}`, not a list", show(p, b)), base.span)
+                            .note("`xs ¨ f` hands `f` each element: each number of a list of numbers, and of a matrix too, not its rows")
+                            .help("for a matrix's rows, index it by row (`⍳ (⍴ m)[0] ¨ (r => m[r, 0])`), or `⍉` it and work on each column whole"),
+                    );
+                    return Ty::Dyn;
+                }
+                if let Ty::Map(id) = b {
+                    let (mk, _) = map_kv(id);
+                    if !self.compatible_with(mk, kt) {
+                        self.err(Diag::new(&C::TYPE_MISMATCH, format!("a key of this map: expected {}, found {}", show(self.inf.p, mk), show(self.inf.p, kt)), index.span));
+                    }
+                }
                 match b {
                     Ty::Arr(el, _) => Ty::of_el(el),
+                    Ty::Map(id) => match map_kv(id).1 {
+                        Ty::Never => Ty::Dyn,
+                        v => v,
+                    },
                     Ty::Never => Ty::Never,
                     _ => Ty::Dyn,
                 }
@@ -1514,6 +1890,53 @@ impl Walk<'_, '_> {
                 } else if let Some(t) = literal_as(rhs, elem(a)) {
                     b = t;
                     self.retype_literal(rhs, t);
+                }
+                // a byte of a text (`w[i]`, a char) compared with a text
+                // written in the program: one byte, `w[i] == "("`, is a byte
+                // test giving one truth value (the literal becomes that
+                // byte); empty, longer, or a character of several bytes, it
+                // can never be equal (E0412). (A text in a variable compares
+                // with each of its bytes, as before: its length is not known)
+                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                    let lit = |x: &Expr| match &x.kind {
+                        ExprKind::Str(s) => Some(s.clone()),
+                        _ => None,
+                    };
+                    let pair = match (a, b) {
+                        (Ty::Char, _) => lit(rhs).map(|s| (rhs, s)),
+                        (_, Ty::Char) => lit(lhs).map(|s| (lhs, s)),
+                        _ => None,
+                    };
+                    if let Some((l, s)) = pair {
+                        if s.len() == 1 {
+                            self.retype_literal(l, Ty::Char);
+                        } else {
+                            let n = s.chars().count();
+                            let (what, help) = match n {
+                                0 => (
+                                    "an empty text".to_string(),
+                                    "a byte is never empty: to test for the end of the text, compare the index with `≢ w`".to_string(),
+                                ),
+                                1 => (
+                                    format!("`{s}`, a character of {} bytes", s.len()),
+                                    format!(
+                                        "compare its bytes, `slice(w, i, i + {}) == \"{s}\"`, or the characters: `chars(w)[k] == \"{s}\"`",
+                                        s.len()
+                                    ),
+                                ),
+                                _ => (
+                                    format!("a text of {n} characters"),
+                                    format!("compare a slice of the text, `slice(w, i, i + {}) == \"{s}\"`, or one byte: `w[i] == \"(\"`", s.len()),
+                                ),
+                            };
+                            self.err(
+                                Diag::new(&C::CHAR_TEXT_COMPARE, format!("comparing a byte of a text with {what}"), e.span)
+                                    .note("indexing a text, `w[i]`, gives one byte (a `char`): it compares only with a text of one ASCII character")
+                                    .help(help),
+                            );
+                        }
+                        return Ty::Bool;
+                    }
                 }
                 let whole = |t: Ty| matches!(elem(t), Ty::Obj(_) | Ty::Tup(_));
                 if matches!(op, BinOp::Eq | BinOp::Ne) && (whole(a) || whole(b)) {
@@ -1609,6 +2032,13 @@ impl Walk<'_, '_> {
                     {
                         self.err(Diag::new(&C::TYPE_MISMATCH, format!("field `{n}` of `{}`: {m}", td.name), *sp));
                     }
+                }
+                // a type argument taken from a value is the general type (no
+                // list lengths): `{ b with xs: … }` may give a field of type
+                // `T` a list of another length. The lengths of this value's
+                // list fields are its shape (below), which `with` updates
+                for (_, t) in env.iter_mut() {
+                    *t = no_lens(*t);
                 }
                 let targs: Vec<Ty> =
                     td.decl.params.iter().map(|n| env.iter().find(|(m, _)| m == n).map(|(_, t)| *t).unwrap_or(Ty::Never)).collect();
@@ -1900,9 +2330,9 @@ impl Walk<'_, '_> {
 
 impl Walk<'_, '_> {
     /// A loop's start `init` (typed `a`) that is `[]`, or a tuple literal
-    /// with `[]` parts: retyped with those lists of i64, or else of f64,
-    /// when the step (one parameter) gives back that state (list lengths
-    /// aside); else `a` as it was.
+    /// with `[]` parts: retyped with those lists of i64, or else of f64, or
+    /// else lists of rows of either, when the step (one parameter) gives
+    /// back that state (list lengths aside); else `a` as it was.
     fn empty_lists_from_step(&mut self, init: &Expr, a: Ty, step: &Expr) -> Ty {
         let empties: Vec<&Expr> = match (&init.kind, a) {
             (_, Ty::Arr(El::Dyn, _)) if is_empty_list(init) => vec![init],
@@ -1924,7 +2354,9 @@ impl Walk<'_, '_> {
             }
             _ => Ty::Arr(el, 0),
         };
-        for el in [El::I64, El::F64] {
+        // (or rows of them, pushed one at a time: a list of lists)
+        let rows = |t: Ty| El::Rows(rows_id(t));
+        for el in [El::I64, El::F64, rows(Ty::Arr(El::I64, 0)), rows(Ty::Arr(El::F64, 0))] {
             let try_a = with(el);
             let r = self.lambda(step, vec![try_a]);
             // the step's lists may differ in their known lengths: the state
@@ -1997,6 +2429,21 @@ impl Walk<'_, '_> {
             }
             Pattern::Lit(e) => {
                 let lt = self.expr(e);
+                // a byte of a text matched against a text: as `w[i] == "("`
+                if t == Ty::Char
+                    && let ExprKind::Str(s) = &e.kind
+                {
+                    if s.len() == 1 {
+                        self.retype_literal(e, Ty::Char);
+                    } else {
+                        self.err(
+                            Diag::new(&C::CHAR_TEXT_COMPARE, format!("this pattern is a text of {} bytes, but the value is one byte of a text", s.len()), e.span)
+                                .note("indexing a text, `w[i]`, gives one byte (a `char`): it matches only a text of one ASCII character")
+                                .help("match one-character literals (`\"(\" => …`), or match a slice of the text: `match slice(w, i, i + 2) { … }`"),
+                        );
+                    }
+                    return;
+                }
                 if t.is_scalar() && lt.is_scalar() && (t == Ty::Bool) != (lt == Ty::Bool) {
                     self.err(Diag::new(&C::TYPE_MISMATCH, format!("this pattern is a {lt}, but the value is a {t}"), e.span));
                 }
@@ -2282,6 +2729,77 @@ pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
 /// Run inference and convert errors for `mimic check`.
 pub fn check_types(p: &Program, library: bool) -> Vec<FileDiag> {
     infer(p, &default_roots(p, library)).errors
+}
+
+/// Where `fid` (specialised as `spec`) falls back to dynamic types: each
+/// `let` whose value has no type known when compiling, each parameter
+/// without a declared type that has none, and a result with none, with the
+/// reason in words (from what makes the value). Such values are boxed and
+/// checked when the program runs, through the runtime's generic paths. (An
+/// expression of unknown type whose value lands somewhere typed, `out: []`
+/// in a record, is not one.)
+pub fn dynamic_origins(p: &Program, fid: FnId, spec: &Spec) -> Vec<(Span, String)> {
+    use mimic_syntax::ast::{ExprKind as K, Stmt};
+    let FnKind::User(d) = &p.fns[fid].kind else { return Vec::new() };
+    let unknown = |t: Option<&Ty>| matches!(t, Some(Ty::Dyn | Ty::Arr(El::Dyn, _)));
+    let mut out = Vec::new();
+    for (k, prm) in d.params.iter().enumerate() {
+        if unknown(spec.params.get(k)) && prm.ty.is_none() {
+            out.push((prm.span, format!("parameter `{}` has no type and none is worked out from its calls (they give it values of different kinds): `{}: T` gives it one", prm.name, prm.name)));
+        }
+    }
+    let module = p.fns[fid].module;
+    let why = |e: &Expr| -> String {
+        match &e.kind {
+            K::Array(xs) if xs.is_empty() => "an empty list `[]` with nothing to give its elements a type: `⍬[i64]` (or `let x: [T] = …`) makes it typed".to_string(),
+            K::Array(_) => "a list of values of different kinds".to_string(),
+            K::Map(_) => "a map whose keys or values are of different kinds: `let m: [str: i64] = …` declares them".to_string(),
+            K::If { .. } => "the branches of its `if` give values of different kinds".to_string(),
+            K::Match { .. } => "the arms of its `match` give values of different kinds".to_string(),
+            K::Call { callee, .. } => match &callee.kind {
+                K::Path(path) => match p.lookup(module, path) {
+                    Some(crate::Resolved::Fn(g)) if p.fns[g].is_extern() => format!("`{}` returns a value of any type: `let x: T = …` says which", path.join("::")),
+                    Some(crate::Resolved::Fn(_)) => format!("`{}` returns a value of no fixed type (see why there)", path.join("::")),
+                    _ => "a function value whose result has no fixed type".to_string(),
+                },
+                _ => "a function value whose result has no fixed type".to_string(),
+            },
+            K::Index { .. } => "an element of a list or map whose elements have no fixed type".to_string(),
+            K::Field { .. } => "a field of a value of no fixed type".to_string(),
+            _ => "its value's type is not known when compiling".to_string(),
+        }
+    };
+    // every block of the body (expressions' blocks, `if`s' branches)
+    let mut blocks: Vec<*const mimic_syntax::ast::Block> = vec![&d.body];
+    d.body.walk(&mut |e| match &e.kind {
+        K::Block(b) | K::Unsafe(b) => blocks.push(b),
+        K::If { then, .. } => blocks.push(then),
+        _ => {}
+    });
+    let mut seen = std::collections::HashSet::new();
+    for b in blocks {
+        // SAFETY: the blocks are parts of `d`'s body, borrowed for this call
+        let b = unsafe { &*b };
+        for st in &b.stmts {
+            // (a matrix is a value of its own on purpose: the runtime knows
+            // its shape, and its operations are whole-array ones)
+            let matrix = |e: &Expr| matches!(&e.kind, K::Prim { prim: Prim::Reshape | Prim::Transpose | Prim::MatMul, .. });
+            if let Stmt::Let { name, ty: None, value, span, .. } = st
+                && unknown(spec.lets.get(&id(st)))
+                && !matrix(value)
+                && seen.insert(span.start)
+            {
+                // (the whole `let x = …`, as `mimic why` shows it)
+                let whole = Span { end: value.span.end.max(span.end), ..*span };
+                out.push((whole, format!("`{name}`: {}", why(value))));
+            }
+        }
+    }
+    if unknown(Some(&spec.ret)) && d.ret.is_none() && p.entry() != Some(fid) && !d.body.tail.as_deref().is_some_and(|t| matches!(&t.kind, K::Prim { prim: Prim::Reshape | Prim::Transpose | Prim::MatMul, .. })) {
+        let tail = d.body.tail.as_deref();
+        out.push((d.span, format!("its result has no fixed type: {}", tail.map(why).unwrap_or_else(|| "its value's type is not known when compiling".into()))));
+    }
+    out
 }
 
 #[cfg(test)]

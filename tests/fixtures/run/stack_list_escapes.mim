@@ -1,0 +1,50 @@
+module main
+
+// lists that leave their function stay on the heap: returned, chosen by an
+// `if`, kept in a record, captured, or kept by the function they are lent to
+
+type Box = { xs: [i64], n: i64 }
+
+fn made(k: i64) -> [i64] { ⍳ 30 ¨ (i => i * k) }
+
+fn chosen(k: i64) -> [i64] {
+    let a = ⍳ 20 ¨ (i => i + k)
+    let b = ⍳ 20 ¨ (i => i - k)
+    if k % 2 == 0 { a } else { b }
+}
+
+fn boxed(k: i64) -> Box {
+    let xs = ⍳ 40 ¨ (i => i % (k + 1))
+    Box { xs: xs, n: xs ▷ +/ }
+}
+
+fn hold(xs: [i64]) -> [i64] { xs }
+
+fn lent(k: i64) -> [i64] {
+    let xs = ⍳ 30 ¨ (i => i * i + k)
+    hold(xs)
+}
+
+fn pushed(k: i64) -> [i64] {
+    let xs = ⍳ 25 ¨ (i => i + k)
+    push(xs, 99)
+}
+
+fn adder(k: i64) -> fn(i64) -> i64 {
+    let xs = ⍳ 30 ¨ (i => i * k)
+    i => xs[i % 30] + 1
+}
+
+fn main() {
+    let ys = ⍳ 5 ¨ (k => made(k)[29])
+    print(ys)
+    print(⍳ 6 ¨ (k => chosen(k)[19]))
+    let bs = ⍳ 4 ¨ (k => boxed(k))
+    print(bs ¨ (b => b.n + b.xs[39]))
+    print(⍳ 4 ¨ (k => lent(k)[29]))
+    let p = pushed(3)
+    print(p[25] + p[0] + ≢ p)
+    let f = adder(3)
+    let g = adder(5)
+    print(f(10) + g(29))
+}

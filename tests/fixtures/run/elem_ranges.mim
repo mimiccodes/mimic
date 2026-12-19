@@ -1,0 +1,74 @@
+module main
+
+// The range of the numbers a list holds, found for the whole program
+// (elems.rs): where it is proven, `%` and `div` of its elements skip the
+// sign correction; where a list may hold negative numbers, nothing is
+// assumed: a function used as a value, a record field given negative
+// numbers somewhere, a `let mut` list, a function's result.
+
+fn p() -> i64 { 1000003 }
+
+type M = { a: [i64], step: i64 }
+
+// rows of a matrix modulo p: every element 0 … p - 1
+fn mix(m: M) -> M {
+    let a = m.a
+    let n = ≢ a
+    { m with a: ⍳ n ¨ (k => (a[k] * 7919 + a[(k + 1) % n] - p() + m.step) % p()), step: m.step + 1 }
+}
+
+// a field given negative numbers elsewhere: no range for it
+type V = { xs: [i64] }
+
+fn halve(v: V) -> [i64] { ⍳ (≢ v.xs) ¨ (i => v.xs[i] div 2) }
+
+// a parameter of a function used as a value: anything may come in
+fn last_digit(xs: [i64]) -> i64 { xs[≢ xs - 1] % 10 }
+
+fn apply(f: fn([i64]) -> i64, xs: [i64]) -> i64 { f(xs) }
+
+// a result made of negative numbers
+fn negs(n: i64) -> [i64] { ⍳ n ¨ (i => 0 - i * 3 - 1) }
+
+// two functions alike (their values numbered alike): what is known of
+// one's list is not the other's
+fn small(xs: [i64]) -> i64 { xs[0] % 7 + xs[1] div 7 }
+
+fn signed(ys: [i64]) -> i64 { ys[0] % 7 + ys[1] div 7 }
+
+// a record whose list's length is known (its own type id): its literal's
+// zeros count as much as the ones `with` writes later
+type Flags = { on: [i64], n: i64 }
+
+fn mark(f: Flags, i: i64) -> Flags { { f with on: put(f.on, i, 1) } }
+
+fn halves(f: Flags) -> [i64] { ⍳ f.n ¨ (i => (f.on[i] - 1) div 2 + (f.on[i] - 1) % 3) }
+
+fn main() {
+    let start = M { a: ⍳ 200 ¨ (k => k * k % p()), step: 0 }
+    let m = start ▷ evolve(30, mix)
+    print(m.a ▷ +/)
+    print("{m.a[0]} {m.a[199]}")
+
+    let v = V { xs: [3 -7 10 -1] }
+    let w = V { xs: [8 4] }
+    print(halve(v))
+    print(halve(w))
+
+    print(apply(last_digit, [12 -37]))
+    print(last_digit([5 6 7]))
+
+    let ns = negs(5)
+    print(ns ¨ (x => x % 4))
+    print(ns ¨ (x => x div 3))
+
+    print(small(⍳ 20 ¨ (i => i * 5)))
+    print(signed(⍳ 20 ¨ (i => 0 - i * 5 - 3)))
+
+    let f = Flags { on: ⍳ 4 ¨ (_ => 0), n: 4 }
+    print(halves(mark(mark(f, 1), 3)))
+
+    let mut buf = [1 2 3]
+    buf[1] = -9
+    print(buf ¨ (x => x % 5))
+}

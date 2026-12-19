@@ -1,0 +1,18 @@
+// expect-panic: bytes::from: 287 at index 0 is not a byte (0 … 255)
+module main
+
+// weights read from a literal whose products add up to 289, divided by
+// 256: not a byte for a white image, still checked
+fn at(img: [u8], x: i64, y: i64) -> i64 {
+    img[clamp(y, 0, 59) * 80 + clamp(x, 0, 79)]
+}
+
+fn main() {
+    let img = bytes::from(⍳ 4800 ¨ (_ => 255))
+    let g = [1 4 7 4 1]
+    let out = bytes::from(⍳ 4800 ¨ (i => {
+        let (x, y) = (i % 80, i div 80)
+        (⍳ 25 ¨ (j => g[j div 5] * g[j % 5] * at(img, x + j % 5 - 2, y + j div 5 - 2)) ▷ +/) div 256
+    }))
+    print(out ▷ +/)
+}

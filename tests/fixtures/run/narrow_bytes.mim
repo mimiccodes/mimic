@@ -1,0 +1,27 @@
+module main
+
+// maps writing bytes computed in 32-bit machine code (narrow.rs): the same
+// bytes as in 64 bits, with negative numbers, products past 32 bits kept
+// only for their low bits, divisions, shifts, comparisons and captures
+
+fn w() -> i64 { 640 }
+
+fn img(f: i64, k: i64) -> [u8] {
+    bytes::from(⍳ (w() * 480) ¨ (i => {
+        let (x, y) = (i % w(), i div w())
+        let noise = ((i + f * 7919) * 1103515245 + 12345) % 2147483648 div 65536 % 32
+        let wave = (x * 7 - y * 13 - 1000) % 256
+        let big = (i * 2654435761 + k) % 256
+        let s = if x > y { (x - y) >> 2 } else { (y - x + 640) >>> 1 }
+        let c = (∣ (x - 320)) ⌊ 255 ⌈ (y div 3)
+        (noise + wave + big + s + c + x * y % 31) % 256
+    }))
+}
+
+fn weigh(bs: [u8]) -> i64 { ⍳ (≢ bs) ¨ (i => bs[i] * (i % 7 + 1)) ▷ +/ }
+
+fn main() {
+    let a = img(3, 12345)
+    let b = img(¯2, ¯987654321)
+    print((weigh(a), weigh(b), a ↑ 8, b ↑ 8))
+}

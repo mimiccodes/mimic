@@ -1,0 +1,100 @@
+module main
+
+// A `settle` or `evolve` over a tuple holding values on the heap keeps its
+// state as the parts, step to step, as a `while` loop's variables are: no
+// tuple made for each step. The step takes the state apart (`let (i, acc)
+// = s`, `s.0`), gives it back whole (`s`), or hands it to a function; the
+// next state written out in the branches of `if`s and `match`es.
+
+type P = { name: str, xs: [i64] }
+
+fn evens(xs: [i64]) -> [i64] {
+    let (_, out) = (0, ⍬) ▷ settle(s => {
+        let (i, acc) = s
+        if xs[i] % 2 == 0 { (i + 1, push(acc, xs[i] * 3)) } else { (i + 1, acc) }
+    }, s => s.0 == ≢ xs)
+    out
+}
+
+// numbers of each kind, a truth value and a list of floats
+fn spread(xs: [f64]) -> (f64, f64, bool, [f64]) {
+    let (_, lo, hi, up, d) = (0, 1e300, -1e300, true, [0.0]) ▷ settle(s => {
+        let (i, lo, hi, up, d) = s
+        let x = xs[i]
+        let lo2 = if x < lo { x } else { lo }
+        let hi2 = if x > hi { x } else { hi }
+        (i + 1, lo2, hi2, up and x >= hi, push(d, x - lo2))
+    }, s => s.0 == ≢ xs)
+    (lo, hi, up, d)
+}
+
+// the state given back whole when nothing changes; read in `done` by
+// its list's length
+fn firsts(xs: [i64], k: i64) -> [i64] {
+    let t = (0, ⍳ 0 ¨ (_ => 0)) ▷ settle(s => {
+        if xs[s.0] % k == 0 { (s.0 + 1, push(s.1, xs[s.0])) } else if s.0 > 1000 { s } else { (s.0 + 1, s.1) }
+    }, s => ≢ s.1 == 5 or s.0 == ≢ xs)
+    push(t.1, t.0)
+}
+
+fn bump(s: (i64, [i64])) -> (i64, [i64]) {
+    let (i, xs) = s
+    (i + 2, push(xs, i))
+}
+
+// the whole state handed to a function in one branch
+fn handed(n: i64) -> [i64] {
+    let (_, xs) = (0, ⍬) ▷ settle(s => if s.0 % 3 == 0 { bump(s) } else { (s.0 + 1, s.1) }, s => s.0 >= n)
+    xs
+}
+
+// a record beside the list, a `match` choosing the next state
+fn tags(n: i64) -> (i64, P) {
+    let (c, _, p) = (0, 0, P { name: "t", xs: ⍳ 0 ¨ (_ => 0) }) ▷ evolve(n, s => {
+        let (c, i, p) = s
+        match i % 4 {
+            0 => (c + 1, i + 1, { p with xs: push(p.xs, i) }),
+            1 => (c, i + 1, { p with name: p.name + "." }),
+            _ => (c, i + 1, p),
+        }
+    })
+    (c, p)
+}
+
+// a step function taking the state apart (its body lowered in the step)
+fn grow(s: (i64, [i64], f64), xs: [i64]) -> (i64, [i64], f64) {
+    let (i, out, w) = s
+    if xs[i] > 3 { (i + 1, push(out, xs[i] - 3), w * 0.5) } else { (i + 1, out, w + 1.0) }
+}
+
+fn grown(xs: [i64]) -> ([i64], f64) {
+    let (_, out, w) = (0, ⍬, 1.0) ▷ settle(s => grow(s, xs), s => s.0 == ≢ xs)
+    (out, w)
+}
+
+// one loop inside another's step
+fn nested(n: i64) -> [i64] {
+    let (_, rows) = (0, ⍬) ▷ settle(s => {
+        let (i, acc) = s
+        let (_, row) = (0, ⍬) ▷ settle(t => {
+            let (j, r) = t
+            (j + 1, push(r, i * 10 + j))
+        }, t => t.0 == i)
+        (i + 1, push(acc, row ▷ +/))
+    }, s => s.0 == n)
+    rows
+}
+
+fn main() {
+    let xs = ⍳ 20 ¨ (i => (i * 7) % 11)
+    print(evens(xs))
+    print(spread([3.0 1.5 4.0 4.5 2.0]))
+    print(firsts(xs, 2))
+    print(firsts(xs, 50))
+    print(handed(10))
+    print(tags(9))
+    print(nested(6))
+    print(grown(xs))
+    let big = evens(⍳ 200000 ¨ (i => i % 1000))
+    print((≢ big, +/ big))
+}

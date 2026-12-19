@@ -1,0 +1,10 @@
+// expect-panic: integer division by zero
+module main
+
+// every element from 40,000 on divides by zero: every running chunk stops,
+// and the stop is reported at once (the chunks nobody claimed are not
+// waited for)
+fn main() {
+    let n = 100000
+    print(⍳ n ¨ (i => 1000 div (if i >= 40000 { 0 } else { 1 })) ▷ +/)
+}

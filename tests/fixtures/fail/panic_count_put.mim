@@ -1,0 +1,18 @@
+// expect-panic: index 3 out of bounds for length 3
+module main
+
+// a counted loop writing past the end of the list it keeps in registers,
+// from a start past zero: stopped at the first index out of range
+
+fn fill(n: i64, k: i64) -> [i64] {
+    let mut xs = 0 ⥊ [3]
+    for i in k ‥ n {
+        xs[i] = i
+    }
+    xs
+}
+
+fn main() {
+    print(fill(3, 1))
+    print(fill(5, 1))
+}

@@ -1,0 +1,24 @@
+module main
+
+// `let out = if c { concat(s.out, xs) } else { s.out }`, then the record
+// written again with `out`: the list is taken out of the record and the
+// concat appends in place (it copied the whole list each step, 20,000
+// steps allocating gigabytes); a concat onto a list still in use copies
+// it, the list itself unchanged
+type E = { i: i64, run: i64, out: [i64] }
+
+fn marker(r: i64) -> [i64] { [192 | r] }
+
+fn step(s: E) -> E {
+    let out = if s.run > 0 { concat(s.out, marker(s.run)) } else { s.out }
+    let short = if s.i % 7 == 0 { concat(out, [s.i, s.i + 1]) } else { out }
+    { s with i: s.i + 1, run: s.i % 3, out: push(short, s.i) }
+}
+
+fn main() {
+    let e = E { i: 0, run: 0, out: [] } ▷ settle(step, s => s.i == 20000)
+    print("{≢ e.out} {e.out ▷ +/} {e.out ↑ 8}")
+    let kept = [1 2 3]
+    let more = concat(kept, marker(5))
+    print("{kept} {more}")
+}
