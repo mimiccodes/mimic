@@ -1,3 +1,0 @@
-Changed
-- `xs ▷ gather(f)` over a list of integers computed element by element (`⍳ n ¨ (s => …) ▷ gather((a, b) => a | b)`), `f` an operator (`+ × ⌈ ⌊ & | ^`, either way round, or `gather(|)`), combines each element as it is computed: no list is made (`regex`'s automaton step made and freed one for every character: 1,758 → 970 million instructions on one core, Apple M3 Pro). An empty list still stops the program, as before.
-- The list fields of a record a function is given are known to LLVM as readable for the whole call again: the length and kind checks of reads in a loop (`n.lo[s]` under an `if`) leave the loop (`regex` −4%; the other corpus programs measured, flat).
