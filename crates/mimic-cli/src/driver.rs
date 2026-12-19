@@ -349,6 +349,86 @@ pub fn clamp(x, lo, hi) { (lo ⌈ x) ⌊ hi }
 // A map from a list of (key, value) pairs; a later key wins.
 pub fn to_map(pairs) { map_of(pairs ¨ (p => p.0), pairs ¨ (p => p.1)) }
 
+// ---- the array core's glyphs ----------------------------------------------
+// What the compiler writes for `⍋ ⍒ ⍸ ∊ ⊐ ⊇ ⌸ » « ⊖ ⊤ ⊥ √`, `xs[is]` and
+// `xs[is] = vs`, chosen by their arguments' types (mimic_check::glyphs).
+
+pub fn __glyph_grade_up(xs) { sort_index(xs) }
+// (sorted from the end, then turned round: equal elements keep their order)
+pub fn __glyph_grade_down(xs) {
+    let n = ≢ xs
+    ⌽ (sort_index(⌽ xs) ¨ (i => n - 1 - i))
+}
+pub fn __glyph_where(mask) { ⍳ (≢ mask) ⌿ mask }
+pub fn __glyph_in(xs, ys) {
+    let seen = map_of(ys, ys)
+    xs ¨ (x => has(seen, x))
+}
+pub fn __glyph_in_text(xs, text) { xs ¨ (x => contains(text, x)) }
+pub fn __glyph_in_one(x, ys) { contains(ys, x) }
+pub fn __glyph_index_of(xs, ys) {
+    let n = ≢ xs
+    // (from the end: the first position is written last, and wins)
+    let at = map_of(⌽ xs, ⌽ (⍳ n))
+    ys ¨ (y => if has(at, y) { at[y] } else { n })
+}
+pub fn __glyph_index_of_one(xs, y) {
+    let n = ≢ xs
+    let mut i = 0
+    while i < n and xs[i] != y { i += 1 }
+    i
+}
+pub fn __glyph_select(xs, is) { is ¨ (i => xs[i]) }
+pub fn __glyph_scatter(xs, is, vs) {
+    let mut out = xs
+    for k in 0 ‥ (≢ is) { out[is[k]] = vs[k] }
+    out
+}
+pub fn __glyph_scatter_one(xs, is, v) {
+    let mut out = xs
+    for k in 0 ‥ (≢ is) { out[is[k]] = v }
+    out
+}
+// right by n (left when n < 0), `fill` where nothing comes in
+pub fn __glyph_shift(xs, n, fill) {
+    let k = ≢ xs
+    ⍳ k ¨ (i => if i - n >= 0 and i - n < k { xs[i - n] } else { fill })
+}
+pub fn __glyph_rotate(xs, n) {
+    let k = ≢ xs
+    ⍳ k ¨ (i => xs[(i + n) % k])
+}
+// the last radix the least significant digit; a radix of 0 keeps the rest
+pub fn __glyph_encode(radices, x) {
+    let n = ≢ radices
+    let mut out = radices ¨ (r => 0)
+    let mut v = x
+    for k in 0 ‥ n {
+        let i = n - 1 - k
+        let r = radices[i]
+        if r == 0 {
+            out[i] = v
+            v = 0
+        } else {
+            out[i] = v % r
+            v = v div r
+        }
+    }
+    out
+}
+pub fn __glyph_encode_each(radices, xs) { xs ¨ (x => __glyph_encode(radices, x)) }
+pub fn __glyph_decode_base(base, digits) {
+    let mut v = 0
+    for d in digits { v = v * base + d }
+    v
+}
+pub fn __glyph_decode_mixed(radices, digits) {
+    let mut v = 0
+    for k in 0 ‥ (≢ digits) { v = v * radices[k] + digits[k] }
+    v
+}
+pub fn __glyph_sqrt(x) { x ¨ (v => math::sqrt(v)) }
+
 // Sets: a map from each element to true, so `has` is fast and order is kept.
 pub module set {
     pub fn of(xs) { map_of(xs, xs ¨ (x => true)) }
@@ -1082,11 +1162,14 @@ pub fn load_with(input: &Input, target: &Target, tests: bool) -> Result<Program,
         return Err(Report::from_program(&program, diags));
     }
     // static type errors (inference over every reachable specialisation)
-    let tdiags = mimic_check::types::check_types(&program, !input.is_bin());
+    let tinfo = mimic_check::types::infer(&program, &mimic_check::types::default_roots(&program, !input.is_bin()));
     clock.mark("types");
-    if !tdiags.is_empty() {
-        return Err(Report::from_program(&program, tdiags));
+    if !tinfo.errors.is_empty() {
+        return Err(Report::from_program(&program, tinfo.errors));
     }
+    // the array core's glyphs (`⍋`, `∊`, `xs[is] = vs`, …) as the calls
+    // their types choose
+    mimic_check::glyphs::lower(&mut program, &tinfo);
     Ok(program)
 }
 

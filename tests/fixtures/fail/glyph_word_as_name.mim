@@ -1,0 +1,6 @@
+// expect-error: E0214 `where` is a built-in primitive
+module main
+fn main() {
+    let where = 3
+    print(where)
+}

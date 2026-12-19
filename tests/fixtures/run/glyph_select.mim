@@ -1,0 +1,32 @@
+module main
+
+// ⊇ (select_at) and indexing with a list: xs[is] reads the elements at the
+// indices is, xs[a ‥ b] the ones from a up to b, and xs[is] = vs writes
+// them (a scatter, ⊇'s gather the other way).
+
+fn main() {
+    let xs = [10 20 30 40 50]
+    print(xs ⊇ [4 0 0])
+    print(xs ⊇ 2)
+    print(select_at(xs, [1 3]))
+    print(xs[[3 0]])
+    print(xs[1 ‥ 4])
+    print(xs[⍸ (xs > 25)])
+    let words = ["zero" "one" "two"]
+    print(words ⊇ [2 1])
+    let fs = [0.5 1.5 2.5]
+    print(fs[[2 2]])
+    let mut ys = ⍳ 6
+    ys[[0 5]] = [100 500]
+    print(ys)
+    ys[[1 2 3]] = 7
+    print(ys)
+    ys[⍸ (ys == 7)] = [¯1 ¯2 ¯3]
+    print(ys)
+    let mut flags = [false false false false]
+    flags[[1 3]] = true
+    print(flags)
+    // a gather over every core
+    let big = ⍳ 100000
+    print(+/ (big ⊇ ⌽ ⍳ 1000))
+}

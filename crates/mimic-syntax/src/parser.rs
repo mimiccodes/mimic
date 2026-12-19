@@ -1117,7 +1117,8 @@ impl Parser {
                 let body = self.block()?;
                 Ok(Stmt::While { cond, body, span: start.to(self.prev_span()) })
             }
-            Tok::Ident(w) if w == "for" && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Ident(_))) && matches!(self.toks.get(self.pos + 2).map(|t| &t.tok), Some(Tok::Ident(k)) if k == "in") => {
+            // (`in` is the word of `∊`: `∀ x ∊ xs` reads the same)
+            Tok::Ident(w) if w == "for" && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Ident(_))) && matches!(self.toks.get(self.pos + 2).map(|t| &t.tok), Some(Tok::Prim(Prim::In))) => {
                 self.next();
                 let (var, _) = self.decl_ident()?;
                 self.next(); // in
@@ -1204,6 +1205,13 @@ impl Parser {
             Tok::Prim(p) => {
                 self.next();
                 let mut args = vec![lhs];
+                // `xs ▷ ∘.× ys`
+                if p == Prim::Outer {
+                    args.push(self.fn_operand(p)?);
+                    args.push(self.prefix()?);
+                    let span = start.to(self.prev_span());
+                    return Ok(prim_expr(p, args, span));
+                }
                 // loop words: `x ▷ evolve(60, step)`, `xs ▷ gather(+)`
                 if matches!(p, Prim::Gather | Prim::Trail | Prim::Evolve | Prim::Settle) && self.at(&Tok::LParen) {
                     args.extend(self.call_args()?);
@@ -1409,16 +1417,81 @@ impl Parser {
     }
 
     fn train_from(&mut self, mut e: Expr) -> PResult<Expr> {
-        while let Tok::Prim(p) = *self.peek() {
+        loop {
+            // `a +∙× b`: the inner product, between two functions
+            if matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Prim(Prim::Inner)))
+                && (self.op_at(self.pos).is_some() || matches!(self.peek(), Tok::Ident(_)))
+            {
+                let f = self.fn_operand(Prim::Inner)?;
+                self.next(); // ∙
+                let g = self.fn_operand(Prim::Inner)?;
+                let b = self.prefix()?;
+                let span = e.span.to(self.prev_span());
+                e = prim_expr(Prim::Inner, vec![e, f, g, b], span);
+                continue;
+            }
+            let Tok::Prim(p) = *self.peek() else { break };
             self.next();
             let mut args = vec![e];
-            if p.arity() == 2 {
-                args.push(self.prim_rhs(p)?);
+            match p {
+                // `xs ∘.× ys`: a function, then the right argument
+                Prim::Outer => {
+                    args.push(self.fn_operand(p)?);
+                    args.push(self.prefix()?);
+                }
+                Prim::Inner => {
+                    let s = self.prev_span();
+                    return Err(Diag::new(&C::PRIM_USAGE, "`∙` (inner product) goes between two functions: `a +∙× b`", s));
+                }
+                // `⌹` after a value with nothing to its right: the inverse (`m ⌹`)
+                Prim::Solve if !self.operand_ahead() => {}
+                _ if p.arity() == 2 => args.push(self.prim_rhs(p)?),
+                _ => {}
             }
             let span = args[0].span.to(self.prev_span());
             e = prim_expr(p, args, span);
         }
         Ok(e)
+    }
+
+    /// Does the next token start an operand (the right argument of a glyph)?
+    fn operand_ahead(&self) -> bool {
+        match self.toks.get(self.pos).map(|t| &t.tok) {
+            Some(Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Interp(_) | Tok::Ident(_) | Tok::LParen | Tok::LBracket | Tok::True | Tok::False | Tok::Minus | Tok::Not | Tok::Tilde) => true,
+            Some(Tok::Prim(p)) => p.arity() == 1,
+            _ => false,
+        }
+    }
+
+    /// The function a glyph takes (`∘.×`, `+∙×`, `∘.f`, `∘.(a, b) => …`):
+    /// an operator, a name, or a lambda in parentheses.
+    fn fn_operand(&mut self, p: Prim) -> PResult<Expr> {
+        let s = self.span();
+        if let Some(op) = self.op_at(self.pos) {
+            self.next();
+            return Ok(Expr { kind: ExprKind::OpRef(op), span: s });
+        }
+        match self.peek().clone() {
+            Tok::Ident(_) => {
+                let path = self.path_segments()?;
+                Ok(Expr { kind: ExprKind::Path(path), span: s.to(self.prev_span()) })
+            }
+            Tok::LParen if self.op_ref_ahead_at(self.pos + 1).is_some() => {
+                self.next();
+                let op = self.op_at(self.pos).unwrap();
+                let s = self.next().span;
+                self.expect(&Tok::RParen)?;
+                Ok(Expr { kind: ExprKind::OpRef(op), span: s })
+            }
+            Tok::LParen => self.primary(),
+            other => Err(Diag::new(&C::PRIM_USAGE, format!("`{}` ({}) expects a function (an operator, a name or a lambda), found {}", p.info().glyph, p.info().word, other.describe()), s)),
+        }
+    }
+
+    /// At `i`: an operator followed by `)`.
+    fn op_ref_ahead_at(&self, i: usize) -> Option<BinOp> {
+        let op = self.op_at(i)?;
+        matches!(self.toks.get(i + 1).map(|t| &t.tok), Some(Tok::RParen)).then_some(op)
     }
 
     /// Right operand of a dyadic primitive.
@@ -1445,13 +1518,20 @@ impl Parser {
             self.next();
             if self.at(&Tok::LParen) && self.adjacent() {
                 let args = self.call_args()?;
-                if args.len() != p.arity() {
+                // (`matdiv(m)`: the inverse)
+                if args.len() != p.arity() && !(p == Prim::Solve && args.len() == 1) {
                     return Err(Diag::new(&C::ARG_COUNT, 
                         format!("`{}` takes {} argument(s), got {}", p.info().word, p.arity(), args.len()),
                         start,
                     ));
                 }
                 return Ok(prim_expr(p, args, start.to(self.prev_span())));
+            }
+            // `⌹ m`: the inverse
+            if p == Prim::Solve {
+                let operand = self.prefix()?;
+                let span = start.to(operand.span);
+                return Ok(prim_expr(p, vec![operand], span));
             }
             if p.arity() != 1 {
                 return Err(Diag::new(&C::PRIM_USAGE, 
@@ -2387,6 +2467,38 @@ mod tests {
 
     fn p(s: &str) -> String {
         sx(&parse_expr(s).unwrap_or_else(|d| panic!("{s}: {}", d.msg)))
+    }
+
+    #[test]
+    fn array_core_glyphs() {
+        assert_eq!(p("⍋ xs"), "(grade_up xs)");
+        assert_eq!(p("xs ⍒"), "(grade_down xs)");
+        assert_eq!(p("xs ⊇ ⍋ xs"), "(select_at xs (grade_up xs))");
+        assert_eq!(p("c ∊ \"aeiou\" ∧ ok"), "(And (in c \"aeiou\") ok)");
+        assert_eq!(p("xs » 1 + 2"), "(Add (shift_right xs 1) 2)");
+        assert_eq!(p("xs « (2, ¯1)"), "(shift_left xs (tuple 2 -1))");
+        assert_eq!(p("xs ∘.× ys"), "(outer_product xs (Mul) ys)");
+        assert_eq!(p("xs ∘.f ys ▷ +/"), "(sum (outer_product xs f ys))");
+        assert_eq!(p("xs ∘.((a, b) => a - b) ys"), p("outer_product(xs, (a, b) => a - b, ys)"));
+        assert_eq!(p("xs ▷ ∘.+ ys"), "(outer_product xs (Add) ys)");
+        assert_eq!(p("a +∙× b"), "(inner_product a (Add) (Mul) b)");
+        assert_eq!(p("x + a +∙× b"), "(Add x (inner_product a (Add) (Mul) b))");
+        assert_eq!(p("a ⌈∙+ b"), "(inner_product a (Max) (Add) b)");
+        assert_eq!(p("a f∙g b"), "(inner_product a f g b)");
+        assert_eq!(p("a + inner_product × b"), p("a +∙× b"));
+        assert_eq!(p("b ⌹ m"), "(matdiv b m)");
+        assert_eq!(p("⌹ m"), "(matdiv m)");
+        assert_eq!(p("m ⌹"), "(matdiv m)");
+        assert_eq!(p("matdiv(m)"), "(matdiv m)");
+        assert_eq!(p("√ x + 1"), "(Add (sqrt x) 1)");
+        assert_eq!(p("sqrt(2.0)"), "(sqrt 2)");
+        assert_eq!(p("[24 60 60] ⊤ 3661"), "(encode_base [24 60 60] 3661)");
+        assert_eq!(p("m ⍤ 1 ¨ f"), "(each (at_rank m 1) f)");
+        assert_eq!(p("\\+ xs"), p("⍋ xs"));
+        assert!(parse_expr("a ∙ b").is_err());
+        assert!(parse_expr("∘.× b").is_err());
+        let f = parse_file("module main\nfn main() {\n  for x in [1 2] { print(x) }\n  ∀ y ∊ [3] { print(y) }\n}\n");
+        assert!(f.is_ok(), "{:?}", f.err().map(|d| d.msg));
     }
 
     #[test]
