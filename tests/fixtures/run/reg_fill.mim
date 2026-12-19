@@ -1,0 +1,28 @@
+module main
+
+// concat(s.px, x ⥊ [n]) on a list a loop keeps in registers: the copies
+// written in place while there is room (counts of 0, of 1 to 64, and a
+// list growing past its room many times)
+
+type D = { i: i64, px: [i64] }
+
+fn step(s: D, runs: [i64]) -> D {
+    let n = runs[s.i]
+    if n % 5 == 0 {
+        { s with i: s.i + 1, px: push(s.px, n) }
+    } else {
+        { s with i: s.i + 1, px: concat(s.px, (s.i % 7) ⥊ [n % 65]) }
+    }
+}
+
+fn main() {
+    let small = [3 0 1 2 64 7 0 9]
+    let a = D { i: 0, px: [] } ▷ settle(s => step(s, small), s => s.i == ≢ small)
+    print(a.px)
+    let runs = ⍳ 50000 ¨ (i => i * 7919 % 131)
+    let b = D { i: 0, px: [] } ▷ settle(s => step(s, runs), s => s.i == ≢ runs)
+    print(≢ b.px)
+    print(+/ b.px)
+    print(b.px ↑ 12)
+    print(b.px ↓ (≢ b.px - 6))
+}
