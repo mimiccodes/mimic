@@ -603,6 +603,11 @@ impl<'a> Lexer<'a> {
                 }
             }
             '⋔' => Tok::Arms,
+            // `xs ∘.× ys`: the outer product, one glyph of two characters
+            '∘' if next == Some('.') => {
+                self.bump();
+                Tok::Prim(Prim::Outer)
+            }
             other => {
                 if let Some(p) = glyphs::PRIMS.iter().find(|p| p.glyph.chars().count() == 1 && p.glyph.starts_with(other)) {
                     Tok::Prim(p.prim)
@@ -863,6 +868,21 @@ mod tests {
         assert_eq!(toks("\\i 3 \\> \\o"), toks("⍳ 3 ▷ ⌽"));
         assert_eq!(toks("xs ×/"), toks("xs product"));
         assert_eq!(toks("a ⫽ b ⌈ c ⌊ d ‥ e ∣"), toks("a div b max c min d range e abs"));
+    }
+
+    #[test]
+    fn array_core_glyphs() {
+        // every primitive's glyph, word and digraph lex to the same token
+        for p in crate::glyphs::PRIMS {
+            assert_eq!(toks(p.glyph), toks(p.word), "{} and {}", p.glyph, p.word);
+            if let Some(d) = p.digraph {
+                assert_eq!(toks(d), toks(p.word), "{d} and {}", p.word);
+            }
+        }
+        assert_eq!(toks("xs ∘.× ys"), toks("xs outer_product * ys"));
+        assert_eq!(toks("a +∙× b"), toks("a + inner_product × b"));
+        assert_eq!(toks("x ∊ xs"), toks("x in xs"));
+        assert!(lex("a ∘ b").is_err());
     }
 
     #[test]

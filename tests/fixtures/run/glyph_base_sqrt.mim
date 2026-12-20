@@ -1,0 +1,22 @@
+module main
+
+// ⊤ ⊥ (encode_base, decode_base) and √ (sqrt).
+
+fn main() {
+    print([24 60 60] ⊤ 3661)
+    print([2 2 2 2] ⊤ 5)
+    print([0 60] ⊤ 7384)
+    print([10 10] ⊤ ¯1)
+    print([24 60 60] ⊤ [3661 60])
+    print(2 ⊥ [1 0 1])
+    print(10 ⊥ [4 0 9 6])
+    print([24 60 60] ⊥ [1 1 1])
+    print(decode_base(16, [15 15]))
+    print(2 ⊥ ([2 2 2 2 2 2 2 2] ⊤ 200))
+    print(√ 16)
+    print(√ 2.0)
+    print(√ [1.0 4.0 9.0])
+    print(sqrt([25 36]))
+    print(√ 9 + 1)
+    print(⍳ 1000000 ¨ (x => math::floor(√ x)) ▷ +/)
+}

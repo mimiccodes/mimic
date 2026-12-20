@@ -1810,10 +1810,10 @@ fn c_struct_pointers() {
     );
     // old code without `c::`: `mimic check --fix` adds it, functions and constants alike
     let old = dir.join("old.mim");
-    std::fs::write(&old, "module main\n\ntrusted extern \"C\" include \"math.h\"\ntrusted extern \"C\" include \"stdio.h\"\n\nfn main() {\n    print(floor(2.7) + sqrt(4.0))\n    print(SEEK_END)\n}\n").unwrap();
+    std::fs::write(&old, "module main\n\ntrusted extern \"C\" include \"math.h\"\ntrusted extern \"C\" include \"stdio.h\"\n\nfn main() {\n    print(floor(2.7) + ceil(4.0))\n    print(SEEK_END)\n}\n").unwrap();
     assert!(mimic().args(["check", "--fix"]).arg(&old).status().unwrap().success());
     let fixed = std::fs::read_to_string(&old).unwrap();
-    assert!(fixed.contains("c::floor(2.7) + c::sqrt(4.0)") && fixed.contains("print(c::SEEK_END)"), "{fixed}");
+    assert!(fixed.contains("c::floor(2.7) + c::ceil(4.0)") && fixed.contains("print(c::SEEK_END)"), "{fixed}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -28,9 +28,9 @@ fn double(r: R) -> R {
     let key = ⍳ b ¨ (i => r.rank[i] * 1048576 + r.rank[(i + r.k) % b])
     let order = sort_index(key)
     let sorted = order ¨ (j => key[j])
-    let group = (⍳ b ¨ (j => if j == 0 or sorted[j] != sorted[j - 1] { 1 } else { 0 })) ▷ trail(+)
+    let groups = (⍳ b ¨ (j => if j == 0 or sorted[j] != sorted[j - 1] { 1 } else { 0 })) ▷ trail(+)
     let inverse = sort_index(order)
-    { r with k: r.k * 2, rank: ⍳ b ¨ (i => group[inverse[i]] - 1) }
+    { r with k: r.k * 2, rank: ⍳ b ¨ (i => groups[inverse[i]] - 1) }
 }
 
 fn mtf(s: M, last: [i64]) -> M {

@@ -1,0 +1,66 @@
+module main
+
+// A bilateral filter divides by the sum of its weights: the middle weight
+// compares the middle neighbour `q[4]` with the pixel `p` itself. Range
+// analysis sees that they are the same number (`clamp` changing nothing,
+// `(i div w) × w + i % w` being `i`: the same list read at the same
+// place), so the sum holds the middle weight and is never 0, and the
+// division needs no test for it (`bilateral`; `wide`, lowered in place in
+// its caller by the IR, keeps its test there). The bytes are those of the
+// division made with its test, on an image of all 0, all 255 and a
+// pattern.
+
+fn at(img: [u8], x: i64, y: i64) -> i64 {
+    img[clamp(y, 0, 59) * 80 + clamp(x, 0, 79)]
+}
+
+fn bilateral(img: [u8]) -> [u8] {
+    let sw = [1 2 1 2 4 2 1 2 1]
+    bytes::from(⍳ 4800 ¨ (i => {
+        let (x, y) = (i % 80, i div 80)
+        let p = img[i]
+        let q = ⍳ 9 ¨ (j => at(img, x + j % 3 - 1, y + j div 3 - 1))
+        let wt = ⍳ 9 ¨ (j => sw[j] * ((32 - ∣ (q[j] - p) div 2) ⌈ 0))
+        let num = wt * q ▷ +/
+        let den = wt ▷ +/
+        (num + den div 2) div den
+    }))
+}
+
+// the same, a 5×5 window, the pixel read through `at` too, the weights
+// written out
+fn wide(img: [u8]) -> [u8] {
+    bytes::from(⍳ 4800 ¨ (i => {
+        let (x, y) = (i % 80, i div 80)
+        let p = at(img, x, y)
+        let q = ⍳ 25 ¨ (j => at(img, x + j % 5 - 2, y + j div 5 - 2))
+        let wt = ⍳ 25 ¨ (j => (16 - ∣ (q[j] - p)) ⌈ 0)
+        (wt * q ▷ +/) div (wt ▷ +/)
+    }))
+}
+
+// differences of numbers proven constant: the same expression twice, a
+// row and a column put back together, elements of a map at places known
+fn sums(n: i64) -> i64 {
+    ⍳ n ¨ (i => {
+        let (r, c) = (i div 7, i % 7)
+        let xs = ⍳ 3 ¨ (j => r * 7 + c + j)
+        (xs[2] - i) + (r * 7 + c - i) + (xs[1] - xs[0]) * 10
+    }) ▷ +/
+}
+
+fn show(name: str, out: [u8]) {
+    let check = ⍳ (≢ out) ¨ (i => out[i] * (i % 251 + 1)) ▷ +/
+    print("{name} {out ▷ +/} {check}")
+}
+
+fn main() {
+    let zero = bytes::from(⍳ 4800 ¨ (_ => 0))
+    let full = bytes::from(⍳ 4800 ¨ (_ => 255))
+    let pat = bytes::from(⍳ 4800 ¨ (i => (i * 37 + i div 80 * 11 + i * i % 13) % 256))
+    for img in [zero, full, pat] {
+        show("bilateral", bilateral(img))
+        show("wide", wide(img))
+    }
+    print(sums(1000))
+}

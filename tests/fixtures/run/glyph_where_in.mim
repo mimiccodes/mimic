@@ -1,0 +1,29 @@
+module main
+
+// ⍸ (where), ∊ (in) and ⊐ (index_of).
+
+fn vowel(c: str) -> bool { c ∊ ["a" "e" "i" "o" "u"] }
+
+fn main() {
+    let xs = [5 12 7 30 2]
+    print(⍸ (xs > 6))
+    print(where([true false true]))
+    print(⍸ [0 2 1])
+    print(⍸ (xs > 100))
+    print(7 ∊ xs)
+    print(8 ∊ xs)
+    print([2 3 30] ∊ xs)
+    print(in([1 5], xs))
+    print(chars("mimic") ¨ vowel)
+    print("ic" ∊ "mimic")
+    print(["a" "z"] ∊ "abc")
+    print(xs ⊐ [7 99 5])
+    print(xs ⊐ 30)
+    print(["x" "y" "x"] ⊐ ["x" "y" "q"])
+    print([1 2 1 2] ⊐ [2 1])
+    // on every core
+    let big = ⍳ 200000
+    print(≢ ⍸ (big % 3 == 0))
+    print(+/ (big ∊ [10 20 30]))
+    for c in ["b" "e"] { print(c ∊ ["e"]) }
+}
