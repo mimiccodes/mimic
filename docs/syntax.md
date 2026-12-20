@@ -64,7 +64,7 @@ fn isqrt(n: i64) -> i64
   * Private items are visible inside their own module and its sub-modules.
   * Items in other packages must be `pub`.
 * **Every binding is immutable.** `let mut x = …` (or `mut x ← …`) opts in to mutation. Parameters are always immutable.
-* **No shadowing.** You cannot re-declare a name in the same function. You cannot give a variable the name of a function. A nested module cannot redefine a function of an enclosing module.
+* **No shadowing.** You cannot re-declare a name in the same function. A nested module cannot redefine a function of an enclosing module. A variable (a `let`, a parameter, a lambda's or a pattern's name) may take the name of a function of its module: where the variable is in scope its name is the variable (`let steps = steps(3)` calls the function, then names the result); the function is still reached by its path (`self::steps`).
 
 ## Statements
 

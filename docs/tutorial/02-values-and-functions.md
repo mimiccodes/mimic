@@ -60,7 +60,7 @@ fn main() {
 13
 ```
 
-Mimic has no shadowing: you cannot declare the same name twice in one function. To change a value, ask for it explicitly with `let mut`.
+Mimic has no shadowing: you cannot declare the same name twice in one function. To change a value, ask for it explicitly with `let mut`. A variable may share its name with a function of the module, though: `let steps = steps(3)` calls the function `steps` and names its result `steps`, and from there on `steps` is the variable.
 
 `area += 1` is a shorter `area = area + 1`; `-=`, `×=` and `÷=` work the same way.
 
