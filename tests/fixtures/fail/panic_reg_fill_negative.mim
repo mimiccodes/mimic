@@ -1,0 +1,10 @@
+// expect-panic: ⥊ (reshape): negative dimension
+module main
+
+type D = { i: i64, px: [i64] }
+
+fn main() {
+    let ns = [2 3 ¯1 4]
+    let d = D { i: 0, px: [] } ▷ settle(s => { s with i: s.i + 1, px: concat(s.px, 7 ⥊ [ns[s.i]]) }, s => s.i == ≢ ns)
+    print(d.px)
+}
