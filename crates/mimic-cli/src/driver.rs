@@ -318,6 +318,18 @@ pub fn all(mask) { (+/ mask) == (≢ mask) }
 // How many elements `f` says yes to.
 pub fn count(xs, f) { +/ (xs ¨ f) }
 
+// `f(acc, x)` for each element in order, `acc` starting at `start`: the
+// last `acc` (`start` for an empty list). The state may be of another type
+// than the elements: `fold(words, (n, w) => n + ≢ w, 0)` counts letters.
+// (`/` folds with an operator, `gather(f)` with a function of two elements.)
+pub fn fold(xs, f, start) {
+    let mut acc = start
+    for x in xs {
+        acc = f(acc, x)
+    }
+    acc
+}
+
 // A map from each `f(x)` to the elements with that value, in order.
 pub fn group_by(xs, f) { group(xs ¨ f, xs) }
 

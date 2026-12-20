@@ -64,6 +64,7 @@ A spec that is not one is a compile error (E0213).
 | `enumerate(xs)` | `[(0, x0) (1, x1) …]` |
 | `any(mask)`, `all(mask)` | Is any (every) element of a list of bools true: `any(xs > 2)` |
 | `count(xs, f)` | How many elements `f` says yes to |
+| `fold(xs, f, start)` | `f(acc, x)` for each element in order, `acc` starting at `start`: the last `acc` (`fold(words, (n, w) => n + ≢ w, 0)`); the state may be of another type than the elements (`/` folds with an operator) |
 | `group_by(xs, f)` | A map from each `f(x)` to its elements, in order |
 | `flatten(xss)` | One list from a list of lists |
 | `min_by(xs, f)`, `max_by(xs, f)` | `Option`: the element with the smallest (largest) `f(x)` |

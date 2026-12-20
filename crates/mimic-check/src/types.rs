@@ -2004,6 +2004,21 @@ impl Walk<'_, '_> {
                         }
                     }
                 }
+                // a text times a whole number: each byte's code multiplied
+                // (`"x" * 3` is `[360]`), never the text repeated, which is
+                // what it reads as (Python's `"x" * 3`)
+                if *op == BinOp::Mul {
+                    let text = |t: Ty| matches!(t, Ty::Arr(El::Char, _));
+                    let whole = |t: Ty| matches!(t, Ty::I64 | Ty::I32);
+                    if (text(a) && whole(b)) || (whole(a) && text(b)) {
+                        self.err(
+                            Diag::new(&C::TYPE_MISMATCH, "a text multiplied by a number: this multiplies the code of each of its bytes, it does not repeat the text", e.span)
+                                .note("a text is a list of bytes: arithmetic on it works on their codes (`\"x\" * 3` is `[360]`)")
+                                .help("to repeat a text, `repeat(s, n)` (`repeat(\"x\", 3)` is `\"xxx\"`); for the codes of its bytes, `bytes::of_text(s) * n`"),
+                        );
+                        return Ty::Dyn;
+                    }
+                }
                 binary_ty(*op, a, b)
             }
             ExprKind::Tuple(xs) => {
