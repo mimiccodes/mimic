@@ -1,0 +1,27 @@
+module main
+
+// » « (shift_right, shift_left) and ⊖ (rotate).
+
+fn main() {
+    let xs = [1 2 3 4 5]
+    print(xs » 1)
+    print(xs « 2)
+    print(xs » 0)
+    print(xs » 9)
+    print(xs » ¯1)
+    print(xs » (2, 9))
+    print(xs « (1, ¯1))
+    print([1.5 2.5] » 1)
+    print([true true] « 1)
+    print(["a" "b" "c"] » 1)
+    print(xs ⊖ 1)
+    print(xs ⊖ ¯1)
+    print(xs ⊖ 7)
+    print(rotate(xs, 0))
+    print(⍬ ⊖ 3)
+    // a difference of neighbours, and a moving sum, on every core
+    let big = ⍳ 100000
+    print(+/ (big - (big » 1)))
+    print((big + (big « 1) + (big « 2)) ↑ 3)
+    print(+/ (big ⊖ 12345) == +/ big)
+}

@@ -1,0 +1,57 @@
+module main
+
+// join(⍳ n ¨ (k => f(…)), sep) with `f` a function of the program's own
+// ending in pieces of text (`w + " "`, an interpolation, an `if` of them):
+// `f`'s pieces appended to the join's text by a version of `f` that takes
+// it, no text made for each element. The separator goes before every
+// element but the first, also when an element is empty; a function that
+// leaves early (`return`), or ends in one value whole, is called as it is.
+
+fn words() -> [str] { ["the" "of" "and" "parallel" ""] }
+
+fn piece(ws: [str], i: i64) -> str {
+    let w = ws[(i * 7 + 3) % 5]
+    w + (if i % 4 == 3 { ". " } else { " " })
+}
+
+fn tag(k: i64) -> str { "<{k}:{k * k}>" }
+
+fn nested(ws: [str], k: i64) -> str {
+    let a = piece(ws, k)
+    tag(k) + a + piece(ws, k + 1) + (if k % 2 == 0 { tag(k + 100) } else { "" })
+}
+
+fn early(k: i64) -> str {
+    if k % 3 == 0 {
+        return "three"
+    }
+    "n" + "{k}"
+}
+
+fn whole(ws: [str], k: i64) -> str { ws[k % 5] }
+
+fn letters(k: i64) -> str { char_of(97 + k % 26) + char_of(65 + k % 26) }
+
+fn deep(k: i64) -> str { if k <= 0 { "." } else { "(" + deep(k - 1) + ")" } }
+
+fn empty(k: i64) -> str { if k % 2 == 0 { "" } else { "" + "x" } }
+
+pub fn main() {
+    let ws = words()
+    print(join(⍳ 12 ¨ (i => piece(ws, i)), ""))
+    print(join(⍳ 12 ¨ (i => piece(ws, i)), "|"))
+    print(join(⍳ 5 ¨ (k => tag(k)), ", "))
+    print(join(⍳ 4 ¨ (k => nested(ws, k)), "/"))
+    print(join(⍳ 7 ¨ (k => early(k)), "-"))
+    print(join(⍳ 7 ¨ (k => whole(ws, k)), "+"))
+    print(join(⍳ 30 ¨ (k => letters(k)), ""))
+    print(join(⍳ 5 ¨ (k => deep(k)), " "))
+    print(join(⍳ 6 ¨ (k => empty(k)), ","))
+    print(join(⍳ 0 ¨ (k => tag(k)), ","))
+    print(join(⍳ 6 ¨ (k => tag(k) + "!" + piece(ws, k)), ";"))
+    let big = join(⍳ 50000 ¨ (i => piece(ws, i)), "")
+    print(≢ big)
+    print(slice(big, 0, 40))
+    // the words still whole and shared after
+    print(join(ws, ","))
+}

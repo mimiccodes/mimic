@@ -56,6 +56,7 @@ mod stack;
 mod chars;
 mod borrow;
 mod into;
+mod same;
 mod regs;
 mod hoist;
 mod guard;
@@ -462,6 +463,13 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         into_buf: None,
         into_fns: HashMap::new(),
         into_queue: Vec::new(),
+        let_exprs: HashMap::new(),
+        index_ranges: HashMap::new(),
+        join_fns: HashMap::new(),
+        join_queue: Vec::new(),
+        join_mode: None,
+        join_site: None,
+        join_done: false,
         ret_blocks: HashMap::new(),
         regs_param: None,
         regs_vals: std::collections::HashSet::new(),
@@ -477,6 +485,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         take_var: None,
         take_fields: Vec::new(),
         no_iota_join: false,
+        reduce_outlined: false,
         took_var: false,
         map_cells: Vec::new(),
         move_at: Default::default(),
@@ -1159,6 +1168,26 @@ struct Cg<'ctx, 'p> {
     into_buf: Option<PointerValue<'ctx>>,
     into_fns: HashMap<Key, FunctionValue<'ctx>>,
     into_queue: Vec<Key>,
+    /// What variables (not `mut`) of numbers and lists of the blocks being
+    /// compiled were bound to (the program's own expressions, so their
+    /// types are known), and the variables each read then (same.rs);
+    /// forgotten when their block ends
+    #[allow(clippy::type_complexity)]
+    let_exprs: HashMap<PointerValue<'ctx>, (*const Expr, Vec<(String, Option<PointerValue<'ctx>>)>)>,
+    /// The ranges of the indices of maps' functions (their variables'
+    /// slots), where known when compiling (same.rs)
+    index_ranges: HashMap<PointerValue<'ctx>, (i64, i64)>,
+    /// `.join` versions of functions giving a text (join_fn_ok): the text
+    /// appended to a join's text as it is made, no text of its own
+    join_fns: HashMap<Key, FunctionValue<'ctx>>,
+    join_queue: Vec<Key>,
+    /// In a `.join` version: the text appended to, the separator, and
+    /// whether the separator is left out (its last three parameters)
+    join_mode: Option<(PointerValue<'ctx>, PointerValue<'ctx>, IntValue<'ctx>)>,
+    /// The call (by site) to compile as its `.join` version, appending to
+    /// this text; `join_done` says it was
+    join_site: Option<(usize, PointerValue<'ctx>, PointerValue<'ctx>, IntValue<'ctx>)>,
+    join_done: bool,
     /// The callers' block a specialisation's result may be made in.
     ret_blocks: HashMap<Key, Option<u64>>,
     /// the IR function being compiled keeps this parameter's list in
@@ -1175,6 +1204,10 @@ struct Cg<'ctx, 'p> {
     ir_dual: HashSet<u32>,
     parts_mode: bool,
     tail_ctx: bool,
+    /// The function being compiled made a reduction's parallel way a
+    /// function of its own (fuse.rs): its length was not known when
+    /// compiling
+    reduce_outlined: bool,
     want_parts_site: Option<usize>,
     parts_result: Option<inkwell::values::StructValue<'ctx>>,
     /// The loops (`while`, `for`) being compiled, innermost last: where
@@ -1931,10 +1964,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 let mut at = bb.get_first_instruction();
                 while let Some(i) = at {
                     at = i.get_next_instruction();
+                    // (not one kept apart on purpose, `noinline`: a
+                    // reduction's parallel way, fuse.rs, which stays a call
+                    // known to change nothing the loop reads)
                     if i.get_opcode() == InstructionOpcode::Call
                         && let Ok(c) = inkwell::values::CallSiteValue::try_from(i)
                         && let Some(g) = c.get_called_fn_value()
                         && g.count_basic_blocks() > 0
+                        && g.get_enum_attribute(inkwell::attributes::AttributeLoc::Function, inkwell::attributes::Attribute::get_named_enum_kind_id("noinline")).is_none()
                     {
                         out.push((c, g));
                     }
@@ -3698,6 +3735,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.regs_in = None;
                 self.tail_ctx = false;
                 r?;
+            } else if let Some(k) = self.join_queue.pop() {
+                let fv = self.join_fns[&k];
+                let n = fv.count_params();
+                let p = |i: u32| fv.get_nth_param(i).unwrap();
+                self.join_mode = Some((p(n - 3).into_pointer_value(), p(n - 2).into_pointer_value(), p(n - 1).into_int_value()));
+                let r = self.define_with(fv, &k, Kind::Plain);
+                self.join_mode = None;
+                self.tail_ctx = false;
+                r?;
             } else if let Some(k) = self.into_queue.pop() {
                 let fv = self.into_fns[&k];
                 self.into_buf = fv.get_last_param().map(|p| p.into_pointer_value());
@@ -3991,6 +4037,8 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(entry);
         self.dbg_enter(fv, &path, Some(self.cur_mod), decl.span.line, false);
         self.scopes = vec![Vec::new()];
+        self.reduce_outlined = false;
+        self.let_exprs.clear();
         self.dual = None;
         self.dual_lets = if matches!(kind, Kind::Plain | Kind::Seq) && self.chars_mode.is_none() && self.regs_mode.is_none() && !self.parts_mode { self.dual_lets(k) } else { HashSet::new() };
         self.fj_begin(fv, kind, decl)?;
@@ -4169,7 +4217,7 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         // through the Mimic IR, when it covers the function (MIMIC_IR, ir.rs)
         let (use_ir, print_ir) = ir::wanted();
-        let use_ir = use_ir && cache_slot.is_none() && self.chars_mode.is_none();
+        let use_ir = use_ir && cache_slot.is_none() && self.chars_mode.is_none() && self.join_mode.is_none();
         // (MIMIC_IR_ONLY=text: only functions whose path holds it, to find
         // which function an IR difference comes from)
         let only = std::env::var("MIMIC_IR_ONLY").ok();
@@ -4203,7 +4251,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 if let (Some(n), Some((len, _))) = (self.regs_mode, self.regs_in.take()) {
                     self.reg_sync(fv.get_nth_param(n as u32).unwrap().into_pointer_value(), len)?;
                 }
-                self.tail_ctx = self.parts_mode;
+                self.tail_ctx = self.parts_mode || self.join_mode.is_some();
                 self.block(&decl.body)?
             }
         };
@@ -4217,6 +4265,22 @@ impl<'ctx> Cg<'ctx, '_> {
         self.body_exit = None;
         if !self.terminated() {
             self.ret(v)?;
+        }
+        // a function that is one reduction over a map of a length known only
+        // when running, `⍳ ≢ xs ¨ (i => …) ▷ gather(|)` (an automaton's
+        // step): its body put where it is called, so a loop calling it reads
+        // the lists it is lent once, not at every call; its parallel way
+        // stays a call of its own (fuse.rs). (A length known when compiling
+        // makes one loop LLVM writes out, no parallel way: not forced, as
+        // a loop of a known count around it could be written out whole.)
+        if kind == Kind::Plain
+            && std::mem::take(&mut self.reduce_outlined)
+            && !self.plan.entered.contains(&k.0)
+            && decl.body.stmts.is_empty()
+            && let Some(ExprKind::Prim { prim: Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum | Prim::Gather, args }) = decl.body.tail.as_deref().map(|t| &t.kind)
+            && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Prim { prim: Prim::Each, .. }))
+        {
+            fv.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0));
         }
         // (after the return: its releases check for null too)
         self.tail_calls.clear();
@@ -4978,6 +5042,10 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.ret_tail(e)?;
                 self.null()
             }
+            Some(e) if tail_here && !self.terminated() && let Some((acc, sep, first)) = self.join_mode => {
+                self.cover(e.span)?;
+                self.join_tail(e, acc, sep, first)?
+            }
             Some(e) => {
                 if !self.terminated() {
                     self.cover(e.span)?;
@@ -4993,6 +5061,9 @@ impl<'ctx> Cg<'ctx, '_> {
         self.futures.pop();
         let v = self.own(v)?;
         let scope = self.scopes.pop().unwrap();
+        for l in &scope {
+            self.let_exprs.remove(&l.slot);
+        }
         self.lazies.truncate(lazy_mark);
         self.sunk.truncate(sunk_mark);
         if !self.terminated() && !at_exit {
@@ -5094,6 +5165,9 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.b.build_store(slot, self.basic(v)).s()?;
                 self.dbg_var(name, slot, t, span.line, None);
                 let range = if !*mutable && t == Ty::I64 { self.range_of(value) } else { None };
+                if !*mutable && matches!(t, Ty::I64 | Ty::Arr(El::I64 | El::U8, _)) {
+                    self.keep_let_expr(slot, value);
+                }
                 if !*mutable && t == Ty::I64 && range.is_none() {
                     self.defs.insert(slot, value.clone());
                 }
@@ -5599,6 +5673,17 @@ impl<'ctx> Cg<'ctx, '_> {
         cap_consts.extend(caps.iter().map(|(n, _)| self.lookup(n).and_then(|l| self.const_slots.get(&l.slot).cloned())));
         let below_of = self.pending_below.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64)).and_then(|(l, kinded)| caps.iter().position(|(n, _)| *n == l).map(|k| (params.len() + k, kinded)));
         let iota = self.pending_iota.take().filter(|_| params.len() == 1 && pts.first() == Some(&Ty::I64));
+        // (the index of a map over `⍳ n` or `lo ‥ hi`: its range where n's
+        // (lo's, hi's) is known, for same.rs; the checks keep using
+        // `iota_param`, computed when running)
+        let index_range = iota.as_ref().and_then(|(lo, n)| {
+            let a = match lo {
+                None => 0,
+                Some(l) => self.range_of(l)?.0,
+            };
+            let hi = self.range_of(n)?.1.checked_sub(1)?;
+            (hi >= a).then_some((a, hi))
+        });
         let rt_skip = std::mem::take(&mut self.rt_skip);
         let facts = (std::mem::take(&mut self.below), std::mem::take(&mut self.ge), std::mem::take(&mut self.kinded));
         let rt_facts = (self.iota_param.take(), std::mem::take(&mut self.rt_caps), std::mem::take(&mut self.hdr_pre));
@@ -5667,6 +5752,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     cg.hdr_pre.insert(locals[i].slot, (kind.into_int_value(), len.into_int_value()));
                 }
             }
+            if let Some(r) = index_range {
+                cg.index_ranges.insert(locals[0].slot, r);
+            }
             if !own_first && !rt_skip {
                 cg.rt_caps = locals[params.len()..].iter().map(|l| l.slot).collect();
                 cg.iota_param = iota.map(|(a, n)| (locals[0].slot, a, n));
@@ -5676,6 +5764,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let (si, sj) = (f.get_nth_param(n).unwrap().into_int_value(), f.get_nth_param(n + 1).unwrap().into_int_value());
                 cg.split = Some((locals[0].slot, locals[params.len() + k].slot, si, sj));
             }
+            let index_slot = locals.first().map(|l| l.slot);
             cg.scopes = vec![locals];
             if let Some(cap) = stack_cap {
                 let buf = f.get_nth_param(sig.len() as u32 - 1).unwrap().into_pointer_value();
@@ -5683,6 +5772,9 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             let v = cg.expr(body);
             cg.stack_out = None;
+            if let Some(sl) = index_slot {
+                cg.index_ranges.remove(&sl);
+            }
             let v = v?;
             if !cg.terminated() {
                 cg.ret(v)?;
@@ -7757,12 +7849,21 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             _ => return Ok(false),
         };
-        for ((n, t), v) in names.iter().zip(&tys).zip(vals) {
+        let whole = match &value.kind {
+            ExprKind::Tuple(xs) => Some(xs),
+            _ => None,
+        };
+        for (i, ((n, t), v)) in names.iter().zip(&tys).zip(vals).enumerate() {
             if n == "_" {
                 continue;
             }
             let slot = self.entry_alloca(*t, n)?;
             self.b.build_store(slot, v).s()?;
+            if let Some(xs) = whole
+                && *t == Ty::I64
+            {
+                self.keep_let_expr(slot, &xs[i]);
+            }
             self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: *t, owned: false, mutable: false, moves: false, range: None });
         }
         Ok(true)
@@ -7859,6 +7960,10 @@ impl<'ctx> Cg<'ctx, '_> {
         let chars_alt = self.chars_alt.take();
         let regs_alt = self.regs_alt.take();
         let into_alt = self.into_alt.take();
+        let join_alt = self.join_site.filter(|j| j.0 == site);
+        if join_alt.is_some() {
+            self.join_site = None;
+        }
         let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&site).cloned()) else {
             // the call's argument types never became known (it cannot be reached)
             let m = self.cstring("internal error: unreachable call")?;
@@ -8056,6 +8161,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 let mut av = argv.clone();
                 av.push(len.into());
                 av.push(room.into());
+                self.b.build_call(fv, &av, "").s()?.try_as_basic_value().basic().unwrap()
+            }
+            // (the text it gives appended to a join's text: its `.join`
+            // version, which gives that text back)
+            None if let Some((_, acc, sep, first)) = join_alt.filter(|_| kind == Kind::Plain && fork_depth.is_none() && !parts && into_alt.is_none() && self.join_fn_ok(&k)) => {
+                let fv = self.request_join(&k)?;
+                let mut av = argv.clone();
+                av.extend::<[BasicMetadataValueEnum; 3]>([acc.into(), sep.into(), first.into()]);
+                self.join_done = true;
                 self.b.build_call(fv, &av, "").s()?.try_as_basic_value().basic().unwrap()
             }
             // (the list it gives made in a block of the caller's: into.rs)
@@ -12182,6 +12296,23 @@ impl<'ctx> Cg<'ctx, '_> {
                 LetterBody::Lit(t) => {
                     let p = self.lit_text(t);
                     call(self, add, p.into())?
+                }
+                // a call of a function giving a text: its `.join` version
+                // where it has one, appending its pieces itself
+                LetterBody::Text(t) if matches!(t.kind, ExprKind::Call { .. }) => {
+                    self.join_site = Some((id(*t), acc, self.basic(s).into_pointer_value(), fst));
+                    self.join_done = false;
+                    let v = self.expr(t);
+                    self.join_site = None;
+                    let v = v?;
+                    if std::mem::take(&mut self.join_done) {
+                        self.basic(v).into_pointer_value()
+                    } else {
+                        let v = self.boxed(v)?;
+                        let r = call(self, add, self.basic(v).into())?;
+                        self.drop_tmp(v)?;
+                        r
+                    }
                 }
                 LetterBody::Text(t) => {
                     let v = self.expr(t)?;

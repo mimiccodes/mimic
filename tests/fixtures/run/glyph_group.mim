@@ -1,0 +1,16 @@
+module main
+
+// ⌸ (group): keys ⌸ values, a map from each key to its values, keys in
+// order of first appearance; the word is the standard library's `group`.
+
+fn main() {
+    let words = ["apple" "bob" "avocado" "cat" "beet"]
+    let firsts = words ¨ (w => slice(w, 0, 1))
+    let g = firsts ⌸ words
+    print(keys(g))
+    print(g["a"])
+    print(g["c"])
+    let h = group([1 2 1], [10 20 30])
+    print(h[1])
+    print(group_by([1 2 3 4], x => x % 2)[0])
+}
