@@ -215,12 +215,12 @@ Arithmetic and comparison broadcast a scalar against a vector, and work elementw
 | `⊥` | `decode_base` | `\b` | 2 | `base ⊥ digits`: the number (`2 ⊥ [1 0 1]` is 5, `[24 60 60] ⊥ [1 1 1]` is 3661) |
 | `√` | `sqrt` | `\q` | 1 | the square root, an `f64`; elementwise on a list |
 | `⍷` | `occurs` | `\h` | 2 | `pat ⍷ xs`: a mask of where `pat` starts as a run in `xs`. *Coming in 0.4.5.* |
-| `⍤` | `at_rank` | `\J` | 2 | `m ⍤ k`: the cells of rank `k` (`m ⍤ 1 ¨ f`: `f` of each row). *Coming in 0.4.5.* |
-| `∘.` | `outer_product` | `\*` | 3 | `xs ∘.f ys`: `f` of every pair, a matrix (`∘.×`, the multiplication table). *Coming in 0.4.5.* |
-| `∙` | `inner_product` | `\N` | 4 | `a f∙g b`: the inner product (`a +∙× b`, the sum of products). *Coming in 0.4.5.* |
+| `⍤` | `at_rank` | `\J` | 2 | `m ⍤ k`: the cells of rank `k`, a list (`m ⍤ 1 ¨ f`: `f` of each row; `m ⍤ 0`: the numbers; a negative `k` counts down from `m`'s rank) |
+| `∘.` | `outer_product` | `\*` | 3 | `xs ∘.f ys`: `f` of every pair, a list of rows, one for each of `xs` (`∘.×`, the multiplication table) |
+| `∙` | `inner_product` | `\N` | 4 | `a f∙g b`: `f` folding `g` of pairs: `+∙×` is the dot product of two vectors, the matrix product of two matrices (lists of rows, or made by `⥊`), and a matrix times a vector |
 | `↕` | `sliding` | `\8` | 2 | `xs ↕ n`: every run of `n` neighbours. *Coming in 0.4.5.* |
 | `⌺` | `stencil` | `\Z` | 2 | `img ⌺ (3, f)`: `f` of each neighbourhood, edges clamped. *Coming in 0.4.5.* |
-| `⌹` | `matdiv` | `\4` | 1, 2 | `b ⌹ m`: `x` where `m ⊠ x` is `b`; `⌹ m`: the inverse. *Coming in 0.4.5.* |
+| `⌹` | `matdiv` | `\4` | 1, 2 | `b ⌹ m`: `x` where `m ⊠ x` is `b` (`b` a vector, or a matrix of right-hand sides); `⌹ m`: the inverse. In `f64`, by elimination with partial pivoting; a singular matrix stops the program |
 
 ```mimic
 let xs = [30 10 20]
@@ -235,6 +235,13 @@ xs ⊖ 1                     // [10 20 30]
 [24 60 60] ⊤ 3661          // [1 1 1]
 2 ⊥ [1 1 0]                // 6
 √ [4.0 9.0]                // [2.0 3.0]
+[1 2] ∘.× [3 4]            // [[3 4] [6 8]]
+[1 2 3] +∙× [4 5 6]        // 32
+m +∙× n                    // matrix product (lists of rows, or ⥊ matrices)
+dist ⌊∙+ dist              // shortest paths through one more stop
+m ⍤ 1 ¨ (row => +/ row)    // each row's sum, m made by ⥊ too
+[4.0 8.0] ⌹ m              // x where m +∙× x is [4.0 8.0]
+⌹ m                        // the inverse
 ```
 
 How they read:
@@ -243,7 +250,8 @@ How they read:
 * **`⌹` both ways.** With an argument on its left it solves; alone (`⌹ m`, `m ⌹`), it inverts.
 * **`in` is also the word of `for`**: `for x in xs` and `∀ x ∊ xs` are the same loop.
 * **Indexing with a list.** `xs[is]` is `xs ⊇ is`, and `xs[a ‥ b]` the elements from `a` up to `b` (a copy for now; a view, read without one, is planned). `xs[is] = vs` writes `vs` at the indices `is` of a `let mut` list (a scatter, beside `⊇`'s gather), and `xs[is] = v` writes `v` at all of them.
-* **Not yet.** `⍷ ⍤ ∘. ∙ ↕ ⌺ ⌹` parse, format and have manual pages; `mimic check` refuses them with E0203 until their meaning arrives, later in 0.4.5.
+* **Matrices as lists of rows.** `∘.` makes a list of rows (`[[i64]]`), and `∙`, `⍤` and `⌹` take one, typed, or a matrix made by `⥊` (given back as one). `m ⍤ 1 ¨ f` visits a matrix's rows where `m ¨ f` visits its numbers. `a +∙× b` of matrices is `⊠`'s product (the platform's BLAS for floats); other functions fold left to right, rows on all cores. Shapes that do not fit are an error when checking where the types know the lengths, else when running.
+* **Not yet.** `⍷ ↕ ⌺` parse, format and have manual pages; `mimic check` refuses them with E0203 until their meaning arrives, later in 0.4.5.
 
 ### Arrays of rank 2 and more
 

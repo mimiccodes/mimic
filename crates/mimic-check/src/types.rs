@@ -2260,8 +2260,18 @@ impl Walk<'_, '_> {
                     return if r == Ty::Never { Ty::Never } else { st };
                 }
                 let b = if args.len() > 1 { self.expr(&args[1]) } else { Ty::Unit };
-                for extra in args.iter().skip(2) {
-                    self.expr(extra);
+                let extra: Vec<Ty> = args.iter().skip(2).map(|x| self.expr(x)).collect();
+                // ∘. ∙ ⍤ ⌹: their checks and results (crate::products)
+                if matches!(prim, Prim::Outer | Prim::Inner | Prim::Rank | Prim::Solve) {
+                    let tys: Vec<Ty> = [a, b].into_iter().take(args.len()).chain(extra).collect();
+                    if tys.contains(&Ty::Never) {
+                        return Ty::Never;
+                    }
+                    if let Some((i, msg)) = crate::products::arg_error(self.inf.p, *prim, args, &tys) {
+                        self.err(Diag::new(&C::TYPE_MISMATCH, msg, args[i].span));
+                        return Ty::Dyn;
+                    }
+                    return crate::products::result_ty(*prim, args, &tys);
                 }
                 if a == Ty::Never || b == Ty::Never {
                     return Ty::Never;
@@ -2788,6 +2798,7 @@ pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
         // ⌸ is the standard library's `group`: a map
         Prim::Group => Ty::Dyn,
         // not yet implemented (E0203 before types are inferred)
+        // (∘. ∙ ⍤ ⌹: crate::products, from all their arguments)
         Prim::Find | Prim::Rank | Prim::Outer | Prim::Inner | Prim::Windows | Prim::Stencil | Prim::Solve => Ty::Dyn,
     }
 }
