@@ -250,7 +250,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     }
     // (a loop gathering its state with an associative operator: the IR
     // runs it over the cores, assoc.rs, which the old path does not)
-    if !crate::worth(&f) && crate::assoc::loops(&f, &mut |g| l.hints.pure_fn(g), true).is_empty() {
+    if !crate::worth(&f) && !crate::assoc::worth(&f, &mut |g| l.hints.pure_fn(g)) {
         return Ok(miss("it only leaves expressions to the old path, which compiles them as well on its own"));
     }
     if crate::copies::on() {

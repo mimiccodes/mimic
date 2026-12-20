@@ -134,6 +134,17 @@ pub fn loops(f: &Function, pure: &mut dyn FnMut(mimic_check::FnId) -> bool, floa
     out
 }
 
+/// Whether `f` is worth compiling through the IR for its loops that are
+/// reductions alone (the old path would compile the rest as well): it has
+/// one, and changes no map in place, which the old path does in fewer
+/// instructions today (`mapcount`'s count per key: 5% more in the IR).
+pub fn worth(f: &Function, pure: &mut dyn FnMut(mimic_check::FnId) -> bool) -> bool {
+    fn maps(r: &Region) -> bool {
+        r.insts.iter().any(|i| matches!(i.op, Op::MapCell { .. }) || i.op.regions().into_iter().any(maps))
+    }
+    !maps(&f.body) && !loops(f, pure, true).is_empty()
+}
+
 fn collect_defs<'a>(r: &'a Region, out: &mut HashMap<Val, &'a Inst>) {
     for i in &r.insts {
         out.insert(i.dst, i);
