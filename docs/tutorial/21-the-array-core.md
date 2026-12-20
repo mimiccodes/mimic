@@ -1,6 +1,6 @@
 ---
 title: The array core
-description: Sorting by grades, finding with where, in and index_of, gathering and scattering, shifting and rotating, number bases and square roots.
+description: Sorting by grades, finding with where, in and index_of, gathering and scattering, shifting and rotating, number bases and square roots, rows, products and solving.
 order: 21
 ---
 
@@ -192,6 +192,119 @@ fn main() {
 ["apple" "avocado"]
 ```
 
+## Rows: rank
+
+A list of lists is a matrix of rows: `¨` over it visits each row. A matrix made by `⥊` is different: `¨` over it visits its numbers and keeps its shape. `⍤` (`at_rank`) gives a matrix's *cells* of a rank, as a list: `m ⍤ 1` its rows, `m ⍤ 0` its numbers. So `m ⍤ 1 ¨ f` is `f` of each row:
+
+```mimic run
+module main
+
+fn main() {
+    let m = ⍳ 6 ⥊ [2 3]
+    print(m ⍤ 1 ¨ (row => +/ row))     // each row's sum
+    print(m ⍤ 1 ¨ (px => px[0]))       // each row's first number
+    let rows = [[1 2] [3 4] [5 6]]
+    print(rows ⍤ 0)                    // the numbers of a list of lists
+}
+```
+
+```output
+[3 12]
+[0 3]
+[1 2 3 4 5 6]
+```
+
+A negative rank counts down from the matrix's: `m ⍤ ¯1` is its rows whatever its rank.
+
+With `⍉`, cells interleave: an image's three planes, one list each, stacked as a 3-row matrix and turned round, are its pixels, as rows or as one list of numbers:
+
+```mimic run
+module main
+
+fn main() {
+    let r = [1 2 3]
+    let g = [10 20 30]
+    let b = [100 200 300]
+    let planes = flatten([r g b]) ⥊ [3 (≢ r)]
+    print(⍉ planes ⍤ 1 ¨ (px => px[1]))  // each pixel's green
+    print(⍉ planes ⍤ 0)                  // r g b r g b …
+}
+```
+
+```output
+[10 20 30]
+[1 10 100 2 20 200 3 30 300]
+```
+
+## Products: outer and inner
+
+`∘.` (`outer_product`) applies a function to every pair of two lists: `xs ∘.f ys` is a list of rows, one for each of `xs`. The function is an operator, a name or a lambda in parentheses:
+
+```mimic run
+module main
+
+fn main() {
+    print(⍳ 4 ∘.× ⍳ 4)                         // a multiplication table
+    print([1 2 3] ∘.== [3 2 1])                // where they are equal
+    print(["a" "b"] ∘.((s, n) => "{s}{n}") [1 2])
+}
+```
+
+```output
+[[0 0 0 0] [0 1 2 3] [0 2 4 6] [0 3 6 9]]
+[[false false true] [false true false] [true false false]]
+[["a1" "a2"] ["b1" "b2"]]
+```
+
+`∙` (`inner_product`) goes between two functions: `a f∙g b` applies `g` to pairs and folds the results with `f`. `+∙×` is the sum of products: the dot product of two vectors, the matrix product of two matrices (lists of rows, or matrices made by `⥊`), and a matrix times a vector. Other functions make other products: `⌊∙+` is a step of shortest paths, the cheapest way through one middle point.
+
+```mimic run
+module main
+
+fn main() {
+    print([1.0 2.0 3.0] +∙× [4.0 5.0 6.0])     // 4 + 10 + 18
+    let a = [[1.0 2.0] [3.0 4.0]]
+    let b = [[5.0 6.0] [7.0 8.0]]
+    print(a +∙× b)
+    print(a +∙× [1.0 1.0])
+    let dist = [[0 4 1] [4 0 2] [1 2 0]]
+    print(dist ⌊∙+ dist)                       // through one more stop
+}
+```
+
+```output
+32.0
+[[19.0 22.0] [43.0 50.0]]
+[3.0 7.0]
+[[0 3 1] [3 0 2] [1 2 0]]
+```
+
+The matrix product of floats goes to the same code as `⊠`: the platform's BLAS where there is one, else Mimic's own kernel on all cores. Shapes that do not fit stop the program, or are an error when checking where the types know the lengths (`[1 2 3] +∙× [4 5]`).
+
+## Solving: matdiv
+
+`⌹` (`matdiv`) solves a system of linear equations: `b ⌹ a` is the `x` for which `a +∙× x` is `b`. Alone, `⌹ a` is the inverse. It works in `f64`, by elimination with partial pivoting, and a singular matrix (no single solution) stops the program with an error:
+
+```mimic run
+module main
+
+fn main() {
+    // 2x + y = 4, 4y = 8
+    let a = [[2.0 1.0] [0.0 4.0]]
+    print([4.0 8.0] ⌹ a)
+    print(⌹ a)
+    print(a +∙× (⌹ a))
+}
+```
+
+```output
+[1.0 2.0]
+[[0.5 -0.125] [0.0 0.25]]
+[[1.0 0.0] [0.0 1.0]]
+```
+
+With a matrix on the left, `b ⌹ a` solves for each of `b`'s columns at once.
+
 ## Still to come
 
-These parse, format and have manual pages, but `mimic check` refuses them (error E0203) until they arrive later in 0.4.5: `⍷` (`occurs`, where a run occurs), `⍤` (`at_rank`, a matrix's rows for `¨`), `∘.` (`outer_product`: `xs ∘.× ys`), `∙` (`inner_product`: `a +∙× b`), `↕` (`sliding`, windows), `⌺` (`stencil`) and `⌹` (`matdiv`, solving and inverting).
+These parse, format and have manual pages, but `mimic check` refuses them (error E0203) until they arrive later in 0.4.5: `⍷` (`occurs`, where a run occurs), `↕` (`sliding`, windows) and `⌺` (`stencil`).

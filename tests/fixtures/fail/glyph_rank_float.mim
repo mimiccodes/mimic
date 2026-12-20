@@ -1,0 +1,6 @@
+// expect-error: E0401 `⍤` (at_rank) takes a whole number on its right
+module main
+fn main() {
+    let m = [[1 2] [3 4]]
+    print(m ⍤ 1.5 ¨ (row => +/ row))
+}

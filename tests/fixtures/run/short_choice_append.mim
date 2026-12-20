@@ -17,7 +17,7 @@ fn step(s: St, xs: [i64]) -> St {
         let more = if x > 50 { [x, x + 1, x + 2] } else if x > 20 { [x, x] } else { [] }
         { s with i: s.i + 1, run: s.run + 1, out: concat(s.out, concat(flush, more)) }
     } else {
-        { s with i: s.i + 1, run: s.run + 1, out: concat(s.out, if x > 40 { [x] } else { [] }) }
+        { s with i: s.i + 1, run: s.run + 1, out: concat(s.out, concat(if x > 40 { [x] } else { [] }, [x * 2, x * 3, x * 4])) }
     }
 }
 
