@@ -1,0 +1,31 @@
+module main
+
+// xs ⌿ counts: each element written counts[i] times straight into the
+// result (no list of the values or the counts made when a side is fused)
+fn main() {
+    let xs = [5 3 9 3 7]
+    // counts of 0, plain lists both sides
+    print(xs ⌿ [2 0 1 0 3])
+    // a fused side each
+    print((xs * 10) ⌿ [1 2 0 0 1])
+    print(xs ⌿ (xs ¨ (x => x % 3)))
+    // f64 values
+    print((xs * 0.5) ⌿ (xs ¨ (x => x - 2 ⌊ 2)))
+    // every count 0, and empty lists
+    print(xs ⌿ (xs * 0))
+    let none = ⍳ 0
+    print(none ⌿ (none + 1))
+    print(≢ ((none * 2) ⌿ none))
+    // a long run, then runs of one
+    let n = 1000
+    let runs = ⍳ n ¨ (i => if i == 0 { 100000 } else { 1 })
+    let out = (⍳ n * 2) ⌿ runs
+    print(≢ out)
+    print(+/ out)
+    print(out[99999])
+    print(out[100000])
+    // run-length decoding of (length, value) pairs
+    let enc = [3 7 1 8 0 9 4 2]
+    let half = ⍳ (≢ enc div 2)
+    print((half ¨ (j => enc[2 * j + 1])) ⌿ (half ¨ (j => enc[2 * j])))
+}
