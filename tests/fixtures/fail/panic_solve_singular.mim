@@ -1,0 +1,7 @@
+// expect-panic: ⌹ (matdiv): the matrix is singular
+module main
+fn main() {
+    let n = 3
+    let m = ⍳ n ¨ (i => ⍳ n ¨ (j => 1.0 * (i * n + j)))
+    print(⌹ m)
+}

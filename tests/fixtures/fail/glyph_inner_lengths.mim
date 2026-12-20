@@ -1,0 +1,3 @@
+// expect-error: E0401 `∙` (inner_product): the vectors' lengths differ (3 and 2)
+module main
+fn main() { print([1 2 3] +∙× [4 5]) }
