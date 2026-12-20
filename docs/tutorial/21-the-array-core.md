@@ -192,6 +192,33 @@ fn main() {
 ["apple" "avocado"]
 ```
 
+## Joining along an axis
+
+`concat` joins two lists. Given two matrices, it puts the second's rows under the first's, and with `axis: 1` it puts them side by side; the other axis must agree. A list of one rank less counts as one row (or, with `axis: 1`, one column). Lists of rows join the same way, row by row:
+
+```mimic run
+module main
+
+fn main() {
+    let m = ⍳ 4 ⥊ [2 2]
+    print(concat(m, [7 8]))          // one more row
+    print(concat(m, m, axis: 1))     // side by side
+    let a = [[1 2] [3 4]]
+    print(concat(a, [[5] [6]], axis: 1))
+}
+```
+
+```output
+[[0 1]
+ [2 3]
+ [7 8]]
+[[0 1 0 1]
+ [2 3 2 3]]
+[[1 2 5] [3 4 6]]
+```
+
+An image kept as one list per colour joins back into pixels the same way: its planes stacked as rows, then turned round with `⍉`, give one row per pixel.
+
 ## Still to come
 
 These parse, format and have manual pages, but `mimic check` refuses them (error E0203) until they arrive later in 0.4.5: `⍷` (`occurs`, where a run occurs), `⍤` (`at_rank`, a matrix's rows for `¨`), `∘.` (`outer_product`: `xs ∘.× ys`), `∙` (`inner_product`: `a +∙× b`), `↕` (`sliding`, windows), `⌺` (`stencil`) and `⌹` (`matdiv`, solving and inverting).

@@ -1311,6 +1311,8 @@ mim_val *mim_join_i64_into(const mim_piece *ps, int64_t np, void *buf, int64_t c
     return r;
 }
 
+static mim_val *concat_shaped(mim_val *xs, mim_val *ys, int64_t axis);
+
 mim_val *mim_std_concat(mim_val *xs, mim_val *ys) {
     need(xs, "concat");
     need(ys, "concat");
@@ -1321,7 +1323,8 @@ mim_val *mim_std_concat(mim_val *xs, mim_val *ys) {
         ((char *)r->data)[xs->len + ys->len] = 0;
         return r;
     }
-    if (xs->rank >= 2 || ys->rank >= 2) mim_panic("concat: expected lists, found a matrix (reshape it with ⥊ first)");
+    /* matrices made by `⥊`: joined by rows (axis 0) */
+    if (xs->rank >= 2 || ys->rank >= 2) return concat_shaped(xs, ys, 0);
     /* two arrays of the same plain element type (bytes, numbers): one copy */
     if (xs->rank == 1 && ys->rank == 1 && xs->dtype == ys->dtype && !IS_HANDLES(xs)) {
         size_t es = elsize(xs->dtype);
@@ -1337,6 +1340,106 @@ mim_val *mim_std_concat(mim_val *xs, mim_val *ys) {
     mim_val *r = n + m == 0 ? alloc(MIM_I64, 1, 0) : list_take(n + m, tmp);
     free(tmp);
     return r;
+}
+
+/* concat along an axis of arrays the runtime knows the shape of (made by
+ * `⥊`): their shapes agree on every other axis, and one of a rank less is
+ * one cell along it (a row added to a matrix, `concat(m, row)`) */
+static mim_val *concat_shaped(mim_val *xs, mim_val *ys, int64_t axis) {
+    char buf[240], sa[80], sb[80];
+    int r = xs->rank > ys->rank ? xs->rank : ys->rank;
+    if (r < 1) r = 1;
+    if (axis < 0 || axis >= r) {
+        snprintf(buf, sizeof buf, "concat: axis %lld, but the arrays have %d axes (0 to %d)", (long long)axis, r, r - 1);
+        mim_panic(buf);
+    }
+    if (IS_HANDLES(xs) || IS_HANDLES(ys) || xs->dtype == MIM_CHAR || ys->dtype == MIM_CHAR) mim_panic("concat: joining along an axis takes arrays of numbers");
+    if (r > 16) mim_panic("concat: more than 16 axes");
+    int64_t da[16], db[16];
+    const mim_val *vs[2] = {xs, ys};
+    int64_t *ds[2] = {da, db};
+    for (int s = 0; s < 2; s++) {
+        const mim_val *v = vs[s];
+        if (v->rank == r) {
+            for (int k = 0; k < r; k++) ds[s][k] = dim_of(v, k);
+        } else if (v->rank == r - 1) {
+            /* one cell along the axis */
+            for (int k = 0, j = 0; k < r; k++) ds[s][k] = k == axis ? 1 : dim_of(v, j++);
+        } else {
+            fmt_shape(sa, sizeof sa, xs);
+            fmt_shape(sb, sizeof sb, ys);
+            snprintf(buf, sizeof buf, "concat: shapes %s and %s cannot be joined (their ranks differ by more than one)", sa, sb);
+            mim_panic(buf);
+        }
+    }
+    for (int k = 0; k < r; k++)
+        if (k != axis && da[k] != db[k]) {
+            fmt_shape(sa, sizeof sa, xs);
+            fmt_shape(sb, sizeof sb, ys);
+            snprintf(buf, sizeof buf, "concat: along axis %lld, shapes %s and %s must agree on every other axis (axis %d: %lld and %lld)", (long long)axis, sa, sb, k, (long long)da[k], (long long)db[k]);
+            mim_panic(buf);
+        }
+    int dt = xs->dtype == ys->dtype ? xs->dtype : join_dtype(xs->dtype, ys->dtype);
+    int64_t dims[16];
+    for (int k = 0; k < r; k++) dims[k] = k == axis ? da[k] + db[k] : da[k];
+    mim_val *out = alloc_shaped(dt, r, dims);
+    int64_t outer = 1, ia = 1, ib = 1;
+    for (int k = 0; k < axis; k++) outer *= dims[k];
+    for (int k = (int)axis; k < r; k++) {
+        ia *= da[k];
+        ib *= db[k];
+    }
+    size_t es = elsize(dt);
+    int64_t o = 0;
+    for (int64_t q = 0; q < outer; q++) {
+        const mim_val *srcs[2] = {xs, ys};
+        int64_t ns[2] = {ia, ib};
+        for (int s = 0; s < 2; s++) {
+            const mim_val *v = srcs[s];
+            int64_t n = ns[s], from = q * n;
+            if (v->dtype == dt) {
+                memcpy((char *)out->data + (size_t)o * es, (const char *)v->data + (size_t)from * es, (size_t)n * es);
+            } else if (IS_FLOAT(dt)) {
+                for (int64_t i = 0; i < n; i++) setf(out, o + i, getf(v, from + i));
+            } else {
+                for (int64_t i = 0; i < n; i++) seti(out, o + i, geti(v, from + i));
+            }
+            o += n;
+        }
+    }
+    return out;
+}
+
+/* concat(xs, ys, axis: k): along axis 0 as concat does; along another of
+ * matrices made by `⥊`, or of lists of rows (each pair of rows joined) */
+mim_val *mim_std___concat_axis(mim_val *xs, mim_val *ys, mim_val *axisv) {
+    need(xs, "concat");
+    need(ys, "concat");
+    int64_t axis = int_arg(axisv, "concat");
+    if (xs->rank >= 2 || ys->rank >= 2) return concat_shaped(xs, ys, axis);
+    if (axis == 0) return mim_std_concat(xs, ys);
+    char buf[200];
+    if (axis > 0 && xs->rank == 1 && ys->rank == 1 && IS_HANDLES(xs) && IS_HANDLES(ys)) {
+        if (xs->len != ys->len) {
+            snprintf(buf, sizeof buf, "concat: along axis %lld both sides need as many rows (%lld and %lld)", (long long)axis, (long long)xs->len, (long long)ys->len);
+            mim_panic(buf);
+        }
+        mim_val *sub = mim_int(axis - 1);
+        mim_val **tmp = (mim_val **)malloc(sizeof(mim_val *) * (size_t)(xs->len + 1));
+        for (int64_t i = 0; i < xs->len; i++) {
+            mim_val *a = scalar_at(xs, i), *b = scalar_at(ys, i);
+            tmp[i] = mim_std___concat_axis(a, b, sub);
+            mim_release(a);
+            mim_release(b);
+        }
+        mim_release(sub);
+        mim_val *r = xs->len == 0 ? alloc(MIM_I64, 1, 0) : list_take(xs->len, tmp);
+        free(tmp);
+        return r;
+    }
+    snprintf(buf, sizeof buf, "concat: a list has one axis, 0; axis %lld needs a matrix (made by ⥊, or a list of rows)", (long long)axis);
+    mim_panic(buf);
+    return NULL;
 }
 
 static int cmp_vals(const mim_val *a, const mim_val *b) {

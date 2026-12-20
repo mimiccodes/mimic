@@ -54,6 +54,8 @@ fn wanted(p: &Program) -> HashSet<usize> {
                 want.insert(id(&**base));
                 want.insert(id(&**index));
             }
+            // concat(a, b, axis: k)
+            ExprKind::Call { callee, args } if is_concat_axis(callee) => want.extend(args.iter().map(id)),
             ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Arms { body: b, .. } => assigns(b, &mut want),
             ExprKind::If { then, .. } => assigns(then, &mut want),
             _ => {}
@@ -165,6 +167,9 @@ fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) {
         }
         return;
     }
+    if concat_columns(e, ty) {
+        return;
+    }
     let ExprKind::Prim { prim, args } = &e.kind else { return };
     let prim = *prim;
     if !core(prim) || not_yet(prim) {
@@ -223,4 +228,25 @@ fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) {
         _ => unreachable!("{prim:?} is lowered"),
     };
     e.kind = call(name, args, span);
+}
+
+fn is_concat_axis(callee: &Expr) -> bool {
+    matches!(&callee.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == "__concat_axis")
+}
+
+/// `concat(a, b, axis: 1)` of two lists of the same kind of rows: each pair
+/// of rows joined, typed (`__concat_columns`), not through the runtime's
+/// general `__concat_axis`. Whether it rewrote `e`.
+fn concat_columns(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) -> bool {
+    let ExprKind::Call { callee, args } = &mut e.kind else { return false };
+    if !is_concat_axis(callee) || args.len() != 3 || !matches!(args[2].kind, ExprKind::Int(1)) {
+        return false;
+    }
+    let (a, b) = (ty(&args[0]), ty(&args[1]));
+    if !matches!(a, Ty::Arr(El::Rows(_), _)) || a != b {
+        return false;
+    }
+    args.pop();
+    callee.kind = ExprKind::Path(vec!["__concat_columns".into()]);
+    true
 }

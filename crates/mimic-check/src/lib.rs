@@ -2135,6 +2135,34 @@ impl Norm<'_> {
         let ExprKind::Call { callee, args } = &mut e.kind else { return };
         let ExprKind::Path(path) = &callee.kind else { return };
         let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return };
+        // `concat(xs, ys, axis: k)`: along an axis (the runtime's
+        // `__concat_axis`; along axis 0, written as 0, plain `concat`)
+        let std_concat = self.p.fns[f].name == "concat" && self.p.mods[self.p.fns[f].module].name == "prelude" && self.p.mods[self.p.fns[f].module].package == "std";
+        if std_concat {
+            for a in args.iter() {
+                if let ExprKind::Named { name, .. } = &a.kind
+                    && name != "axis"
+                {
+                    let at = Span { end: a.span.start + name.len(), ..a.span };
+                    let d = Diag::new(&C::UNKNOWN_PARAM, format!("`concat` has no parameter `{name}`"), a.span).did_you_mean(name, at, ["axis"]);
+                    self.err(d);
+                    return;
+                }
+            }
+        }
+        if std_concat
+            && args.len() == 3
+            && let Some(k) = args.iter().position(|a| matches!(&a.kind, ExprKind::Named { name, .. } if name == "axis"))
+            && args.iter().enumerate().all(|(i, a)| i == k || !matches!(a.kind, ExprKind::Named { .. }))
+        {
+            let ExprKind::Named { value, .. } = args.remove(k).kind else { unreachable!() };
+            if matches!(value.kind, ExprKind::Int(0)) {
+                return;
+            }
+            args.push(*value);
+            callee.kind = ExprKind::Path(vec!["__concat_axis".into()]);
+            return;
+        }
         let Some(params) = &self.info[f] else { return };
         let named = args.iter().any(|a| matches!(a.kind, ExprKind::Named { .. }));
         if !named && args.len() >= params.len() {
