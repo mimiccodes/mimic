@@ -6201,6 +6201,8 @@ impl<'ctx> Cg<'ctx, '_> {
         );
         let caps2 = caps.clone();
         let params2 = params.clone();
+        // (a captured list of numbers written in the program stays known)
+        let consts: Vec<Option<std::rc::Rc<[i64]>>> = caps.iter().map(|(n, _)| self.lookup(n).filter(|l| !l.mutable).and_then(|l| self.const_slots.get(&l.slot).cloned())).collect();
         self.in_new_fn(code, |cg| {
             cg.cur_ret = Ty::Dyn;
             cg.ret_what = "lambda result".into();
@@ -6223,6 +6225,11 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             for (j, (name, t)) in caps2.iter().enumerate() {
                 bind(cg, env, j, name, *t)?;
+            }
+            for (l, xs) in locals[params2.len()..].iter().zip(&consts) {
+                if let Some(xs) = xs {
+                    cg.const_slots.insert(l.slot, xs.clone());
+                }
             }
             cg.scopes = vec![locals];
             let v = cg.expr(body)?;
@@ -9577,6 +9584,19 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 let l = self.lookup(&path[0]).ok_or_else(|| format!("unknown variable `{}`", path.join("::")))?;
                 let (slot, lt, mutable, moves) = (l.slot, l.ty, l.mutable, l.owned && l.moves && self.move_at.contains(&id(e)));
+                // a list kept in registers whose numbers are written in the
+                // program (`let sx = [¯1 0 1 …]`, captured by a map's
+                // function too): those numbers, not a load, so a product
+                // with them folds (a weight of 0 or 1 costs nothing, as with
+                // C's `static const`)
+                if !mutable
+                    && let Some(xs) = self.const_slots.get(&slot)
+                    && fixed(lt) == Some((El::I64, xs.len() as u32))
+                {
+                    let i64t = self.ctx.i64_type();
+                    let vals: Vec<_> = xs.iter().map(|&x| i64t.const_int(x as u64, true)).collect();
+                    return Ok(self.val_of(i64t.const_array(&vals).into(), lt, false));
+                }
                 let bv = self.b.build_load(self.repr(lt), slot, &path[0]).s()?;
                 let v = self.val_of(bv, lt, false);
                 // its one use: the value moves out (the slot keeps a null)
