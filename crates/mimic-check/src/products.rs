@@ -9,7 +9,7 @@
 //! knows the shape of (`⥊`, `⍉`, `⊠`: a dynamic type here, its rank
 //! checked when the program runs).
 
-use crate::types::{El, Ty, rows_id, rows_of, show};
+use crate::types::{El, Ty, no_lens, rows_id, rows_of, show};
 use crate::Program;
 use mimic_syntax::ast::*;
 use mimic_syntax::glyphs::Prim;
@@ -193,7 +193,7 @@ pub fn result_ty(prim: Prim, args: &[Expr], tys: &[Ty]) -> Ty {
         Prim::Rank => match (list_rank(t(0)), args.get(1).and_then(literal)) {
             (Some(r), Some(k)) => match cell_rank(r, k) {
                 // one cell, the whole list
-                c if c == r => Ty::Arr(El::Rows(rows_id(t(0))), 1),
+                c if c == r => Ty::Arr(El::Rows(rows_id(no_lens(t(0)))), 0),
                 // (each flatten takes one level of lists away)
                 c => (c..r - 1).fold(t(0), |t, _| match t {
                     Ty::Arr(El::Rows(x), _) => match rows_of(x) {
