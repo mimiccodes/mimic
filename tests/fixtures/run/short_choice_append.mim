@@ -1,0 +1,48 @@
+module main
+
+// A short list whose length is known only when running (`if c { [a] }
+// else { [] }`, as qoi's `flush`), appended from registers: no list made
+// for it. Read elsewhere, it is made a list of its own.
+
+type St = { i: i64, run: i64, out: [i64] }
+
+fn tag(n: i64) -> [i64] { [200 + n] }
+
+fn step(s: St, xs: [i64]) -> St {
+    let x = xs[s.i]
+    let flush = if s.run > 2 { tag(s.run) } else { [] }
+    if x % 3 == 0 {
+        { s with i: s.i + 1, run: 0, out: concat(s.out, push(flush, x)) }
+    } else if x % 3 == 1 {
+        let more = if x > 50 { [x, x + 1, x + 2] } else if x > 20 { [x, x] } else { [] }
+        { s with i: s.i + 1, run: s.run + 1, out: concat(s.out, concat(flush, more)) }
+    } else {
+        { s with i: s.i + 1, run: s.run + 1, out: concat(s.out, if x > 40 { [x] } else { [] }) }
+    }
+}
+
+// read other than appended: made a list
+fn plain(k: i64) -> [i64] {
+    let f = if k > 0 { [k, k * 2] } else { [] }
+    let ys = concat([1 2], f)
+    push(ys, ≢ ys)
+}
+
+fn main() {
+    let xs = ⍳ 100 ¨ (i => i * 7 % 97)
+    let end = St { i: 0, run: 0, out: [] } ▷ settle(s => step(s, xs), s => s.i == ≢ xs)
+    print(≢ end.out)
+    print(+/ end.out)
+    print(end.out ↑ 20)
+    // long enough to grow the list many times
+    let big = ⍳ 100000 ¨ (i => i * 7919 % 100003)
+    let e2 = St { i: 0, run: 0, out: [] } ▷ settle(s => step(s, big), s => s.i == ≢ big)
+    print(≢ e2.out)
+    print(+/ e2.out)
+    // nothing ever appended by the choice
+    let zs = ⍳ 10 ¨ (i => 3 * i)
+    let e3 = St { i: 0, run: 0, out: [] } ▷ settle(s => step(s, zs), s => s.i == ≢ zs)
+    print(e3.out)
+    print(plain(3))
+    print(plain(0))
+}

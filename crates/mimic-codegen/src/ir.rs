@@ -274,6 +274,9 @@ enum Ch<'ctx> {
     Append(Vec<IntValue<'ctx>>),
     /// appends `n` copies of a number
     Fill(IntValue<'ctx>, IntValue<'ctx>),
+    /// appends the first `n` of these numbers (a short list kept in
+    /// registers whose length is known only when running)
+    Short(Vec<IntValue<'ctx>>, IntValue<'ctx>),
 }
 
 impl<'ctx> Cg<'ctx, '_> {
@@ -1200,6 +1203,10 @@ impl<'ctx> Cg<'ctx, '_> {
                                 mimic_ir::Change::Put(i, x) => Ch::Put(self.to_i64(get(vals, *i)?)?, self.to_i64(get(vals, *x)?)?),
                                 mimic_ir::Change::Push(x) => Ch::Push(self.to_i64(get(vals, *x)?)?),
                                 mimic_ir::Change::Fill(x, n) => Ch::Fill(self.to_i64(get(vals, *x)?)?, self.to_i64(get(vals, *n)?)?),
+                                mimic_ir::Change::Short(x) => {
+                                    let (xs, n) = self.short_parts(get(vals, *x)?)?;
+                                    Ch::Short(xs, n)
+                                }
                                 mimic_ir::Change::Concat(x) => {
                                     let v = get(vals, *x)?;
                                     if let V::A(a, El::I64) = v {
@@ -2093,6 +2100,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 Ok(l)
             }),
+            Ch::Short(xs, n) => {
+                let xs: Vec<BasicValueEnum<'ctx>> = xs.iter().map(|x| (*x).into()).collect();
+                let tmp = self.short_tmp(&xs)?;
+                self.append_num_inline_n(list, &xs, Some(n), El::I64, &mut |cg| cg.concat_i64_own(list, tmp, n))
+            }
             Ch::Fill(x, n) => {
                 let f = self.module.get_function("mim_fill_i64_own").unwrap_or_else(|| self.module.add_function("mim_fill_i64_own", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
                 Ok(self.b.build_call(f, &[list.into(), x.into(), n.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value())
@@ -2317,6 +2329,144 @@ impl<'ctx> Cg<'ctx, '_> {
     /// [`Self::append_i64_inline`] onto a list of `el` (i64 or f64), the
     /// numbers of its kind.
     fn append_num_inline(&mut self, list: PointerValue<'ctx>, xs: &[BasicValueEnum<'ctx>], el: El, slow: &mut dyn FnMut(&mut Self) -> R<PointerValue<'ctx>>) -> R<PointerValue<'ctx>> {
+        self.append_num_inline_n(list, xs, None, el, slow)
+    }
+
+    /// The numbers of a short list kept in registers whose length is known
+    /// only when running (mimic_ir::Change::Short): its length, then its
+    /// numbers.
+    fn short_parts(&mut self, v: V<'ctx>) -> R<(Vec<IntValue<'ctx>>, IntValue<'ctx>)> {
+        let V::A(a, El::I64) = v else { return Err("internal compiler error: a short append of a value not in registers".into()) };
+        let n = self.to_i64(self.elem_at(a, El::I64, 0)?)?;
+        let mut xs = Vec::new();
+        for k in 1..a.get_type().len() {
+            xs.push(self.to_i64(self.elem_at(a, El::I64, k)?)?);
+        }
+        Ok((xs, n))
+    }
+
+    /// The numbers stored in a block of the function's frame (for a call
+    /// of the runtime that reads them through a pointer).
+    fn short_tmp(&mut self, xs: &[BasicValueEnum<'ctx>]) -> R<PointerValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let tmp = self.entry_alloca_ty(i64t.array_type(xs.len() as u32).into(), "short")?;
+        for (k, x) in xs.iter().enumerate() {
+            let at = unsafe { self.b.build_in_bounds_gep(i64t, tmp, &[i64t.const_int(k as u64, false)], "").s()? };
+            self.b.build_store(at, *x).s()?;
+        }
+        Ok(tmp)
+    }
+
+    /// mim_concat_i64_own(list, ys, n): the runtime's append of `n`
+    /// numbers read from memory.
+    fn concat_i64_own(&mut self, list: PointerValue<'ctx>, ys: PointerValue<'ctx>, n: IntValue<'ctx>) -> R<PointerValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let f = self.module.get_function("mim_concat_i64_own").unwrap_or_else(|| self.module.add_function("mim_concat_i64_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+        Ok(self.b.build_call(f, &[list.into(), ys.into(), n.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value())
+    }
+
+    /// `concat(xs, ys)` on a list kept in registers, `ys` a short list kept
+    /// in registers whose length `cnt` is known only when running: while
+    /// there is room for all its numbers, all are stored (those past `cnt`
+    /// lie past the new length, where the next append writes) and the
+    /// length raised by `cnt`; else the runtime's, from memory.
+    fn reg_short(&mut self, (p, n, room): (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>), xs: &[IntValue<'ctx>], cnt: IntValue<'ctx>) -> R<(PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)> {
+        let i64t = self.ctx.i64_type();
+        let i32t = self.ctx.i32_type();
+        let end = self.b.build_int_add(n, i64t.const_int(xs.len() as u64, false), "").s()?;
+        let need = self.b.build_int_mul(end, i64t.const_int(8, false), "").s()?;
+        let fits = self.b.build_int_compare(inkwell::IntPredicate::ULE, need, room, "").s()?;
+        let f = self.cur_fn.ok_or("internal compiler error: concat outside a function")?;
+        let here = self.ctx.append_basic_block(f, "short_here");
+        let slow = self.ctx.append_basic_block(f, "short_grow");
+        let done = self.ctx.append_basic_block(f, "short_done");
+        self.b.build_conditional_branch(fits, here, slow).s()?;
+        self.b.position_at_end(here);
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+        for (k, x) in xs.iter().enumerate() {
+            let at = self.b.build_int_add(n, i64t.const_int(k as u64, false), "").s()?;
+            let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[at], "").s()? };
+            let st = self.b.build_store(at, *x).s()?;
+            self.tbaa(st, "elem")?;
+        }
+        let n2 = self.b.build_int_add(n, cnt, "").s()?;
+        let here_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(slow);
+        self.reg_sync(p, n)?;
+        let xs_b: Vec<BasicValueEnum<'ctx>> = xs.iter().map(|x| (*x).into()).collect();
+        let tmp = self.short_tmp(&xs_b)?;
+        let r = self.concat_i64_own(p, tmp, cnt)?;
+        let (rn, rroom) = self.reg_header(r)?;
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let pp = self.b.build_phi(self.ptr, "list").s()?;
+        pp.add_incoming(&[(&p, here_end), (&r, slow_end)]);
+        let np = self.b.build_phi(i64t, "len").s()?;
+        np.add_incoming(&[(&n2, here_end), (&rn, slow_end)]);
+        let rp = self.b.build_phi(i64t, "room").s()?;
+        rp.add_incoming(&[(&room, here_end), (&rroom, slow_end)]);
+        Ok((pp.as_basic_value().into_pointer_value(), np.as_basic_value().into_int_value(), rp.as_basic_value().into_int_value()))
+    }
+
+    /// `concat(xs, x ⥊ [cnt])` on a list kept in registers: while there is
+    /// room for the copies and three more, written here four at a time
+    /// (the last four may pass the new length, into the room); else (or a
+    /// negative count, which stops the program there) the runtime's.
+    fn reg_fill(&mut self, (p, n, room): (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>), x: IntValue<'ctx>, cnt: IntValue<'ctx>) -> R<(PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)> {
+        let i64t = self.ctx.i64_type();
+        let i32t = self.ctx.i32_type();
+        let end = self.b.build_int_add(n, cnt, "").s()?;
+        let need = self.b.build_int_mul(self.b.build_int_add(end, i64t.const_int(3, false), "").s()?, i64t.const_int(8, false), "").s()?;
+        let fits = self.b.build_int_compare(inkwell::IntPredicate::ULE, need, room, "").s()?;
+        let sane = self.b.build_int_compare(inkwell::IntPredicate::SGE, cnt, i64t.const_zero(), "").s()?;
+        let ok = self.b.build_and(fits, sane, "").s()?;
+        let f = self.cur_fn.ok_or("internal compiler error: concat outside a function")?;
+        let pre = self.b.get_insert_block().unwrap();
+        let here = self.ctx.append_basic_block(f, "fill_here");
+        let body = self.ctx.append_basic_block(f, "fill_body");
+        let slow = self.ctx.append_basic_block(f, "fill_grow");
+        let done = self.ctx.append_basic_block(f, "fill_done");
+        self.b.build_conditional_branch(ok, here, slow).s()?;
+        self.b.position_at_end(here);
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+        let any = self.b.build_int_compare(inkwell::IntPredicate::SGT, cnt, i64t.const_zero(), "").s()?;
+        self.b.build_conditional_branch(any, body, done).s()?;
+        self.b.position_at_end(body);
+        let j = self.b.build_phi(i64t, "fj").s()?;
+        let jv = j.as_basic_value().into_int_value();
+        for k in 0..4u64 {
+            let at = self.b.build_int_add(jv, i64t.const_int(k, false), "").s()?;
+            let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[at], "").s()? };
+            let st = self.b.build_store(at, x).s()?;
+            self.tbaa(st, "elem")?;
+        }
+        let j4 = self.b.build_int_add(jv, i64t.const_int(4, false), "").s()?;
+        let more = self.b.build_int_compare(inkwell::IntPredicate::SLT, j4, end, "").s()?;
+        self.b.build_conditional_branch(more, body, done).s()?;
+        j.add_incoming(&[(&n, here), (&j4, body)]);
+        let _ = pre;
+        self.b.position_at_end(slow);
+        self.reg_sync(p, n)?;
+        let ff = self.module.get_function("mim_fill_i64_own").unwrap_or_else(|| self.module.add_function("mim_fill_i64_own", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+        let l = self.b.build_call(ff, &[p.into(), x.into(), cnt.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        let (n2, r2) = self.reg_header(l)?;
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let pp = self.b.build_phi(self.ptr, "list").s()?;
+        pp.add_incoming(&[(&p, here), (&p, body), (&l, slow_end)]);
+        let np = self.b.build_phi(i64t, "len").s()?;
+        np.add_incoming(&[(&end, here), (&end, body), (&n2, slow_end)]);
+        let rp = self.b.build_phi(i64t, "room").s()?;
+        rp.add_incoming(&[(&room, here), (&room, body), (&r2, slow_end)]);
+        Ok((pp.as_basic_value().into_pointer_value(), np.as_basic_value().into_int_value(), rp.as_basic_value().into_int_value()))
+    }
+
+    /// [`Self::append_num_inline`], of which only the first `count` are
+    /// appended when it is given (all are stored: room for them all).
+    fn append_num_inline_n(&mut self, list: PointerValue<'ctx>, xs: &[BasicValueEnum<'ctx>], count: Option<IntValue<'ctx>>, el: El, slow: &mut dyn FnMut(&mut Self) -> R<PointerValue<'ctx>>) -> R<PointerValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
         let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
@@ -2355,6 +2505,10 @@ impl<'ctx> Cg<'ctx, '_> {
             let st = self.b.build_store(at, *x).s()?;
             self.tbaa(st, "elem")?;
         }
+        let n = match count {
+            Some(c) => self.b.build_int_add(len, c, "").s()?,
+            None => n,
+        };
         let st = self.b.build_store(lenp, n).s()?;
         self.tbaa(st, "header")?;
         let here_end = self.b.get_insert_block().unwrap();
@@ -3317,7 +3471,6 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
             };
         }
-        let i64t = self.ctx.i64_type();
         for (k, cs) in changes {
             let k = *k as usize;
             let RegField::List(mut p, mut n, mut room) = r.fields[k] else { return Err("internal compiler error: a change of a field not a list".into()) };
@@ -3349,13 +3502,13 @@ impl<'ctx> Cg<'ctx, '_> {
                             t
                         }
                     },
+                    mimic_ir::Change::Short(x) => {
+                        let (xs, cnt) = self.short_parts(get(*x)?)?;
+                        self.reg_short((p, n, room), &xs, cnt)?
+                    }
                     mimic_ir::Change::Fill(x, cnt) => {
                         let (x, cnt) = (self.to_i64(get(*x)?)?, self.to_i64(get(*cnt)?)?);
-                        self.reg_sync(p, n)?;
-                        let f = self.module.get_function("mim_fill_i64_own").unwrap_or_else(|| self.module.add_function("mim_fill_i64_own", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
-                        let l = self.b.build_call(f, &[p.into(), x.into(), cnt.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
-                        let (n2, r2) = self.reg_header(l)?;
-                        (l, n2, r2)
+                        self.reg_fill((p, n, room), x, cnt)?
                     }
                 };
             }
