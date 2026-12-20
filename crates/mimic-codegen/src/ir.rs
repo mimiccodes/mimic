@@ -486,7 +486,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.ir_region(f, &f.body, &mut vals)
     }
 
-    fn ir_region(&mut self, f: &Function, r: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+    pub(crate) fn ir_region(&mut self, f: &Function, r: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
         let rows = if self.in_place_ok() { mimic_ir::row_changes(r) } else { Vec::new() };
         for &(b, d) in &rows {
             if let Some(Op::Put { list, index, .. }) = r.insts.iter().find(|i| i.dst == d).map(|i| &i.op) {
@@ -871,50 +871,10 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.loop_close();
                     v
                 }
-                Op::Loop { init, var, count, index, done, step, moved, extra } => {
-                    self.loop_open(*var, *index, *count, done.as_ref(), step)?;
-                    self.ir_index = *index;
-                    self.loop_ranges(i.ty, *init, *var, *count, *index, done.as_ref(), step);
-                    let ex = extra.iter().map(|x| get(vals, *x)).collect::<R<Vec<_>>>()?;
-                    let init_v = *init;
-                    let (init, count) = (get(vals, *init)?, count.map(|c| get(vals, c)).transpose()?);
-                    // a state on the heap: the loop holds a reference of its
-                    // own (the first state handed over, or retained)
-                    let init = match init {
-                        V::P(p, true) if !moved => self.own(V::P(p, false))?,
-                        V::P(p, false) => self.own(V::P(p, false))?,
-                        x => x,
-                    };
-                    let rec = match i.ty {
-                        mimic_ir::Ty::Rec(Ty::Obj(t)) if self.in_place_ok() && mimic_ir::reg_loops().1 && mimic_ir::record_in_registers(*var, i.ty, done.as_ref(), step) => self.reg_fields(t as usize),
-                        _ => None,
-                    };
-                    let v = if let Some(kinds) = rec {
-                        let mimic_ir::Ty::Rec(Ty::Obj(t)) = i.ty else { unreachable!() };
-                        self.ir_loop_rec(f, t as usize, kinds, init, None, &ex, *var, count, done.as_ref(), step, vals)?.0
-                    } else if !extra.is_empty() {
-                        return Err("internal compiler error: a loop carrying numbers not kept in registers".into());
-                    } else if self.in_place_ok() && mimic_ir::reg_loops().0 && mimic_ir::list_in_registers(*var, i.ty, done.as_ref(), step) {
-                        // (inside a loop keeping the list in registers
-                        // itself: handed those, giving them back)
-                        let from = self.reg_lists.get(&init_v.0).copied().filter(|_| *moved);
-                        // (grown from a list made here, staying in the function:
-                        // in a stack block of its own when it fits, escape.rs)
-                        let stack = match self.stack_of(f, i.dst) {
-                            Some(cap) => Some((self.block_of(f, i.dst, cap)?, cap)),
-                            None => None,
-                        };
-                        let (v, regs) = self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals, from, stack)?;
-                        if from.is_some() {
-                            self.reg_lists.insert(i.dst.0, regs);
-                        }
-                        v
-                    } else {
-                        self.ir_loop(f, ty, matches!(i.ty, mimic_ir::Ty::Parts(_)), init, *var, count, done.as_ref(), step, vals)?
-                    };
-                    self.loop_close();
-                    v
-                }
+                // a loop gathering its state with an associative operator:
+                // over the cores when long (assoc.rs)
+                Op::Loop { .. } if let Some(a) = self.assoc_here(f, i, vals) => self.ir_assoc(f, i, a, vals)?,
+                Op::Loop { .. } => self.ir_loop_inst(f, i, ty, vals)?,
                 // parts made one value (a loop's state): each value on the
                 // heap owned by it, handed over or with a reference of its own
                 Op::Pack { parts, moves } => {
@@ -2851,6 +2811,55 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok((p, len, room))
     }
 
+    /// An IR loop instruction (not one keeping a record's fields in
+    /// registers with `extra` numbers): its last state.
+    pub(crate) fn ir_loop_inst(&mut self, f: &Function, i: &mimic_ir::Inst, ty: Ty, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+        let get = |vals: &Vec<Option<V<'ctx>>>, v: mimic_ir::Val| vals[v.0 as usize].ok_or_else(|| format!("internal compiler error: IR value {v} has no LLVM value"));
+        let Op::Loop { init, var, count, index, done, step, moved, extra } = &i.op else { return Err("internal compiler error: not a loop".into()) };
+        self.loop_open(*var, *index, *count, done.as_ref(), step)?;
+        self.ir_index = *index;
+        self.loop_ranges(i.ty, *init, *var, *count, *index, done.as_ref(), step);
+        let ex = extra.iter().map(|x| get(vals, *x)).collect::<R<Vec<_>>>()?;
+        let init_v = *init;
+        let (init, count) = (get(vals, *init)?, count.map(|c| get(vals, c)).transpose()?);
+        // a state on the heap: the loop holds a reference of its
+        // own (the first state handed over, or retained)
+        let init = match init {
+            V::P(p, true) if !moved => self.own(V::P(p, false))?,
+            V::P(p, false) => self.own(V::P(p, false))?,
+            x => x,
+        };
+        let rec = match i.ty {
+            mimic_ir::Ty::Rec(Ty::Obj(t)) if self.in_place_ok() && mimic_ir::reg_loops().1 && mimic_ir::record_in_registers(*var, i.ty, done.as_ref(), step) => self.reg_fields(t as usize),
+            _ => None,
+        };
+        let v = if let Some(kinds) = rec {
+            let mimic_ir::Ty::Rec(Ty::Obj(t)) = i.ty else { unreachable!() };
+            self.ir_loop_rec(f, t as usize, kinds, init, None, &ex, *var, count, done.as_ref(), step, vals)?.0
+        } else if !extra.is_empty() {
+            return Err("internal compiler error: a loop carrying numbers not kept in registers".into());
+        } else if self.in_place_ok() && mimic_ir::reg_loops().0 && mimic_ir::list_in_registers(*var, i.ty, done.as_ref(), step) {
+            // (inside a loop keeping the list in registers
+            // itself: handed those, giving them back)
+            let from = self.reg_lists.get(&init_v.0).copied().filter(|_| *moved);
+            // (grown from a list made here, staying in the function:
+            // in a stack block of its own when it fits, escape.rs)
+            let stack = match self.stack_of(f, i.dst) {
+                Some(cap) => Some((self.block_of(f, i.dst, cap)?, cap)),
+                None => None,
+            };
+            let (v, regs) = self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals, from, stack)?;
+            if from.is_some() {
+                self.reg_lists.insert(i.dst.0, regs);
+            }
+            v
+        } else {
+            self.ir_loop(f, ty, matches!(i.ty, mimic_ir::Ty::Parts(_)), init, *var, count, done.as_ref(), step, vals)?
+        };
+        self.loop_close();
+        Ok(v)
+    }
+
     /// A loop over a state (evolve, settle): the state a phi of its type;
     /// `done`, when there is one, asked before each step, as the runtime
     /// asks it; a count below zero stops the program, as evolve does.
@@ -4002,7 +4011,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// A loop over `done` and `step` starts here: an index of a list made
     /// before it, whose range is known, is checked in the block before it
     /// (loop_check).
-    fn loop_open(&mut self, var: mimic_ir::Val, index: Option<mimic_ir::Val>, count: Option<mimic_ir::Val>, done: Option<&Region>, step: &Region) -> R<()> {
+    pub(crate) fn loop_open(&mut self, var: mimic_ir::Val, index: Option<mimic_ir::Val>, count: Option<mimic_ir::Val>, done: Option<&Region>, step: &Region) -> R<()> {
         // (every value made inside, the states and indices of loops inside
         // it among them)
         fn defs(r: &Region, out: &mut std::collections::HashSet<u32>) {
@@ -4049,7 +4058,7 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(())
     }
 
-    fn loop_close(&mut self) {
+    pub(crate) fn loop_close(&mut self) {
         // (the lists only this loop held: forgotten with it, as IR values
         // are numbered afresh in each function)
         if let Some(l) = self.ir_loops.open.pop() {

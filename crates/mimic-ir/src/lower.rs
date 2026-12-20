@@ -248,7 +248,9 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     if tail_loops && !crate::tail_loops_ok(&f, &mut |tid| l.hints.reg_record(tid)) {
         return Err(());
     }
-    if !crate::worth(&f) {
+    // (a loop gathering its state with an associative operator: the IR
+    // runs it over the cores, assoc.rs, which the old path does not)
+    if !crate::worth(&f) && crate::assoc::loops(&f, &mut |g| l.hints.pure_fn(g), true).is_empty() {
         return Ok(miss("it only leaves expressions to the old path, which compiles them as well on its own"));
     }
     if crate::copies::on() {
