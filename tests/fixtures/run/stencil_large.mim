@@ -4,7 +4,8 @@ module main
 // +/` is summed as it is read (never made per element), the same numbers
 // as the reads written with indices; a map bound by `let` and read once is
 // read where it is used. Weights written in the program and captured by
-// the function are its numbers (folded), a `mut` list's are read.
+// the function are its numbers (folded), a `mut` list's are read. A
+// function of each row after `⌺` is applied as each row is made.
 
 fn at(img: [[i64]], y: i64, x: i64) -> i64 {
     let r = img[(0 ⌈ y) ⌊ ((≢ img) - 1)]
@@ -41,4 +42,8 @@ fn main() {
         let wk = [7 7 7]
         [1 2 3 4] ⌺ (3, nb => +/ (wk × nb)) ▷ +/
     }))
+    // (a function of each row after: applied as each row is made)
+    let px = ⍳ 4 ¨ (y => bytes::from(⍳ 5 ¨ (x => (x * 50 + y * 20) % 256)))
+    print(px ⌺ (3, nb => (+/ nb) div 9) ¨ (r => bytes::from(r)))
+    print(px ⌺ (3, nb => ⌈/ nb) ¨ (r => (+/ r) - (⌊/ r)))
 }
