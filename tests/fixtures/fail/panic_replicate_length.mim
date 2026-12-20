@@ -1,0 +1,6 @@
+// expect-panic: ⌿ (keep): length mismatch
+module main
+fn main() {
+    let xs = [5 3 9]
+    print((xs * 2) ⌿ [1 2])
+}

@@ -1,0 +1,2 @@
+Changed
+- `xs ⌿ counts` with counts (whole numbers) rather than truth values is one loop writing each element its count of times straight into the result, four at a time, when either side is an expression computed element by element or both are lists: no list of the values or of the counts is made first (`rle`'s decoding, `(half ¨ (j => e[2 * j + 1])) ⌿ (half ¨ (j => e[2 * j]))`: 546 → 503 million instructions on one core). A negative count stops the program before anything is written, as before.

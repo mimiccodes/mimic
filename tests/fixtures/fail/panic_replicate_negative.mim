@@ -1,0 +1,7 @@
+// expect-panic: ⌿ (keep): negative count
+module main
+fn main() {
+    let xs = [5 3 9]
+    // a negative count after a large one: stopped before anything is written
+    print((xs * 2) ⌿ (xs ¨ (x => if x == 9 { ¯100 } else { 50 })))
+}
