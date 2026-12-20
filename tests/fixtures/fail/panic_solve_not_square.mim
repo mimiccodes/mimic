@@ -1,0 +1,6 @@
+// expect-panic: ⌹ (matdiv) needs a square matrix: 3 rows, one of them 2 numbers long
+module main
+fn main() {
+    let m = ⍳ 3 ¨ (i => ⍳ 2 ¨ (j => 1.0 * (i + j)))
+    print([1.0 2.0 3.0] ⌹ m)
+}

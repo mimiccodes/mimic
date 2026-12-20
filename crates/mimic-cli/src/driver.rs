@@ -432,6 +432,185 @@ pub fn __glyph_decode_mixed(radices, digits) {
 }
 pub fn __glyph_sqrt(x) { x ¨ (v => math::sqrt(v)) }
 
+// ---- ∘. ∙ ⍤ ⌹ ---------------------------------------------------------------
+// The outer and inner products, cells of a rank and solving, as the
+// compiler writes them (mimic_check::products). A matrix is a list of rows
+// here; one made by `⥊` is turned into its rows first.
+
+// xs ∘.f ys: f of every pair, a row for each of xs
+pub fn __glyph_outer(xs, f, ys) { xs ¨ (x => ys ¨ (y => f(x, y))) }
+// (f an operator on numbers: each row one operation on the whole of ys)
+pub fn __glyph_outer_rows(xs, f, ys) { xs ¨ (x => f(x, ys)) }
+
+// g of each pair of two vectors of the same length
+pub fn __glyph_zip_with(a, g, b) {
+    let n = ≢ a
+    let k = ≢ b
+    if n != k { panic(\"∙ (inner_product): the vectors' lengths differ ({n} and {k})\") }
+    ⍳ n ¨ (i => g(a[i], b[i]))
+}
+// the number of columns of a f∙g b, once a's rows are seen to have as many
+// numbers as b has rows, and b's rows to be as long as each other
+pub fn __glyph_inner_width(a, b) {
+    let k = ≢ b
+    for row in a {
+        let w = ≢ row
+        if w != k { panic(\"∙ (inner_product): a row of the left matrix has {w} numbers, the right matrix {k} rows\") }
+    }
+    let m = if k == 0 { 0 } else { ≢ b[0] }
+    for row in b {
+        let w = ≢ row
+        if w != m { panic(\"∙ (inner_product): the right matrix's rows differ in length ({m} and {w})\") }
+    }
+    m
+}
+// a +∙× b of two lists of rows: the matrix product, by `⊠` (the platform's
+// BLAS for floats, else Mimic's own kernel on all cores)
+pub fn __glyph_matmul_rows(a, b) {
+    let m = __glyph_inner_width(a, b)
+    let p = __glyph_matrix_of(a, ≢ b) ⊠ __glyph_matrix_of(b, m)
+    ⍳ (≢ a) ¨ (i => p[i])
+}
+// rows of k numbers as a matrix the runtime knows the shape of
+pub fn __glyph_matrix_of(rows, k) { flatten(rows) ⥊ [≢ rows, k] }
+pub fn __glyph_matrix(rows) { __glyph_matrix_of(rows, if ≢ rows == 0 { 0 } else { ≢ rows[0] }) }
+// a f∙g b of two lists of rows, f and g operators: each row of the result
+// made a whole row at a time (`first` is `x g row`, `step` is
+// `acc f (x g row)`), the rows in parallel
+pub fn __glyph_inner_rows_op(a, first, step, b) {
+    __glyph_inner_width(a, b)
+    let k = ≢ b
+    // (no rows in b: a's rows are as empty as the result's)
+    if k == 0 {
+        a
+    } else {
+        a ¨ (row => {
+            let mut acc = first(row[0], b[0])
+            for p in 1 ‥ k { acc = step(acc, row[p], b[p]) }
+            acc
+        })
+    }
+}
+// a f∙g b of two lists of rows, any functions: f folds left to right
+pub fn __glyph_inner_rows(a, f, g, b) {
+    let m = __glyph_inner_width(a, b)
+    let k = ≢ b
+    a ¨ (row => ⍳ m ¨ (j => {
+        let mut acc = g(row[0], b[0][j])
+        for p in 1 ‥ k { acc = f(acc, g(row[p], b[p][j])) }
+        acc
+    }))
+}
+// a list of rows and a vector: each row's inner product with it (h)
+pub fn __glyph_inner_rows_vec(a, h, v) { a ¨ (row => h(row, v)) }
+// a matrix made by `⥊` as its rows; a list (of rows, or a vector) as it is
+pub fn __glyph_rows_of(m) { if ≢ (⍴ m) == 2 { ⍳ (≢ m) ¨ (i => m[i]) } else { m } }
+// is m a matrix: made by `⥊`, or a list of lists?
+pub fn __glyph_is_matrix(m) { ≢ (⍴ m) == 2 or (≢ m > 0 and ≢ (⍴ m[0]) == 1) }
+// a f∙g b when the shapes are known only now
+pub fn __glyph_inner_dyn(a, f, g, b) {
+    let ma = __glyph_is_matrix(a)
+    let mb = __glyph_is_matrix(b)
+    if ma and mb {
+        let r = __glyph_inner_rows(__glyph_rows_of(a), f, g, __glyph_rows_of(b))
+        if ≢ (⍴ a) == 2 or ≢ (⍴ b) == 2 { __glyph_matrix(r) } else { r }
+    } else if ma {
+        __glyph_rows_of(a) ¨ (row => gather(__glyph_zip_with(row, g, b), f))
+    } else if mb {
+        __glyph_inner_rows([a], f, g, __glyph_rows_of(b))[0]
+    } else {
+        gather(__glyph_zip_with(a, g, b), f)
+    }
+}
+
+// m ⍤ k for a matrix made by `⥊` (or any array the runtime knows the
+// shape of): its cells of rank k, a list (k < 0: rank of m + k)
+pub fn __glyph_cells(m, k) {
+    let dims = ⍴ m
+    let r = ≢ dims
+    let c = if k < 0 { 0 ⌈ (r + k) } else { k ⌊ r }
+    if c == r {
+        [m]
+    } else {
+        let lead = ×/ (dims ↑ (r - c))
+        if c == 0 {
+            m ⥊ [lead]
+        } else {
+            let cells = m ⥊ concat([lead], dims ↓ (r - c))
+            ⍳ lead ¨ (i => cells[i])
+        }
+    }
+}
+
+// the order of a square matrix (a list of rows)
+pub fn __glyph_order(a) {
+    let n = ≢ a
+    for row in a {
+        let w = ≢ row
+        if w != n { panic(\"⌹ (matdiv) needs a square matrix: {n} rows, one of them {w} numbers long\") }
+    }
+    n
+}
+// Gauss–Jordan elimination with partial pivoting, on the n rows of a
+// square matrix each followed by its right-hand sides: those sides solved.
+// Each column's pivot is the largest number left in its column; one too small
+// next to the matrix's largest number means it is singular.
+pub fn __glyph_gauss(rows, n) {
+    let mut m = rows
+    let mut big = 0.0
+    for row in rows {
+        for c in 0 ‥ n { big = big ⌈ abs(row[c]) }
+    }
+    let tiny = big * 0.000000000001
+    for c in 0 ‥ n {
+        let mut best = c
+        for r in (c + 1) ‥ n {
+            if abs(m[r][c]) > abs(m[best][c]) { best = r }
+        }
+        let p = m[best][c]
+        if abs(p) <= tiny { panic(\"⌹ (matdiv): the matrix is singular (it has no inverse, the system no single solution)\") }
+        let pivot = m[best]
+        m[best] = m[c]
+        m[c] = pivot
+        let prev = m
+        m = ⍳ n ¨ (r => if r == c { pivot } else { prev[r] - (prev[r][c] / p) * pivot })
+    }
+    // (each row divided by its pivot once, at the end: fewer roundings)
+    ⍳ n ¨ (r => (m[r] ↓ n) / m[r][r])
+}
+// b ⌹ a: x where a ⊠ x is b
+pub fn __glyph_solve(a, b) {
+    let n = __glyph_order(a)
+    let k = ≢ b
+    if k != n { panic(\"⌹ (matdiv): the matrix has {n} rows, the right-hand side {k} numbers\") }
+    __glyph_gauss(⍳ n ¨ (i => concat(a[i] * 1.0, [b[i] * 1.0])), n) ¨ (row => row[0])
+}
+// b ⌹ a for b a matrix: each of b's columns solved
+pub fn __glyph_solve_many(a, b) {
+    let n = __glyph_order(a)
+    let k = ≢ b
+    if k != n { panic(\"⌹ (matdiv): the matrix has {n} rows, the right-hand side {k}\") }
+    __glyph_gauss(⍳ n ¨ (i => concat(a[i] * 1.0, b[i] * 1.0)), n)
+}
+// ⌹ a: the inverse
+pub fn __glyph_inverse(a) {
+    let n = __glyph_order(a)
+    __glyph_gauss(⍳ n ¨ (i => concat(a[i] * 1.0, ⍳ n ¨ (j => if i == j { 1.0 } else { 0.0 }))), n)
+}
+// ⌹ for shapes known only now: a matrix made by `⥊` gives one back
+pub fn __glyph_inverse_dyn(a) {
+    let x = __glyph_inverse(__glyph_rows_of(a))
+    if ≢ (⍴ a) == 2 { __glyph_matrix(x) } else { x }
+}
+pub fn __glyph_solve_dyn(a, b) {
+    if __glyph_is_matrix(b) {
+        let x = __glyph_solve_many(__glyph_rows_of(a), __glyph_rows_of(b))
+        if ≢ (⍴ a) == 2 or ≢ (⍴ b) == 2 { __glyph_matrix(x) } else { x }
+    } else {
+        __glyph_solve(__glyph_rows_of(a), b)
+    }
+}
+
 // Sets: a map from each element to true, so `has` is fast and order is kept.
 pub module set {
     pub fn of(xs) { map_of(xs, xs ¨ (x => true)) }

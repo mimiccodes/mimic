@@ -108,9 +108,9 @@ pub const PRIMS: &[PrimInfo] = &[
     PrimInfo { prim: Prim::IndexOf, glyph: "⊐", word: "index_of", digraph: Some("\\l"), ascii: None, arity: 2, doc: "xs ⊐ ys → each y's first position in xs, or ≢ xs where it is not there" },
     PrimInfo { prim: Prim::Select, glyph: "⊇", word: "select_at", digraph: Some("\\j"), ascii: None, arity: 2, doc: "xs ⊇ is → the elements of xs at the indices is (xs[is] too; xs[is] = vs writes them)" },
     PrimInfo { prim: Prim::Group, glyph: "⌸", word: "group", digraph: Some("\\G"), ascii: None, arity: 2, doc: "keys ⌸ values → a map from each key to its values, keys in order of first appearance; keys ⌸ values ▷ +/ (⌈/ ⌊/ ×/) reduces each key's, keys ⌸ 1 ▷ +/ counts" },
-    PrimInfo { prim: Prim::Rank, glyph: "⍤", word: "at_rank", digraph: Some("\\J"), ascii: None, arity: 2, doc: "m ⍤ k → m's cells of rank k (a matrix's rows for 1), for ¨ (coming in 0.4.5: E0203 until then)" },
-    PrimInfo { prim: Prim::Outer, glyph: "∘.", word: "outer_product", digraph: Some("\\*"), ascii: None, arity: 3, doc: "xs ∘.f ys → f of every pair, a matrix (∘.× is the multiplication table) (coming in 0.4.5: E0203 until then)" },
-    PrimInfo { prim: Prim::Inner, glyph: "∙", word: "inner_product", digraph: Some("\\N"), ascii: None, arity: 4, doc: "a f∙g b → the inner product (+∙× is the sum of products) (coming in 0.4.5: E0203 until then)" },
+    PrimInfo { prim: Prim::Rank, glyph: "⍤", word: "at_rank", digraph: Some("\\J"), ascii: None, arity: 2, doc: "m ⍤ k → m's cells of rank k, a list: a matrix's rows for 1 (m ⍤ 1 ¨ f is f of each row), its numbers for 0" },
+    PrimInfo { prim: Prim::Outer, glyph: "∘.", word: "outer_product", digraph: Some("\\*"), ascii: None, arity: 3, doc: "xs ∘.f ys → f of every pair, a list of rows, one for each of xs ([1 2] ∘.× [3 4] is [[3 4] [6 8]])" },
+    PrimInfo { prim: Prim::Inner, glyph: "∙", word: "inner_product", digraph: Some("\\N"), ascii: None, arity: 4, doc: "a f∙g b → f folding g of pairs: +∙× is the dot product of two vectors and the matrix product of two matrices" },
     PrimInfo { prim: Prim::Windows, glyph: "↕", word: "sliding", digraph: Some("\\8"), ascii: None, arity: 2, doc: "xs ↕ n → every run of n neighbours, ≢ xs - n + 1 lists ([1 2 3] ↕ 2 is [[1 2] [2 3]]); xs ↕ n ¨ f never makes them" },
     PrimInfo { prim: Prim::Stencil, glyph: "⌺", word: "stencil", digraph: Some("\\Z"), ascii: None, arity: 2, doc: "xs ⌺ (3, f) → f of each element's 3 neighbours (of a list of rows: its 3×3, row by row), reads past an edge taking the edge's element" },
     PrimInfo { prim: Prim::ShiftRight, glyph: "»", word: "shift_right", digraph: Some("\\]"), ascii: None, arity: 2, doc: "xs » n → xs moved n places right, 0 (○, \"\") filling the start; xs » (n, fill)" },
@@ -118,7 +118,7 @@ pub const PRIMS: &[PrimInfo] = &[
     PrimInfo { prim: Prim::Rotate, glyph: "⊖", word: "rotate", digraph: Some("\\Q"), ascii: None, arity: 2, doc: "xs ⊖ n → xs rotated n places left (right when n < 0): [1 2 3] ⊖ 1 is [2 3 1]" },
     PrimInfo { prim: Prim::Encode, glyph: "⊤", word: "encode_base", digraph: Some("\\2"), ascii: None, arity: 2, doc: "radices ⊤ n → n as digits in those radices ([24 60 60] ⊤ 3661 is [1 1 1]; 0 keeps the rest)" },
     PrimInfo { prim: Prim::Decode, glyph: "⊥", word: "decode_base", digraph: Some("\\b"), ascii: None, arity: 2, doc: "base ⊥ digits → the number they make (2 ⊥ [1 0 1] is 5; [24 60 60] ⊥ [1 1 1] is 3661)" },
-    PrimInfo { prim: Prim::Solve, glyph: "⌹", word: "matdiv", digraph: Some("\\4"), ascii: None, arity: 2, doc: "b ⌹ m → x where m ⊠ x is b; ⌹ m → the inverse (coming in 0.4.5: E0203 until then)" },
+    PrimInfo { prim: Prim::Solve, glyph: "⌹", word: "matdiv", digraph: Some("\\4"), ascii: None, arity: 2, doc: "b ⌹ m → x where m ⊠ x is b (f64, partial pivoting; singular: an error); ⌹ m → the inverse" },
     PrimInfo { prim: Prim::Sqrt, glyph: "√", word: "sqrt", digraph: Some("\\q"), ascii: None, arity: 1, doc: "√ x → the square root, an f64 (elementwise on lists)" },
 ];
 

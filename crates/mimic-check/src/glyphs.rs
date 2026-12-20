@@ -7,6 +7,7 @@
 //! arguments: `x ∊ ys` for one value or for each of a list, `»`'s fill (0,
 //! 0.0, `false`, `""`) from the list's elements. Every later phase (the IR,
 //! fusion, ownership, code generation) then sees calls it already knows.
+//! `∘. ∙ ⍤ ⌹` are lowered by the `products` module, which also checks them.
 //! The glyphs that parse but do not run yet are refused before this, with
 //! E0203 (see [`not_yet`]).
 
@@ -20,7 +21,8 @@ use std::collections::{HashMap, HashSet};
 /// Glyphs that parse, format and have manual pages, but whose meaning is
 /// still to come in 0.4.5: `mimic check` refuses them (E0203).
 pub fn not_yet(p: Prim) -> bool {
-    matches!(p, Prim::Rank | Prim::Outer | Prim::Inner | Prim::Solve)
+    let _ = p;
+    false
 }
 
 /// Is `p` one of the array core's glyphs (0.4.5)?
@@ -49,7 +51,7 @@ fn wanted(p: &Program) -> HashSet<usize> {
         let FnKind::User(d) = &f.kind else { continue };
         assigns(&d.body, &mut want);
         let mut on_expr = |e: &Expr| match &e.kind {
-            ExprKind::Prim { prim, args } if core(*prim) => want.extend(args.iter().take(2).map(id)),
+            ExprKind::Prim { prim, args } if core(*prim) => want.extend(args.iter().map(id)),
             ExprKind::Index { base, index } => {
                 want.insert(id(&**base));
                 want.insert(id(&**index));
@@ -180,7 +182,13 @@ fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) {
     }
     let a = args.first().map(ty).unwrap_or(Ty::Dyn);
     let b = args.get(1).map(ty).unwrap_or(Ty::Dyn);
+    // ∘. ∙ ⍤ ⌹ (crate::products), from all their arguments' types
+    let all: Vec<Ty> = args.iter().map(ty).collect();
     let ExprKind::Prim { args, .. } = std::mem::replace(&mut e.kind, ExprKind::Int(0)) else { unreachable!() };
+    if matches!(prim, Prim::Outer | Prim::Inner | Prim::Rank | Prim::Solve) {
+        e.kind = crate::products::lower(prim, args, &all, span);
+        return;
+    }
     let mut args = args;
     let name = match prim {
         Prim::GradeUp => "__glyph_grade_up",

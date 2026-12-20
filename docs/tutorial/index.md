@@ -40,6 +40,6 @@ The chapters build on each other, so read them in order the first time. Every ex
 | 18 | [JSON](18-json.md) | `json::encode`, `json::decode[T]` into your records, raw strings, a JSON API |
 | 19 | [Tasks and channels](19-tasks-and-channels.md) | Background tasks, `chan::new[T]()`, a worker, a WebSocket chat room |
 | 20 | [Interfaces](20-interfaces.md) | `view(state)`, `update(state, message)`, `ui::run` in the browser, a to-do list |
-| 21 | [The array core](21-the-array-core.md) | `⍋ ⍒` grades, `⍸ ∊ ⊐` finding, `⊇` and `xs[is] = vs`, `» « ⊖` shifts and rotation, `⊤ ⊥` bases, `√`, `⌸` and grouped totals, `⍷` runs, `↕` windows, `⌺` stencils, slices |
+| 21 | [The array core](21-the-array-core.md) | `⍋ ⍒` grades, `⍸ ∊ ⊐` finding, `⊇` and `xs[is] = vs`, `» « ⊖` shifts and rotation, `⊤ ⊥` bases, `√`, `⌸` and grouped totals, `⍷` runs, `↕` windows, `⌺` stencils, slices, `⍤` rows, `∘. ∙` products, `⌹` solving |
 
 For the complete rules, see the reference in [`docs/`](../): [syntax](../syntax.md), [standard library](../std.md), [FFI](../ffi.md), [targets](../targets.md) and [CLI](../cli.md).
