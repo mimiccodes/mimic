@@ -32,6 +32,17 @@ fn takes(r: &Region, n: u32) -> bool {
     r.insts.iter().any(|i| matches!(i.op, Op::Take(m) if m == n) || i.op.regions().into_iter().any(|g| takes(g, n)))
 }
 
+/// Whether a loop in the region (or one inside it) reads `v`: a list
+/// parameter worth its header read once, before (a function that reads it
+/// outside loops only would read the header at its start for nothing on
+/// paths that never read it: `diff` +3% instructions).
+fn read_in_loop(r: &Region, v: mimic_ir::Val) -> bool {
+    r.insts.iter().any(|i| match &i.op {
+        Op::Loop { .. } => i.op.regions().iter().any(|g| g.mentions(v)),
+        op => op.regions().into_iter().any(|g| read_in_loop(g, v)),
+    })
+}
+
 /// A region that only yields a truth value written in the program.
 fn const_bool(r: &Region) -> Option<bool> {
     match (r.insts.as_slice(), r.result) {
@@ -719,7 +730,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     // changes it while the function runs, so its header is
                     // read here, once, not again at each read of it in a
                     // loop (where a call or a store may come between)
-                    if crate::fuse::index_el(lt).is_some() && bv.is_pointer_value() && self.regs_param != Some(*n as usize) && !takes(&f.body, *n) {
+                    if crate::fuse::index_el(lt).is_some() && bv.is_pointer_value() && self.regs_param != Some(*n as usize) && !takes(&f.body, *n) && read_in_loop(&f.body, i.dst) {
                         let (i64t, p) = (self.ctx.i64_type(), bv.into_pointer_value());
                         let kind = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 1, "").s()?, "kind").s()?;
                         self.tbaa(kind, "header")?;
