@@ -95,7 +95,15 @@ Nested modules inside a file do use braces: `module inner { … }`.";
     UNSUPPORTED_SYNTAX = "E0203" "unsupported-syntax" "syntax that is reserved but not implemented yet"
 "The construct is part of Mimic's design but this compiler version does not
 support it yet (for example `pub use` re-exports, or an `extern` ABI other
-than \"C\"). The message names the construct; see docs/roadmap.md.";
+than \"C\"). The message names the construct; see docs/roadmap.md.
+
+The array core's glyphs `⍷` (occurs), `⍤` (at_rank), `∘.` (outer_product),
+`∙` (inner_product), `↕` (sliding), `⌺` (stencil) and `⌹` (matdiv) parse
+and format, but run only later in 0.4.5; until then a program using one is
+refused here. `⍋ ⍒ ⍸ ∊ ⊐ ⊇ ⌸ » « ⊖ ⊤ ⊥ √` run today:
+
+    let m = a +∙× b           // error: not yet implemented (0.4.5)
+    let s = +/ (a × b)        // the sum of products, today";
 
     NAME_CASE = "E0204" "name-case" "a type or variant name that does not start with an uppercase letter"
 "Types and variants start with an uppercase letter; functions, variables and

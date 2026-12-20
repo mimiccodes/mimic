@@ -1188,7 +1188,7 @@ pub fn std_items() -> Vec<StdItem> {
     index
         .symbols
         .into_iter()
-        .filter(|x| x.package == "std" && x.public && !x.path.is_empty() && x.path != "prelude")
+        .filter(|x| x.package == "std" && x.public && !x.path.is_empty() && x.path != "prelude" && !x.path.rsplit("::").next().is_some_and(|n| n.starts_with("__glyph_")))
         .map(|x| StdItem {
             effects: x.fn_id.map(effect),
             path: x.path,

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 mod fn_args;
+pub mod glyphs;
 pub mod types;
 
 pub type ModId = usize;
@@ -2119,6 +2120,18 @@ impl Norm<'_> {
             _ => {}
         }
         let span = e.span;
+        // the array core's glyphs that parse and format but do not run yet
+        if let ExprKind::Prim { prim, .. } = &e.kind
+            && glyphs::not_yet(*prim)
+        {
+            let info = prim.info();
+            self.err(
+                Diag::new(&C::UNSUPPORTED_SYNTAX, format!("`{}` ({}) is not yet implemented (0.4.5)", info.glyph, info.word), span)
+                    .note(format!("{}: {}", info.word, info.doc))
+                    .help("it is planned for 0.4.5 (docs/versions.md); `mimic man E0203` lists what runs today"),
+            );
+            return;
+        }
         let ExprKind::Call { callee, args } = &mut e.kind else { return };
         let ExprKind::Path(path) = &callee.kind else { return };
         let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return };
@@ -2644,14 +2657,14 @@ mod purity_tests {
 
     #[test]
     fn transitive_purity() {
-        let src = "module main\ntrusted extern \"C\" {\n  fn sqrt(x: f64) -> f64\n}\nfn main() { 1 }\nfn a(x) { b(x) + 1 }\nfn b(x) { x × 2 }\nfn c(x) { print(x) }\nfn d(x) { c(x) }\nfn e(x) { sqrt(x) }\nfn r(x) { if x == 0 { 0 } else { r(x - 1) } }\n";
+        let src = "module main\ntrusted extern \"C\" {\n  fn cbrt(x: f64) -> f64\n}\nfn main() { 1 }\nfn a(x) { b(x) + 1 }\nfn b(x) { x × 2 }\nfn c(x) { print(x) }\nfn d(x) { c(x) }\nfn e(x) { cbrt(x) }\nfn r(x) { if x == 0 { 0 } else { r(x - 1) } }\n";
         let f = SourceFile { path: "m.mim".into(), display: "m.mim".into(), src: src.into(), ast: parse_file(src).unwrap(), package: "t".into() };
         let (p, d) = Program::build(vec![f], "t");
         assert!(d.is_empty());
         let pu = Purity::analyze(&p);
         let get = |n: &str| pu.fns[p.fns.iter().position(|f| f.name == n).unwrap()];
         assert!(get("a") && get("b") && get("r"));
-        assert!(!get("c") && !get("d") && !get("e") && !get("sqrt"));
+        assert!(!get("c") && !get("d") && !get("e") && !get("cbrt"));
     }
 }
 
