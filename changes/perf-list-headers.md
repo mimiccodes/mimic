@@ -1,0 +1,2 @@
+Changed
+- A list of numbers a function only borrows has its header (kind and length) read once where the function starts, not again at each read of it inside a loop; numbers appended one after another onto a list a loop keeps in registers (a `push`, a short list, a short list of a length known only when running) check the list's room once for all of them (`qoi`: 556 → 478 million instructions on one core).
