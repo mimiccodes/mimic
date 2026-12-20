@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 mod fn_args;
 pub mod glyphs;
+mod products;
 pub mod types;
 
 pub type ModId = usize;
@@ -1582,7 +1583,8 @@ impl Checker<'_> {
                 }
             }
             ExprKind::Prim { prim, args } => {
-                if args.len() != prim.arity() {
+                // (`⌹ m`, one argument: the inverse)
+                if args.len() != prim.arity() && !(*prim == Prim::Solve && args.len() == 1) {
                     self.err(Diag::new(&C::ARG_COUNT, format!("`{}` takes {} argument(s), got {}", prim.info().word, prim.arity(), args.len()), e.span));
                     return;
                 }
