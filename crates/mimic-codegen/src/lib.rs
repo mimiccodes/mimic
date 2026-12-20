@@ -463,6 +463,11 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         into_buf: None,
         into_fns: HashMap::new(),
         into_queue: Vec::new(),
+        join_fns: HashMap::new(),
+        join_queue: Vec::new(),
+        join_mode: None,
+        join_site: None,
+        join_done: false,
         ret_blocks: HashMap::new(),
         regs_param: None,
         regs_vals: std::collections::HashSet::new(),
@@ -1163,6 +1168,17 @@ struct Cg<'ctx, 'p> {
     into_buf: Option<PointerValue<'ctx>>,
     into_fns: HashMap<Key, FunctionValue<'ctx>>,
     into_queue: Vec<Key>,
+    /// `.join` versions of functions giving a text (join_fn_ok): the text
+    /// appended to a join's text as it is made, no text of its own
+    join_fns: HashMap<Key, FunctionValue<'ctx>>,
+    join_queue: Vec<Key>,
+    /// In a `.join` version: the text appended to, the separator, and
+    /// whether the separator is left out (its last three parameters)
+    join_mode: Option<(PointerValue<'ctx>, PointerValue<'ctx>, IntValue<'ctx>)>,
+    /// The call (by site) to compile as its `.join` version, appending to
+    /// this text; `join_done` says it was
+    join_site: Option<(usize, PointerValue<'ctx>, PointerValue<'ctx>, IntValue<'ctx>)>,
+    join_done: bool,
     /// The callers' block a specialisation's result may be made in.
     ret_blocks: HashMap<Key, Option<u64>>,
     /// the IR function being compiled keeps this parameter's list in
@@ -3702,6 +3718,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.regs_in = None;
                 self.tail_ctx = false;
                 r?;
+            } else if let Some(k) = self.join_queue.pop() {
+                let fv = self.join_fns[&k];
+                let n = fv.count_params();
+                let p = |i: u32| fv.get_nth_param(i).unwrap();
+                self.join_mode = Some((p(n - 3).into_pointer_value(), p(n - 2).into_pointer_value(), p(n - 1).into_int_value()));
+                let r = self.define_with(fv, &k, Kind::Plain);
+                self.join_mode = None;
+                self.tail_ctx = false;
+                r?;
             } else if let Some(k) = self.into_queue.pop() {
                 let fv = self.into_fns[&k];
                 self.into_buf = fv.get_last_param().map(|p| p.into_pointer_value());
@@ -4173,7 +4198,7 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         // through the Mimic IR, when it covers the function (MIMIC_IR, ir.rs)
         let (use_ir, print_ir) = ir::wanted();
-        let use_ir = use_ir && cache_slot.is_none() && self.chars_mode.is_none();
+        let use_ir = use_ir && cache_slot.is_none() && self.chars_mode.is_none() && self.join_mode.is_none();
         // (MIMIC_IR_ONLY=text: only functions whose path holds it, to find
         // which function an IR difference comes from)
         let only = std::env::var("MIMIC_IR_ONLY").ok();
@@ -4207,7 +4232,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 if let (Some(n), Some((len, _))) = (self.regs_mode, self.regs_in.take()) {
                     self.reg_sync(fv.get_nth_param(n as u32).unwrap().into_pointer_value(), len)?;
                 }
-                self.tail_ctx = self.parts_mode;
+                self.tail_ctx = self.parts_mode || self.join_mode.is_some();
                 self.block(&decl.body)?
             }
         };
@@ -4981,6 +5006,10 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.cover(e.span)?;
                 self.ret_tail(e)?;
                 self.null()
+            }
+            Some(e) if tail_here && !self.terminated() && let Some((acc, sep, first)) = self.join_mode => {
+                self.cover(e.span)?;
+                self.join_tail(e, acc, sep, first)?
             }
             Some(e) => {
                 if !self.terminated() {
@@ -7863,6 +7892,10 @@ impl<'ctx> Cg<'ctx, '_> {
         let chars_alt = self.chars_alt.take();
         let regs_alt = self.regs_alt.take();
         let into_alt = self.into_alt.take();
+        let join_alt = self.join_site.filter(|j| j.0 == site);
+        if join_alt.is_some() {
+            self.join_site = None;
+        }
         let Some(k) = self.cur_spec.as_ref().and_then(|s| s.calls.get(&site).cloned()) else {
             // the call's argument types never became known (it cannot be reached)
             let m = self.cstring("internal error: unreachable call")?;
@@ -8060,6 +8093,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 let mut av = argv.clone();
                 av.push(len.into());
                 av.push(room.into());
+                self.b.build_call(fv, &av, "").s()?.try_as_basic_value().basic().unwrap()
+            }
+            // (the text it gives appended to a join's text: its `.join`
+            // version, which gives that text back)
+            None if let Some((_, acc, sep, first)) = join_alt.filter(|_| kind == Kind::Plain && fork_depth.is_none() && !parts && into_alt.is_none() && self.join_fn_ok(&k)) => {
+                let fv = self.request_join(&k)?;
+                let mut av = argv.clone();
+                av.extend::<[BasicMetadataValueEnum; 3]>([acc.into(), sep.into(), first.into()]);
+                self.join_done = true;
                 self.b.build_call(fv, &av, "").s()?.try_as_basic_value().basic().unwrap()
             }
             // (the list it gives made in a block of the caller's: into.rs)
@@ -12186,6 +12228,23 @@ impl<'ctx> Cg<'ctx, '_> {
                 LetterBody::Lit(t) => {
                     let p = self.lit_text(t);
                     call(self, add, p.into())?
+                }
+                // a call of a function giving a text: its `.join` version
+                // where it has one, appending its pieces itself
+                LetterBody::Text(t) if matches!(t.kind, ExprKind::Call { .. }) => {
+                    self.join_site = Some((id(*t), acc, self.basic(s).into_pointer_value(), fst));
+                    self.join_done = false;
+                    let v = self.expr(t);
+                    self.join_site = None;
+                    let v = v?;
+                    if std::mem::take(&mut self.join_done) {
+                        self.basic(v).into_pointer_value()
+                    } else {
+                        let v = self.boxed(v)?;
+                        let r = call(self, add, self.basic(v).into())?;
+                        self.drop_tmp(v)?;
+                        r
+                    }
                 }
                 LetterBody::Text(t) => {
                     let v = self.expr(t)?;
