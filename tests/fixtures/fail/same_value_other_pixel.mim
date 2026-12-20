@@ -1,0 +1,21 @@
+// expect-panic: integer division by zero
+module main
+
+// the weights compare each neighbour with the pixel to its right, not the
+// pixel itself: no weight is known not to be 0, and on an image of
+// stripes every weight is 0 (the division by their sum stops the program)
+fn at(img: [u8], x: i64, y: i64) -> i64 {
+    img[clamp(y, 0, 59) * 80 + clamp(x, 0, 79)]
+}
+
+fn main() {
+    let img = bytes::from(⍳ 4800 ¨ (i => if i % 2 == 0 { 0 } else { 255 }))
+    let out = bytes::from(⍳ 4800 ¨ (i => {
+        let (x, y) = (i % 80, i div 80)
+        let p = img[(i + 1) % 4800]
+        let q = ⍳ 3 ¨ (j => at(img, x, y + j - 1))
+        let wt = ⍳ 3 ¨ (j => (32 - ∣ (q[j] - p)) ⌈ 0)
+        (wt * q ▷ +/) div (wt ▷ +/)
+    }))
+    print(out ▷ +/)
+}
