@@ -3601,8 +3601,8 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// Is `name` read exactly once in `rest`/`tail`, never under a branch
     /// (`if`, `match`, `and`/`or`'s right side, a loop's body, a function
-    /// value), with no call of a function that has effects (or that this
-    /// cannot tell) met before it, reading in order? Then a failure inside
+    /// value), with no effect (a print, a call of a function with effects)
+    /// in the statements up to the one reading it, that one included? Then a failure inside
     /// the value read there is reported at that read, before anything the
     /// program shows, as it would be where the value is bound (a failure of
     /// another part of the same computation may come first).
@@ -3678,37 +3678,27 @@ impl<'ctx> Cg<'ctx, '_> {
         if n != 1 || cond || super::owned::in_loop(name, rest, tail) {
             return false;
         }
-        // no call with effects met before the read (in reading order: a
-        // call is met before its arguments, so a read inside a call's
-        // arguments counts that call)
-        let module = self.cur_fid.map(|f| self.p.fns[f].module);
-        let effects = |x: &Expr| -> bool {
-            let f = match &x.kind {
-                ExprKind::Call { callee, .. } => callee,
-                ExprKind::Prim { prim: Prim::Each, args } if matches!(args.get(1).map(|a| &a.kind), Some(ExprKind::Path(_))) => &args[1],
+        // nothing with effects before the read: every statement up to the
+        // one that reads it (that one included) free of effects
+        let pure = |e: &Expr| self.purity.expr_is_pure(self.p, self.cur_mod, self.cur_fid, e);
+        let mentions = |e: &Expr| {
+            let mut hit = false;
+            e.walk(&mut |x| hit |= names(x));
+            hit
+        };
+        for st in rest {
+            let (value, last) = match st {
+                Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } | Stmt::Expr(value) => (value, mentions(value)),
                 _ => return false,
             };
-            let ExprKind::Path(path) = &f.kind else { return true };
-            match module.and_then(|m| self.p.lookup(m, path)) {
-                Some(mimic_check::Resolved::Fn(g)) => {
-                    !(self.purity.fns.get(g).copied().unwrap_or(false) && !self.purity.fn_params.get(g).is_some_and(|ps| ps.iter().any(|x| *x)))
-                }
-                _ => true,
+            if !pure(value) {
+                return false;
             }
-        };
-        let mut seen = false;
-        let mut bad = false;
-        whole.walk(&mut |x| {
-            if seen {
-                return;
+            if last {
+                return true;
             }
-            if names(x) {
-                seen = true;
-            } else if effects(x) {
-                bad = true;
-            }
-        });
-        !bad
+        }
+        tail.is_some_and(pure)
     }
 
     fn trivially_pure(&self, e: &Expr) -> bool {
