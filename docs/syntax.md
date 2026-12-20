@@ -300,7 +300,7 @@ How matrices behave:
 
 ## Keyword glyphs
 
-Every keyword has a glyph, and every glyph a digraph (`\U` types `⇑`). Words and glyphs mix freely; `mimic fmt` writes them all as words, and `mimic glyphs` lists them.
+Every keyword has a glyph, and every glyph a digraph (`\U` types `⇑`). Words and glyphs mix freely; `mimic fmt` writes them all as words, `mimic fmt --glyphs` writes `§ ƒ ← ↩ ⍝` (with the primitives' and operators' glyphs) and leaves the other keywords as words, and `mimic glyphs` lists them.
 
 | Glyph | Word | Digraph | Glyph | Word | Digraph |
 |---|---|---|---|---|---|
