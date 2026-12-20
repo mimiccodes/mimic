@@ -235,6 +235,9 @@ pub extern \"mimic\" {
     fn __has_value(o: any) -> bool
     fn __value_of(o: any) -> any
     fn concat(xs: any, ys: any) -> any
+    // `concat(xs, ys, axis: k)` (the checker writes it): along an axis of
+    // matrices made by `⥊`, or of lists of rows
+    fn __concat_axis(xs: any, ys: any, axis: i64) -> any
     fn sort(xs: any) -> any
     fn has(m: any, key: any) -> bool
     fn put(m: any, key: any, value: any) -> any
@@ -431,6 +434,14 @@ pub fn __glyph_decode_mixed(radices, digits) {
     v
 }
 pub fn __glyph_sqrt(x) { x ¨ (v => math::sqrt(v)) }
+// concat(a, b, axis: 1) of two lists of rows (types known): each pair of
+// rows joined, the rows in parallel
+pub fn __concat_columns(a, b) {
+    let n = ≢ a
+    let m = ≢ b
+    if n != m { panic(\"concat: along axis 1 both sides need as many rows ({n} and {m})\") }
+    ⍳ n ¨ (i => concat(a[i], b[i]))
+}
 
 // ---- ∘. ∙ ⍤ ⌹ ---------------------------------------------------------------
 // The outer and inner products, cells of a rank and solving, as the

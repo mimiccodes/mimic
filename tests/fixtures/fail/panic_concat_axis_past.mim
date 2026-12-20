@@ -1,0 +1,6 @@
+// expect-panic: concat: axis 2, but the arrays have 2 axes (0 to 1)
+module main
+fn main() {
+    let m = ⍳ 6 ⥊ [2 3]
+    print(concat(m, m, axis: 2))
+}

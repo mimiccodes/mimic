@@ -270,6 +270,8 @@ m ▷ +/                     // [3 12]: reductions work along each row
 ⍉ m ▷ +/                   // [3 5 7]: column sums
 m ⊠ ⍉ m                    // matrix product
 m ↑ 1, ⌽ m                 // take / drop / reverse act on rows
+concat(m, m)               // [4 3]: rows under rows
+concat(m, m, axis: 1)      // [2 6]: side by side
 m ¨ f                      // keeps the shape
 let mut g = 0 ⥊ [3 3]
 g[1, 1] = 5                // one index per dimension: an element
@@ -281,7 +283,8 @@ How matrices behave:
 * **Shapes must match.** Operands of an elementwise operation must have the same shape, or one of them must be a scalar. A mismatch stops the program with `shape mismatch: [2 3] vs [3 2]`.
 * **Primitives bind tightly.** Like every dyadic primitive, `⥊` binds tighter than arithmetic: `(⍳ 6) * 2 ⥊ [2 3]` reshapes `2`. Use parentheses, or the pipe, which binds loosest: `(⍳ 6) * 2 ▷ reshape([2 3])`.
 * **Matrix product speed.** `⊠` on floats uses the platform BLAS where one exists (Apple's Accelerate, which uses the matrix units, or OpenBLAS on Linux). Otherwise it uses Mimic's own packed, register-blocked kernel on all cores.
-* **List functions refuse matrices.** `push`, `concat`, `sort`, `gather` and `trail` work on lists and stop on a matrix. Reshape it first.
+* **List functions refuse matrices.** `push`, `sort`, `gather` and `trail` work on lists and stop on a matrix. Reshape it first.
+* **Joining matrices.** `concat(a, b)` puts `b`'s rows under `a`'s (a list one rank less is one more row), and `concat(a, b, axis: 1)` puts them side by side; the other axes must agree, else the program stops naming both shapes. `axis: 1` joins lists of rows too, row by row.
 * **Typing.** Matrices are checked at run time for now. A matrix passed to a `[f64]` parameter is a type error, because `[f64]` means a vector.
 
 **Parallelism is automatic.** Nothing needs to be declared:

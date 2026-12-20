@@ -54,7 +54,8 @@ A spec that is not one is a compile error (E0213).
 |---|---|
 | `push(xs, x)` | A new list with `x` appended |
 | `put(xs, i, x)` | A new list with element `i` replaced by `x` (for maps: a new map with key `i` set) |
-| `concat(xs, ys)` | `xs` followed by `ys` |
+| `concat(xs, ys)` | `xs` followed by `ys`; of matrices made by `⥊`, `ys`'s rows under `xs`'s (a list of one row less adds one row) |
+| `concat(xs, ys, axis: 1)` | joined along another axis: columns side by side, for matrices made by `⥊` and for lists of rows (each pair of rows joined); the other axes must agree |
 | `sort(xs)` | Ascending, stable; numbers or strings. `⌽ sort(xs)` for descending. |
 | `sort_by(xs, key, descending: false)` | Ordered by `key(x)`; equal keys keep their order |
 | `contains(xs, x)` | `bool` |

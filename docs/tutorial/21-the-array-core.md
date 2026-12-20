@@ -413,3 +413,30 @@ fn main() {
 ```
 
 With a matrix on the left, `b ⌹ a` solves for each of `b`'s columns at once.
+
+## Joining along an axis
+
+`concat` joins two lists. Given two matrices, it puts the second's rows under the first's, and with `axis: 1` it puts them side by side; the other axis must agree. A list of one rank less counts as one row (or, with `axis: 1`, one column). Lists of rows join the same way, row by row:
+
+```mimic run
+module main
+
+fn main() {
+    let m = ⍳ 4 ⥊ [2 2]
+    print(concat(m, [7 8]))          // one more row
+    print(concat(m, m, axis: 1))     // side by side
+    let a = [[1 2] [3 4]]
+    print(concat(a, [[5] [6]], axis: 1))
+}
+```
+
+```output
+[[0 1]
+ [2 3]
+ [7 8]]
+[[0 1 0 1]
+ [2 3 2 3]]
+[[1 2 5] [3 4 6]]
+```
+
+So an image's planes, one list per colour, stack as the rows of a matrix (`concat(concat(r ⥊ [1 n], g ⥊ [1 n]), b)`), and `⍉` of that has one row per pixel, as in the section on rank above.

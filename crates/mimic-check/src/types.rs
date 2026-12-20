@@ -1403,6 +1403,9 @@ impl Walk<'_, '_> {
                         ("concat", [Ty::Arr(e1 @ (El::I64 | El::F64 | El::Bool | El::U8), _), Ty::Arr(e2, _)]) if e1 == e2 => return Ty::Arr(*e1, 0),
                         // and of two lists of the same kind of rows
                         ("concat", [Ty::Arr(e1 @ El::Rows(_), _), Ty::Arr(e2, _)]) if e1 == e2 => return Ty::Arr(*e1, 0),
+                        // concat(a, b, axis: k) of two lists of the same kind of
+                        // rows: that kind (each pair of rows joined)
+                        ("__concat_axis", [Ty::Arr(e1 @ El::Rows(_), _), Ty::Arr(e2, _), _]) if e1 == e2 => return Ty::Arr(*e1, 0),
                         ("put", [a @ Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), _), Ty::I64 | Ty::Bool, x])
                             if *x == Ty::of_el(*el) || (*el == El::F64 && *x == Ty::I64) =>
                         {
