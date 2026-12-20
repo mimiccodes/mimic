@@ -3,7 +3,8 @@ module main
 // A neighbourhood longer than 16 (5×5, 7×7) read once by `weights × nb ▷
 // +/` is summed as it is read (never made per element), the same numbers
 // as the reads written with indices; a map bound by `let` and read once is
-// read where it is used.
+// read where it is used. Weights written in the program and captured by
+// the function are its numbers (folded), a `mut` list's are read.
 
 fn at(img: [[i64]], y: i64, x: i64) -> i64 {
     let r = img[(0 ⌈ y) ⌊ ((≢ img) - 1)]
@@ -29,5 +30,15 @@ fn main() {
     print(⍳ 3 ¨ (i => {
         let m = ⍳ 20 ¨ (j => i * j)
         (+/ m) + (⌈/ m)
+    }))
+    // (weights written in the program, captured: rows and pixels)
+    let sx = [¯1 0 1 ¯2 0 2 ¯1 0 1]
+    print(img ⌺ (3, nb => ∣ (+/ (sx × nb))) ¨ (r => +/ r))
+    let mut wv = [1 1 1]
+    wv = [2 0 5]
+    print([1 2 3 4] ⌺ (3, nb => +/ (wv × nb)))
+    print(⍳ 2 ¨ (i => {
+        let wk = [7 7 7]
+        [1 2 3 4] ⌺ (3, nb => +/ (wk × nb)) ▷ +/
     }))
 }
