@@ -2662,17 +2662,26 @@ impl<'ctx> Cg<'ctx, '_> {
     /// Not when a side calls a function: the fused loop evaluates each side
     /// twice (count, then fill) on one core, so a mask like `ns ¨ prime`
     /// took 12 times as long as building it once with `¨`, in parallel.
+    /// Counts (integers) on the right: [`Self::fused_replicate`].
     pub(crate) fn keep_list_fusible(&self, e: &Expr) -> bool {
         let ExprKind::Prim { prim: Prim::Keep, args } = &e.kind else { return false };
         args.len() == 2
             && matches!(num_el(self.ty_of(&args[0])), Some(El::I64 | El::F64))
-            && num_el(self.ty_of(&args[1])) == Some(El::Bool)
-            && (self.is_fae(&args[0]) || self.is_fae(&args[1]))
+            && matches!(num_el(self.ty_of(&args[1])), Some(El::Bool | El::I64))
+            && (self.is_fae(&args[0])
+                || self.is_fae(&args[1])
+                // (by counts, two lists too: written in place by an inline loop)
+                || num_el(self.ty_of(&args[1])) == Some(El::I64) && self.is_vec_operand(&args[0]) && self.is_vec_operand(&args[1]))
             && num_el(self.ty_of(e)).is_some()
             && !args.iter().any(calls)
     }
 
     pub(crate) fn fused_keep_list(&mut self, e: &Expr) -> R<V<'ctx>> {
+        if let ExprKind::Prim { args, .. } = &e.kind
+            && num_el(self.ty_of(&args[1])) == Some(El::I64)
+        {
+            return self.fused_replicate(e);
+        }
         /// Whether reading the element can never stop the program (no
         /// division, remainder, shift nor call): safe to compute for
         /// elements the mask drops.
@@ -2769,6 +2778,126 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.build_conditional_branch(more, body, done).s()?;
         iphi.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
         kphi.add_incoming(&[(&i64t.const_zero(), pre), (&kn.as_basic_value(), latch)]);
+        self.b.position_at_end(done);
+        self.release_plan(&plan)?;
+        Ok(out)
+    }
+
+    /// `xs ⌿ counts` with counts (integers) on the right, numbers on the
+    /// left, a side an expression to fuse: each element written `counts[i]`
+    /// times straight into the result, from one evaluation of each side's
+    /// parts (`(half ¨ (j => e[2 * j + 1])) ⌿ (half ¨ (j => e[2 * j]))`,
+    /// a run-length decoding: no list of the values nor of the counts
+    /// built). The counts are read twice: summed (and checked not
+    /// negative) first, then the result filled.
+    fn fused_replicate(&mut self, e: &Expr) -> R<V<'ctx>> {
+        self.fused_at.set(Some(e.span));
+        self.note(e.span, "fused", "replicating is fused into one loop writing the result in place, with no arrays in between".into());
+        let ExprKind::Prim { args, .. } = &e.kind else { return Err("internal compiler error: not a keep".into()) };
+        let el = num_el(self.ty_of(e)).ok_or("internal compiler error: keep of non-numbers")?;
+        let i64t = self.ctx.i64_type();
+        let mut plan = Plan::default();
+        let xs = self.operand(&args[0], &mut plan)?;
+        let lx = self.common_len(&plan.lens)?;
+        let k = plan.lens.len();
+        let m = self.operand(&args[1], &mut plan)?;
+        let lm = self.common_len(&plan.lens[k..])?;
+        let ne = self.b.build_int_compare(IntPredicate::NE, lx, lm, "").s()?;
+        self.panic_if(ne, "⌿ (keep): length mismatch")?;
+        let slots = plan.slots.clone();
+        let f = self.cur_fn.unwrap();
+        let zero = i64t.const_zero();
+        let one = i64t.const_int(1, false);
+        // 1. the total, and whether a count is negative (their bits or-ed)
+        let pre = self.b.get_insert_block().unwrap();
+        let cbody = self.ctx.append_basic_block(f, "rep_count");
+        let cdone = self.ctx.append_basic_block(f, "rep_counted");
+        let none = self.b.build_int_compare(IntPredicate::SLE, lx, zero, "").s()?;
+        self.b.build_conditional_branch(none, cdone, cbody).s()?;
+        self.b.position_at_end(cbody);
+        let iphi = self.b.build_phi(i64t, "ri").s()?;
+        let sphi = self.b.build_phi(i64t, "rsum").s()?;
+        let ophi = self.b.build_phi(i64t, "rbits").s()?;
+        let i = iphi.as_basic_value().into_int_value();
+        let c = self.eval_node(&m, i, &slots)?;
+        let c = self.to_i64(c)?;
+        let s1 = self.b.build_int_add(sphi.as_basic_value().into_int_value(), c, "").s()?;
+        let o1 = self.b.build_or(ophi.as_basic_value().into_int_value(), c, "").s()?;
+        let i1 = self.b.build_int_add(i, one, "").s()?;
+        let more = self.b.build_int_compare(IntPredicate::SLT, i1, lx, "").s()?;
+        let latch = self.b.get_insert_block().unwrap();
+        self.b.build_conditional_branch(more, cbody, cdone).s()?;
+        iphi.add_incoming(&[(&zero, pre), (&i1, latch)]);
+        sphi.add_incoming(&[(&zero, pre), (&s1, latch)]);
+        ophi.add_incoming(&[(&zero, pre), (&o1, latch)]);
+        self.b.position_at_end(cdone);
+        let total = self.b.build_phi(i64t, "rtotal").s()?;
+        total.add_incoming(&[(&zero, pre), (&s1, latch)]);
+        let bits = self.b.build_phi(i64t, "rneg").s()?;
+        bits.add_incoming(&[(&zero, pre), (&o1, latch)]);
+        let total = total.as_basic_value().into_int_value();
+        let neg = self.b.build_int_compare(IntPredicate::SLT, bits.as_basic_value().into_int_value(), zero, "").s()?;
+        self.panic_if(neg, "⌿ (keep): negative count")?;
+        // 2. each element its count of times, in order, four at a time:
+        // the last four may run past the run's end (the next run writes over
+        // them) and past the list's (room for three more, its header's
+        // room saying so, so the block is given back by that size)
+        let room = self.b.build_int_add(total, i64t.const_int(3, false), "").s()?;
+        let out = self.alloc_vec(dtype_of(el), room)?;
+        {
+            let hdr = self.val_ty();
+            let p = self.basic(out).into_pointer_value();
+            let st = self.b.build_store(self.b.build_struct_gep(hdr, p, 3, "").s()?, total).s()?;
+            self.tbaa(st, "header")?;
+            let bytes = self.b.build_int_mul(room, i64t.const_int(8, false), "").s()?;
+            let desc = self.b.build_int_to_ptr(bytes, self.ptr, "").s()?;
+            let st = self.b.build_store(self.b.build_struct_gep(hdr, p, 4, "").s()?, desc).s()?;
+            self.tbaa(st, "header")?;
+        }
+        let data = self.data_of(out)?;
+        let pre = self.b.get_insert_block().unwrap();
+        let body = self.ctx.append_basic_block(f, "rep_body");
+        let put = self.ctx.append_basic_block(f, "rep_put");
+        let fill = self.ctx.append_basic_block(f, "rep_fill");
+        let next = self.ctx.append_basic_block(f, "rep_next");
+        let done = self.ctx.append_basic_block(f, "rep_done");
+        self.b.build_conditional_branch(none, done, body).s()?;
+        self.b.position_at_end(body);
+        let iphi = self.b.build_phi(i64t, "rfi").s()?;
+        let kphi = self.b.build_phi(i64t, "rfk").s()?;
+        let (i, kk) = (iphi.as_basic_value().into_int_value(), kphi.as_basic_value().into_int_value());
+        let c = self.eval_node(&m, i, &slots)?;
+        let c = self.to_i64(c)?;
+        let some = self.b.build_int_compare(IntPredicate::SGT, c, zero, "").s()?;
+        let test_end = self.b.get_insert_block().unwrap();
+        self.b.build_conditional_branch(some, put, next).s()?;
+        // (the element read only where it is kept, as the filter does: one
+        // that may stop the program is not read for a count of 0)
+        self.b.position_at_end(put);
+        let v = self.eval_node(&xs, i, &slots)?;
+        let end = self.b.build_int_add(kk, c, "").s()?;
+        let put_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(fill).s()?;
+        self.b.position_at_end(fill);
+        let jphi = self.b.build_phi(i64t, "rj").s()?;
+        let j = jphi.as_basic_value().into_int_value();
+        for d in 0..4u64 {
+            let at = if d == 0 { j } else { self.b.build_int_add(j, i64t.const_int(d, false), "").s()? };
+            self.store_elem(data, el, at, v)?;
+        }
+        let j1 = self.b.build_int_add(j, i64t.const_int(4, false), "").s()?;
+        let again = self.b.build_int_compare(IntPredicate::SLT, j1, end, "").s()?;
+        let fill_end = self.b.get_insert_block().unwrap();
+        self.b.build_conditional_branch(again, fill, next).s()?;
+        jphi.add_incoming(&[(&kk, put_end), (&j1, fill_end)]);
+        self.b.position_at_end(next);
+        let kn = self.b.build_phi(i64t, "rkn").s()?;
+        kn.add_incoming(&[(&kk, test_end), (&end, fill_end)]);
+        let i1 = self.b.build_int_add(i, one, "").s()?;
+        let more = self.b.build_int_compare(IntPredicate::SLT, i1, lx, "").s()?;
+        self.b.build_conditional_branch(more, body, done).s()?;
+        iphi.add_incoming(&[(&zero, pre), (&i1, next)]);
+        kphi.add_incoming(&[(&zero, pre), (&kn.as_basic_value(), next)]);
         self.b.position_at_end(done);
         self.release_plan(&plan)?;
         Ok(out)
