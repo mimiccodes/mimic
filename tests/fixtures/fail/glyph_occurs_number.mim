@@ -1,0 +1,3 @@
+// expect-error: E0401 `⍷` (occurs) looks for a list or a text (`[1 2] ⍷ xs`), not
+module main
+fn main() { print(3 ⍷ [1 2 3]) }

@@ -3434,6 +3434,171 @@ mim_val *mim_std_group(mim_val *keys, mim_val *xs) {
     return r;
 }
 
+/* `keys ⌸ values ▷ +/` (⌈/ ⌊/ ×/) and `keys ⌸ 1 ▷ +/`: a map from each key
+ * to its values reduced (op 0 sum, 1 maximum, 2 minimum, 3 product, 4 the
+ * count), keys in order of first appearance. The lists are cut into parts
+ * by their length alone; each part gets its own table, made on its own
+ * core, and the tables are merged in part order at the end, so the keys'
+ * order and every sum (floats too) are the same on any number of cores. */
+typedef struct {
+    const mim_val *keys, *vals;
+    int64_t n, step, op, fl;
+    int64_t *ngroups; /* per part: how many keys, and each in order */
+    mim_val ***gkey;
+    int64_t **iacc;
+    double **facc;
+} group_job;
+
+/* keys read as whole numbers (no box) where they are */
+static int group_int_keys(const mim_val *keys) {
+    return !IS_HANDLES(keys) && !IS_FLOAT(keys->dtype) && keys->dtype != MIM_CHAR && keys->dtype != MIM_BOOL;
+}
+
+static inline int64_t group_i(int64_t op, int64_t x, int64_t v) {
+    /* (wrapping, as i64 arithmetic does) */
+    switch (op) {
+    case 1: return v > x ? v : x;
+    case 2: return v < x ? v : x;
+    case 3: return (int64_t)((uint64_t)x * (uint64_t)v);
+    default: return (int64_t)((uint64_t)x + (uint64_t)v);
+    }
+}
+
+static inline double group_f(int64_t op, double x, double v) {
+    switch (op) {
+    case 1: return v > x ? v : x;
+    case 2: return v < x ? v : x;
+    case 3: return x * v;
+    default: return x + v;
+    }
+}
+
+/* room for `n` groups' keys and totals */
+static void group_room(mim_val ***gkey, int64_t **iacc, double **facc, int64_t n) {
+    *gkey = (mim_val **)realloc(*gkey, sizeof(mim_val *) * (size_t)n);
+    *iacc = (int64_t *)realloc(*iacc, sizeof(int64_t) * (size_t)n);
+    *facc = (double *)realloc(*facc, sizeof(double) * (size_t)n);
+    if (!*gkey || !*iacc || !*facc) mim_panic("out of memory");
+}
+
+/* a part's (or the merge's) table: key → its group's number, a word */
+static mim_val *group_ids(int64_t cap) { return map_alloc_k(cap < 1024 ? cap : 1024, MK_BOXED | (MK_I64 << 8)); }
+
+/* a new key k (owned) as group g, the table grown when full */
+static mim_val *group_add(mim_val *ids, mim_val *k, int64_t g) {
+    if (MAP_META(ids)->count >= MAP_META(ids)->cap) ids = map_grow_owned(ids);
+    map_put_raw(ids, k, mim_int(g));
+    return ids;
+}
+
+static void group_part(void *ctx, int64_t lo, int64_t hi) {
+    group_job *j = (group_job *)ctx;
+    int ik = group_int_keys(j->keys);
+    for (int64_t p = lo; p < hi; p++) {
+        int64_t a = p * j->step, b = a + j->step < j->n ? a + j->step : j->n, len = b > a ? b - a : 0;
+        mim_val *ids = group_ids(len);
+        int64_t room = len < 1024 ? len + 1 : 1024, g = 0;
+        mim_val **gkey = NULL;
+        int64_t *iacc = NULL;
+        double *facc = NULL;
+        group_room(&gkey, &iacc, &facc, room);
+        for (int64_t i = a; i < b; i++) {
+            mim_val *k = NULL;
+            int64_t e;
+            if (ik) e = map_find_i(ids, geti(j->keys, i), NULL);
+            else {
+                k = scalar_at(j->keys, i);
+                e = map_find(ids, k, NULL);
+            }
+            int64_t iv = j->op == 4 ? 1 : j->fl ? 0 : geti(j->vals, i);
+            double fv = j->fl ? getf(j->vals, i) : 0;
+            if (e >= 0) {
+                if (k) mim_release(k);
+                int64_t t = (int64_t)MAP_VW(ids, e);
+                if (j->fl) facc[t] = group_f(j->op, facc[t], fv);
+                else iacc[t] = group_i(j->op, iacc[t], iv);
+                continue;
+            }
+            if (!k) k = mim_int(geti(j->keys, i));
+            if (g == room) group_room(&gkey, &iacc, &facc, room *= 2);
+            mim_retain(k); /* (one for the table, one for gkey) */
+            ids = group_add(ids, k, g);
+            gkey[g] = k;
+            facc[g] = fv;
+            iacc[g] = iv;
+            g++;
+        }
+        mim_release(ids);
+        j->ngroups[p] = g;
+        j->gkey[p] = gkey;
+        j->iacc[p] = iacc;
+        j->facc[p] = facc;
+    }
+}
+
+mim_val *mim_std_group_reduce(mim_val *keys, mim_val *vals, mim_val *opv) {
+    int64_t op = geti(opv, 0);
+    need(keys, "group");
+    if (op != 4) need(vals, "group");
+    if (keys->rank != 1 || (op != 4 && (vals->rank != 1 || vals->len != keys->len)))
+        mim_panic("⌸ with a reduction: the keys and the values must be lists of the same length");
+    if (op != 4 && (IS_HANDLES(vals) || vals->dtype == MIM_CHAR)) mim_panic("⌸ with a reduction: the values must be numbers");
+    int fl = op != 4 && IS_FLOAT(vals->dtype);
+    int64_t n = keys->len, parts = n / 16384;
+    if (parts > 64) parts = 64;
+    if (parts < 1) parts = 1;
+    group_job j = {keys, vals, n, (n + parts - 1) / parts, op, fl, NULL, NULL, NULL, NULL};
+    if (j.step < 1) j.step = 1;
+    j.ngroups = (int64_t *)calloc((size_t)parts, sizeof(int64_t));
+    j.gkey = (mim_val ***)calloc((size_t)parts, sizeof(mim_val **));
+    j.iacc = (int64_t **)calloc((size_t)parts, sizeof(int64_t *));
+    j.facc = (double **)calloc((size_t)parts, sizeof(double *));
+    if (!j.ngroups || !j.gkey || !j.iacc || !j.facc) mim_panic("out of memory");
+    parallel_for_grain(parts, 1, group_part, &j);
+    /* merged in part order: a key's first part decides its place */
+    int64_t total = 0;
+    for (int64_t p = 0; p < parts; p++) total += j.ngroups[p];
+    mim_val *ids = group_ids(total);
+    mim_val **gkey = (mim_val **)malloc(sizeof(mim_val *) * (size_t)(total + 1));
+    int64_t *iacc = (int64_t *)malloc(sizeof(int64_t) * (size_t)(total + 1));
+    double *facc = (double *)malloc(sizeof(double) * (size_t)(total + 1));
+    if (!gkey || !iacc || !facc) mim_panic("out of memory");
+    int64_t g = 0;
+    for (int64_t p = 0; p < parts; p++) {
+        for (int64_t t = 0; t < j.ngroups[p]; t++) {
+            mim_val *k = j.gkey[p][t];
+            int64_t e = map_find(ids, k, NULL);
+            if (e >= 0) {
+                mim_release(k);
+                int64_t u = (int64_t)MAP_VW(ids, e);
+                if (fl) facc[u] = group_f(op, facc[u], j.facc[p][t]);
+                else iacc[u] = group_i(op, iacc[u], j.iacc[p][t]);
+                continue;
+            }
+            mim_retain(k); /* (the part's reference goes to gkey) */
+            ids = group_add(ids, k, g);
+            gkey[g] = k;
+            facc[g] = j.facc[p][t];
+            iacc[g] = j.iacc[p][t];
+            g++;
+        }
+        free(j.gkey[p]);
+        free(j.iacc[p]);
+        free(j.facc[p]);
+    }
+    mim_release(ids);
+    mim_val *r = map_alloc(g);
+    for (int64_t t = 0; t < g; t++) map_put_raw(r, gkey[t], fl ? (vals->dtype == MIM_F32 ? mim_float32(facc[t]) : mim_float(facc[t])) : mim_int(iacc[t]));
+    free(gkey);
+    free(iacc);
+    free(facc);
+    free(j.ngroups);
+    free(j.gkey);
+    free(j.iacc);
+    free(j.facc);
+    return r;
+}
+
 /* contract_failed(message): a broken `requires` or `ensures` (status 101) */
 mim_val *mim_std_contract_failed(mim_val *message) {
     fflush(stdout);

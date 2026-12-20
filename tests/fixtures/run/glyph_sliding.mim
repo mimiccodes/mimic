@@ -1,0 +1,25 @@
+module main
+
+// ↕ (sliding): every run of n neighbours; followed by ¨, the windows are
+// read where they are used and never made.
+
+fn main() {
+    let xs = [1 2 3 4 5]
+    print(xs ↕ 3)
+    print(xs ↕ 1)
+    print(xs ↕ 5)
+    print(≢ (xs ↕ 6))
+    print(xs ↕ 3 ¨ (w => +/ w))
+    print(xs ↕ 2 ¨ (w => w[1] - w[0]))
+    print(xs ↕ 20 ¨ (w => +/ w))
+    let n = 2
+    print(xs ↕ n ¨ (w => ×/ w))
+    print([1.5 2.5 3.5] ↕ 2 ¨ (w => (+/ w) / 2.0))
+    print("abcd" ↕ 2)
+    print("abcd" ↕ 3 ¨ (s => s + "!"))
+    print(sliding([7 8 9], 2))
+    // a moving sum over a long list, in parallel
+    let big = ⍳ 1000000 ¨ (i => i % 7)
+    print(big ↕ 30 ¨ (w => +/ w) ▷ +/)
+    print(big ↕ 4 ¨ (w => ⌈/ w) ▷ +/)
+}

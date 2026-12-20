@@ -2798,8 +2798,12 @@ pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
         // ⌸ is the standard library's `group`: a map
         Prim::Group => Ty::Dyn,
         // not yet implemented (E0203 before types are inferred)
+        // a mask as long as the right argument
+        Prim::Find => Ty::Arr(El::Bool, 0),
+        // lists of lists, typed when the rewrite is (mimic_check::glyph_runs)
+        Prim::Windows | Prim::Stencil => Ty::Dyn,
         // (∘. ∙ ⍤ ⌹: crate::products, from all their arguments)
-        Prim::Find | Prim::Rank | Prim::Outer | Prim::Inner | Prim::Windows | Prim::Stencil | Prim::Solve => Ty::Dyn,
+        Prim::Rank | Prim::Outer | Prim::Inner | Prim::Solve => Ty::Dyn,
     }
 }
 
@@ -2833,6 +2837,12 @@ pub fn glyph_arg_error(p: &Program, prim: Prim, a: Ty, b: Ty) -> Option<(usize, 
         Prim::Encode if known(b) && !int(b) && !ints(b) => Some((1, format!("{name} encodes a whole number (or each of a list of them), not {}", show(p, b)))),
         Prim::Decode if known(a) && !int(a) && !ints(a) => Some((0, format!("{name} takes a whole-number base or a list of radices on its left, not {}", show(p, a)))),
         Prim::Decode if known(b) && !ints(b) => Some((1, format!("{name} takes a list of whole-number digits on its right, not {}", show(p, b)))),
+        Prim::Find if known(a) && !matches!(a, Ty::Arr(..)) => Some((0, format!("{name} looks for a list or a text (`[1 2] ⍷ xs`), not {}", show(p, a)))),
+        Prim::Find if known(b) && !matches!(b, Ty::Arr(..)) => Some((1, format!("{name} looks in a list or a text, not {}", show(p, b)))),
+        Prim::Windows if known(a) && !matches!(a, Ty::Arr(..)) => Some((0, format!("{name} takes the windows of a list or a text, not of {}", show(p, a)))),
+        Prim::Windows if known(b) && !int(b) => Some((1, format!("{name} takes a whole-number window length (`xs ↕ 3`), not {}", show(p, b)))),
+        Prim::Stencil if known(a) && !list(a) => Some((0, format!("{name} takes a list or a list of rows, not {}", show(p, a)))),
+        Prim::Stencil if known(b) && !matches!(b, Ty::Tup(_)) => Some((1, format!("{name} takes a size and a function: `img ⌺ (3, f)`, not {}", show(p, b)))),
         Prim::Sqrt if known(a) && !num(a) && !matches!(a, Ty::Arr(El::I64 | El::F64 | El::I32 | El::F32 | El::U8, _)) => Some((0, format!("{name} takes a number or a list of numbers, not {}", show(p, a)))),
         _ => None,
     }

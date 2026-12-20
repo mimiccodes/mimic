@@ -263,6 +263,9 @@ pub extern \"mimic\" {
 // with contracts still run in parallel.
 // flatten's fast way (see runtime/mimic_std.c): private to the prelude
 extern \"mimic\" pure {
+    // `keys ⌸ values ▷ +/` and the like (op: 0 +/, 1 ⌈/, 2 ⌊/, 3 ×/, 4
+    // the count): a table per core, merged in order (mimic_check::glyph_runs)
+    fn group_reduce(keys: any, values: any, op: any) -> any
     fn flat_plain(xss: any) -> bool
     fn concat_plain(xss: any) -> [any]
 }
@@ -637,6 +640,29 @@ pub module set {
         of(xs ⌿ (xs ¨ (x => not super::has(b, x))))
     }
 }
+
+// ---- ⍷ and ↕ (mimic_check::glyph_runs) -------------------------------------
+
+// Does `pat` start at `i` of `xs`? (compared up to the first difference)
+pub fn __glyph_run_at(pat, xs, i) {
+    let m = ≢ pat
+    if i + m > ≢ xs { false } else {
+        let mut j = 0
+        while j < m and xs[i + j] == pat[j] { j += 1 }
+        j == m
+    }
+}
+// pat ⍷ xs: where pat starts as a run in xs (a mask as long as xs)
+pub fn __glyph_occurs(pat, xs) { ⍳ (≢ xs) ¨ (i => __glyph_run_at(pat, xs, i)) }
+// the standard library's, under names a program's own functions cannot hide
+pub fn __glyph_text_slice(s, a, b) { slice(s, a, b) }
+pub fn __glyph_concat(xs, ys) { concat(xs, ys) }
+// keys ⌸ values ▷ +/ (⌈/ ⌊/ ×/, the count): the runtime's, a table per core
+pub fn __glyph_group_reduce(ks, vs, op) { group_reduce(ks, vs, op) }
+// xs ↕ n: every run of n neighbours, as many as ≢ xs - n + 1 (none when
+// n is longer than xs)
+pub fn __glyph_windows(xs, n) { ⍳ (0 ⌈ ((≢ xs) - n + 1)) ¨ (i => ⍳ n ¨ (j => xs[i + j])) }
+pub fn __glyph_windows_text(s, n) { ⍳ (0 ⌈ ((≢ s) - n + 1)) ¨ (i => slice(s, i, i + n)) }
 
 // `s` widened to `width` characters with `fill` in front (or after).
 pub fn pad_start(s: str, width: i64, fill: str = \" \") -> str { text_pad_start(s, width, fill) }

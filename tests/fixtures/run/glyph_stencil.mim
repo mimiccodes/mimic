@@ -1,0 +1,32 @@
+module main
+
+// ⌺ (stencil): f of each element's neighbourhood; on a list of rows, the
+// k×k neighbourhood row by row; a read past an edge takes the edge's element.
+
+fn main() {
+    print([1 5 2 8 3] ⌺ (3, nb => ⌈/ nb))
+    print([1 5 2 8 3] ⌺ (3, nb => nb))
+    print([1 2 3] ⌺ (1, nb => nb))
+    print([1 2 3] ⌺ (5, nb => +/ nb))
+    print([4] ⌺ (3, nb => nb))
+    let k = 3
+    print([1 2 3 4] ⌺ (k, nb => +/ nb))
+    print([1 2 3 4] ⌺ (2, nb => nb))
+    let img = [[0 0 0 0] [0 9 9 0] [0 9 9 0] [0 0 0 0]]
+    print(img ⌺ (3, nb => (+/ nb) div 9))
+    print(img ⌺ (3, nb => nb[4]))
+    let w = [1 2 1 2 4 2 1 2 1]
+    print(img ⌺ (3, nb => (+/ (w × nb)) div 16))
+    print([[1 2] [3 4]] ⌺ (3, nb => nb))
+    print([[1 2 3]] ⌺ (5, nb => +/ nb))
+    print(img ⌺ (k, nb => ⌈/ nb))
+    let pair = (3, nb => +/ nb)
+    print([1 1 1] ⌺ pair)
+    print(stencil([5 6], (3, nb => nb[0])))
+    // bytes, as an image is held
+    let px = ⍳ 4 ¨ (y => bytes::from(⍳ 5 ¨ (x => (x * 50 + y * 20) % 256)))
+    print(px ⌺ (3, nb => ⌊/ nb))
+    let big = ⍳ 300 ¨ (y => bytes::from(⍳ 400 ¨ (x => (x * 7 + y * 13) % 256)))
+    let g = [1 4 6 4 1 4 16 24 16 4 6 24 36 24 6 4 16 24 16 4 1 4 6 4 1]
+    print(big ⌺ (5, nb => (+/ (g × nb)) div 256) ¨ (r => +/ r) ▷ +/)
+}
