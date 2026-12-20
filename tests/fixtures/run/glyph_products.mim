@@ -1,0 +1,62 @@
+module main
+
+fn plus(a, b) { a + b }
+
+fn main() {
+    // outer products: operators, a named function, a lambda, texts
+    print([1 2 3] ∘.× [10 20])
+    print([1 2 3] ∘.+ [0.5 1.5])
+    print([1 2 3] ∘.== [2 3])
+    print([1 2] ∘.plus [10 20 30])
+    print(["a" "b"] ∘.((s, n) => "{s}{n}") [1 2])
+    print([] ∘.× [1 2])
+    print(≢ ([1 2] ∘.× []))
+    // inner products of vectors
+    print([1.0 2.0 3.0] +∙× [4.0 5.0 6.0])
+    print([1 2 3] +∙× [4 5 6])
+    print([1 2 3] ⌈∙+ [4 5 6])
+    print([1 2 3] plus∙× [4 5 6])
+    print([1 2 3] +∙((a, b) => a * b - 1) [4 5 6])
+    print([1 2 3] ∧∙< [2 3 4])
+    // of matrices (lists of rows)
+    let a = [[1.0 2.0] [3.0 4.0]]
+    let b = [[5.0 6.0] [7.0 8.0]]
+    print(a +∙× b)
+    print([[1 2] [3 4]] +∙× [[1 0] [0 1]])
+    print(a ⌊∙+ b)
+    print(a plus∙× b)
+    print(a +∙× [1.0 1.0])
+    print([1.0 1.0] +∙× a)
+    print([[1.0 2.0 3.0]] +∙× [[1.0] [2.0] [3.0]])
+    let dist = [[0 4 1] [4 0 2] [1 2 0]]
+    print(dist ⌊∙+ dist)
+    // of matrices made by ⥊
+    let q = [1.0 2.0 3.0 4.0] ⥊ [2 2]
+    print(q +∙× q)
+    print(q ⌈∙+ q)
+    print(q +∙× [1.0 1.0])
+    // rank: a matrix's rows, its numbers
+    let m = ⍳ 6 ⥊ [2 3]
+    print(m ⍤ 1 ¨ (row => +/ row))
+    print(m ⍤ 1 ¨ (px => px[0]))
+    print(m ⍤ 0)
+    print(m ⍤ ¯1 ¨ (row => ⌈/ row))
+    print(≢ (m ⍤ 2))
+    print(a ⍤ 1 ¨ (row => +/ row))
+    print(a ⍤ 0)
+    print([1 2 3] ⍤ 0 ¨ (x => x * 2))
+    print(⍳ 24 ⥊ [2 3 4] ⍤ 1 ¨ (row => +/ row))
+    // solve and invert (numbers whose eliminations are exact)
+    let t = [[2.0 1.0] [0.0 4.0]]
+    print([4.0 8.0] ⌹ t)
+    print([[4.0 2.0] [8.0 4.0]] ⌹ t)
+    print(⌹ t)
+    print(⌹ [[2 1] [0 4]])
+    print(⌹ [[0.0 1.0] [1.0 0.0]])
+    print(t +∙× (⌹ t))
+    print(⌹ [[2.0]])
+    let u = [2.0 1.0 0.0 4.0] ⥊ [2 2]
+    print(⌹ u)
+    print([4.0 8.0] ⌹ u)
+    print(⌹ (⍳ 3 ¨ (i => ⍳ 3 ¨ (j => if i == j { 2.0 } else { 0.0 }))))
+}
