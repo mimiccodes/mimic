@@ -64,7 +64,9 @@ impl<'ctx> Cg<'ctx, '_> {
                 if let Some((_, r)) = env.iter().rev().find(|(n, _)| *n == p[0]) {
                     return *r;
                 }
-                if !env.is_empty() {
+                // (a function followed into names nothing of the caller's;
+                // anything else not in `env` is the function's variable)
+                if followed(env) {
                     return None;
                 }
                 self.lookup(&p[0]).filter(|l| !l.mutable)?.range
@@ -94,6 +96,15 @@ impl<'ctx> Cg<'ctx, '_> {
                     && let Some(r) = self.ratio_range(lhs, rhs, env, depth, &[])
                 {
                     return Some(r);
+                }
+                // two numbers that differ by a constant (same.rs: `q[4] - p`
+                // reading the same pixel)
+                if *op == BinOp::Sub
+                    && !followed(env)
+                    && self.ty_of(e) == crate::Ty::I64
+                    && let Some(d) = self.same_diff(lhs, rhs, env)
+                {
+                    return Some((d, d));
                 }
                 let a = self.range_in(lhs, env, depth);
                 let b = self.range_in(rhs, env, depth);
@@ -125,7 +136,25 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             // `⍳ n ¨ (j => e) ▷ +/`: n times e's range, at most
             ExprKind::Prim { prim: Prim::Sum, args } if args.len() == 1 => {
-                let ExprKind::Prim { prim: Prim::Each, args: each } = &args[0].kind else { return None };
+                // (a list named: what it was made by, read where it was)
+                let (arg, env) = match &args[0].kind {
+                    ExprKind::Path(p) if p.len() == 1 && last_entry(env, &p[0]).is_none() && !followed(env) => match self.list_def(&p[0]) {
+                        Some(d) => (d, &[][..]),
+                        None => (&args[0], env),
+                    },
+                    _ => (&args[0], env),
+                };
+                let ExprKind::Prim { prim: Prim::Each, args: each } = &arg.kind else {
+                    // `+/ xs`: its length times the range of its numbers
+                    let (nl, nh) = self.list_len(arg, env, depth)?;
+                    let (lo, hi) = self.list_elems(arg, env, depth)?;
+                    if nl < 0 {
+                        return None;
+                    }
+                    let lo = if lo < 0 { lo.checked_mul(nh)? } else { lo.checked_mul(nl)? };
+                    let hi = if hi > 0 { hi.checked_mul(nh)? } else { hi.checked_mul(nl)? };
+                    return Some((lo, hi));
+                };
                 let (ExprKind::Prim { prim: Prim::Iota, args: n }, ExprKind::Lambda { params, body }) = (&each[0].kind, &each.get(1)?.kind) else { return None };
                 let ([n], [j]) = (&n[..], &params[..]) else { return None };
                 let (nl, nh) = self.range_in(n, env, depth)?;
@@ -765,6 +794,44 @@ impl<'ctx> Cg<'ctx, '_> {
         b.tail.as_ref().is_some_and(|t| self.is_num(t, &env, depth))
     }
 
+    /// What the list variable `name` (not `mut`) was made by, when known:
+    /// a map about to be computed where it is used, or a `let`'s value
+    /// (same.rs).
+    fn list_def(&self, name: &str) -> Option<&Expr> {
+        if let Some(x) = self.lazy_expr(name) {
+            return Some(x);
+        }
+        let l = self.lookup(name).filter(|l| !l.mutable && matches!(l.ty, crate::Ty::Arr(..)))?;
+        self.let_expr(l.slot)
+    }
+
+    /// The range of the length of the list `e`, when known: a map over
+    /// `⍳ n` (n's range) or over a list (its length), arithmetic on lists
+    /// (either's), a literal, a list named (what it was made by).
+    fn list_len(&self, e: &Expr, env: &[(String, Option<Range>)], depth: u32) -> Option<Range> {
+        if followed(env) || depth == 0 {
+            return None;
+        }
+        match &e.kind {
+            ExprKind::Array(xs) => Some((xs.len() as i64, xs.len() as i64)),
+            ExprKind::Prim { prim: Prim::Each, args } if args.len() == 2 => match &args[0].kind {
+                ExprKind::Prim { prim: Prim::Iota, args: n } if n.len() == 1 => self.range_in(&n[0], env, depth).filter(|r| r.0 >= 0),
+                _ => self.list_len(&args[0], env, depth - 1),
+            },
+            ExprKind::Binary { lhs, rhs, .. } => {
+                let list = |x: &Expr| matches!(self.ty_of(x), crate::Ty::Arr(..));
+                match (list(lhs), list(rhs)) {
+                    (true, true) => self.list_len(lhs, env, depth - 1).or_else(|| self.list_len(rhs, env, depth - 1)),
+                    (true, false) => self.list_len(lhs, env, depth - 1),
+                    (false, true) => self.list_len(rhs, env, depth - 1),
+                    _ => None,
+                }
+            }
+            ExprKind::Path(p) if p.len() == 1 && last_entry(env, &p[0]).is_none() => self.list_len(self.list_def(&p[0])?, &[], depth - 1),
+            _ => None,
+        }
+    }
+
     /// The range of the numbers the list `e` holds, when known: a list of
     /// bytes, a name of the block (its entry), a variable's (`elems_of`), a
     /// literal, a map (its function's range), a sorted or reversed list
@@ -788,10 +855,14 @@ impl<'ctx> Cg<'ctx, '_> {
                     if let Some(xs) = self.lazy_expr(&p[0]).and_then(const_list) {
                         return Some((*xs.iter().min()?, *xs.iter().max()?));
                     }
-                    if self.lazy_expr(&p[0]).is_some() {
-                        return None;
+                    // (a map about to be computed where it is used: its
+                    // function's range, read where the map was written)
+                    if let Some(x) = self.lazy_expr(&p[0]) {
+                        return self.list_elems(x, &[], depth);
                     }
-                    self.elems_of(e)
+                    // (else the variable's: set where it was bound, or what
+                    // it was bound to)
+                    self.elems_of(e).or_else(|| self.list_elems(self.list_def(&p[0])?, &[], depth))
                 }
             },
             ExprKind::Field { .. } => self.elems_of(e),
