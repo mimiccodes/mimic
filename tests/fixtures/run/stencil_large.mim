@@ -1,0 +1,33 @@
+module main
+
+// A neighbourhood longer than 16 (5×5, 7×7) read once by `weights × nb ▷
+// +/` is summed as it is read (never made per element), the same numbers
+// as the reads written with indices; a map bound by `let` and read once is
+// read where it is used.
+
+fn at(img: [[i64]], y: i64, x: i64) -> i64 {
+    let r = img[(0 ⌈ y) ⌊ ((≢ img) - 1)]
+    r[(0 ⌈ x) ⌊ ((≢ r) - 1)]
+}
+
+fn main() {
+    let img = ⍳ 9 ¨ (y => ⍳ 11 ¨ (x => (x * 7 + y * 13 + x * y % 5) % 17))
+    let g = [1 4 6 4 1 4 16 24 16 4 6 24 36 24 6 4 16 24 16 4 1 4 6 4 1]
+    let a = img ⌺ (5, nb => +/ (g × nb))
+    let b = ⍳ 9 ¨ (y => ⍳ 11 ¨ (x => ⍳ 25 ¨ (j => g[j] * at(img, y + j div 5 - 2, x + j % 5 - 2)) ▷ +/))
+    print(a)
+    print(all(⍳ 9 ¨ (y => all(a[y] == b[y]))))
+    let w7 = ⍳ 49 ¨ (j => j % 3 + 1)
+    print(img ⌺ (7, nb => (+/ (w7 × nb)) div 49) ¨ (r => +/ r))
+    // (a list of the program's own times a map: the map's 6 steps)
+    let k = [3 1 4 1 5 9]
+    print(⍳ 4 ¨ (i => {
+        let m = ⍳ 6 ¨ (j => (i + j) % 4)
+        +/ (k × m)
+    }))
+    // (read twice: made once)
+    print(⍳ 3 ¨ (i => {
+        let m = ⍳ 20 ¨ (j => i * j)
+        (+/ m) + (⌈/ m)
+    }))
+}

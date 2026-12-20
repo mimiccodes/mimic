@@ -571,7 +571,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             .run_passes(&format!("default<O{}>", settings.opt_level.min(3)), &tm, PassBuilderOptions::create())
             .s()?;
         if cg.hoist_rows()? {
-            cg.module.run_passes("function(instcombine,gvn,loop-mssa(licm),early-cse,simplifycfg,instcombine)", &tm, PassBuilderOptions::create()).s()?;
+            cg.module.run_passes("function(instcombine<no-verify-fixpoint>,gvn,loop-mssa(licm),early-cse,simplifycfg,instcombine<no-verify-fixpoint>)", &tm, PassBuilderOptions::create()).s()?;
         }
         // a kernel's checks against the edges of what it reads (a grid's
         // neighbours, `xs[i + 1]`; the rows it reads hoisted first, above):

@@ -886,9 +886,13 @@ impl<'ctx> Cg<'ctx, '_> {
         self.common_len(&plan.lens)
     }
 
+    /// A length written in the program (`⍳ 25`) is the one taken, the
+    /// others checked against it: `g × (⍳ 25 ¨ f) ▷ +/` with `g` a list held
+    /// in a variable is then a loop of 25 steps known when compiling, which
+    /// LLVM writes out (`inline_loop`), not one as long as `g` turns out.
     fn common_len(&self, lens: &[IntValue<'ctx>]) -> R<IntValue<'ctx>> {
-        let n = *lens.first().ok_or("internal compiler error: a fused expression without arrays")?;
-        for l in &lens[1..] {
+        let n = *lens.iter().find(|l| l.get_zero_extended_constant().is_some()).or(lens.first()).ok_or("internal compiler error: a fused expression without arrays")?;
+        for l in lens.iter().filter(|l| **l != n) {
             let ne = self.b.build_int_compare(IntPredicate::NE, n, *l, "").s()?;
             self.panic_if(ne, "length mismatch between arrays in an elementwise operation")?;
         }
@@ -3548,8 +3552,13 @@ impl<'ctx> Cg<'ctx, '_> {
     /// May `let name = value` stay unmaterialised? Only when `value` is a
     /// fusible expression over immutable inputs (cheap and pure to recompute)
     /// and every later use of `name` sits inside a fused expression.
+    /// A map (`⍳ k ¨ (j => …)`, whose function may stop the program: a read
+    /// out of range) too when it is read once, where it is always reached,
+    /// with nothing done before that read that the program would show (see
+    /// [`Self::read_once_first`]): a neighbourhood of 25 read once by `g × nb
+    /// ▷ +/` is then summed as it is read, never made per pixel.
     pub(crate) fn lazy_candidate(&mut self, name: &str, value: &Expr, rest: &[Stmt], tail: Option<&Expr>) -> bool {
-        if !self.is_fae(value) || !self.trivially_pure(value) {
+        if !self.is_fae(value) || !(self.trivially_pure(value) || (matches!(&value.kind, ExprKind::Prim { prim: Prim::Each, .. }) && self.read_once_first(name, rest, tail))) {
             return false;
         }
         // (a loop after it may change what it reads, or read it at every
@@ -3588,6 +3597,118 @@ impl<'ctx> Cg<'ctx, '_> {
             };
         });
         n
+    }
+
+    /// Is `name` read exactly once in `rest`/`tail`, never under a branch
+    /// (`if`, `match`, `and`/`or`'s right side, a loop's body, a function
+    /// value), with no call of a function that has effects (or that this
+    /// cannot tell) met before it, reading in order? Then a failure inside
+    /// the value read there is reported at that read, before anything the
+    /// program shows, as it would be where the value is bound (a failure of
+    /// another part of the same computation may come first).
+    fn read_once_first(&self, name: &str, rest: &[Stmt], tail: Option<&Expr>) -> bool {
+        let names = |x: &Expr| matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name);
+        // count the reads; `cond`: one is under a branch (or in a form not
+        // looked into, which counts as one)
+        fn reads(e: &Expr, under: bool, n: &mut usize, cond: &mut bool, names: &dyn Fn(&Expr) -> bool) {
+            let mut go = |x: &Expr, u: bool| reads(x, u, n, cond, names);
+            if names(e) {
+                *n += 1;
+                *cond |= under;
+                return;
+            }
+            match &e.kind {
+                ExprKind::If { cond: c, then, els } => {
+                    go(c, under);
+                    then.walk(&mut |x| {
+                        if names(x) {
+                            go(x, true);
+                        }
+                    });
+                    if let Some(x) = els {
+                        go(x, true);
+                    }
+                }
+                ExprKind::Binary { op: BinOp::And | BinOp::Or, lhs, rhs } => {
+                    go(lhs, under);
+                    go(rhs, true);
+                }
+                ExprKind::Binary { lhs, rhs, .. } | ExprKind::Index { base: lhs, index: rhs } => {
+                    go(lhs, under);
+                    go(rhs, under);
+                }
+                ExprKind::Unary { expr, .. } | ExprKind::Field { base: expr, .. } => go(expr, under),
+                ExprKind::Prim { args, .. } | ExprKind::Array(args) | ExprKind::Tuple(args) => args.iter().for_each(|a| go(a, under)),
+                ExprKind::Call { callee, args } => {
+                    go(callee, under);
+                    args.iter().for_each(|a| go(a, under));
+                }
+                ExprKind::Block(b) => {
+                    for st in &b.stmts {
+                        match st {
+                            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } | Stmt::Expr(value) => go(value, under),
+                            other => {
+                                let one = Block { stmts: vec![other.clone()], tail: None, span: b.span };
+                                one.walk(&mut |x| {
+                                    if names(x) {
+                                        go(x, true);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    if let Some(t) = &b.tail {
+                        go(t, under);
+                    }
+                }
+                // (a match, a function value, anything else: a read in it
+                // is taken as under a branch)
+                _ => e.walk(&mut |x| {
+                    if names(x) {
+                        *n += 1;
+                        *cond = true;
+                    }
+                }),
+            }
+        }
+        let (mut n, mut cond) = (0usize, false);
+        let body = Block { stmts: rest.to_vec(), tail: tail.map(|t| Box::new(t.clone())), span: tail.map_or(mimic_syntax::Span::default(), |t| t.span) };
+        let whole = Expr { kind: ExprKind::Block(body), span: mimic_syntax::Span::default() };
+        reads(&whole, false, &mut n, &mut cond, &names);
+        if n != 1 || cond || super::owned::in_loop(name, rest, tail) {
+            return false;
+        }
+        // no call with effects met before the read (in reading order: a
+        // call is met before its arguments, so a read inside a call's
+        // arguments counts that call)
+        let module = self.cur_fid.map(|f| self.p.fns[f].module);
+        let effects = |x: &Expr| -> bool {
+            let f = match &x.kind {
+                ExprKind::Call { callee, .. } => callee,
+                ExprKind::Prim { prim: Prim::Each, args } if matches!(args.get(1).map(|a| &a.kind), Some(ExprKind::Path(_))) => &args[1],
+                _ => return false,
+            };
+            let ExprKind::Path(path) = &f.kind else { return true };
+            match module.and_then(|m| self.p.lookup(m, path)) {
+                Some(mimic_check::Resolved::Fn(g)) => {
+                    !(self.purity.fns.get(g).copied().unwrap_or(false) && !self.purity.fn_params.get(g).is_some_and(|ps| ps.iter().any(|x| *x)))
+                }
+                _ => true,
+            }
+        };
+        let mut seen = false;
+        let mut bad = false;
+        whole.walk(&mut |x| {
+            if seen {
+                return;
+            }
+            if names(x) {
+                seen = true;
+            } else if effects(x) {
+                bad = true;
+            }
+        });
+        !bad
     }
 
     fn trivially_pure(&self, e: &Expr) -> bool {

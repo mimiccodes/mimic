@@ -1,0 +1,4 @@
+Changed
+- A neighbourhood longer than 16 (`img ⌺ (5, nb => +/ (g × nb))`, a 5×5 Gaussian) is summed as it is read instead of being made as a list for every pixel: a map bound by `let` and read once, where it is always reached and nothing the program shows comes first, is read where it is used, and a fused loop with a length written in the program (`g × (⍳ 25 ¨ f)`) runs that length, written out by LLVM. The 5×5 Gaussian written with `⌺` goes from 900 to 511 million instructions on one core.
+- New corpus program `bench/filters_stencil`: `bench/filters`' five image filters (box, Gaussian, Sobel, median, bilateral) written with `⌺` and no index into the image, with the same output as C.
+- A program whose kernels' rows are hoisted no longer stops compiling with an LLVM error ("Instruction Combining … did not reach a fixpoint"), met by `bench/filters_stencil` with this change.
