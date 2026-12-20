@@ -16,7 +16,7 @@ description: The glyphs, words and digraphs added in 0.4.5 to 0.4.7, what each m
 
 ## The array core (0.4.5)
 
-Digraphs are case-sensitive. The words and digraphs first proposed here were changed where they clashed with what exists now: the digraphs `\A \D \w \E \F \I \L \O \W \B \V` became keywords' (`as`, `mut`, `with`, `extern`, `for`, `use`, `return`, `while`, `unsafe`, `break`, `trusted`), and a primitive's word is reserved, so a word that programs and the standard library use as a name (`find`, `select`, `rank`, `windows`, `encode`, `decode`, `solve`, `inner`, `grade`) would have stopped them compiling. `in` stays: it is also the word `for` reads (`for x in xs`, `∀ x ∊ xs`). `group` is the standard library's `group(keys, values)`, which `⌸` is.
+Digraphs are case-sensitive. The words and digraphs first proposed here were changed where they clashed with what exists now: the digraphs `\A \D \w \E \F \I \L \O \W \B \V` became keywords' (`as`, `mut`, `with`, `extern`, `for`, `use`, `return`, `while`, `unsafe`, `break`, `trusted`), and a primitive's word is reserved, so a word that programs and the standard library use as a name (`find`, `select`, `rank`, `windows`, `encode`, `decode`, `solve`, `inner`, `grade`) would have stopped them compiling. `in` stays: it is also the word `for` reads (`for x in xs`, `∀ x ∊ xs`). `group` is the standard library's `group(keys, values)`, which `⌸` is. The owner approved these words and digraphs on 2026-12-20.
 
 | Glyph | Word | Digraph | Arity | Meaning | Fuses as |
 |---|---|---|---|---|---|
