@@ -1,0 +1,8 @@
+// expect-error: E0601 cannot assign twice to immutable variable `x`
+module main
+fn main() {
+    let mut t = 1
+    let x = 0
+    (t, x) = (2, 3)
+    print(t + x)
+}

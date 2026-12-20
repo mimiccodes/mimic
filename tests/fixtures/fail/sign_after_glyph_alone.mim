@@ -1,0 +1,6 @@
+// expect-error: E0201 expected an expression, found `)`
+module main
+fn main() {
+    let xs = [1 2 3]
+    print(xs ↓ -)
+}

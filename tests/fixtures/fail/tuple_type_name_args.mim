@@ -1,0 +1,7 @@
+// expect-error: E0402 `Pair` takes 2 type argument(s), got 1
+module main
+type Pair[A, B] = (A, B)
+fn main() {
+    let p: Pair[i64] = (1, 2)
+    print(p.0)
+}

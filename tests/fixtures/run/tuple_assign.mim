@@ -1,0 +1,37 @@
+module main
+
+fn step(t: i64) -> (i64, i64) {
+    (t + 1, t * 2)
+}
+
+fn swap(a: [i64], b: [i64]) -> ([i64], [i64]) {
+    (b, a)
+}
+
+type P = { x: i64, y: i64 }
+
+fn main() {
+    let mut t = 1
+    let mut x = 0
+    (t, x) = step(t)
+    print("{t} {x}")
+    // in a loop, and the places inside a list and a record
+    let mut xs = [0 0 0]
+    let mut p = P { x: 0, y: 0 }
+    for i in 0 ‥ 3 {
+        (t, xs[i]) = step(t)
+        (p.x, _) = (p.x + t, 99)
+    }
+    print("{t} {xs} {p.x}")
+    // lists change hands
+    let mut a = [1 2]
+    let mut b = [3]
+    (a, b) = swap(a, b)
+    print("{a} {b}")
+    // nested
+    let mut c = 0
+    ((t, x), c) = ((1, 2), 3)
+    print("{t} {x} {c}")
+    (t, x) ↩ (x, t)
+    print("{t} {x}")
+}

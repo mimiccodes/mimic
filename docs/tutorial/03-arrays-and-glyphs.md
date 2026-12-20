@@ -101,6 +101,7 @@ fn main() {
 How the pieces work:
 * **The pipe.** `▷` (or `|>`) passes the value on its left as the first argument of what follows: `xs ▷ take(3)` is `take(xs, 3)`.
 * **Prefix primitives** bind to the next value only: `⍳ 5 + 1` is `(⍳ 5) + 1`.
+* **Signs.** After a glyph, `-` is the sign of what follows: `xs ↓ -1` drops the last element, the same as `xs ↓ ¯1`.
 
 ## Typing glyphs
 
