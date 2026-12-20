@@ -477,6 +477,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         take_var: None,
         take_fields: Vec::new(),
         no_iota_join: false,
+        reduce_outlined: false,
         took_var: false,
         map_cells: Vec::new(),
         move_at: Default::default(),
@@ -1175,6 +1176,10 @@ struct Cg<'ctx, 'p> {
     ir_dual: HashSet<u32>,
     parts_mode: bool,
     tail_ctx: bool,
+    /// The function being compiled made a reduction's parallel way a
+    /// function of its own (fuse.rs): its length was not known when
+    /// compiling
+    reduce_outlined: bool,
     want_parts_site: Option<usize>,
     parts_result: Option<inkwell::values::StructValue<'ctx>>,
     /// The loops (`while`, `for`) being compiled, innermost last: where
@@ -1931,10 +1936,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 let mut at = bb.get_first_instruction();
                 while let Some(i) = at {
                     at = i.get_next_instruction();
+                    // (not one kept apart on purpose, `noinline`: a
+                    // reduction's parallel way, fuse.rs, which stays a call
+                    // known to change nothing the loop reads)
                     if i.get_opcode() == InstructionOpcode::Call
                         && let Ok(c) = inkwell::values::CallSiteValue::try_from(i)
                         && let Some(g) = c.get_called_fn_value()
                         && g.count_basic_blocks() > 0
+                        && g.get_enum_attribute(inkwell::attributes::AttributeLoc::Function, inkwell::attributes::Attribute::get_named_enum_kind_id("noinline")).is_none()
                     {
                         out.push((c, g));
                     }
@@ -3991,6 +4000,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(entry);
         self.dbg_enter(fv, &path, Some(self.cur_mod), decl.span.line, false);
         self.scopes = vec![Vec::new()];
+        self.reduce_outlined = false;
         self.dual = None;
         self.dual_lets = if matches!(kind, Kind::Plain | Kind::Seq) && self.chars_mode.is_none() && self.regs_mode.is_none() && !self.parts_mode { self.dual_lets(k) } else { HashSet::new() };
         self.fj_begin(fv, kind, decl)?;
@@ -4217,6 +4227,22 @@ impl<'ctx> Cg<'ctx, '_> {
         self.body_exit = None;
         if !self.terminated() {
             self.ret(v)?;
+        }
+        // a function that is one reduction over a map of a length known only
+        // when running, `⍳ ≢ xs ¨ (i => …) ▷ gather(|)` (an automaton's
+        // step): its body put where it is called, so a loop calling it reads
+        // the lists it is lent once, not at every call; its parallel way
+        // stays a call of its own (fuse.rs). (A length known when compiling
+        // makes one loop LLVM writes out, no parallel way: not forced, as
+        // a loop of a known count around it could be written out whole.)
+        if kind == Kind::Plain
+            && std::mem::take(&mut self.reduce_outlined)
+            && !self.plan.entered.contains(&k.0)
+            && decl.body.stmts.is_empty()
+            && let Some(ExprKind::Prim { prim: Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum | Prim::Gather, args }) = decl.body.tail.as_deref().map(|t| &t.kind)
+            && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Prim { prim: Prim::Each, .. }))
+        {
+            fv.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0));
         }
         // (after the return: its releases check for null too)
         self.tail_calls.clear();
