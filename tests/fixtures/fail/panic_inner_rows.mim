@@ -1,0 +1,8 @@
+// expect-panic: ∙ (inner_product): a row of the left matrix has 2 numbers, the right matrix 3 rows
+module main
+fn rows(n) { ⍳ n ¨ (i => ⍳ 2 ¨ (j => 1.0 * (i + j))) }
+fn main() {
+    let a = rows(2)
+    let b = rows(3)
+    print(a +∙× b)
+}

@@ -1,0 +1,3 @@
+// expect-error: E0401 `⌹` (matdiv) solves for a vector or a matrix of right-hand sides, not
+module main
+fn main() { print("ab" ⌹ [[2.0 0.0] [0.0 2.0]]) }
