@@ -420,7 +420,6 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         elems,
         elem_slots: HashMap::new(),
         ir_elems: HashMap::new(),
-        ir_hdr: HashMap::new(),
         const_slots: HashMap::new(),
         ir_consts: HashMap::new(),
         ir_rows: HashMap::new(),
@@ -1068,9 +1067,6 @@ struct Cg<'ctx, 'p> {
     elem_slots: HashMap<PointerValue<'ctx>, range::Range>,
     /// an IR list value → the range of its numbers
     ir_elems: HashMap<u32, range::Range>,
-    /// a list parameter the IR function only borrows → its header's kind
-    /// word and length, read once where the function starts
-    ir_hdr: HashMap<u32, (IntValue<'ctx>, IntValue<'ctx>)>,
     /// a list variable's slot → its numbers, when it is a literal of
     /// numbers written out (`let g = [1 4 6 4 1]`): range.rs reads an
     /// element at a place known when compiling as that number

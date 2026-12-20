@@ -32,17 +32,6 @@ fn takes(r: &Region, n: u32) -> bool {
     r.insts.iter().any(|i| matches!(i.op, Op::Take(m) if m == n) || i.op.regions().into_iter().any(|g| takes(g, n)))
 }
 
-/// Whether a loop in the region (or one inside it) reads `v`: a list
-/// parameter worth its header read once, before (a function that reads it
-/// outside loops only would read the header at its start for nothing on
-/// paths that never read it: `diff` +3% instructions).
-fn read_in_loop(r: &Region, v: mimic_ir::Val) -> bool {
-    r.insts.iter().any(|i| match &i.op {
-        Op::Loop { .. } => i.op.regions().iter().any(|g| g.mentions(v)),
-        op => op.regions().into_iter().any(|g| read_in_loop(g, v)),
-    })
-}
-
 /// A region that only yields a truth value written in the program.
 fn const_bool(r: &Region) -> Option<bool> {
     match (r.insts.as_slice(), r.result) {
@@ -447,7 +436,6 @@ impl<'ctx> Cg<'ctx, '_> {
         // them is the function's own)
         let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems), std::mem::take(&mut self.ir_ranges0), std::mem::take(&mut self.ir_chars));
         let saved_consts = std::mem::take(&mut self.ir_consts);
-        let saved_hdr = std::mem::take(&mut self.ir_hdr);
         let saved_rows = std::mem::take(&mut self.ir_rows);
         let saved_dual = (std::mem::take(&mut self.ir_dual), self.dual.take());
         self.ir_dual = self.ir_dual_vals(f);
@@ -475,7 +463,6 @@ impl<'ctx> Cg<'ctx, '_> {
         self.ir_loops = saved_loops;
         (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0, self.ir_chars) = saved;
         self.ir_rows = saved_rows;
-        self.ir_hdr = saved_hdr;
         self.ir_consts = saved_consts;
         (self.ir_dual, self.dual) = saved_dual;
         r
@@ -726,18 +713,6 @@ impl<'ctx> Cg<'ctx, '_> {
                     let l = self.scopes[0].iter().find(|l| l.name == *name).ok_or("internal compiler error: IR parameter without a slot")?;
                     let (slot, lt) = (l.slot, l.ty);
                     let bv = self.b.build_load(self.repr(lt), slot, name).s()?;
-                    // a list of numbers the function only borrows: nothing
-                    // changes it while the function runs, so its header is
-                    // read here, once, not again at each read of it in a
-                    // loop (where a call or a store may come between)
-                    if crate::fuse::index_el(lt).is_some() && bv.is_pointer_value() && self.regs_param != Some(*n as usize) && !takes(&f.body, *n) && read_in_loop(&f.body, i.dst) {
-                        let (i64t, p) = (self.ctx.i64_type(), bv.into_pointer_value());
-                        let kind = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 1, "").s()?, "kind").s()?;
-                        self.tbaa(kind, "header")?;
-                        let len = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?;
-                        self.tbaa(len, "header")?;
-                        self.ir_hdr.insert(i.dst.0, (kind.into_int_value(), len.into_int_value()));
-                    }
                     self.val_of(bv, lt, false)
                 }
                 // a parameter taken over: owned by the IR from here (its slot
@@ -1077,7 +1052,6 @@ impl<'ctx> Cg<'ctx, '_> {
                 // a list's length, from its header (a list passed in: never
                 // owned here, so nothing to release)
                 Op::Len(v) if self.reg_lists.contains_key(&v.0) => V::I(self.reg_lists[&v.0].1),
-                Op::Len(v) if self.ir_hdr.contains_key(&v.0) => V::I(self.ir_hdr[&v.0].1),
                 Op::Len(v) => {
                     let b = self.boxed(get(vals, *v)?)?;
                     let p = self.basic(b).into_pointer_value();
@@ -1685,14 +1659,7 @@ impl<'ctx> Cg<'ctx, '_> {
                             _ => crate::range::Bound::Unknown,
                         },
                     };
-                    let x = if matches!(el, El::Obj(_) | El::Str | El::Rows(_)) {
-                        self.handle_at(b, ix)?
-                    } else {
-                        self.hdr_use = self.ir_hdr.get(&v.0).copied();
-                        let x = self.index_fast(b, ix, bound, *el, ty);
-                        self.hdr_use = None;
-                        x?
-                    };
+                    let x = if matches!(el, El::Obj(_) | El::Str | El::Rows(_)) { self.handle_at(b, ix)? } else { self.index_fast(b, ix, bound, *el, ty)? };
                     // a record kept in registers: read into them
                     if matches!(i.ty, mimic_ir::Ty::Agg(_)) {
                         self.as_ty(x, ty, "element")?
