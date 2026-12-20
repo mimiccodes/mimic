@@ -477,6 +477,30 @@ fn output_flushed_before_exec() {
 /// `mimic check --copies` gives the same answer with the build cached: its
 /// notes come from compiling, and a reused build said "none left"
 /// (reported by a user)
+/// A pure function of small integer arguments keeps a table of its results
+/// (codegen memo.rs); one with effects, or random numbers, or arguments of
+/// no known range, does not
+#[test]
+fn pure_functions_of_small_arguments_remembered() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("mimic-memo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("memo_pure.mim");
+    // (a text of its own: a cached build would say nothing)
+    let src = std::fs::read_to_string(root.join("tests/fixtures/run/memo_pure.mim")).unwrap();
+    std::fs::write(&f, format!("{src}\n// {}\n", std::process::id())).unwrap();
+    let out = mimic().args(["build", "--release"]).arg(&f).env("MIMIC_MEMO", "1").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    for name in ["work", "mix", "fib"] {
+        assert!(err.contains(&format!("::main::{name} [")), "{name} not remembered:\n{err}");
+    }
+    for name in ["noisy", "draw", "fib2"] {
+        assert!(!err.contains(&format!("::main::{name} [")), "{name} remembered:\n{err}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn copies_report_does_not_depend_on_the_cache() {
     // (field_take's `both` keeps one copy on purpose: bwt's `double`, which

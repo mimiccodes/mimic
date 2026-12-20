@@ -101,6 +101,8 @@ Independent calls are **forked and joined**. When an expression evaluates two or
 
 Pure recursive functions also have a second form, an **interaction net**: a graph in which every independent piece of work can be reduced by any core at any time. Recursion too deep for the native stack continues there instead of overflowing.
 
+Pure functions can also be **remembered**. A pure function that does real work (a loop, a list, recursion), takes integers or truth values whose range the compiler can see at every call (at most 4,096 combinations, as in `cost(i % 4)`) and gives a number or a truth value keeps a table of its results: each argument is worked out once, by whichever core asks first, and read back after that. Functions that print, read files or draw random numbers run at every call.
+
 Freeing is parallel too: dropping a large tree hands its subtrees to the same scheduler.
 
 Array operations are **fused**. `(xs * 2 + 1) ▷ +/` becomes a single loop that reads `xs` once. Reversing, taking and dropping (`⌽ ↑ ↓`) fuse too: `⌽ (xs * 2) ↓ 1 ▷ +/` reads each element of `xs` once and builds no array at all. So does filtering before a sum, product or count: `xs ⌿ (xs > 0) ▷ +/` is one pass. The loop is split into chunks across cores and vectorized with your CPU's SIMD instructions.
