@@ -1,0 +1,36 @@
+module main
+
+// filters_stencil: bench/filters' five filters on the same 1920×1080 8-bit
+// image (edges clamped: 3×3 box blur, 5×5 Gaussian, Sobel (|gx| + |gy|, at
+// most 255), 3×3 median, and an integer bilateral filter (3×3, spatial
+// weights 1 2 4, range weight max(0, 32 - |q - p| div 2))), each written
+// with `⌺` (stencil) and no index: the image is a list of rows and each
+// filter a function of a pixel's neighbourhood `nb`, read row by row.
+// Prints each result's sum and a checksum that weighs every pixel by its
+// position (the same numbers as bench/filters).
+
+fn w() -> i64 { 1920 }
+fn h() -> i64 { 1080 }
+
+fn report(name: str, out: [[u8]]) {
+    let total = out ¨ (r => +/ r) ▷ +/
+    let check = ⍳ (≢ out) ¨ (y => {
+        let r = out[y]
+        +/ (r × ((y × (≢ r) + ⍳ (≢ r)) % 251 + 1))
+    }) ▷ +/
+    print("{name} {total} {check}")
+}
+
+fn main() {
+    let img = ⍳ h() ¨ (y => bytes::from(⍳ w() ¨ (x => {
+        let i = y * w() + x
+        let noise = (i * 1103515245 + 12345) % 2147483648 div 65536 % 32
+        (x * 7 + y * 13 + x * y % 31 + noise) % 256
+    })))
+    let g = [1 4 6 4 1 4 16 24 16 4 6 24 36 24 6 4 16 24 16 4 1 4 6 4 1]
+    let sx = [¯1 0 1 ¯2 0 2 ¯1 0 1]
+    let sy = [¯1 ¯2 ¯1 0 0 0 1 2 1]
+    report("sobel", img ⌺ (3, nb => (∣ (+/ (sx × nb)) + ∣ (+/ (sy × nb))) ⌊ 255) ¨ (r => bytes::from(r)))
+    // (the fifth of the nine in order: the largest of the five smallest)
+    let sw = [1 2 1 2 4 2 1 2 1]
+}
