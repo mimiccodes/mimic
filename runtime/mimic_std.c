@@ -2443,6 +2443,55 @@ static int map_equal(const mim_val *a, const mim_val *b) {
     return 1;
 }
 
+/* Whether a float anywhere in v is NaN (lists, records, tuples, variants
+ * and a map's values; not its keys, which a map matches by their bits). */
+static int has_nan(const mim_val *v) {
+    if (!v || v->dtype == MIM_FN) return 0;
+    if (v->dtype == MIM_MAP) {
+        for (int64_t i = 0; i < MAP_META(v)->count; i++) {
+            mim_val *x = map_val_box(v, MAP_ENT(v, i));
+            int r = has_nan(x);
+            mim_release(x);
+            if (r) return 1;
+        }
+        return 0;
+    }
+    if (v->dtype == MIM_OBJ && v->rank == 0) {
+        mim_val **x = (mim_val **)v->data;
+        for (int64_t i = 0; i < v->len; i++) {
+            if (slot_raw(v, i)) {
+                if ((v->desc->fbits >> i) & 1) {
+                    double u;
+                    memcpy(&u, &((const uint64_t *)v->data)[i], sizeof u);
+                    if (u != u) return 1;
+                }
+                continue;
+            }
+            if (has_nan(x[i])) return 1;
+        }
+        return 0;
+    }
+    if (IS_HANDLES(v)) {
+        mim_val **x = (mim_val **)v->data;
+        for (int64_t i = 0; i < v->len; i++)
+            if (has_nan(x[i])) return 1;
+        return 0;
+    }
+    if (IS_FLOAT(v->dtype))
+        for (int64_t i = 0; i < v->len; i++) {
+            double f = getf(v, i);
+            if (f != f) return 1;
+        }
+    return 0;
+}
+
+/* a ≡ b: the same whole value all the way down, as `==` compares records
+ * (numbers by value, texts and lists by length and elements, records,
+ * variants and tuples by type and fields, maps by their pairs in any
+ * order); a NaN is equal to nothing, itself included, as with `==` on
+ * floats (mim_equal alone would call a value holding one equal to itself) */
+mim_val *mim_std___deep_equal(mim_val *a, mim_val *b) { return mim_bool(!has_nan(a) && mim_equal(a, b)); }
+
 static __attribute__((noinline, cold)) void map_missing(mim_val *k) {
     sbuf b = {0};
     sb_str(&b, "key not found: ");

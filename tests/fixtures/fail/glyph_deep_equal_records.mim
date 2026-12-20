@@ -1,0 +1,11 @@
+// expect-error: E0401 `≡` (deep_equal) compares two values of the same kind
+module main
+
+// two record types: never the same value
+
+type A = { x: i64 }
+type B = { x: i64 }
+
+fn main() {
+    print(A { x: 1 } ≡ B { x: 1 })
+}

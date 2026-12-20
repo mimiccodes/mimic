@@ -238,6 +238,8 @@ pub extern \"mimic\" {
     // `concat(xs, ys, axis: k)` (the checker writes it): along an axis of
     // matrices made by `⥊`, or of lists of rows
     fn __concat_axis(xs: any, ys: any, axis: i64) -> any
+    // `a ≡ b` (the checker writes it): whole values equal all the way down
+    fn __deep_equal(a: any, b: any) -> bool
     fn sort(xs: any) -> any
     fn has(m: any, key: any) -> bool
     fn put(m: any, key: any, value: any) -> any
