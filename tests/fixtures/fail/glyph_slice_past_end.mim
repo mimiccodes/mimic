@@ -1,0 +1,7 @@
+// expect-panic: index 6 out of bounds for length 6
+module main
+fn main() {
+    let xs = [10 20 30 40 50 60]
+    let n = 7
+    print(+/ xs[2 ‥ n])
+}

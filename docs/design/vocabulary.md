@@ -4,7 +4,7 @@ description: The glyphs, words and digraphs added in 0.4.5 to 0.4.7, what each m
 ---
 # Vocabulary design (stage 0.4)
 
-**Status:** the array core's glyphs (0.4.5) parse, format and have manual pages; `⍋ ⍒ ⍸ ∊ ⊐ ⊇ ⌸ » « ⊖ ⊤ ⊥ √` run (see [syntax.md](../syntax.md#the-array-core-045)), the rest are refused with E0203 until their meaning arrives. The rest of this page is a draft for review. It is the plan for steps 0.4.5 (the array core), 0.4.6 (numbers) and 0.4.7 (bits, bytes and small vectors) in [versions.md](../versions.md).
+**Status:** the array core's glyphs (0.4.5) parse, format and have manual pages; `⍋ ⍒ ⍸ ∊ ⊐ ⊇ ⌸ » « ⊖ ⊤ ⊥ √ ⍷ ↕ ⌺` run (see [syntax.md](../syntax.md#the-array-core-045)), the rest are refused with E0203 until their meaning arrives. The rest of this page is a draft for review. It is the plan for steps 0.4.5 (the array core), 0.4.6 (numbers) and 0.4.7 (bits, bytes and small vectors) in [versions.md](../versions.md).
 
 ## Principles
 

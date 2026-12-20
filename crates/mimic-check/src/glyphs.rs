@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 /// Glyphs that parse, format and have manual pages, but whose meaning is
 /// still to come in 0.4.5: `mimic check` refuses them (E0203).
 pub fn not_yet(p: Prim) -> bool {
-    matches!(p, Prim::Find | Prim::Rank | Prim::Outer | Prim::Inner | Prim::Windows | Prim::Stencil | Prim::Solve)
+    matches!(p, Prim::Rank | Prim::Outer | Prim::Inner | Prim::Solve)
 }
 
 /// Is `p` one of the array core's glyphs (0.4.5)?
@@ -92,7 +92,11 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
     for f in &mut p.fns {
         let FnKind::User(d) = &mut f.kind else { continue };
         for x in d.requires.iter_mut().chain(d.ensures.iter_mut()) {
-            x.walk_mut(&mut |e| expr(e, &ty));
+            x.walk_mut(&mut |e| {
+                if !crate::glyph_runs::expr(e, &ty) {
+                    expr(e, &ty)
+                }
+            });
         }
         d.body.walk_mut(&mut |e| {
             // assignments in blocks inside this expression (theirs are
@@ -102,7 +106,11 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
                 ExprKind::If { then, .. } => stmts(then, &ty),
                 _ => {}
             }
-            expr(e, &ty)
+            // ⍷ ↕ ⌺, ⌸'s reductions, the first matches, ∊ against a range,
+            // slices (mimic_check::glyph_runs)
+            if !crate::glyph_runs::expr(e, &ty) {
+                expr(e, &ty)
+            }
         });
         stmts(&mut d.body, &ty);
     }

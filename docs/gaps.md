@@ -107,7 +107,7 @@ Reported from a real project (tensors as a flat `[f64]` plus their dimensions, a
 | No assignment to existing `mut` variables from a tuple: `(t, x) = f(t)` (E0208) | return a record and read its fields | 0.4.5 |
 | A field cannot be read off a call's result: `f(x).field` (E0201) | `let r = f(x)` first | 0.4.5 |
 | No whole-value equality: `a == b` on lists is element by element (`[bool]`) and stops the program on different lengths | `(≢ a) == (≢ b) and all(a == b)` | 0.4.5 (`≡`, same) |
-| Indexing with a list of indices, `xs[[3 0]]`, passes the checker and stops the program | ✅ `xs[is]` is `xs ⊇ is` (select), `xs[a ‥ b]` the elements from `a` up to `b` (a copy: a view, read without one, is still to come), `xs[is] = vs` a scatter (fixture `run/glyph_select`) | 0.4.5 |
+| Indexing with a list of indices, `xs[[3 0]]`, passes the checker and stops the program | ✅ `xs[is]` is `xs ⊇ is` (select), `xs[a ‥ b]` the elements from `a` up to `b` (read where it is used, not copied first: a map at an offset that fuses with what reads it; one bound to a variable or passed to a function is still made once), `xs[is] = vs` a scatter (fixture `run/glyph_select`) | 0.4.5 |
 | `math` had no `tanh`, `sinh`, `cosh`, `log1p`, `expm1`, `sigmoid` | ✅ added (libm calls that fuse into kernels; `sigmoid` without overflow) | 0.4.3 |
 | No direct `bool` → number conversion (one-hot vectors, masks) | `¨ (b => if b { 1.0 } else { 0.0 })` | 0.4.5 |
 | No fallback for an `Option`: `parse_int(s) ▷ or_else(300)` | ✅ `unwrap_or` for `Option`; for both, `parse_int(s) else { 300 }` | 0.4.3 |
