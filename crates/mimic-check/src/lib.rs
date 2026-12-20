@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 mod fn_args;
+mod glyph_runs;
 pub mod glyphs;
 mod products;
 pub mod types;
