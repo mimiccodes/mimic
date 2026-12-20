@@ -1,0 +1,2 @@
+Changed
+- A function that is one reduction over a map of a length known only when running (`⍳ ≢ n.kind ¨ (s => …) ▷ gather(|)`, an automaton's step) is put where it is called, and the reduction's parallel way is a function of its own that, when the elements only read lists, is known to change nothing its caller reads: a loop calling the function reads the lists it is lent once, not at every call. `regex` 970 → 745 million instructions on one core (M3 Pro). Functions inlined into a fused loop's function no longer pull in a call kept apart on purpose (`noinline`).

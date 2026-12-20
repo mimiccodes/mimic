@@ -191,12 +191,12 @@ pub module ui {
 
     // The same, with jobs (`update` returns a `ui::Step`) and subscriptions.
     pub fn run_live[S, M](init: S, view: fn(S) -> Node[M], update: fn(S, M) -> Step[S, M], subscriptions: [Sub[M]] = [], port: i64 = 8080, title: str = "Mimic", connections: i64 = 0, show: str = "") -> Result[i64, str] {
-        let where = if show != "" { show } else { host() }
+        let target = if show != "" { show } else { host() }
         if in_browser() {
             in_page(init, view, update, subscriptions, title)
-        } else if where == "terminal" {
+        } else if target == "terminal" {
             in_terminal(init, view, update, subscriptions, title)
-        } else if where == "window" {
+        } else if target == "window" {
             in_window(init, view, update, subscriptions, title)
         } else {
             serve_live(init, view, update, subscriptions, port, title, connections)

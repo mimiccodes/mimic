@@ -1,0 +1,3 @@
+// expect-error: E0215 `∙` (inner product) goes between two functions
+module main
+fn main() { print([1 2] ∙ [3 4]) }

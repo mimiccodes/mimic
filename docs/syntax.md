@@ -197,6 +197,54 @@ fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }   // a function type
 
 Arithmetic and comparison broadcast a scalar against a vector, and work elementwise on two vectors of equal length.
 
+### The array core (0.4.5)
+
+| Glyph | Word | Digraph | Arity | Meaning |
+|---|---|---|---|---|
+| `⍋` | `grade_up` | `\+` | 1 | the indices that sort a list ascending, equal elements in order: `xs ⊇ ⍋ xs` is sorted |
+| `⍒` | `grade_down` | `\-` | 1 | the same, descending |
+| `⍸` | `where` | `\@` | 1 | the indices where a list of truth values is true (`⍸ [○ ● ●]` is `[1 2]`); a count repeats its index |
+| `∊` | `in` | `\n` | 2 | `x ∊ ys`: whether `x` occurs in `ys`, for each element when `x` is a list; `ys` may be a text |
+| `⊐` | `index_of` | `\l` | 2 | `xs ⊐ ys`: each `y`'s first position in `xs`, or `≢ xs` where it is not there |
+| `⊇` | `select_at` | `\j` | 2 | `xs ⊇ is`: the elements at the indices `is` (one index: that element) |
+| `⌸` | `group` | `\G` | 2 | `keys ⌸ values`: a map from each key to its values, keys in order of first appearance (`group(keys, values)`) |
+| `»` | `shift_right` | `\]` | 2 | `xs » n`: moved `n` places right, the zero of its elements (`0`, `0.0`, `○`, `""`) coming in; `xs » (n, fill)` |
+| `«` | `shift_left` | `\[` | 2 | `xs « n`: moved `n` places left; `xs « (n, fill)` |
+| `⊖` | `rotate` | `\Q` | 2 | `xs ⊖ n`: rotated `n` places left (right when `n < 0`): `[1 2 3] ⊖ 1` is `[2 3 1]` |
+| `⊤` | `encode_base` | `\2` | 2 | `radices ⊤ n`: `n` as digits (`[24 60 60] ⊤ 3661` is `[1 1 1]`; a radix of 0 keeps the rest); for each of a list of numbers |
+| `⊥` | `decode_base` | `\b` | 2 | `base ⊥ digits`: the number (`2 ⊥ [1 0 1]` is 5, `[24 60 60] ⊥ [1 1 1]` is 3661) |
+| `√` | `sqrt` | `\q` | 1 | the square root, an `f64`; elementwise on a list |
+| `⍷` | `occurs` | `\h` | 2 | `pat ⍷ xs`: a mask of where `pat` starts as a run in `xs`. *Coming in 0.4.5.* |
+| `⍤` | `at_rank` | `\J` | 2 | `m ⍤ k`: the cells of rank `k` (`m ⍤ 1 ¨ f`: `f` of each row). *Coming in 0.4.5.* |
+| `∘.` | `outer_product` | `\*` | 3 | `xs ∘.f ys`: `f` of every pair, a matrix (`∘.×`, the multiplication table). *Coming in 0.4.5.* |
+| `∙` | `inner_product` | `\N` | 4 | `a f∙g b`: the inner product (`a +∙× b`, the sum of products). *Coming in 0.4.5.* |
+| `↕` | `sliding` | `\8` | 2 | `xs ↕ n`: every run of `n` neighbours. *Coming in 0.4.5.* |
+| `⌺` | `stencil` | `\Z` | 2 | `img ⌺ (3, f)`: `f` of each neighbourhood, edges clamped. *Coming in 0.4.5.* |
+| `⌹` | `matdiv` | `\4` | 1, 2 | `b ⌹ m`: `x` where `m ⊠ x` is `b`; `⌹ m`: the inverse. *Coming in 0.4.5.* |
+
+```mimic
+let xs = [30 10 20]
+⍋ xs                       // [1 2 0]
+xs ⊇ ⍋ xs                  // [10 20 30]
+⍸ (xs > 15)                // [0 2]
+20 ∊ xs                    // true
+[5 10] ∊ xs                // [false true]
+xs ⊐ [20 7]                // [2 3]
+xs » 1                     // [0 30 10]
+xs ⊖ 1                     // [10 20 30]
+[24 60 60] ⊤ 3661          // [1 1 1]
+2 ⊥ [1 1 0]                // 6
+√ [4.0 9.0]                // [2.0 3.0]
+```
+
+How they read:
+* **Like every primitive.** They sit in trains, left to right, and bind tighter than arithmetic: `xs ⊇ ⍋ xs` is `xs ⊇ (⍋ xs)`, `xs » 1 + 2` is `(xs » 1) + 2`, and `⍸ xs > 2` is `(⍸ xs) > 2`: write `⍸ (xs > 2)`. The monadic ones go before or after their argument (`⍋ xs`, `xs ⍋`), and each has a call form (`select_at(xs, is)`).
+* **`∘.` and `∙` take functions.** `∘.` is one glyph of two characters followed by a function: an operator (`∘.×`), a name (`∘.f`) or a lambda in parentheses. `∙` goes between two functions, `a +∙× b`, `a ⌈∙+ b`. In words: `xs outer_product * ys`, `a + inner_product * b`.
+* **`⌹` both ways.** With an argument on its left it solves; alone (`⌹ m`, `m ⌹`), it inverts.
+* **`in` is also the word of `for`**: `for x in xs` and `∀ x ∊ xs` are the same loop.
+* **Indexing with a list.** `xs[is]` is `xs ⊇ is`, and `xs[a ‥ b]` the elements from `a` up to `b` (a copy for now; a view, read without one, is planned). `xs[is] = vs` writes `vs` at the indices `is` of a `let mut` list (a scatter, beside `⊇`'s gather), and `xs[is] = v` writes `v` at all of them.
+* **Not yet.** `⍷ ⍤ ∘. ∙ ↕ ⌺ ⌹` parse, format and have manual pages; `mimic check` refuses them with E0203 until their meaning arrives, later in 0.4.5.
+
 ### Arrays of rank 2 and more
 
 ```mimic

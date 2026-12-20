@@ -111,12 +111,15 @@ pub fn format(src: &str, glyphs: bool) -> Result<String, Diag> {
         }
         let Some(new) = respell(t, glyphs) else { continue };
         out.push_str(&src[at..t.span.start]);
-        // a word must not run into a neighbouring word: `xs¨f` → `xs each f`
-        if new.starts_with(wordy) && out.chars().last().is_some_and(wordy) {
+        // a word must not run into a neighbouring word: `xs¨f` → `xs each f`;
+        // nor the words of `∘.` and `∙` into their functions (`a +∙× b` →
+        // `a + inner_product * b`)
+        let apart = !glyphs && matches!(t.tok, Tok::Prim(crate::glyphs::Prim::Outer | crate::glyphs::Prim::Inner));
+        if new.starts_with(wordy) && out.chars().last().is_some_and(|c| wordy(c) || (apart && !c.is_whitespace())) {
             out.push(' ');
         }
         out.push_str(new);
-        if new.ends_with(wordy) && src[t.span.end..].chars().next().is_some_and(wordy) {
+        if new.ends_with(wordy) && src[t.span.end..].chars().next().is_some_and(|c| wordy(c) || (apart && !c.is_whitespace())) {
             out.push(' ');
         }
         at = t.span.end;
@@ -246,6 +249,16 @@ mod tests {
         assert!(format_file("main.mim", src, true).is_err());
         let ok = "module main\nfn main() {\n    let x = 4 / 2\n}\n";
         assert!(format_file("main.mim", ok, true).unwrap().contains("4 ÷ 2"));
+    }
+
+    #[test]
+    fn array_core_glyphs_round_trip() {
+        let g = "module main\nfn f(a, b, xs, m) { (a +∙× b, xs ∘.× xs, ⍋ xs, xs ∊ b, m ⌹, √ a, xs » 1, xs « 2, xs ⊖ 1, [2 2] ⊤ 3, 2 ⊥ xs, xs ⊇ ⍸ xs, a ⌸ b, xs ⍷ b, xs ↕ 2, m ⍤ 1, m ⌺ (3, f), xs ⊐ b, ⍒ xs) }\n";
+        let w = format(g, false).unwrap();
+        assert!(w.contains("a + inner_product * b") && w.contains("xs outer_product * xs") && w.contains("grade_up xs") && w.contains("xs in b"), "{w}");
+        assert_eq!(format(&w, true).unwrap().replace("+ ∙ ×", "+∙×").replace("∘. ×", "∘.×"), g);
+        let d = "module main\nfn f(xs) { \\+ xs \\j \\@ xs }\n";
+        assert_eq!(format(d, true).unwrap(), "module main\nfn f(xs) { ⍋ xs ⊇ ⍸ xs }\n");
     }
 
     #[test]
