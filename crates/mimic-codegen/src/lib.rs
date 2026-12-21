@@ -3479,6 +3479,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_fj_join" => void.fn_type(&[p], false),
             "mim_par_grain" => self.ctx.i64_type().fn_type(&[], false),
             "mim_alloc_vec" => ptr.fn_type(&[i32t, i64t], false),
+            "mim_fill" => ptr.fn_type(&[i32t, i64t, i64t], false),
             "mim_heap" => ptr.fn_type(&[], false),
             "mim_fixed_in" => ptr.fn_type(&[p, i32t, i64t, p], false),
             "mim_check_record" => void.fn_type(&[p, p, p], false),
@@ -3491,7 +3492,7 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         let f = self.module.add_function(name, ty, Some(Linkage::External));
         let attr = |n: &str| self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(n), 0);
-        if name == "mim_alloc_vec" {
+        if matches!(name, "mim_alloc_vec" | "mim_fill") {
             // a new vector: nothing else points into it
             f.add_attribute(inkwell::attributes::AttributeLoc::Return, attr("noalias"));
         }
@@ -10792,6 +10793,33 @@ impl<'ctx> Cg<'ctx, '_> {
                     && let Some(r) = self.each_chain(e, ty)?
                 {
                     return Ok(r);
+                }
+                // `x ⥊ [n]`, x a number or a truth value: n copies of it,
+                // stored in one pass (`mim_fill`), not the general reshape's
+                // copy of a boxed x element by element
+                if *prim == Prim::Reshape
+                    && let ExprKind::Array(dims) = &args[1].kind
+                    && dims.len() == 1
+                    && let Some(dt) = match self.ty_of(&args[0]) {
+                        Ty::I64 => Some(0),
+                        Ty::F64 => Some(1),
+                        Ty::Bool => Some(2),
+                        _ => None,
+                    }
+                    && matches!(self.ty_of(&dims[0]), Ty::I64)
+                {
+                    let x = self.expr(&args[0])?;
+                    let bits = if dt == 1 {
+                        let f = self.to_f64(x)?;
+                        self.b.build_bit_cast(f, self.ctx.i64_type(), "").s()?.into_int_value()
+                    } else {
+                        self.to_i64(x)?
+                    };
+                    self.drop_tmp(x)?;
+                    let n = self.expr(&dims[0])?;
+                    let n = self.to_i64(n)?;
+                    let r = self.call_rt_ptr("mim_fill", &[self.i32c(dt), n.into(), bits.into()])?;
+                    return self.as_ty(r, ty, "primitive result");
                 }
                 let a = self.expr(&args[0])?;
                 // +/ ×/ ⌈/ ⌊/ of a short list kept in registers: folded there,
