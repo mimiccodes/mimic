@@ -1,0 +1,13 @@
+// expect-panic: index 6 out of bounds for length 6
+module main
+
+// a map bound by `let` and read once, where it is used: a read past the
+// end inside it still stops the program with the list's own error
+fn main() {
+    let xs = ⍳ 6 ¨ (i => i * 2)
+    let g = [1 2 3]
+    print(⍳ 5 ¨ (i => {
+        let nb = ⍳ 3 ¨ (j => xs[i + j])
+        +/ (g × nb)
+    }))
+}
