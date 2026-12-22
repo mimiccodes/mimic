@@ -2823,6 +2823,33 @@ pub fn glyph_arg_error(p: &Program, prim: Prim, a: Ty, b: Ty) -> Option<(usize, 
     let list = |t: Ty| matches!(t, Ty::Arr(..)) && t != Ty::Arr(El::Char, 0);
     let known = |t: Ty| !matches!(t, Ty::Dyn | Ty::Never | Ty::Arr(El::Dyn, _));
     let ints = |t: Ty| matches!(t, Ty::Arr(El::I64 | El::I32 | El::U8 | El::Bool, _));
+    // `xs ⌺ (k, f, fill)`: the fill is put where a read falls past an
+    // edge, so it is of the elements' type (of a list of rows, the rows')
+    if prim == Prim::Stencil
+        && known(a)
+        && list(a)
+        && let Ty::Tup(id) = b
+    {
+        let parts = tuple_elems(id);
+        if !matches!(parts.len(), 2 | 3) {
+            return Some((1, format!("{name} takes a size and a function, and a fill if one is wanted: `img ⌺ (3, f)` or `img ⌺ (3, f, 0)`, not {}", show(p, b))));
+        }
+        let el = match a {
+            Ty::Arr(El::Rows(r), _) => match rows_of(r) {
+                Ty::Arr(e, _) => Ty::of_el(e),
+                _ => Ty::Dyn,
+            },
+            Ty::Arr(e, _) => Ty::of_el(e),
+            _ => Ty::Dyn,
+        };
+        if let [_, _, fill] = parts[..]
+            && known(fill)
+            && known(el)
+            && fill != el
+        {
+            return Some((1, format!("{name}'s fill stands for a read past an edge, so it is of the elements' type, {}, not {}", show(p, el), show(p, fill))));
+        }
+    }
     match prim {
         Prim::GradeUp | Prim::GradeDown if known(a) && !list(a) => Some((0, format!("{name} takes a list, not {}", show(p, a)))),
         Prim::Where if known(a) && !ints(a) => Some((0, format!("{name} takes a list of truth values (or counts), not {}", show(p, a)))),
@@ -2842,7 +2869,7 @@ pub fn glyph_arg_error(p: &Program, prim: Prim, a: Ty, b: Ty) -> Option<(usize, 
         Prim::Windows if known(a) && !matches!(a, Ty::Arr(..)) => Some((0, format!("{name} takes the windows of a list or a text, not of {}", show(p, a)))),
         Prim::Windows if known(b) && !int(b) => Some((1, format!("{name} takes a whole-number window length (`xs ↕ 3`), not {}", show(p, b)))),
         Prim::Stencil if known(a) && !list(a) => Some((0, format!("{name} takes a list or a list of rows, not {}", show(p, a)))),
-        Prim::Stencil if known(b) && !matches!(b, Ty::Tup(_)) => Some((1, format!("{name} takes a size and a function: `img ⌺ (3, f)`, not {}", show(p, b)))),
+        Prim::Stencil if known(b) && !matches!(b, Ty::Tup(_)) => Some((1, format!("{name} takes a size and a function: `img ⌺ (3, f)` (or `img ⌺ (3, f, fill)`), not {}", show(p, b)))),
         Prim::Sqrt if known(a) && !num(a) && !matches!(a, Ty::Arr(El::I64 | El::F64 | El::I32 | El::F32 | El::U8, _)) => Some((0, format!("{name} takes a number or a list of numbers, not {}", show(p, a)))),
         _ => None,
     }

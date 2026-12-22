@@ -282,6 +282,23 @@ fn main() {
 [[0 1 1 0] [1 5 5 1] [1 5 5 1] [0 1 1 0]]
 ```
 
+To read something else past an edge, give it third, as with the shifts' `(n, fill)`: `xs ⌺ (k, f, fill)`, `fill` of the elements' type. On a list of rows every cell of the neighbourhood outside the image is `fill`:
+
+```mimic run
+module main
+
+fn main() {
+    print([1 5 2 8 3] ⌺ (3, nb => nb, 0))
+    let img = [[1 2 3] [4 5 6] [7 8 9]]
+    print(img ⌺ (3, nb => +/ nb, 0))
+}
+```
+
+```output
+[[0 1 5] [1 5 2] [5 2 8] [2 8 3] [8 3 0]]
+[[12 21 16] [27 45 33] [24 39 28]]
+```
+
 A neighbourhood of any size written in the program works the same way: `img ⌺ (5, nb => (+/ (g × nb)) div 256)` is a 5×5 Gaussian blur with `g` its 25 weights, each pixel's 25 reads summed as they are read. `bench/filters_stencil` is the corpus's five image filters written this way.
 
 ## Characters in a range

@@ -219,7 +219,7 @@ Arithmetic and comparison broadcast a scalar against a vector, and work elementw
 | `∘.` | `outer_product` | `\*` | 3 | `xs ∘.f ys`: `f` of every pair, a list of rows, one for each of `xs` (`∘.×`, the multiplication table) |
 | `∙` | `inner_product` | `\N` | 4 | `a f∙g b`: `f` folding `g` of pairs: `+∙×` is the dot product of two vectors, the matrix product of two matrices (lists of rows, or made by `⥊`), and a matrix times a vector |
 | `↕` | `sliding` | `\8` | 2 | `xs ↕ n`: every run of `n` neighbours, `≢ xs - n + 1` lists (none when `n > ≢ xs`; a text's are texts) |
-| `⌺` | `stencil` | `\Z` | 2 | `xs ⌺ (k, f)`: `f` of each element's `k` neighbours, the element in the middle; on a list of rows `f` of its `k×k` neighbours, row by row (`nb[dy × k + dx]`); a read past an edge takes the edge's element |
+| `⌺` | `stencil` | `\Z` | 2 | `xs ⌺ (k, f)`: `f` of each element's `k` neighbours, the element in the middle; on a list of rows `f` of its `k×k` neighbours, row by row (`nb[dy × k + dx]`); a read past an edge takes the edge's element; `xs ⌺ (k, f, fill)` reads `fill` there (of the elements' type) |
 | `⌹` | `matdiv` | `\4` | 1, 2 | `b ⌹ m`: `x` where `m ⊠ x` is `b` (`b` a vector, or a matrix of right-hand sides); `⌹ m`: the inverse. In `f64`, by elimination with partial pivoting; a singular matrix stops the program |
 
 ```mimic
