@@ -62,6 +62,7 @@ mod regs;
 mod hoist;
 mod guard;
 mod tape;
+mod memo;
 pub mod tonet;
 
 pub struct Settings {
@@ -550,6 +551,11 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             }
         }
         return Ok(Vec::new());
+    }
+    // pure functions of small arguments remembered (memo.rs)
+    // (not when counting lines run: a remembered call counts nothing)
+    if settings.opt_level >= 2 && cg.dbg.is_none() && !settings.coverage {
+        cg.memo_pure()?;
     }
     if let Some(d) = &cg.dbg {
         d.finalize();
