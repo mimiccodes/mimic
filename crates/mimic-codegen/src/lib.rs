@@ -571,7 +571,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             .run_passes(&format!("default<O{}>", settings.opt_level.min(3)), &tm, PassBuilderOptions::create())
             .s()?;
         if cg.hoist_rows()? {
-            cg.module.run_passes("function(instcombine,gvn,loop-mssa(licm),early-cse,simplifycfg,instcombine)", &tm, PassBuilderOptions::create()).s()?;
+            cg.module.run_passes("function(instcombine<no-verify-fixpoint>,gvn,loop-mssa(licm),early-cse,simplifycfg,instcombine<no-verify-fixpoint>)", &tm, PassBuilderOptions::create()).s()?;
         }
         // a kernel's checks against the edges of what it reads (a grid's
         // neighbours, `xs[i + 1]`; the rows it reads hoisted first, above):
@@ -3479,6 +3479,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_fj_join" => void.fn_type(&[p], false),
             "mim_par_grain" => self.ctx.i64_type().fn_type(&[], false),
             "mim_alloc_vec" => ptr.fn_type(&[i32t, i64t], false),
+            "mim_fill" => ptr.fn_type(&[i32t, i64t, i64t], false),
             "mim_heap" => ptr.fn_type(&[], false),
             "mim_fixed_in" => ptr.fn_type(&[p, i32t, i64t, p], false),
             "mim_check_record" => void.fn_type(&[p, p, p], false),
@@ -3491,7 +3492,7 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         let f = self.module.add_function(name, ty, Some(Linkage::External));
         let attr = |n: &str| self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(n), 0);
-        if name == "mim_alloc_vec" {
+        if matches!(name, "mim_alloc_vec" | "mim_fill") {
             // a new vector: nothing else points into it
             f.add_attribute(inkwell::attributes::AttributeLoc::Return, attr("noalias"));
         }
@@ -6201,6 +6202,8 @@ impl<'ctx> Cg<'ctx, '_> {
         );
         let caps2 = caps.clone();
         let params2 = params.clone();
+        // (a captured list of numbers written in the program stays known)
+        let consts: Vec<Option<std::rc::Rc<[i64]>>> = caps.iter().map(|(n, _)| self.lookup(n).filter(|l| !l.mutable).and_then(|l| self.const_slots.get(&l.slot).cloned())).collect();
         self.in_new_fn(code, |cg| {
             cg.cur_ret = Ty::Dyn;
             cg.ret_what = "lambda result".into();
@@ -6223,6 +6226,11 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             for (j, (name, t)) in caps2.iter().enumerate() {
                 bind(cg, env, j, name, *t)?;
+            }
+            for (l, xs) in locals[params2.len()..].iter().zip(&consts) {
+                if let Some(xs) = xs {
+                    cg.const_slots.insert(l.slot, xs.clone());
+                }
             }
             cg.scopes = vec![locals];
             let v = cg.expr(body)?;
@@ -9577,6 +9585,19 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 let l = self.lookup(&path[0]).ok_or_else(|| format!("unknown variable `{}`", path.join("::")))?;
                 let (slot, lt, mutable, moves) = (l.slot, l.ty, l.mutable, l.owned && l.moves && self.move_at.contains(&id(e)));
+                // a list kept in registers whose numbers are written in the
+                // program (`let sx = [¯1 0 1 …]`, captured by a map's
+                // function too): those numbers, not a load, so a product
+                // with them folds (a weight of 0 or 1 costs nothing, as with
+                // C's `static const`)
+                if !mutable
+                    && let Some(xs) = self.const_slots.get(&slot)
+                    && fixed(lt) == Some((El::I64, xs.len() as u32))
+                {
+                    let i64t = self.ctx.i64_type();
+                    let vals: Vec<_> = xs.iter().map(|&x| i64t.const_int(x as u64, true)).collect();
+                    return Ok(self.val_of(i64t.const_array(&vals).into(), lt, false));
+                }
                 let bv = self.b.build_load(self.repr(lt), slot, &path[0]).s()?;
                 let v = self.val_of(bv, lt, false);
                 // its one use: the value moves out (the slot keeps a null)
@@ -10772,6 +10793,33 @@ impl<'ctx> Cg<'ctx, '_> {
                     && let Some(r) = self.each_chain(e, ty)?
                 {
                     return Ok(r);
+                }
+                // `x ⥊ [n]`, x a number or a truth value: n copies of it,
+                // stored in one pass (`mim_fill`), not the general reshape's
+                // copy of a boxed x element by element
+                if *prim == Prim::Reshape
+                    && let ExprKind::Array(dims) = &args[1].kind
+                    && dims.len() == 1
+                    && let Some(dt) = match self.ty_of(&args[0]) {
+                        Ty::I64 => Some(0),
+                        Ty::F64 => Some(1),
+                        Ty::Bool => Some(2),
+                        _ => None,
+                    }
+                    && matches!(self.ty_of(&dims[0]), Ty::I64)
+                {
+                    let x = self.expr(&args[0])?;
+                    let bits = if dt == 1 {
+                        let f = self.to_f64(x)?;
+                        self.b.build_bit_cast(f, self.ctx.i64_type(), "").s()?.into_int_value()
+                    } else {
+                        self.to_i64(x)?
+                    };
+                    self.drop_tmp(x)?;
+                    let n = self.expr(&dims[0])?;
+                    let n = self.to_i64(n)?;
+                    let r = self.call_rt_ptr("mim_fill", &[self.i32c(dt), n.into(), bits.into()])?;
+                    return self.as_ty(r, ty, "primitive result");
                 }
                 let a = self.expr(&args[0])?;
                 // +/ ×/ ⌈/ ⌊/ of a short list kept in registers: folded there,

@@ -1,0 +1,11 @@
+// expect-panic: empty
+module main
+
+// a `let … else` block ending in `panic` stops the program when it is taken
+
+fn first(xs: [i64]) -> Option[i64] { if ≢ xs > 0 { Some(xs[0]) } else { None } }
+
+fn main() {
+    let x = first([]) else { panic("empty") }
+    print(x)
+}
