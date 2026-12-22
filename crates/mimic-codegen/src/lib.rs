@@ -40,6 +40,7 @@ use std::fmt::Display;
 use std::path::Path;
 use std::rc::Rc;
 
+mod assoc;
 mod forkjoin;
 mod ir;
 mod owned;
@@ -61,6 +62,7 @@ mod regs;
 mod hoist;
 mod guard;
 mod tape;
+mod memo;
 pub mod tonet;
 
 pub struct Settings {
@@ -398,6 +400,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         kernels: Vec::new(),
         ir_exit_top: 0,
         reg_lists: std::collections::HashMap::new(),
+        in_assoc: false,
         ir_index: None,
         ir_ranges: std::collections::HashMap::new(),
         ir_ranges0: std::collections::HashMap::new(),
@@ -548,6 +551,11 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             }
         }
         return Ok(Vec::new());
+    }
+    // pure functions of small arguments remembered (memo.rs)
+    // (not when counting lines run: a remembered call counts nothing)
+    if settings.opt_level >= 2 && cg.dbg.is_none() && !settings.coverage {
+        cg.memo_pure()?;
     }
     if let Some(d) = &cg.dbg {
         d.finalize();
@@ -1016,6 +1024,9 @@ struct Cg<'ctx, 'p> {
     /// its length (the header's is behind until the loop ends or the
     /// runtime is called) and its room in bytes
     reg_lists: std::collections::HashMap<u32, (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)>,
+    /// Compiling a gathering loop's kernel (assoc.rs): loops inside it run
+    /// in place.
+    in_assoc: bool,
     /// The IR loop being compiled next: its step's index (Op::Loop's
     /// `index`), given the value of its counter.
     ir_index: Option<mimic_ir::Val>,

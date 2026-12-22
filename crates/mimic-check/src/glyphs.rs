@@ -1,6 +1,6 @@
 //! The array core's glyphs (0.4.5) after their types are known.
 //!
-//! `⍋ ⍒ ⍸ ∊ ⊐ ⊇ ⌸ » « ⊖ ⊤ ⊥ √`, an index that is a list (`xs[is]`,
+//! `⍋ ⍒ ⍸ ∊ ⊐ ⊇ ⌸ » « ⊖ ⊤ ⊥ √ ≡`, an index that is a list (`xs[is]`,
 //! `xs[a ‥ b]`) and an assignment through one (`xs[is] = vs`) become calls
 //! of the standard library's `__glyph_*` functions (in the prelude, written
 //! in Mimic with `¨`, `⌿` and loops), chosen by the types of their
@@ -241,6 +241,8 @@ fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) {
         Prim::Decode if matches!(a, Ty::I64 | Ty::I32) => "__glyph_decode_base",
         Prim::Decode => "__glyph_decode_mixed",
         Prim::Sqrt => "__glyph_sqrt",
+        // the runtime's structural equality, NaN equal to nothing
+        Prim::DeepEqual => "__deep_equal",
         _ => unreachable!("{prim:?} is lowered"),
     };
     e.kind = call(name, args, span);

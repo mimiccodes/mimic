@@ -1,0 +1,8 @@
+// expect-error: E0302 `steps` is already defined
+module main
+fn steps(n: i64) -> i64 { n }
+fn main() {
+    let steps = steps(1)
+    let steps = 2
+    print(steps)
+}
