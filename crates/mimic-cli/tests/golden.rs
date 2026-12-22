@@ -711,7 +711,7 @@ fn language_server() {
     send(serde_json::json!({ "jsonrpc": "2.0", "method": "textDocument/didChange", "params": { "textDocument": { "uri": uri, "version": 4 }, "contentChanges": [{ "text": messy }] } }));
     send(serde_json::json!({ "jsonrpc": "2.0", "id": 10, "method": "textDocument/formatting", "params": { "textDocument": { "uri": uri }, "options": { "tabSize": 4, "insertSpaces": true } } }));
     let r = read(&mut notes, Some(10));
-    assert_eq!(r[0]["newText"], "module main\n\nfn main() {\n    let xs = ⍳ 5\n    ⎕(xs ▷ +/)\n}\n", "{r}");
+    assert_eq!(r[0]["newText"], "§ main\n\nƒ main() {\n    xs ← ⍳ 5\n    ⎕(xs ▷ +/)\n}\n", "{r}");
     send(serde_json::json!({ "jsonrpc": "2.0", "id": 11, "method": "shutdown", "params": null }));
     read(&mut notes, Some(11));
     send(serde_json::json!({ "jsonrpc": "2.0", "method": "exit", "params": null }));
