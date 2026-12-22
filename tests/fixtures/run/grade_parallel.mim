@@ -1,0 +1,50 @@
+module main
+
+// ⍋ and ⍒ over lists long enough to sort on every core: the same order a
+// stable sort gives, equal keys in their order, for integers (with many
+// ties, negatives, a wide range), floats (-0 as 0) and texts
+
+// whether `o` orders `keys` (descending when `down`), each index once, and
+// equal keys by index
+fn ordered(keys, o, down: bool) -> bool {
+    let n = ≢ keys
+    if ≢ o != n { return false }
+    let mut seen = ⍳ n ¨ (i => false)
+    for p in 0 ‥ n {
+        if seen[o[p]] { return false }
+        seen[o[p]] = true
+    }
+    for p in 1 ‥ n {
+        let a = keys[o[p - 1]]
+        let b = keys[o[p]]
+        if a == b {
+            if o[p - 1] > o[p] { return false }
+        } else if down {
+            if a < b { return false }
+        } else if a > b { return false }
+    }
+    true
+}
+
+fn main() {
+    let n = 120000
+    let ints = ⍳ n ¨ (i => ((i × 7919) % 1009) × 1000003 - 500000000)
+    print(ordered(ints, ⍋ ints, false))
+    print(ordered(ints, ⍒ ints, true))
+    print(all((ints ⊇ ⍋ ints) == sort(ints)))
+    // a narrow range (counted, not merged)
+    let small = ⍳ n ¨ (i => (i × 31) % 977)
+    print(ordered(small, ⍋ small, false))
+    print(ordered(small, ⍒ small, true))
+    let floats = ⍳ n ¨ (i => (((i × 7919) % 2003) × 1.0) ÷ 7.0 - 100.0)
+    print(ordered(floats, ⍋ floats, false))
+    print(ordered(floats, ⍒ floats, true))
+    print(all((floats ⊇ ⍋ floats) == sort(floats)))
+    let zeros = ⍳ n ¨ (i => if i % 2 == 0 { 0.0 } else { -0.0 })
+    print(all((⍋ zeros) == ⍳ n))
+    print(all((⍒ zeros) == ⍳ n))
+    let texts = ⍳ 70000 ¨ (i => "w" + string((i × 31) % 5003))
+    print(ordered(texts, ⍋ texts, false))
+    print(ordered(texts, ⍒ texts, true))
+    print(all(sort_by(texts, w => w) == sort(texts)))
+}
