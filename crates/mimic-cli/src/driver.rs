@@ -238,6 +238,8 @@ pub extern \"mimic\" {
     // `concat(xs, ys, axis: k)` (the checker writes it): along an axis of
     // matrices made by `⥊`, or of lists of rows
     fn __concat_axis(xs: any, ys: any, axis: i64) -> any
+    // `a ≡ b` (the checker writes it): whole values equal all the way down
+    fn __deep_equal(a: any, b: any) -> bool
     fn sort(xs: any) -> any
     fn has(m: any, key: any) -> bool
     fn put(m: any, key: any, value: any) -> any
@@ -317,6 +319,18 @@ pub fn all(mask) { (+/ mask) == (≢ mask) }
 
 // How many elements `f` says yes to.
 pub fn count(xs, f) { +/ (xs ¨ f) }
+
+// `f(acc, x)` for each element in order, `acc` starting at `start`: the
+// last `acc` (`start` for an empty list). The state may be of another type
+// than the elements: `fold(words, (n, w) => n + ≢ w, 0)` counts letters.
+// (`/` folds with an operator, `gather(f)` with a function of two elements.)
+pub fn fold(xs, f, start) {
+    let mut acc = start
+    for x in xs {
+        acc = f(acc, x)
+    }
+    acc
+}
 
 // A map from each `f(x)` to the elements with that value, in order.
 pub fn group_by(xs, f) { group(xs ¨ f, xs) }
@@ -1191,9 +1205,11 @@ pub fn with_doc_tests(src: &str) -> String {
     let lines: Vec<&str> = src.lines().collect();
     let mut tests = String::new();
     for (i, line) in lines.iter().enumerate() {
-        let Some(expr) = line.trim_start().strip_prefix("// > ") else { continue };
-        let Some(want) = lines.get(i + 1).and_then(|l| l.trim_start().strip_prefix("//")) else { continue };
-        let want = want.strip_prefix(' ').unwrap_or(want);
+        // (`⍝`, the comment's glyph, as `//`)
+        let comment = |l: &str| l.trim_start().strip_prefix("//").or_else(|| l.trim_start().strip_prefix('⍝')).map(str::to_string);
+        let Some(expr) = comment(line).and_then(|c| c.strip_prefix(" > ").map(str::to_string)) else { continue };
+        let Some(want) = lines.get(i + 1).and_then(|l| comment(l)) else { continue };
+        let want = want.strip_prefix(' ').map(str::to_string).unwrap_or(want);
         if want.starts_with("> ") {
             continue;
         }

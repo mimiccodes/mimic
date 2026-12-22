@@ -1,0 +1,19 @@
+module main
+
+// `fold(xs, f, start)`: `f(acc, x)` for each element in order; the state
+// may be of another type than the elements, and an empty list gives `start`
+
+type Stats = { n: i64, total: f64, longest: str }
+
+fn main() {
+    print(fold([1 2 3 4], (s, x) => s + x * x, 0))
+    print(fold(["fig" "apple" "kiwi"], (n, w) => n + ≢ w, 0))
+    let words = ["fig" "banana" "kiwi"]
+    let st = fold(words, (s, w) => Stats { n: s.n + 1, total: s.total + 1.5, longest: if ≢ w > ≢ s.longest { w } else { s.longest } }, Stats { n: 0, total: 0.0, longest: "" })
+    print("{st.n} {st.total} {st.longest}")
+    print(fold([2.0 4.0], (p, x) => p * x, 1.0))
+    let none: [i64] = []
+    print(fold(none, (s, x) => s + x, 7))
+    print(fold([3 1 2], (acc, x) => push(acc, x * 10), [0]))
+    print(fold(["a" "b" "c"], (t, s) => "{t}{s}", ">"))
+}

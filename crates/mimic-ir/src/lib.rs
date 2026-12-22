@@ -210,6 +210,7 @@ pub fn worth(f: &Function) -> bool {
 }
 
 pub mod append;
+pub mod assoc;
 pub mod copies;
 pub mod escape;
 pub mod fold;

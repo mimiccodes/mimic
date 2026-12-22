@@ -60,6 +60,8 @@ pub enum Prim {
     /// `b ⌹ m` (solve), and `⌹ m` (the inverse): the one glyph used both ways.
     Solve = 42,
     Sqrt = 43,
+    /// `a ≡ b`: whole-value equality, one truth value.
+    DeepEqual = 44,
 }
 
 pub struct PrimInfo {
@@ -120,6 +122,7 @@ pub const PRIMS: &[PrimInfo] = &[
     PrimInfo { prim: Prim::Decode, glyph: "⊥", word: "decode_base", digraph: Some("\\b"), ascii: None, arity: 2, doc: "base ⊥ digits → the number they make (2 ⊥ [1 0 1] is 5; [24 60 60] ⊥ [1 1 1] is 3661)" },
     PrimInfo { prim: Prim::Solve, glyph: "⌹", word: "matdiv", digraph: Some("\\4"), ascii: None, arity: 2, doc: "b ⌹ m → x where m ⊠ x is b (f64, partial pivoting; singular: an error); ⌹ m → the inverse" },
     PrimInfo { prim: Prim::Sqrt, glyph: "√", word: "sqrt", digraph: Some("\\q"), ascii: None, arity: 1, doc: "√ x → the square root, an f64 (elementwise on lists)" },
+    PrimInfo { prim: Prim::DeepEqual, glyph: "≡", word: "deep_equal", digraph: Some("\\3"), ascii: None, arity: 2, doc: "a ≡ b → whether a and b are the same whole value, one truth value: numbers, texts, lists (of lists too), records, tuples, maps and variants compared all the way down ([1 2] ≡ [1 2] is ●; [1 2] ≡ [1 2 3] is ○); NaN is ≡ to nothing" },
 ];
 
 impl Prim {

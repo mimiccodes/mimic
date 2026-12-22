@@ -442,3 +442,38 @@ fn main() {
 ```
 
 So an image's planes, one list per colour, stack as the rows of a matrix (`concat(concat(r ⥊ [1 n], g ⥊ [1 n]), b)`), and `⍉` of that has one row per pixel, as in the section on rank above.
+
+## Whole values: deep_equal
+
+`==` on two lists compares them element by element and gives a list of truth values, and two lists of different lengths stop the program. To ask whether two values are the same whole value, use `≡` (`deep_equal`, typed `\3`): it gives one truth value, for numbers, texts, lists (lists of lists too), records, tuples, maps and variants alike, comparing all the way down:
+
+```mimic run
+module main
+
+type P = { x: i64, name: str }
+
+fn main() {
+    print([1 2 3] == [1 2 4])
+    print([1 2 3] ≡ [1 2 4])
+    print([1 2 3] ≡ [1 2])
+    print([[1 2] [3 4]] ≡ [[1 2] [3 4]])
+    print(P { x: 1, name: "a" } ≡ P { x: 1, name: "a" })
+    print(Some([1 2]) ≡ Some([1 2]))
+    let m: [str: i64] = ["a": 1, "b": 2]
+    print(m ≡ ["b": 2, "a": 1])
+    print(deep_equal("mimic", "mimic"))
+}
+```
+
+```output
+[true true false]
+false
+false
+true
+true
+true
+true
+true
+```
+
+Numbers compare by value, as with `==` (`2 ≡ 2.0` is true), and a NaN is `≡` to nothing, not even itself. Two values that could never be the same, a list and a text or two different record types, are an error when checking.

@@ -200,7 +200,7 @@ fn main() {
 * `total += i` is `total = total + i`; `-=`, `×=` (`*=`) and `÷=` (`/=`) work the same way, and on an element too: `counts[k] += 1`. The glyph spellings are `+↩ -↩ ×↩ ÷↩`.
 * A loop may change only its own function's `let mut` variables, and a lambda is a function of its own: a `break` inside one is an error (E0216).
 
-A loop is sequential. When the steps don't depend on each other, `¨` and the reductions above do the same work on every core.
+A loop runs its steps in order, with one exception the compiler finds by itself: a counted loop (`for`, a `while` counting up to a bound, `evolve`) whose every changed variable only gathers, `s += e`, `s -= e`, `s ×= e`, `m = m ⌈ e`, `m = m ⌊ e` or `&`, `|`, `^` with `e` never reading those variables, and that prints nothing and has no `break`, is a reduction. It runs over the cores in chunks, as `+/` does, and gives the same answer: whole numbers wrap the same way in any grouping. A float sum or product is regrouped only where the chunks meet (16,384 steps each), as `+/` is, so it can differ in its last bits from the loop run in order, and does not under `--strict-math`. Counting under a condition is gathering too (`if p(x) { n += 1 }`), and so is a loop inside adding into the same variable. A loop that keeps its running values (`ys = push(ys, s)`) or reads them (`if x > m { m = x }`) runs in order; write those with `trail` and `gather` (or `⌈/`) to run them on every core.
 
 ## Recursion
 

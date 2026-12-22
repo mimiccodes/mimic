@@ -2004,6 +2004,21 @@ impl Walk<'_, '_> {
                         }
                     }
                 }
+                // a text times a whole number: each byte's code multiplied
+                // (`"x" * 3` is `[360]`), never the text repeated, which is
+                // what it reads as (Python's `"x" * 3`)
+                if *op == BinOp::Mul {
+                    let text = |t: Ty| matches!(t, Ty::Arr(El::Char, _));
+                    let whole = |t: Ty| matches!(t, Ty::I64 | Ty::I32);
+                    if (text(a) && whole(b)) || (whole(a) && text(b)) {
+                        self.err(
+                            Diag::new(&C::TYPE_MISMATCH, "a text multiplied by a number: this multiplies the code of each of its bytes, it does not repeat the text", e.span)
+                                .note("a text is a list of bytes: arithmetic on it works on their codes (`\"x\" * 3` is `[360]`)")
+                                .help("to repeat a text, `repeat(s, n)` (`repeat(\"x\", 3)` is `\"xxx\"`); for the codes of its bytes, `bytes::of_text(s) * n`"),
+                        );
+                        return Ty::Dyn;
+                    }
+                }
                 binary_ty(*op, a, b)
             }
             ExprKind::Tuple(xs) => {
@@ -2804,6 +2819,43 @@ pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
         Prim::Windows | Prim::Stencil => Ty::Dyn,
         // (∘. ∙ ⍤ ⌹: crate::products, from all their arguments)
         Prim::Rank | Prim::Outer | Prim::Inner | Prim::Solve => Ty::Dyn,
+        // whole values: one truth value
+        Prim::DeepEqual => Ty::Bool,
+    }
+}
+
+/// Can `a ≡ b` ever be true: the same kind of value all the way down?
+/// Numbers of any width and kind compare by value (as `==` does), a list's
+/// length is not part of its type here, and what is not known until the
+/// program runs fits anything.
+pub fn deep_comparable(a: Ty, b: Ty) -> bool {
+    let num = |t: Ty| matches!(t, Ty::I64 | Ty::F64 | Ty::I32 | Ty::F32);
+    match (a, b) {
+        _ if a == b => true,
+        (Ty::Dyn | Ty::Never, _) | (_, Ty::Dyn | Ty::Never) => true,
+        _ if num(a) && num(b) => true,
+        (Ty::Arr(x, _), Ty::Arr(y, _)) => {
+            // text against text, never against numbers
+            if (x == El::Char) != (y == El::Char) {
+                return x == El::Dyn || y == El::Dyn;
+            }
+            x == El::Dyn || y == El::Dyn || deep_comparable(Ty::of_el(x), Ty::of_el(y))
+        }
+        (Ty::Obj(x), Ty::Obj(y)) => {
+            obj_tid(x) == obj_tid(y) && {
+                let (p, q) = (obj_args(x), obj_args(y));
+                p.is_empty() || q.is_empty() || p.iter().zip(&q).all(|(s, t)| deep_comparable(*s, *t))
+            }
+        }
+        (Ty::Tup(x), Ty::Tup(y)) => {
+            let (p, q) = (tuple_elems(x), tuple_elems(y));
+            p.len() == q.len() && p.iter().zip(&q).all(|(s, t)| deep_comparable(*s, *t))
+        }
+        (Ty::Map(x), Ty::Map(y)) => {
+            let ((k1, v1), (k2, v2)) = (map_kv(x), map_kv(y));
+            deep_comparable(k1, k2) && deep_comparable(v1, v2)
+        }
+        _ => false,
     }
 }
 
@@ -2844,6 +2896,7 @@ pub fn glyph_arg_error(p: &Program, prim: Prim, a: Ty, b: Ty) -> Option<(usize, 
         Prim::Stencil if known(a) && !list(a) => Some((0, format!("{name} takes a list or a list of rows, not {}", show(p, a)))),
         Prim::Stencil if known(b) && !matches!(b, Ty::Tup(_)) => Some((1, format!("{name} takes a size and a function: `img ⌺ (3, f)`, not {}", show(p, b)))),
         Prim::Sqrt if known(a) && !num(a) && !matches!(a, Ty::Arr(El::I64 | El::F64 | El::I32 | El::F32 | El::U8, _)) => Some((0, format!("{name} takes a number or a list of numbers, not {}", show(p, a)))),
+        Prim::DeepEqual if !deep_comparable(a, b) => Some((1, format!("{name} compares two values of the same kind, but this compares {} with {}: it could never be true", show(p, a), show(p, b)))),
         _ => None,
     }
 }

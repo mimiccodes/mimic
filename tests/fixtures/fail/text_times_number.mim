@@ -1,0 +1,10 @@
+// expect-error: E0401 a text multiplied by a number
+module main
+
+// `"x" * 3` multiplied the code of the byte (`[360]`) without a word; it
+// reads as the text repeated (`repeat("x", 3)`)
+
+fn main() {
+    let line = "-" * 20
+    print(line)
+}

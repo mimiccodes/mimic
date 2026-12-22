@@ -1014,14 +1014,9 @@ impl Checker<'_> {
                 .note("use `let mut` and reassign it, or pick a different name"));
             return;
         }
-        // a variable may not take the name of a function of the program; the
-        // standard library's names stay free (`let args = …` is fine), so new
-        // library functions never break existing code
-        if let Some(Resolved::Fn(f)) = self.p.lookup(self.module, &[name.to_string()])
-            && self.p.mods[self.p.fns[f].module].package != "std" {
-                self.err(Diag::new(&C::DUPLICATE_DEFINITION, format!("variable `{name}` collides with a function of the same name"), span));
-                return;
-            }
+        // a variable may take the name of a function (of the program or the
+        // standard library): where it is in scope, the name is the variable
+        // (`let steps = steps(3)`), as for every name a local takes
         self.scopes.last_mut().unwrap().insert(name.into(), Var { mutable, span, sized: None });
     }
 

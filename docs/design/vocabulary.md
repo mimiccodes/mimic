@@ -39,6 +39,9 @@ Digraphs are case-sensitive. The words and digraphs first proposed here were cha
 | `⊥` | `decode_base` | `\b` | 2 | digits back to a number (`2 ⊥ bits`) | a reduction |
 | `⌹` | `matdiv` | `\4` | 1, 2 | `⌹ m`: the inverse; `b ⌹ m`: the solution of `m x = b` (least squares when not square) | LAPACK where present, else Mimic's blocked kernel |
 | `√` | `sqrt` | `\q` | 1 | the square root (the same as `math::sqrt`) | one instruction |
+| `≡` | `deep_equal` | `\3` | 2 | `a ≡ b`: whether two values are the same whole value, one truth value (numbers, texts, lists of any depth, records, tuples, variants, maps); NaN is `≡` to nothing; two kinds that could never be equal are an error when checking. Added to 0.4.5 by the owner (2026-12-21), for the gap that `==` on lists is element by element | the runtime's structural comparison, stopping at the first difference |
+
+The word and digraph of `≡` were chosen by the owner on 2026-12-21: `deep_equal` and `\3`. The first proposal, `same` and `\=`, clashed with what exists: `same` is a name in the standard library (a function of the `ui` module), in eight corpus programs and in many tests, and a primitive's word is reserved; `\=` is already the digraph of `↩` (and `+\=` of `+↩`).
 
 Scatter, `xs[is] = vs`, and slices, `xs[a ‥ b]`, are indexing forms with no glyph of their own (the owner agreed, 2026-11-28).
 

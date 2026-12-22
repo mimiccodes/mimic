@@ -1,0 +1,16 @@
+// expect-panic: integer division by zero
+module main
+
+// a loop gathering a sum over the cores whose steps from 40,000 on divide
+// by zero: it stops as the loop in order does, and nothing is printed
+fn total(n: i64) -> i64 {
+    let mut s = 0
+    for i in 0 ‥ n {
+        s += 1000 div (if i >= 40000 { 0 } else { 1 })
+    }
+    s
+}
+
+fn main() {
+    print(total(100000))
+}

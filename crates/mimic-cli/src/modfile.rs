@@ -39,6 +39,21 @@ pub fn render(project: &Project, p: &Program) -> String {
         }
         modules.entries.push(entry(p.mod_path(mid).join("::"), Value::Table(t)));
     }
+    // the signatures in the form the project's own files mostly use:
+    // glyphs (`ƒ f(x: i64) → i64`) or words (`fn f(x: i64) -> i64`); the
+    // hash is of the words, the same in both
+    let mut seen = std::collections::HashSet::new();
+    let (mut g, mut w) = (0, 0);
+    for m in p.mods.iter().filter(|m| m.package == p.root_package) {
+        if let Some(file) = m.file
+            && seen.insert(file)
+        {
+            let (a, b) = mimic_syntax::format::forms(&p.files[file].src);
+            g += a;
+            w += b;
+        }
+    }
+    let glyphs = g > w;
     let mut functions = Table::default();
     for (fid, f) in p.fns.iter().enumerate() {
         let file = &p.files[f.file];
@@ -48,7 +63,8 @@ pub fn render(project: &Project, p: &Program) -> String {
         t.entries.push(entry("pub".into(), Value::Bool(f.is_pub)));
         t.entries.push(entry("file".into(), Value::Str(file.display.clone())));
         t.entries.push(entry("line".into(), Value::Int(line_of(&file.src, f.span))));
-        t.entries.push(entry("sig".into(), Value::Str(sig.clone())));
+        let shown = if glyphs { mimic_syntax::format::respell_code(&sig, true) } else { sig.clone() };
+        t.entries.push(entry("sig".into(), Value::Str(shown)));
         t.entries.push(entry("hash".into(), Value::Str(format!("{:016x}", fnv1a(sig.as_bytes())))));
         functions.entries.push(entry(p.fn_path(fid).join("::"), Value::Table(t)));
     }

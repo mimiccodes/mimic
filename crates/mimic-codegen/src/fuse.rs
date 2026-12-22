@@ -3382,7 +3382,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// The runtime's chunk size (a global it sets once).
     /// The runtime's thread count (a global it sets once).
-    fn threads(&mut self) -> R<IntValue<'ctx>> {
+    pub(crate) fn threads(&mut self) -> R<IntValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         let g = self.module.get_global("mim_threads").unwrap_or_else(|| {
             let g = self.module.add_global(i64t, None, "mim_threads");
@@ -3393,7 +3393,7 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(self.b.build_load(i64t, p, "threads").s()?.into_int_value())
     }
 
-    fn grain(&mut self) -> R<IntValue<'ctx>> {
+    pub(crate) fn grain(&mut self) -> R<IntValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         let g = self.module.get_global("mim_grain").unwrap_or_else(|| {
             let g = self.module.add_global(i64t, None, "mim_grain");
@@ -3498,7 +3498,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// A buffer for one partial result per chunk: on the stack for up to 64
     /// chunks, else on the heap. Returns it and whether it came from the heap.
-    fn partials_buf(&mut self, nc: IntValue<'ctx>, bytes: IntValue<'ctx>) -> R<(PointerValue<'ctx>, IntValue<'ctx>)> {
+    pub(crate) fn partials_buf(&mut self, nc: IntValue<'ctx>, bytes: IntValue<'ctx>) -> R<(PointerValue<'ctx>, IntValue<'ctx>)> {
         let i64t = self.ctx.i64_type();
         let stack = self.entry_array_of(i64t.array_type(65))?;
         let heap = self.b.build_int_compare(IntPredicate::SGT, nc, i64t.const_int(64, false), "").s()?;
@@ -3517,7 +3517,7 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok((phi.as_basic_value().into_pointer_value(), heap))
     }
 
-    fn free_partials(&mut self, p: PointerValue<'ctx>, heap: IntValue<'ctx>) -> R<()> {
+    pub(crate) fn free_partials(&mut self, p: PointerValue<'ctx>, heap: IntValue<'ctx>) -> R<()> {
         let f = self.cur_fn.unwrap();
         let yes = self.ctx.append_basic_block(f, "parts_free");
         let done = self.ctx.append_basic_block(f, "parts_freed");
