@@ -993,6 +993,16 @@ mim_val *mim_fill_i64_own(mim_val *xs, int64_t v, int64_t n) {
     return r;
 }
 
+/* xs (owned) as a list of i64 held once, grown by m elements not written
+ * yet (its room reserved once): what a loop keeping its running values,
+ * run over the cores, writes into, each chunk its own (codegen's assoc.rs) */
+mim_val *mim_grow_i64_own(mim_val *xs, int64_t m) {
+    xs = mim_own_i64(xs);
+    if (m <= 0) return xs;
+    xs = mim_reserve_own(xs, m);
+    return grow_owned(xs, xs->len + m);
+}
+
 mim_val *mim_put_i64_own(mim_val *xs, int64_t i, int64_t v) {
     if (own_plain(xs) && xs->dtype == MIM_I64 && i >= 0 && i < xs->len) {
         ((int64_t *)xs->data)[i] = v;

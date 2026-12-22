@@ -874,6 +874,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 // a loop gathering its state with an associative operator:
                 // over the cores when long (assoc.rs)
                 Op::Loop { .. } if let Some(a) = self.assoc_here(f, i, vals) => self.ir_assoc(f, i, a, vals)?,
+                // one keeping its running values too: two passes (assoc.rs)
+                Op::Loop { .. } if let Some(s) = self.scan_here(f, i, vals) => self.ir_scan(f, i, s, vals)?,
                 Op::Loop { .. } => self.ir_loop_inst(f, i, ty, vals)?,
                 // parts made one value (a loop's state): each value on the
                 // heap owned by it, handed over or with a reference of its own
@@ -2015,7 +2017,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// A runtime function on lists of i64 (a list, then i64s) giving a new
     /// list: declared on first use.
-    fn rt_list_fn(&mut self, name: &str, args: &[inkwell::values::BasicMetadataValueEnum<'ctx>]) -> R<PointerValue<'ctx>> {
+    pub(crate) fn rt_list_fn(&mut self, name: &str, args: &[inkwell::values::BasicMetadataValueEnum<'ctx>]) -> R<PointerValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         let f = self.module.get_function(name).unwrap_or_else(|| {
             let mut ps: Vec<inkwell::types::BasicMetadataTypeEnum> = vec![self.ptr.into()];
