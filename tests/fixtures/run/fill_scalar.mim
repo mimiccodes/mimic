@@ -1,0 +1,30 @@
+module main
+
+// `x ⥊ [n]`, x a number or a truth value: n copies of it, stored in one
+// pass; the list is the program's own, written in place
+
+fn twice(b: [f64]) -> [f64] {
+    let mut a = 0.0 ⥊ [≢ b]
+    for i in 0 ‥ ≢ b {
+        a[i] = b[i] * 2.0
+    }
+    a
+}
+
+fn main() {
+    print(0.0 ⥊ [3])
+    print(7 ⥊ [4])
+    print(¯2.5 ⥊ [2])
+    print(true ⥊ [3])
+    let n = 5
+    let k = 9
+    let xs = k ⥊ [n]
+    print(xs)
+    print(≢ (1 ⥊ [0]))
+    print(twice([1.0 2.0 3.0]))
+    let mut m = 0 ⥊ [4]
+    m[2] = 5
+    print(m)
+    print(0 ⥊ [2 3])
+    print(-0.0 ⥊ [2])
+}

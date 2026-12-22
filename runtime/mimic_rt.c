@@ -1915,6 +1915,21 @@ void mim_sized_len(mim_val *v, int64_t n, const char *what) {
 /* A fresh vector for a fused kernel's output. */
 mim_val *mim_alloc_vec(int32_t dtype, int64_t n) { return alloc(dtype, 1, n); }
 
+/* `x ⥊ [n]`, x a number or a truth value: n copies of it, stored in one
+ * pass (the general reshape copied it element by element). `bits`: x's
+ * eight bytes (an f64's as they are), a truth value's in its low byte. */
+mim_val *mim_fill(int32_t dtype, int64_t n, int64_t bits) {
+    if (n < 0) mim_panic("⥊ (reshape): negative dimension");
+    mim_val *r = alloc(dtype, 1, n);
+    if (elsize(dtype) == 8) {
+        int64_t *d = (int64_t *)r->data;
+        for (int64_t i = 0; i < n; i++) d[i] = bits;
+    } else {
+        memset(r->data, (int)(bits & 0xff), (size_t)n);
+    }
+    return r;
+}
+
 void mim_retain(mim_val *v) {
     MEMCHECK(v, "retained");
     if (v) RC_COUNT(g_rc_retains);

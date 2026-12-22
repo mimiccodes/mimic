@@ -135,6 +135,14 @@ pub(crate) fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) -> bool {
             let (k, f) = pair(by, span);
             if rows { stencil2(img, k, f, span) } else { stencil1(img, k, f, span) }
         }
+        // `img ⌺ (k, f) ¨ g`, `g` a function of a row with no effects
+        // (`r => bytes::from(r)`): `g` of each row as it is made, so a row
+        // of bytes is written straight from the neighbourhoods, never made
+        // first as a row of numbers
+        Prim::Each if args.len() == 2 && stencil_rows(&args[0]) && row_fn(&args[1]) => {
+            let [st, g] = take2(args);
+            rows_then(st, g, span)
+        }
         // `xs ↕ n ¨ f`: f of each window, the windows never made
         Prim::Each if args.len() == 2 && called(&args[0], &["__glyph_windows", "__glyph_windows_text"]).is_some() => {
             let [ws, f] = take2(args);
@@ -302,8 +310,8 @@ fn stencil2(img: Expr, k: Expr, f: Expr, span: Span) -> Expr {
             let r = k / 2;
             let rows: Vec<String> = (0..k)
                 .map(|j| match j - r {
-                    0 => format!("let __r{j}_$ = __s$[__y$]"),
-                    d => format!("let __r{j}_$ = __s$[((0 ⌈ (__y${})) ⌊ (__h$ - 1))]", off(d)),
+                    0 => format!("let __r{j}_$ = __img$[__y$]"),
+                    d => format!("let __r{j}_$ = __img$[((0 ⌈ (__y${})) ⌊ (__h$ - 1))]", off(d)),
                 })
                 .collect();
             let cols: Vec<String> = (0..k).filter(|j| j - r != 0).map(|j| format!("let __c{j}_$ = ((0 ⌈ (__x${})) ⌊ (__w$ - 1))", off(j - r))).collect();
@@ -315,7 +323,7 @@ fn stencil2(img: Expr, k: Expr, f: Expr, span: Span) -> Expr {
                 }
             }
             format!(
-                "{{ let __s$ = __a0\n let __h$ = ≢ __s$\n ⍳ __h$ ¨ (__y$ => {{\n {}\n let __w$ = ≢ __r{r}_$\n ⍳ __w$ ¨ (__x$ => {{\n {}\n __nb_slot([{}]) }}) }}) }}",
+                "{{ let __img$ = __a0\n let __h$ = ≢ __img$\n ⍳ __h$ ¨ (__y$ => {{\n {}\n let __w$ = ≢ __r{r}_$\n ⍳ __w$ ¨ (__x$ => {{\n {}\n __nb_slot([{}]) }}) }}) }}",
                 rows.join("\n "),
                 cols.join("\n "),
                 reads.join(" "),
@@ -328,10 +336,81 @@ fn stencil2(img: Expr, k: Expr, f: Expr, span: Span) -> Expr {
                 Some(k) if k > 0 => (format!("{k}"), format!("{}", k * k), format!("{}", k / 2)),
                 _ => ("__k$".to_string(), "(__k$ × __k$)".to_string(), "(__k$ div 2)".to_string()),
             };
-            format!("{{ let __s$ = __a0\n let __k$ = __a1\n let __h$ = ≢ __s$\n ⍳ __h$ ¨ (__y$ => {{\n let __w$ = ≢ __s$[__y$]\n ⍳ __w$ ¨ (__x$ => __nb_slot(⍳ {k2} ¨ (__j$ => __s$[((0 ⌈ (__y$ + __j$ div {kk} - {r})) ⌊ (__h$ - 1))][((0 ⌈ (__x$ + __j$ % {kk} - {r})) ⌊ (__w$ - 1))]))) }}) }}")
+            format!("{{ let __img$ = __a0\n let __k$ = __a1\n let __h$ = ≢ __img$\n ⍳ __h$ ¨ (__y$ => {{\n let __w$ = ≢ __img$[__y$]\n ⍳ __w$ ¨ (__x$ => __nb_slot(⍳ {k2} ¨ (__j$ => __img$[((0 ⌈ (__y$ + __j$ div {kk} - {r})) ⌊ (__h$ - 1))][((0 ⌈ (__x$ + __j$ % {kk} - {r})) ⌊ (__w$ - 1))]))) }}) }}")
         }
     };
     bind(template(&src, vec![img, k], span), f, span)
+}
+
+/// The map over the rows [`stencil2`] writes (its image bound first, as
+/// `__img…`).
+fn stencil_rows(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Block(b) if matches!(b.stmts.first(), Some(Stmt::Let { name, .. }) if name.starts_with("__img")))
+}
+
+/// A one-parameter function with no effects: no call but `bytes::from`,
+/// no `¨` of a function by name.
+fn row_fn(g: &Expr) -> bool {
+    let ExprKind::Lambda { params, body } = &g.kind else { return false };
+    if params.len() != 1 {
+        return false;
+    }
+    let mut ok = true;
+    body.walk(&mut |x| match &x.kind {
+        ExprKind::Call { callee, .. } => ok &= matches!(&callee.kind, ExprKind::Path(p) if p.len() == 2 && p[0] == "bytes" && p[1] == "from"),
+        ExprKind::Prim { prim: Prim::Each, args } => ok &= !matches!(args.get(1).map(|a| &a.kind), Some(ExprKind::Path(_))),
+        _ => {}
+    });
+    ok
+}
+
+/// [`stencil2`]'s map over the rows with `g` applied to each row where it
+/// is made: the parameter replaced by the row's map when read once (so
+/// `bytes::from(⍳ w ¨ …)` is one loop writing bytes), else bound to it.
+fn rows_then(mut st: Expr, g: Expr, span: Span) -> Expr {
+    let ExprKind::Lambda { mut params, body } = g.kind else { unreachable!() };
+    let p = params.pop().unwrap();
+    let ExprKind::Block(b) = &mut st.kind else { unreachable!() };
+    let Some(tail) = b.tail.as_mut() else { unreachable!() };
+    let ExprKind::Prim { prim: Prim::Each, args } = &mut tail.kind else { unreachable!() };
+    let ExprKind::Lambda { body: row, .. } = &mut args[1].kind else { unreachable!() };
+    let ExprKind::Block(rb) = &mut row.kind else { unreachable!() };
+    let made = *rb.tail.take().unwrap();
+    let mut reads = 0;
+    let mut shadowed = false;
+    body.walk(&mut |x| match &x.kind {
+        ExprKind::Path(q) if q.len() == 1 && q[0] == p => reads += 1,
+        ExprKind::Lambda { params, .. } if params.contains(&p) => shadowed = true,
+        _ => {}
+    });
+    let new = if reads == 1 && !shadowed && !has_let_of(&body, &p) {
+        let mut body = *body;
+        let mut made = Some(made);
+        body.walk_mut(&mut |x| {
+            if matches!(&x.kind, ExprKind::Path(q) if q.len() == 1 && q[0] == p)
+                && let Some(m) = made.take()
+            {
+                *x = m;
+            }
+        });
+        body
+    } else {
+        let g = Expr { kind: ExprKind::Lambda { params: vec![p], body }, span };
+        apply(g, made, span)
+    };
+    rb.tail = Some(Box::new(new));
+    st
+}
+
+/// Does `e` bind `name` with a `let` anywhere in it?
+fn has_let_of(e: &Expr, name: &str) -> bool {
+    let mut found = false;
+    e.walk(&mut |x| {
+        if let ExprKind::Block(b) = &x.kind {
+            found |= b.stmts.iter().any(|s| matches!(s, Stmt::Let { name: n, .. } if n == name) || matches!(s, Stmt::LetTuple { names, .. } if names.iter().any(|n| n == name)));
+        }
+    });
+    found
 }
 
 /// `xs ↕ n ¨ f`: f of each window, a literal list of reads when n is
