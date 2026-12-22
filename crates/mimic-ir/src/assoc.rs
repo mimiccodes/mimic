@@ -16,8 +16,13 @@
 //!   same operator or leaving `s` as it is (`if p(i) { n += 1 }`).
 //!
 //! Nothing else may read the state, so no step sees another's running
-//! value; what a loop computes along the way and keeps (a scan, `ys =
-//! push(ys, s)`) is not such a loop.
+//! value.
+//!
+//! A loop that also keeps its running values in a list of its state (a
+//! scan: `ys = push(ys, s)`, `ys[i] = s`), the list written once a step and
+//! read nowhere else, is one too ([`scan_of`]): its numbers gather as
+//! above, so each chunk's start is known from the chunks before it, and a
+//! second pass over the chunks writes the running values from there.
 
 use crate::{Function, Inst, Op, Region, Ty, Val};
 use mimic_syntax::ast::BinOp;
@@ -35,6 +40,12 @@ pub struct Assoc {
 /// a user function is free of effects; `floats`: whether float sums and
 /// products may be regrouped (not under `--strict-math`).
 pub fn of(i: &Inst, pure: &mut dyn FnMut(mimic_check::FnId) -> bool, floats: bool) -> Option<Assoc> {
+    of_but(i, pure, floats, None)
+}
+
+/// [`of`], part `skip` of the state (a list the step leaves a null
+/// reference: a scan's, [`scan_of`]) left out.
+fn of_but(i: &Inst, pure: &mut dyn FnMut(mimic_check::FnId) -> bool, floats: bool, skip: Option<u32>) -> Option<Assoc> {
     let Op::Loop { var, count: Some(_), index, done: None, step, extra, .. } = &i.op else { return None };
     if !extra.is_empty() {
         return None;
@@ -47,9 +58,11 @@ pub fn of(i: &Inst, pure: &mut dyn FnMut(mimic_check::FnId) -> bool, floats: boo
             let es = mimic_check::types::tuple_elems(tid);
             let fl = es
                 .iter()
-                .map(|e| match e {
+                .enumerate()
+                .map(|(k, e)| match e {
                     mimic_check::types::Ty::I64 => Some(false),
                     mimic_check::types::Ty::F64 => Some(true),
+                    _ if skip == Some(k as u32) => Some(false),
                     _ => None,
                 })
                 .collect::<Option<Vec<bool>>>()?;
@@ -67,7 +80,7 @@ pub fn of(i: &Inst, pure: &mut dyn FnMut(mimic_check::FnId) -> bool, floats: boo
         return None;
     }
     // every instruction free of effects
-    if !pure_region(step, pure) {
+    if !pure_region(step, pure, skip.and(step.result)) {
         return None;
     }
     // the instructions by the value they make, and the state's parts read
@@ -101,6 +114,13 @@ pub fn of(i: &Inst, pure: &mut dyn FnMut(mimic_check::FnId) -> bool, floats: boo
     let mut chain: HashSet<Val> = HashSet::new();
     let mut parts = Vec::new();
     for (k, (&r, &float)) in results.iter().zip(&tys).enumerate() {
+        if skip == Some(k as u32) {
+            if !matches!(defs.get(&r).map(|d| &d.op), Some(Op::Null)) {
+                return None;
+            }
+            parts.push((BinOp::Add, false));
+            continue;
+        }
         let mut op = None;
         let w = Walk { defs: &defs, dep: &dep, part_of: &part_of, inner: &inner };
         if !w.walk(r, k as u32, float, &mut op, &mut chain) {
@@ -134,6 +154,125 @@ pub fn loops(f: &Function, pure: &mut dyn FnMut(mimic_check::FnId) -> bool, floa
     out
 }
 
+/// A loop keeping its running values ([`scan_of`]).
+#[derive(Clone, Debug)]
+pub struct Scan {
+    /// The loop as a reduction of its numbers alone: the list's read and
+    /// its write made null references, the rest of the step as it was.
+    pub gather: Inst,
+    /// How its numbers gather, by the state's parts (the list's an `Add`
+    /// of no meaning).
+    pub assoc: Assoc,
+    /// The list's part of the state.
+    pub list: u32,
+    /// What a step writes into the list: a value of the step's own (not
+    /// inside a branch), the counter or one from before the loop.
+    pub value: Val,
+    /// `put` at the loop's counter plus this (None: `push`).
+    pub at: Option<Offset>,
+}
+
+/// What a `put` adds to the loop's counter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Offset {
+    Zero,
+    Int(i64),
+    /// a value from before the loop
+    Val(Val),
+}
+
+/// The loop instruction `i` as a scan, if it is one: a counted loop whose
+/// state is numbers of whole numbers that gather ([`of`]) and one list of
+/// them, which each step changes once, as its last use of it, with
+/// `push(ys, x)` or `put(ys, i + c, x)` (`i` the loop's counter, `c` the
+/// same each step), the list read nowhere else. Each running value is then
+/// what the loop in order writes: a chunk starts from the chunks before it
+/// gathered. Floats are not (that would regroup them, and on one thread a
+/// loop of floats is cut into chunks too, so it would run twice).
+pub fn scan_of(i: &Inst, pure: &mut dyn FnMut(mimic_check::FnId) -> bool) -> Option<Scan> {
+    use mimic_check::types::{El, Ty as T};
+    let Op::Loop { var, count: Some(_), index, done: None, step, extra, .. } = &i.op else { return None };
+    if !extra.is_empty() {
+        return None;
+    }
+    let Ty::Parts(T::Tup(tid)) = i.ty else { return None };
+    let es = mimic_check::types::tuple_elems(tid);
+    let lists: Vec<usize> = (0..es.len()).filter(|k| es[*k] != T::I64).collect();
+    let ([l], true) = (lists.as_slice(), es.len() >= 2) else { return None };
+    let l = *l;
+    if es[l] != T::Arr(El::I64, 0) {
+        return None;
+    }
+    // the step's result, last: the parts, the list's the write
+    let r = step.result?;
+    let last = step.insts.last().filter(|x| x.dst == r)?;
+    let Op::Pack { parts: ps, .. } = &last.op else { return None };
+    let wv = *ps.get(l)?;
+    let w = step.insts.iter().find(|x| x.dst == wv)?;
+    let (list, value, at) = match &w.op {
+        Op::Push { list, value, moved: true } => (*list, *value, None),
+        Op::Put { list, index, value, moved: true } => (*list, *value, Some(*index)),
+        _ => return None,
+    };
+    let rd = step.insts.iter().find(|x| x.dst == list)?;
+    if !matches!(rd.op, Op::Part(v, k) | Op::Get(v, k) if v == *var && k == l as u32) {
+        return None;
+    }
+    // the list read by the write alone, the write by the result alone
+    let readers = |v: Val| step.insts.iter().filter(|x| x.op.operands().contains(&v)).count() + step.insts.iter().map(|x| x.op.regions().iter().filter(|g| g.mentions(v)).count()).sum::<usize>();
+    if readers(list) != 1 || readers(w.dst) != 1 || ps.iter().filter(|x| **x == w.dst).count() != 1 || value == list || value == w.dst {
+        return None;
+    }
+    // (the state's list part read only there)
+    if step.insts.iter().any(|x| x.dst != list && matches!(x.op, Op::Part(v, k) | Op::Get(v, k) if v == *var && k == l as u32)) {
+        return None;
+    }
+    // the value written: the step's own, the counter or from before
+    let top: HashSet<Val> = step.insts.iter().map(|x| x.dst).collect();
+    let mut inner = HashMap::new();
+    collect_defs(step, &mut inner);
+    if !top.contains(&value) && inner.contains_key(&value) {
+        return None;
+    }
+    // where it is written: the counter, plus a number the same each step
+    let at = match at {
+        None => None,
+        Some(x) => {
+            let index = (*index)?;
+            let fixed = |v: Val| match inner.get(&v).map(|d| &d.op) {
+                None if v != *var && v != index => Some(Offset::Val(v)),
+                Some(Op::Int(c)) => Some(Offset::Int(*c)),
+                _ => None,
+            };
+            if x == index {
+                Some(Offset::Zero)
+            } else {
+                match step.insts.iter().find(|d| d.dst == x).map(|d| &d.op) {
+                    Some(Op::Bin(BinOp::Add, a, b)) if *a == index => Some(fixed(*b)?),
+                    Some(Op::Bin(BinOp::Add, a, b)) if *b == index => Some(fixed(*a)?),
+                    _ => return None,
+                }
+            }
+        }
+    };
+    // the loop with the list left out: its read and its write null
+    let mut gather = i.clone();
+    let Op::Loop { step: gs, .. } = &mut gather.op else { return None };
+    for x in &mut gs.insts {
+        if x.dst == list || x.dst == w.dst {
+            x.op = Op::Null;
+        }
+        if let Op::Pack { moves, .. } = &mut x.op
+            && x.dst == r
+            && let Some(m) = moves.get_mut(l)
+        {
+            *m = true;
+        }
+    }
+    let assoc = of_but(&gather, pure, false, Some(l as u32))?;
+    Some(Scan { gather, assoc, list: l as u32, value, at })
+}
+
 /// Whether `f` is worth compiling through the IR for its loops that are
 /// reductions alone (the old path would compile the rest as well): it has
 /// one, and changes no map in place, which the old path does in fewer
@@ -142,7 +281,10 @@ pub fn worth(f: &Function, pure: &mut dyn FnMut(mimic_check::FnId) -> bool) -> b
     fn maps(r: &Region) -> bool {
         r.insts.iter().any(|i| matches!(i.op, Op::MapCell { .. }) || i.op.regions().into_iter().any(maps))
     }
-    !maps(&f.body) && !loops(f, pure, true).is_empty()
+    fn scans(r: &Region, pure: &mut dyn FnMut(mimic_check::FnId) -> bool) -> bool {
+        r.insts.iter().any(|i| scan_of(i, pure).is_some() || i.op.regions().into_iter().any(|g| scans(g, pure)))
+    }
+    !maps(&f.body) && (!loops(f, pure, true).is_empty() || scans(&f.body, pure))
 }
 
 fn collect_defs<'a>(r: &'a Region, out: &mut HashMap<Val, &'a Inst>) {
@@ -308,9 +450,15 @@ fn unused(r: &Region, v: Val) -> bool {
 /// and only those operations the code generator can run in a kernel of
 /// their own: numbers, reads of lists and records, branches, calls of pure
 /// functions, reductions of what the IR holds, and loops over numbers.
-fn pure_region(r: &Region, pure: &mut dyn FnMut(mimic_check::FnId) -> bool) -> bool {
+/// `made`: a step's result made of its parts ([`Op::Pack`]; a scan's, the
+/// list in it a null reference).
+fn pure_region(r: &Region, pure: &mut dyn FnMut(mimic_check::FnId) -> bool, made: Option<Val>) -> bool {
     r.insts.iter().all(|i| {
         let ok = match &i.op {
+            Op::Null => true,
+            // (a number of a state of parts: a scan's)
+            Op::Part(..) => matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool),
+            Op::Pack { .. } => Some(i.dst) == made,
             Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Bin(..) | Op::Un(..) | Op::Get(..) | Op::GetAt(..) | Op::Len(_) | Op::Make(_) | Op::Check(..) | Op::Tag(_) => true,
             // (a map's key looked up, its value read: the map unchanged)
             Op::MapFind { .. } | Op::MapAt { .. } => true,
@@ -327,7 +475,7 @@ fn pure_region(r: &Region, pure: &mut dyn FnMut(mimic_check::FnId) -> bool) -> b
             Op::Loop { extra, .. } => extra.is_empty() && matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_)),
             _ => false,
         };
-        ok && i.op.regions().into_iter().all(|g| pure_region(g, pure))
+        ok && i.op.regions().into_iter().all(|g| pure_region(g, pure, None))
     })
 }
 
@@ -453,6 +601,48 @@ mod tests {
         let t = Tree::Ast { expr: std::ptr::null(), uses: vec![], lazies: vec![], ctx: 0 };
         let l = lp(Ty::I64, vec![inst(5, Ty::I64, Op::Reduce(Prim::Sum, t, El::I64)), inst(6, Ty::I64, Op::Bin(BinOp::Add, Val(3), Val(5)))], 6);
         assert_eq!(of(&l, &mut yes, true), None);
+    }
+
+    /// `for i in 0 ‥ n { s += h(i); ys = push(ys, s) }`, the state
+    /// `(ys, s)`: %0 n, %1 start, %3 state, %4 counter; `write` makes %9
+    /// from the list %5 (and gives the step's other instructions).
+    fn scan_loop(write: Vec<Inst>, extra: Vec<Inst>) -> Inst {
+        use mimic_check::types::Ty as T;
+        let t = T::Tup(mimic_check::types::tuple_id(&[T::Arr(El::I64, 0), T::I64]));
+        let lt = Ty::List(T::Arr(El::I64, 0));
+        let call = Op::Call { site: 0, callee: 0, args: vec![Val(4)], takes: vec![false], moves: vec![false], ctx: 0 };
+        let mut insts = vec![inst(5, lt, Op::Part(Val(3), 0)), inst(6, Ty::I64, Op::Part(Val(3), 1)), inst(7, Ty::I64, call), inst(8, Ty::I64, Op::Bin(BinOp::Add, Val(6), Val(7)))];
+        insts.extend(extra);
+        insts.extend(write);
+        insts.push(inst(10, Ty::Parts(t), Op::Pack { parts: vec![Val(9), Val(8)], moves: vec![true, false] }));
+        let step = Region { insts, result: Some(Val(10)) };
+        inst(2, Ty::Parts(t), Op::Loop { init: Val(1), var: Val(3), count: Some(Val(0)), index: Some(Val(4)), done: None, step, moved: false, extra: vec![] })
+    }
+
+    #[test]
+    fn a_running_sum_kept() {
+        let lt = Ty::List(mimic_check::types::Ty::Arr(El::I64, 0));
+        // push(ys, s): the value after the step
+        let l = scan_loop(vec![inst(9, lt, Op::Push { list: Val(5), value: Val(8), moved: true })], vec![]);
+        let s = scan_of(&l, &mut yes).unwrap();
+        assert_eq!((s.list, s.value, s.at), (0, Val(8), None));
+        assert_eq!(s.assoc.parts[1], (BinOp::Add, false));
+        // ys[i] = s before the step; ys[i + 2]
+        let l = scan_loop(vec![inst(9, lt, Op::Put { list: Val(5), index: Val(4), value: Val(6), moved: true })], vec![]);
+        assert_eq!(scan_of(&l, &mut yes).unwrap().at, Some(Offset::Zero));
+        let l = scan_loop(vec![inst(9, lt, Op::Put { list: Val(5), index: Val(12), value: Val(8), moved: true })], vec![inst(11, Ty::I64, Op::Int(2)), inst(12, Ty::I64, Op::Bin(BinOp::Add, Val(4), Val(11)))]);
+        assert_eq!(scan_of(&l, &mut yes).unwrap().at, Some(Offset::Int(2)));
+        // at an index that is not the counter's: not one
+        let l = scan_loop(vec![inst(9, lt, Op::Put { list: Val(5), index: Val(12), value: Val(8), moved: true })], vec![inst(11, Ty::I64, Op::Int(2)), inst(12, Ty::I64, Op::Bin(BinOp::Mul, Val(4), Val(11)))]);
+        assert!(scan_of(&l, &mut yes).is_none());
+        // the list read by the step too (its length): not one
+        let l = scan_loop(vec![inst(9, lt, Op::Push { list: Val(5), value: Val(11), moved: true })], vec![inst(11, Ty::I64, Op::Len(Val(5)))]);
+        assert!(scan_of(&l, &mut yes).is_none());
+        // a call with effects: not one
+        let l = scan_loop(vec![inst(9, lt, Op::Push { list: Val(5), value: Val(8), moved: true })], vec![]);
+        assert!(scan_of(&l, &mut |_| false).is_none());
+        // a reduction alone is not a scan, nor a scan a reduction
+        assert!(of(&l, &mut yes, true).is_none());
     }
 
     #[test]

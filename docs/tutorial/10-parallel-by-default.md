@@ -17,6 +17,7 @@ Mimic has no threads, no `async`, no locks and no `parallel` keyword. The compil
 | `xs ¨ f` | `f` is pure, and the work is worth sharing: a short list runs on one core unless its elements are costly (the runtime times `f` the first time and remembers what it cost) |
 | `gather`, `trail`, `arms` | the function or body is pure |
 | `for i in 0 ‥ n { s += f(i); m = m ⌈ f(i) }` | every variable the loop changes only gathers (`+= -= ×=`, `⌈ ⌊ & \| ^`) with values that don't read them, the loop has no `break` and prints nothing, and it runs longer than one chunk (16,384 steps; fewer when each step is costly) |
+| `for i in 0 ‥ n { s += f(i); ys = push(ys, s) }` | as above, the variables whole numbers, and the list written once each step with a running value (`push`, or `ys[i] = s` at the loop's counter), read nowhere else in the loop |
 | `f(a) + g(b)`, `Node(make(d - 1), make(d - 1))`, `let a = f(x)` `let b = f(y)` | `f` and `g` are pure and can recurse: independent calls run at the same time |
 | `let x = f(…)` where `f` only reads, sleeps or fetches | always: `f` starts at once and the program waits only where `x` is used |
 | C functions | when their `extern` block says `pure` or `concurrent` ([chapter 12](12-calling-c.md)) |

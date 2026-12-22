@@ -3,8 +3,8 @@ module main
 // loops whose state only gathers (a sum, a product, a maximum, a count, bits)
 // run over the cores in chunks with nothing written for it; each result
 // must be what one thread gives (whole numbers wrap the same in any
-// grouping), and loops that cannot be split (a `break`, a print, a running
-// value kept, a condition reading the state) run in order as written.
+// grouping), and loops that cannot be split (a `break`, a print, a condition
+// reading the state) run in order as written.
 
 fn h(i: i64) -> i64 {
     (i * 2654435761 + 12345) % 1000003
@@ -132,7 +132,7 @@ fn until_big(n: i64) -> i64 {
     s
 }
 
-// not split: a running value kept
+// a running value kept: a scan, two passes (run/assoc_scans)
 fn running(n: i64) -> [i64] {
     let mut s = 0
     let mut ys = ⍬
