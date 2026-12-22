@@ -32,7 +32,7 @@ Digraphs are case-sensitive. The words and digraphs first proposed here were cha
 | `∘.` | `outer_product` | `\*` | 3 | `xs ∘.f ys`: `f` of every pair, as a matrix (`∘.×` is the multiplication table) | a 2-D map |
 | `∙` | `inner_product` | `\N` | 4 | `a f∙g b`: the inner product (`a +∙× b` is the matrix product; `⌈∙+` is a shortest-path step); approved 2026-11-28 | `+∙×` lowers to `⊠`; others to a blocked map and reduction |
 | `↕` | `sliding` | `\8` | 2 | `xs ↕ n`: every run of `n` neighbours, as a view (no copy) | reads at offsets inside the consuming loop |
-| `⌺` | `stencil` | `\Z` | 2 | `img ⌺ (3, f)`: `f` of each neighbourhood, edges clamped (or a fill given) | one map reading neighbours; tiled for the cache |
+| `⌺` | `stencil` | `\Z` | 2 | `img ⌺ (3, f)`: `f` of each neighbourhood, edges clamped, or `img ⌺ (3, f, fill)` with `fill` read past them | one map reading neighbours; tiled for the cache |
 | `»` `«` | `shift_right`, `shift_left` | `\]` `\[` | 2 | shift by `n`, filling with the elements' zero or a value given (`xs » (n, fill)`); approved 2026-11-28 | reads at an offset, or the fill |
 | `⊖` | `rotate` | `\Q` | 2 | rotate (`⌽` stays: reverse) | reads at a rotated index |
 | `⊤` | `encode_base` | `\2` | 2 | a number as digits in a base or mixed radix (`[24 60 60] ⊤ 3661`) | a map |

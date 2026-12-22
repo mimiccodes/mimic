@@ -1,0 +1,30 @@
+module main
+
+// ⌺ with a fill: `xs ⌺ (k, f, fill)` reads `fill` past an edge where
+// `xs ⌺ (k, f)` reads the edge's element; of a list of rows, every cell of
+// the k×k neighbourhood that falls outside is `fill`.
+
+fn main() {
+    print([1 5 2 8 3] ⌺ (3, nb => nb, 0))
+    print([1 5 2 8 3] ⌺ (3, nb => +/ nb, 0))
+    print([1 2 3] ⌺ (5, nb => nb, -1))
+    print([4] ⌺ (3, nb => nb, 7))
+    print([1 2 3 4] ⌺ (2, nb => nb, 0))
+    let k = 3
+    print([1 2 3 4] ⌺ (k, nb => nb, 9))
+    print([1 2 3 4 5 6] ⌺ (20, nb => +/ nb, 1))
+    print([1.5 2.5] ⌺ (3, nb => +/ nb, 0.0))
+    print([true false true] ⌺ (3, nb => nb, false))
+    let triple = (3, nb => ⌈/ nb, 100)
+    print([1 2 3] ⌺ triple)
+    let img = [[1 2 3] [4 5 6] [7 8 9]]
+    print(img ⌺ (3, nb => nb, 0))
+    print(img ⌺ (3, nb => +/ nb, 0))
+    print([[1 2] [3 4]] ⌺ (k, nb => nb, -1))
+    print([[1 2 3]] ⌺ (5, nb => +/ nb, 1))
+    print([[1 2 3 4 5]] ⌺ (7, nb => +/ nb, 0))
+    // bytes, as an image is held: a 0 border
+    let px = ⍳ 3 ¨ (y => bytes::from(⍳ 4 ¨ (x => 10 + x + y * 4)))
+    print(px ⌺ (3, nb => ⌊/ nb, 0))
+    print(px ⌺ (3, nb => ⌊/ nb, 0) ¨ (r => +/ r))
+}

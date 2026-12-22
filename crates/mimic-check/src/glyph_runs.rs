@@ -131,9 +131,13 @@ pub(crate) fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) -> bool {
         }
         Prim::Stencil if args.len() == 2 => {
             let rows = matches!(ty(&args[0]), Ty::Arr(El::Rows(_), _));
+            let three = match ty(&args[1]) {
+                Ty::Tup(id) => crate::types::tuple_elems(id).len() == 3,
+                _ => false,
+            };
             let [img, by] = take2(args);
-            let (k, f) = pair(by, span);
-            if rows { stencil2(img, k, f, span) } else { stencil1(img, k, f, span) }
+            let (k, f, fill) = parts(by, three, span);
+            if rows { stencil2(img, k, f, fill, span) } else { stencil1(img, k, f, fill, span) }
         }
         // `img ⌺ (k, f) ¨ g`, `g` a function of a row with no effects
         // (`r => bytes::from(r)`): `g` of each row as it is made, so a row
@@ -275,35 +279,67 @@ fn pair(by: Expr, span: Span) -> (Expr, Expr) {
     }
 }
 
+/// `(k, f)` or `(k, f, fill)` (`three`), or one held elsewhere (its
+/// fields).
+fn parts(by: Expr, three: bool, span: Span) -> (Expr, Expr, Option<Expr>) {
+    match by.kind {
+        ExprKind::Tuple(mut v) if v.len() == 3 => {
+            let fill = v.pop().unwrap();
+            let f = v.pop().unwrap();
+            (v.pop().unwrap(), f, Some(fill))
+        }
+        kind if three => {
+            let p = Expr { kind, span: by.span };
+            let part = |k: &str| Expr { kind: ExprKind::Field { base: Box::new(p.clone()), name: k.into() }, span };
+            (part("0"), part("1"), Some(part("2")))
+        }
+        kind => {
+            let (k, f) = pair(Expr { kind, span: by.span }, span);
+            (k, f, None)
+        }
+    }
+}
+
 /// ` + d` or ` - d`: an offset written into a template.
 fn off(d: i64) -> String {
     if d < 0 { format!(" - {}", -d) } else { format!(" + {d}") }
 }
 
 /// `xs ⌺ (k, f)` on a list: f of each element's k neighbours (the element
-/// in the middle; reads past an end take the end's element).
-fn stencil1(xs: Expr, k: Expr, f: Expr, span: Span) -> Expr {
+/// in the middle; reads past an end take the end's element, or `fill`
+/// when one is given).
+fn stencil1(xs: Expr, k: Expr, f: Expr, fill: Option<Expr>, span: Span) -> Expr {
+    let filled = fill.is_some();
     let nb = match int_lit(&k) {
         Some(k) if (1..=UNROLL).contains(&k) => {
             let r = k / 2;
             let reads: Vec<String> = (0..k)
                 .map(|j| match j - r {
                     0 => "__s$[__i$]".to_string(),
+                    // (one test: the side the read can fall past)
+                    d if filled && d < 0 => format!("(if __i$ >= {} {{ __s$[__i$ - {}] }} else {{ __f$ }})", -d, -d),
+                    d if filled => format!("(if __i$ + {d} < __n$ {{ __s$[__i$ + {d}] }} else {{ __f$ }})"),
                     d => format!("__s$[((0 ⌈ (__i${})) ⌊ (__n$ - 1))]", off(d)),
                 })
                 .collect();
             format!("[{}]", reads.join(" "))
         }
+        _ if filled => "⍳ __k$ ¨ (__j$ => {\n let __at$ = __i$ + __j$ - __k$ div 2\n if __at$ >= 0 and __at$ < __n$ { __s$[__at$] } else { __f$ } })".to_string(),
         _ => "⍳ __k$ ¨ (__j$ => __s$[((0 ⌈ (__i$ + __j$ - __k$ div 2)) ⌊ (__n$ - 1))])".to_string(),
     };
-    let src = format!("{{ let __s$ = __a0\n let __k$ = __a1\n let __n$ = ≢ __s$\n ⍳ __n$ ¨ (__i$ => __nb_slot({nb})) }}");
-    bind(template(&src, vec![xs, k], span), f, span)
+    let fill_let = if filled { "\n let __f$ = __a2" } else { "" };
+    let src = format!("{{ let __s$ = __a0\n let __k$ = __a1{fill_let}\n let __n$ = ≢ __s$\n ⍳ __n$ ¨ (__i$ => __nb_slot({nb})) }}");
+    bind(template(&src, [xs, k].into_iter().chain(fill).collect(), span), f, span)
 }
 
 /// `img ⌺ (k, f)` on a list of rows: f of each element's k×k
 /// neighbourhood, row by row (`nb[dy × k + dx]`), reads past an edge taking
-/// the edge's element; each row's length is the middle row's.
-fn stencil2(img: Expr, k: Expr, f: Expr, span: Span) -> Expr {
+/// the edge's element (or `fill` when one is given); each row's length is
+/// the middle row's.
+fn stencil2(img: Expr, k: Expr, f: Expr, fill: Option<Expr>, span: Span) -> Expr {
+    if let Some(fill) = fill {
+        return stencil2_fill(img, k, f, fill, span);
+    }
     let src = match int_lit(&k) {
         // the k rows read once per row, the columns' clamps once per element
         Some(k) if (1..=UNROLL).contains(&(k * k)) => {
@@ -340,6 +376,56 @@ fn stencil2(img: Expr, k: Expr, f: Expr, span: Span) -> Expr {
         }
     };
     bind(template(&src, vec![img, k], span), f, span)
+}
+
+/// [`stencil2`] with a fill: the rows and columns clamped as there (so
+/// every read is in range), each read past an edge replaced by the fill
+/// (a test per row read and per column, made once each).
+fn stencil2_fill(img: Expr, k: Expr, f: Expr, fill: Expr, span: Span) -> Expr {
+    let src = match int_lit(&k) {
+        Some(k) if (1..=UNROLL).contains(&(k * k)) => {
+            let r = k / 2;
+            let inside = |v: &str, n: &str, d: i64| if d < 0 { format!("{v} >= {}", -d) } else { format!("{v} + {d} < {n}") };
+            let mut rows = Vec::new();
+            for j in (0..k).filter(|j| j - r != 0) {
+                let d = j - r;
+                rows.push(format!("let __r{j}_$ = __img$[((0 ⌈ (__y${})) ⌊ (__h$ - 1))]", off(d)));
+                rows.push(format!("let __iy{j}_$ = {}", inside("__y$", "__h$", d)));
+            }
+            rows.push(format!("let __r{r}_$ = __img$[__y$]"));
+            let mut cols = Vec::new();
+            for j in (0..k).filter(|j| j - r != 0) {
+                let d = j - r;
+                cols.push(format!("let __c{j}_$ = ((0 ⌈ (__x${})) ⌊ (__w$ - 1))", off(d)));
+                cols.push(format!("let __ix{j}_$ = {}", inside("__x$", "__w$", d)));
+            }
+            let mut reads = Vec::new();
+            for dy in 0..k {
+                for dx in 0..k {
+                    let c = if dx == r { "__x$".to_string() } else { format!("__c{dx}_$") };
+                    let read = format!("__r{dy}_$[{c}]");
+                    let test: Vec<String> = [(dy != r).then(|| format!("__iy{dy}_$")), (dx != r).then(|| format!("__ix{dx}_$"))].into_iter().flatten().collect();
+                    reads.push(if test.is_empty() { read } else { format!("(if {} {{ {read} }} else {{ __f$ }})", test.join(" and ")) });
+                }
+            }
+            format!(
+                "{{ let __img$ = __a0\n let __f$ = __a2\n let __h$ = ≢ __img$\n ⍳ __h$ ¨ (__y$ => {{\n {}\n let __w$ = ≢ __r{r}_$\n ⍳ __w$ ¨ (__x$ => {{\n {}\n __nb_slot([{}]) }}) }}) }}",
+                rows.join("\n "),
+                cols.join("\n "),
+                reads.join(" "),
+            )
+        }
+        k => {
+            let (kk, k2, r) = match k {
+                Some(k) if k > 0 => (format!("{k}"), format!("{}", k * k), format!("{}", k / 2)),
+                _ => ("__k$".to_string(), "(__k$ × __k$)".to_string(), "(__k$ div 2)".to_string()),
+            };
+            format!(
+                "{{ let __img$ = __a0\n let __k$ = __a1\n let __f$ = __a2\n let __h$ = ≢ __img$\n ⍳ __h$ ¨ (__y$ => {{\n let __w$ = ≢ __img$[__y$]\n ⍳ __w$ ¨ (__x$ => __nb_slot(⍳ {k2} ¨ (__j$ => {{\n let __yy$ = __y$ + __j$ div {kk} - {r}\n let __xx$ = __x$ + __j$ % {kk} - {r}\n if __yy$ >= 0 and __yy$ < __h$ and __xx$ >= 0 and __xx$ < __w$ {{ __img$[__yy$][__xx$] }} else {{ __f$ }} }}))) }}) }}"
+            )
+        }
+    };
+    bind(template(&src, vec![img, k, fill], span), f, span)
 }
 
 /// The map over the rows [`stencil2`] writes (its image bound first, as

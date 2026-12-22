@@ -1,0 +1,3 @@
+// expect-error: E0401 `⌺` (stencil)'s fill stands for a read past an edge, so it is of the elements' type, i64, not f64
+module main
+fn main() { print([1 2 3] ⌺ (3, nb => +/ nb, 0.5)) }
