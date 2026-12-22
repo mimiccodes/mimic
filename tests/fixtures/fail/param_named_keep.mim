@@ -1,0 +1,11 @@
+// expect-error: E0214 `keep` is a built-in primitive (⌿) and cannot be used as a name
+module main
+
+// a parameter named like a primitive's word is refused where it is declared,
+// with the reason, not later with "keep takes 2 arguments"
+
+fn f(keep: i64) -> i64 { keep + 1 }
+
+fn main() {
+    print(f(2))
+}

@@ -96,6 +96,10 @@ struct Lower<'a> {
     virt: Vec<Virt>,
     /// what the function returns (a `return` inside a loop carries it)
     ret: Ty,
+    /// The parameters the function takes over (owned, [`Op::Take`]): a
+    /// `match` on one rebuilding the variant it matched writes the new
+    /// fields into the matched node ([`Lower::reuse_arm`]).
+    taken: Vec<Val>,
     /// The short lists of a length known only when running bound by a
     /// `let` ([`Lower::counted_let`]): each a value kept in registers,
     /// its length then its numbers (see [`crate::Change::Short`]).
@@ -170,7 +174,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, counted: Vec::new() };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, counted: Vec::new(), taken: Vec::new() };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     for (i, (name, t)) in params.iter().enumerate() {
@@ -183,7 +187,11 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
         } else {
             Op::Param(i as u32)
         };
+        let take = matches!(op, Op::Take(_));
         let v = l.emit(&mut body, *t, op, decl.span);
+        if take {
+            l.taken.push(v);
+        }
         l.env.push((name.clone(), v, *t));
     }
     // a function calling itself last whose record stays in registers: its
@@ -351,7 +359,7 @@ impl Lower<'_> {
             // always matches: this arm, whatever follows
             None => {
                 self.bind(r, v, vt, &arm.pat)?;
-                let x = self.expr(r, &arm.body);
+                let x = self.arm_body(r, v, vt, arm);
                 self.env.truncate(mark);
                 x?
             }
@@ -361,7 +369,7 @@ impl Lower<'_> {
                 }
                 let mut then = Region::default();
                 self.bind(&mut then, v, vt, &arm.pat)?;
-                let tv = self.expr(&mut then, &arm.body);
+                let tv = self.arm_body(&mut then, v, vt, arm);
                 self.env.truncate(mark);
                 let tv = tv?;
                 let mut els = Region::default();
@@ -377,6 +385,53 @@ impl Lower<'_> {
         Some(out)
     }
 
+    /// An arm's body, its pattern's names bound: [`Lower::reuse_arm`]'s
+    /// node written again in place, else the body as any expression.
+    fn arm_body(&mut self, r: &mut Region, v: Val, vt: Ty, arm: &Arm) -> Option<Val> {
+        if let Some(x) = self.reuse_arm(r, v, vt, arm) {
+            return Some(x);
+        }
+        self.expr(r, &arm.body)
+    }
+
+    /// `Bin(a, v, b) [if …] => Bin(add(a, k), v, b)` on a node the function
+    /// took over (a parameter, owned): the arm takes the variant apart into
+    /// names and builds the same variant again, as many fields, so the new
+    /// fields are written into the matched node ([`Op::With`] with its
+    /// variant): in place when it is held once (no node made, none freed;
+    /// the fields written anew taken out of it first, so a child handed on
+    /// is held once too), else on a copy. The old path's `reuse_match`.
+    /// None (nothing emitted) when the arm is not of that shape.
+    fn reuse_arm(&mut self, r: &mut Region, v: Val, vt: Ty, arm: &Arm) -> Option<Val> {
+        if !self.taken.contains(&v) {
+            return None;
+        }
+        let Pattern::Variant { path, args: pats, .. } = &arm.pat else { return None };
+        if pats.is_empty() || !pats.iter().all(|a| matches!(a, Pattern::Bind(..) | Pattern::Wild(_))) {
+            return None;
+        }
+        let ExprKind::Call { callee, args } = &arm.body.kind else { return None };
+        let (tid, vi, inst) = self.variant_pat(vt, path)?;
+        let (t2, v2, _) = self.variant_named(callee, vt)?;
+        if (t2, v2) != (tid, vi) || args.len() != pats.len() || self.ty(&arm.body)? != vt {
+            return None;
+        }
+        // (every field's value of its field's type, as `make_variant` asks,
+        // checked before anything is emitted)
+        for (k, x) in args.iter().enumerate() {
+            let ft = self.variant_field_ty(tid, inst, vi, k)?;
+            if matches!(x.kind, ExprKind::Named { .. }) || self.ty(x)? != ft {
+                return None;
+            }
+        }
+        let mut fields = Vec::new();
+        for (k, x) in args.iter().enumerate() {
+            fields.push((k as u32, self.expr(r, x)?));
+        }
+        let moves = vec![false; fields.len()];
+        Some(self.emit(r, vt, Op::With { base: v, tid, var: Some(vi as u32), fields, moved: false, moves, changes: Vec::new() }, arm.body.span))
+    }
+
     /// Whether `v` matches `arm`: its pattern's test, then its guard (if
     /// any) with the pattern's names bound, only where the pattern
     /// matched. None when it always matches.
@@ -386,19 +441,17 @@ impl Lower<'_> {
         if self.ty(g)? != Ty::Bool {
             return None;
         }
-        // (a guarded arm building again a value of the union it matches,
-        // `Bin(a, v, b) if k < v => Bin(add(a, k), v, b)`: the old path
-        // reuses the matched node for it in place, the IR has no such reuse
-        // yet and makes a node a step)
-        if self.own_union_ty(vt) && matches!(arm.body.kind, ExprKind::Call { .. }) && self.ty(&arm.body) == Some(vt) {
-            let sp = arm.body.span;
-            return self.why_not(format!("line {}:{}: a guarded `match` arm building again the union it matches (the old path reuses the matched node; not covered yet)", sp.line, sp.col)).map(|_| None);
-        }
         let mut gr = Region::default();
         let mark = self.env.len();
         let gv = self.bind(&mut gr, v, vt, &arm.pat).and_then(|_| self.expr(&mut gr, g));
         self.env.truncate(mark);
         let gv = gv?;
+        // (the pattern's fields the guard does not read: not read here, so
+        // the arm's body may take them out of the node it writes again,
+        // `Bin(a, v, b) if k < v => Bin(add(a, k), v, b)`)
+        let read = |x: Val, r: &Region| r.result == Some(x) || r.insts.iter().any(|j| j.op.operands().contains(&x) || j.op.regions().iter().any(|g| g.mentions(x)));
+        let unread: Vec<Val> = gr.insts.iter().filter(|i| matches!(i.op, Op::Field { .. }) && !read(i.dst, &gr)).map(|i| i.dst).collect();
+        gr.insts.retain(|i| !unread.contains(&i.dst));
         Some(Some(match t {
             None => {
                 r.insts.append(&mut gr.insts);
@@ -883,7 +936,7 @@ impl Lower<'_> {
                 fields.push((n + 1 + j as u32, self.expr(r, &args[*k])?));
             }
             let moves = vec![false; fields.len()];
-            let next = self.emit(r, Ty::Rec(rt), Op::With { base, tid, fields, moved: false, moves, changes: Vec::new() }, e.span);
+            let next = self.emit(r, Ty::Rec(rt), Op::With { base, tid, var: None, fields, moved: false, moves, changes: Vec::new() }, e.span);
             self.tail_self.last_mut()?.3.push(next);
             return Some(next);
         }
@@ -1203,7 +1256,7 @@ impl Lower<'_> {
                 return;
             }
             let t = l.emit(g, Ty::Bool, Op::Bool(true), span);
-            let w = l.emit(g, ret, Op::With { base: v, tid, fields: vec![(n, t)], moved: false, moves: vec![false], changes: Vec::new() }, span);
+            let w = l.emit(g, ret, Op::With { base: v, tid, var: None, fields: vec![(n, t)], moved: false, moves: vec![false], changes: Vec::new() }, span);
             g.result = Some(w);
         }
         finish(self, &mut step, &nexts, tid, n, ret, span);
@@ -3149,7 +3202,7 @@ impl Lower<'_> {
                             }
                             ch.push((k as u32, cs));
                         }
-                        let v = self.emit(&mut g, ty, Op::With { base: b, tid, moves: vec![false; news.len()], fields: news.clone(), moved: false, changes: ch }, e.span);
+                        let v = self.emit(&mut g, ty, Op::With { base: b, tid, var: None, moves: vec![false; news.len()], fields: news.clone(), moved: false, changes: ch }, e.span);
                         g.result = Some(v);
                         regions.push(g);
                     }
@@ -3158,7 +3211,7 @@ impl Lower<'_> {
                     return Some(self.emit(r, ty, Op::If { cond: c, then, els }, e.span));
                 }
                 let b = self.expr(r, base)?;
-                Some(self.emit(r, ty, Op::With { base: b, tid, moves: vec![false; news.len()], fields: news, moved: false, changes }, e.span))
+                Some(self.emit(r, ty, Op::With { base: b, tid, var: None, moves: vec![false; news.len()], fields: news, moved: false, changes }, e.span))
             }
             // ≢ xs of a list (an array expression the old path computes
             // fused, without building it: embedded whole)
