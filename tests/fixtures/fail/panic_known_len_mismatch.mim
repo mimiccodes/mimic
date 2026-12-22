@@ -1,0 +1,10 @@
+// expect-panic: length mismatch
+module main
+
+// a list held in a variable times a map of a length written in the
+// program: the loop runs the written length, the list's own still checked
+fn main() {
+    let g = ⍳ 4 ¨ (i => i + 1)
+    let n = ≢ g
+    print(⍳ 3 ¨ (i => +/ (g × (⍳ 3 ¨ (j => i + j + n)))))
+}
