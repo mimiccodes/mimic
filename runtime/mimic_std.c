@@ -3292,89 +3292,56 @@ mim_val *mim_std_format(mim_val *v, mim_val *specv) {
 
 /* ==== collections (0.2.7) ================================================== */
 
-/* sort_index(keys): the positions of `keys` in ascending order, stable (equal
- * keys keep their order); for sort_by, min_by, max_by */
-mim_val *mim_std_sort_index(mim_val *keys) {
-    need(keys, "sort_by");
-    if (keys->rank != 1) mim_panic("sort_by: the keys must form a list");
-    int64_t n = keys->len;
-    /* integers (or bytes): the same stable merge sort on the raw keys, with
-     * no boxing (the general way below boxes each key and compares pairs
-     * through cmp_vals, 2,000,000 keys in seconds) */
-    if (keys->dtype == MIM_I64 || keys->dtype == MIM_U8 || keys->dtype == MIM_I32) {
-        /* keys within a range no wider than twice their number (node
-         * numbers of a graph's edges, 1.2 million in 0 … 400,000): counted,
-         * then placed, in order, in two passes (stable as the merge is) */
-        if (n >= 64) {
-            int64_t lo = geti(keys, 0), hi = lo;
-            for (int64_t i = 1; i < n; i++) {
-                int64_t k = geti(keys, i);
-                lo = k < lo ? k : lo;
-                hi = k > hi ? k : hi;
+/* ---- sort_index: a stable merge sort, on every core for long lists ------
+ * Below SORTIX_PAR keys (or on one thread) one merge sort as before. Above,
+ * each thread sorts one stretch, then every round of merges is shared out
+ * by output position: a part finds where it starts in each of its two runs
+ * by a binary search (equal keys: the left run's first), so any number of
+ * threads gives the same order, the one a stable sort gives. */
+#define SORTIX_PAR 65536
+
+/* (key, index) pairs side by side, so the merges read memory in order
+ * instead of reaching each key through its index */
+typedef struct { int64_t k, i; } kv_pair;
+
+/* runs of 16 by insertion first (stable), then merges; which of a, b holds
+ * the sorted pairs */
+static kv_pair *kv_sort_seq(kv_pair *a, kv_pair *b, int64_t n) {
+    for (int64_t lo = 0; lo < n; lo += 16) {
+        int64_t hi = lo + 16 < n ? lo + 16 : n;
+        for (int64_t i = lo + 1; i < hi; i++) {
+            kv_pair x = a[i];
+            int64_t j = i;
+            while (j > lo && a[j - 1].k > x.k) {
+                a[j] = a[j - 1];
+                j--;
             }
-            if ((uint64_t)hi - (uint64_t)lo < (uint64_t)n * 2) {
-                int64_t span = hi - lo + 1;
-                int64_t *at = (int64_t *)calloc((size_t)span + 1, sizeof(int64_t));
-                for (int64_t i = 0; i < n; i++) at[geti(keys, i) - lo + 1]++;
-                for (int64_t v = 1; v <= span; v++) at[v] += at[v - 1];
-                mim_val *r = alloc(MIM_I64, 1, n);
-                int64_t *out = (int64_t *)r->data;
-                for (int64_t i = 0; i < n; i++) out[at[geti(keys, i) - lo]++] = i;
-                free(at);
-                return r;
-            }
+            a[j] = x;
         }
-        /* (key, index) pairs side by side, so the merges read memory in
-         * order instead of reaching each key through its index */
-        typedef struct { int64_t k, i; } kv_pair;
-        kv_pair *a = (kv_pair *)malloc(sizeof(kv_pair) * (size_t)(n + 1)), *b = (kv_pair *)malloc(sizeof(kv_pair) * (size_t)(n + 1));
-        for (int64_t i = 0; i < n; i++) {
-            a[i].k = geti(keys, i);
-            a[i].i = i;
-        }
-        /* runs of 16 by insertion first (stable), then merges */
-        for (int64_t lo = 0; lo < n; lo += 16) {
-            int64_t hi = lo + 16 < n ? lo + 16 : n;
-            for (int64_t i = lo + 1; i < hi; i++) {
-                kv_pair x = a[i];
-                int64_t j = i;
-                while (j > lo && a[j - 1].k > x.k) {
-                    a[j] = a[j - 1];
-                    j--;
-                }
-                a[j] = x;
-            }
-        }
-        for (int64_t w = 16; w < n; w *= 2) {
-            for (int64_t lo = 0; lo < n; lo += 2 * w) {
-                int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
-                int64_t i = lo, j = mid, o = lo;
-                while (i < mid && j < hi) b[o++] = a[j].k < a[i].k ? a[j++] : a[i++];
-                while (i < mid) b[o++] = a[i++];
-                while (j < hi) b[o++] = a[j++];
-            }
-            kv_pair *t = a;
-            a = b;
-            b = t;
-        }
-        mim_val *r = alloc(MIM_I64, 1, n);
-        int64_t *out = (int64_t *)r->data;
-        for (int64_t i = 0; i < n; i++) out[i] = a[i].i;
-        free(a);
-        free(b);
-        return r;
     }
-    mim_val **k = (mim_val **)malloc(sizeof(mim_val *) * (size_t)(n + 1));
-    int64_t *idx = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1)), *out = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1));
-    for (int64_t i = 0; i < n; i++) {
-        k[i] = scalar_at(keys, i);
-        idx[i] = i;
+    for (int64_t w = 16; w < n; w *= 2) {
+        for (int64_t lo = 0; lo < n; lo += 2 * w) {
+            int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
+            int64_t i = lo, j = mid, o = lo;
+            while (i < mid && j < hi) b[o++] = a[j].k < a[i].k ? a[j++] : a[i++];
+            while (i < mid) b[o++] = a[i++];
+            while (j < hi) b[o++] = a[j++];
+        }
+        kv_pair *t = a;
+        a = b;
+        b = t;
     }
+    return a;
+}
+
+/* keys boxed (texts, mixed lists): positions in idx, compared through
+ * cmp_vals, `dir` 1 ascending, -1 descending; which of idx, out holds them */
+static int64_t *ix_sort_seq(mim_val **k, int64_t *idx, int64_t *out, int64_t n, int dir) {
     for (int64_t w = 1; w < n; w *= 2) { /* bottom-up merge sort: stable */
         for (int64_t lo = 0; lo < n; lo += 2 * w) {
             int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
             int64_t i = lo, j = mid, o = lo;
-            while (i < mid && j < hi) out[o++] = cmp_vals(k[idx[j]], k[idx[i]]) < 0 ? idx[j++] : idx[i++];
+            while (i < mid && j < hi) out[o++] = dir * cmp_vals(k[idx[j]], k[idx[i]]) < 0 ? idx[j++] : idx[i++];
             while (i < mid) out[o++] = idx[i++];
             while (j < hi) out[o++] = idx[j++];
         }
@@ -3382,14 +3349,202 @@ mim_val *mim_std_sort_index(mim_val *keys) {
         idx = out;
         out = t;
     }
+    return idx;
+}
+
+/* The shared rounds, for both kinds: T the element, LESS(job, x, y) whether
+ * y must come before x (only when strictly less: equal keys keep their
+ * order). */
+typedef struct {
+    void *a, *b;     /* the elements, and as many spare */
+    int64_t n, run;  /* each thread's stretch */
+    int64_t w;       /* this round's run length */
+    int64_t grain;
+    mim_val **k;     /* boxed keys */
+    int dir;
+} msort_job;
+
+#define KV_LESS(J, x, y) ((x).k < (y).k)
+#define IX_LESS(J, x, y) ((J)->dir * cmp_vals((J)->k[x], (J)->k[y]) < 0)
+
+#define DEF_PAR_MSORT(NAME, T, LESS, SEQ)                                                       \
+    static void NAME##_runs(void *c, int64_t lo, int64_t hi) {                                  \
+        msort_job *J = (msort_job *)c;                                                          \
+        T *a = (T *)J->a, *b = (T *)J->b;                                                       \
+        for (int64_t s = lo; s < hi; s += J->run) {                                             \
+            int64_t e = s + J->run < hi ? s + J->run : hi;                                      \
+            T *r = SEQ;                                                                         \
+            if (r != a + s) memcpy(a + s, r, sizeof(T) * (size_t)(e - s));                     \
+        }                                                                                       \
+    }                                                                                           \
+    static void NAME##_merge(void *c, int64_t lo, int64_t hi) {                                 \
+        msort_job *J = (msort_job *)c;                                                          \
+        const T *src = (const T *)J->a;                                                         \
+        T *dst = (T *)J->b;                                                                     \
+        int64_t n = J->n, w = J->w;                                                             \
+        for (int64_t s = lo; s < hi;) {                                                         \
+            int64_t plo = s / (2 * w) * (2 * w);                                                \
+            int64_t mid = plo + w < n ? plo + w : n, phi = plo + 2 * w < n ? plo + 2 * w : n;   \
+            int64_t e = hi < phi ? hi : phi;                                                    \
+            const T *A = src + plo, *B = src + mid;                                             \
+            int64_t na = mid - plo, nb = phi - mid, p = s - plo;                                \
+            /* how many of A come among the first p: A[m] does when B[p-m-1] */                 \
+            /* is not less than it */                                                           \
+            int64_t l = p > nb ? p - nb : 0, h = p < na ? p : na;                               \
+            while (l < h) {                                                                     \
+                int64_t m = l + (h - l) / 2;                                                    \
+                if (!LESS(J, B[p - m - 1], A[m])) l = m + 1;                                    \
+                else h = m;                                                                     \
+            }                                                                                   \
+            int64_t i = l, j = p - l;                                                           \
+            T *o = dst + s, *oe = dst + e;                                                      \
+            while (o < oe && i < na && j < nb) *o++ = LESS(J, B[j], A[i]) ? B[j++] : A[i++];    \
+            while (o < oe && i < na) *o++ = A[i++];                                             \
+            while (o < oe && j < nb) *o++ = B[j++];                                             \
+            s = e;                                                                              \
+        }                                                                                       \
+    }                                                                                           \
+    /* sorts J->a (J->b spare); which holds the result */                                       \
+    static T *NAME##_par(msort_job *J) {                                                        \
+        int64_t n = J->n, t = g_nthreads > 1 ? g_nthreads : 1;                                  \
+        J->run = ((n + t - 1) / t + 15) / 16 * 16;                                              \
+        parallel_for_grain(n, J->run, NAME##_runs, J);                                          \
+        J->grain = n / (t * 4) > 16384 ? n / (t * 4) : 16384;                                   \
+        for (J->w = J->run; J->w < n; J->w *= 2) {                                              \
+            parallel_for_grain(n, J->grain, NAME##_merge, J);                                   \
+            void *x = J->a;                                                                     \
+            J->a = J->b;                                                                        \
+            J->b = x;                                                                           \
+        }                                                                                       \
+        return (T *)J->a;                                                                       \
+    }
+
+DEF_PAR_MSORT(kv, kv_pair, KV_LESS, kv_sort_seq(a + s, b + s, e - s))
+DEF_PAR_MSORT(ix, int64_t, IX_LESS, ix_sort_seq(J->k, a + s, b + s, e - s, J->dir))
+#undef DEF_PAR_MSORT
+#undef KV_LESS
+#undef IX_LESS
+
+/* on every core: enough keys, threads, and not inside a parallel loop */
+static int sortix_par(int64_t n) { return n >= SORTIX_PAR && g_nthreads > 1 && !t_in_parallel; }
+
+/* the positions of `keys` in order, stable (equal keys keep their order):
+ * ascending, or descending when `desc` */
+static mim_val *sort_index_dir(mim_val *keys, int desc, const char *what) {
+    need(keys, what);
+    if (keys->rank != 1) {
+        char buf[80];
+        snprintf(buf, sizeof buf, "%s: the keys must form a list", what);
+        mim_panic(buf);
+    }
+    int64_t n = keys->len;
+    int ints = keys->dtype == MIM_I64 || keys->dtype == MIM_U8 || keys->dtype == MIM_I32 || keys->dtype == MIM_BOOL;
+    int floats = keys->dtype == MIM_F64 || keys->dtype == MIM_F32;
+    /* floats sort as integers that keep their order (negatives: every bit
+     * but the sign flipped; -0 as 0, equal as compared), unless one is NaN,
+     * which compares equal to everything: then boxed, as before */
+    if (floats)
+        for (int64_t i = 0; i < n; i++)
+            if (isnan(getf(keys, i))) {
+                floats = 0;
+                break;
+            }
+    /* descending: the integers' complement, which turns their order round
+     * and keeps equal keys equal */
+    const int64_t flip = desc ? -1 : 0;
+    if (ints || floats) {
+        /* integers within a range no wider than twice their number (node
+         * numbers of a graph's edges, 1.2 million in 0 … 400,000): counted,
+         * then placed, in order, in two passes (stable as the merge is) */
+        if (ints && n >= 64) {
+            int64_t lo = geti(keys, 0) ^ flip, hi = lo;
+            for (int64_t i = 1; i < n; i++) {
+                int64_t k = geti(keys, i) ^ flip;
+                lo = k < lo ? k : lo;
+                hi = k > hi ? k : hi;
+            }
+            if ((uint64_t)hi - (uint64_t)lo < (uint64_t)n * 2) {
+                int64_t span = hi - lo + 1;
+                int64_t *at = (int64_t *)calloc((size_t)span + 1, sizeof(int64_t));
+                for (int64_t i = 0; i < n; i++) at[(geti(keys, i) ^ flip) - lo + 1]++;
+                for (int64_t v = 1; v <= span; v++) at[v] += at[v - 1];
+                mim_val *r = alloc(MIM_I64, 1, n);
+                int64_t *out = (int64_t *)r->data;
+                for (int64_t i = 0; i < n; i++) out[at[(geti(keys, i) ^ flip) - lo]++] = i;
+                free(at);
+                return r;
+            }
+        }
+        kv_pair *a = (kv_pair *)malloc(sizeof(kv_pair) * (size_t)(n + 1)), *b = (kv_pair *)malloc(sizeof(kv_pair) * (size_t)(n + 1));
+        if (ints) {
+            for (int64_t i = 0; i < n; i++) {
+                a[i].k = geti(keys, i) ^ flip;
+                a[i].i = i;
+            }
+        } else {
+            for (int64_t i = 0; i < n; i++) {
+                double x = getf(keys, i);
+                int64_t bits;
+                x = x == 0 ? 0 : x;
+                memcpy(&bits, &x, 8);
+                a[i].k = (bits < 0 ? bits ^ INT64_MAX : bits) ^ flip;
+                a[i].i = i;
+            }
+        }
+        kv_pair *s;
+        if (sortix_par(n)) {
+            msort_job J = {a, b, n, 0, 0, 0, NULL, 1};
+            s = kv_par(&J);
+        } else {
+            s = kv_sort_seq(a, b, n);
+        }
+        mim_val *r = alloc(MIM_I64, 1, n);
+        int64_t *out = (int64_t *)r->data;
+        for (int64_t i = 0; i < n; i++) out[i] = s[i].i;
+        free(a);
+        free(b);
+        return r;
+    }
+    mim_val **k = (mim_val **)malloc(sizeof(mim_val *) * (size_t)(n + 1));
+    int64_t *idx = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1)), *out = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1));
+    int texts = 1;
+    for (int64_t i = 0; i < n; i++) {
+        k[i] = scalar_at(keys, i);
+        texts = texts && is_str(k[i]);
+        idx[i] = i;
+    }
+    int64_t *s;
+    if (desc && !texts) {
+        /* (numbers, maybe NaN, compare unevenly: in the order this always
+         * gave, sorted from the end and turned round) */
+        for (int64_t i = 0; i < n; i++) idx[i] = n - 1 - i;
+        s = ix_sort_seq(k, idx, out, n, 1);
+        for (int64_t i = 0, j = n - 1; i < j; i++, j--) {
+            int64_t t = s[i];
+            s[i] = s[j];
+            s[j] = t;
+        }
+    } else if (texts && sortix_par(n)) { /* (texts compare evenly) */
+        msort_job J = {idx, out, n, 0, 0, 0, k, desc ? -1 : 1};
+        s = ix_par(&J);
+    } else {
+        s = ix_sort_seq(k, idx, out, n, desc ? -1 : 1);
+    }
     mim_val *r = alloc(MIM_I64, 1, n);
-    memcpy(r->data, idx, sizeof(int64_t) * (size_t)n);
+    memcpy(r->data, s, sizeof(int64_t) * (size_t)n);
     for (int64_t i = 0; i < n; i++) mim_release(k[i]);
     free(k);
     free(idx);
     free(out);
     return r;
 }
+
+/* sort_index(keys): the positions of `keys` in ascending order, stable (equal
+ * keys keep their order); for sort_by, min_by, max_by, ⍋ */
+mim_val *mim_std_sort_index(mim_val *keys) { return sort_index_dir(keys, 0, "sort_by"); }
+
+/* __sort_index_down(keys): descending, equal keys in their order; for ⍒ */
+mim_val *mim_std___sort_index_down(mim_val *keys) { return sort_index_dir(keys, 1, "grade_down"); }
 
 /* group(keys, xs): a map from each key (in order of first appearance) to the
  * elements of xs with that key; for group_by */

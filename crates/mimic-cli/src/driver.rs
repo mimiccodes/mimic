@@ -255,6 +255,7 @@ pub extern \"mimic\" {
     fn is_int_base(s: str, base: i64) -> bool
     fn to_int_base(s: str, base: i64) -> i64
     fn sort_index(keys: any) -> [i64]
+    fn __sort_index_down(keys: any) -> [i64]
     fn group(keys: any, xs: any) -> any
 }
 
@@ -360,11 +361,8 @@ pub fn to_map(pairs) { map_of(pairs ¨ (p => p.0), pairs ¨ (p => p.1)) }
 // `xs[is] = vs`, chosen by their arguments' types (mimic_check::glyphs).
 
 pub fn __glyph_grade_up(xs) { sort_index(xs) }
-// (sorted from the end, then turned round: equal elements keep their order)
-pub fn __glyph_grade_down(xs) {
-    let n = ≢ xs
-    ⌽ (sort_index(⌽ xs) ¨ (i => n - 1 - i))
-}
+// (largest first, equal elements in their order)
+pub fn __glyph_grade_down(xs) { __sort_index_down(xs) }
 pub fn __glyph_where(mask) { ⍳ (≢ mask) ⌿ mask }
 pub fn __glyph_in(xs, ys) {
     let seen = map_of(ys, ys)
