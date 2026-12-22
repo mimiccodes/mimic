@@ -1,2 +1,2 @@
 Changed
-- Proposals for 0.4.6 to 0.4.8 in docs/versions.md, awaiting the owner's approval: the old code generator retired sooner, margin on the speed goal, faster CI, and steps for the rows past theirs.
+- Plan changes for 0.4.6 to 0.4.8, approved by the owner (2026-12-23): the old code generator retired sooner, margin on the speed goal, faster CI, and a step for each gap row past its own.
