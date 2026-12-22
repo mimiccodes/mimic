@@ -282,6 +282,8 @@ fn main() {
 [[0 1 1 0] [1 5 5 1] [1 5 5 1] [0 1 1 0]]
 ```
 
+A neighbourhood of any size written in the program works the same way: `img ⌺ (5, nb => (+/ (g × nb)) div 256)` is a 5×5 Gaussian blur with `g` its 25 weights, each pixel's 25 reads summed as they are read. `bench/filters_stencil` is the corpus's five image filters written this way.
+
 ## Characters in a range
 
 `∊` against a range or a list of numbers written in the program compiles to comparisons, not a search (the range in parentheses, as `⍸`'s comparison above): `` c ∊ (`a` ‥ `{`) `` is two (a range stops before its end, so `` `{` ``, the character after `` `z` ``), and `c ∊ [32 9 10]` one per number.

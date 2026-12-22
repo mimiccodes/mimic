@@ -1173,7 +1173,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.reg_recs.insert(i.dst.0, r);
                     V::P(shell, true)
                 }
-                Op::With { base, tid, fields, moved, moves, changes } => {
+                Op::With { base, tid, var, fields, moved, moves, changes } => {
                     let b = get(vals, *base)?;
                     let b = match b {
                         V::P(p, true) if !moved => V::P(p, false),
@@ -1232,7 +1232,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         }
                         chs.push((*k as usize, steps));
                     }
-                    let r = self.ir_with(*tid, cur, news, chs)?;
+                    let r = self.ir_with(*tid, var.map(|v| v as usize), cur, news, chs)?;
                     for t in temps {
                         self.drop_tmp(t)?;
                     }
@@ -1790,7 +1790,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// `changes`: list fields changed from their old value, after the
     /// others: taken out of the record (held once by then), changed, stored
     /// back; a list still shared is seen as shared (and copied).
-    fn ir_with(&mut self, tid: usize, cur: V<'ctx>, news: Vec<(usize, V<'ctx>)>, changes: Vec<(usize, Vec<Ch<'ctx>>)>) -> R<V<'ctx>> {
+    fn ir_with(&mut self, tid: usize, var: Option<usize>, cur: V<'ctx>, news: Vec<(usize, V<'ctx>)>, changes: Vec<(usize, Vec<Ch<'ctx>>)>) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
         let V::P(p0, _) = cur else { return Err("internal compiler error: `with` on a value not on the heap".into()) };
         if !self.in_place_ok() {
@@ -1832,7 +1832,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let rec = phi.as_basic_value().into_pointer_value();
         for (k, v) in news {
             let fp = self.slot_ptr(rec, k)?;
-            if let Some(el) = self.raw_field(tid, None, k) {
+            if let Some(el) = self.raw_field(tid, var, k) {
                 self.store_raw(fp, v, el)?;
                 continue;
             }
