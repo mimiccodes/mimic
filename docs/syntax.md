@@ -71,8 +71,11 @@ fn isqrt(n: i64) -> i64
 | Word form | Glyph form | Meaning |
 |---|---|---|
 | `let x = e` | `x ← e` | immutable binding |
-| `let mut x = e` | `mut x ← e` | mutable binding |
+| `let x: T = e` | `x: T ← e` | a binding with its type |
+| `let (a, b) = e` | `(a, b) ← e` | a tuple taken apart (`_` skips an element) |
+| `let mut x = e` | `mut x ← e` | mutable binding (`mut x: T ← e`) |
 | `x = e` | `x ↩ e` | reassign (`mut` only) |
+| `(t, x) = e` | `(t, x) ↩ e` | a tuple's elements assigned to `mut` variables or places in them, in order (`(s.x, xs[i]) = f(s)`; `_` skips one, a tuple of places takes a tuple apart again) |
 | `xs[i] = v` | `xs[i] ↩ v` | copy-on-write element store |
 | `g[r][c] = v`, `s.pos.x = v` | `g[r][c] ↩ v` | a place inside a `mut` variable's lists and records (`s.items[i].done = true`); each level written in place unless shared |
 | `x += e` | `x +↩ e` | `x = x + e`; also `-=` `×=` `÷=` (`-↩` `×↩` `÷↩`, ASCII `*=` `/=`), on any place an `=` can assign (an index computed once) |
@@ -84,7 +87,7 @@ fn isqrt(n: i64) -> i64
 
 A loop's body may reassign only its function's `let mut` variables; loops are sequential (parallel work is `¨` and the array primitives). `for` is a `while` over a hidden counter: the range's bounds, or the list and its length, are taken once, before the loop. Each bound is a whole expression: `for j in 1 ‥ n + 1` counts up to `n + 1` (as an expression, `1 ‥ n + 1` is `(1 ‥ n) + 1`, the range binding tighter; in a `for`, parentheses keep that meaning).
 
-Statements end at a newline or `;`. A block's last expression is its value. A pipeline may continue on the next line if that line starts with `▷`/`|>`.
+Statements end at a newline or `;`. A block's last expression is its value. An expression goes on to the next line when its line ends with a binary operator (`a or`, `n +`, `x ==`), when the next line starts with `and`/`or` (`∧`/`∨`), or when the next line starts with `▷`/`|>` (a pipeline). A line starting with `-` is a statement of its own (`-1` on the next line is not a subtraction), and inside parentheses lines always go on.
 
 ## Expressions, loosest to tightest
 
@@ -92,7 +95,7 @@ Statements end at a newline or `;`. A block's last expression is its value. A pi
 |---|---|
 | pipeline | `a ▷ f`, `a ▷ f(b)` = `f(a, b)`, `a ▷ ↑ 3`, `a ▷ (x ⇒ …)` |
 | or / and | `∨` `or`, `∧` `and` (elementwise) |
-| compare | `==` `≠`/`!=` `<` `≤`/`<=` `>` `≥`/`>=` (not chainable) |
+| compare | `==` `≠`/`!=` `<` `≤`/`<=` `>` `≥`/`>=` (not chainable: `a < b < c` is E0210; comparisons in parentheses are values, `(a > y) ≠ (b > y)`) |
 | bitwise or | `\|` |
 | bitwise xor | `^` |
 | bitwise and | `&` |
@@ -105,7 +108,7 @@ Statements end at a newline or `;`. A block's last expression is its value. A pi
 | postfix | `f(x)`, `xs[i]` (no space before `(` / `[`) |
 | primary | `1` `¯2` `2.5` `"s"` `true` `[1 2 3]` `(e)` `if` `{ }` `unsafe { }` `x ⇒ e` |
 
-**Trains read left to right.** `⍳ 10 ⌽ ↑ 3 +/` means "iota 10, reversed, take 3, sum", which is 24. A prefix primitive binds to the next operand only, so `⍳ 5 + 1` is `(⍳ 5) + 1`. After a pipeline stage, reading continues left to right: `xs ▷ +/ ÷ 2` is `(sum xs) ÷ 2`.
+**Trains read left to right.** `⍳ 10 ⌽ ↑ 3 +/` means "iota 10, reversed, take 3, sum", which is 24. A prefix primitive binds to the next operand only, so `⍳ 5 + 1` is `(⍳ 5) + 1`. Where an operand starts (after a glyph), `-` is its sign: `xs ↓ -1` drops the last element, `⌽ -xs` reverses the negated list, as `xs ↓ ¯1` and `⌽ (-xs)`. After a pipeline stage, reading continues left to right: `xs ▷ +/ ÷ 2` is `(sum xs) ÷ 2`.
 
 **Literals.** `⍬` (digraph `\z`) is an empty list of `i64`, and `⍬[f64]`, `⍬[str]`, `⍬[Point]` an empty list of that element type. A bare `[]` has no element type of its own and takes one from where it is used; where nothing gives it one (a loop's first state, a list grown from it), it is a list of unknown type, read the slow, generic way, so write `⍬` or `⍬[T]` there. `` `a` `` is a character's code, a number (97), as `char_code("a")` gives, with the escapes `` `\n` ``, `` `\t` ``, `` `\`` ``, `` `\x1b` `` and `` `\u{e9}` ``. Work on bytes compares and computes with it, `` c >= `a` and c <= `z` ``, with no one-letter string made. Indexing a text, `w[i]`, gives its byte `i` (a `char`); compared with a text literal of one ASCII character, `w[i] == "("`, it is a byte test giving one truth value, and with an empty, longer or multi-byte literal (`"é"`) an error when checking (E0412). Inside `[ ]`, elements are separated by spaces or commas. A `-` with a space before it and a digit right after starts a negative element, so `[256 -1 255]` is three numbers; `[a - 1]` and `[a-1]` subtract, as does `xs[n -1]` (an index, not a list) and anything in parentheses inside the list. `¯3` is a negative number everywhere.
 
@@ -528,7 +531,7 @@ The annotation types are:
 * arrays: `[i64]`, `[f64]`, `[bool]`, `[str]`, `[Point]`, and the compact `[f32]`, `[i32]`, `[u8]`;
 * sized lists: `[f64 × 3]`, `[i64 × 9]` (also `[i64 * 9]`): a list with its length in its type. A list of up to 16 numbers lives in registers; a longer one made with its length written out (`⍳ 81 ¨ f`) and kept in the function that makes it lives on that function's stack (up to 64 KB); its length is carried in its type at any size, so a list of another known length bound to one, passed for one or returned as one is refused when checking (E0401; written out, E0217), and so is a constant index outside it, on a name declared sized or bound to a call of a function declared to return one (E0217); a list of unknown length is checked where it is bound, and integers become floats in `[f64 × n]` of up to 16 (a longer one keeps integers given to it as they are: gaps row on sized lists);
 * records and unions by name, and generic ones with type arguments: `Option[i64]`, `Pair[str, f64]`, `[Tree[str]]`;
-* tuples: `(i64, str)`;
+* tuples: `(i64, str)`, and a name for one, `type V = (i64, i64, i64)` or `type Pair[A, B] = (A, B)`: the name stands for the tuple type in its module and the modules inside it (so it takes no `pub`; elsewhere write the tuple out, or declare a record);
 * maps: `[str: i64]`, a map's key and value types, also worked out from a literal (`["ada": 1815]` is `[str: i64]`). A lookup has the value's type, `keys`/`values` give typed lists, and a key or value of another type is refused when checking (E0401); an integer value next to floats is promoted, as in a list;
 * types from other modules by path: `http::Response`, `time::DateTime`;
 * function types: `fn(i64) -> i64`.

@@ -3,6 +3,7 @@
 // Diagnostics are rich (labels, fixes) and only built on the error path.
 #![allow(clippy::result_large_err)]
 
+pub mod alias;
 pub mod ast;
 pub mod codes;
 pub mod config;

@@ -1,0 +1,7 @@
+// expect-error: E0201 a name for a tuple type is known in its own module
+module main
+pub type V = (i64, i64)
+fn main() {
+    let v: V = (1, 2)
+    print(v.0)
+}
