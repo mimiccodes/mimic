@@ -112,7 +112,7 @@ Reported from a real project (tensors as a flat `[f64]` plus their dimensions, a
 | No direct `bool` → number conversion (one-hot vectors, masks) | ✅ a truth value takes part in arithmetic as 0 or 1: `+/ mask` counts, `mask × 1.0` is `[1.0 0.0 …]`, `(⍳ n == i) × 1.0` a one-hot vector (`tests/fixtures/run/bool_as_number.mim`) | 0.4.5 |
 | No fallback for an `Option`: `parse_int(s) ▷ or_else(300)` | ✅ `unwrap_or` for `Option`; for both, `parse_int(s) else { 300 }` | 0.4.3 |
 | `[u8]` from `fs::read_bytes` needs a map to be used as `[i64]` | `b ¨ (x => x * 1)` | 0.4.7 (bits, bytes and sized integers) |
-| A local cannot share a name with any function of its module (`let steps` next to `fn steps`: E0301) | another name | 0.4.5 |
+| A local cannot share a name with any function of its module (`let steps` next to `fn steps`: E0301) | ✅ 0.4.5: a variable (a `let`, a parameter, a lambda's or a pattern's name) may take a function's name; where it is in scope the name is the variable, as it already was for the standard library's names (`let steps = steps(3)`; `tests/fixtures/run/local_named_like_fn.mim`, `fail/local_named_like_fn_twice.mim`) | 0.4.5 |
 | Matrices are typed only at run time: a function cannot declare that it takes one | keep a flat list and its dimensions | 0.4.6 (shapes) |
 | `mimic audit` does not run on a workspace, as `check`, `build`, `test` and `fmt` do | run it in each member | 0.4.13 |
 | Audit rule Q05 counts a `match` over a union's variants as many branches, though its own help recommends that form | none | 0.4.13 |
