@@ -325,6 +325,7 @@ fn main() {
     print(enumerate(["x" "y"]))
     print((any([1 5 2] > 4), all([1 5 2] > 4), count([1 5 2], x => x > 1)))
     print(flatten([[1 2] [3]]))
+    print(fold(["fig" "kiwi"], (n, w) => n + ≢ w, 0))       // a running state through the list
     let seen = set::of(["red" "green"])
     print((set::has(seen, "red"), set::has(seen, "blue")))
 }
@@ -339,6 +340,7 @@ Some(Fruit { name: "apple", price: 0.5 })
 [(0, "x") (1, "y")]
 (true, false, 2)
 [1 2 3]
+7
 (true, false)
 ```
 
