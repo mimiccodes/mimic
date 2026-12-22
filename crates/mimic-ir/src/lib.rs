@@ -630,7 +630,10 @@ pub enum Op {
     /// `changes`: list fields changed from their own old value (`{ s with
     /// v: put(s.v, i, x) }`): taken out of the record once it is held once,
     /// changed in place when held once themselves, stored back.
-    With { base: Val, tid: usize, fields: Vec<(u32, Val)>, moved: bool, moves: Vec<bool>, changes: Vec<(u32, Vec<Change>)> },
+    /// `var`: the base is that variant of a union of the program's own,
+    /// built again with new fields (a `match` arm's `Bin(a, v, b) => Bin(…)`:
+    /// the matched node, held once, takes them in place).
+    With { base: Val, tid: usize, var: Option<u32>, fields: Vec<(u32, Val)>, moved: bool, moves: Vec<bool>, changes: Vec<(u32, Vec<Change>)> },
     /// Whether an `Option` or `Result` on the heap (borrowed) is `Some`
     /// or `Ok` (`let x = v else { … }`).
     IsOk(Val),

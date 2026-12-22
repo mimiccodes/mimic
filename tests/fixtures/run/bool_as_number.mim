@@ -1,0 +1,13 @@
+module main
+
+// A truth value takes part in arithmetic as 0 or 1 (gaps row on bool to
+// number): counting a mask, a mask as floats, one-hot vectors.
+
+fn main() {
+    let mask = [true false true true]
+    print(+/ mask)
+    print(mask × 1.0)
+    print(mask × 3)
+    let hot = ⍳ 4 ¨ (i => (⍳ 4 == i) × 1.0)
+    print(hot)
+}

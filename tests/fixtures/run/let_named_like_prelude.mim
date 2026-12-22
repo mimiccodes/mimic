@@ -1,0 +1,11 @@
+module main
+
+// A local bound to a lambda and named like a prelude function (`count`, which
+// takes two arguments there) is the local: called with one argument it is the
+// lambda (gaps row on names of built-in words).
+
+fn main() {
+    let count = (v) => v + 1
+    print(count(0))
+    print(count(41))
+}
