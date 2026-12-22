@@ -221,6 +221,7 @@ Arithmetic and comparison broadcast a scalar against a vector, and work elementw
 | `↕` | `sliding` | `\8` | 2 | `xs ↕ n`: every run of `n` neighbours, `≢ xs - n + 1` lists (none when `n > ≢ xs`; a text's are texts) |
 | `⌺` | `stencil` | `\Z` | 2 | `xs ⌺ (k, f)`: `f` of each element's `k` neighbours, the element in the middle; on a list of rows `f` of its `k×k` neighbours, row by row (`nb[dy × k + dx]`); a read past an edge takes the edge's element |
 | `⌹` | `matdiv` | `\4` | 1, 2 | `b ⌹ m`: `x` where `m ⊠ x` is `b` (`b` a vector, or a matrix of right-hand sides); `⌹ m`: the inverse. In `f64`, by elimination with partial pivoting; a singular matrix stops the program |
+| `≡` | `deep_equal` | `\3` | 2 | `a ≡ b`: whether `a` and `b` are the same whole value, one truth value: numbers by value, texts, lists (lists of lists too) by length and elements, records, tuples, variants (`Option`, `Result` and the program's own) by kind and fields, maps by their pairs in any order. NaN is `≡` to nothing, itself included. Two values that could never be the same (a list and a text, two record types) are an error when checking |
 
 ```mimic
 let xs = [30 10 20]
@@ -242,6 +243,8 @@ dist ⌊∙+ dist              // shortest paths through one more stop
 m ⍤ 1 ¨ (row => +/ row)    // each row's sum, m made by ⥊ too
 [4.0 8.0] ⌹ m              // x where m +∙× x is [4.0 8.0]
 ⌹ m                        // the inverse
+[1 2] ≡ [1 2]              // true: one truth value
+[1 2] ≡ [1 2 3]            // false, where [1 2] == [1 2 3] stops the program
 ```
 
 How they read:
@@ -254,6 +257,7 @@ How they read:
 * **Neighbours without lists of them.** `xs ↕ n ¨ f` and `xs ⌺ (k, f)` give `f` each window or neighbourhood as a list it reads, never made as a list of lists: with `k` (or `n`) written in the program and a neighbourhood of at most 16, the reads are written out and kept in registers, and a reduction of them (`nb => +/ (weights × nb)`) is the pixel's own loop. A larger one (5×5, 7×7) read once that way is summed as it is read, its steps written out, never made per pixel. `img ⌺ (k, f) ¨ (r => bytes::from(r))` writes each row's bytes as the row is made. Rows of a stencil are read once per row; all rows should have the middle row's length.
 * **The first matches stop early.** `⍸ (pat ⍷ xs) ↑ k`, `⍸ (xs ¨ f) ↑ k` and `⍸ (⍳ n ¨ f) ↑ k` (`k` written in the program) search in rounds, each split among the cores, and stop after the round that finds `k`: `⍸ ("needle" ⍷ text) ↑ 1` does not read the whole text when the needle is near its start.
 * **Grouped reductions.** `keys ⌸ values ▷ +/` makes no lists of values: each core keeps a table for its part of the lists, and the tables are merged in order at the end (the keys still in order of first appearance, the result the same on any number of cores). One value stands for every key (`keys ⌸ 1 ▷ +/`, the counts).
+* **`≡` and `==`.** `==` on lists compares element by element and gives a list of truth values (two lists of different lengths stop the program); `≡` compares the whole values and gives one. Like every primitive, `≡` binds tighter than arithmetic: `a ≡ b + 1` is `(a ≡ b) + 1`, so write `a ≡ (b + 1)`.
 * **`∊` against a set written in the program.** `x ∊ (lo ‥ hi)` is `lo <= x and x < hi`, the range in parentheses since a glyph takes the operand right after it (`‥` stops before `hi`, as everywhere: `` c ∊ (`a` ‥ `{`) `` for a lowercase letter), and `x ∊ [1 3 5]`, up to 16 numbers or characters, one comparison each (a bit test or a small table in the machine code), for a whole number `x`.
 
 ### Arrays of rank 2 and more

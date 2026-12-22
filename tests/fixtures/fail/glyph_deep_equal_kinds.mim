@@ -1,0 +1,8 @@
+// expect-error: E0401 `≡` (deep_equal) compares two values of the same kind
+module main
+
+// a list of numbers is never the same value as a text
+
+fn main() {
+    print([1 2 3] ≡ "abc")
+}
