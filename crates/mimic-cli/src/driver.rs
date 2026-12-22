@@ -1191,9 +1191,11 @@ pub fn with_doc_tests(src: &str) -> String {
     let lines: Vec<&str> = src.lines().collect();
     let mut tests = String::new();
     for (i, line) in lines.iter().enumerate() {
-        let Some(expr) = line.trim_start().strip_prefix("// > ") else { continue };
-        let Some(want) = lines.get(i + 1).and_then(|l| l.trim_start().strip_prefix("//")) else { continue };
-        let want = want.strip_prefix(' ').unwrap_or(want);
+        // (`⍝`, the comment's glyph, as `//`)
+        let comment = |l: &str| l.trim_start().strip_prefix("//").or_else(|| l.trim_start().strip_prefix('⍝')).map(str::to_string);
+        let Some(expr) = comment(line).and_then(|c| c.strip_prefix(" > ").map(str::to_string)) else { continue };
+        let Some(want) = lines.get(i + 1).and_then(|l| comment(l)) else { continue };
+        let want = want.strip_prefix(' ').map(str::to_string).unwrap_or(want);
         if want.starts_with("> ") {
             continue;
         }

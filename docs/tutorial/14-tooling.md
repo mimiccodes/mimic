@@ -252,7 +252,7 @@ mimic fmt --glyphs          # the dense form: ⍳ ¨ ▷ ≠ ∧ instead of iota
 mimic fmt --check           # change nothing; list what is not formatted (for CI)
 ```
 
-`mimic fmt` writes primitives and operators as words by default, so `⍳ 4 ¨ square ▷ +/` becomes `iota 4 each square |> sum`; `--glyphs` turns them back. It indents by nesting (4 spaces) and tidies spaces and blank lines. Your comments and line breaks stay, and the formatted file is always the same program: glyphs and words are the same tokens.
+`mimic fmt` writes primitives and operators as words by default, so `⍳ 4 ¨ square ▷ +/` becomes `iota 4 each square |> sum`; `--glyphs` turns them back, along with `module` (`§`), `fn` (`ƒ`), `let x = …` (`x ← …`), a reassignment's `=` (`↩`), `//` (`⍝`) and the code between backticks in your comments, so a file is all words or all glyphs (`--check` reports one that mixes them). It indents by nesting (4 spaces) and tidies spaces and blank lines. Your comments and line breaks stay, and the formatted file is always the same program: glyphs and words are the same tokens.
 
 ## Documentation
 

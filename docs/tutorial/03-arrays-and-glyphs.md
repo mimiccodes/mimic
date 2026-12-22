@@ -122,7 +122,7 @@ Run `mimic glyphs` to see the full table of glyphs, words and digraphs.
 
 ## Keywords have glyphs too
 
-Every keyword has a glyph as well: `ƒ` for `fn`, `⍰` for `if`, `⋄` for `else`, `⏎` for `return`, `⊡` for `type`, `⊨` for `match`, `⇑` for `pub` and so on ([the full table](../syntax.md#keyword-glyphs)). Write whichever reads better; `mimic fmt` turns them all back into words.
+Every keyword has a glyph as well: `ƒ` for `fn`, `⍰` for `if`, `⋄` for `else`, `⏎` for `return`, `⊡` for `type`, `⊨` for `match`, `⇑` for `pub` and so on ([the full table](../syntax.md#keyword-glyphs)). Write whichever reads better; `mimic fmt` turns them all back into words, and `mimic fmt --glyphs` writes `§`, `ƒ`, `←`, `↩` and `⍝` for `module`, `fn`, `let … =`, a reassignment's `=` and `//`.
 
 ```mimic run
 § main

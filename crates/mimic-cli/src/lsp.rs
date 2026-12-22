@@ -538,13 +538,7 @@ impl Server {
         let path = path_of(uri)?;
         let text = self.text_of(&path);
         // keep the style the file mostly uses: glyphs or words
-        // (the primitives written either way, and the pipeline; `print` reads
-        // the same in both styles)
-        let (mut glyphs, mut words) = (text.matches('▷').count(), text.matches("|>").count());
-        for p in PRIMS.iter().filter(|p| p.word != "print") {
-            glyphs += text.matches(p.glyph).count();
-            words += text.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|t| *t == p.word).count();
-        }
+        let (glyphs, words) = mimic_syntax::format::forms(&text);
         // (a file that does not parse: no edits, its errors are reported)
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let formatted = mimic_syntax::format::format_file(&name, &text, glyphs > words).ok()?;
