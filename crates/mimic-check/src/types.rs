@@ -680,6 +680,12 @@ pub fn ann_env(p: &Program, module: ModId, t: &Type, env: &[(String, Ty)]) -> Op
     }
 }
 
+/// Whether `t` declares a sized list of floats longer than registers hold
+/// (`[f64 × 81]`): integers given to one are converted where it is bound.
+pub fn long_floats(t: Option<&Type>) -> bool {
+    matches!(t, Some(Type::Sized(inner, n, _)) if *n as usize > MAX_FIXED && matches!(&**inner, Type::Named(e, _) if e == "f64"))
+}
+
 /// Coerce a value of type `got` into a slot annotated `ann` (user types allowed).
 pub fn coerce_in(p: &Program, module: ModId, ann: Option<&Type>, got: Ty) -> Result<Ty, String> {
     coerce_env(p, module, ann, got, &[])
@@ -704,11 +710,13 @@ pub fn coerce_env(p: &Program, module: ModId, ann: Option<&Type>, got: Ty, env: 
             return Err(format!("expected a list of {n}, found a list of {m}"));
         }
         let r = coerce_ty(Ty::Arr(el, 0), got)?;
-        // longer than registers hold: integers bound to `[f64 × n]` are
-        // not made floats (that conversion is the one of a list in
-        // registers); the list stays as it was given, with its length
+        // longer than registers hold: the list as it was given, with its
+        // length; integers given to `[f64 × n]` made floats where bound
+        // (the binding, the call or the result converts them), as a
+        // shorter list's are
         if n as usize > MAX_FIXED {
             return Ok(match r {
+                Ty::Arr(El::I64 | El::Bool, _) if el == El::F64 => Ty::Arr(El::F64, fixed_len(El::F64, n as usize)),
                 Ty::Arr(e, _) => Ty::Arr(e, fixed_len(e, n as usize)),
                 r => r,
             });
@@ -1464,6 +1472,16 @@ impl Walk<'_, '_> {
                     && matches!(t, Ty::Arr(El::I64 | El::F64 | El::Bool, 0))
                 {
                     args[i] = t;
+                    self.out.converts.insert((at, i));
+                }
+                // integers for a sized list of floats longer than registers
+                // hold (`b: [f64 × 81]`): made floats by this call, as a
+                // shorter one's are where it is bound
+                if i < args.len()
+                    && matches!(args[i], Ty::Arr(El::I64 | El::Bool, _))
+                    && long_floats(prm.ty.as_ref())
+                {
+                    args[i] = Ty::Arr(El::F64, 0);
                     self.out.converts.insert((at, i));
                 }
             }
