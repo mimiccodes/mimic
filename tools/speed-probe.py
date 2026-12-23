@@ -75,7 +75,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("benches", nargs="*", default=["fib", "mandelbrot", "prefix_sum", "sum_of_squares"])
     ap.add_argument("--mimic", default=str(ROOT / "target" / "release" / ("mimic" + EXE)))
-    ap.add_argument("--base", help="another compiler to compare with, on one thread")
+    ap.add_argument("--base", help="another compiler to compare with, on one thread and on all")
     a = ap.parse_args()
     nproc = os.cpu_count() or 1
     print(f"{sys.platform}, {nproc} logical CPUs")
@@ -98,26 +98,28 @@ def main():
             t = {k: best(mexe, {"MIMIC_THREADS": str(k)}) for k in sorted({1, 2, nproc})}
             rows.append((name, cpu, c, t, vector_counts(mexe)))
             print(f"{name:<15} cpu={cpu:<24} C {c:.3f} s | " + " | ".join(f"{k} thr {v:.3f} s ({v / c:.2f}x)" for k, v in t.items()) + f" | {rows[-1][4]}", flush=True)
-        # the same benchmarks by the base compiler, timed in turns with ours
+        # the same benchmarks by the base compiler, timed in turns with ours,
+        # on one thread and on all of them (a change to how work is shared
+        # out shows on all threads only)
         if a.base:
-            print(f"\nagainst {a.base} (one thread, best of 10 each, in turns, each first in turn)")
+            print(f"\nagainst {a.base} (one thread, then all {nproc}; best of 10 each, in turns, each first in turn)")
             for name in a.benches:
                 src = ROOT / "bench" / name
                 bexe, _ = mimic_build(a.base, src / "main.mim", d, "base", d / "home_base")
                 nexe = d / (src.name + "_mim" + EXE)
-                env = {"MIMIC_THREADS": "1"}
-                bt, nt = [], []
-                # (each first in turn: a machine favouring the first or
-                # the second of two runs favours neither)
-                for k in range(10):
-                    if k % 2 == 0:
-                        bt.append(best(bexe, env, 1))
-                        nt.append(best(nexe, env, 1))
-                    else:
-                        nt.append(best(nexe, env, 1))
-                        bt.append(best(bexe, env, 1))
-                b, n = min(bt), min(nt)
-                print(f"{name:<15} base {b:.3f} s | new {n:.3f} s | {(n - b) / b * 100:+.0f}%", flush=True)
+                for label, env in (("1 thr", {"MIMIC_THREADS": "1"}), (f"{nproc} thr", {"MIMIC_THREADS": str(nproc)})):
+                    bt, nt = [], []
+                    # (each first in turn: a machine favouring the first or
+                    # the second of two runs favours neither)
+                    for k in range(10):
+                        if k % 2 == 0:
+                            bt.append(best(bexe, env, 1))
+                            nt.append(best(nexe, env, 1))
+                        else:
+                            nt.append(best(nexe, env, 1))
+                            bt.append(best(bexe, env, 1))
+                    b, n = min(bt), min(nt)
+                    print(f"{name:<15} {label:<7} base {b:.3f} s | new {n:.3f} s | {(n - b) / b * 100:+.0f}%", flush=True)
         # prefix_sum's parts: chunk size, and the reduce pass alone
         if "prefix_sum" in a.benches:
             red = d / "reduce"

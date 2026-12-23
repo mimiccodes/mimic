@@ -137,6 +137,21 @@ static void probe_range(void *c, int64_t lo, int64_t hi) {
     p->ns = hi > lo ? (spent / (hi - lo) > 0 ? spent / (hi - lo) : 1) : 0;
 }
 
+/* How many elements a chunk of a `¨` shared out takes, when its function
+ * has cost `per` ns an element (0: not known yet): about 16 chunks a
+ * thread, so the load balances (an efficiency core takes fewer), but a
+ * chunk of about 10 us of work at least while there are 4 a thread: each
+ * chunk is claimed on a counter every thread shares, and a chunk of a few
+ * cheap elements writes the same cache line as its neighbours. */
+static int64_t each_grain(int64_t n, int64_t per) {
+    int64_t g = fine_grain(n);
+    if (g_grain_forced || per <= 0) return g;
+    int64_t want = 10000 / per + 1;
+    int64_t most = n / ((int64_t)g_nthreads * 4);
+    if (want > most) want = most;
+    return want > g ? want : g;
+}
+
 /* A pure `¨` of the function `key` over n elements. A long list goes in
  * fine chunks over every core, as always, and so does a short one the
  * first time (up to a chunk, 16,384), while its cost per element is timed.
@@ -146,7 +161,14 @@ static void probe_range(void *c, int64_t lo, int64_t hi) {
  * straight to the pool every time, the 9-element `¨`s of a sudoku check
  * woke every thread 27,000 times in 20,000 grids, and ran 6x slower on 12
  * cores than on one. Timed before sharing every time instead, a few costly
- * elements, such as 25 searches done once, ran the first alone.) */
+ * elements, such as 25 searches done once, ran the first alone.) The pace
+ * while timing leaves the first element out once there are more: one
+ * element alone says little (a cold cache, a page written the first time,
+ * an interrupt), nor do a few microseconds (a call of the loop costs some
+ * hundreds of ns of its own): a 499-row convolution of 0.2 us rows, shared
+ * out whenever its first rows happened to take 0.5 us each, ran 1.9x
+ * slower on 12 cores than on one, and a 64-row one 3x. The first alone
+ * shares the rest only when it is clearly heavy (20 us). */
 static void each_par(int64_t n, void (*range)(void *, int64_t, int64_t), void *ctx, void *key) {
     if (n > mim_grain || n == 1 || g_nthreads <= 1 || t_in_parallel) {
         parallel_for_grain(n, fine_grain(n), range, ctx);
@@ -155,13 +177,13 @@ static void each_par(int64_t n, void (*range)(void *, int64_t, int64_t), void *c
     int64_t per = each_cost(key);
     if (per == 0 || each_worth_sharing(per, 1, n)) {
         probe_ctx p = {range, ctx, 0};
-        parallel_for_grain(n, fine_grain(n), probe_range, &p);
+        parallel_for_grain(n, each_grain(n, per), probe_range, &p);
         if (p.ns) each_cost_put(key, p.ns);
         return;
     }
     struct timespec a, b;
     clock_gettime(CLOCK_MONOTONIC, &a);
-    int64_t done = 0, step = 1;
+    int64_t done = 0, step = 1, first = 0;
     while (done < n) {
         int64_t hi = done + step < n ? done + step : n;
         range(ctx, done, hi);
@@ -172,16 +194,32 @@ static void each_par(int64_t n, void (*range)(void *, int64_t, int64_t), void *c
             each_cost_put(key, spent / n);
             return;
         }
-        if (each_worth_sharing(spent, done, n - done)) {
-            each_cost_put(key, spent / done);
+        if (done == 1) first = spent;
+        int64_t pace = done == 1 ? (spent > 20000 ? spent : 0) : spent > 5000 ? (spent - first) / (done - 1) : 0;
+        if (pace > 0 && each_worth_sharing(pace, 1, n - done)) {
+            each_cost_put(key, pace);
             timed_ctx c = {range, ctx, done};
-            parallel_for_grain(n - done, fine_grain(n - done), timed_range, &c);
+            parallel_for_grain(n - done, each_grain(n - done, pace), timed_range, &c);
             return;
         }
         step *= 2;
     }
 }
 
+/* A compiled loop whose elements may each be much work (they call into
+ * recursion, or loop over arrays of their own): shared out as a short
+ * `¨` is, by what the loop has cost per element before (each_par), the
+ * loop itself the key. Many elements go in fine chunks, as each may be
+ * much work (bigmul's 60,000 columns went in 4 chunks of 16,384, a
+ * triangle of work, so 4 cores at most did it). */
+void mim_par_for_timed(int64_t n, void (*f)(void *, int64_t, int64_t), void *ctx) {
+    if (n <= 0) return;
+    if (n == 1 || g_nthreads <= 1 || t_in_parallel) {
+        f(ctx, 0, n);
+        return;
+    }
+    each_par(n, f, ctx, (void *)f);
+}
 
 /* After timing the first `done` elements (`spent` ns): is the rest, `left`
  * elements at that pace, worth sharing out? Waking the pool costs tens of
