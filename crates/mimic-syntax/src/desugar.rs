@@ -982,19 +982,28 @@ fn tuple_updates(items: &mut [Item]) {
     let mut n = 0usize;
     for it in items.iter_mut() {
         let Item::Fn(f) = it else { continue };
-        let mut blocks: Vec<*mut Block> = vec![&mut f.body as *mut Block];
+        // innermost first: rewriting a block replaces or moves what it
+        // holds (`regroup_concats` moves the arguments of a `concat`, an
+        // `if` written there with its blocks), so the blocks inside it must
+        // be done by then and never reached again. `walk_mut` calls its
+        // function after a node's children, so the order it finds the
+        // blocks in is already innermost first; the body itself comes last.
+        // (Taken outermost first, a block inside a moved `concat` argument
+        // was then read where it had been: freed memory, and a compiler
+        // that sometimes stopped asking for terabytes on Windows.)
+        let mut blocks: Vec<*mut Block> = Vec::new();
         f.body.walk_mut(&mut |e| match &mut e.kind {
             ExprKind::Block(b) | ExprKind::Unsafe(b) => blocks.push(b as *mut Block),
             ExprKind::If { then, .. } => blocks.push(then as *mut Block),
             _ => {}
         });
-        // innermost first: rewriting a block replaces what it holds, so the
-        // blocks inside it are done by then and never reached again
-        for b in blocks.into_iter().rev() {
+        blocks.push(&mut f.body as *mut Block);
+        for b in blocks {
             // SAFETY: the pointers come from one walk of `f.body`, which
             // nothing else touches meanwhile; each block is still where the
             // walk found it, as only blocks inside it (done before) or
-            // outside it (done after) have been rewritten
+            // blocks not holding it (siblings, or outside it, done after)
+            // have been rewritten
             let b = unsafe { &mut *b };
             if !defines_concat {
                 regroup_concats(b);
@@ -1933,4 +1942,53 @@ fn rewrite_calls(b: &mut Block, name: &str, p: usize, outside_joined: bool) {
             e.kind = x.kind.clone();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `concat(s.out, concat(y, z))` left anywhere in `e` (one `regroup_update` missed).
+    fn nested_concat_left(e: &Expr) -> bool {
+        let is_concat = |x: &Expr| matches!(&x.kind, ExprKind::Call { callee, args } if args.len() == 2 && matches!(&callee.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == "concat"));
+        let mut left = false;
+        e.walk(&mut |x| {
+            if let ExprKind::With { fields, .. } = &x.kind {
+                for (_, v, _) in fields {
+                    if let ExprKind::Call { args, .. } = &v.kind
+                        && is_concat(v)
+                        && matches!(args[0].kind, ExprKind::Field { .. })
+                        && is_concat(&args[1])
+                    {
+                        left = true;
+                    }
+                }
+            }
+        });
+        left
+    }
+
+    /// A block whose update moves an `if` (an argument of its `concat`),
+    /// inside a block of its own: the `if`'s blocks are rewritten before
+    /// they move, never where they were (freed memory). (Only the syntax
+    /// matters here: the `if`'s branch updates a record of its own so that
+    /// its rewrite can be seen.)
+    #[test]
+    fn blocks_inside_a_moved_concat_are_rewritten_first() {
+        let src = "module main
+type St = { i: i64, out: [i64] }
+fn f(s: St, c: bool, d: bool) -> St {
+    if d {
+        s
+    } else {
+        { s with out: concat(s.out, concat(if c { { s with out: concat(s.out, concat([1], [2])) } } else { s }, [3])) }
+    }
+}
+";
+        let mut file = crate::parser::parse_file(src).unwrap();
+        lift_arms(&mut file).unwrap();
+        let f = file.module.items.iter().find_map(|it| if let Item::Fn(f) = it { (f.name == "f").then_some(f) } else { None }).unwrap();
+        let body = Expr { kind: ExprKind::Block(f.body.clone()), span: f.body.span };
+        assert!(!nested_concat_left(&body), "{body:?}");
+    }
 }
