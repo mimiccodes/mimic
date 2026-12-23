@@ -1726,10 +1726,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         let more = self.b.build_int_compare(IntPredicate::SLT, i1, bend, "").s()?;
         let latch = self.b.get_insert_block().unwrap();
-        let back = self.b.build_conditional_branch(more, body, bdone).s()?;
-        if !self.arm64() {
-            self.loop_flag(back, &[("llvm.loop.vectorize.predicate.enable", 1), ("llvm.loop.interleave.count", 2)]);
-        }
+        self.b.build_conditional_branch(more, body, bdone).s()?;
         iphi.add_incoming(&[(&b0, outer), (&i1, latch)]);
         aphi.add_incoming(&[(&ident32, outer), (&next, latch)]);
         self.b.position_at_end(bdone);
@@ -2520,36 +2517,6 @@ impl<'ctx> Cg<'ctx, '_> {
             let tmp = LLVMTemporaryMDNode(c, std::ptr::null_mut(), 0);
             let mut ops = [tmp, full];
             let node = LLVMMDNodeInContext2(c, ops.as_mut_ptr(), 2);
-            LLVMMetadataReplaceAllUsesWith(tmp, node);
-            LLVMSetMetadata(br.as_value_ref() as *mut c_void, kind, LLVMMetadataAsValue(c, node));
-        }
-    }
-
-    /// `!llvm.loop !{self, !{name, i1 true}}` on the back edge `br`.
-    fn loop_flag(&self, br: inkwell::values::InstructionValue<'ctx>, flags: &[(&str, u64)]) {
-        use inkwell::values::AsValueRef;
-        use std::ffi::c_void;
-        unsafe extern "C" {
-            fn LLVMMDStringInContext2(c: *mut c_void, s: *const std::ffi::c_char, n: usize) -> *mut c_void;
-            fn LLVMMDNodeInContext2(c: *mut c_void, mds: *mut *mut c_void, n: usize) -> *mut c_void;
-            fn LLVMTemporaryMDNode(c: *mut c_void, mds: *mut *mut c_void, n: usize) -> *mut c_void;
-            fn LLVMMetadataReplaceAllUsesWith(tmp: *mut c_void, md: *mut c_void);
-            fn LLVMMetadataAsValue(c: *mut c_void, md: *mut c_void) -> *mut c_void;
-            fn LLVMValueAsMetadata(v: *mut c_void) -> *mut c_void;
-            fn LLVMSetMetadata(v: *mut c_void, kind: u32, md: *mut c_void);
-        }
-        let c = self.ctx.raw() as *mut c_void;
-        let kind = self.ctx.get_kind_id("llvm.loop");
-        unsafe {
-            let tmp = LLVMTemporaryMDNode(c, std::ptr::null_mut(), 0);
-            let mut ops = vec![tmp];
-            for (name, v) in flags {
-                let t = if name.ends_with(".enable") { self.ctx.bool_type().const_int(*v, false) } else { self.ctx.i32_type().const_int(*v, false) };
-                let s = LLVMMDStringInContext2(c, name.as_ptr() as *const _, name.len());
-                let mut fo = [s, LLVMValueAsMetadata(t.as_value_ref() as *mut c_void)];
-                ops.push(LLVMMDNodeInContext2(c, fo.as_mut_ptr(), 2));
-            }
-            let node = LLVMMDNodeInContext2(c, ops.as_mut_ptr(), ops.len());
             LLVMMetadataReplaceAllUsesWith(tmp, node);
             LLVMSetMetadata(br.as_value_ref() as *mut c_void, kind, LLVMMetadataAsValue(c, node));
         }
