@@ -1835,7 +1835,8 @@ static __attribute__((noinline)) void free_block_slow(heap_state *h, mim_val *v)
 static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
 #ifndef MIM_MEMCHECK
     int dt = v->dtype;
-    if (__builtin_expect(v->desc == NULL && v->rank < 2 && dt != MIM_MAP, 1)) {
+    /* (a record's or closure's desc is its shape, not a room: those too) */
+    if (__builtin_expect(v->rank < 2 && dt != MIM_MAP && (v->desc == NULL || dt == MIM_OBJ || dt == MIM_FN), 1)) {
         int c = size_class(payload_bytes(dt, v->len));
         if (__builtin_expect(c < SIZE_CLASSES && h->free_len[c] < FREE_LIST_CAP, 1)) {
             padded_count *lc = live_of(h);
