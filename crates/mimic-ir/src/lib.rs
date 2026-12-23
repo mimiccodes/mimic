@@ -420,6 +420,14 @@ fn unions() -> bool {
     *ON.get_or_init(|| std::env::var("MIMIC_IR_UNIONS").as_deref() != Ok("0"))
 }
 
+/// Whether a record kept in registers is put on the heap where its plain
+/// record is wanted, one of another shape made elsewhere
+/// (`MIMIC_IR_RECSHAPE=0`: not, to compare).
+fn rec_shapes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_RECSHAPE").as_deref() != Ok("0"))
+}
+
 /// Whether `m[k] = v` on a map of the checker's type `map` can be an
 /// [`Op::Put`]: a key of its key type, a whole number, a float or a text,
 /// and a value of its value type, a number or a truth value.
