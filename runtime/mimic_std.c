@@ -4119,6 +4119,27 @@ static void la_fail(const char *fn, const char *what) {
 
 static int la_real(const mim_val *v) { return v && IS_NUMDT(v->dtype); }
 
+/* a matrix's worth of f64 scratch: the runtime's block for its size, on
+ * 2 MB pages on Linux once it is megabytes (its first touch faults once a
+ * 2 MB page, not once a 4 KB one: the copies of a 1,000 × 1,000 matrix
+ * spent as long in the kernel as LU took) */
+static double *la_alloc(int64_t count) {
+    size_t n = sizeof(double) * (size_t)(count > 0 ? count : 1);
+    double *p = (double *)big_malloc(n);
+    if (!p) mim_panic("out of memory");
+    mim_big_pages(p, n);
+    return p;
+}
+
+static double *la_zeros(int64_t count) {
+    double *p = la_alloc(count);
+    memset(p, 0, sizeof(double) * (size_t)(count > 0 ? count : 1));
+    return p;
+}
+
+#define la_release big_free
+
+
 /* a matrix argument as a fresh row-major buffer of r × c f64; *as_rows: it
  * was a list of rows */
 static double *la_matrix(const mim_val *a, int64_t *r, int64_t *c, int *as_rows, const char *fn) {
@@ -4128,8 +4149,7 @@ static double *la_matrix(const mim_val *a, int64_t *r, int64_t *c, int *as_rows,
         *r = dim_of(a, 0);
         *c = dim_of(a, 1);
         *as_rows = 0;
-        double *d = (double *)malloc(sizeof(double) * (size_t)(a->len ? a->len : 1));
-        if (!d) mim_panic("out of memory");
+        double *d = la_alloc(a->len);
         for (int64_t i = 0; i < a->len; i++) d[i] = getf(a, i);
         return d;
     }
@@ -4149,8 +4169,7 @@ static double *la_matrix(const mim_val *a, int64_t *r, int64_t *c, int *as_rows,
         *r = n;
         *c = k;
         *as_rows = 1;
-        double *d = (double *)malloc(sizeof(double) * (size_t)(n * k ? n * k : 1));
-        if (!d) mim_panic("out of memory");
+        double *d = la_alloc(n * k);
         for (int64_t i = 0; i < n; i++) {
             const mim_val *row = rows[i];
             if (row->dtype == MIM_F64) memcpy(d + i * k, row->data, sizeof(double) * (size_t)k);
@@ -4169,11 +4188,27 @@ static double *la_square(const mim_val *a, int64_t *n, int *as_rows, const char 
     if (r != c) {
         char buf[160];
         snprintf(buf, sizeof buf, "needs a square matrix, not %lld × %lld", (long long)r, (long long)c);
-        free(d);
+        la_release(d);
         la_fail(fn, buf);
     }
     *n = r;
     return d;
+}
+
+/* an r × c result of the kind asked for, to be filled row by row (la_row) */
+static mim_val *la_new_out(int64_t r, int64_t c, int as_rows) {
+    if (!as_rows) {
+        int64_t dims[2] = {r, c};
+        return alloc_shaped(MIM_F64, 2, dims);
+    }
+    mim_val *v = alloc(MIM_BOXED, 1, r);
+    for (int64_t i = 0; i < r; i++) ((mim_val **)v->data)[i] = alloc(MIM_F64, 1, c);
+    return v;
+}
+
+static double *la_row(mim_val *m, int64_t i, int64_t c) {
+    if (m->rank == 1 && m->dtype == MIM_BOXED) return (double *)((mim_val **)m->data)[i]->data;
+    return (double *)m->data + i * c;
 }
 
 /* r × c numbers as a matrix of the kind asked for */
@@ -4297,21 +4332,21 @@ mim_val *mim_std_linalg___lu(mim_val *m) {
     int64_t *perm = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n ? n : 1));
     if (!perm) mim_panic("out of memory");
     lu_factor(a, n, perm);
-    double *l = (double *)calloc((size_t)(n * n ? n * n : 1), sizeof(double));
-    double *u = (double *)calloc((size_t)(n * n ? n * n : 1), sizeof(double));
-    if (!l || !u) mim_panic("out of memory");
-    for (int64_t i = 0; i < n; i++)
-        for (int64_t c = 0; c < n; c++) {
-            if (c < i) l[i * n + c] = a[i * n + c];
-            else u[i * n + c] = a[i * n + c];
-            if (c == i) l[i * n + c] = 1.0;
-        }
+    /* L and U written straight into the results, row by row */
+    mim_val *lm = la_new_out(n, n, as_rows), *um = la_new_out(n, n, as_rows);
+    for (int64_t i = 0; i < n; i++) {
+        const double *src = a + i * n;
+        double *l = la_row(lm, i, n), *u = la_row(um, i, n);
+        memcpy(l, src, sizeof(double) * (size_t)i);
+        l[i] = 1.0;
+        memset(l + i + 1, 0, sizeof(double) * (size_t)(n - i - 1));
+        memset(u, 0, sizeof(double) * (size_t)i);
+        memcpy(u + i, src + i, sizeof(double) * (size_t)(n - i));
+    }
     mim_val *p = alloc(MIM_I64, 1, n);
     if (n) memcpy(p->data, perm, sizeof(int64_t) * (size_t)n);
-    mim_val *parts[3] = {la_out(l, n, n, as_rows), la_out(u, n, n, as_rows), p};
-    free(a);
-    free(l);
-    free(u);
+    mim_val *parts[3] = {lm, um, p};
+    la_release(a);
     free(perm);
     return list_take(3, parts);
 }
@@ -4335,7 +4370,7 @@ mim_val *mim_std_linalg_det(mim_val *m) {
     if (!perm) mim_panic("out of memory");
     double d = lu_factor(a, n, perm);
     for (int64_t i = 0; i < n && d != 0.0; i++) d *= a[i * n + i];
-    free(a);
+    la_release(a);
     free(perm);
     return mim_float(d);
 }
@@ -4347,7 +4382,7 @@ static double *lu_or_stop(mim_val *m, int64_t *n, int *as_rows, int64_t **perm, 
     *perm = (int64_t *)malloc(sizeof(int64_t) * (size_t)(*n ? *n : 1));
     if (!*perm) mim_panic("out of memory");
     if (lu_factor(a, *n, *perm) == 0 || !lu_regular(a, *n, big)) {
-        free(a);
+        la_release(a);
         free(*perm);
         la_fail(fn, "the matrix is singular (it has no inverse, the system no single solution)");
     }
@@ -4382,15 +4417,14 @@ static mim_val *la_solve(mim_val *m, mim_val *b, const char *fn) {
             snprintf(buf, sizeof buf, "the matrix has %lld rows, the right-hand side %lld", (long long)n, (long long)br);
             la_fail(fn, buf);
         }
-        double *x = (double *)malloc(sizeof(double) * (size_t)(n * bc ? n * bc : 1));
-        if (!x) mim_panic("out of memory");
+        double *x = la_alloc(n * bc);
         for (int64_t i = 0; i < n; i++) memcpy(x + i * bc, y + perm[i] * bc, sizeof(double) * (size_t)bc);
         for (int64_t c = 0; c < bc; c++) lu_subst(a, n, x + c, bc);
         r = la_out(x, n, bc, as_rows && b_rows);
-        free(x);
-        free(y);
+        la_release(x);
+        la_release(y);
     }
-    free(a);
+    la_release(a);
     free(perm);
     return r;
 }
@@ -4405,13 +4439,12 @@ static mim_val *la_inv(mim_val *m, const char *fn) {
     int64_t n, *perm;
     int as_rows;
     double *a = lu_or_stop(m, &n, &as_rows, &perm, fn);
-    double *x = (double *)calloc((size_t)(n * n ? n * n : 1), sizeof(double));
-    if (!x) mim_panic("out of memory");
+    double *x = la_zeros(n * n);
     for (int64_t i = 0; i < n; i++) x[i * n + perm[i]] = 1.0;
     for (int64_t c = 0; c < n; c++) lu_subst(a, n, x + c, n);
     mim_val *r = la_out(x, n, n, as_rows);
-    free(a);
-    free(x);
+    la_release(a);
+    la_release(x);
     free(perm);
     return r;
 }
@@ -4420,15 +4453,46 @@ mim_val *mim_std_linalg_inv(mim_val *m) { return la_inv(m, "linalg::inv"); }
 mim_val *mim_std_linalg___inv_as(mim_val *m, mim_val *what) { return la_inv(m, str_arg(what, "⌹")); }
 
 /* linalg::__lu_solve(l, u, p, b): b solved with the factors linalg::lu gave */
+/* row i of an n × n matrix of f64 read where it is (a list of rows of f64
+ * or one made by ⥊); NULL: not one (its numbers are copied instead) */
+static const double **la_rows_of(const mim_val *m, int64_t n) {
+    int rows = m && m->rank == 1 && m->dtype == MIM_BOXED && m->len == n;
+    int shaped = m && m->rank == 2 && m->dtype == MIM_F64 && dim_of(m, 0) == n && dim_of(m, 1) == n;
+    if (!rows && !shaped) return NULL;
+    if (rows)
+        for (int64_t i = 0; i < n; i++) {
+            const mim_val *r = ((mim_val *const *)m->data)[i];
+            if (!r || r->rank != 1 || r->dtype != MIM_F64 || r->len != n) return NULL;
+        }
+    const double **p = (const double **)malloc(sizeof(double *) * (size_t)(n ? n : 1));
+    if (!p) mim_panic("out of memory");
+    for (int64_t i = 0; i < n; i++) p[i] = rows ? (const double *)((mim_val *const *)m->data)[i]->data : (const double *)m->data + i * n;
+    return p;
+}
+
 mim_val *mim_std_linalg___lu_solve(mim_val *lm, mim_val *um, mim_val *pm, mim_val *b) {
-    int64_t n, n2;
-    int as_rows, as_rows2;
-    double *l = la_square(lm, &n, &as_rows, "linalg::lu_solve"), *u = la_square(um, &n2, &as_rows2, "linalg::lu_solve");
-    if (n2 != n || !pm || pm->rank != 1 || pm->len != n || !b || b->rank != 1 || !la_real(b) || b->len != n)
+    int64_t n = lm && lm->rank == 2 ? dim_of(lm, 0) : lm ? lm->len : 0;
+    /* the factors read in place (no copy of two matrices to solve once) */
+    const double **L = la_rows_of(lm, n), **U = la_rows_of(um, n);
+    double *lc = NULL, *uc = NULL;
+    if (!L || !U) {
+        int64_t n2;
+        int as_rows, as_rows2;
+        lc = la_square(lm, &n, &as_rows, "linalg::lu_solve");
+        uc = la_square(um, &n2, &as_rows2, "linalg::lu_solve");
+        if (n2 != n) la_fail("linalg::lu_solve", "the factors and the right-hand side differ in size");
+        free(L);
+        free(U);
+        L = (const double **)malloc(sizeof(double *) * (size_t)(n ? n : 1));
+        U = (const double **)malloc(sizeof(double *) * (size_t)(n ? n : 1));
+        if (!L || !U) mim_panic("out of memory");
+        for (int64_t i = 0; i < n; i++) {
+            L[i] = lc + i * n;
+            U[i] = uc + i * n;
+        }
+    }
+    if (!pm || pm->rank != 1 || pm->len != n || !b || b->rank != 1 || !la_real(b) || b->len != n)
         la_fail("linalg::lu_solve", "the factors and the right-hand side differ in size");
-    /* the two factors as one: L below the diagonal, U on and above */
-    for (int64_t i = 0; i < n; i++)
-        for (int64_t c = 0; c < i; c++) u[i * n + c] = l[i * n + c];
     double *x = (double *)malloc(sizeof(double) * (size_t)(n ? n : 1));
     if (!x) mim_panic("out of memory");
     for (int64_t i = 0; i < n; i++) {
@@ -4436,10 +4500,24 @@ mim_val *mim_std_linalg___lu_solve(mim_val *lm, mim_val *um, mim_val *pm, mim_va
         if (p < 0 || p >= n) la_fail("linalg::lu_solve", "the permutation is not one of the rows");
         x[i] = getf(b, p);
     }
-    lu_subst(u, n, x, 1);
+    /* L y = P b (L's diagonal is ones), then U x = y */
+    for (int64_t i = 0; i < n; i++) {
+        double s = x[i];
+        const double *row = L[i];
+        for (int64_t c = 0; c < i; c++) s -= row[c] * x[c];
+        x[i] = s;
+    }
+    for (int64_t i = n - 1; i >= 0; i--) {
+        double s = x[i];
+        const double *row = U[i];
+        for (int64_t c = i + 1; c < n; c++) s -= row[c] * x[c];
+        x[i] = s / row[i];
+    }
     mim_val *r = la_vec(x, n);
-    free(l);
-    free(u);
+    free(L);
+    free(U);
+    if (lc) la_release(lc);
+    if (uc) la_release(uc);
     free(x);
     return r;
 }
@@ -4450,14 +4528,13 @@ mim_val *mim_std_linalg_cholesky(mim_val *m) {
     int64_t n;
     int as_rows;
     double *a = la_square(m, &n, &as_rows, "linalg::cholesky");
-    double *l = (double *)calloc((size_t)(n * n ? n * n : 1), sizeof(double));
-    if (!l) mim_panic("out of memory");
+    double *l = la_zeros(n * n);
     for (int64_t j = 0; j < n; j++) {
         double s = a[j * n + j];
         for (int64_t k = 0; k < j; k++) s -= l[j * n + k] * l[j * n + k];
         if (!(s > 0.0)) {
-            free(a);
-            free(l);
+            la_release(a);
+            la_release(l);
             la_fail("linalg::cholesky", "the matrix is not positive definite");
         }
         double d = sqrt(s);
@@ -4470,8 +4547,8 @@ mim_val *mim_std_linalg_cholesky(mim_val *m) {
         }
     }
     mim_val *r = la_out(l, n, n, as_rows);
-    free(a);
-    free(l);
+    la_release(a);
+    la_release(l);
     return r;
 }
 
@@ -4484,7 +4561,7 @@ mim_val *mim_std_linalg___qr(mim_val *m) {
     double *a = la_matrix(m, &r, &c, &as_rows, "linalg::qr");
     int64_t k = r < c ? r : c;
     /* the reflectors, one a column: v_j over rows j … r - 1 */
-    double *v = (double *)calloc((size_t)(r * k ? r * k : 1), sizeof(double));
+    double *v = la_zeros(r * k);
     double *beta = (double *)calloc((size_t)(k ? k : 1), sizeof(double));
     if (!v || !beta) mim_panic("out of memory");
     for (int64_t j = 0; j < k; j++) {
@@ -4510,8 +4587,8 @@ mim_val *mim_std_linalg___qr(mim_val *m) {
     }
     /* Q: the reflectors applied to the first k columns of the identity,
      * last first */
-    double *q = (double *)calloc((size_t)(r * k ? r * k : 1), sizeof(double));
-    double *rr = (double *)calloc((size_t)(k * c ? k * c : 1), sizeof(double));
+    double *q = la_zeros(r * k);
+    double *rr = la_zeros(k * c);
     if (!q || !rr) mim_panic("out of memory");
     for (int64_t i = 0; i < k; i++) q[i * k + i] = 1.0;
     for (int64_t j = k - 1; j >= 0; j--) {
@@ -4532,10 +4609,10 @@ mim_val *mim_std_linalg___qr(mim_val *m) {
             for (int64_t t = 0; t < r; t++) q[t * k + i] = -q[t * k + i];
         }
     mim_val *parts[2] = {la_out(q, r, k, as_rows), la_out(rr, k, c, as_rows)};
-    free(a);
-    free(v);
+    la_release(a);
+    la_release(v);
     free(beta);
-    free(q);
-    free(rr);
+    la_release(q);
+    la_release(rr);
     return list_take(2, parts);
 }
