@@ -1374,26 +1374,6 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(f)
     }
 
-    /// The number of the chunk starting at `lo` (`lo / grain`), the
-    /// division skipped for the first chunk: a reduction no longer than
-    /// the grain is one chunk starting at 0, and a short one inside a map
-    /// divided at every element.
-    fn chunk_of(&mut self, lo: IntValue<'ctx>, grain: IntValue<'ctx>) -> R<IntValue<'ctx>> {
-        let i64t = self.ctx.i64_type();
-        let f = self.cur_fn.unwrap();
-        let pre = self.b.get_insert_block().unwrap();
-        let (div, join) = (self.ctx.append_basic_block(f, "chunk_div"), self.ctx.append_basic_block(f, "chunk_of"));
-        let first = self.b.build_int_compare(IntPredicate::SLT, lo, grain, "").s()?;
-        self.b.build_conditional_branch(first, join, div).s()?;
-        self.b.position_at_end(div);
-        let k = self.b.build_int_signed_div(lo, grain, "").s()?;
-        self.b.build_unconditional_branch(join).s()?;
-        self.b.position_at_end(join);
-        let phi = self.b.build_phi(i64t, "chunk").s()?;
-        phi.add_incoming(&[(&i64t.const_zero(), pre), (&k, div)]);
-        Ok(phi.as_basic_value().into_int_value())
-    }
-
     /// For a sum, largest or least of numbers whose range fits in 32 bits:
     /// the most elements a block of its 32-bit accumulator takes
     /// (`narrow_reduce`).
@@ -1502,7 +1482,7 @@ impl<'ctx> Cg<'ctx, '_> {
             if let (Some(kb), Mode::Reduce(Red::Prim(prim), _)) = (narrow_acc, mode) {
                 let accd = cg.narrow_reduce(&root, &slots, prim, (lo, hi), kb, known_len)?;
                 let grain = load(cg, nslots + 1, i64t.into())?.into_int_value();
-                let k = cg.chunk_of(lo, grain)?;
+                let k = cg.b.build_int_signed_div(lo, grain, "").s()?;
                 let p = unsafe { cg.b.build_in_bounds_gep(i64t, out, &[k], "").s()? };
                 cg.b.build_store(p, accd).s()?;
                 cg.b.build_return(None).s()?;
@@ -1592,7 +1572,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let accd = cg.b.build_phi(acc_ty, "accd").s()?;
                 accd.add_incoming(&[(&ident, entry), (&next_acc, latch)]);
                 let grain = load(cg, nslots + 1, i64t.into())?.into_int_value();
-                let k = cg.chunk_of(lo, grain)?;
+                let k = cg.b.build_int_signed_div(lo, grain, "").s()?;
                 let p = unsafe { cg.b.build_in_bounds_gep(acc_ty, out, &[k], "").s()? };
                 cg.b.build_store(p, accd.as_basic_value()).s()?;
             }
@@ -3205,7 +3185,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // kernel's 32-bit vectors (a plain loop of 64-bit sums made such
         // reductions slower). Longer ones: the kernel, below.
         let narrow = match (red, self.narrow_acc(&root, mode)) {
-            (Red::Prim(p), Some(kb)) if !n.get_sign_extended_constant().is_some_and(|c| c <= 64) && std::env::var_os("MIMIC_NOINL").is_none() => Some((p, kb)),
+            (Red::Prim(p), Some(kb)) if !n.get_sign_extended_constant().is_some_and(|c| c <= 64) => Some((p, kb)),
             _ => None,
         };
         let (here_end, here_v, far) = if let Some((p, kb)) = narrow {
@@ -3259,33 +3239,15 @@ impl<'ctx> Cg<'ctx, '_> {
             cg.in_new_fn(rf, |cg| {
                 let ctx = rf.get_nth_param(0).unwrap().into_pointer_value();
                 let n = rf.get_nth_param(1).unwrap().into_int_value();
-                let grain = cg.grain()?;
-                let at = |cg: &Self, k: u64| unsafe { cg.b.build_in_bounds_gep(i64t, ctx, &[i64t.const_int(k, false)], "") };
-                // no longer than the grain: one chunk, on this thread
-                // whatever happens, its one partial result on the stack: the
-                // same loop (32-bit sums, vectors) without the division by
-                // the grain, the partials and their combining loop. A
-                // reduction inside a map (`lo ‥ hi ¨ (i => a[i] * b[k - i])
-                // ▷ +/` for every `k`, a short dot product per row) paid
-                // those at every element.
-                let (one_bb, many_bb) = (cg.ctx.append_basic_block(rf, "red_one"), cg.ctx.append_basic_block(rf, "red_many"));
-                let one = cg.b.build_int_compare(IntPredicate::SLE, n, grain, "").s()?;
-                cg.b.build_conditional_branch(one, one_bb, many_bb).s()?;
-                cg.b.position_at_end(one_bb);
-                let part = cg.entry_alloca_ty(acc_ty, "red_part")?;
-                cg.b.build_store(at(cg, slots).s()?, part).s()?;
-                cg.b.build_store(at(cg, slots + 1).s()?, grain).s()?;
-                cg.b.build_call(k, &[ctx.into(), i64t.const_zero().into(), n.into()], "").s()?;
-                let r1 = cg.b.build_load(acc_ty, part, "").s()?;
-                cg.b.build_return(Some(&r1)).s()?;
-                cg.b.position_at_end(many_bb);
                 // one partial result per fixed-size chunk, combined in chunk order
+                let grain = cg.grain()?;
                 let g1 = cg.b.build_int_sub(grain, i64t.const_int(1, false), "").s()?;
                 let nc = cg.b.build_int_add(n, g1, "").s()?;
                 let nc = cg.b.build_int_signed_div(nc, grain, "").s()?;
                 let bytes = cg.b.build_int_mul(nc, i64t.const_int(8, false), "").s()?;
                 let bytes = cg.b.build_int_add(bytes, i64t.const_int(8, false), "").s()?;
                 let (partials, heap) = cg.partials_buf(nc, bytes)?;
+                let at = |cg: &Self, k: u64| unsafe { cg.b.build_in_bounds_gep(i64t, ctx, &[i64t.const_int(k, false)], "") };
                 cg.b.build_store(at(cg, slots).s()?, partials).s()?;
                 cg.b.build_store(at(cg, slots + 1).s()?, grain).s()?;
                 cg.par_for(n, k, ctx)?;
