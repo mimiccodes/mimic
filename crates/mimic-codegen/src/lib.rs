@@ -376,6 +376,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         cur_spec: None,
         cur_ret: Ty::Unit,
         ret_what: String::new(),
+        ret_floats: false,
         scopes: Vec::new(),
         native_frame: false,
         cur_depth: None,
@@ -969,6 +970,9 @@ struct Cg<'ctx, 'p> {
     cur_spec: Option<Rc<Spec>>,
     cur_ret: Ty,
     ret_what: String,
+    /// The function declares a sized list of floats longer than registers
+    /// hold (`-> [f64 × 20]`): integers it returns are made floats.
+    ret_floats: bool,
     scopes: Vec<Vec<Local<'ctx>>>,
     native_frame: bool,
     /// Recursion depth (hidden `i32` argument of `Native` bodies).
@@ -4042,6 +4046,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         self.cur_ret = spec.ret;
         self.ret_what = format!("return value of `{path}`");
+        self.ret_floats = mimic_check::types::long_floats(decl.ret.as_ref());
         self.native_frame = false;
         self.lazy_deep = None;
         self.cur_kind = kind;
@@ -4065,6 +4070,16 @@ impl<'ctx> Cg<'ctx, '_> {
             let slot = self.entry_alloca(t, &prm.name)?;
             self.b.build_store(slot, fv.get_nth_param(i as u32).unwrap()).s()?;
             self.dbg_var(&prm.name, slot, t, decl.span.line, Some(i as u32 + 1));
+            // a sized list longer than registers hold (`b: [f64 × 81]`): its
+            // length checked as the function starts, as a `let`'s is
+            if let Some(mimic_syntax::ast::Type::Sized(_, n, _)) = &prm.ty
+                && *n as usize > types::MAX_FIXED
+                && matches!(t, Ty::Arr(_, 0))
+            {
+                let w = self.b.build_global_string_ptr(&format!("parameter `{}`", prm.name), "").s()?;
+                let p = fv.get_nth_param(i as u32).unwrap().into_pointer_value();
+                self.call_rt("mim_sized_len", &[p.into(), self.ctx.i64_type().const_int(*n, false).into(), w.as_pointer_value().into()])?;
+            }
             let c = consumed.get(i).copied().unwrap_or(false);
             let mut m = sites.get(i).is_some_and(|s| !s.is_empty());
             // a list (or a value of unknown type) taken over: it moves on at
@@ -4335,7 +4350,9 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             t => {
                 let w = self.ret_what.clone();
-                let v = self.as_ty(v, t, &w)?;
+                // (`-> [f64 × 20]`: integers made floats; the runtime gives a
+                // list of floats back as it is)
+                let v = if self.ret_floats { self.convert_slot(v, Ty::Dyn, t, &w)? } else { self.as_ty(v, t, &w)? };
                 self.own(v)?
             }
         };
@@ -4462,6 +4479,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let saved_lazy = self.lazy_deep.take();
         let saved_ret = self.cur_ret;
         let saved_what = std::mem::take(&mut self.ret_what);
+        let saved_floats = std::mem::replace(&mut self.ret_floats, false);
         let saved_futures = std::mem::take(&mut self.futures);
         let saved_kind = std::mem::replace(&mut self.cur_kind, Kind::Plain);
         let saved_takes = std::mem::take(&mut self.take_fields);
@@ -4485,6 +4503,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.lazy_deep = saved_lazy;
         self.cur_ret = saved_ret;
         self.ret_what = saved_what;
+        self.ret_floats = saved_floats;
         self.futures = saved_futures;
         self.cur_kind = saved_kind;
         self.take_fields = saved_takes;
@@ -5162,6 +5181,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 let t = self.cur_spec.as_ref().and_then(|sp| sp.lets.get(&id(s)).copied()).unwrap_or(Ty::Dyn);
                 let v = self.typed_map_lit(v, value, t)?;
                 let what = if matches!(&value.kind, ExprKind::Path(p) if p.len() == 1 && p[0].contains('·')) { format!("parameter `{name}`") } else { format!("`let {name}`") };
+                // integers bound to a sized list of floats longer than
+                // registers hold (`let b: [f64 × 40] = ⍳ 40`): made floats
+                let v = match s {
+                    Stmt::Let { ty, .. } if mimic_check::types::long_floats(ty.as_ref()) && matches!(self.ty_of(value), Ty::Arr(El::I64 | El::Bool, _)) => self.convert_slot(v, self.ty_of(value), t, &what)?,
+                    _ => v,
+                };
                 let v = self.as_ty(v, t, &what)?;
                 // a sized list longer than registers hold (`[i64 × 81]`): its
                 // length checked here, as a shorter one's is
