@@ -257,7 +257,16 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     if l.bail {
         return Ok(miss("an expression left to the old path would take over a variable"));
     }
-    // what the body gives must be what the function returns
+    // what the body gives must be what the function returns (a record in
+    // registers put on the heap as the function's plain record)
+    let r = if l.regs_to_rec(l.types[r.0 as usize], ret) {
+        match l.rec_of_regs(&mut body, r, ret, decl.body.span) {
+            Some(v) => v,
+            None => return Ok(miss("its body gives another type than it returns")),
+        }
+    } else {
+        r
+    };
     let rt = l.types[r.0 as usize];
     if ret != Ty::Unit && rt != ret {
         return Ok(miss("its body gives another type than it returns"));
@@ -1489,6 +1498,13 @@ impl Lower<'_> {
                         self.env.push((name.clone(), v, lt));
                         continue;
                     }
+                    // a record in registers, the variable later given
+                    // others of its kind of other shapes: on the heap
+                    if let Some(lt) = lt.filter(|lt| self.regs_to_rec(vt, *lt)) {
+                        let v = self.value_as(r, value, lt)?;
+                        self.env.push((name.clone(), v, lt));
+                        continue;
+                    }
                     let v = self.expr(r, value)?;
                     if self.spec.lets.get(&id(s)).is_some_and(|t| Ty::of(self.p, *t) != Some(vt)) {
                         return self.why_not(format!("line {}:{}: `let mut {name}` holds another type than its value's", value.span.line, value.span.col)).map(|_| v);
@@ -1508,6 +1524,9 @@ impl Lower<'_> {
                     }
                     let (_, cur, t) = self.env[at].clone();
                     let nv = match index {
+                        // (a record in registers given to a variable
+                        // holding it on the heap: put there)
+                        None if self.ty(value).is_some_and(|vt| self.regs_to_rec(vt, t)) => self.value_as(r, value, t)?,
                         None => {
                             let v = self.expr(r, value)?;
                             if self.ty(value)? != t {
@@ -3439,7 +3458,11 @@ impl Lower<'_> {
                     None if ty == Ty::Unit => self.emit(&mut f, Ty::Unit, Op::Unit, e.span),
                     None => return None,
                 };
-                // both branches yield the `if`'s own type (no conversions yet)
+                // (a record in registers, of a shape the other branch's
+                // does not have: put on the heap as the `if` gives it)
+                let tv = if self.regs_to_rec(self.types[tv.0 as usize], ty) { self.rec_of_regs(&mut t, tv, ty, then.span)? } else { tv };
+                let fv = if self.regs_to_rec(self.types[fv.0 as usize], ty) { self.rec_of_regs(&mut f, fv, ty, e.span)? } else { fv };
+                // both branches yield the `if`'s own type
                 if ty != Ty::Unit && (self.types[tv.0 as usize] != ty || self.types[fv.0 as usize] != ty) {
                     return None;
                 }
@@ -4444,7 +4467,57 @@ impl Lower<'_> {
         if matches!((t, want), (Ty::Agg(a), Ty::List(mimic_check::types::Ty::Arr(el, 0))) if crate::short_list(a).is_some_and(|(k, _)| k == el && k != mimic_check::types::El::Bool)) {
             return self.embed_as(r, e, want);
         }
+        if self.regs_to_rec(t, want) {
+            let v = self.expr(r, e)?;
+            return self.rec_of_regs(r, v, want, e.span);
+        }
         None
+    }
+
+    /// Whether a value of type `t` is a record kept in registers (a shape
+    /// of its lists' lengths known) of the plain record `want` on the heap:
+    /// `P { x: p, tag: [p, p] }` where the function returns, or a variable
+    /// holds, a `P` also made as `P { x: 0, tag: ⍬ }`.
+    fn regs_to_rec(&self, t: Ty, want: Ty) -> bool {
+        crate::rec_shapes()
+            && matches!((t, want), (Ty::Agg(mimic_check::types::Ty::Obj(a)), Ty::Rec(mimic_check::types::Ty::Obj(b))) if mimic_check::types::obj_tid(a) == b as usize)
+    }
+
+    /// `v`, a record kept in registers, made the plain record `want` on
+    /// the heap ([`Self::regs_to_rec`]): its numbers as they are, each
+    /// short list made a list of its numbers.
+    fn rec_of_regs(&mut self, r: &mut Region, v: Val, want: Ty, span: mimic_syntax::Span) -> Option<Val> {
+        let t = self.types[v.0 as usize];
+        if !self.regs_to_rec(t, want) {
+            return None;
+        }
+        let (Ty::Agg(a), Ty::Rec(mimic_check::types::Ty::Obj(b))) = (t, want) else { return None };
+        let tid = b as usize;
+        let td = &self.p.types[tid];
+        let mimic_syntax::ast::TypeKind::Record(fs) = &td.decl.kind else { return None };
+        let ps = crate::parts(self.p, a)?;
+        if ps.len() != fs.len() {
+            return None;
+        }
+        let mut fields = Vec::new();
+        for (k, (_, ft, _)) in fs.iter().enumerate() {
+            let fw = Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, ft)?)?;
+            let pt = Ty::of(self.p, ps[k])?;
+            let g = self.emit(r, pt, Op::Get(v, k as u32), span);
+            if pt == fw {
+                fields.push(g);
+                continue;
+            }
+            let (Ty::Agg(sl), Ty::List(mimic_check::types::Ty::Arr(el, 0))) = (pt, fw) else { return None };
+            let (se, n) = crate::short_list(sl)?;
+            if se != el || se == mimic_check::types::El::Bool {
+                return None;
+            }
+            let et = Ty::of_el_ir(el);
+            let pieces = (0..n).map(|j| crate::Piece::Num(self.emit(r, et, Op::Get(g, j), span))).collect();
+            fields.push(self.emit(r, fw, Op::Join(pieces), span));
+        }
+        Some(self.emit(r, want, Op::Record { tid, var: None, moves: vec![false; fields.len()], fields }, span))
     }
 
     /// Whether `e`, a statement of the function's own body, is an `if` or a
@@ -4512,6 +4585,9 @@ impl Lower<'_> {
                 self.env.truncate(mark);
                 let (mut tv, mut fv) = (tv?, fv?);
                 for (g, v) in [(&mut t, &mut tv), (&mut f, &mut fv)] {
+                    if self.regs_to_rec(self.types[v.0 as usize], ty) {
+                        *v = self.rec_of_regs(g, *v, ty, e.span)?;
+                    }
                     if self.types[v.0 as usize] != ty {
                         if ty != Ty::Unit {
                             return None;
@@ -4580,6 +4656,9 @@ impl Lower<'_> {
             }
         };
         let mut ev = ev?;
+        if self.regs_to_rec(self.types[ev.0 as usize], ty) {
+            ev = self.rec_of_regs(&mut els, ev, ty, span)?;
+        }
         if self.types[ev.0 as usize] != ty {
             if ty != Ty::Unit {
                 return None;

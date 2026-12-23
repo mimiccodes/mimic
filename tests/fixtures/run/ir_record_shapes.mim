@@ -1,0 +1,127 @@
+module main
+
+// a record made with lists of different lengths in different places (its
+// shape: `P { tag: [p, p] }` kept in registers, `P { tag: ⍬ }` on the heap)
+// where one value of it is wanted: returned from a loop, from an `if` or
+// after it, given to a `let mut` changed in a loop, chosen by an `if`.
+// Through the Mimic IR, the record in registers put on the heap as it is
+// given (these functions stayed on the old path)
+type P = { x: i64, tag: [i64] }
+type F = { w: f64, ok: bool, v: [f64] }
+
+fn first_big(ps: [i64]) -> P {
+    for p in ps { if p > 2 { return P { x: p, tag: [p, p] } } }
+    P { x: 0, tag: ⍬ }
+}
+
+fn when_on(ps: [i64], on: bool) -> P {
+    if on {
+        for p in ps { if p > 2 { return P { x: p, tag: [p, p, p] } } }
+    }
+    P { x: 0, tag: [1] }
+}
+
+fn best_of(ps: [i64]) -> P {
+    let mut best = P { x: 0, tag: ⍬ }
+    for p in ps { if p > best.x { best = P { x: p, tag: [p, p] } } }
+    best
+}
+
+fn find7(ps: [i64]) -> P {
+    let mut i = 0
+    while i < ≢ ps {
+        if ps[i] == 7 { return P { x: i, tag: ⍬ } }
+        i += 1
+    }
+    P { x: -1, tag: [i, i, i, i] }
+}
+
+fn first_f(ps: [f64]) -> F {
+    for p in ps { if p > 2.0 { return F { w: p, ok: true, v: [p] } } }
+    F { w: 0.0, ok: false, v: ⍬ }
+}
+
+fn whole(ps: [i64]) -> P {
+    for p in ps { if p > 2 { return P { x: p, tag: ps } } }
+    P { x: 0, tag: [0, 0] }
+}
+
+fn chosen(k: i64) -> P {
+    if k > 2 { P { x: k, tag: [k, k] } } else { P { x: 0, tag: ⍬ } }
+}
+
+fn early(k: i64) -> P {
+    if k > 2 { return P { x: k, tag: [k] } }
+    P { x: 0, tag: [k, k] }
+}
+
+fn named(ps: [i64]) -> P {
+    let mut best = P { x: 0, tag: ⍬ }
+    let mut n = 0
+    for p in ps {
+        let q = P { x: p, tag: [p, n] }
+        if p > best.x { best = q }
+        n += 1
+    }
+    best
+}
+
+fn floats(ps: [f64]) -> F {
+    let mut f = F { w: 0.0, ok: false, v: ⍬ }
+    let mut i = 0
+    while i < ≢ ps {
+        if ps[i] < 0.0 { break }
+        f = if ps[i] > 1.0 { F { w: ps[i], ok: true, v: [ps[i], 1.0] } } else { F { w: f.w, ok: f.ok, v: [0.5] } }
+        i += 1
+    }
+    f
+}
+
+fn regrow(k: i64) -> P {
+    let mut p = P { x: 0, tag: [0] }
+    for i in 0 ‥ k {
+        p = { p with x: p.x + i }
+        if i % 3 == 0 { p = P { x: p.x, tag: [i, i, i] } }
+    }
+    p
+}
+
+fn long(ps: [i64]) -> P {
+    for p in ps {
+        if p < 0 { return P { x: p, tag: [p] } }
+        if p > 100 { return P { x: p, tag: [p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p] } }
+    }
+    P { x: ≢ ps, tag: ps }
+}
+
+fn main() {
+    print(first_big([1, 5, 9]).tag)
+    print(first_big([1]).tag)
+    print(when_on([1, 5], true).tag)
+    print(when_on([1, 5], false).tag)
+    print(best_of([3, 1, 8]).tag)
+    print(find7([1, 7]).x)
+    print(find7([1, 2]).tag)
+    print(first_f([1.0, 2.5]).v)
+    print(first_f([1.0]).v)
+    print(whole([1, 5]).tag)
+    print(whole([1]).tag)
+    print(chosen(3).tag)
+    print(chosen(1).tag)
+    print(early(3).tag)
+    print(early(1).tag)
+    print(named([3, 1, 8, 2]).tag)
+    print(named(⍬).tag)
+    let a = floats([0.5, 2.0, 3.0, -1.0, 9.0])
+    print((a.w, a.ok, a.v))
+    let b = floats([0.5])
+    print((b.w, b.ok, b.v))
+    print(regrow(7).tag)
+    print(regrow(7).x)
+    print(long([1, -4]).tag)
+    print(long([1, 400]).tag ▷ +/)
+    print(long([1, 2]).tag)
+    let mut t = 0
+    for i in 0 ‥ 1000 { t += named([i, i + 1, i % 7]).tag ▷ +/ }
+    print(t)
+}
