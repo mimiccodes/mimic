@@ -194,6 +194,15 @@ pub(crate) struct LoopFacts<'ctx> {
     /// (mimic_ir::parts_held_lists): changed with no question of who
     /// else holds them
     held: std::collections::HashSet<u32>,
+    /// a list's length read in the function: the length's value, the list's
+    lens: std::collections::HashMap<u32, u32>,
+    /// a loop state's part (the state's value, the part) that starts at 0
+    /// or above, only grows, and is below a list's length in the step (a
+    /// `for` that can `break` or `return`, `… else { not (s.k < ≢ xs) }`):
+    /// that list's value
+    below: std::collections::HashMap<(u32, u32), u32>,
+    /// the values reading such a part in the step: the list's value
+    below_vals: std::collections::HashMap<u32, u32>,
 }
 
 /// An IR loop being compiled: the block before it, the values made inside
@@ -1015,6 +1024,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 // owned here, so nothing to release)
                 Op::Len(v) if self.reg_lists.contains_key(&v.0) => V::I(self.reg_lists[&v.0].1),
                 Op::Len(v) => {
+                    self.ir_loops.lens.insert(i.dst.0, v.0);
                     let b = self.boxed(get(vals, *v)?)?;
                     let p = self.basic(b).into_pointer_value();
                     let i64t = self.ctx.i64_type();
@@ -1604,7 +1614,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 Op::Index(v, k, el, borrow) => {
                     let b = self.boxed(get(vals, *v)?)?;
                     let ix = self.to_i64(get(vals, *k)?)?;
+                    let below = self.ir_loops.below_vals.get(&k.0) == Some(&v.0) && matches!(el, El::I64 | El::F64 | El::U8 | El::Bool) && !self.ir_loops.held.contains(&v.0);
                     let bound = match self.ir_ranges0.get(&k.0) {
+                        // (a loop's counter below the list's length in its
+                        // step, the list made before the loop: its kind
+                        // checked there)
+                        _ if below && let V::P(p, _) = get(vals, *v)? => self.loop_check(*v, p, 0, *el)?.map_or(crate::range::Bound::Proven { kinded: false }, crate::range::Bound::Pre),
                         // (a list made before the loop: checked there)
                         Some(&(lo, hi)) if lo >= 0 && hi < i64::MAX => match get(vals, *v)? {
                             // (the list itself, not a copy made here)
@@ -1638,6 +1653,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                 }
                 Op::Get(v, k) => {
+                    if let Some(&l) = self.ir_loops.below.get(&(v.0, *k)) {
+                        self.ir_loops.below_vals.insert(i.dst.0, l);
+                    }
                     let base = get(vals, *v)?;
                     match base {
                         V::A(a, el) => self.elem_at(a, el, *k)?,
@@ -3918,9 +3936,18 @@ impl<'ctx> Cg<'ctx, '_> {
                 },
             }
         };
+        let n_parts = parts.len() as u32;
         for (k, start) in parts {
             let Some((lo, hi)) = start else { continue };
             let key = (var.0, k.unwrap_or(u32::MAX));
+            if let Some(k) = k
+                && lo >= 0
+                && grows_part(step, step.result, var, k)
+                && let Some(n) = done.and_then(|d| below_end(d, step, var, k, n_parts))
+                && let Some(&l) = self.ir_loops.lens.get(&n.0)
+            {
+                self.ir_loops.below.insert(key, l);
+            }
             let (mut whole, mut inner) = (None, None);
             if let Some((n, how)) = done.and_then(|d| counter_end(d, step, var, k)) {
                 let nr = self.ir_ranges0.get(&n.0).copied();
@@ -4446,6 +4473,18 @@ fn counter_end(d: &Region, step: &Region, var: mimic_ir::Val, k: Option<u32>) ->
     };
     // (made before the loop: the same at every step)
     (n != var && def_in(d, n).is_none() && def_in(step, n).is_none()).then_some((n, how))
+}
+
+/// A loop's `done` (past a first question whether it broke, see
+/// [`breaks_as`]) asking `not (s.k < n)`, `n` made before the loop: `n`.
+/// In the step, part `k` is below it.
+fn below_end(d: &Region, step: &Region, var: mimic_ir::Val, k: u32, n_parts: u32) -> Option<mimic_ir::Val> {
+    use mimic_syntax::ast::{BinOp, UnOp};
+    let r = breaks_as(d, var, n_parts).map_or(d, |(r, _)| r);
+    let Op::Un(UnOp::Not, c) = &def_in(r, r.result?)?.op else { return None };
+    let Op::Bin(BinOp::Lt, a, n) = &def_in(r, *c)?.op else { return None };
+    let is_c = matches!(def_in(r, *a).or_else(|| def_in(d, *a)).map(|i| &i.op), Some(Op::Get(w, j)) if *w == var && *j == k);
+    (is_c && def_in(d, *n).is_none() && def_in(r, *n).is_none() && def_in(step, *n).is_none()).then_some(*n)
 }
 
 /// Whether `m`, made in the step `r`, is the state (`k` None) or its part

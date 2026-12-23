@@ -33,6 +33,7 @@ Every change:
 * **Speed.** Changes to code generation or the runtime run the benchmarks (`python3 bench/run.py`, see [BENCHMARK.md](BENCHMARK.md)). Numbers in the docs are measured, never estimated.
 * **New library features** go in a module (`fs::`, `http::`, …), not in the global namespace.
 * **Parallel by default.** Mimic has no annotations for parallelism; the compiler decides. A change that needs one is a design question: open an issue first.
+* **Tables once per release.** A change records the gap and audit rows it closes, moves or adds in its fragment (a `Gaps` block, [changes/README.md](changes/README.md)), not in `docs/gaps.md` or `docs/versions.md`: those tables are written when the fragments are gathered, so pull requests never conflict in them.
 * **Reported problems stay fixed.** A bug a user reports becomes a check in `tools/gaps.sh` ([docs/gaps.md](docs/gaps.md)) the day it is reported, and a golden program once fixed.
 
 Versions, branches, channels and what each release must pass are in [docs/versions.md](docs/versions.md).

@@ -1,7 +1,7 @@
 module main
 
 // integers given to a sized list of floats longer than 16 (its length
-// checked, its integers kept: gaps row), passed, bound and returned
+// checked, its integers made floats), passed, bound and returned
 fn ftot(b: [f64 × 81]) -> f64 { b ▷ +/ }
 fn ftot17(b: [f64 × 17]) -> f64 { b ▷ +/ }
 fn fl() -> [f64 × 20] { ⍳ 20 }

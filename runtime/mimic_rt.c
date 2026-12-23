@@ -1677,7 +1677,28 @@ static inline int spare_keep(mim_val *v, size_t bytes) {
     return 0;
 }
 
-static mim_val *alloc(int dtype, int rank, int64_t len) {
+/* The header of a block just taken, counted live. */
+static inline mim_val *alloc_init(heap_state *h, mim_val *v, int dtype, int rank, int64_t len, size_t bytes) {
+    v->rc = 1;
+    v->dtype = dtype;
+    v->rank = rank;
+    v->len = len;
+    v->desc = NULL;
+    if (elsize(dtype) == 1) ((char *)v->data)[bytes - 1] = 0;
+    padded_count *lc = live_of(h);
+    __atomic_store_n(&lc->n, lc->n + 1, __ATOMIC_RELAXED);
+    if (__builtin_expect(mim_prof_on, 0)) {
+        __atomic_store_n(&lc->bytes, lc->bytes + (int64_t)bytes, __ATOMIC_RELAXED);
+        __atomic_store_n(&lc->allocs, lc->allocs + 1, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+/* Everything but a block from a non-empty free list: refilling a list, a
+ * loop's spares, the system's heap (kept out of alloc, so alloc's usual way
+ * saves no registers and makes no call: text programs make a value for
+ * every word or field, and alloc was a sixth of their time on Linux) */
+static __attribute__((noinline)) mim_val *alloc_slow(int dtype, int rank, int64_t len) {
     size_t bytes = payload_bytes(dtype, len);
     heap_state *h = &t_heap;
     int c = size_class(bytes);
@@ -1705,19 +1726,24 @@ static mim_val *alloc(int dtype, int rank, int64_t len) {
         if (!v) mim_panic("out of memory");
         mim_big_pages(v, sizeof(mim_val) + bytes);
     }
-    v->rc = 1;
-    v->dtype = dtype;
-    v->rank = rank;
-    v->len = len;
-    v->desc = NULL;
-    if (elsize(dtype) == 1) ((char *)v->data)[bytes - 1] = 0;
-    padded_count *lc = live_of(h);
-    __atomic_store_n(&lc->n, lc->n + 1, __ATOMIC_RELAXED);
-    if (mim_prof_on) {
-        __atomic_store_n(&lc->bytes, lc->bytes + (int64_t)bytes, __ATOMIC_RELAXED);
-        __atomic_store_n(&lc->allocs, lc->allocs + 1, __ATOMIC_RELAXED);
+    return alloc_init(h, v, dtype, rank, len, bytes);
+}
+
+static mim_val *alloc(int dtype, int rank, int64_t len) {
+#ifndef MIM_COUNT_RC
+    size_t bytes = payload_bytes(dtype, len);
+    int c = size_class(bytes);
+    if (__builtin_expect(c < SIZE_CLASSES, 1)) {
+        heap_state *h = &t_heap;
+        mim_val *v = h->free[c];
+        if (__builtin_expect(v != NULL, 1)) {
+            h->free[c] = *(mim_val **)v;
+            h->free_len[c]--;
+            return alloc_init(h, v, dtype, rank, len, bytes);
+        }
     }
-    return v;
+#endif
+    return alloc_slow(dtype, rank, len);
 }
 
 void mim_release(mim_val *v);
@@ -1775,7 +1801,7 @@ static inline int drop_ref(mim_val *v) {
 /* Give one value's block back (what it holds is released already). Never
  * inlined (as it was not: a map's release in it made it look small enough
  * to inline into the release walk, which lists and records then paid for) */
-static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
+static __attribute__((noinline)) void free_block_slow(heap_state *h, mim_val *v) {
     int dt = v->dtype;
     if (dt == MIM_MAP) map_dealloc_meta(v);
     if (v->rank >= 2 && dt != MIM_MAP) free((void *)v->desc); /* the shape of a matrix */
@@ -1803,6 +1829,28 @@ static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
         if (t_loop_depth <= 0 && (t_spare[0].v || t_spare[1].v)) spares_drop();
         big_free(v);
     }
+}
+
+/* A block of a free list's size given back to it, the rest by
+ * free_block_slow (kept out, so this one saves no registers and makes no
+ * call). */
+static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
+#ifndef MIM_MEMCHECK
+    int dt = v->dtype;
+    /* (a record's or closure's desc is its shape, not a room: those too) */
+    if (__builtin_expect(v->rank < 2 && dt != MIM_MAP && (v->desc == NULL || dt == MIM_OBJ || dt == MIM_FN), 1)) {
+        int c = size_class(payload_bytes(dt, v->len));
+        if (__builtin_expect(c < SIZE_CLASSES && h->free_len[c] < FREE_LIST_CAP, 1)) {
+            padded_count *lc = live_of(h);
+            __atomic_store_n(&lc->n, lc->n - 1, __ATOMIC_RELAXED);
+            *(mim_val **)v = h->free[c];
+            h->free[c] = v;
+            h->free_len[c]++;
+            return;
+        }
+    }
+#endif
+    free_block_slow(h, v);
 }
 
 static void release_all(mim_val **items, int64_t n);
@@ -2897,17 +2945,27 @@ static void sb_str(sbuf *b, const char *s) { sb_put(b, s, strlen(s)); }
 
 /* Decimal digits of an integer (what printf's %lld writes, without printf). */
 static size_t fmt_i64(char *out, int64_t x) {
+    /* two digits a division, written from the end */
+    static const char pairs[201] = "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+                                   "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+                                   "8081828384858687888990919293949596979899";
     char tmp[24];
-    size_t n = 0;
+    size_t n = sizeof tmp;
     uint64_t u = x < 0 ? (uint64_t)0 - (uint64_t)x : (uint64_t)x;
-    do {
-        tmp[n++] = (char)('0' + u % 10);
-        u /= 10;
-    } while (u);
+    while (u >= 100) {
+        unsigned d = (unsigned)(u % 100);
+        u /= 100;
+        tmp[--n] = pairs[2 * d + 1];
+        tmp[--n] = pairs[2 * d];
+    }
+    if (u >= 10) {
+        tmp[--n] = pairs[2 * u + 1];
+        tmp[--n] = pairs[2 * u];
+    } else tmp[--n] = (char)('0' + u);
     size_t o = 0;
     if (x < 0) out[o++] = '-';
-    while (n) out[o++] = tmp[--n];
-    return o;
+    memcpy(out + o, tmp + n, sizeof tmp - n);
+    return o + sizeof tmp - n;
 }
 
 static void sb_i64(sbuf *b, int64_t x) {

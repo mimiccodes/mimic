@@ -515,9 +515,23 @@ mim_val *mim_std_repeat(mim_val *s, mim_val *n) {
     const char *a = str_arg(s, "repeat");
     int64_t k = int_arg(n, "repeat");
     if (k < 0) mim_panic("repeat: the count cannot be negative");
-    mim_val *r = alloc(MIM_CHAR, 1, s->len * k);
-    for (int64_t i = 0; i < k; i++) memcpy((char *)r->data + i * s->len, a, (size_t)s->len);
-    ((char *)r->data)[s->len * k] = 0;
+    int64_t m = s->len;
+    mim_val *r = alloc(MIM_CHAR, 1, m * k);
+    char *d = (char *)r->data;
+    /* one letter: a fill; more: the copies made so far copied again (a
+     * copy a piece was a call per letter: `repeat("(", 4)`, runs of a
+     * letter) */
+    if (m == 1) memset(d, a[0], (size_t)k);
+    else if (m > 0 && k > 0) {
+        memcpy(d, a, (size_t)m);
+        int64_t done = m, total = m * k;
+        while (done < total) {
+            int64_t n = done < total - done ? done : total - done;
+            memcpy(d + done, d, (size_t)n);
+            done += n;
+        }
+    }
+    d[m * k] = 0;
     return r;
 }
 
@@ -526,6 +540,12 @@ mim_val *mim_std_string(mim_val *v) {
     if (is_str(v)) {
         mim_retain(v);
         return v;
+    }
+    /* a whole number: its digits straight into the text (no buffer of the
+     * heap's grown and freed for each one) */
+    if (v && v->rank == 0 && (v->dtype == MIM_I64 || v->dtype == MIM_I32 || v->dtype == MIM_U8)) {
+        char buf[24];
+        return mim_str(buf, (int64_t)fmt_i64(buf, geti(v, 0)));
     }
     sbuf b = {0};
     fmt_val(&b, v, 0);
