@@ -177,8 +177,12 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
         _ => None,
     };
     // (one written in the branches of an `if` or `match`, `find`'s `(parent,
-    // i)` and `(compressed, root)`, or returned from a loop: made on the heap
-    // where it is written, taken apart as the function gives its parts)
+    // i)` and `(compressed, root)`: the old path returns its parts from each
+    // branch, where the IR would make the tuple on the heap and take it apart,
+    // a union-find's `find` 9× the instructions)
+    if tail_tuple.is_none() && crate::heap_tuple(p, spec.ret).is_some() {
+        return Ok(miss("it returns a tuple holding values on the heap from its branches"));
+    }
     let ret = match (Ty::of(p, spec.ret), tail_tuple) {
         (Some(t), _) => t,
         (None, Some(_)) => Ty::Rec(spec.ret),

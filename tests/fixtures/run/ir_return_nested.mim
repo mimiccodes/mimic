@@ -1,8 +1,9 @@
 module main
 
 // `return` from a loop inside an `if` or a block, from loops nested in
-// loops, and tuples (in registers or holding lists and text) returned from
-// branches and loops: all compiled through the Mimic IR
+// loops, and tuples in registers returned from loops, through the Mimic IR
+// (tuples holding lists or text, returned from branches, stay on the old
+// path, which gives their parts from each branch)
 
 type P = { x: i64, tag: [i64] }
 
