@@ -1,0 +1,22 @@
+module main
+
+fn gen(n: i64, s: i64) -> [i64] { ⍳ n ¨ (i => ((i + s) * 2654435761) % 199 - 99) }
+
+fn conv(a: [i64], b: [i64]) -> [i64] {
+    let n = ≢ a
+    let m = ≢ b
+    ⍳ (n + m - 1) ¨ (k => {
+        let lo = max(0, k - (m - 1))
+        let hi = min(k, n - 1)
+        lo ‥ (hi + 1) ¨ (i => a[i] * b[k - i]) ▷ +/
+    })
+}
+
+fn go(r: i64, t: i64) -> i64 {
+    if r == 0 { t } else {
+        let c = conv(gen(250, r), gen(250, r * 7))
+        go(r - 1, t + (c ▷ +/) + c[r % 499])
+    }
+}
+
+fn main() { print(go(3000, 0)) }
