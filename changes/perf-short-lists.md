@@ -1,3 +1,0 @@
-Changed
-- A short list of numbers whose length is known only when running, chosen by an `if` (`let flush = if run > 0 { [192 | run - 1] } else { [] }`), is kept in registers, its length beside its numbers, and appended to a list from there: no list made, retained, copied and released for it (`qoi`: 685 → 552 million instructions on one core). Read other than by `concat` or `push`, it is made a list where it is read.
-- `concat(xs, x ⥊ [n])` onto a list a loop keeps in registers writes the copies in place, four at a time, while the list has room, instead of calling the runtime for each run (`qoi`'s decoder).
