@@ -570,42 +570,8 @@ static void timed_range(void *c, int64_t lo, int64_t hi) {
 }
 
 
-void mim_par_for_timed(int64_t n, void (*f)(void *, int64_t, int64_t), void *ctx) {
-    if (n <= 0) return;
-    if (n == 1 || g_nthreads <= 1 || t_in_parallel) {
-        f(ctx, 0, n);
-        return;
-    }
-    /* many elements: the usual chunks (one cheap first element says little
-     * about the rest, and there is work enough to share either way) */
-    if (n > mim_grain) {
-        parallel_for(n, f, ctx);
-        return;
-    }
-    /* a few elements here, 1, then 2, 4, 8, … at a time, timed: once the
-     * rest would take longer than waking the pool costs (at the pace so
-     * far), the pool takes the rest. Not from the first element alone: a
-     * cheap first one (an edge case, an empty input) says little about the
-     * others, and n-queens' first start, two queens in one column, costs
-     * nothing while every other start is a search. */
-    struct timespec a, b;
-    clock_gettime(CLOCK_MONOTONIC, &a);
-    int64_t done = 0, step = 1;
-    while (done < n) {
-        int64_t hi = done + step < n ? done + step : n;
-        f(ctx, done, hi);
-        done = hi;
-        if (done == n) return;
-        clock_gettime(CLOCK_MONOTONIC, &b);
-        int64_t spent = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
-        if (spent / done * (n - done) > 50000) {
-            timed_ctx c = {f, ctx, done};
-            parallel_for_grain(n - done, fine_grain(n - done), timed_range, &c);
-            return;
-        }
-        step *= 2;
-    }
-}
+/* (mimic_own.c: by the cost seen, as a short `¨` is shared out) */
+void mim_par_for_timed(int64_t n, void (*f)(void *, int64_t, int64_t), void *ctx);
 
 /* a pure `¨` over n elements, shared out when worth it (mimic_own.c) */
 static void each_par(int64_t n, void (*range)(void *, int64_t, int64_t), void *ctx, void *key);
@@ -4412,29 +4378,10 @@ mim_val *mim_each_fn(mim_val *xs, mim_val *f) {
     each_fn_ctx c = {xs, f, tmp, 0};
     if (f->dtype == MIM_FN && FN_DESC(f)->pure == 2 && n > 1 && run_on_loop(n, each_fn_range, &c)) {
         /* effects that may overlap (waiting): a task per element */
-    } else if (f->dtype == MIM_FN && FN_DESC(f)->pure && n > 1 && g_nthreads > 1 && !t_in_parallel) {
-        /* Waking the threads costs tens of microseconds: time the first
-         * elements (1, 2, 4, … at a time, as mim_par_for_timed does), and
-         * share out the rest once it is worth that. */
-        struct timespec a, b;
-        clock_gettime(CLOCK_MONOTONIC, &a);
-        int64_t done = 0, step = 1;
-        while (done < n) {
-            int64_t hi = done + step < n ? done + step : n;
-            each_fn_range(&c, done, hi);
-            done = hi;
-            if (done == n) break;
-            clock_gettime(CLOCK_MONOTONIC, &b);
-            int64_t spent = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
-            if (each_worth_sharing(spent, done, n - done)) {
-                c.base = done;
-                parallel_for_grain(n - done, fine_grain(n - done), each_fn_range, &c);
-                break;
-            }
-            step *= 2;
-        }
     } else if (f->dtype == MIM_FN && FN_DESC(f)->pure) {
-        parallel_for_grain(n, fine_grain(n), each_fn_range, &c);
+        /* (timed, and shared out when worth waking the threads, by what
+         * the function has cost per element before: each_par) */
+        each_par(n, each_fn_range, &c, (void *)FN_DESC(f));
     } else {
         each_fn_range(&c, 0, n);
     }
