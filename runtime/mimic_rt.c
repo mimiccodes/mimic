@@ -1675,7 +1675,28 @@ static inline int spare_keep(mim_val *v, size_t bytes) {
     return 0;
 }
 
-static mim_val *alloc(int dtype, int rank, int64_t len) {
+/* The header of a block just taken, counted live. */
+static inline mim_val *alloc_init(heap_state *h, mim_val *v, int dtype, int rank, int64_t len, size_t bytes) {
+    v->rc = 1;
+    v->dtype = dtype;
+    v->rank = rank;
+    v->len = len;
+    v->desc = NULL;
+    if (elsize(dtype) == 1) ((char *)v->data)[bytes - 1] = 0;
+    padded_count *lc = live_of(h);
+    __atomic_store_n(&lc->n, lc->n + 1, __ATOMIC_RELAXED);
+    if (__builtin_expect(mim_prof_on, 0)) {
+        __atomic_store_n(&lc->bytes, lc->bytes + (int64_t)bytes, __ATOMIC_RELAXED);
+        __atomic_store_n(&lc->allocs, lc->allocs + 1, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+/* Everything but a block from a non-empty free list: refilling a list, a
+ * loop's spares, the system's heap (kept out of alloc, so alloc's usual way
+ * saves no registers and makes no call: text programs make a value for
+ * every word or field, and alloc was a sixth of their time on Linux) */
+static __attribute__((noinline)) mim_val *alloc_slow(int dtype, int rank, int64_t len) {
     size_t bytes = payload_bytes(dtype, len);
     heap_state *h = &t_heap;
     int c = size_class(bytes);
@@ -1703,19 +1724,24 @@ static mim_val *alloc(int dtype, int rank, int64_t len) {
         if (!v) mim_panic("out of memory");
         mim_big_pages(v, sizeof(mim_val) + bytes);
     }
-    v->rc = 1;
-    v->dtype = dtype;
-    v->rank = rank;
-    v->len = len;
-    v->desc = NULL;
-    if (elsize(dtype) == 1) ((char *)v->data)[bytes - 1] = 0;
-    padded_count *lc = live_of(h);
-    __atomic_store_n(&lc->n, lc->n + 1, __ATOMIC_RELAXED);
-    if (mim_prof_on) {
-        __atomic_store_n(&lc->bytes, lc->bytes + (int64_t)bytes, __ATOMIC_RELAXED);
-        __atomic_store_n(&lc->allocs, lc->allocs + 1, __ATOMIC_RELAXED);
+    return alloc_init(h, v, dtype, rank, len, bytes);
+}
+
+static mim_val *alloc(int dtype, int rank, int64_t len) {
+#ifndef MIM_COUNT_RC
+    size_t bytes = payload_bytes(dtype, len);
+    int c = size_class(bytes);
+    if (__builtin_expect(c < SIZE_CLASSES, 1)) {
+        heap_state *h = &t_heap;
+        mim_val *v = h->free[c];
+        if (__builtin_expect(v != NULL, 1)) {
+            h->free[c] = *(mim_val **)v;
+            h->free_len[c]--;
+            return alloc_init(h, v, dtype, rank, len, bytes);
+        }
     }
-    return v;
+#endif
+    return alloc_slow(dtype, rank, len);
 }
 
 void mim_release(mim_val *v);
@@ -1773,7 +1799,7 @@ static inline int drop_ref(mim_val *v) {
 /* Give one value's block back (what it holds is released already). Never
  * inlined (as it was not: a map's release in it made it look small enough
  * to inline into the release walk, which lists and records then paid for) */
-static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
+static __attribute__((noinline)) void free_block_slow(heap_state *h, mim_val *v) {
     int dt = v->dtype;
     if (dt == MIM_MAP) map_dealloc_meta(v);
     if (v->rank >= 2 && dt != MIM_MAP) free((void *)v->desc); /* the shape of a matrix */
@@ -1801,6 +1827,27 @@ static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
         if (t_loop_depth <= 0 && (t_spare[0].v || t_spare[1].v)) spares_drop();
         big_free(v);
     }
+}
+
+/* A block of a free list's size given back to it, the rest by
+ * free_block_slow (kept out, so this one saves no registers and makes no
+ * call). */
+static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
+#ifndef MIM_MEMCHECK
+    int dt = v->dtype;
+    if (__builtin_expect(v->desc == NULL && v->rank < 2 && dt != MIM_MAP, 1)) {
+        int c = size_class(payload_bytes(dt, v->len));
+        if (__builtin_expect(c < SIZE_CLASSES && h->free_len[c] < FREE_LIST_CAP, 1)) {
+            padded_count *lc = live_of(h);
+            __atomic_store_n(&lc->n, lc->n - 1, __ATOMIC_RELAXED);
+            *(mim_val **)v = h->free[c];
+            h->free[c] = v;
+            h->free_len[c]++;
+            return;
+        }
+    }
+#endif
+    free_block_slow(h, v);
 }
 
 static void release_all(mim_val **items, int64_t n);
