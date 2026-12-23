@@ -477,6 +477,30 @@ fn output_flushed_before_exec() {
 /// `mimic check --copies` gives the same answer with the build cached: its
 /// notes come from compiling, and a reused build said "none left"
 /// (reported by a user)
+/// A pure function of small integer arguments keeps a table of its results
+/// (codegen memo.rs); one with effects, or random numbers, or arguments of
+/// no known range, does not
+#[test]
+fn pure_functions_of_small_arguments_remembered() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("mimic-memo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("memo_pure.mim");
+    // (a text of its own: a cached build would say nothing)
+    let src = std::fs::read_to_string(root.join("tests/fixtures/run/memo_pure.mim")).unwrap();
+    std::fs::write(&f, format!("{src}\n// {}\n", std::process::id())).unwrap();
+    let out = mimic().args(["build", "--release"]).arg(&f).env("MIMIC_MEMO", "1").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    for name in ["work", "mix", "fib"] {
+        assert!(err.contains(&format!("::main::{name} [")), "{name} not remembered:\n{err}");
+    }
+    for name in ["noisy", "draw", "fib2"] {
+        assert!(!err.contains(&format!("::main::{name} [")), "{name} remembered:\n{err}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn copies_report_does_not_depend_on_the_cache() {
     // (field_take's `both` keeps one copy on purpose: bwt's `double`, which
@@ -711,7 +735,7 @@ fn language_server() {
     send(serde_json::json!({ "jsonrpc": "2.0", "method": "textDocument/didChange", "params": { "textDocument": { "uri": uri, "version": 4 }, "contentChanges": [{ "text": messy }] } }));
     send(serde_json::json!({ "jsonrpc": "2.0", "id": 10, "method": "textDocument/formatting", "params": { "textDocument": { "uri": uri }, "options": { "tabSize": 4, "insertSpaces": true } } }));
     let r = read(&mut notes, Some(10));
-    assert_eq!(r[0]["newText"], "module main\n\nfn main() {\n    let xs = ⍳ 5\n    ⎕(xs ▷ +/)\n}\n", "{r}");
+    assert_eq!(r[0]["newText"], "§ main\n\nƒ main() {\n    xs ← ⍳ 5\n    ⎕(xs ▷ +/)\n}\n", "{r}");
     send(serde_json::json!({ "jsonrpc": "2.0", "id": 11, "method": "shutdown", "params": null }));
     read(&mut notes, Some(11));
     send(serde_json::json!({ "jsonrpc": "2.0", "method": "exit", "params": null }));
@@ -1810,10 +1834,10 @@ fn c_struct_pointers() {
     );
     // old code without `c::`: `mimic check --fix` adds it, functions and constants alike
     let old = dir.join("old.mim");
-    std::fs::write(&old, "module main\n\ntrusted extern \"C\" include \"math.h\"\ntrusted extern \"C\" include \"stdio.h\"\n\nfn main() {\n    print(floor(2.7) + sqrt(4.0))\n    print(SEEK_END)\n}\n").unwrap();
+    std::fs::write(&old, "module main\n\ntrusted extern \"C\" include \"math.h\"\ntrusted extern \"C\" include \"stdio.h\"\n\nfn main() {\n    print(floor(2.7) + ceil(4.0))\n    print(SEEK_END)\n}\n").unwrap();
     assert!(mimic().args(["check", "--fix"]).arg(&old).status().unwrap().success());
     let fixed = std::fs::read_to_string(&old).unwrap();
-    assert!(fixed.contains("c::floor(2.7) + c::sqrt(4.0)") && fixed.contains("print(c::SEEK_END)"), "{fixed}");
+    assert!(fixed.contains("c::floor(2.7) + c::ceil(4.0)") && fixed.contains("print(c::SEEK_END)"), "{fixed}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2350,9 +2374,51 @@ fn fmt_command() {
     assert!(mimic().arg("fmt").arg(&f).status().unwrap().success());
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "module main\n\nfn main() {\n    // sum of squares\n    print(iota 4 each (x => x * x) |> sum)\n}\n");
     assert!(mimic().args(["fmt", "--glyphs"]).arg(&f).status().unwrap().success());
-    assert_eq!(std::fs::read_to_string(&f).unwrap(), "module main\n\nfn main() {\n    // sum of squares\n    ⎕(⍳ 4 ¨ (x ⇒ x × x) ▷ +/)\n}\n");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "§ main\n\nƒ main() {\n    ⍝ sum of squares\n    ⎕(⍳ 4 ¨ (x ⇒ x × x) ▷ +/)\n}\n");
     let run = mimic().arg("run").arg(&f).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&run.stdout), "14\n");
+    // the syntax glyphs `§ ƒ ← ↩ ⍝` and the code in comments, both ways;
+    // a file mixing the two forms fails `--check` in either
+    let g = "§ main\n\n⍝ the `+/` of `xs × 2`\nƒ main() {\n    xs ← ⍳ 4\n    mut n ← 0\n    n ↩ +/ (xs × 2)\n    n +↩ 1\n    ⎕(n)\n}\n";
+    let w = "module main\n\n// the `sum` of `xs * 2`\nfn main() {\n    let xs = iota 4\n    let mut n = 0\n    n = sum (xs * 2)\n    n += 1\n    print(n)\n}\n";
+    std::fs::write(&f, g).unwrap();
+    assert!(mimic().args(["fmt", "--glyphs", "--check"]).arg(&f).status().unwrap().success(), "all glyphs: formatted");
+    assert!(mimic().arg("fmt").arg(&f).status().unwrap().success());
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), w);
+    assert!(mimic().args(["fmt", "--glyphs"]).arg(&f).status().unwrap().success());
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), g);
+    let run = mimic().arg("run").arg(&f).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "13\n");
+    let mixed = g.replace("ƒ main", "fn main");
+    std::fs::write(&f, &mixed).unwrap();
+    assert_eq!(mimic().args(["fmt", "--glyphs", "--check"]).arg(&f).status().unwrap().code(), Some(1), "`fn` among glyphs");
+    assert_eq!(mimic().args(["fmt", "--check"]).arg(&f).status().unwrap().code(), Some(1), "glyphs among words");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `mimic mod update` writes mod.mim's signatures in the form the project's
+/// files use: glyphs (`ƒ`, `→`) in a project written in glyphs, words in
+/// one written in words; their hashes the same in both.
+#[test]
+fn mod_signatures_in_the_projects_form() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-modsig-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(mimic().current_dir(&dir).args(["create", "demo", "--bin"]).status().unwrap().success());
+    let proj = dir.join("demo");
+    let main = proj.join("src/main.mim");
+    std::fs::write(&main, "§ main\n\nƒ twice(xs: [i64]) → [i64] { xs × 2 }\n\nƒ main() {\n    ⎕(twice(⍳ 4) ▷ +/)\n}\n").unwrap();
+    assert!(mimic().current_dir(&proj).args(["mod", "update"]).status().unwrap().success());
+    let m = std::fs::read_to_string(proj.join("mod.mim")).unwrap();
+    assert!(m.contains("\"ƒ twice(xs: [i64]) → [i64]\""), "{m}");
+    let hash = |m: &str| m.lines().find(|l| l.contains("main::twice")).and_then(|l| l.split("hash = ").nth(1)).map(str::to_string);
+    let h = hash(&m);
+    assert!(h.is_some(), "{m}");
+    assert!(mimic().current_dir(&proj).arg("fmt").status().unwrap().success());
+    assert!(mimic().current_dir(&proj).args(["mod", "update"]).status().unwrap().success());
+    let m = std::fs::read_to_string(proj.join("mod.mim")).unwrap();
+    assert!(m.contains("\"fn twice(xs: [i64]) -> [i64]\""), "{m}");
+    assert_eq!(hash(&m), h);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

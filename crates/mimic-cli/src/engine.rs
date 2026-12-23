@@ -886,7 +886,7 @@ fn comment_above(lines: &[&str], line: u32) -> String {
     let mut out = Vec::new();
     while k >= 2 {
         let l = lines.get(k - 2).map(|l| l.trim()).unwrap_or("");
-        let Some(text) = l.strip_prefix("//") else { break };
+        let Some(text) = l.strip_prefix("//").or_else(|| l.strip_prefix('⍝')) else { break };
         out.push(text.strip_prefix(' ').unwrap_or(text));
         k -= 1;
     }
@@ -1188,7 +1188,7 @@ pub fn std_items() -> Vec<StdItem> {
     index
         .symbols
         .into_iter()
-        .filter(|x| x.package == "std" && x.public && !x.path.is_empty() && x.path != "prelude")
+        .filter(|x| x.package == "std" && x.public && !x.path.is_empty() && x.path != "prelude" && !x.path.rsplit("::").next().is_some_and(|n| n.starts_with("__glyph_")))
         .map(|x| StdItem {
             effects: x.fn_id.map(effect),
             path: x.path,

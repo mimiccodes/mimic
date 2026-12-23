@@ -96,6 +96,14 @@ struct Lower<'a> {
     virt: Vec<Virt>,
     /// what the function returns (a `return` inside a loop carries it)
     ret: Ty,
+    /// The parameters the function takes over (owned, [`Op::Take`]): a
+    /// `match` on one rebuilding the variant it matched writes the new
+    /// fields into the matched node ([`Lower::reuse_arm`]).
+    taken: Vec<Val>,
+    /// The short lists of a length known only when running bound by a
+    /// `let` ([`Lower::counted_let`]): each a value kept in registers,
+    /// its length then its numbers (see [`crate::Change::Short`]).
+    counted: Vec<Val>,
 }
 
 /// A loop's state, a tuple on the heap, kept as its parts (see
@@ -166,7 +174,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, counted: Vec::new(), taken: Vec::new() };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     for (i, (name, t)) in params.iter().enumerate() {
@@ -179,7 +187,11 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
         } else {
             Op::Param(i as u32)
         };
+        let take = matches!(op, Op::Take(_));
         let v = l.emit(&mut body, *t, op, decl.span);
+        if take {
+            l.taken.push(v);
+        }
         l.env.push((name.clone(), v, *t));
     }
     // a function calling itself last whose record stays in registers: its
@@ -244,7 +256,9 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     if tail_loops && !crate::tail_loops_ok(&f, &mut |tid| l.hints.reg_record(tid)) {
         return Err(());
     }
-    if !crate::worth(&f) {
+    // (a loop gathering its state with an associative operator: the IR
+    // runs it over the cores, assoc.rs, which the old path does not)
+    if !crate::worth(&f) && !crate::assoc::worth(&f, &mut |g| l.hints.pure_fn(g)) {
         return Ok(miss("it only leaves expressions to the old path, which compiles them as well on its own"));
     }
     if crate::copies::on() {
@@ -347,7 +361,7 @@ impl Lower<'_> {
             // always matches: this arm, whatever follows
             None => {
                 self.bind(r, v, vt, &arm.pat)?;
-                let x = self.expr(r, &arm.body);
+                let x = self.arm_body(r, v, vt, arm);
                 self.env.truncate(mark);
                 x?
             }
@@ -357,7 +371,7 @@ impl Lower<'_> {
                 }
                 let mut then = Region::default();
                 self.bind(&mut then, v, vt, &arm.pat)?;
-                let tv = self.expr(&mut then, &arm.body);
+                let tv = self.arm_body(&mut then, v, vt, arm);
                 self.env.truncate(mark);
                 let tv = tv?;
                 let mut els = Region::default();
@@ -373,6 +387,53 @@ impl Lower<'_> {
         Some(out)
     }
 
+    /// An arm's body, its pattern's names bound: [`Lower::reuse_arm`]'s
+    /// node written again in place, else the body as any expression.
+    fn arm_body(&mut self, r: &mut Region, v: Val, vt: Ty, arm: &Arm) -> Option<Val> {
+        if let Some(x) = self.reuse_arm(r, v, vt, arm) {
+            return Some(x);
+        }
+        self.expr(r, &arm.body)
+    }
+
+    /// `Bin(a, v, b) [if …] => Bin(add(a, k), v, b)` on a node the function
+    /// took over (a parameter, owned): the arm takes the variant apart into
+    /// names and builds the same variant again, as many fields, so the new
+    /// fields are written into the matched node ([`Op::With`] with its
+    /// variant): in place when it is held once (no node made, none freed;
+    /// the fields written anew taken out of it first, so a child handed on
+    /// is held once too), else on a copy. The old path's `reuse_match`.
+    /// None (nothing emitted) when the arm is not of that shape.
+    fn reuse_arm(&mut self, r: &mut Region, v: Val, vt: Ty, arm: &Arm) -> Option<Val> {
+        if !self.taken.contains(&v) {
+            return None;
+        }
+        let Pattern::Variant { path, args: pats, .. } = &arm.pat else { return None };
+        if pats.is_empty() || !pats.iter().all(|a| matches!(a, Pattern::Bind(..) | Pattern::Wild(_))) {
+            return None;
+        }
+        let ExprKind::Call { callee, args } = &arm.body.kind else { return None };
+        let (tid, vi, inst) = self.variant_pat(vt, path)?;
+        let (t2, v2, _) = self.variant_named(callee, vt)?;
+        if (t2, v2) != (tid, vi) || args.len() != pats.len() || self.ty(&arm.body)? != vt {
+            return None;
+        }
+        // (every field's value of its field's type, as `make_variant` asks,
+        // checked before anything is emitted)
+        for (k, x) in args.iter().enumerate() {
+            let ft = self.variant_field_ty(tid, inst, vi, k)?;
+            if matches!(x.kind, ExprKind::Named { .. }) || self.ty(x)? != ft {
+                return None;
+            }
+        }
+        let mut fields = Vec::new();
+        for (k, x) in args.iter().enumerate() {
+            fields.push((k as u32, self.expr(r, x)?));
+        }
+        let moves = vec![false; fields.len()];
+        Some(self.emit(r, vt, Op::With { base: v, tid, var: Some(vi as u32), fields, moved: false, moves, changes: Vec::new() }, arm.body.span))
+    }
+
     /// Whether `v` matches `arm`: its pattern's test, then its guard (if
     /// any) with the pattern's names bound, only where the pattern
     /// matched. None when it always matches.
@@ -382,19 +443,17 @@ impl Lower<'_> {
         if self.ty(g)? != Ty::Bool {
             return None;
         }
-        // (a guarded arm building again a value of the union it matches,
-        // `Bin(a, v, b) if k < v => Bin(add(a, k), v, b)`: the old path
-        // reuses the matched node for it in place, the IR has no such reuse
-        // yet and makes a node a step)
-        if self.own_union_ty(vt) && matches!(arm.body.kind, ExprKind::Call { .. }) && self.ty(&arm.body) == Some(vt) {
-            let sp = arm.body.span;
-            return self.why_not(format!("line {}:{}: a guarded `match` arm building again the union it matches (the old path reuses the matched node; not covered yet)", sp.line, sp.col)).map(|_| None);
-        }
         let mut gr = Region::default();
         let mark = self.env.len();
         let gv = self.bind(&mut gr, v, vt, &arm.pat).and_then(|_| self.expr(&mut gr, g));
         self.env.truncate(mark);
         let gv = gv?;
+        // (the pattern's fields the guard does not read: not read here, so
+        // the arm's body may take them out of the node it writes again,
+        // `Bin(a, v, b) if k < v => Bin(add(a, k), v, b)`)
+        let read = |x: Val, r: &Region| r.result == Some(x) || r.insts.iter().any(|j| j.op.operands().contains(&x) || j.op.regions().iter().any(|g| g.mentions(x)));
+        let unread: Vec<Val> = gr.insts.iter().filter(|i| matches!(i.op, Op::Field { .. }) && !read(i.dst, &gr)).map(|i| i.dst).collect();
+        gr.insts.retain(|i| !unread.contains(&i.dst));
         Some(Some(match t {
             None => {
                 r.insts.append(&mut gr.insts);
@@ -879,7 +938,7 @@ impl Lower<'_> {
                 fields.push((n + 1 + j as u32, self.expr(r, &args[*k])?));
             }
             let moves = vec![false; fields.len()];
-            let next = self.emit(r, Ty::Rec(rt), Op::With { base, tid, fields, moved: false, moves, changes: Vec::new() }, e.span);
+            let next = self.emit(r, Ty::Rec(rt), Op::With { base, tid, var: None, fields, moved: false, moves, changes: Vec::new() }, e.span);
             self.tail_self.last_mut()?.3.push(next);
             return Some(next);
         }
@@ -1199,7 +1258,7 @@ impl Lower<'_> {
                 return;
             }
             let t = l.emit(g, Ty::Bool, Op::Bool(true), span);
-            let w = l.emit(g, ret, Op::With { base: v, tid, fields: vec![(n, t)], moved: false, moves: vec![false], changes: Vec::new() }, span);
+            let w = l.emit(g, ret, Op::With { base: v, tid, var: None, fields: vec![(n, t)], moved: false, moves: vec![false], changes: Vec::new() }, span);
             g.result = Some(w);
         }
         finish(self, &mut step, &nexts, tid, n, ret, span);
@@ -1483,6 +1542,13 @@ impl Lower<'_> {
                     self.env.push((name.clone(), nv, t));
                 }
                 Stmt::Let { name, mutable: false, ty, value, .. } => {
+                    if ty.is_none()
+                        && let Some(v) = self.counted_let(r, name, value, &stmts[i + 1..], tail)
+                    {
+                        let t = self.types[v.0 as usize];
+                        self.env.push((name.clone(), v, t));
+                        continue;
+                    }
                     let v = self.expr(r, value)?;
                     let vt = self.ty(value)?;
                     // a declared type that converts the value: not covered yet
@@ -1823,6 +1889,7 @@ impl Lower<'_> {
                 }
                 match self.env.iter().rev().find(|(n, ..)| *n == p[0]) {
                     Some((_, v, _)) if v.0 >= LAZY => deps.push((v.0 - LAZY) as usize),
+                    Some((_, v, _)) if self.counted.contains(v) => ok = false,
                     Some((n, v, t)) => {
                         if !uses.iter().any(|(u, ..)| u == n) {
                             uses.push((n.clone(), *v, *t));
@@ -1954,6 +2021,26 @@ impl Lower<'_> {
     /// push(flush, h))` made a list each pixel only to copy it).
     fn appends(&mut self, r: &mut Region, e: &Expr) -> Option<Vec<crate::Change>> {
         let list = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0));
+        // a short list of a length known only when running: its numbers
+        // appended from registers (`flush`, bound by a `let`, or an `if`
+        // choosing such lists written in place)
+        if let ExprKind::Path(p) = &e.kind
+            && p.len() == 1
+            && let Some((_, v, _)) = self.env.iter().rev().find(|(n, ..)| *n == p[0])
+            && self.counted.contains(v)
+        {
+            return Some(vec![crate::Change::Short(*v)]);
+        }
+        if matches!(e.kind, ExprKind::If { .. })
+            && self.ty(e) == Some(list)
+            && let Some(cap) = self.choice_len(e)
+        {
+            let mark = r.insts.len();
+            match self.short_choice(r, e, cap) {
+                Some(v) => return Some(vec![crate::Change::Short(v)]),
+                None => r.insts.truncate(mark),
+            }
+        }
         let i64s = |l: &Self, x: &Expr| match l.ty(x) {
             Some(t) if t == list => true,
             Some(Ty::Agg(a)) => crate::short_list(a).is_some_and(|(el, _)| el == mimic_check::types::El::I64),
@@ -1977,6 +2064,141 @@ impl Lower<'_> {
             }
         }
         self.change1(r, "concat", std::slice::from_ref(e)).map(|c| vec![c])
+    }
+
+    /// The most numbers an `if` choosing short lists of i64 gives, when
+    /// each branch is one (kept in registers, its length known when
+    /// compiling), the empty list `[]` or another such `if`, and they are
+    /// not all of one length: `if run > 0 { [192 | run - 1] } else { [] }`.
+    /// At most [`mimic_check::types::MAX_FIXED`] - 1 (one more part holds
+    /// the length).
+    fn choice_len(&self, e: &Expr) -> Option<u32> {
+        fn lens(l: &Lower, e: &Expr, out: &mut Vec<u32>) -> Option<()> {
+            match &e.kind {
+                ExprKind::Block(b) if b.stmts.is_empty() => lens(l, b.tail.as_deref()?, out),
+                ExprKind::Array(xs) if xs.is_empty() => {
+                    out.push(0);
+                    Some(())
+                }
+                ExprKind::If { cond, then, els: Some(els) } if then.stmts.is_empty() && l.ty(cond)? == Ty::Bool => {
+                    lens(l, then.tail.as_deref()?, out)?;
+                    lens(l, els, out)
+                }
+                _ => match l.ty(e)? {
+                    Ty::Agg(a) if crate::short_list(a).is_some_and(|(el, _)| el == mimic_check::types::El::I64) => {
+                        out.push(crate::short_list(a)?.1);
+                        Some(())
+                    }
+                    _ => None,
+                },
+            }
+        }
+        let mut out = Vec::new();
+        lens(self, e, &mut out)?;
+        let cap = *out.iter().max()?;
+        (out.iter().any(|&n| n != cap) && cap >= 1 && (cap as usize) < mimic_check::types::MAX_FIXED).then_some(cap)
+    }
+
+    /// Such an `if` (see [`Self::choice_len`]) as a value kept in
+    /// registers: its length, then `cap` numbers (those past the length
+    /// 0), each branch making its own.
+    fn short_choice(&mut self, r: &mut Region, e: &Expr, cap: u32) -> Option<Val> {
+        let ty = Ty::Agg(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, cap + 1));
+        match &e.kind {
+            ExprKind::Block(b) if b.stmts.is_empty() => self.short_choice(r, b.tail.as_deref()?, cap),
+            ExprKind::If { cond, then, els: Some(els) } => {
+                let c = self.expr(r, cond)?;
+                let mut t = Region::default();
+                let tv = self.short_choice(&mut t, then.tail.as_deref()?, cap)?;
+                t.result = Some(tv);
+                let mut f = Region::default();
+                let fv = self.short_choice(&mut f, els, cap)?;
+                f.result = Some(fv);
+                Some(self.emit(r, ty, Op::If { cond: c, then: t, els: f }, e.span))
+            }
+            _ => {
+                let (v, n) = match &e.kind {
+                    ExprKind::Array(xs) if xs.is_empty() => (None, 0),
+                    _ => {
+                        let v = self.expr(r, e)?;
+                        let Ty::Agg(a) = self.types[v.0 as usize] else { return None };
+                        let (el, n) = crate::short_list(a)?;
+                        if el != mimic_check::types::El::I64 || n > cap {
+                            return None;
+                        }
+                        (Some(v), n)
+                    }
+                };
+                let mut parts = vec![self.emit(r, Ty::I64, Op::Int(n as i64), e.span)];
+                for k in 0..cap {
+                    parts.push(match v {
+                        Some(v) if k < n => self.emit(r, Ty::I64, Op::Get(v, k), e.span),
+                        _ => self.emit(r, Ty::I64, Op::Int(0), e.span),
+                    });
+                }
+                Some(self.emit(r, ty, Op::Make(parts), e.span))
+            }
+        }
+    }
+
+    /// `let name = if … { [a] } else { [] }` (see [`Self::choice_len`]),
+    /// every later read of `name` a list `concat` or `push` reads (what
+    /// [`Self::appends`] appends from registers): bound to the value
+    /// [`Self::short_choice`] makes, no list made for it.
+    fn counted_let(&mut self, r: &mut Region, name: &str, value: &Expr, rest: &[Stmt], tail: Option<&Expr>) -> Option<Val> {
+        if self.ty(value)? != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) || !matches!(value.kind, ExprKind::If { .. }) {
+            return None;
+        }
+        let cap = self.choice_len(value)?;
+        // every read of the name a direct argument of the prelude's
+        // `concat` (either) or `push` (its list), outside any lambda
+        let named = |x: &Expr| matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name);
+        let (mut all, mut good, mut lambda) = (0usize, 0usize, false);
+        let block = Block { stmts: rest.to_vec(), tail: tail.map(|t| Box::new(t.clone())), span: value.span };
+        block.walk(&mut |x| {
+            if named(x) {
+                all += 1;
+            }
+            if let ExprKind::Lambda { body, .. } = &x.kind {
+                body.walk(&mut |y| lambda |= named(y));
+            }
+            if let Some((op, args)) = self.prelude_change(x) {
+                match op {
+                    "concat" => good += args.iter().filter(|a| named(a)).count(),
+                    "push" => good += usize::from(named(&args[0])),
+                    _ => {}
+                }
+            }
+        });
+        if lambda || all == 0 || good != all {
+            return None;
+        }
+        let mark = r.insts.len();
+        match self.short_choice(r, value, cap) {
+            Some(v) => {
+                self.counted.push(v);
+                Some(v)
+            }
+            None => {
+                r.insts.truncate(mark);
+                None
+            }
+        }
+    }
+
+    /// The short list `v` (see [`Self::short_choice`]) made a list of i64
+    /// of its own: its numbers, then its first length of them.
+    fn counted_list(&mut self, r: &mut Region, v: Val, span: mimic_syntax::Span) -> Option<Val> {
+        let Ty::Agg(a) = self.types[v.0 as usize] else { return None };
+        let (_, n) = crate::short_list(a)?;
+        let list = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0));
+        let len = self.emit(r, Ty::I64, Op::Get(v, 0), span);
+        let mut ps = Vec::new();
+        for k in 1..n {
+            ps.push(crate::Piece::Num(self.emit(r, Ty::I64, Op::Get(v, k), span)));
+        }
+        let all = self.emit(r, list, Op::Join(ps), span);
+        Some(self.emit(r, list, Op::Join(vec![crate::Piece::Take(all, len)]), span))
     }
 
     fn change1(&mut self, r: &mut Region, op: &str, rest: &[Expr]) -> Option<crate::Change> {
@@ -2672,6 +2894,9 @@ impl Lower<'_> {
                 }
                 match self.env.iter().rev().find(|(n, ..)| *n == p[0]) {
                     Some((_, v, _)) if v.0 >= LAZY => lazy_ks.push((v.0 - LAZY) as usize),
+                    // (a short list kept as its length and numbers: not a
+                    // value the old path knows)
+                    Some((_, v, _)) if self.counted.contains(v) => unknown = true,
                     Some((n, v, t)) => uses.push((n.clone(), *v, *t)),
                     // a name the function binds but the IR has no value
                     // for: cannot be read from here
@@ -2747,6 +2972,11 @@ impl Lower<'_> {
             }
             ExprKind::Path(path) if path.len() == 1 => {
                 let (_, v, t) = self.env.iter().rev().find(|(n, ..)| *n == path[0])?.clone();
+                // a short list of a length known only when running, read
+                // other than appended: made a list of its own here
+                if self.counted.contains(&v) {
+                    return (ty == Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0))).then(|| self.counted_list(r, v, e.span)).flatten();
+                }
                 // (a lazy let has no value: what reads it is embedded)
                 (t == ty && v.0 < LAZY).then_some(v)
             }
@@ -2974,7 +3204,7 @@ impl Lower<'_> {
                             }
                             ch.push((k as u32, cs));
                         }
-                        let v = self.emit(&mut g, ty, Op::With { base: b, tid, moves: vec![false; news.len()], fields: news.clone(), moved: false, changes: ch }, e.span);
+                        let v = self.emit(&mut g, ty, Op::With { base: b, tid, var: None, moves: vec![false; news.len()], fields: news.clone(), moved: false, changes: ch }, e.span);
                         g.result = Some(v);
                         regions.push(g);
                     }
@@ -2983,7 +3213,7 @@ impl Lower<'_> {
                     return Some(self.emit(r, ty, Op::If { cond: c, then, els }, e.span));
                 }
                 let b = self.expr(r, base)?;
-                Some(self.emit(r, ty, Op::With { base: b, tid, moves: vec![false; news.len()], fields: news, moved: false, changes }, e.span))
+                Some(self.emit(r, ty, Op::With { base: b, tid, var: None, moves: vec![false; news.len()], fields: news, moved: false, changes }, e.span))
             }
             // ≢ xs of a list (an array expression the old path computes
             // fused, without building it: embedded whole)

@@ -38,6 +38,23 @@ tea time
 
 Integers are 64-bit `i64`, floats are `f64` and truth values are `bool`. Text is `str`.
 
+A long expression may go on over several lines: a line ending with an operator (`or`, `+`, `==`…) continues on the next, and so does a line followed by one starting with `and` or `or`:
+
+```mimic run
+module main
+
+fn main() {
+    let year = 2024
+    let leap = year % 4 == 0 and year % 100 != 0
+        or year % 400 == 0
+    print(leap)
+}
+```
+
+```output
+true
+```
+
 `and` and `or` look at their right side only when it decides the answer, as in C and Rust: `len(xs) > 0 and xs[0] == "x"` never reads `xs[0]` of an empty list. On lists of truth values they work element by element. A `let` read only there is computed only then too, when its value has no effects (no printing, files or programs): with `let first = xs[0]` before it, `len(xs) > 0 and first == "x"` is just as safe, and `all(rows ¨ ok) and all(columns ¨ ok)` builds no `columns` once a row fails.
 
 ## Let bindings
@@ -60,7 +77,7 @@ fn main() {
 13
 ```
 
-Mimic has no shadowing: you cannot declare the same name twice in one function. To change a value, ask for it explicitly with `let mut`.
+Mimic has no shadowing: you cannot declare the same name twice in one function. To change a value, ask for it explicitly with `let mut`. A variable may share its name with a function of the module, though: `let steps = steps(3)` calls the function `steps` and names its result `steps`, and from there on `steps` is the variable.
 
 `area += 1` is a shorter `area = area + 1`; `-=`, `×=` and `÷=` work the same way.
 
@@ -191,6 +208,32 @@ fn divmod(a: i64, b: i64) { (a div b, a % b) }
 3
 2
 (2, 1)
+```
+
+A tuple can also be taken apart into `mut` variables that already exist, and a tuple type can have a name:
+
+```mimic run
+module main
+
+type Step = (i64, i64)
+
+fn next(t: i64) -> Step { (t + 1, t * t) }
+
+fn main() {
+    let mut t = 1
+    let mut sq = 0
+    for i in 0 ‥ 3 {
+        (t, sq) = next(t)
+    }
+    print("{t} {sq}")
+    (q, r) ← (17 div 5, 17 % 5)    // `←` binds, as `let (q, r) = …`
+    print(q + r)
+}
+```
+
+```output
+4 9
+5
 ```
 
 ## Durations

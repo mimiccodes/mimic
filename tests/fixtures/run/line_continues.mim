@@ -1,0 +1,26 @@
+module main
+
+fn main() {
+    let a = 3
+    let b = a > 5 or
+        a < 0 or
+        a == 3
+    let c = a > 5
+        or a == 3
+        and a < 10
+    let d = a +
+        4 *
+        2
+    if a > 0 and
+        a < 10 {
+        print("in")
+    }
+    while a > 5
+        or a < 0 {
+        print("never")
+    }
+    print("{b} {c} {d}")
+    let e = a
+    -1
+    print(e)
+}

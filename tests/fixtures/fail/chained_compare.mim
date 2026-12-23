@@ -1,0 +1,6 @@
+// expect-error: E0210 comparisons cannot be chained
+module main
+fn main() {
+    let (a, b, c) = (1, 2, 3)
+    print((a < b) == (b < c) != (a < c))
+}

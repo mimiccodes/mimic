@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 mod fn_args;
+mod glyph_runs;
+pub mod glyphs;
+mod products;
 pub mod types;
 
 pub type ModId = usize;
@@ -1011,14 +1014,9 @@ impl Checker<'_> {
                 .note("use `let mut` and reassign it, or pick a different name"));
             return;
         }
-        // a variable may not take the name of a function of the program; the
-        // standard library's names stay free (`let args = …` is fine), so new
-        // library functions never break existing code
-        if let Some(Resolved::Fn(f)) = self.p.lookup(self.module, &[name.to_string()])
-            && self.p.mods[self.p.fns[f].module].package != "std" {
-                self.err(Diag::new(&C::DUPLICATE_DEFINITION, format!("variable `{name}` collides with a function of the same name"), span));
-                return;
-            }
+        // a variable may take the name of a function (of the program or the
+        // standard library): where it is in scope, the name is the variable
+        // (`let steps = steps(3)`), as for every name a local takes
         self.scopes.last_mut().unwrap().insert(name.into(), Var { mutable, span, sized: None });
     }
 
@@ -1581,7 +1579,8 @@ impl Checker<'_> {
                 }
             }
             ExprKind::Prim { prim, args } => {
-                if args.len() != prim.arity() {
+                // (`⌹ m`, one argument: the inverse)
+                if args.len() != prim.arity() && !(*prim == Prim::Solve && args.len() == 1) {
                     self.err(Diag::new(&C::ARG_COUNT, format!("`{}` takes {} argument(s), got {}", prim.info().word, prim.arity(), args.len()), e.span));
                     return;
                 }
@@ -2119,9 +2118,49 @@ impl Norm<'_> {
             _ => {}
         }
         let span = e.span;
+        // the array core's glyphs that parse and format but do not run yet
+        if let ExprKind::Prim { prim, .. } = &e.kind
+            && glyphs::not_yet(*prim)
+        {
+            let info = prim.info();
+            self.err(
+                Diag::new(&C::UNSUPPORTED_SYNTAX, format!("`{}` ({}) is not yet implemented (0.4.5)", info.glyph, info.word), span)
+                    .note(format!("{}: {}", info.word, info.doc))
+                    .help("it is planned for 0.4.5 (docs/versions.md); `mimic man E0203` lists what runs today"),
+            );
+            return;
+        }
         let ExprKind::Call { callee, args } = &mut e.kind else { return };
         let ExprKind::Path(path) = &callee.kind else { return };
         let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return };
+        // `concat(xs, ys, axis: k)`: along an axis (the runtime's
+        // `__concat_axis`; along axis 0, written as 0, plain `concat`)
+        let std_concat = self.p.fns[f].name == "concat" && self.p.mods[self.p.fns[f].module].name == "prelude" && self.p.mods[self.p.fns[f].module].package == "std";
+        if std_concat {
+            for a in args.iter() {
+                if let ExprKind::Named { name, .. } = &a.kind
+                    && name != "axis"
+                {
+                    let at = Span { end: a.span.start + name.len(), ..a.span };
+                    let d = Diag::new(&C::UNKNOWN_PARAM, format!("`concat` has no parameter `{name}`"), a.span).did_you_mean(name, at, ["axis"]);
+                    self.err(d);
+                    return;
+                }
+            }
+        }
+        if std_concat
+            && args.len() == 3
+            && let Some(k) = args.iter().position(|a| matches!(&a.kind, ExprKind::Named { name, .. } if name == "axis"))
+            && args.iter().enumerate().all(|(i, a)| i == k || !matches!(a.kind, ExprKind::Named { .. }))
+        {
+            let ExprKind::Named { value, .. } = args.remove(k).kind else { unreachable!() };
+            if matches!(value.kind, ExprKind::Int(0)) {
+                return;
+            }
+            args.push(*value);
+            callee.kind = ExprKind::Path(vec!["__concat_axis".into()]);
+            return;
+        }
         let Some(params) = &self.info[f] else { return };
         let named = args.iter().any(|a| matches!(a.kind, ExprKind::Named { .. }));
         if !named && args.len() >= params.len() {
@@ -2644,14 +2683,14 @@ mod purity_tests {
 
     #[test]
     fn transitive_purity() {
-        let src = "module main\ntrusted extern \"C\" {\n  fn sqrt(x: f64) -> f64\n}\nfn main() { 1 }\nfn a(x) { b(x) + 1 }\nfn b(x) { x × 2 }\nfn c(x) { print(x) }\nfn d(x) { c(x) }\nfn e(x) { sqrt(x) }\nfn r(x) { if x == 0 { 0 } else { r(x - 1) } }\n";
+        let src = "module main\ntrusted extern \"C\" {\n  fn cbrt(x: f64) -> f64\n}\nfn main() { 1 }\nfn a(x) { b(x) + 1 }\nfn b(x) { x × 2 }\nfn c(x) { print(x) }\nfn d(x) { c(x) }\nfn e(x) { cbrt(x) }\nfn r(x) { if x == 0 { 0 } else { r(x - 1) } }\n";
         let f = SourceFile { path: "m.mim".into(), display: "m.mim".into(), src: src.into(), ast: parse_file(src).unwrap(), package: "t".into() };
         let (p, d) = Program::build(vec![f], "t");
         assert!(d.is_empty());
         let pu = Purity::analyze(&p);
         let get = |n: &str| pu.fns[p.fns.iter().position(|f| f.name == n).unwrap()];
         assert!(get("a") && get("b") && get("r"));
-        assert!(!get("c") && !get("d") && !get("e") && !get("sqrt"));
+        assert!(!get("c") && !get("d") && !get("e") && !get("cbrt"));
     }
 }
 

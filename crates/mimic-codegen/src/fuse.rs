@@ -886,9 +886,13 @@ impl<'ctx> Cg<'ctx, '_> {
         self.common_len(&plan.lens)
     }
 
+    /// A length written in the program (`⍳ 25`) is the one taken, the
+    /// others checked against it: `g × (⍳ 25 ¨ f) ▷ +/` with `g` a list held
+    /// in a variable is then a loop of 25 steps known when compiling, which
+    /// LLVM writes out (`inline_loop`), not one as long as `g` turns out.
     fn common_len(&self, lens: &[IntValue<'ctx>]) -> R<IntValue<'ctx>> {
-        let n = *lens.first().ok_or("internal compiler error: a fused expression without arrays")?;
-        for l in &lens[1..] {
+        let n = *lens.iter().find(|l| l.get_zero_extended_constant().is_some()).or(lens.first()).ok_or("internal compiler error: a fused expression without arrays")?;
+        for l in lens.iter().filter(|l| **l != n) {
             let ne = self.b.build_int_compare(IntPredicate::NE, n, *l, "").s()?;
             self.panic_if(ne, "length mismatch between arrays in an elementwise operation")?;
         }
@@ -2662,17 +2666,26 @@ impl<'ctx> Cg<'ctx, '_> {
     /// Not when a side calls a function: the fused loop evaluates each side
     /// twice (count, then fill) on one core, so a mask like `ns ¨ prime`
     /// took 12 times as long as building it once with `¨`, in parallel.
+    /// Counts (integers) on the right: [`Self::fused_replicate`].
     pub(crate) fn keep_list_fusible(&self, e: &Expr) -> bool {
         let ExprKind::Prim { prim: Prim::Keep, args } = &e.kind else { return false };
         args.len() == 2
             && matches!(num_el(self.ty_of(&args[0])), Some(El::I64 | El::F64))
-            && num_el(self.ty_of(&args[1])) == Some(El::Bool)
-            && (self.is_fae(&args[0]) || self.is_fae(&args[1]))
+            && matches!(num_el(self.ty_of(&args[1])), Some(El::Bool | El::I64))
+            && (self.is_fae(&args[0])
+                || self.is_fae(&args[1])
+                // (by counts, two lists too: written in place by an inline loop)
+                || num_el(self.ty_of(&args[1])) == Some(El::I64) && self.is_vec_operand(&args[0]) && self.is_vec_operand(&args[1]))
             && num_el(self.ty_of(e)).is_some()
             && !args.iter().any(calls)
     }
 
     pub(crate) fn fused_keep_list(&mut self, e: &Expr) -> R<V<'ctx>> {
+        if let ExprKind::Prim { args, .. } = &e.kind
+            && num_el(self.ty_of(&args[1])) == Some(El::I64)
+        {
+            return self.fused_replicate(e);
+        }
         /// Whether reading the element can never stop the program (no
         /// division, remainder, shift nor call): safe to compute for
         /// elements the mask drops.
@@ -2769,6 +2782,126 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.build_conditional_branch(more, body, done).s()?;
         iphi.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
         kphi.add_incoming(&[(&i64t.const_zero(), pre), (&kn.as_basic_value(), latch)]);
+        self.b.position_at_end(done);
+        self.release_plan(&plan)?;
+        Ok(out)
+    }
+
+    /// `xs ⌿ counts` with counts (integers) on the right, numbers on the
+    /// left, a side an expression to fuse: each element written `counts[i]`
+    /// times straight into the result, from one evaluation of each side's
+    /// parts (`(half ¨ (j => e[2 * j + 1])) ⌿ (half ¨ (j => e[2 * j]))`,
+    /// a run-length decoding: no list of the values nor of the counts
+    /// built). The counts are read twice: summed (and checked not
+    /// negative) first, then the result filled.
+    fn fused_replicate(&mut self, e: &Expr) -> R<V<'ctx>> {
+        self.fused_at.set(Some(e.span));
+        self.note(e.span, "fused", "replicating is fused into one loop writing the result in place, with no arrays in between".into());
+        let ExprKind::Prim { args, .. } = &e.kind else { return Err("internal compiler error: not a keep".into()) };
+        let el = num_el(self.ty_of(e)).ok_or("internal compiler error: keep of non-numbers")?;
+        let i64t = self.ctx.i64_type();
+        let mut plan = Plan::default();
+        let xs = self.operand(&args[0], &mut plan)?;
+        let lx = self.common_len(&plan.lens)?;
+        let k = plan.lens.len();
+        let m = self.operand(&args[1], &mut plan)?;
+        let lm = self.common_len(&plan.lens[k..])?;
+        let ne = self.b.build_int_compare(IntPredicate::NE, lx, lm, "").s()?;
+        self.panic_if(ne, "⌿ (keep): length mismatch")?;
+        let slots = plan.slots.clone();
+        let f = self.cur_fn.unwrap();
+        let zero = i64t.const_zero();
+        let one = i64t.const_int(1, false);
+        // 1. the total, and whether a count is negative (their bits or-ed)
+        let pre = self.b.get_insert_block().unwrap();
+        let cbody = self.ctx.append_basic_block(f, "rep_count");
+        let cdone = self.ctx.append_basic_block(f, "rep_counted");
+        let none = self.b.build_int_compare(IntPredicate::SLE, lx, zero, "").s()?;
+        self.b.build_conditional_branch(none, cdone, cbody).s()?;
+        self.b.position_at_end(cbody);
+        let iphi = self.b.build_phi(i64t, "ri").s()?;
+        let sphi = self.b.build_phi(i64t, "rsum").s()?;
+        let ophi = self.b.build_phi(i64t, "rbits").s()?;
+        let i = iphi.as_basic_value().into_int_value();
+        let c = self.eval_node(&m, i, &slots)?;
+        let c = self.to_i64(c)?;
+        let s1 = self.b.build_int_add(sphi.as_basic_value().into_int_value(), c, "").s()?;
+        let o1 = self.b.build_or(ophi.as_basic_value().into_int_value(), c, "").s()?;
+        let i1 = self.b.build_int_add(i, one, "").s()?;
+        let more = self.b.build_int_compare(IntPredicate::SLT, i1, lx, "").s()?;
+        let latch = self.b.get_insert_block().unwrap();
+        self.b.build_conditional_branch(more, cbody, cdone).s()?;
+        iphi.add_incoming(&[(&zero, pre), (&i1, latch)]);
+        sphi.add_incoming(&[(&zero, pre), (&s1, latch)]);
+        ophi.add_incoming(&[(&zero, pre), (&o1, latch)]);
+        self.b.position_at_end(cdone);
+        let total = self.b.build_phi(i64t, "rtotal").s()?;
+        total.add_incoming(&[(&zero, pre), (&s1, latch)]);
+        let bits = self.b.build_phi(i64t, "rneg").s()?;
+        bits.add_incoming(&[(&zero, pre), (&o1, latch)]);
+        let total = total.as_basic_value().into_int_value();
+        let neg = self.b.build_int_compare(IntPredicate::SLT, bits.as_basic_value().into_int_value(), zero, "").s()?;
+        self.panic_if(neg, "⌿ (keep): negative count")?;
+        // 2. each element its count of times, in order, four at a time:
+        // the last four may run past the run's end (the next run writes over
+        // them) and past the list's (room for three more, its header's
+        // room saying so, so the block is given back by that size)
+        let room = self.b.build_int_add(total, i64t.const_int(3, false), "").s()?;
+        let out = self.alloc_vec(dtype_of(el), room)?;
+        {
+            let hdr = self.val_ty();
+            let p = self.basic(out).into_pointer_value();
+            let st = self.b.build_store(self.b.build_struct_gep(hdr, p, 3, "").s()?, total).s()?;
+            self.tbaa(st, "header")?;
+            let bytes = self.b.build_int_mul(room, i64t.const_int(8, false), "").s()?;
+            let desc = self.b.build_int_to_ptr(bytes, self.ptr, "").s()?;
+            let st = self.b.build_store(self.b.build_struct_gep(hdr, p, 4, "").s()?, desc).s()?;
+            self.tbaa(st, "header")?;
+        }
+        let data = self.data_of(out)?;
+        let pre = self.b.get_insert_block().unwrap();
+        let body = self.ctx.append_basic_block(f, "rep_body");
+        let put = self.ctx.append_basic_block(f, "rep_put");
+        let fill = self.ctx.append_basic_block(f, "rep_fill");
+        let next = self.ctx.append_basic_block(f, "rep_next");
+        let done = self.ctx.append_basic_block(f, "rep_done");
+        self.b.build_conditional_branch(none, done, body).s()?;
+        self.b.position_at_end(body);
+        let iphi = self.b.build_phi(i64t, "rfi").s()?;
+        let kphi = self.b.build_phi(i64t, "rfk").s()?;
+        let (i, kk) = (iphi.as_basic_value().into_int_value(), kphi.as_basic_value().into_int_value());
+        let c = self.eval_node(&m, i, &slots)?;
+        let c = self.to_i64(c)?;
+        let some = self.b.build_int_compare(IntPredicate::SGT, c, zero, "").s()?;
+        let test_end = self.b.get_insert_block().unwrap();
+        self.b.build_conditional_branch(some, put, next).s()?;
+        // (the element read only where it is kept, as the filter does: one
+        // that may stop the program is not read for a count of 0)
+        self.b.position_at_end(put);
+        let v = self.eval_node(&xs, i, &slots)?;
+        let end = self.b.build_int_add(kk, c, "").s()?;
+        let put_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(fill).s()?;
+        self.b.position_at_end(fill);
+        let jphi = self.b.build_phi(i64t, "rj").s()?;
+        let j = jphi.as_basic_value().into_int_value();
+        for d in 0..4u64 {
+            let at = if d == 0 { j } else { self.b.build_int_add(j, i64t.const_int(d, false), "").s()? };
+            self.store_elem(data, el, at, v)?;
+        }
+        let j1 = self.b.build_int_add(j, i64t.const_int(4, false), "").s()?;
+        let again = self.b.build_int_compare(IntPredicate::SLT, j1, end, "").s()?;
+        let fill_end = self.b.get_insert_block().unwrap();
+        self.b.build_conditional_branch(again, fill, next).s()?;
+        jphi.add_incoming(&[(&kk, put_end), (&j1, fill_end)]);
+        self.b.position_at_end(next);
+        let kn = self.b.build_phi(i64t, "rkn").s()?;
+        kn.add_incoming(&[(&kk, test_end), (&end, fill_end)]);
+        let i1 = self.b.build_int_add(i, one, "").s()?;
+        let more = self.b.build_int_compare(IntPredicate::SLT, i1, lx, "").s()?;
+        self.b.build_conditional_branch(more, body, done).s()?;
+        iphi.add_incoming(&[(&zero, pre), (&i1, next)]);
+        kphi.add_incoming(&[(&zero, pre), (&kn.as_basic_value(), next)]);
         self.b.position_at_end(done);
         self.release_plan(&plan)?;
         Ok(out)
@@ -3039,48 +3172,121 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         let unit = self.ctx.i64_type().const_zero().into();
         let r = self.small_or_kernel(&root, &plan, n, mode, unit, |cg| {
-            // one partial result per fixed-size chunk, combined in chunk order
-            let grain = cg.grain()?;
-            let g1 = cg.b.build_int_sub(grain, i64t.const_int(1, false), "").s()?;
-            let nc = cg.b.build_int_add(n, g1, "").s()?;
-            let nc = cg.b.build_int_signed_div(nc, grain, "").s()?;
-            let bytes = cg.b.build_int_mul(nc, i64t.const_int(8, false), "").s()?;
-            let bytes = cg.b.build_int_add(bytes, i64t.const_int(8, false), "").s()?;
-            let (partials, heap) = cg.partials_buf(nc, bytes)?;
+            // the parallel way in a function of its own, handed the
+            // kernel's context (its last two slots, the partial results and
+            // the grain, filled there) and the count: the function the
+            // reduction is in stays small, and when the kernel only reads
+            // memory the call is known to change none its caller can see,
+            // so a loop calling that function (inlined) keeps its reads of
+            // lists out of the loop (`regex`'s step, a `⍳ ≢ n.kind ¨ (s =>
+            // …) ▷ gather(|)` for every character)
             let k = cg.emit_kernel(&root, &plan, mode)?;
-            let ctx = cg.pack_ctx(&plan, &[partials.into(), grain.into()])?;
-            cg.par_for(n, k, ctx)?;
-            // combine the partials in order
-            let f = cg.cur_fn.unwrap();
-            let pre = cg.b.get_insert_block().unwrap();
-            let body = cg.ctx.append_basic_block(f, "comb");
-            let done = cg.ctx.append_basic_block(f, "comb_done");
-            let ident = cg.identity(mode, float);
-            let none = cg.b.build_int_compare(IntPredicate::EQ, nc, i64t.const_zero(), "").s()?;
-            cg.b.build_conditional_branch(none, done, body).s()?;
-            cg.b.position_at_end(body);
-            let kphi = cg.b.build_phi(i64t, "k").s()?;
-            let aphi = cg.b.build_phi(acc_ty, "a").s()?;
-            let kk = kphi.as_basic_value().into_int_value();
-            let p = unsafe { cg.b.build_in_bounds_gep(acc_ty, partials, &[kk], "").s()? };
-            let part = cg.b.build_load(acc_ty, p, "").s()?;
-            let pv = if float { V::F(part.into_float_value()) } else { V::I(part.into_int_value()) };
-            let next = cg.combine(red, float, aphi.as_basic_value(), pv)?;
-            let k1 = cg.b.build_int_add(kk, i64t.const_int(1, false), "").s()?;
-            let more = cg.b.build_int_compare(IntPredicate::SLT, k1, nc, "").s()?;
-            let latch = cg.b.get_insert_block().unwrap();
-            cg.b.build_conditional_branch(more, body, done).s()?;
-            kphi.add_incoming(&[(&i64t.const_zero(), pre), (&k1, latch)]);
-            aphi.add_incoming(&[(&ident, pre), (&next, latch)]);
-            cg.b.position_at_end(done);
-            let res = cg.b.build_phi(acc_ty, "red").s()?;
-            res.add_incoming(&[(&ident, pre), (&next, latch)]);
-            cg.free_partials(partials, heap)?;
-            let r = res.as_basic_value();
+            cg.reduce_outlined = true;
+            let slots = plan.slots.len() as u64;
+            let ctx = cg.pack_ctx(&plan, &[cg.ptr.const_null().into(), i64t.const_zero().into()])?;
+            let name = format!("{}$reduce", k.get_name().to_string_lossy());
+            let rf = cg.module.add_function(&name, acc_ty.fn_type(&[cg.ptr.into(), i64t.into()], false), Some(Linkage::Internal));
+            let kind = |n: &str| inkwell::attributes::Attribute::get_named_enum_kind_id(n);
+            rf.add_attribute(inkwell::attributes::AttributeLoc::Function, cg.ctx.create_enum_attribute(kind("noinline"), 0));
+            // (the context is read while the call runs, not kept: the
+            // caller's stack slot does not escape, so what the caller reads
+            // through other pointers is known not to be it)
+            if kind("captures") != 0 {
+                rf.add_attribute(inkwell::attributes::AttributeLoc::Param(0), cg.ctx.create_enum_attribute(kind("captures"), 0));
+            }
+            if cg.reads_only(&root) {
+                // memory(read, argmem: readwrite, inaccessiblemem:
+                // readwrite): the context it is handed, the thread pool's
+                // own state and its partial results (its own) written, any
+                // other memory only read (two bits a kind of memory, six
+                // kinds: argmem, inaccessiblemem, errnomem, other, two of
+                // the target's)
+                rf.add_attribute(inkwell::attributes::AttributeLoc::Function, cg.ctx.create_enum_attribute(kind("memory"), 0x55F));
+            }
+            cg.in_new_fn(rf, |cg| {
+                let ctx = rf.get_nth_param(0).unwrap().into_pointer_value();
+                let n = rf.get_nth_param(1).unwrap().into_int_value();
+                // one partial result per fixed-size chunk, combined in chunk order
+                let grain = cg.grain()?;
+                let g1 = cg.b.build_int_sub(grain, i64t.const_int(1, false), "").s()?;
+                let nc = cg.b.build_int_add(n, g1, "").s()?;
+                let nc = cg.b.build_int_signed_div(nc, grain, "").s()?;
+                let bytes = cg.b.build_int_mul(nc, i64t.const_int(8, false), "").s()?;
+                let bytes = cg.b.build_int_add(bytes, i64t.const_int(8, false), "").s()?;
+                let (partials, heap) = cg.partials_buf(nc, bytes)?;
+                let at = |cg: &Self, k: u64| unsafe { cg.b.build_in_bounds_gep(i64t, ctx, &[i64t.const_int(k, false)], "") };
+                cg.b.build_store(at(cg, slots).s()?, partials).s()?;
+                cg.b.build_store(at(cg, slots + 1).s()?, grain).s()?;
+                cg.par_for(n, k, ctx)?;
+                // combine the partials in order
+                let f = cg.cur_fn.unwrap();
+                let pre = cg.b.get_insert_block().unwrap();
+                let body = cg.ctx.append_basic_block(f, "comb");
+                let done = cg.ctx.append_basic_block(f, "comb_done");
+                let ident = cg.identity(mode, float);
+                let none = cg.b.build_int_compare(IntPredicate::EQ, nc, i64t.const_zero(), "").s()?;
+                cg.b.build_conditional_branch(none, done, body).s()?;
+                cg.b.position_at_end(body);
+                let kphi = cg.b.build_phi(i64t, "k").s()?;
+                let aphi = cg.b.build_phi(acc_ty, "a").s()?;
+                let kk = kphi.as_basic_value().into_int_value();
+                let p = unsafe { cg.b.build_in_bounds_gep(acc_ty, partials, &[kk], "").s()? };
+                let part = cg.b.build_load(acc_ty, p, "").s()?;
+                let pv = if float { V::F(part.into_float_value()) } else { V::I(part.into_int_value()) };
+                let next = cg.combine(red, float, aphi.as_basic_value(), pv)?;
+                let k1 = cg.b.build_int_add(kk, i64t.const_int(1, false), "").s()?;
+                let more = cg.b.build_int_compare(IntPredicate::SLT, k1, nc, "").s()?;
+                let latch = cg.b.get_insert_block().unwrap();
+                cg.b.build_conditional_branch(more, body, done).s()?;
+                kphi.add_incoming(&[(&i64t.const_zero(), pre), (&k1, latch)]);
+                aphi.add_incoming(&[(&ident, pre), (&next, latch)]);
+                cg.b.position_at_end(done);
+                let res = cg.b.build_phi(acc_ty, "red").s()?;
+                res.add_incoming(&[(&ident, pre), (&next, latch)]);
+                cg.free_partials(partials, heap)?;
+                cg.b.build_return(Some(&res.as_basic_value())).s()?;
+                Ok(())
+            })?;
+            let r = cg.b.build_call(rf, &[ctx.into(), n.into()], "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: reduction without a result")?;
             Ok(Some(if float { V::F(r.into_float_value()) } else { V::I(r.into_int_value()) }))
         })?;
         self.release_plan(&plan)?;
         Ok(r.ok_or("internal compiler error: reduction without a result")?)
+    }
+
+    /// Whether a kernel computing `root` writes no memory but its own
+    /// (stack slots) and its partial results: its functions (a map's
+    /// function and its other versions) defined already, each storing only
+    /// to its own stack slots and calling only LLVM's intrinsics that do
+    /// not write memory, a failed index or panic (which end the program),
+    /// or functions of the same kind.
+    fn reads_only(&self, root: &Node) -> bool {
+        fn names(n: &Node, out: &mut Vec<String>) {
+            match n {
+                Node::Apply { f, arg, simd, split, narrow, .. } => {
+                    out.push(f.clone());
+                    out.extend(simd.as_ref().map(|s| s.0.clone()));
+                    out.extend(split.as_ref().map(|s| s.0.clone()));
+                    out.extend(narrow.clone());
+                    names(arg, out);
+                }
+                Node::Bin(_, a, b) => {
+                    names(a, out);
+                    names(b, out);
+                }
+                Node::Un(_, a) | Node::Rev(_, a) | Node::Shift(_, a) | Node::Narrow(_, a) => names(a, out),
+                Node::Sel(c, a, b) => {
+                    names(c, out);
+                    names(a, out);
+                    names(b, out);
+                }
+                _ => {}
+            }
+        }
+        let mut fs = Vec::new();
+        names(root, &mut fs);
+        let mut seen = std::collections::HashSet::new();
+        fs.iter().all(|f| self.module.get_function(f).is_some_and(|f| fn_reads_only(&self.module, f, &mut seen, 4)))
     }
 
     /// `xs ▷ trail(+)` (or × max min) over a fusible expression: one kernel
@@ -3176,7 +3382,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// The runtime's chunk size (a global it sets once).
     /// The runtime's thread count (a global it sets once).
-    fn threads(&mut self) -> R<IntValue<'ctx>> {
+    pub(crate) fn threads(&mut self) -> R<IntValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         let g = self.module.get_global("mim_threads").unwrap_or_else(|| {
             let g = self.module.add_global(i64t, None, "mim_threads");
@@ -3187,7 +3393,7 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(self.b.build_load(i64t, p, "threads").s()?.into_int_value())
     }
 
-    fn grain(&mut self) -> R<IntValue<'ctx>> {
+    pub(crate) fn grain(&mut self) -> R<IntValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         let g = self.module.get_global("mim_grain").unwrap_or_else(|| {
             let g = self.module.add_global(i64t, None, "mim_grain");
@@ -3292,7 +3498,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// A buffer for one partial result per chunk: on the stack for up to 64
     /// chunks, else on the heap. Returns it and whether it came from the heap.
-    fn partials_buf(&mut self, nc: IntValue<'ctx>, bytes: IntValue<'ctx>) -> R<(PointerValue<'ctx>, IntValue<'ctx>)> {
+    pub(crate) fn partials_buf(&mut self, nc: IntValue<'ctx>, bytes: IntValue<'ctx>) -> R<(PointerValue<'ctx>, IntValue<'ctx>)> {
         let i64t = self.ctx.i64_type();
         let stack = self.entry_array_of(i64t.array_type(65))?;
         let heap = self.b.build_int_compare(IntPredicate::SGT, nc, i64t.const_int(64, false), "").s()?;
@@ -3311,7 +3517,7 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok((phi.as_basic_value().into_pointer_value(), heap))
     }
 
-    fn free_partials(&mut self, p: PointerValue<'ctx>, heap: IntValue<'ctx>) -> R<()> {
+    pub(crate) fn free_partials(&mut self, p: PointerValue<'ctx>, heap: IntValue<'ctx>) -> R<()> {
         let f = self.cur_fn.unwrap();
         let yes = self.ctx.append_basic_block(f, "parts_free");
         let done = self.ctx.append_basic_block(f, "parts_freed");
@@ -3346,8 +3552,13 @@ impl<'ctx> Cg<'ctx, '_> {
     /// May `let name = value` stay unmaterialised? Only when `value` is a
     /// fusible expression over immutable inputs (cheap and pure to recompute)
     /// and every later use of `name` sits inside a fused expression.
+    /// A map (`⍳ k ¨ (j => …)`, whose function may stop the program: a read
+    /// out of range) too when it is read once, where it is always reached,
+    /// with nothing done before that read that the program would show (see
+    /// [`Self::read_once_first`]): a neighbourhood of 25 read once by `g × nb
+    /// ▷ +/` is then summed as it is read, never made per pixel.
     pub(crate) fn lazy_candidate(&mut self, name: &str, value: &Expr, rest: &[Stmt], tail: Option<&Expr>) -> bool {
-        if !self.is_fae(value) || !self.trivially_pure(value) {
+        if !self.is_fae(value) || !(self.trivially_pure(value) || (matches!(&value.kind, ExprKind::Prim { prim: Prim::Each, .. }) && self.read_once_first(name, rest, tail))) {
             return false;
         }
         // (a loop after it may change what it reads, or read it at every
@@ -3386,6 +3597,108 @@ impl<'ctx> Cg<'ctx, '_> {
             };
         });
         n
+    }
+
+    /// Is `name` read exactly once in `rest`/`tail`, never under a branch
+    /// (`if`, `match`, `and`/`or`'s right side, a loop's body, a function
+    /// value), with no effect (a print, a call of a function with effects)
+    /// in the statements up to the one reading it, that one included? Then a failure inside
+    /// the value read there is reported at that read, before anything the
+    /// program shows, as it would be where the value is bound (a failure of
+    /// another part of the same computation may come first).
+    fn read_once_first(&self, name: &str, rest: &[Stmt], tail: Option<&Expr>) -> bool {
+        let names = |x: &Expr| matches!(&x.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name);
+        // count the reads; `cond`: one is under a branch (or in a form not
+        // looked into, which counts as one)
+        fn reads(e: &Expr, under: bool, n: &mut usize, cond: &mut bool, names: &dyn Fn(&Expr) -> bool) {
+            let mut go = |x: &Expr, u: bool| reads(x, u, n, cond, names);
+            if names(e) {
+                *n += 1;
+                *cond |= under;
+                return;
+            }
+            match &e.kind {
+                ExprKind::If { cond: c, then, els } => {
+                    go(c, under);
+                    then.walk(&mut |x| {
+                        if names(x) {
+                            go(x, true);
+                        }
+                    });
+                    if let Some(x) = els {
+                        go(x, true);
+                    }
+                }
+                ExprKind::Binary { op: BinOp::And | BinOp::Or, lhs, rhs } => {
+                    go(lhs, under);
+                    go(rhs, true);
+                }
+                ExprKind::Binary { lhs, rhs, .. } | ExprKind::Index { base: lhs, index: rhs } => {
+                    go(lhs, under);
+                    go(rhs, under);
+                }
+                ExprKind::Unary { expr, .. } | ExprKind::Field { base: expr, .. } => go(expr, under),
+                ExprKind::Prim { args, .. } | ExprKind::Array(args) | ExprKind::Tuple(args) => args.iter().for_each(|a| go(a, under)),
+                ExprKind::Call { callee, args } => {
+                    go(callee, under);
+                    args.iter().for_each(|a| go(a, under));
+                }
+                ExprKind::Block(b) => {
+                    for st in &b.stmts {
+                        match st {
+                            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } | Stmt::Expr(value) => go(value, under),
+                            other => {
+                                let one = Block { stmts: vec![other.clone()], tail: None, span: b.span };
+                                one.walk(&mut |x| {
+                                    if names(x) {
+                                        go(x, true);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    if let Some(t) = &b.tail {
+                        go(t, under);
+                    }
+                }
+                // (a match, a function value, anything else: a read in it
+                // is taken as under a branch)
+                _ => e.walk(&mut |x| {
+                    if names(x) {
+                        *n += 1;
+                        *cond = true;
+                    }
+                }),
+            }
+        }
+        let (mut n, mut cond) = (0usize, false);
+        let body = Block { stmts: rest.to_vec(), tail: tail.map(|t| Box::new(t.clone())), span: tail.map_or(mimic_syntax::Span::default(), |t| t.span) };
+        let whole = Expr { kind: ExprKind::Block(body), span: mimic_syntax::Span::default() };
+        reads(&whole, false, &mut n, &mut cond, &names);
+        if n != 1 || cond || super::owned::in_loop(name, rest, tail) {
+            return false;
+        }
+        // nothing with effects before the read: every statement up to the
+        // one that reads it (that one included) free of effects
+        let pure = |e: &Expr| self.purity.expr_is_pure(self.p, self.cur_mod, self.cur_fid, e);
+        let mentions = |e: &Expr| {
+            let mut hit = false;
+            e.walk(&mut |x| hit |= names(x));
+            hit
+        };
+        for st in rest {
+            let (value, last) = match st {
+                Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } | Stmt::Expr(value) => (value, mentions(value)),
+                _ => return false,
+            };
+            if !pure(value) {
+                return false;
+            }
+            if last {
+                return true;
+            }
+        }
+        tail.is_some_and(pure)
     }
 
     fn trivially_pure(&self, e: &Expr) -> bool {
@@ -3464,4 +3777,51 @@ impl<'ctx> Cg<'ctx, '_> {
 /// A list of lists whose rows are lists of numbers (of any length).
 fn num_rows(t: Ty) -> bool {
     matches!(t, Ty::Arr(El::Rows(id), _) if matches!(types::rows_of(id), Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool, _)))
+}
+
+/// Whether `f` (defined) writes no memory but its own stack slots (see
+/// `reads_only`); `seen`: functions found so already (recursion is fine).
+fn fn_reads_only<'ctx>(m: &inkwell::module::Module<'ctx>, f: FunctionValue<'ctx>, seen: &mut std::collections::HashSet<String>, depth: u32) -> bool {
+    use inkwell::values::BasicValue as _;
+    use inkwell::values::InstructionOpcode as Op;
+    let name = f.get_name().to_string_lossy().into_owned();
+    if f.count_basic_blocks() == 0 || depth == 0 {
+        return false;
+    }
+    if !seen.insert(name) {
+        return true;
+    }
+    for bb in f.get_basic_blocks() {
+        let mut inst = bb.get_first_instruction();
+        while let Some(i) = inst {
+            inst = i.get_next_instruction();
+            match i.get_opcode() {
+                Op::Store => {
+                    let to = i.get_operand(1).and_then(|o| o.value()).and_then(|v| v.as_instruction_value());
+                    if !to.is_some_and(|t| t.get_opcode() == Op::Alloca) {
+                        return false;
+                    }
+                }
+                Op::Call => {
+                    // (the callee, the call's last operand: a function by name)
+                    let callee = i.get_operand(i.get_num_operands() - 1).and_then(|o| o.value()).filter(|v| v.is_pointer_value());
+                    let Some(gn) = callee.map(|v| v.into_pointer_value().get_name().to_string_lossy().into_owned()) else { return false };
+                    let Some(g) = m.get_function(&gn) else { return false };
+                    let fine = if let Some(intr) = gn.strip_prefix("llvm.") {
+                        // (not the ones writing memory: copies, fills, masked
+                        // and scattered stores)
+                        !(intr.starts_with("mem") || intr.contains("store") || intr.contains("scatter"))
+                    } else {
+                        matches!(gn.as_str(), "mim_index_fail" | "mim_panic") || fn_reads_only(m, g, seen, depth - 1)
+                    };
+                    if !fine {
+                        return false;
+                    }
+                }
+                Op::AtomicRMW | Op::AtomicCmpXchg | Op::Fence | Op::Invoke | Op::CallBr | Op::VAArg => return false,
+                _ => {}
+            }
+        }
+    }
+    true
 }

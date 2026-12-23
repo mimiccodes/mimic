@@ -274,6 +274,9 @@ enum Ch<'ctx> {
     Append(Vec<IntValue<'ctx>>),
     /// appends `n` copies of a number
     Fill(IntValue<'ctx>, IntValue<'ctx>),
+    /// appends the first `n` of these numbers (a short list kept in
+    /// registers whose length is known only when running)
+    Short(Vec<IntValue<'ctx>>, IntValue<'ctx>),
 }
 
 impl<'ctx> Cg<'ctx, '_> {
@@ -483,7 +486,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.ir_region(f, &f.body, &mut vals)
     }
 
-    fn ir_region(&mut self, f: &Function, r: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+    pub(crate) fn ir_region(&mut self, f: &Function, r: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
         let rows = if self.in_place_ok() { mimic_ir::row_changes(r) } else { Vec::new() };
         for &(b, d) in &rows {
             if let Some(Op::Put { list, index, .. }) = r.insts.iter().find(|i| i.dst == d).map(|i| &i.op) {
@@ -868,50 +871,12 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.loop_close();
                     v
                 }
-                Op::Loop { init, var, count, index, done, step, moved, extra } => {
-                    self.loop_open(*var, *index, *count, done.as_ref(), step)?;
-                    self.ir_index = *index;
-                    self.loop_ranges(i.ty, *init, *var, *count, *index, done.as_ref(), step);
-                    let ex = extra.iter().map(|x| get(vals, *x)).collect::<R<Vec<_>>>()?;
-                    let init_v = *init;
-                    let (init, count) = (get(vals, *init)?, count.map(|c| get(vals, c)).transpose()?);
-                    // a state on the heap: the loop holds a reference of its
-                    // own (the first state handed over, or retained)
-                    let init = match init {
-                        V::P(p, true) if !moved => self.own(V::P(p, false))?,
-                        V::P(p, false) => self.own(V::P(p, false))?,
-                        x => x,
-                    };
-                    let rec = match i.ty {
-                        mimic_ir::Ty::Rec(Ty::Obj(t)) if self.in_place_ok() && mimic_ir::reg_loops().1 && mimic_ir::record_in_registers(*var, i.ty, done.as_ref(), step) => self.reg_fields(t as usize),
-                        _ => None,
-                    };
-                    let v = if let Some(kinds) = rec {
-                        let mimic_ir::Ty::Rec(Ty::Obj(t)) = i.ty else { unreachable!() };
-                        self.ir_loop_rec(f, t as usize, kinds, init, None, &ex, *var, count, done.as_ref(), step, vals)?.0
-                    } else if !extra.is_empty() {
-                        return Err("internal compiler error: a loop carrying numbers not kept in registers".into());
-                    } else if self.in_place_ok() && mimic_ir::reg_loops().0 && mimic_ir::list_in_registers(*var, i.ty, done.as_ref(), step) {
-                        // (inside a loop keeping the list in registers
-                        // itself: handed those, giving them back)
-                        let from = self.reg_lists.get(&init_v.0).copied().filter(|_| *moved);
-                        // (grown from a list made here, staying in the function:
-                        // in a stack block of its own when it fits, escape.rs)
-                        let stack = match self.stack_of(f, i.dst) {
-                            Some(cap) => Some((self.block_of(f, i.dst, cap)?, cap)),
-                            None => None,
-                        };
-                        let (v, regs) = self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals, from, stack)?;
-                        if from.is_some() {
-                            self.reg_lists.insert(i.dst.0, regs);
-                        }
-                        v
-                    } else {
-                        self.ir_loop(f, ty, matches!(i.ty, mimic_ir::Ty::Parts(_)), init, *var, count, done.as_ref(), step, vals)?
-                    };
-                    self.loop_close();
-                    v
-                }
+                // a loop gathering its state with an associative operator:
+                // over the cores when long (assoc.rs)
+                Op::Loop { .. } if let Some(a) = self.assoc_here(f, i, vals) => self.ir_assoc(f, i, a, vals)?,
+                // one keeping its running values too: two passes (assoc.rs)
+                Op::Loop { .. } if let Some(s) = self.scan_here(f, i, vals) => self.ir_scan(f, i, s, vals)?,
+                Op::Loop { .. } => self.ir_loop_inst(f, i, ty, vals)?,
                 // parts made one value (a loop's state): each value on the
                 // heap owned by it, handed over or with a reference of its own
                 Op::Pack { parts, moves } => {
@@ -1170,7 +1135,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.reg_recs.insert(i.dst.0, r);
                     V::P(shell, true)
                 }
-                Op::With { base, tid, fields, moved, moves, changes } => {
+                Op::With { base, tid, var, fields, moved, moves, changes } => {
                     let b = get(vals, *base)?;
                     let b = match b {
                         V::P(p, true) if !moved => V::P(p, false),
@@ -1200,6 +1165,10 @@ impl<'ctx> Cg<'ctx, '_> {
                                 mimic_ir::Change::Put(i, x) => Ch::Put(self.to_i64(get(vals, *i)?)?, self.to_i64(get(vals, *x)?)?),
                                 mimic_ir::Change::Push(x) => Ch::Push(self.to_i64(get(vals, *x)?)?),
                                 mimic_ir::Change::Fill(x, n) => Ch::Fill(self.to_i64(get(vals, *x)?)?, self.to_i64(get(vals, *n)?)?),
+                                mimic_ir::Change::Short(x) => {
+                                    let (xs, n) = self.short_parts(get(vals, *x)?)?;
+                                    Ch::Short(xs, n)
+                                }
                                 mimic_ir::Change::Concat(x) => {
                                     let v = get(vals, *x)?;
                                     if let V::A(a, El::I64) = v {
@@ -1225,7 +1194,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         }
                         chs.push((*k as usize, steps));
                     }
-                    let r = self.ir_with(*tid, cur, news, chs)?;
+                    let r = self.ir_with(*tid, var.map(|v| v as usize), cur, news, chs)?;
                     for t in temps {
                         self.drop_tmp(t)?;
                     }
@@ -1783,7 +1752,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// `changes`: list fields changed from their old value, after the
     /// others: taken out of the record (held once by then), changed, stored
     /// back; a list still shared is seen as shared (and copied).
-    fn ir_with(&mut self, tid: usize, cur: V<'ctx>, news: Vec<(usize, V<'ctx>)>, changes: Vec<(usize, Vec<Ch<'ctx>>)>) -> R<V<'ctx>> {
+    fn ir_with(&mut self, tid: usize, var: Option<usize>, cur: V<'ctx>, news: Vec<(usize, V<'ctx>)>, changes: Vec<(usize, Vec<Ch<'ctx>>)>) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
         let V::P(p0, _) = cur else { return Err("internal compiler error: `with` on a value not on the heap".into()) };
         if !self.in_place_ok() {
@@ -1825,7 +1794,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let rec = phi.as_basic_value().into_pointer_value();
         for (k, v) in news {
             let fp = self.slot_ptr(rec, k)?;
-            if let Some(el) = self.raw_field(tid, None, k) {
+            if let Some(el) = self.raw_field(tid, var, k) {
                 self.store_raw(fp, v, el)?;
                 continue;
             }
@@ -2048,7 +2017,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// A runtime function on lists of i64 (a list, then i64s) giving a new
     /// list: declared on first use.
-    fn rt_list_fn(&mut self, name: &str, args: &[inkwell::values::BasicMetadataValueEnum<'ctx>]) -> R<PointerValue<'ctx>> {
+    pub(crate) fn rt_list_fn(&mut self, name: &str, args: &[inkwell::values::BasicMetadataValueEnum<'ctx>]) -> R<PointerValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         let f = self.module.get_function(name).unwrap_or_else(|| {
             let mut ps: Vec<inkwell::types::BasicMetadataTypeEnum> = vec![self.ptr.into()];
@@ -2093,6 +2062,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 Ok(l)
             }),
+            Ch::Short(xs, n) => {
+                let xs: Vec<BasicValueEnum<'ctx>> = xs.iter().map(|x| (*x).into()).collect();
+                let tmp = self.short_tmp(&xs)?;
+                self.append_num_inline_n(list, &xs, Some(n), El::I64, &mut |cg| cg.concat_i64_own(list, tmp, n))
+            }
             Ch::Fill(x, n) => {
                 let f = self.module.get_function("mim_fill_i64_own").unwrap_or_else(|| self.module.add_function("mim_fill_i64_own", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
                 Ok(self.b.build_call(f, &[list.into(), x.into(), n.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value())
@@ -2317,6 +2291,209 @@ impl<'ctx> Cg<'ctx, '_> {
     /// [`Self::append_i64_inline`] onto a list of `el` (i64 or f64), the
     /// numbers of its kind.
     fn append_num_inline(&mut self, list: PointerValue<'ctx>, xs: &[BasicValueEnum<'ctx>], el: El, slow: &mut dyn FnMut(&mut Self) -> R<PointerValue<'ctx>>) -> R<PointerValue<'ctx>> {
+        self.append_num_inline_n(list, xs, None, el, slow)
+    }
+
+    /// The numbers of a short list kept in registers whose length is known
+    /// only when running (mimic_ir::Change::Short): its length, then its
+    /// numbers.
+    fn short_parts(&mut self, v: V<'ctx>) -> R<(Vec<IntValue<'ctx>>, IntValue<'ctx>)> {
+        let V::A(a, El::I64) = v else { return Err("internal compiler error: a short append of a value not in registers".into()) };
+        let n = self.to_i64(self.elem_at(a, El::I64, 0)?)?;
+        let mut xs = Vec::new();
+        for k in 1..a.get_type().len() {
+            xs.push(self.to_i64(self.elem_at(a, El::I64, k)?)?);
+        }
+        Ok((xs, n))
+    }
+
+    /// The numbers stored in a block of the function's frame (for a call
+    /// of the runtime that reads them through a pointer).
+    fn short_tmp(&mut self, xs: &[BasicValueEnum<'ctx>]) -> R<PointerValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let tmp = self.entry_alloca_ty(i64t.array_type(xs.len() as u32).into(), "short")?;
+        for (k, x) in xs.iter().enumerate() {
+            let at = unsafe { self.b.build_in_bounds_gep(i64t, tmp, &[i64t.const_int(k as u64, false)], "").s()? };
+            self.b.build_store(at, *x).s()?;
+        }
+        Ok(tmp)
+    }
+
+    /// mim_concat_i64_own(list, ys, n): the runtime's append of `n`
+    /// numbers read from memory.
+    fn concat_i64_own(&mut self, list: PointerValue<'ctx>, ys: PointerValue<'ctx>, n: IntValue<'ctx>) -> R<PointerValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let f = self.module.get_function("mim_concat_i64_own").unwrap_or_else(|| self.module.add_function("mim_concat_i64_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+        Ok(self.b.build_call(f, &[list.into(), ys.into(), n.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value())
+    }
+
+    /// `concat(xs, ys)` on a list kept in registers, `ys` a short list kept
+    /// in registers whose length `cnt` is known only when running: while
+    /// there is room for all its numbers, all are stored (those past `cnt`
+    /// lie past the new length, where the next append writes) and the
+    /// length raised by `cnt`; else the runtime's, from memory.
+    fn reg_short(&mut self, (p, n, room): (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>), xs: &[IntValue<'ctx>], cnt: IntValue<'ctx>) -> R<(PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)> {
+        let i64t = self.ctx.i64_type();
+        let i32t = self.ctx.i32_type();
+        let end = self.b.build_int_add(n, i64t.const_int(xs.len() as u64, false), "").s()?;
+        let need = self.b.build_int_mul(end, i64t.const_int(8, false), "").s()?;
+        let fits = self.b.build_int_compare(inkwell::IntPredicate::ULE, need, room, "").s()?;
+        let f = self.cur_fn.ok_or("internal compiler error: concat outside a function")?;
+        let here = self.ctx.append_basic_block(f, "short_here");
+        let slow = self.ctx.append_basic_block(f, "short_grow");
+        let done = self.ctx.append_basic_block(f, "short_done");
+        self.b.build_conditional_branch(fits, here, slow).s()?;
+        self.b.position_at_end(here);
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+        for (k, x) in xs.iter().enumerate() {
+            let at = self.b.build_int_add(n, i64t.const_int(k as u64, false), "").s()?;
+            let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[at], "").s()? };
+            let st = self.b.build_store(at, *x).s()?;
+            self.tbaa(st, "elem")?;
+        }
+        let n2 = self.b.build_int_add(n, cnt, "").s()?;
+        let here_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(slow);
+        self.reg_sync(p, n)?;
+        let xs_b: Vec<BasicValueEnum<'ctx>> = xs.iter().map(|x| (*x).into()).collect();
+        let tmp = self.short_tmp(&xs_b)?;
+        let r = self.concat_i64_own(p, tmp, cnt)?;
+        let (rn, rroom) = self.reg_header(r)?;
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let pp = self.b.build_phi(self.ptr, "list").s()?;
+        pp.add_incoming(&[(&p, here_end), (&r, slow_end)]);
+        let np = self.b.build_phi(i64t, "len").s()?;
+        np.add_incoming(&[(&n2, here_end), (&rn, slow_end)]);
+        let rp = self.b.build_phi(i64t, "room").s()?;
+        rp.add_incoming(&[(&room, here_end), (&rroom, slow_end)]);
+        Ok((pp.as_basic_value().into_pointer_value(), np.as_basic_value().into_int_value(), rp.as_basic_value().into_int_value()))
+    }
+
+    /// Appends of numbers one after another onto a list kept in registers
+    /// (`push`es, short lists, short lists of a length known only when
+    /// running: `(numbers, that length)`): while there is room for all of
+    /// them at their longest, all stored here after one check; else each
+    /// the way it is alone (the runtime's when the list must grow).
+    fn reg_append_group(&mut self, (p, n, room): (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>), group: &[(Vec<IntValue<'ctx>>, Option<IntValue<'ctx>>)]) -> R<(PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)> {
+        if let [(xs, None)] = group
+            && xs.len() == 1
+        {
+            return self.reg_push((p, n, room), xs[0]);
+        }
+        if let [(xs, Some(cnt))] = group {
+            return self.reg_short((p, n, room), xs, *cnt);
+        }
+        let i64t = self.ctx.i64_type();
+        let i32t = self.ctx.i32_type();
+        let cap: usize = group.iter().map(|g| g.0.len()).sum();
+        let end = self.b.build_int_add(n, i64t.const_int(cap as u64, false), "").s()?;
+        let need = self.b.build_int_mul(end, i64t.const_int(8, false), "").s()?;
+        let fits = self.b.build_int_compare(inkwell::IntPredicate::ULE, need, room, "").s()?;
+        let f = self.cur_fn.ok_or("internal compiler error: concat outside a function")?;
+        let here = self.ctx.append_basic_block(f, "appends_here");
+        let slow = self.ctx.append_basic_block(f, "appends_grow");
+        let done = self.ctx.append_basic_block(f, "appends_done");
+        self.b.build_conditional_branch(fits, here, slow).s()?;
+        self.b.position_at_end(here);
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+        let mut at = n;
+        for (xs, cnt) in group {
+            for (k, x) in xs.iter().enumerate() {
+                let ix = self.b.build_int_add(at, i64t.const_int(k as u64, false), "").s()?;
+                let ptr = unsafe { self.b.build_in_bounds_gep(i64t, data, &[ix], "").s()? };
+                let st = self.b.build_store(ptr, *x).s()?;
+                self.tbaa(st, "elem")?;
+            }
+            let step = cnt.unwrap_or(i64t.const_int(xs.len() as u64, false));
+            at = self.b.build_int_add(at, step, "").s()?;
+        }
+        let here_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(slow);
+        let mut t = (p, n, room);
+        for (xs, cnt) in group {
+            t = match cnt {
+                Some(c) => self.reg_short(t, xs, *c)?,
+                None => {
+                    for x in xs {
+                        t = self.reg_push(t, *x)?;
+                    }
+                    t
+                }
+            };
+        }
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let pp = self.b.build_phi(self.ptr, "list").s()?;
+        pp.add_incoming(&[(&p, here_end), (&t.0, slow_end)]);
+        let np = self.b.build_phi(i64t, "len").s()?;
+        np.add_incoming(&[(&at, here_end), (&t.1, slow_end)]);
+        let rp = self.b.build_phi(i64t, "room").s()?;
+        rp.add_incoming(&[(&room, here_end), (&t.2, slow_end)]);
+        Ok((pp.as_basic_value().into_pointer_value(), np.as_basic_value().into_int_value(), rp.as_basic_value().into_int_value()))
+    }
+
+    /// `concat(xs, x ⥊ [cnt])` on a list kept in registers: while there is
+    /// room for the copies and three more, written here four at a time
+    /// (the last four may pass the new length, into the room); else (or a
+    /// negative count, which stops the program there) the runtime's.
+    fn reg_fill(&mut self, (p, n, room): (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>), x: IntValue<'ctx>, cnt: IntValue<'ctx>) -> R<(PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)> {
+        let i64t = self.ctx.i64_type();
+        let i32t = self.ctx.i32_type();
+        let end = self.b.build_int_add(n, cnt, "").s()?;
+        let need = self.b.build_int_mul(self.b.build_int_add(end, i64t.const_int(3, false), "").s()?, i64t.const_int(8, false), "").s()?;
+        let fits = self.b.build_int_compare(inkwell::IntPredicate::ULE, need, room, "").s()?;
+        let sane = self.b.build_int_compare(inkwell::IntPredicate::SGE, cnt, i64t.const_zero(), "").s()?;
+        let ok = self.b.build_and(fits, sane, "").s()?;
+        let f = self.cur_fn.ok_or("internal compiler error: concat outside a function")?;
+        let pre = self.b.get_insert_block().unwrap();
+        let here = self.ctx.append_basic_block(f, "fill_here");
+        let body = self.ctx.append_basic_block(f, "fill_body");
+        let slow = self.ctx.append_basic_block(f, "fill_grow");
+        let done = self.ctx.append_basic_block(f, "fill_done");
+        self.b.build_conditional_branch(ok, here, slow).s()?;
+        self.b.position_at_end(here);
+        let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
+        let any = self.b.build_int_compare(inkwell::IntPredicate::SGT, cnt, i64t.const_zero(), "").s()?;
+        self.b.build_conditional_branch(any, body, done).s()?;
+        self.b.position_at_end(body);
+        let j = self.b.build_phi(i64t, "fj").s()?;
+        let jv = j.as_basic_value().into_int_value();
+        for k in 0..4u64 {
+            let at = self.b.build_int_add(jv, i64t.const_int(k, false), "").s()?;
+            let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[at], "").s()? };
+            let st = self.b.build_store(at, x).s()?;
+            self.tbaa(st, "elem")?;
+        }
+        let j4 = self.b.build_int_add(jv, i64t.const_int(4, false), "").s()?;
+        let more = self.b.build_int_compare(inkwell::IntPredicate::SLT, j4, end, "").s()?;
+        self.b.build_conditional_branch(more, body, done).s()?;
+        j.add_incoming(&[(&n, here), (&j4, body)]);
+        let _ = pre;
+        self.b.position_at_end(slow);
+        self.reg_sync(p, n)?;
+        let ff = self.module.get_function("mim_fill_i64_own").unwrap_or_else(|| self.module.add_function("mim_fill_i64_own", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+        let l = self.b.build_call(ff, &[p.into(), x.into(), cnt.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        let (n2, r2) = self.reg_header(l)?;
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let pp = self.b.build_phi(self.ptr, "list").s()?;
+        pp.add_incoming(&[(&p, here), (&p, body), (&l, slow_end)]);
+        let np = self.b.build_phi(i64t, "len").s()?;
+        np.add_incoming(&[(&end, here), (&end, body), (&n2, slow_end)]);
+        let rp = self.b.build_phi(i64t, "room").s()?;
+        rp.add_incoming(&[(&room, here), (&room, body), (&r2, slow_end)]);
+        Ok((pp.as_basic_value().into_pointer_value(), np.as_basic_value().into_int_value(), rp.as_basic_value().into_int_value()))
+    }
+
+    /// [`Self::append_num_inline`], of which only the first `count` are
+    /// appended when it is given (all are stored: room for them all).
+    fn append_num_inline_n(&mut self, list: PointerValue<'ctx>, xs: &[BasicValueEnum<'ctx>], count: Option<IntValue<'ctx>>, el: El, slow: &mut dyn FnMut(&mut Self) -> R<PointerValue<'ctx>>) -> R<PointerValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
         let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
@@ -2355,6 +2532,10 @@ impl<'ctx> Cg<'ctx, '_> {
             let st = self.b.build_store(at, *x).s()?;
             self.tbaa(st, "elem")?;
         }
+        let n = match count {
+            Some(c) => self.b.build_int_add(len, c, "").s()?,
+            None => n,
+        };
         let st = self.b.build_store(lenp, n).s()?;
         self.tbaa(st, "header")?;
         let here_end = self.b.get_insert_block().unwrap();
@@ -2630,6 +2811,55 @@ impl<'ctx> Cg<'ctx, '_> {
         let st = self.b.build_store(at, x).s()?;
         self.tbaa(st, "elem")?;
         Ok((p, len, room))
+    }
+
+    /// An IR loop instruction (not one keeping a record's fields in
+    /// registers with `extra` numbers): its last state.
+    pub(crate) fn ir_loop_inst(&mut self, f: &Function, i: &mimic_ir::Inst, ty: Ty, vals: &mut Vec<Option<V<'ctx>>>) -> R<V<'ctx>> {
+        let get = |vals: &Vec<Option<V<'ctx>>>, v: mimic_ir::Val| vals[v.0 as usize].ok_or_else(|| format!("internal compiler error: IR value {v} has no LLVM value"));
+        let Op::Loop { init, var, count, index, done, step, moved, extra } = &i.op else { return Err("internal compiler error: not a loop".into()) };
+        self.loop_open(*var, *index, *count, done.as_ref(), step)?;
+        self.ir_index = *index;
+        self.loop_ranges(i.ty, *init, *var, *count, *index, done.as_ref(), step);
+        let ex = extra.iter().map(|x| get(vals, *x)).collect::<R<Vec<_>>>()?;
+        let init_v = *init;
+        let (init, count) = (get(vals, *init)?, count.map(|c| get(vals, c)).transpose()?);
+        // a state on the heap: the loop holds a reference of its
+        // own (the first state handed over, or retained)
+        let init = match init {
+            V::P(p, true) if !moved => self.own(V::P(p, false))?,
+            V::P(p, false) => self.own(V::P(p, false))?,
+            x => x,
+        };
+        let rec = match i.ty {
+            mimic_ir::Ty::Rec(Ty::Obj(t)) if self.in_place_ok() && mimic_ir::reg_loops().1 && mimic_ir::record_in_registers(*var, i.ty, done.as_ref(), step) => self.reg_fields(t as usize),
+            _ => None,
+        };
+        let v = if let Some(kinds) = rec {
+            let mimic_ir::Ty::Rec(Ty::Obj(t)) = i.ty else { unreachable!() };
+            self.ir_loop_rec(f, t as usize, kinds, init, None, &ex, *var, count, done.as_ref(), step, vals)?.0
+        } else if !extra.is_empty() {
+            return Err("internal compiler error: a loop carrying numbers not kept in registers".into());
+        } else if self.in_place_ok() && mimic_ir::reg_loops().0 && mimic_ir::list_in_registers(*var, i.ty, done.as_ref(), step) {
+            // (inside a loop keeping the list in registers
+            // itself: handed those, giving them back)
+            let from = self.reg_lists.get(&init_v.0).copied().filter(|_| *moved);
+            // (grown from a list made here, staying in the function:
+            // in a stack block of its own when it fits, escape.rs)
+            let stack = match self.stack_of(f, i.dst) {
+                Some(cap) => Some((self.block_of(f, i.dst, cap)?, cap)),
+                None => None,
+            };
+            let (v, regs) = self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals, from, stack)?;
+            if from.is_some() {
+                self.reg_lists.insert(i.dst.0, regs);
+            }
+            v
+        } else {
+            self.ir_loop(f, ty, matches!(i.ty, mimic_ir::Ty::Parts(_)), init, *var, count, done.as_ref(), step, vals)?
+        };
+        self.loop_close();
+        Ok(v)
     }
 
     /// A loop over a state (evolve, settle): the state a phi of its type;
@@ -3317,11 +3547,39 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
             };
         }
-        let i64t = self.ctx.i64_type();
         for (k, cs) in changes {
             let k = *k as usize;
             let RegField::List(mut p, mut n, mut room) = r.fields[k] else { return Err("internal compiler error: a change of a field not a list".into()) };
-            for c in cs {
+            let mut j = 0;
+            while j < cs.len() {
+                // a run of appends of numbers (`push`es, short lists in
+                // registers): one check of the room for all of them
+                let mut group: Vec<(Vec<IntValue<'ctx>>, Option<IntValue<'ctx>>)> = Vec::new();
+                while j < cs.len() {
+                    match &cs[j] {
+                        mimic_ir::Change::Push(x) => group.push((vec![self.to_i64(get(*x)?)?], None)),
+                        mimic_ir::Change::Concat(ys) if matches!(get(*ys)?, V::A(_, El::I64)) => {
+                            let V::A(a, _) = get(*ys)? else { unreachable!() };
+                            let mut xs = Vec::new();
+                            for q in 0..a.get_type().len() {
+                                xs.push(self.to_i64(self.elem_at(a, El::I64, q)?)?);
+                            }
+                            group.push((xs, None));
+                        }
+                        mimic_ir::Change::Short(x) => {
+                            let (xs, cnt) = self.short_parts(get(*x)?)?;
+                            group.push((xs, Some(cnt)));
+                        }
+                        _ => break,
+                    }
+                    j += 1;
+                }
+                if !group.is_empty() {
+                    (p, n, room) = self.reg_append_group((p, n, room), &group)?;
+                    continue;
+                }
+                let c = &cs[j];
+                j += 1;
                 (p, n, room) = match c {
                     mimic_ir::Change::Put(i, x) => {
                         let (i, x) = (self.to_i64(get(*i)?)?, self.to_i64(get(*x)?)?);
@@ -3349,13 +3607,13 @@ impl<'ctx> Cg<'ctx, '_> {
                             t
                         }
                     },
+                    mimic_ir::Change::Short(x) => {
+                        let (xs, cnt) = self.short_parts(get(*x)?)?;
+                        self.reg_short((p, n, room), &xs, cnt)?
+                    }
                     mimic_ir::Change::Fill(x, cnt) => {
                         let (x, cnt) = (self.to_i64(get(*x)?)?, self.to_i64(get(*cnt)?)?);
-                        self.reg_sync(p, n)?;
-                        let f = self.module.get_function("mim_fill_i64_own").unwrap_or_else(|| self.module.add_function("mim_fill_i64_own", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
-                        let l = self.b.build_call(f, &[p.into(), x.into(), cnt.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
-                        let (n2, r2) = self.reg_header(l)?;
-                        (l, n2, r2)
+                        self.reg_fill((p, n, room), x, cnt)?
                     }
                 };
             }
@@ -3755,7 +4013,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// A loop over `done` and `step` starts here: an index of a list made
     /// before it, whose range is known, is checked in the block before it
     /// (loop_check).
-    fn loop_open(&mut self, var: mimic_ir::Val, index: Option<mimic_ir::Val>, count: Option<mimic_ir::Val>, done: Option<&Region>, step: &Region) -> R<()> {
+    pub(crate) fn loop_open(&mut self, var: mimic_ir::Val, index: Option<mimic_ir::Val>, count: Option<mimic_ir::Val>, done: Option<&Region>, step: &Region) -> R<()> {
         // (every value made inside, the states and indices of loops inside
         // it among them)
         fn defs(r: &Region, out: &mut std::collections::HashSet<u32>) {
@@ -3802,7 +4060,7 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(())
     }
 
-    fn loop_close(&mut self) {
+    pub(crate) fn loop_close(&mut self) {
         // (the lists only this loop held: forgotten with it, as IR values
         // are numbered afresh in each function)
         if let Some(l) = self.ir_loops.open.pop() {

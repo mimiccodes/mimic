@@ -1,0 +1,61 @@
+module main
+
+// a variable may take the name of a function of its module: where the
+// variable is in scope, the name is the variable
+
+fn steps(n: i64) -> i64 {
+    n * 2
+}
+
+fn total(xs: [i64]) -> i64 {
+    xs ▷ +/
+}
+
+fn apply(xs: [i64], f: fn(i64) -> i64) -> [i64] {
+    xs ¨ f
+}
+
+fn g(x: i64) -> i64 {
+    x + 1000
+}
+
+// a parameter named like a function
+fn scale(g: i64, xs: [i64]) -> [i64] {
+    xs ¨ (x => x * g)
+}
+
+fn label(v: Option[i64]) -> i64 {
+    match v {
+        Some(total) => total + 1,
+        None => total([1 2]),
+    }
+}
+
+fn main() {
+    let steps = steps(3)
+    print(steps)
+    print(self::steps(5))
+    let total = [1 2 3] ¨ (total => total + 1)
+    print(total)
+    let r = ⍳ 4 ¨ (i => i + steps)
+    print(r)
+    let mut twice = 0
+    for i in 0 ‥ 3 {
+        twice += i
+    }
+    print(twice)
+    // a lambda named like a function, given to a function rewritten for
+    // its argument: the lambda inside its block, the function outside
+    let xs = ⍳ 3
+    if ≢ xs > 2 {
+        let g = x => x * 100
+        print(apply(xs, g))
+        print(g(2))
+    }
+    print(apply(xs, g))
+    print(g(2))
+    print(scale(3, xs))
+    print(scale(g: 2, xs: xs))
+    print(label(Some(4)))
+    print(label(None))
+}

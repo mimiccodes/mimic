@@ -1,0 +1,6 @@
+// expect-error: E0207 expected `←` after `name: Type`
+module main
+fn main() {
+    b: [i64] = [1 2]
+    print(b)
+}

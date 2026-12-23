@@ -1,0 +1,3 @@
+// expect-error: E0702 `concat` has no parameter `axes`
+module main
+fn main() { print(concat([1 2], [3 4], axes: 1)) }

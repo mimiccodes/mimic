@@ -1192,6 +1192,16 @@ impl Walk<'_, '_> {
                                     map_ty(mk.join(kt), mv.join(v))
                                 }
                             }
+                            // `xs[is] = vs` (or one value for them all): a scatter
+                            Some(_) if it.is_some_and(is_index_list) && matches!(cur, Ty::Arr(e, _) if e != El::Char) => {
+                                let Ty::Arr(e, _) = cur else { unreachable!() };
+                                match v {
+                                    Ty::Never => cur,
+                                    s if Ty::of_el(e) == s => cur,
+                                    Ty::Arr(ve, _) if ve == e || (e == El::U8 && ve == El::I64) => cur,
+                                    _ => Ty::Arr(El::Dyn, 0),
+                                }
+                            }
                             // element store: an f64 into an int array promotes it
                             Some(_) => match (cur, v) {
                                 // a variable whose type is not known yet (the
@@ -1393,6 +1403,9 @@ impl Walk<'_, '_> {
                         ("concat", [Ty::Arr(e1 @ (El::I64 | El::F64 | El::Bool | El::U8), _), Ty::Arr(e2, _)]) if e1 == e2 => return Ty::Arr(*e1, 0),
                         // and of two lists of the same kind of rows
                         ("concat", [Ty::Arr(e1 @ El::Rows(_), _), Ty::Arr(e2, _)]) if e1 == e2 => return Ty::Arr(*e1, 0),
+                        // concat(a, b, axis: k) of two lists of the same kind of
+                        // rows: that kind (each pair of rows joined)
+                        ("__concat_axis", [Ty::Arr(e1 @ El::Rows(_), _), Ty::Arr(e2, _), _]) if e1 == e2 => return Ty::Arr(*e1, 0),
                         ("put", [a @ Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), _), Ty::I64 | Ty::Bool, x])
                             if *x == Ty::of_el(*el) || (*el == El::F64 && *x == Ty::I64) =>
                         {
@@ -1838,6 +1851,13 @@ impl Walk<'_, '_> {
                         self.err(Diag::new(&C::TYPE_MISMATCH, format!("a key of this map: expected {}, found {}", show(self.inf.p, mk), show(self.inf.p, kt)), index.span));
                     }
                 }
+                // `xs[is]` with a list of indices: those elements (as `xs ⊇ is`)
+                if is_index_list(kt)
+                    && let Ty::Arr(el, _) = b
+                    && el != El::Char
+                {
+                    return Ty::Arr(el, 0);
+                }
                 match b {
                     Ty::Arr(el, _) => Ty::of_el(el),
                     Ty::Map(id) => match map_kv(id).1 {
@@ -1982,6 +2002,21 @@ impl Walk<'_, '_> {
                             );
                             return Ty::Dyn;
                         }
+                    }
+                }
+                // a text times a whole number: each byte's code multiplied
+                // (`"x" * 3` is `[360]`), never the text repeated, which is
+                // what it reads as (Python's `"x" * 3`)
+                if *op == BinOp::Mul {
+                    let text = |t: Ty| matches!(t, Ty::Arr(El::Char, _));
+                    let whole = |t: Ty| matches!(t, Ty::I64 | Ty::I32);
+                    if (text(a) && whole(b)) || (whole(a) && text(b)) {
+                        self.err(
+                            Diag::new(&C::TYPE_MISMATCH, "a text multiplied by a number: this multiplies the code of each of its bytes, it does not repeat the text", e.span)
+                                .note("a text is a list of bytes: arithmetic on it works on their codes (`\"x\" * 3` is `[360]`)")
+                                .help("to repeat a text, `repeat(s, n)` (`repeat(\"x\", 3)` is `\"xxx\"`); for the codes of its bytes, `bytes::of_text(s) * n`"),
+                        );
+                        return Ty::Dyn;
                     }
                 }
                 binary_ty(*op, a, b)
@@ -2240,11 +2275,25 @@ impl Walk<'_, '_> {
                     return if r == Ty::Never { Ty::Never } else { st };
                 }
                 let b = if args.len() > 1 { self.expr(&args[1]) } else { Ty::Unit };
-                for extra in args.iter().skip(2) {
-                    self.expr(extra);
+                let extra: Vec<Ty> = args.iter().skip(2).map(|x| self.expr(x)).collect();
+                // ∘. ∙ ⍤ ⌹: their checks and results (crate::products)
+                if matches!(prim, Prim::Outer | Prim::Inner | Prim::Rank | Prim::Solve) {
+                    let tys: Vec<Ty> = [a, b].into_iter().take(args.len()).chain(extra).collect();
+                    if tys.contains(&Ty::Never) {
+                        return Ty::Never;
+                    }
+                    if let Some((i, msg)) = crate::products::arg_error(self.inf.p, *prim, args, &tys) {
+                        self.err(Diag::new(&C::TYPE_MISMATCH, msg, args[i].span));
+                        return Ty::Dyn;
+                    }
+                    return crate::products::result_ty(*prim, args, &tys);
                 }
                 if a == Ty::Never || b == Ty::Never {
                     return Ty::Never;
+                }
+                if let Some((i, msg)) = glyph_arg_error(self.inf.p, *prim, a, b) {
+                    self.err(Diag::new(&C::TYPE_MISMATCH, msg, args[i].span));
+                    return Ty::Dyn;
                 }
                 // ⍳ 5: five numbers, a length the compiler knows
                 if *prim == Prim::Iota && args.len() == 1
@@ -2723,6 +2772,159 @@ pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
             let _ = b;
             Ty::Dyn
         }
+        // the array core (0.4.5)
+        Prim::GradeUp | Prim::GradeDown | Prim::Where => Ty::Arr(El::I64, 0),
+        Prim::In => match a {
+            Ty::Arr(El::Char, _) => Ty::Bool, // a string: one value
+            Ty::Arr(..) => Ty::Arr(El::Bool, 0),
+            Ty::Dyn => Ty::Dyn,
+            _ => Ty::Bool,
+        },
+        Prim::IndexOf => match b {
+            Ty::Arr(El::Char, _) => Ty::I64,
+            Ty::Arr(..) => Ty::Arr(El::I64, 0),
+            Ty::Dyn => Ty::Dyn,
+            _ => Ty::I64,
+        },
+        Prim::Select => match (a, b) {
+            (Ty::Arr(El::Char, _), _) => Ty::Dyn,
+            (Ty::Arr(el, _), Ty::Arr(..)) => Ty::Arr(el, 0),
+            (Ty::Arr(el, _), Ty::I64 | Ty::I32) => Ty::of_el(el),
+            _ => Ty::Dyn,
+        },
+        // the same elements, moved: the same list type (and length)
+        Prim::ShiftRight | Prim::ShiftLeft | Prim::Rotate => match a {
+            Ty::Arr(..) => a,
+            _ => Ty::Dyn,
+        },
+        Prim::Encode => match b {
+            Ty::I64 | Ty::I32 => Ty::Arr(El::I64, 0),
+            _ => Ty::Dyn,
+        },
+        Prim::Decode => match b {
+            Ty::Arr(..) => Ty::I64,
+            _ => Ty::Dyn,
+        },
+        Prim::Sqrt => match a {
+            Ty::Arr(..) => Ty::Arr(El::F64, 0),
+            Ty::Dyn => Ty::Dyn,
+            _ => Ty::F64,
+        },
+        // ⌸ is the standard library's `group`: a map
+        Prim::Group => Ty::Dyn,
+        // not yet implemented (E0203 before types are inferred)
+        // a mask as long as the right argument
+        Prim::Find => Ty::Arr(El::Bool, 0),
+        // lists of lists, typed when the rewrite is (mimic_check::glyph_runs)
+        Prim::Windows | Prim::Stencil => Ty::Dyn,
+        // (∘. ∙ ⍤ ⌹: crate::products, from all their arguments)
+        Prim::Rank | Prim::Outer | Prim::Inner | Prim::Solve => Ty::Dyn,
+        // whole values: one truth value
+        Prim::DeepEqual => Ty::Bool,
+    }
+}
+
+/// Can `a ≡ b` ever be true: the same kind of value all the way down?
+/// Numbers of any width and kind compare by value (as `==` does), a list's
+/// length is not part of its type here, and what is not known until the
+/// program runs fits anything.
+pub fn deep_comparable(a: Ty, b: Ty) -> bool {
+    let num = |t: Ty| matches!(t, Ty::I64 | Ty::F64 | Ty::I32 | Ty::F32);
+    match (a, b) {
+        _ if a == b => true,
+        (Ty::Dyn | Ty::Never, _) | (_, Ty::Dyn | Ty::Never) => true,
+        _ if num(a) && num(b) => true,
+        (Ty::Arr(x, _), Ty::Arr(y, _)) => {
+            // text against text, never against numbers
+            if (x == El::Char) != (y == El::Char) {
+                return x == El::Dyn || y == El::Dyn;
+            }
+            x == El::Dyn || y == El::Dyn || deep_comparable(Ty::of_el(x), Ty::of_el(y))
+        }
+        (Ty::Obj(x), Ty::Obj(y)) => {
+            obj_tid(x) == obj_tid(y) && {
+                let (p, q) = (obj_args(x), obj_args(y));
+                p.is_empty() || q.is_empty() || p.iter().zip(&q).all(|(s, t)| deep_comparable(*s, *t))
+            }
+        }
+        (Ty::Tup(x), Ty::Tup(y)) => {
+            let (p, q) = (tuple_elems(x), tuple_elems(y));
+            p.len() == q.len() && p.iter().zip(&q).all(|(s, t)| deep_comparable(*s, *t))
+        }
+        (Ty::Map(x), Ty::Map(y)) => {
+            let ((k1, v1), (k2, v2)) = (map_kv(x), map_kv(y));
+            deep_comparable(k1, k2) && deep_comparable(v1, v2)
+        }
+        _ => false,
+    }
+}
+
+/// Is `t` a list of whole numbers (indices: `xs[is]`, `xs ⊇ is`)?
+pub fn is_index_list(t: Ty) -> bool {
+    matches!(t, Ty::Arr(El::I64 | El::I32 | El::U8, _))
+}
+
+/// What a glyph of the array core says about arguments it cannot take
+/// (`⍸ 3`, `√ "a"`), before it runs: `None` when they fit (or are not
+/// known until the program runs).
+pub fn glyph_arg_error(p: &Program, prim: Prim, a: Ty, b: Ty) -> Option<(usize, String)> {
+    let info = prim.info();
+    let name = format!("`{}` ({})", info.glyph, info.word);
+    let num = |t: Ty| matches!(t, Ty::I64 | Ty::F64 | Ty::I32 | Ty::F32);
+    let int = |t: Ty| matches!(t, Ty::I64 | Ty::I32);
+    let list = |t: Ty| matches!(t, Ty::Arr(..)) && t != Ty::Arr(El::Char, 0);
+    let known = |t: Ty| !matches!(t, Ty::Dyn | Ty::Never | Ty::Arr(El::Dyn, _));
+    let ints = |t: Ty| matches!(t, Ty::Arr(El::I64 | El::I32 | El::U8 | El::Bool, _));
+    // `xs ⌺ (k, f, fill)`: the fill is put where a read falls past an
+    // edge, so it is of the elements' type (of a list of rows, the rows')
+    if prim == Prim::Stencil
+        && known(a)
+        && list(a)
+        && let Ty::Tup(id) = b
+    {
+        let parts = tuple_elems(id);
+        if !matches!(parts.len(), 2 | 3) {
+            return Some((1, format!("{name} takes a size and a function, and a fill if one is wanted: `img ⌺ (3, f)` or `img ⌺ (3, f, 0)`, not {}", show(p, b))));
+        }
+        let el = match a {
+            Ty::Arr(El::Rows(r), _) => match rows_of(r) {
+                Ty::Arr(e, _) => Ty::of_el(e),
+                _ => Ty::Dyn,
+            },
+            Ty::Arr(e, _) => Ty::of_el(e),
+            _ => Ty::Dyn,
+        };
+        if let [_, _, fill] = parts[..]
+            && known(fill)
+            && known(el)
+            && fill != el
+        {
+            return Some((1, format!("{name}'s fill stands for a read past an edge, so it is of the elements' type, {}, not {}", show(p, el), show(p, fill))));
+        }
+    }
+    match prim {
+        Prim::GradeUp | Prim::GradeDown if known(a) && !list(a) => Some((0, format!("{name} takes a list, not {}", show(p, a)))),
+        Prim::Where if known(a) && !ints(a) => Some((0, format!("{name} takes a list of truth values (or counts), not {}", show(p, a)))),
+        Prim::In if known(b) && !matches!(b, Ty::Arr(..)) => Some((1, format!("{name} looks in a list, not {}", show(p, b)))),
+        Prim::IndexOf if known(a) && !list(a) => Some((0, format!("{name} looks in a list, not {}", show(p, a)))),
+        Prim::Select if known(a) && !list(a) => Some((0, format!("{name} takes its elements from a list, not {}", show(p, a)))),
+        Prim::Select if known(b) && !int(b) && !is_index_list(b) => Some((1, format!("{name} takes an index or a list of indices, not {}", show(p, b)))),
+        Prim::ShiftRight | Prim::ShiftLeft | Prim::Rotate if known(a) && !list(a) => Some((0, format!("{name} moves the elements of a list, not of {}", show(p, a)))),
+        Prim::ShiftRight | Prim::ShiftLeft if known(b) && !int(b) && !matches!(b, Ty::Tup(_)) => Some((1, format!("{name} takes a whole number of places (or `(n, fill)`), not {}", show(p, b)))),
+        Prim::Rotate if known(b) && !int(b) => Some((1, format!("{name} takes a whole number of places, not {}", show(p, b)))),
+        Prim::Encode if known(a) && !ints(a) => Some((0, format!("{name} takes a list of whole-number radices on its left (`[24 60 60] ⊤ n`), not {}", show(p, a)))),
+        Prim::Encode if known(b) && !int(b) && !ints(b) => Some((1, format!("{name} encodes a whole number (or each of a list of them), not {}", show(p, b)))),
+        Prim::Decode if known(a) && !int(a) && !ints(a) => Some((0, format!("{name} takes a whole-number base or a list of radices on its left, not {}", show(p, a)))),
+        Prim::Decode if known(b) && !ints(b) => Some((1, format!("{name} takes a list of whole-number digits on its right, not {}", show(p, b)))),
+        Prim::Find if known(a) && !matches!(a, Ty::Arr(..)) => Some((0, format!("{name} looks for a list or a text (`[1 2] ⍷ xs`), not {}", show(p, a)))),
+        Prim::Find if known(b) && !matches!(b, Ty::Arr(..)) => Some((1, format!("{name} looks in a list or a text, not {}", show(p, b)))),
+        Prim::Windows if known(a) && !matches!(a, Ty::Arr(..)) => Some((0, format!("{name} takes the windows of a list or a text, not of {}", show(p, a)))),
+        Prim::Windows if known(b) && !int(b) => Some((1, format!("{name} takes a whole-number window length (`xs ↕ 3`), not {}", show(p, b)))),
+        Prim::Stencil if known(a) && !list(a) => Some((0, format!("{name} takes a list or a list of rows, not {}", show(p, a)))),
+        Prim::Stencil if known(b) && !matches!(b, Ty::Tup(_)) => Some((1, format!("{name} takes a size and a function: `img ⌺ (3, f)` (or `img ⌺ (3, f, fill)`), not {}", show(p, b)))),
+        Prim::Sqrt if known(a) && !num(a) && !matches!(a, Ty::Arr(El::I64 | El::F64 | El::I32 | El::F32 | El::U8, _)) => Some((0, format!("{name} takes a number or a list of numbers, not {}", show(p, a)))),
+        Prim::DeepEqual if !deep_comparable(a, b) => Some((1, format!("{name} compares two values of the same kind, but this compares {} with {}: it could never be true", show(p, a), show(p, b)))),
+        _ => None,
     }
 }
 

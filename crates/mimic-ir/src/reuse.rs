@@ -168,7 +168,7 @@ impl Cx<'_> {
                     return (Src::Known(self.get(*v)), false);
                 }
                 if let Some((_, cs)) = changes.iter().find(|c| c.0 == k) {
-                    if !cs.iter().all(|c| matches!(c, Change::Push(_) | Change::Concat(_) | Change::Fill(..))) {
+                    if !cs.iter().all(|c| matches!(c, Change::Push(_) | Change::Concat(_) | Change::Fill(..) | Change::Short(_))) {
                         return here;
                     }
                     return (self.field(*base, k, depth + 1).0, true);
@@ -330,7 +330,7 @@ pub(crate) fn rename(op: &mut Op, m: &HashMap<Val, Val>) {
                             g(a);
                             g(b);
                         }
-                        Change::Push(a) | Change::Concat(a) => g(a),
+                        Change::Push(a) | Change::Concat(a) | Change::Short(a) => g(a),
                     }
                 }
             }

@@ -1,0 +1,17 @@
+module main
+
+// `let … else { … }` may end its block with `panic`, which never returns
+// (gaps row), as well as with `return`.
+
+fn first(xs: [i64]) -> Option[i64] { if ≢ xs > 0 { Some(xs[0]) } else { None } }
+
+fn need(xs: [i64]) -> i64 {
+    let x = first(xs) else { panic("empty") }
+    x * 2
+}
+
+fn main() {
+    let y = first([7 8]) else { panic("none") }
+    print(y)
+    print(need([21]))
+}

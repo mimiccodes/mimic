@@ -1,0 +1,7 @@
+// expect-panic: concat: along axis 1, shapes [2 3] and [3 2] must agree on every other axis (axis 0: 2 and 3)
+module main
+fn main() {
+    let m = ⍳ 6 ⥊ [2 3]
+    let n = ⍳ 6 ⥊ [3 2]
+    print(concat(m, n, axis: 1))
+}

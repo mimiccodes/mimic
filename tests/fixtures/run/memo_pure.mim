@@ -1,0 +1,54 @@
+module main
+
+// A pure function of small integers or truth values, doing real work, keeps
+// a table of its results (memo.rs): the same output with or without it, on
+// one thread or many; functions with effects are run at every call.
+
+// pure, a loop of steps, called with 4 different arguments in a parallel map
+fn work(k: i64) -> i64 {
+    (⍳ 5000 ¨ (i => (i * k + 7) % 1013)) ▷ +/
+}
+
+// two arguments and a truth value: a table of 3 × 5 × 2
+fn mix(a: i64, b: i64, up: bool) -> f64 {
+    let s = (⍳ 100 ¨ (i => i * a - b)) ▷ +/
+    if up { s * 0.5 } else { 0.0 - s * 0.25 }
+}
+
+// recursion: each smaller argument remembered too (its range known:
+// 0 … 30, the arguments below kept at 0 or more)
+fn fib(n: i64) -> i64 {
+    if n < 2 { n } else { fib((n - 1) ⌈ 0) + fib((n - 2) ⌈ 0) }
+}
+
+// recursion with an argument of no known range: not remembered, still right
+fn fib2(n: i64) -> i64 {
+    if n < 2 { n } else { fib2(n - 1) + fib2(n - 2) }
+}
+
+// effects: printed every time, never remembered
+fn noisy(k: i64) -> i64 {
+    print("noisy {k}")
+    (⍳ 10 ¨ (i => i + k)) ▷ +/
+}
+
+// random numbers: a different value each call, never remembered
+fn draw(k: i64) -> i64 {
+    (⍳ 4 ¨ (i => random::int(0, 1000000))) ▷ +/ + k
+}
+
+fn main() {
+    let rs = ⍳ 2000 ¨ (i => work(i % 4))
+    print(rs ▷ +/)
+    print(rs[0 ‥ 8])
+    let ms = ⍳ 600 ¨ (i => mix(i % 3, i % 5, i % 2 == 0))
+    print(ms ▷ +/)
+    print(⍳ 62 ¨ (i => fib(i % 31)) ▷ +/)
+    print(fib(30))
+    print(⍳ 20 ¨ (i => fib2(i)))
+    let ns = ⍳ 6 ¨ (i => noisy(i % 2))
+    print(ns)
+    let ds = ⍳ 40 ¨ (i => draw(i % 2))
+    let same = (ds ¨ (d => if d == ds[0] { 1 } else { 0 })) ▷ +/
+    print(same < 5)
+}

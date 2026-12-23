@@ -101,6 +101,7 @@ fn main() {
 How the pieces work:
 * **The pipe.** `▷` (or `|>`) passes the value on its left as the first argument of what follows: `xs ▷ take(3)` is `take(xs, 3)`.
 * **Prefix primitives** bind to the next value only: `⍳ 5 + 1` is `(⍳ 5) + 1`.
+* **Signs.** After a glyph, `-` is the sign of what follows: `xs ↓ -1` drops the last element, the same as `xs ↓ ¯1`.
 
 ## Typing glyphs
 
@@ -122,7 +123,7 @@ Run `mimic glyphs` to see the full table of glyphs, words and digraphs.
 
 ## Keywords have glyphs too
 
-Every keyword has a glyph as well: `ƒ` for `fn`, `⍰` for `if`, `⋄` for `else`, `⏎` for `return`, `⊡` for `type`, `⊨` for `match`, `⇑` for `pub` and so on ([the full table](../syntax.md#keyword-glyphs)). Write whichever reads better; `mimic fmt` turns them all back into words.
+Every keyword has a glyph as well: `ƒ` for `fn`, `⍰` for `if`, `⋄` for `else`, `⏎` for `return`, `⊡` for `type`, `⊨` for `match`, `⇑` for `pub` and so on ([the full table](../syntax.md#keyword-glyphs)). Write whichever reads better; `mimic fmt` turns them all back into words, and `mimic fmt --glyphs` writes `§`, `ƒ`, `←`, `↩` and `⍝` for `module`, `fn`, `let … =`, a reassignment's `=` and `//`.
 
 ```mimic run
 § main

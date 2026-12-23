@@ -1,0 +1,156 @@
+module main
+
+// loops keeping the running values of numbers that only gather (a scan:
+// `push(ys, s)`, `ys[i] = s`) run over the cores in two passes with nothing
+// written for it; each list must be what one thread writes (whole numbers
+// wrap the same in any grouping), and loops that cannot be split run in
+// order as written.
+
+fn h(i: i64) -> i64 {
+    (i * 2654435761 + 12345) % 1000003
+}
+
+fn digest(ys: [i64]) -> i64 {
+    let mut d = 0
+    for i in 0 ‥ ≢ ys {
+        d = (d * 31 + ys[i]) % 1000000007
+    }
+    d
+}
+
+// a running sum pushed
+fn running(n: i64) -> [i64] {
+    let mut s = 0
+    let mut ys = ⍬
+    for i in 0 ‥ n {
+        s += h(i)
+        ys = push(ys, s)
+    }
+    ys
+}
+
+// pushed onto a list that has numbers already, the sum read after
+fn onto(xs: [i64], n: i64) -> ([i64], i64) {
+    let mut s = 7
+    let mut ys = xs
+    for i in 0 ‥ n {
+        s += i % 9
+        ys = push(ys, s)
+    }
+    (ys, s)
+}
+
+// a running maximum written in place, from 3 on
+fn running_max(n: i64) -> [i64] {
+    let mut m = ¯1
+    let mut ys = 0 ⥊ [n]
+    for i in 3 ‥ n {
+        m = m ⌈ h(i)
+        ys[i] = m
+    }
+    ys
+}
+
+// the value before each step (an exclusive scan), two numbers gathering
+fn before(n: i64) -> ([i64], i64, i64) {
+    let mut s = 0
+    let mut c = 0
+    let mut ys = 0 ⥊ [n]
+    for i in 0 ‥ n {
+        ys[i] = s
+        s += h(i)
+        if h(i) % 3 == 0 { c += 1 }
+    }
+    (ys, s, c)
+}
+
+// wraps past the largest number, as one thread does
+fn wrapping(n: i64) -> [i64] {
+    let mut p = 1
+    let mut ys = ⍬
+    for i in 0 ‥ n {
+        p = p * (h(i) | 1)
+        ys = push(ys, p)
+    }
+    ys
+}
+
+fn bits(n: i64) -> [i64] {
+    let mut x = 0
+    let mut ys = ⍬
+    for i in 0 ‥ n {
+        x = x ^ h(i)
+        ys = push(ys, x)
+    }
+    ys
+}
+
+// written at an offset, into a longer list
+fn shifted(n: i64, at: i64) -> [i64] {
+    let mut s = 0
+    let mut ys = 5 ⥊ [n + at + 3]
+    for i in 0 ‥ n {
+        s -= i % 4
+        ys[i + at] = s
+    }
+    ys
+}
+
+// not split: floats (kept in order, to the last bit)
+fn float_running(n: i64) -> [f64] {
+    let mut s = 0.1
+    let mut ys: [f64] = []
+    for i in 0 ‥ n {
+        s += (i % 8) * 0.37
+        ys = push(ys, s)
+    }
+    ys
+}
+
+// not split: pushed under a condition
+fn some_running(n: i64) -> [i64] {
+    let mut s = 0
+    let mut ys = ⍬
+    for i in 0 ‥ n {
+        s += h(i)
+        if i % 3 == 0 { ys = push(ys, s) }
+    }
+    ys
+}
+
+// not split: the condition reads the running value
+fn capped(n: i64) -> [i64] {
+    let mut s = 0
+    let mut ys = ⍬
+    for i in 0 ‥ n {
+        if s < 1000000 { s += h(i) } else { s = 0 }
+        ys = push(ys, s)
+    }
+    ys
+}
+
+fn main() {
+    let ys = running(17000)
+    print([≢ ys, ys[0], ys[16383], ys[16384], ys[16999], digest(ys)])
+    print(running(10))
+    print(running(0))
+    let base = [1 2 3]
+    let (zs, s) = onto(base, 17000)
+    print([≢ zs, zs[0], zs[2], zs[3], zs[16999], s, digest(zs)])
+    print(base)
+    let ms = running_max(20000)
+    print([ms[0], ms[2], ms[3], ms[19999], digest(ms)])
+    let (bs, t, c) = before(20000)
+    print([bs[0], bs[1], bs[19999], t, c, digest(bs)])
+    let ws = wrapping(5000)
+    print([ws[4999], digest(ws)])
+    print(digest(bits(5000)))
+    let sh = shifted(20000, 2)
+    print([≢ sh, sh[0], sh[1], sh[2], sh[20001], sh[20002], digest(sh)])
+    let fs = float_running(3000)
+    print([fs[0], fs[2999]])
+    print(digest(some_running(3000)))
+    print(digest(capped(3000)))
+    // (inside a parallel map: each call's chunks run on its own core)
+    print(⍳ 4 ¨ (k => digest(running(5000 + k))))
+}

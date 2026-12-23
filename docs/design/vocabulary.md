@@ -4,7 +4,7 @@ description: The glyphs, words and digraphs added in 0.4.5 to 0.4.7, what each m
 ---
 # Vocabulary design (stage 0.4)
 
-**Status: draft for review.** Nothing here is implemented yet. It is the plan for steps 0.4.5 (the array core), 0.4.6 (numbers) and 0.4.7 (bits, bytes and small vectors) in [versions.md](../versions.md).
+**Status:** the array core's glyphs (0.4.5) parse, format and have manual pages; all of them run (see [syntax.md](../syntax.md#the-array-core-045)). The rest of this page is a draft for review. It is the plan for steps 0.4.5 (the array core), 0.4.6 (numbers) and 0.4.7 (bits, bytes and small vectors) in [versions.md](../versions.md).
 
 ## Principles
 
@@ -16,29 +16,34 @@ description: The glyphs, words and digraphs added in 0.4.5 to 0.4.7, what each m
 
 ## The array core (0.4.5)
 
-Digraphs are case-sensitive (`\M` and `\m` are both taken today); none below clashes with an existing one.
+Digraphs are case-sensitive. The words and digraphs first proposed here were changed where they clashed with what exists now: the digraphs `\A \D \w \E \F \I \L \O \W \B \V` became keywords' (`as`, `mut`, `with`, `extern`, `for`, `use`, `return`, `while`, `unsafe`, `break`, `trusted`), and a primitive's word is reserved, so a word that programs and the standard library use as a name (`find`, `select`, `rank`, `windows`, `encode`, `decode`, `solve`, `inner`, `grade`) would have stopped them compiling. `in` stays: it is also the word `for` reads (`for x in xs`, `∀ x ∊ xs`). `group` is the standard library's `group(keys, values)`, which `⌸` is. The owner approved these words and digraphs on 2026-12-20.
 
 | Glyph | Word | Digraph | Arity | Meaning | Fuses as |
 |---|---|---|---|---|---|
-| `⍋` | `grade` | `\A` | 1 | the indices that sort a list ascending (stable) | a parallel sort of indices; `xs ⊇ ⍋ xs` is `sort(xs)` |
-| `⍒` | `grade_down` | `\D` | 1 | the same, descending | as `⍋` |
-| `⍸` | `where` | `\w` | 1 | the indices where a list of truth values is true | the `⌿` machinery: counts per chunk, then a parallel write |
-| `∊` | `in` | `\E` | 2 | for each element of the left, whether it occurs in the right | a hash set of the right (or a sorted search), then a map |
-| `⍷` | `find` | `\F` | 2 | where the left list occurs as a run in the right (a mask) | a map over positions comparing a window |
-| `⊐` | `index_of` | `\I` | 2 | for each element of the right, its first position in the left (or the length) | a hash index of the left, then a map |
-| `⊇` | `select` | `\L` | 2 | `xs ⊇ is`: the elements (rows, cells) of `xs` at the indices `is` | a gather inside the consuming loop |
+| `⍋` | `grade_up` | `\+` | 1 | the indices that sort a list ascending (stable) | a parallel sort of indices; `xs ⊇ ⍋ xs` is `sort(xs)` |
+| `⍒` | `grade_down` | `\-` | 1 | the same, descending | as `⍋` |
+| `⍸` | `where` | `\@` | 1 | the indices where a list of truth values is true | the `⌿` machinery: counts per chunk, then a parallel write |
+| `∊` | `in` | `\n` | 2 | for each element of the left, whether it occurs in the right | a hash set of the right (or a sorted search), then a map |
+| `⍷` | `occurs` | `\h` | 2 | where the left list occurs as a run in the right (a mask) | a map over positions comparing a window |
+| `⊐` | `index_of` | `\l` | 2 | for each element of the right, its first position in the left (or the length) | a hash index of the left, then a map |
+| `⊇` | `select_at` | `\j` | 2 | `xs ⊇ is`: the elements (rows, cells) of `xs` at the indices `is` | a gather inside the consuming loop |
 | `⌸` | `group` | `\G` | 2 | `keys ⌸ values`: the values grouped by key, keys in order of first appearance | a parallel hash grouping |
-| `⍤` | `rank` | `\n` | 2 | `f ⍤ k`: `f` applied to every cell of rank `k` (rows of a matrix, pixels of an image, matrices of a stack) | nested maps; rank polymorphism for every function |
-| `∘.` | `outer` | `\O` | 2 | `xs ∘.f ys`: `f` of every pair, as a matrix (`∘.×` is the multiplication table) | a 2-D map |
-| `·` | `inner` | `\N` | 2 | `f · g`: the inner product (`+ · ×` is the matrix product; `⌈ · +` is a shortest-path step) | `+ · ×` lowers to `⊠`; others to a blocked map and reduction |
-| `↕` | `windows` | `\W` | 2 | `xs ↕ n`: every run of `n` neighbours, as a view (no copy) | reads at offsets inside the consuming loop |
-| `⌺` | `stencil` | `\Z` | 2 | `img ⌺ (3, f)`: `f` of each neighbourhood, edges clamped (or a fill given) | one map reading neighbours; tiled for the cache |
-| `«` `»` | `shift_left`, `shift_right` | `\[` `\]` | 2 | shift by one or `n`, filling with a value | reads at an offset, or the fill |
-| `⊖` | `rotate` | `\Q` | 2 | rotate along an axis (`⌽` stays: reverse) | reads at a rotated index |
-| `⊤` | `encode` | `\B` | 2 | a number as digits in a base or mixed radix (`[24 60 60] ⊤ 3661`) | a map |
-| `⊥` | `decode` | `\b` | 2 | digits back to a number (`2 ⊥ bits`) | a reduction |
-| `⌹` | `solve` | `\V` | 1, 2 | `⌹ m`: the inverse; `b ⌹ m`: the solution of `m x = b` (least squares when not square) | LAPACK where present, else Mimic's blocked kernel |
+| `⍤` | `at_rank` | `\J` | 2 | `m ⍤ k`: the cells of rank `k` (rows of a matrix, pixels of an image, matrices of a stack), for `¨` | nested maps; rank polymorphism for every function |
+| `∘.` | `outer_product` | `\*` | 3 | `xs ∘.f ys`: `f` of every pair, as a matrix (`∘.×` is the multiplication table) | a 2-D map |
+| `∙` | `inner_product` | `\N` | 4 | `a f∙g b`: the inner product (`a +∙× b` is the matrix product; `⌈∙+` is a shortest-path step); approved 2026-11-28 | `+∙×` lowers to `⊠`; others to a blocked map and reduction |
+| `↕` | `sliding` | `\8` | 2 | `xs ↕ n`: every run of `n` neighbours, as a view (no copy) | reads at offsets inside the consuming loop |
+| `⌺` | `stencil` | `\Z` | 2 | `img ⌺ (3, f)`: `f` of each neighbourhood, edges clamped, or `img ⌺ (3, f, fill)` with `fill` read past them | one map reading neighbours; tiled for the cache |
+| `»` `«` | `shift_right`, `shift_left` | `\]` `\[` | 2 | shift by `n`, filling with the elements' zero or a value given (`xs » (n, fill)`); approved 2026-11-28 | reads at an offset, or the fill |
+| `⊖` | `rotate` | `\Q` | 2 | rotate (`⌽` stays: reverse) | reads at a rotated index |
+| `⊤` | `encode_base` | `\2` | 2 | a number as digits in a base or mixed radix (`[24 60 60] ⊤ 3661`) | a map |
+| `⊥` | `decode_base` | `\b` | 2 | digits back to a number (`2 ⊥ bits`) | a reduction |
+| `⌹` | `matdiv` | `\4` | 1, 2 | `⌹ m`: the inverse; `b ⌹ m`: the solution of `m x = b` (least squares when not square) | LAPACK where present, else Mimic's blocked kernel |
 | `√` | `sqrt` | `\q` | 1 | the square root (the same as `math::sqrt`) | one instruction |
+| `≡` | `deep_equal` | `\3` | 2 | `a ≡ b`: whether two values are the same whole value, one truth value (numbers, texts, lists of any depth, records, tuples, variants, maps); NaN is `≡` to nothing; two kinds that could never be equal are an error when checking. Added to 0.4.5 by the owner (2026-12-21), for the gap that `==` on lists is element by element | the runtime's structural comparison, stopping at the first difference |
+
+The word and digraph of `≡` were chosen by the owner on 2026-12-21: `deep_equal` and `\3`. The first proposal, `same` and `\=`, clashed with what exists: `same` is a name in the standard library (a function of the `ui` module), in eight corpus programs and in many tests, and a primitive's word is reserved; `\=` is already the digraph of `↩` (and `+\=` of `+↩`).
+
+Scatter, `xs[is] = vs`, and slices, `xs[a ‥ b]`, are indexing forms with no glyph of their own (the owner agreed, 2026-11-28).
 
 ## Numbers (0.4.6)
 
@@ -71,9 +76,9 @@ Digraphs are case-sensitive (`\M` and `\m` are both taken today); none below cla
 
 ## Open questions
 
-1. **The inner product's glyph.** APL writes `+.×`; `⍟` was suggested first but means the logarithm in APL. Proposed: `·` (`+ · ×`). Alternatives: a word only (`inner(+, ×)`).
-2. **The outer product's form.** `∘.f` (APL) reads as one glyph with a function after it; or a word only (`outer(f)`).
-3. **`«` and `»`** are small in some fonts; `⇠` and `⇢` are alternatives.
+1. **The inner product's glyph.** Decided (2026-11-28): `∙`, between two functions (`a +∙× b`).
+2. **The outer product's form.** `∘.f` (APL), one glyph followed by a function, as parsed since 0.4.5; `outer_product` in words.
+3. **`«` and `»`** are small in some fonts; `⇠` and `⇢` are alternatives. (`«` and `»` were approved, 2026-11-28.)
 4. **Ket literals** for quantum code (`|0⟩`, `|ψ⟩`): decided with `quantum::` in stage 0.7.
 5. **Tacit trains** (`(+/ ÷ ≢)` as an average) and user-defined operators: powerful, but more to learn; proposed for the language-completion stage (0.12).
 6. **Which of these also get net rules** (for pure recursive code on interaction nets): at least `⊇`, `⊤`, `⊥`, `√`.

@@ -65,4 +65,95 @@ impl<'ctx> Cg<'ctx, '_> {
         self.into_queue.push(k.clone());
         Ok(f)
     }
+
+    /// Whether the text `k` gives may be appended to a join's text by a
+    /// `.join` version of it: a function of the program's own (not a
+    /// constant), giving a text, whose body leaves only at its end (no
+    /// `return`, `let … else` or loop: its last expression is its text)
+    /// and ends in pieces to append (`w + " "`, an interpolation, an `if`
+    /// of them). `join(⍳ n ¨ (i => piece(words, i)), "")` made a text for
+    /// each piece, appended it and let it go: 131,072 small texts for
+    /// `huffman`'s input, two thirds of its time.
+    pub(crate) fn join_fn_ok(&mut self, k: &Key) -> bool {
+        let FnKind::User(d) = &self.p.fns[k.0].kind else { return false };
+        if d.is_const || self.kind_for(k.0) != Kind::Plain {
+            return false;
+        }
+        if !self.spec(k).is_ok_and(|s| s.ret == Ty::Arr(El::Char, 0)) {
+            return false;
+        }
+        fn leaves(b: &Block) -> bool {
+            let mut bad = false;
+            let mut inner = |x: &Expr| match &x.kind {
+                ExprKind::If { then, .. } => bad |= leaves(then),
+                ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Arms { body: b, .. } => bad |= leaves(b),
+                _ => {}
+            };
+            for s in &b.stmts {
+                match s {
+                    Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } | Stmt::Expr(value) => value.walk(&mut inner),
+                    Stmt::Assign { index, value, .. } => {
+                        if let Some(i) = index {
+                            i.walk(&mut inner);
+                        }
+                        value.walk(&mut inner);
+                    }
+                    Stmt::Return(..) | Stmt::LetElse { .. } | Stmt::While { .. } | Stmt::Break(_) => return true,
+                }
+            }
+            if let Some(t) = &b.tail {
+                t.walk(&mut inner);
+            }
+            bad
+        }
+        // (the pieces by their form: an end that is one value whole gains
+        // nothing from it)
+        fn pieces(e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::Binary { op: BinOp::Add, .. } | ExprKind::Interp(_) => true,
+                ExprKind::If { then, els: Some(els), .. } => then.tail.as_deref().is_some_and(pieces) || pieces(els),
+                ExprKind::Block(b) => b.tail.as_deref().is_some_and(pieces),
+                _ => false,
+            }
+        }
+        !leaves(&d.body) && d.body.tail.as_deref().is_some_and(pieces)
+    }
+
+    /// The `.join` version of `k` (join_fn_ok), declared on first use: its
+    /// parameters, then the text appended to (handed over), the separator
+    /// and whether the separator is left out; it gives that text back.
+    pub(crate) fn request_join(&mut self, k: &Key) -> R<FunctionValue<'ctx>> {
+        if let Some(f) = self.join_fns.get(k) {
+            return Ok(*f);
+        }
+        let s = self.spec(k)?;
+        let base = self.fn_type(&s.params, s.ret);
+        let mut ps: Vec<BasicMetadataTypeEnum> = base.get_param_types();
+        ps.extend::<[BasicMetadataTypeEnum; 3]>([self.ptr.into(), self.ptr.into(), self.ctx.i32_type().into()]);
+        let name = format!("{}${}.join", self.p.fns[k.0].symbol, ty_suffix(&k.1));
+        let f = self.module.add_function(&name, self.ptr.fn_type(&ps, false), Some(Linkage::Internal));
+        self.join_fns.insert(k.clone(), f);
+        self.join_queue.push(k.clone());
+        Ok(f)
+    }
+
+    /// The end of a `.join` version's body: its pieces appended to `acc`
+    /// (the separator first unless `first`), as a join's own body's are;
+    /// anything else made whole and appended.
+    pub(crate) fn join_tail(&mut self, e: &Expr, acc: PointerValue<'ctx>, sep: PointerValue<'ctx>, first: IntValue<'ctx>) -> R<V<'ctx>> {
+        let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let decl = |cg: &Self, name: &str, ft: inkwell::types::FunctionType<'ctx>| cg.module.get_function(name).unwrap_or_else(|| cg.module.add_function(name, ft, Some(Linkage::External)));
+        let add = decl(self, "mim_text_join_add", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), self.ptr.into(), i32t.into()], false));
+        let add_char = decl(self, "mim_text_join_char", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), self.ptr.into(), i32t.into()], false));
+        let add_int = decl(self, "mim_text_join_i64", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), self.ptr.into(), i32t.into()], false));
+        if let Some(pieces) = self.letter_body("", e) {
+            let r = self.join_pieces(&pieces, acc, first, V::P(sep, false), add, add_char, add_int)?;
+            return Ok(V::P(r, true));
+        }
+        let v = self.expr(e)?;
+        let v = self.boxed(v)?;
+        let r = self.b.build_call(add, &[acc.into(), self.basic(v).into(), sep.into(), first.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        self.drop_tmp(v)?;
+        Ok(V::P(r, true))
+    }
 }

@@ -1,0 +1,23 @@
+module main
+
+type V = (i64, i64, i64, i64)
+type Pair[A, B] = (A, B)
+type Edge = (V, f64)
+
+fn add(a: V, b: V) -> V {
+    (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3)
+}
+
+fn first[A, B](p: Pair[A, B]) -> A {
+    p.0
+}
+
+fn main() {
+    let v: V = (1, 2, 3, 4)
+    let w = add(v, v)
+    print("{w.0} {w.3}")
+    let p: Pair[str, i64] = ("a", 1)
+    print(first(p))
+    let es: [Edge] = [((1, 1, 1, 1), 0.5)]
+    print(≢ es)
+}

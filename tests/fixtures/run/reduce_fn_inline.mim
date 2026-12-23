@@ -1,0 +1,43 @@
+module main
+
+// A function that is one reduction over a map (`⍳ ≢ xs ¨ (i => …) ▷ +/`,
+// `gather(|)`, `⌈/`) is put where it is called, and its parallel way (more
+// than 64 elements) is a function of its own that writes nothing its
+// caller reads when the elements only read lists: a loop calling it reads
+// the lists it is lent once, not at every call. Lists of a few elements
+// and of thousands, a list the loop changes in place between the calls,
+// floats, and elements that make texts (the parallel way not marked).
+// Its loops have counts known when compiling over a record written out:
+// a function whose list's length is known (6 here) is not forced inline,
+// so LLVM does not write those loops out whole (it compiled for minutes)
+
+type N = { lo: [i64], hi: [i64], to: [i64] }
+
+fn step(n: N, cur: i64, c: i64) -> i64 {
+    ⍳ ≢ n.lo ¨ (s => if (cur >>> s) & 1 == 1 and n.lo[s] <= c and c <= n.hi[s] { 1 << n.to[s] } else { 0 }) ▷ gather((a, b) => a | b)
+}
+
+fn weight(xs: [i64], k: i64) -> i64 { ⍳ ≢ xs ¨ (i => xs[i] * (i % k + 1)) ▷ +/ }
+
+fn top(xs: [f64], s: f64) -> f64 { ⍳ ≢ xs ¨ (i => xs[i] * s) ▷ ⌈/ }
+
+fn lens(ws: [str]) -> i64 { ⍳ ≢ ws ¨ (i => ≢ (ws[i] + "!")) ▷ +/ }
+
+fn main() {
+    let n = N { lo: [0 3 5 1 7 2], hi: [4 6 9 2 9 5], to: [1 2 3 4 5 0] }
+    let (_, live) = (0, 1) ▷ settle(s => (s.0 + 1, step(n, s.1 | 1, s.0 % 10)), s => s.0 == 1000)
+    print(live)
+    let big = ⍳ 5000 ¨ (i => i * 7 % 13)
+    let (_, w) = (0, 0) ▷ settle(s => (s.0 + 1, s.1 + weight(big, s.0 % 7 + 1)), s => s.0 == 200)
+    print(w)
+    let (_, xs, t) = (0, ⍳ 100 ¨ (i => i), 0) ▷ settle(s => (s.0 + 1, put(s.1, s.0 % 100, s.0 * 3), s.2 + weight(s.1, 5)), s => s.0 == 300)
+    print("{t} {xs ▷ +/}")
+    let (_, ys, u) = (0, ⍳ 3000 ¨ (i => i % 17), 0) ▷ settle(s => (s.0 + 1, put(s.1, s.0 * 37 % 3000, s.0), s.2 + weight(s.1, 3)), s => s.0 == 50)
+    print("{u} {ys ▷ +/}")
+    let fs = ⍳ 2000 ¨ (i => (i % 101) / 2.0)
+    let (_, m) = (0, 0.0) ▷ settle(s => (s.0 + 1, s.1 + top(fs, (s.0 % 3) / 1.0 - 1.0)), s => s.0 == 30)
+    print(m)
+    let ws = ⍳ 500 ¨ (i => "w{i % 37}")
+    let (_, l) = (0, 0) ▷ settle(s => (s.0 + 1, s.1 + lens(ws)), s => s.0 == 20)
+    print(l)
+}

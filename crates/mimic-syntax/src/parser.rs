@@ -253,6 +253,26 @@ fn for_loop(var: String, iter: Expr, body: Block, span: Span) -> Stmt {
 /// hidden `let` (`__k<pos>`), when the place is read as well as written.
 fn assign(target: Expr, op: Option<BinOp>, value: Expr, span: Span) -> PResult<Stmt> {
     let simple = |e: &Expr| matches!(&e.kind, ExprKind::Path(p) if p.len() == 1);
+    // `(t, x) = f(t)`: the tuple taken apart into hidden names, then each
+    // place assigned (`_` skips an element; a place may be a tuple again)
+    if op.is_none()
+        && let ExprKind::Tuple(places) = target.kind
+    {
+        let key = format!("__t{}_{}", span.start, target.span.start);
+        let names: Vec<String> = places
+            .iter()
+            .enumerate()
+            .map(|(i, e)| if matches!(&e.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == "_") { "_".to_string() } else { format!("{key}_{i}") })
+            .collect();
+        let mut stmts = vec![Stmt::LetTuple { names: names.clone(), value, span }];
+        for (e, n) in places.into_iter().zip(names) {
+            if n != "_" {
+                let sp = e.span;
+                stmts.push(assign(e, None, Expr { kind: ExprKind::Path(vec![n]), span: sp }, span)?);
+            }
+        }
+        return Ok(Stmt::Expr(Expr { kind: ExprKind::Block(Block { stmts, tail: None, span }), span }));
+    }
     // `x = v` and `xs[i] = v`: the target read nowhere else
     if op.is_none() {
         if simple(&target) {
@@ -473,8 +493,10 @@ impl Parser {
 
     fn items(&mut self, top: bool) -> PResult<Vec<Item>> {
         let mut items = Vec::new();
+        let mut aliases = Vec::new();
         loop {
             self.skip_newlines();
+            let alias = self.tuple_alias_ahead();
             match self.peek() {
                 Tok::Eof if top => break,
                 Tok::RBrace if !top => break,
@@ -482,10 +504,53 @@ impl Parser {
                     let s = self.span();
                     return Err(Diag::new(&C::UNEXPECTED_TOKEN, "unclosed module: expected `}`", s));
                 }
+                _ if alias => aliases.push(self.tuple_alias()?),
                 _ => items.push(self.item()?),
             }
         }
+        if !aliases.is_empty() {
+            crate::alias::expand(&mut items, &aliases)?;
+        }
         Ok(items)
+    }
+
+    /// `type V = (…)` (after an optional `pub`): a name for a tuple type.
+    fn tuple_alias_ahead(&self) -> bool {
+        let tok = |i: usize| self.toks.get(i).map(|t| &t.tok);
+        let mut i = self.pos;
+        if matches!(tok(i), Some(Tok::Pub)) {
+            i += 1;
+        }
+        if !matches!(tok(i), Some(Tok::Type)) || !matches!(tok(i + 1), Some(Tok::Ident(_))) {
+            return false;
+        }
+        i += 2;
+        // `[A, B]`: its type parameters
+        if matches!(tok(i), Some(Tok::LBracket)) {
+            while !matches!(tok(i), Some(Tok::RBracket) | None) {
+                i += 1;
+            }
+            i += 1;
+        }
+        matches!(tok(i), Some(Tok::Assign)) && matches!(tok(i + 1), Some(Tok::LParen))
+    }
+
+    fn tuple_alias(&mut self) -> PResult<crate::alias::Alias> {
+        let start = self.span();
+        if self.eat(&Tok::Pub) {
+            return Err(Diag::new(&C::UNEXPECTED_TOKEN, "a name for a tuple type is known in its own module and the modules inside it: it takes no `pub`", start)
+                .help("write the tuple type out in other modules, or declare a record (`pub type V = { … }`)"));
+        }
+        self.expect(&Tok::Type)?;
+        let (name, nspan) = self.ident()?;
+        if !is_upper(&name) {
+            let fixed = upper_first(&name);
+            return Err(Diag::new(&C::NAME_CASE, format!("type names start with an uppercase letter: `{fixed}`"), nspan));
+        }
+        let params = self.type_params()?;
+        self.expect(&Tok::Assign)?;
+        let ty = self.ty()?;
+        Ok(crate::alias::Alias { name, params, ty, span: nspan })
     }
 
     fn item(&mut self) -> PResult<Item> {
@@ -901,10 +966,17 @@ impl Parser {
         }
         // `(i64, str)`: a tuple; `(T)` is just T
         if self.eat(&Tok::LParen) {
-            let mut ts = vec![self.ty()?];
-            while self.eat(&Tok::Comma) {
-                ts.push(self.ty()?);
-            }
+            // (lines may break inside the parentheses)
+            self.nl_ignore += 1;
+            let r = (|| {
+                let mut ts = vec![self.ty()?];
+                while self.eat(&Tok::Comma) {
+                    ts.push(self.ty()?);
+                }
+                Ok(ts)
+            })();
+            self.nl_ignore -= 1;
+            let mut ts = r?;
             self.expect(&Tok::RParen)?;
             if ts.len() == 1 {
                 return Ok(ts.pop().unwrap());
@@ -1093,12 +1165,14 @@ impl Parser {
                 // `mut x ← 5`
                 self.next();
                 let (name, _) = self.ident()?;
+                // `mut b: [i64] ← …`
+                let ty = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
                 if !self.eat(&Tok::Bind) && !self.eat(&Tok::Assign) {
                     let s = self.span();
                     return Err(Diag::new(&C::BAD_LET, "expected `←` after `mut name`", s));
                 }
                 let value = self.expr()?;
-                Ok(Stmt::Let { name, mutable: true, ty: None, value, span: start })
+                Ok(Stmt::Let { name, mutable: true, ty, value, span: start })
             }
             Tok::Return => {
                 self.next();
@@ -1117,7 +1191,8 @@ impl Parser {
                 let body = self.block()?;
                 Ok(Stmt::While { cond, body, span: start.to(self.prev_span()) })
             }
-            Tok::Ident(w) if w == "for" && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Ident(_))) && matches!(self.toks.get(self.pos + 2).map(|t| &t.tok), Some(Tok::Ident(k)) if k == "in") => {
+            // (`in` is the word of `∊`: `∀ x ∊ xs` reads the same)
+            Tok::Ident(w) if w == "for" && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Ident(_))) && matches!(self.toks.get(self.pos + 2).map(|t| &t.tok), Some(Tok::Prim(Prim::In))) => {
                 self.next();
                 let (var, _) = self.decl_ident()?;
                 self.next(); // in
@@ -1137,6 +1212,34 @@ impl Parser {
                 self.next();
                 let value = self.expr()?;
                 Ok(Stmt::Let { name, mutable: false, ty: None, value, span: start })
+            }
+            // `b: [i64] ← …`: a binding with its type, as `let b: [i64] = …`
+            // (no statement starts with `name :` otherwise)
+            Tok::Ident(_) if self.toks.get(self.pos + 1).is_some_and(|t| t.tok == Tok::Colon) => {
+                let (name, _) = self.decl_ident()?;
+                self.next(); // :
+                let ty = self.ty()?;
+                if !self.eat(&Tok::Bind) {
+                    let s = self.span();
+                    return Err(Diag::new(&C::BAD_LET, "expected `←` after `name: Type`", s).help("write `name: Type ← value`, or `let name: Type = value`"));
+                }
+                let value = self.expr()?;
+                Ok(Stmt::Let { name, mutable: false, ty: Some(ty), value, span: start })
+            }
+            // `(q, r) ← …`: as `let (q, r) = …`
+            Tok::LParen if self.names_then_bind() => {
+                self.next();
+                let mut names = Vec::new();
+                while !self.at(&Tok::RParen) {
+                    names.push(self.ident()?.0);
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RParen)?;
+                self.expect(&Tok::Bind)?;
+                let value = self.expr()?;
+                Ok(Stmt::LetTuple { names, value, span: start })
             }
             _ => {
                 let e = self.expr()?;
@@ -1158,6 +1261,34 @@ impl Parser {
                     return assign(e, None, value, start);
                 }
                 Ok(Stmt::Expr(e))
+            }
+        }
+    }
+
+    /// At `(`: `(a, b, …) ←`, names in parentheses bound by `←`?
+    fn names_then_bind(&self) -> bool {
+        let tok = |i: usize| self.toks.get(i).map(|t| &t.tok);
+        let mut i = self.pos + 1;
+        while matches!(tok(i), Some(Tok::Newline)) {
+            i += 1;
+        }
+        loop {
+            if !matches!(tok(i), Some(Tok::Ident(_))) {
+                return false;
+            }
+            i += 1;
+            while matches!(tok(i), Some(Tok::Newline)) {
+                i += 1;
+            }
+            match tok(i) {
+                Some(Tok::Comma) => {
+                    i += 1;
+                    while matches!(tok(i), Some(Tok::Newline)) {
+                        i += 1;
+                    }
+                }
+                Some(Tok::RParen) => return matches!(tok(i + 1), Some(Tok::Bind)),
+                _ => return false,
             }
         }
     }
@@ -1204,6 +1335,13 @@ impl Parser {
             Tok::Prim(p) => {
                 self.next();
                 let mut args = vec![lhs];
+                // `xs ▷ ∘.× ys`
+                if p == Prim::Outer {
+                    args.push(self.fn_operand(p)?);
+                    args.push(self.prefix()?);
+                    let span = start.to(self.prev_span());
+                    return Ok(prim_expr(p, args, span));
+                }
                 // loop words: `x ▷ evolve(60, step)`, `xs ▷ gather(+)`
                 if matches!(p, Prim::Gather | Prim::Trail | Prim::Evolve | Prim::Settle) && self.at(&Tok::LParen) {
                     args.extend(self.call_args()?);
@@ -1341,7 +1479,21 @@ impl Parser {
     }
 
     fn binary_from(&mut self, mut lhs: Expr, min_prec: u8) -> PResult<Expr> {
+        // a comparison made by this loop: another one after it is a chain
+        // (`a < b < c`); one in parentheses is a value (`(a > b) != (c > d)`)
+        let mut compared = false;
         loop {
+            // `a or` at the end of a line, `or b` at the start of the next:
+            // the expression goes on (`and`/`or` start no statement)
+            if self.at(&Tok::Newline) {
+                let mut i = self.pos;
+                while self.toks[i].tok == Tok::Newline {
+                    i += 1;
+                }
+                if matches!(self.toks[i].tok, Tok::And | Tok::Or) {
+                    self.pos = i;
+                }
+            }
             let (op, prec) = match self.peek() {
                 Tok::Or => (BinOp::Or, 1),
                 Tok::And => (BinOp::And, 2),
@@ -1371,12 +1523,20 @@ impl Parser {
                 break;
             }
             let op_span = self.next().span;
+            // an operator at the end of a line: its right side is on the next
+            while self.toks[self.pos].tok == Tok::Newline {
+                self.pos += 1;
+            }
             let rhs = self.binary(prec + 1)?;
-            if prec == 3
-                && let ExprKind::Binary { op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, .. } = lhs.kind {
+            if prec == 3 {
+                if compared {
                     return Err(Diag::new(&C::CHAINED_COMPARISON, "comparisons cannot be chained; use `and`", op_span)
                         .help("write `a < b and b < c`"));
                 }
+                compared = true;
+            } else {
+                compared = false;
+            }
             let span = lhs.span.to(rhs.span);
             lhs = Expr { kind: ExprKind::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) }, span };
         }
@@ -1409,16 +1569,81 @@ impl Parser {
     }
 
     fn train_from(&mut self, mut e: Expr) -> PResult<Expr> {
-        while let Tok::Prim(p) = *self.peek() {
+        loop {
+            // `a +∙× b`: the inner product, between two functions
+            if matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Prim(Prim::Inner)))
+                && (self.op_at(self.pos).is_some() || matches!(self.peek(), Tok::Ident(_)))
+            {
+                let f = self.fn_operand(Prim::Inner)?;
+                self.next(); // ∙
+                let g = self.fn_operand(Prim::Inner)?;
+                let b = self.prefix()?;
+                let span = e.span.to(self.prev_span());
+                e = prim_expr(Prim::Inner, vec![e, f, g, b], span);
+                continue;
+            }
+            let Tok::Prim(p) = *self.peek() else { break };
             self.next();
             let mut args = vec![e];
-            if p.arity() == 2 {
-                args.push(self.prim_rhs(p)?);
+            match p {
+                // `xs ∘.× ys`: a function, then the right argument
+                Prim::Outer => {
+                    args.push(self.fn_operand(p)?);
+                    args.push(self.prefix()?);
+                }
+                Prim::Inner => {
+                    let s = self.prev_span();
+                    return Err(Diag::new(&C::PRIM_USAGE, "`∙` (inner product) goes between two functions: `a +∙× b`", s));
+                }
+                // `⌹` after a value with nothing to its right: the inverse (`m ⌹`)
+                Prim::Solve if !self.operand_ahead() => {}
+                _ if p.arity() == 2 => args.push(self.prim_rhs(p)?),
+                _ => {}
             }
             let span = args[0].span.to(self.prev_span());
             e = prim_expr(p, args, span);
         }
         Ok(e)
+    }
+
+    /// Does the next token start an operand (the right argument of a glyph)?
+    fn operand_ahead(&self) -> bool {
+        match self.toks.get(self.pos).map(|t| &t.tok) {
+            Some(Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Interp(_) | Tok::Ident(_) | Tok::LParen | Tok::LBracket | Tok::True | Tok::False | Tok::Minus | Tok::Not | Tok::Tilde) => true,
+            Some(Tok::Prim(p)) => p.arity() == 1,
+            _ => false,
+        }
+    }
+
+    /// The function a glyph takes (`∘.×`, `+∙×`, `∘.f`, `∘.(a, b) => …`):
+    /// an operator, a name, or a lambda in parentheses.
+    fn fn_operand(&mut self, p: Prim) -> PResult<Expr> {
+        let s = self.span();
+        if let Some(op) = self.op_at(self.pos) {
+            self.next();
+            return Ok(Expr { kind: ExprKind::OpRef(op), span: s });
+        }
+        match self.peek().clone() {
+            Tok::Ident(_) => {
+                let path = self.path_segments()?;
+                Ok(Expr { kind: ExprKind::Path(path), span: s.to(self.prev_span()) })
+            }
+            Tok::LParen if self.op_ref_ahead_at(self.pos + 1).is_some() => {
+                self.next();
+                let op = self.op_at(self.pos).unwrap();
+                let s = self.next().span;
+                self.expect(&Tok::RParen)?;
+                Ok(Expr { kind: ExprKind::OpRef(op), span: s })
+            }
+            Tok::LParen => self.primary(),
+            other => Err(Diag::new(&C::PRIM_USAGE, format!("`{}` ({}) expects a function (an operator, a name or a lambda), found {}", p.info().glyph, p.info().word, other.describe()), s)),
+        }
+    }
+
+    /// At `i`: an operator followed by `)`.
+    fn op_ref_ahead_at(&self, i: usize) -> Option<BinOp> {
+        let op = self.op_at(i)?;
+        matches!(self.toks.get(i + 1).map(|t| &t.tok), Some(Tok::RParen)).then_some(op)
     }
 
     /// Right operand of a dyadic primitive.
@@ -1441,17 +1666,36 @@ impl Parser {
 
     fn prefix(&mut self) -> PResult<Expr> {
         let start = self.span();
+        // `xs ↓ -1`, `⌽ -xs`: where an argument starts, `-` is its sign
+        // (a `-` between two operands is read by `binary` first)
+        if self.at(&Tok::Minus) {
+            self.next();
+            let e = self.prefix()?;
+            let span = start.to(e.span);
+            return Ok(match e.kind {
+                ExprKind::Int(i) => Expr { kind: ExprKind::Int(-i), span },
+                ExprKind::Float(f) => Expr { kind: ExprKind::Float(-f), span },
+                kind => Expr { kind: ExprKind::Unary { op: UnOp::Neg, expr: Box::new(Expr { kind, span: e.span }) }, span },
+            });
+        }
         if let Tok::Prim(p) = *self.peek() {
             self.next();
             if self.at(&Tok::LParen) && self.adjacent() {
                 let args = self.call_args()?;
-                if args.len() != p.arity() {
+                // (`matdiv(m)`: the inverse)
+                if args.len() != p.arity() && !(p == Prim::Solve && args.len() == 1) {
                     return Err(Diag::new(&C::ARG_COUNT, 
                         format!("`{}` takes {} argument(s), got {}", p.info().word, p.arity(), args.len()),
                         start,
                     ));
                 }
                 return Ok(prim_expr(p, args, start.to(self.prev_span())));
+            }
+            // `⌹ m`: the inverse
+            if p == Prim::Solve {
+                let operand = self.prefix()?;
+                let span = start.to(operand.span);
+                return Ok(prim_expr(p, vec![operand], span));
             }
             if p.arity() != 1 {
                 return Err(Diag::new(&C::PRIM_USAGE, 
@@ -2390,6 +2634,38 @@ mod tests {
     }
 
     #[test]
+    fn array_core_glyphs() {
+        assert_eq!(p("⍋ xs"), "(grade_up xs)");
+        assert_eq!(p("xs ⍒"), "(grade_down xs)");
+        assert_eq!(p("xs ⊇ ⍋ xs"), "(select_at xs (grade_up xs))");
+        assert_eq!(p("c ∊ \"aeiou\" ∧ ok"), "(And (in c \"aeiou\") ok)");
+        assert_eq!(p("xs » 1 + 2"), "(Add (shift_right xs 1) 2)");
+        assert_eq!(p("xs « (2, ¯1)"), "(shift_left xs (tuple 2 -1))");
+        assert_eq!(p("xs ∘.× ys"), "(outer_product xs (Mul) ys)");
+        assert_eq!(p("xs ∘.f ys ▷ +/"), "(sum (outer_product xs f ys))");
+        assert_eq!(p("xs ∘.((a, b) => a - b) ys"), p("outer_product(xs, (a, b) => a - b, ys)"));
+        assert_eq!(p("xs ▷ ∘.+ ys"), "(outer_product xs (Add) ys)");
+        assert_eq!(p("a +∙× b"), "(inner_product a (Add) (Mul) b)");
+        assert_eq!(p("x + a +∙× b"), "(Add x (inner_product a (Add) (Mul) b))");
+        assert_eq!(p("a ⌈∙+ b"), "(inner_product a (Max) (Add) b)");
+        assert_eq!(p("a f∙g b"), "(inner_product a f g b)");
+        assert_eq!(p("a + inner_product × b"), p("a +∙× b"));
+        assert_eq!(p("b ⌹ m"), "(matdiv b m)");
+        assert_eq!(p("⌹ m"), "(matdiv m)");
+        assert_eq!(p("m ⌹"), "(matdiv m)");
+        assert_eq!(p("matdiv(m)"), "(matdiv m)");
+        assert_eq!(p("√ x + 1"), "(Add (sqrt x) 1)");
+        assert_eq!(p("sqrt(2.0)"), "(sqrt 2)");
+        assert_eq!(p("[24 60 60] ⊤ 3661"), "(encode_base [24 60 60] 3661)");
+        assert_eq!(p("m ⍤ 1 ¨ f"), "(each (at_rank m 1) f)");
+        assert_eq!(p("\\+ xs"), p("⍋ xs"));
+        assert!(parse_expr("a ∙ b").is_err());
+        assert!(parse_expr("∘.× b").is_err());
+        let f = parse_file("module main\nfn main() {\n  for x in [1 2] { print(x) }\n  ∀ y ∊ [3] { print(y) }\n}\n");
+        assert!(f.is_ok(), "{:?}", f.err().map(|d| d.msg));
+    }
+
+    #[test]
     fn glyph_word_equivalence() {
         let pairs = [
             ("⍳ 10 ▷ ⌽ ▷ +/", "iota 10 |> reverse |> sum"),
@@ -2505,6 +2781,60 @@ fn main() {
     fn naming_rules() {
         assert!(parse_file("module main\ntype user = { a: i64 }\n").unwrap_err().msg.contains("`User`"));
         assert!(parse_file("module main\ntype T = a | B\n").unwrap_err().msg.contains("uppercase"));
+    }
+
+    #[test]
+    fn lines_continue_after_an_operator_and_before_and_or() {
+        let body = |src: &str| {
+            let f = parse_file(&format!("module main\nfn main() {{\n{src}\n}}\n")).unwrap();
+            let Item::Fn(m) = &f.module.items[0] else { panic!() };
+            m.body.stmts.len() + m.body.tail.is_some() as usize
+        };
+        assert_eq!(body("let b = 1 > 0 or\n  2 < 0"), 1);
+        assert_eq!(body("let b = 1 > 0\n  or 2 < 0\n  and true"), 1);
+        assert_eq!(body("let d = 1 +\n 2"), 1);
+        // a line starting with `-` is a statement of its own
+        assert_eq!(body("let e = 1\n-1"), 2);
+        assert!(parse_file("module main\nfn main() {\n let a = 1 +\n}\n").is_err());
+    }
+
+    #[test]
+    fn parenthesized_comparisons_are_values() {
+        assert!(parse_expr("(a > y) != (b > y)").is_ok());
+        assert!(parse_expr("a < b == c").is_err());
+        assert!(parse_expr("(a < b) == (b < c) != d").is_err());
+        assert!(parse_expr("a < b and b < c or a == c").is_ok());
+    }
+
+    #[test]
+    fn a_sign_where_an_operand_starts() {
+        let e = parse_expr("xs ↓ -1").unwrap();
+        assert!(matches!(&e.kind, ExprKind::Prim { args, .. } if matches!(args[1].kind, ExprKind::Int(-1))));
+        let e = parse_expr("⌽ -xs").unwrap();
+        assert!(matches!(&e.kind, ExprKind::Prim { args, .. } if matches!(args[0].kind, ExprKind::Unary { op: UnOp::Neg, .. })));
+        assert!(matches!(parse_expr("a - 1").unwrap().kind, ExprKind::Binary { op: BinOp::Sub, .. }));
+    }
+
+    #[test]
+    fn tuples_bound_and_assigned() {
+        let f = parse_file("module main\nfn main() {\n  b: [i64] ← [1]\n  (q, r) ← (1, 2)\n  mut n: f64 ← 1.0\n  (q, _) = (3, 4)\n  print(q)\n}\n").unwrap();
+        let Item::Fn(m) = &f.module.items[0] else { panic!() };
+        assert!(matches!(&m.body.stmts[0], Stmt::Let { ty: Some(_), mutable: false, .. }));
+        assert!(matches!(&m.body.stmts[1], Stmt::LetTuple { names, .. } if names == &["q", "r"]));
+        assert!(matches!(&m.body.stmts[2], Stmt::Let { ty: Some(_), mutable: true, .. }));
+        assert!(matches!(&m.body.stmts[3], Stmt::Expr(Expr { kind: ExprKind::Block(_), .. })));
+        assert!(parse_file("module main\nfn main() {\n  f(x) = 1\n}\n").is_err());
+    }
+
+    #[test]
+    fn tuple_type_names() {
+        let f = parse_file("module main\ntype V = (i64, i64)\ntype P[A] = (A, V)\nfn f(v: V, p: P[str]) -> V { v }\n").unwrap();
+        assert_eq!(f.module.items.len(), 1);
+        let Item::Fn(d) = &f.module.items[0] else { panic!() };
+        assert_eq!(d.params[0].ty.as_ref().unwrap().to_string(), "(i64, i64)");
+        assert_eq!(d.params[1].ty.as_ref().unwrap().to_string(), "(str, (i64, i64))");
+        assert!(parse_file("module main\ntype V = (V, i64)\nfn f(v: V) { v }\n").is_err());
+        assert!(parse_file("module main\npub type V = (i64, i64)\n").is_err());
     }
 
     #[test]

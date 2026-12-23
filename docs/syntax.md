@@ -64,15 +64,18 @@ fn isqrt(n: i64) -> i64
   * Private items are visible inside their own module and its sub-modules.
   * Items in other packages must be `pub`.
 * **Every binding is immutable.** `let mut x = …` (or `mut x ← …`) opts in to mutation. Parameters are always immutable.
-* **No shadowing.** You cannot re-declare a name in the same function. You cannot give a variable the name of a function. A nested module cannot redefine a function of an enclosing module.
+* **No shadowing.** You cannot re-declare a name in the same function. A nested module cannot redefine a function of an enclosing module. A variable (a `let`, a parameter, a lambda's or a pattern's name) may take the name of a function of its module: where the variable is in scope its name is the variable (`let steps = steps(3)` calls the function, then names the result); the function is still reached by its path (`self::steps`).
 
 ## Statements
 
 | Word form | Glyph form | Meaning |
 |---|---|---|
 | `let x = e` | `x ← e` | immutable binding |
-| `let mut x = e` | `mut x ← e` | mutable binding |
+| `let x: T = e` | `x: T ← e` | a binding with its type |
+| `let (a, b) = e` | `(a, b) ← e` | a tuple taken apart (`_` skips an element) |
+| `let mut x = e` | `mut x ← e` | mutable binding (`mut x: T ← e`) |
 | `x = e` | `x ↩ e` | reassign (`mut` only) |
+| `(t, x) = e` | `(t, x) ↩ e` | a tuple's elements assigned to `mut` variables or places in them, in order (`(s.x, xs[i]) = f(s)`; `_` skips one, a tuple of places takes a tuple apart again) |
 | `xs[i] = v` | `xs[i] ↩ v` | copy-on-write element store |
 | `g[r][c] = v`, `s.pos.x = v` | `g[r][c] ↩ v` | a place inside a `mut` variable's lists and records (`s.items[i].done = true`); each level written in place unless shared |
 | `x += e` | `x +↩ e` | `x = x + e`; also `-=` `×=` `÷=` (`-↩` `×↩` `÷↩`, ASCII `*=` `/=`), on any place an `=` can assign (an index computed once) |
@@ -84,7 +87,7 @@ fn isqrt(n: i64) -> i64
 
 A loop's body may reassign only its function's `let mut` variables; loops are sequential (parallel work is `¨` and the array primitives). `for` is a `while` over a hidden counter: the range's bounds, or the list and its length, are taken once, before the loop. Each bound is a whole expression: `for j in 1 ‥ n + 1` counts up to `n + 1` (as an expression, `1 ‥ n + 1` is `(1 ‥ n) + 1`, the range binding tighter; in a `for`, parentheses keep that meaning).
 
-Statements end at a newline or `;`. A block's last expression is its value. A pipeline may continue on the next line if that line starts with `▷`/`|>`.
+Statements end at a newline or `;`. A block's last expression is its value. An expression goes on to the next line when its line ends with a binary operator (`a or`, `n +`, `x ==`), when the next line starts with `and`/`or` (`∧`/`∨`), or when the next line starts with `▷`/`|>` (a pipeline). A line starting with `-` is a statement of its own (`-1` on the next line is not a subtraction), and inside parentheses lines always go on.
 
 ## Expressions, loosest to tightest
 
@@ -92,7 +95,7 @@ Statements end at a newline or `;`. A block's last expression is its value. A pi
 |---|---|
 | pipeline | `a ▷ f`, `a ▷ f(b)` = `f(a, b)`, `a ▷ ↑ 3`, `a ▷ (x ⇒ …)` |
 | or / and | `∨` `or`, `∧` `and` (elementwise) |
-| compare | `==` `≠`/`!=` `<` `≤`/`<=` `>` `≥`/`>=` (not chainable) |
+| compare | `==` `≠`/`!=` `<` `≤`/`<=` `>` `≥`/`>=` (not chainable: `a < b < c` is E0210; comparisons in parentheses are values, `(a > y) ≠ (b > y)`) |
 | bitwise or | `\|` |
 | bitwise xor | `^` |
 | bitwise and | `&` |
@@ -105,7 +108,7 @@ Statements end at a newline or `;`. A block's last expression is its value. A pi
 | postfix | `f(x)`, `xs[i]` (no space before `(` / `[`) |
 | primary | `1` `¯2` `2.5` `"s"` `true` `[1 2 3]` `(e)` `if` `{ }` `unsafe { }` `x ⇒ e` |
 
-**Trains read left to right.** `⍳ 10 ⌽ ↑ 3 +/` means "iota 10, reversed, take 3, sum", which is 24. A prefix primitive binds to the next operand only, so `⍳ 5 + 1` is `(⍳ 5) + 1`. After a pipeline stage, reading continues left to right: `xs ▷ +/ ÷ 2` is `(sum xs) ÷ 2`.
+**Trains read left to right.** `⍳ 10 ⌽ ↑ 3 +/` means "iota 10, reversed, take 3, sum", which is 24. A prefix primitive binds to the next operand only, so `⍳ 5 + 1` is `(⍳ 5) + 1`. Where an operand starts (after a glyph), `-` is its sign: `xs ↓ -1` drops the last element, `⌽ -xs` reverses the negated list, as `xs ↓ ¯1` and `⌽ (-xs)`. After a pipeline stage, reading continues left to right: `xs ▷ +/ ÷ 2` is `(sum xs) ÷ 2`.
 
 **Literals.** `⍬` (digraph `\z`) is an empty list of `i64`, and `⍬[f64]`, `⍬[str]`, `⍬[Point]` an empty list of that element type. A bare `[]` has no element type of its own and takes one from where it is used; where nothing gives it one (a loop's first state, a list grown from it), it is a list of unknown type, read the slow, generic way, so write `⍬` or `⍬[T]` there. `` `a` `` is a character's code, a number (97), as `char_code("a")` gives, with the escapes `` `\n` ``, `` `\t` ``, `` `\`` ``, `` `\x1b` `` and `` `\u{e9}` ``. Work on bytes compares and computes with it, `` c >= `a` and c <= `z` ``, with no one-letter string made. Indexing a text, `w[i]`, gives its byte `i` (a `char`); compared with a text literal of one ASCII character, `w[i] == "("`, it is a byte test giving one truth value, and with an empty, longer or multi-byte literal (`"é"`) an error when checking (E0412). Inside `[ ]`, elements are separated by spaces or commas. A `-` with a space before it and a digit right after starts a negative element, so `[256 -1 255]` is three numbers; `[a - 1]` and `[a-1]` subtract, as does `xs[n -1]` (an index, not a list) and anything in parentheses inside the list. `¯3` is a negative number everywhere.
 
@@ -197,6 +200,69 @@ fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }   // a function type
 
 Arithmetic and comparison broadcast a scalar against a vector, and work elementwise on two vectors of equal length.
 
+### The array core (0.4.5)
+
+| Glyph | Word | Digraph | Arity | Meaning |
+|---|---|---|---|---|
+| `⍋` | `grade_up` | `\+` | 1 | the indices that sort a list ascending, equal elements in order: `xs ⊇ ⍋ xs` is sorted |
+| `⍒` | `grade_down` | `\-` | 1 | the same, descending |
+| `⍸` | `where` | `\@` | 1 | the indices where a list of truth values is true (`⍸ [○ ● ●]` is `[1 2]`); a count repeats its index |
+| `∊` | `in` | `\n` | 2 | `x ∊ ys`: whether `x` occurs in `ys`, for each element when `x` is a list; `ys` may be a text |
+| `⊐` | `index_of` | `\l` | 2 | `xs ⊐ ys`: each `y`'s first position in `xs`, or `≢ xs` where it is not there |
+| `⊇` | `select_at` | `\j` | 2 | `xs ⊇ is`: the elements at the indices `is` (one index: that element) |
+| `⌸` | `group` | `\G` | 2 | `keys ⌸ values`: a map from each key to its values, keys in order of first appearance (`group(keys, values)`); `keys ⌸ values ▷ +/` (`⌈/ ⌊/ ×/`) each key's values reduced, `keys ⌸ 1 ▷ +/` the count of each key |
+| `»` | `shift_right` | `\]` | 2 | `xs » n`: moved `n` places right, the zero of its elements (`0`, `0.0`, `○`, `""`) coming in; `xs » (n, fill)` |
+| `«` | `shift_left` | `\[` | 2 | `xs « n`: moved `n` places left; `xs « (n, fill)` |
+| `⊖` | `rotate` | `\Q` | 2 | `xs ⊖ n`: rotated `n` places left (right when `n < 0`): `[1 2 3] ⊖ 1` is `[2 3 1]` |
+| `⊤` | `encode_base` | `\2` | 2 | `radices ⊤ n`: `n` as digits (`[24 60 60] ⊤ 3661` is `[1 1 1]`; a radix of 0 keeps the rest); for each of a list of numbers |
+| `⊥` | `decode_base` | `\b` | 2 | `base ⊥ digits`: the number (`2 ⊥ [1 0 1]` is 5, `[24 60 60] ⊥ [1 1 1]` is 3661) |
+| `√` | `sqrt` | `\q` | 1 | the square root, an `f64`; elementwise on a list |
+| `⍷` | `occurs` | `\h` | 2 | `pat ⍷ xs`: a mask as long as `xs`, true where `pat` starts as a run (`[1 2] ⍷ [1 2 1 2]` is `[● ○ ● ○]`; texts too) |
+| `⍤` | `at_rank` | `\J` | 2 | `m ⍤ k`: the cells of rank `k`, a list (`m ⍤ 1 ¨ f`: `f` of each row; `m ⍤ 0`: the numbers; a negative `k` counts down from `m`'s rank) |
+| `∘.` | `outer_product` | `\*` | 3 | `xs ∘.f ys`: `f` of every pair, a list of rows, one for each of `xs` (`∘.×`, the multiplication table) |
+| `∙` | `inner_product` | `\N` | 4 | `a f∙g b`: `f` folding `g` of pairs: `+∙×` is the dot product of two vectors, the matrix product of two matrices (lists of rows, or made by `⥊`), and a matrix times a vector |
+| `↕` | `sliding` | `\8` | 2 | `xs ↕ n`: every run of `n` neighbours, `≢ xs - n + 1` lists (none when `n > ≢ xs`; a text's are texts) |
+| `⌺` | `stencil` | `\Z` | 2 | `xs ⌺ (k, f)`: `f` of each element's `k` neighbours, the element in the middle; on a list of rows `f` of its `k×k` neighbours, row by row (`nb[dy × k + dx]`); a read past an edge takes the edge's element; `xs ⌺ (k, f, fill)` reads `fill` there (of the elements' type) |
+| `⌹` | `matdiv` | `\4` | 1, 2 | `b ⌹ m`: `x` where `m ⊠ x` is `b` (`b` a vector, or a matrix of right-hand sides); `⌹ m`: the inverse. In `f64`, by elimination with partial pivoting; a singular matrix stops the program |
+| `≡` | `deep_equal` | `\3` | 2 | `a ≡ b`: whether `a` and `b` are the same whole value, one truth value: numbers by value, texts, lists (lists of lists too) by length and elements, records, tuples, variants (`Option`, `Result` and the program's own) by kind and fields, maps by their pairs in any order. NaN is `≡` to nothing, itself included. Two values that could never be the same (a list and a text, two record types) are an error when checking |
+
+```mimic
+let xs = [30 10 20]
+⍋ xs                       // [1 2 0]
+xs ⊇ ⍋ xs                  // [10 20 30]
+⍸ (xs > 15)                // [0 2]
+20 ∊ xs                    // true
+[5 10] ∊ xs                // [false true]
+xs ⊐ [20 7]                // [2 3]
+xs » 1                     // [0 30 10]
+xs ⊖ 1                     // [10 20 30]
+[24 60 60] ⊤ 3661          // [1 1 1]
+2 ⊥ [1 1 0]                // 6
+√ [4.0 9.0]                // [2.0 3.0]
+[1 2] ∘.× [3 4]            // [[3 4] [6 8]]
+[1 2 3] +∙× [4 5 6]        // 32
+m +∙× n                    // matrix product (lists of rows, or ⥊ matrices)
+dist ⌊∙+ dist              // shortest paths through one more stop
+m ⍤ 1 ¨ (row => +/ row)    // each row's sum, m made by ⥊ too
+[4.0 8.0] ⌹ m              // x where m +∙× x is [4.0 8.0]
+⌹ m                        // the inverse
+[1 2] ≡ [1 2]              // true: one truth value
+[1 2] ≡ [1 2 3]            // false, where [1 2] == [1 2 3] stops the program
+```
+
+How they read:
+* **Like every primitive.** They sit in trains, left to right, and bind tighter than arithmetic: `xs ⊇ ⍋ xs` is `xs ⊇ (⍋ xs)`, `xs » 1 + 2` is `(xs » 1) + 2`, and `⍸ xs > 2` is `(⍸ xs) > 2`: write `⍸ (xs > 2)`. The monadic ones go before or after their argument (`⍋ xs`, `xs ⍋`), and each has a call form (`select_at(xs, is)`).
+* **`∘.` and `∙` take functions.** `∘.` is one glyph of two characters followed by a function: an operator (`∘.×`), a name (`∘.f`) or a lambda in parentheses. `∙` goes between two functions, `a +∙× b`, `a ⌈∙+ b`. In words: `xs outer_product * ys`, `a + inner_product * b`.
+* **`⌹` both ways.** With an argument on its left it solves; alone (`⌹ m`, `m ⌹`), it inverts.
+* **`in` is also the word of `for`**: `for x in xs` and `∀ x ∊ xs` are the same loop.
+* **Indexing with a list.** `xs[is]` is `xs ⊇ is`, and `xs[a ‥ b]` the elements from `a` up to `b` (read where it is used, not copied first: `+/ xs[a ‥ b]` is a loop over `xs` itself; one kept in a variable is made once). `xs[is] = vs` writes `vs` at the indices `is` of a `let mut` list (a scatter, beside `⊇`'s gather), and `xs[is] = v` writes `v` at all of them.
+* **Matrices as lists of rows.** `∘.` makes a list of rows (`[[i64]]`), and `∙`, `⍤` and `⌹` take one, typed, or a matrix made by `⥊` (given back as one). `m ⍤ 1 ¨ f` visits a matrix's rows where `m ¨ f` visits its numbers. `a +∙× b` of matrices is `⊠`'s product (the platform's BLAS for floats); other functions fold left to right, rows on all cores. Shapes that do not fit are an error when checking where the types know the lengths, else when running.
+* **Neighbours without lists of them.** `xs ↕ n ¨ f` and `xs ⌺ (k, f)` give `f` each window or neighbourhood as a list it reads, never made as a list of lists: with `k` (or `n`) written in the program and a neighbourhood of at most 16, the reads are written out and kept in registers, and a reduction of them (`nb => +/ (weights × nb)`) is the pixel's own loop. A larger one (5×5, 7×7) read once that way is summed as it is read, its steps written out, never made per pixel. `img ⌺ (k, f) ¨ (r => bytes::from(r))` writes each row's bytes as the row is made. Rows of a stencil are read once per row; all rows should have the middle row's length.
+* **The first matches stop early.** `⍸ (pat ⍷ xs) ↑ k`, `⍸ (xs ¨ f) ↑ k` and `⍸ (⍳ n ¨ f) ↑ k` (`k` written in the program) search in rounds, each split among the cores, and stop after the round that finds `k`: `⍸ ("needle" ⍷ text) ↑ 1` does not read the whole text when the needle is near its start.
+* **Grouped reductions.** `keys ⌸ values ▷ +/` makes no lists of values: each core keeps a table for its part of the lists, and the tables are merged in order at the end (the keys still in order of first appearance, the result the same on any number of cores). One value stands for every key (`keys ⌸ 1 ▷ +/`, the counts).
+* **`≡` and `==`.** `==` on lists compares element by element and gives a list of truth values (two lists of different lengths stop the program); `≡` compares the whole values and gives one. Like every primitive, `≡` binds tighter than arithmetic: `a ≡ b + 1` is `(a ≡ b) + 1`, so write `a ≡ (b + 1)`.
+* **`∊` against a set written in the program.** `x ∊ (lo ‥ hi)` is `lo <= x and x < hi`, the range in parentheses since a glyph takes the operand right after it (`‥` stops before `hi`, as everywhere: `` c ∊ (`a` ‥ `{`) `` for a lowercase letter), and `x ∊ [1 3 5]`, up to 16 numbers or characters, one comparison each (a bit test or a small table in the machine code), for a whole number `x`.
+
 ### Arrays of rank 2 and more
 
 ```mimic
@@ -211,6 +277,8 @@ m ▷ +/                     // [3 12]: reductions work along each row
 ⍉ m ▷ +/                   // [3 5 7]: column sums
 m ⊠ ⍉ m                    // matrix product
 m ↑ 1, ⌽ m                 // take / drop / reverse act on rows
+concat(m, m)               // [4 3]: rows under rows
+concat(m, m, axis: 1)      // [2 6]: side by side
 m ¨ f                      // keeps the shape
 let mut g = 0 ⥊ [3 3]
 g[1, 1] = 5                // one index per dimension: an element
@@ -222,7 +290,8 @@ How matrices behave:
 * **Shapes must match.** Operands of an elementwise operation must have the same shape, or one of them must be a scalar. A mismatch stops the program with `shape mismatch: [2 3] vs [3 2]`.
 * **Primitives bind tightly.** Like every dyadic primitive, `⥊` binds tighter than arithmetic: `(⍳ 6) * 2 ⥊ [2 3]` reshapes `2`. Use parentheses, or the pipe, which binds loosest: `(⍳ 6) * 2 ▷ reshape([2 3])`.
 * **Matrix product speed.** `⊠` on floats uses the platform BLAS where one exists (Apple's Accelerate, which uses the matrix units, or OpenBLAS on Linux). Otherwise it uses Mimic's own packed, register-blocked kernel on all cores.
-* **List functions refuse matrices.** `push`, `concat`, `sort`, `gather` and `trail` work on lists and stop on a matrix. Reshape it first.
+* **List functions refuse matrices.** `push`, `sort`, `gather` and `trail` work on lists and stop on a matrix. Reshape it first.
+* **Joining matrices.** `concat(a, b)` puts `b`'s rows under `a`'s (a list one rank less is one more row), and `concat(a, b, axis: 1)` puts them side by side; the other axes must agree, else the program stops naming both shapes. `axis: 1` joins lists of rows too, row by row.
 * **Typing.** Matrices are checked at run time for now. A matrix passed to a `[f64]` parameter is a type error, because `[f64]` means a vector.
 
 **Parallelism is automatic.** Nothing needs to be declared:
@@ -238,7 +307,7 @@ How matrices behave:
 
 ## Keyword glyphs
 
-Every keyword has a glyph, and every glyph a digraph (`\U` types `⇑`). Words and glyphs mix freely; `mimic fmt` writes them all as words, and `mimic glyphs` lists them.
+Every keyword has a glyph, and every glyph a digraph (`\U` types `⇑`). Words and glyphs mix freely; `mimic fmt` writes them all as words, `mimic fmt --glyphs` writes `§ ƒ ← ↩ ⍝` (with the primitives' and operators' glyphs) and leaves the other keywords as words, and `mimic glyphs` lists them.
 
 | Glyph | Word | Digraph | Glyph | Word | Digraph |
 |---|---|---|---|---|---|
@@ -462,7 +531,7 @@ The annotation types are:
 * arrays: `[i64]`, `[f64]`, `[bool]`, `[str]`, `[Point]`, and the compact `[f32]`, `[i32]`, `[u8]`;
 * sized lists: `[f64 × 3]`, `[i64 × 9]` (also `[i64 * 9]`): a list with its length in its type. A list of up to 16 numbers lives in registers; a longer one made with its length written out (`⍳ 81 ¨ f`) and kept in the function that makes it lives on that function's stack (up to 64 KB); its length is carried in its type at any size, so a list of another known length bound to one, passed for one or returned as one is refused when checking (E0401; written out, E0217), and so is a constant index outside it, on a name declared sized or bound to a call of a function declared to return one (E0217); a list of unknown length is checked where it is bound, and integers become floats in `[f64 × n]` of up to 16 (a longer one keeps integers given to it as they are: gaps row on sized lists);
 * records and unions by name, and generic ones with type arguments: `Option[i64]`, `Pair[str, f64]`, `[Tree[str]]`;
-* tuples: `(i64, str)`;
+* tuples: `(i64, str)`, and a name for one, `type V = (i64, i64, i64)` or `type Pair[A, B] = (A, B)`: the name stands for the tuple type in its module and the modules inside it (so it takes no `pub`; elsewhere write the tuple out, or declare a record);
 * maps: `[str: i64]`, a map's key and value types, also worked out from a literal (`["ada": 1815]` is `[str: i64]`). A lookup has the value's type, `keys`/`values` give typed lists, and a key or value of another type is refused when checking (E0401); an integer value next to floats is promoted, as in a list;
 * types from other modules by path: `http::Response`, `time::DateTime`;
 * function types: `fn(i64) -> i64`.

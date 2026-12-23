@@ -1,0 +1,3 @@
+// expect-error: E0401 `⍸` (where) takes a list of truth values (or counts), not
+module main
+fn main() { print(⍸ 3.5) }

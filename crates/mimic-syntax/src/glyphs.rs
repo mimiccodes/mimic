@@ -34,6 +34,34 @@ pub enum Prim {
     Reshape = 21,
     Transpose = 22,
     MatMul = 23,
+    /// The array core (0.4.5). These never reach the runtime as opcodes:
+    /// the checker writes the ones implemented as calls of the standard
+    /// library (`mimic_check::glyphs`) and refuses the rest (E0203).
+    GradeUp = 24,
+    GradeDown = 25,
+    Where = 26,
+    In = 27,
+    Find = 28,
+    IndexOf = 29,
+    Select = 30,
+    Group = 31,
+    Rank = 32,
+    /// `xs ∘.f ys`: its arguments are `xs`, `f`, `ys`.
+    Outer = 33,
+    /// `a f∙g b`: its arguments are `a`, `f`, `g`, `b`.
+    Inner = 34,
+    Windows = 35,
+    Stencil = 36,
+    ShiftRight = 37,
+    ShiftLeft = 38,
+    Rotate = 39,
+    Encode = 40,
+    Decode = 41,
+    /// `b ⌹ m` (solve), and `⌹ m` (the inverse): the one glyph used both ways.
+    Solve = 42,
+    Sqrt = 43,
+    /// `a ≡ b`: whole-value equality, one truth value.
+    DeepEqual = 44,
 }
 
 pub struct PrimInfo {
@@ -73,6 +101,28 @@ pub const PRIMS: &[PrimInfo] = &[
     PrimInfo { prim: Prim::Reshape, glyph: "⥊", word: "reshape", digraph: Some("\\R"), ascii: None, arity: 2, doc: "xs ⥊ [2 3] → the elements of xs as a 2×3 matrix (repeated to fill)" },
     PrimInfo { prim: Prim::Transpose, glyph: "⍉", word: "transpose", digraph: Some("\\T"), ascii: None, arity: 1, doc: "⍉ m → rows become columns (reverses the axes)" },
     PrimInfo { prim: Prim::MatMul, glyph: "⊠", word: "matmul", digraph: Some("\\X"), ascii: None, arity: 2, doc: "a ⊠ b → matrix product (vectors act as a row or a column)" },
+    // the array core (0.4.5)
+    PrimInfo { prim: Prim::GradeUp, glyph: "⍋", word: "grade_up", digraph: Some("\\+"), ascii: None, arity: 1, doc: "⍋ xs → the indices that sort xs ascending, equal elements in order (xs ⊇ ⍋ xs is sorted)" },
+    PrimInfo { prim: Prim::GradeDown, glyph: "⍒", word: "grade_down", digraph: Some("\\-"), ascii: None, arity: 1, doc: "⍒ xs → the indices that sort xs descending, equal elements in order" },
+    PrimInfo { prim: Prim::Where, glyph: "⍸", word: "where", digraph: Some("\\@"), ascii: None, arity: 1, doc: "⍸ mask → the indices where mask is true (⍸ [○ ● ●] is [1 2]; counts repeat an index)" },
+    PrimInfo { prim: Prim::In, glyph: "∊", word: "in", digraph: Some("\\n"), ascii: None, arity: 2, doc: "x ∊ ys → whether x occurs in ys (for each element when x is a list)" },
+    PrimInfo { prim: Prim::Find, glyph: "⍷", word: "occurs", digraph: Some("\\h"), ascii: None, arity: 2, doc: "pat ⍷ xs → a mask of where pat starts as a run in xs ([1 2] ⍷ [1 2 1 2] is [● ○ ● ○]); ⍸ (pat ⍷ xs) ↑ 1, the first, stops searching once found" },
+    PrimInfo { prim: Prim::IndexOf, glyph: "⊐", word: "index_of", digraph: Some("\\l"), ascii: None, arity: 2, doc: "xs ⊐ ys → each y's first position in xs, or ≢ xs where it is not there" },
+    PrimInfo { prim: Prim::Select, glyph: "⊇", word: "select_at", digraph: Some("\\j"), ascii: None, arity: 2, doc: "xs ⊇ is → the elements of xs at the indices is (xs[is] too; xs[is] = vs writes them)" },
+    PrimInfo { prim: Prim::Group, glyph: "⌸", word: "group", digraph: Some("\\G"), ascii: None, arity: 2, doc: "keys ⌸ values → a map from each key to its values, keys in order of first appearance; keys ⌸ values ▷ +/ (⌈/ ⌊/ ×/) reduces each key's, keys ⌸ 1 ▷ +/ counts" },
+    PrimInfo { prim: Prim::Rank, glyph: "⍤", word: "at_rank", digraph: Some("\\J"), ascii: None, arity: 2, doc: "m ⍤ k → m's cells of rank k, a list: a matrix's rows for 1 (m ⍤ 1 ¨ f is f of each row), its numbers for 0" },
+    PrimInfo { prim: Prim::Outer, glyph: "∘.", word: "outer_product", digraph: Some("\\*"), ascii: None, arity: 3, doc: "xs ∘.f ys → f of every pair, a list of rows, one for each of xs ([1 2] ∘.× [3 4] is [[3 4] [6 8]])" },
+    PrimInfo { prim: Prim::Inner, glyph: "∙", word: "inner_product", digraph: Some("\\N"), ascii: None, arity: 4, doc: "a f∙g b → f folding g of pairs: +∙× is the dot product of two vectors and the matrix product of two matrices" },
+    PrimInfo { prim: Prim::Windows, glyph: "↕", word: "sliding", digraph: Some("\\8"), ascii: None, arity: 2, doc: "xs ↕ n → every run of n neighbours, ≢ xs - n + 1 lists ([1 2 3] ↕ 2 is [[1 2] [2 3]]); xs ↕ n ¨ f never makes them" },
+    PrimInfo { prim: Prim::Stencil, glyph: "⌺", word: "stencil", digraph: Some("\\Z"), ascii: None, arity: 2, doc: "xs ⌺ (3, f) → f of each element's 3 neighbours (of a list of rows: its 3×3, row by row), reads past an edge taking the edge's element; xs ⌺ (3, f, fill) reads fill there" },
+    PrimInfo { prim: Prim::ShiftRight, glyph: "»", word: "shift_right", digraph: Some("\\]"), ascii: None, arity: 2, doc: "xs » n → xs moved n places right, 0 (○, \"\") filling the start; xs » (n, fill)" },
+    PrimInfo { prim: Prim::ShiftLeft, glyph: "«", word: "shift_left", digraph: Some("\\["), ascii: None, arity: 2, doc: "xs « n → xs moved n places left, 0 (○, \"\") filling the end; xs « (n, fill)" },
+    PrimInfo { prim: Prim::Rotate, glyph: "⊖", word: "rotate", digraph: Some("\\Q"), ascii: None, arity: 2, doc: "xs ⊖ n → xs rotated n places left (right when n < 0): [1 2 3] ⊖ 1 is [2 3 1]" },
+    PrimInfo { prim: Prim::Encode, glyph: "⊤", word: "encode_base", digraph: Some("\\2"), ascii: None, arity: 2, doc: "radices ⊤ n → n as digits in those radices ([24 60 60] ⊤ 3661 is [1 1 1]; 0 keeps the rest)" },
+    PrimInfo { prim: Prim::Decode, glyph: "⊥", word: "decode_base", digraph: Some("\\b"), ascii: None, arity: 2, doc: "base ⊥ digits → the number they make (2 ⊥ [1 0 1] is 5; [24 60 60] ⊥ [1 1 1] is 3661)" },
+    PrimInfo { prim: Prim::Solve, glyph: "⌹", word: "matdiv", digraph: Some("\\4"), ascii: None, arity: 2, doc: "b ⌹ m → x where m ⊠ x is b (f64, partial pivoting; singular: an error); ⌹ m → the inverse" },
+    PrimInfo { prim: Prim::Sqrt, glyph: "√", word: "sqrt", digraph: Some("\\q"), ascii: None, arity: 1, doc: "√ x → the square root, an f64 (elementwise on lists)" },
+    PrimInfo { prim: Prim::DeepEqual, glyph: "≡", word: "deep_equal", digraph: Some("\\3"), ascii: None, arity: 2, doc: "a ≡ b → whether a and b are the same whole value, one truth value: numbers, texts, lists (of lists too), records, tuples, maps and variants compared all the way down ([1 2] ≡ [1 2] is ●; [1 2] ≡ [1 2 3] is ○); NaN is ≡ to nothing" },
 ];
 
 impl Prim {

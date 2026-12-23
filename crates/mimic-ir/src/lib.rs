@@ -210,6 +210,7 @@ pub fn worth(f: &Function) -> bool {
 }
 
 pub mod append;
+pub mod assoc;
 pub mod copies;
 pub mod escape;
 pub mod fold;
@@ -629,7 +630,10 @@ pub enum Op {
     /// `changes`: list fields changed from their own old value (`{ s with
     /// v: put(s.v, i, x) }`): taken out of the record once it is held once,
     /// changed in place when held once themselves, stored back.
-    With { base: Val, tid: usize, fields: Vec<(u32, Val)>, moved: bool, moves: Vec<bool>, changes: Vec<(u32, Vec<Change>)> },
+    /// `var`: the base is that variant of a union of the program's own,
+    /// built again with new fields (a `match` arm's `Bin(a, v, b) => Bin(…)`:
+    /// the matched node, held once, takes them in place).
+    With { base: Val, tid: usize, var: Option<u32>, fields: Vec<(u32, Val)>, moved: bool, moves: Vec<bool>, changes: Vec<(u32, Vec<Change>)> },
     /// Whether an `Option` or `Result` on the heap (borrowed) is `Some`
     /// or `Ok` (`let x = v else { … }`).
     IsOk(Val),
@@ -726,13 +730,18 @@ pub enum Change {
     /// `concat(field, x ⥊ [n])`: `n` copies of the number `x` (a negative
     /// `n` stops the program, as `⥊` does).
     Fill(Val, Val),
+    /// `concat(field, ys)` of a short list of i64 whose length is known
+    /// only when running (`if run > 0 { [192 | run - 1] } else { [] }`):
+    /// a value kept in registers, its length then its numbers (as many as
+    /// the longest it can be), the first length of them appended.
+    Short(Val),
 }
 
 impl Change {
     fn vals(&self) -> Vec<Val> {
         match self {
             Change::Put(i, x) | Change::Fill(i, x) => vec![*i, *x],
-            Change::Push(x) | Change::Concat(x) => vec![*x],
+            Change::Push(x) | Change::Concat(x) | Change::Short(x) => vec![*x],
         }
     }
 }
@@ -1410,6 +1419,7 @@ fn region(out: &mut String, r: &Region, depth: usize) {
                             Change::Push(x) => format!("push {x}"),
                             Change::Concat(x) => format!("concat {x}"),
                             Change::Fill(x, n) => format!("fill {x} × {n}"),
+                            Change::Short(x) => format!("append short {x}"),
                         })
                         .collect();
                     a.push(format!(".{k} changed by {}", c.join(", ")));
@@ -1711,6 +1721,12 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                         if let Change::Concat(v) = c {
                             if !i64_list(ty(*v, types)?) {
                                 return Err(format!("{}: a `concat` in `with` {} of {v}, not a list of i64", f.name, i.dst));
+                            }
+                            continue;
+                        }
+                        if let Change::Short(v) = c {
+                            if !matches!(ty(*v, types)?, Ty::Agg(a) if short_list(a).is_some_and(|(el, n)| el == mimic_check::types::El::I64 && n >= 2)) {
+                                return Err(format!("{}: a short append in `with` {} of {v}, not a length and numbers", f.name, i.dst));
                             }
                             continue;
                         }

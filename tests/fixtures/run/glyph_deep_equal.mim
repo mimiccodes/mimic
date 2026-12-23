@@ -1,0 +1,60 @@
+module main
+
+// ≡ (deep_equal): whether two values are the same whole value, one truth
+// value, where `==` on lists compares element by element.
+
+type P = { x: i64, y: f64, name: str }
+type Shape = Circle(f64) | Square(i64)
+
+fn main() {
+    // numbers: by value, as `==`
+    print(3 ≡ 3)
+    print(3 ≡ 4)
+    print(2 ≡ 2.0)
+    // texts
+    print("mimic" ≡ "mimic")
+    print("mimic" ≡ "mimi")
+    // lists: lengths too (`==` would stop the program on different lengths)
+    print([1 2 3] ≡ [1 2 3])
+    print([1 2 3] ≡ [1 2])
+    print([1 2 3] ≡ [1 2 4])
+    print([1.5 2.5] ≡ [1.5 2.5])
+    print(["a" "b"] ≡ ["a" "b"])
+    print(["a" "b"] ≡ ["b" "a"])
+    // lists of lists
+    let g = [[1 2] [3 4]]
+    print(g ≡ [[1 2] [3 4]])
+    print(g ≡ [[1 2] [3 5]])
+    print(g ≡ [[1 2] [3 4 5]])
+    // records, tuples, variants, Option and Result
+    let p = P { x: 1, y: 2.5, name: "a" }
+    print(p ≡ P { x: 1, y: 2.5, name: "a" })
+    print(p ≡ P { x: 1, y: 2.5, name: "b" })
+    print((1, "a", [2 3]) ≡ (1, "a", [2 3]))
+    print((1, "a", [2 3]) ≡ (1, "a", [2 4]))
+    print(Circle(1.0) ≡ Circle(1.0))
+    print(Circle(1.0) ≡ Square(1))
+    print(Some(3) ≡ Some(3))
+    print(Some(3) ≡ None)
+    let ok: Result[i64, str] = Ok(1)
+    let err: Result[i64, str] = Err("x")
+    print(ok ≡ ok)
+    print(ok ≡ err)
+    print([p p] ≡ [p P { x: 1, y: 2.5, name: "a" }])
+    // maps: their pairs, in any order
+    let m: [str: i64] = ["a": 1, "b": 2]
+    print(m ≡ ["b": 2, "a": 1])
+    print(m ≡ ["a": 1, "b": 3])
+    print(m ≡ ["a": 1])
+    // NaN is equal to nothing, itself included, as with `==`
+    let nan = 0.0 / 0.0
+    print(nan == nan)
+    print(nan ≡ nan)
+    let xs = [1.0 nan]
+    print(xs ≡ xs)
+    print(P { x: 1, y: nan, name: "a" } ≡ P { x: 1, y: nan, name: "a" })
+    // the word and the result as a truth value
+    print(deep_equal([1 2], [1 2]))
+    if [1 2] ≡ [1 2] { print("same") } else { print("different") }
+    print(⍳ 3 ¨ (i => (⍳ i) ≡ [0 1]))
+}

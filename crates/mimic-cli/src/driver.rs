@@ -235,6 +235,11 @@ pub extern \"mimic\" {
     fn __has_value(o: any) -> bool
     fn __value_of(o: any) -> any
     fn concat(xs: any, ys: any) -> any
+    // `concat(xs, ys, axis: k)` (the checker writes it): along an axis of
+    // matrices made by `⥊`, or of lists of rows
+    fn __concat_axis(xs: any, ys: any, axis: i64) -> any
+    // `a ≡ b` (the checker writes it): whole values equal all the way down
+    fn __deep_equal(a: any, b: any) -> bool
     fn sort(xs: any) -> any
     fn has(m: any, key: any) -> bool
     fn put(m: any, key: any, value: any) -> any
@@ -252,6 +257,7 @@ pub extern \"mimic\" {
     fn is_int_base(s: str, base: i64) -> bool
     fn to_int_base(s: str, base: i64) -> i64
     fn sort_index(keys: any) -> [i64]
+    fn __sort_index_down(keys: any) -> [i64]
     fn group(keys: any, xs: any) -> any
 }
 
@@ -260,6 +266,9 @@ pub extern \"mimic\" {
 // with contracts still run in parallel.
 // flatten's fast way (see runtime/mimic_std.c): private to the prelude
 extern \"mimic\" pure {
+    // `keys ⌸ values ▷ +/` and the like (op: 0 +/, 1 ⌈/, 2 ⌊/, 3 ×/, 4
+    // the count): a table per core, merged in order (mimic_check::glyph_runs)
+    fn group_reduce(keys: any, values: any, op: any) -> any
     fn flat_plain(xss: any) -> bool
     fn concat_plain(xss: any) -> [any]
 }
@@ -312,6 +321,18 @@ pub fn all(mask) { (+/ mask) == (≢ mask) }
 // How many elements `f` says yes to.
 pub fn count(xs, f) { +/ (xs ¨ f) }
 
+// `f(acc, x)` for each element in order, `acc` starting at `start`: the
+// last `acc` (`start` for an empty list). The state may be of another type
+// than the elements: `fold(words, (n, w) => n + ≢ w, 0)` counts letters.
+// (`/` folds with an operator, `gather(f)` with a function of two elements.)
+pub fn fold(xs, f, start) {
+    let mut acc = start
+    for x in xs {
+        acc = f(acc, x)
+    }
+    acc
+}
+
 // A map from each `f(x)` to the elements with that value, in order.
 pub fn group_by(xs, f) { group(xs ¨ f, xs) }
 
@@ -349,6 +370,270 @@ pub fn clamp(x, lo, hi) { (lo ⌈ x) ⌊ hi }
 // A map from a list of (key, value) pairs; a later key wins.
 pub fn to_map(pairs) { map_of(pairs ¨ (p => p.0), pairs ¨ (p => p.1)) }
 
+// ---- the array core's glyphs ----------------------------------------------
+// What the compiler writes for `⍋ ⍒ ⍸ ∊ ⊐ ⊇ ⌸ » « ⊖ ⊤ ⊥ √`, `xs[is]` and
+// `xs[is] = vs`, chosen by their arguments' types (mimic_check::glyphs).
+
+pub fn __glyph_grade_up(xs) { sort_index(xs) }
+// (largest first, equal elements in their order)
+pub fn __glyph_grade_down(xs) { __sort_index_down(xs) }
+pub fn __glyph_where(mask) { ⍳ (≢ mask) ⌿ mask }
+pub fn __glyph_in(xs, ys) {
+    let seen = map_of(ys, ys)
+    xs ¨ (x => has(seen, x))
+}
+pub fn __glyph_in_text(xs, text) { xs ¨ (x => contains(text, x)) }
+pub fn __glyph_in_one(x, ys) { contains(ys, x) }
+pub fn __glyph_index_of(xs, ys) {
+    let n = ≢ xs
+    // (from the end: the first position is written last, and wins)
+    let at = map_of(⌽ xs, ⌽ (⍳ n))
+    ys ¨ (y => if has(at, y) { at[y] } else { n })
+}
+pub fn __glyph_index_of_one(xs, y) {
+    let n = ≢ xs
+    let mut i = 0
+    while i < n and xs[i] != y { i += 1 }
+    i
+}
+pub fn __glyph_select(xs, is) { is ¨ (i => xs[i]) }
+pub fn __glyph_scatter(xs, is, vs) {
+    let mut out = xs
+    for k in 0 ‥ (≢ is) { out[is[k]] = vs[k] }
+    out
+}
+pub fn __glyph_scatter_one(xs, is, v) {
+    let mut out = xs
+    for k in 0 ‥ (≢ is) { out[is[k]] = v }
+    out
+}
+// right by n (left when n < 0), `fill` where nothing comes in
+pub fn __glyph_shift(xs, n, fill) {
+    let k = ≢ xs
+    ⍳ k ¨ (i => if i - n >= 0 and i - n < k { xs[i - n] } else { fill })
+}
+pub fn __glyph_rotate(xs, n) {
+    let k = ≢ xs
+    ⍳ k ¨ (i => xs[(i + n) % k])
+}
+// the last radix the least significant digit; a radix of 0 keeps the rest
+pub fn __glyph_encode(radices, x) {
+    let n = ≢ radices
+    let mut out = radices ¨ (r => 0)
+    let mut v = x
+    for k in 0 ‥ n {
+        let i = n - 1 - k
+        let r = radices[i]
+        if r == 0 {
+            out[i] = v
+            v = 0
+        } else {
+            out[i] = v % r
+            v = v div r
+        }
+    }
+    out
+}
+pub fn __glyph_encode_each(radices, xs) { xs ¨ (x => __glyph_encode(radices, x)) }
+pub fn __glyph_decode_base(base, digits) {
+    let mut v = 0
+    for d in digits { v = v * base + d }
+    v
+}
+pub fn __glyph_decode_mixed(radices, digits) {
+    let mut v = 0
+    for k in 0 ‥ (≢ digits) { v = v * radices[k] + digits[k] }
+    v
+}
+pub fn __glyph_sqrt(x) { x ¨ (v => math::sqrt(v)) }
+// concat(a, b, axis: 1) of two lists of rows (types known): each pair of
+// rows joined, the rows in parallel
+pub fn __concat_columns(a, b) {
+    let n = ≢ a
+    let m = ≢ b
+    if n != m { panic(\"concat: along axis 1 both sides need as many rows ({n} and {m})\") }
+    ⍳ n ¨ (i => concat(a[i], b[i]))
+}
+
+// ---- ∘. ∙ ⍤ ⌹ ---------------------------------------------------------------
+// The outer and inner products, cells of a rank and solving, as the
+// compiler writes them (mimic_check::products). A matrix is a list of rows
+// here; one made by `⥊` is turned into its rows first.
+
+// xs ∘.f ys: f of every pair, a row for each of xs
+pub fn __glyph_outer(xs, f, ys) { xs ¨ (x => ys ¨ (y => f(x, y))) }
+// (f an operator on numbers: each row one operation on the whole of ys)
+pub fn __glyph_outer_rows(xs, f, ys) { xs ¨ (x => f(x, ys)) }
+
+// g of each pair of two vectors of the same length
+pub fn __glyph_zip_with(a, g, b) {
+    let n = ≢ a
+    let k = ≢ b
+    if n != k { panic(\"∙ (inner_product): the vectors' lengths differ ({n} and {k})\") }
+    ⍳ n ¨ (i => g(a[i], b[i]))
+}
+// the number of columns of a f∙g b, once a's rows are seen to have as many
+// numbers as b has rows, and b's rows to be as long as each other
+pub fn __glyph_inner_width(a, b) {
+    let k = ≢ b
+    for row in a {
+        let w = ≢ row
+        if w != k { panic(\"∙ (inner_product): a row of the left matrix has {w} numbers, the right matrix {k} rows\") }
+    }
+    let m = if k == 0 { 0 } else { ≢ b[0] }
+    for row in b {
+        let w = ≢ row
+        if w != m { panic(\"∙ (inner_product): the right matrix's rows differ in length ({m} and {w})\") }
+    }
+    m
+}
+// a +∙× b of two lists of rows: the matrix product, by `⊠` (the platform's
+// BLAS for floats, else Mimic's own kernel on all cores)
+pub fn __glyph_matmul_rows(a, b) {
+    let m = __glyph_inner_width(a, b)
+    let p = __glyph_matrix_of(a, ≢ b) ⊠ __glyph_matrix_of(b, m)
+    ⍳ (≢ a) ¨ (i => p[i])
+}
+// rows of k numbers as a matrix the runtime knows the shape of
+pub fn __glyph_matrix_of(rows, k) { flatten(rows) ⥊ [≢ rows, k] }
+pub fn __glyph_matrix(rows) { __glyph_matrix_of(rows, if ≢ rows == 0 { 0 } else { ≢ rows[0] }) }
+// a f∙g b of two lists of rows, f and g operators: each row of the result
+// made a whole row at a time (`first` is `x g row`, `step` is
+// `acc f (x g row)`), the rows in parallel
+pub fn __glyph_inner_rows_op(a, first, step, b) {
+    __glyph_inner_width(a, b)
+    let k = ≢ b
+    // (no rows in b: a's rows are as empty as the result's)
+    if k == 0 {
+        a
+    } else {
+        a ¨ (row => {
+            let mut acc = first(row[0], b[0])
+            for p in 1 ‥ k { acc = step(acc, row[p], b[p]) }
+            acc
+        })
+    }
+}
+// a f∙g b of two lists of rows, any functions: f folds left to right
+pub fn __glyph_inner_rows(a, f, g, b) {
+    let m = __glyph_inner_width(a, b)
+    let k = ≢ b
+    a ¨ (row => ⍳ m ¨ (j => {
+        let mut acc = g(row[0], b[0][j])
+        for p in 1 ‥ k { acc = f(acc, g(row[p], b[p][j])) }
+        acc
+    }))
+}
+// a list of rows and a vector: each row's inner product with it (h)
+pub fn __glyph_inner_rows_vec(a, h, v) { a ¨ (row => h(row, v)) }
+// a matrix made by `⥊` as its rows; a list (of rows, or a vector) as it is
+pub fn __glyph_rows_of(m) { if ≢ (⍴ m) == 2 { ⍳ (≢ m) ¨ (i => m[i]) } else { m } }
+// is m a matrix: made by `⥊`, or a list of lists?
+pub fn __glyph_is_matrix(m) { ≢ (⍴ m) == 2 or (≢ m > 0 and ≢ (⍴ m[0]) == 1) }
+// a f∙g b when the shapes are known only now
+pub fn __glyph_inner_dyn(a, f, g, b) {
+    let ma = __glyph_is_matrix(a)
+    let mb = __glyph_is_matrix(b)
+    if ma and mb {
+        let r = __glyph_inner_rows(__glyph_rows_of(a), f, g, __glyph_rows_of(b))
+        if ≢ (⍴ a) == 2 or ≢ (⍴ b) == 2 { __glyph_matrix(r) } else { r }
+    } else if ma {
+        __glyph_rows_of(a) ¨ (row => gather(__glyph_zip_with(row, g, b), f))
+    } else if mb {
+        __glyph_inner_rows([a], f, g, __glyph_rows_of(b))[0]
+    } else {
+        gather(__glyph_zip_with(a, g, b), f)
+    }
+}
+
+// m ⍤ k for a matrix made by `⥊` (or any array the runtime knows the
+// shape of): its cells of rank k, a list (k < 0: rank of m + k)
+pub fn __glyph_cells(m, k) {
+    let dims = ⍴ m
+    let r = ≢ dims
+    let c = if k < 0 { 0 ⌈ (r + k) } else { k ⌊ r }
+    if c == r {
+        [m]
+    } else {
+        let lead = ×/ (dims ↑ (r - c))
+        if c == 0 {
+            m ⥊ [lead]
+        } else {
+            let cells = m ⥊ concat([lead], dims ↓ (r - c))
+            ⍳ lead ¨ (i => cells[i])
+        }
+    }
+}
+
+// the order of a square matrix (a list of rows)
+pub fn __glyph_order(a) {
+    let n = ≢ a
+    for row in a {
+        let w = ≢ row
+        if w != n { panic(\"⌹ (matdiv) needs a square matrix: {n} rows, one of them {w} numbers long\") }
+    }
+    n
+}
+// Gauss–Jordan elimination with partial pivoting, on the n rows of a
+// square matrix each followed by its right-hand sides: those sides solved.
+// Each column's pivot is the largest number left in its column; one too small
+// next to the matrix's largest number means it is singular.
+pub fn __glyph_gauss(rows, n) {
+    let mut m = rows
+    let mut big = 0.0
+    for row in rows {
+        for c in 0 ‥ n { big = big ⌈ abs(row[c]) }
+    }
+    let tiny = big * 0.000000000001
+    for c in 0 ‥ n {
+        let mut best = c
+        for r in (c + 1) ‥ n {
+            if abs(m[r][c]) > abs(m[best][c]) { best = r }
+        }
+        let p = m[best][c]
+        if abs(p) <= tiny { panic(\"⌹ (matdiv): the matrix is singular (it has no inverse, the system no single solution)\") }
+        let pivot = m[best]
+        m[best] = m[c]
+        m[c] = pivot
+        let prev = m
+        m = ⍳ n ¨ (r => if r == c { pivot } else { prev[r] - (prev[r][c] / p) * pivot })
+    }
+    // (each row divided by its pivot once, at the end: fewer roundings)
+    ⍳ n ¨ (r => (m[r] ↓ n) / m[r][r])
+}
+// b ⌹ a: x where a ⊠ x is b
+pub fn __glyph_solve(a, b) {
+    let n = __glyph_order(a)
+    let k = ≢ b
+    if k != n { panic(\"⌹ (matdiv): the matrix has {n} rows, the right-hand side {k} numbers\") }
+    __glyph_gauss(⍳ n ¨ (i => concat(a[i] * 1.0, [b[i] * 1.0])), n) ¨ (row => row[0])
+}
+// b ⌹ a for b a matrix: each of b's columns solved
+pub fn __glyph_solve_many(a, b) {
+    let n = __glyph_order(a)
+    let k = ≢ b
+    if k != n { panic(\"⌹ (matdiv): the matrix has {n} rows, the right-hand side {k}\") }
+    __glyph_gauss(⍳ n ¨ (i => concat(a[i] * 1.0, b[i] * 1.0)), n)
+}
+// ⌹ a: the inverse
+pub fn __glyph_inverse(a) {
+    let n = __glyph_order(a)
+    __glyph_gauss(⍳ n ¨ (i => concat(a[i] * 1.0, ⍳ n ¨ (j => if i == j { 1.0 } else { 0.0 }))), n)
+}
+// ⌹ for shapes known only now: a matrix made by `⥊` gives one back
+pub fn __glyph_inverse_dyn(a) {
+    let x = __glyph_inverse(__glyph_rows_of(a))
+    if ≢ (⍴ a) == 2 { __glyph_matrix(x) } else { x }
+}
+pub fn __glyph_solve_dyn(a, b) {
+    if __glyph_is_matrix(b) {
+        let x = __glyph_solve_many(__glyph_rows_of(a), __glyph_rows_of(b))
+        if ≢ (⍴ a) == 2 or ≢ (⍴ b) == 2 { __glyph_matrix(x) } else { x }
+    } else {
+        __glyph_solve(__glyph_rows_of(a), b)
+    }
+}
+
 // Sets: a map from each element to true, so `has` is fast and order is kept.
 pub module set {
     pub fn of(xs) { map_of(xs, xs ¨ (x => true)) }
@@ -367,6 +652,29 @@ pub module set {
         of(xs ⌿ (xs ¨ (x => not super::has(b, x))))
     }
 }
+
+// ---- ⍷ and ↕ (mimic_check::glyph_runs) -------------------------------------
+
+// Does `pat` start at `i` of `xs`? (compared up to the first difference)
+pub fn __glyph_run_at(pat, xs, i) {
+    let m = ≢ pat
+    if i + m > ≢ xs { false } else {
+        let mut j = 0
+        while j < m and xs[i + j] == pat[j] { j += 1 }
+        j == m
+    }
+}
+// pat ⍷ xs: where pat starts as a run in xs (a mask as long as xs)
+pub fn __glyph_occurs(pat, xs) { ⍳ (≢ xs) ¨ (i => __glyph_run_at(pat, xs, i)) }
+// the standard library's, under names a program's own functions cannot hide
+pub fn __glyph_text_slice(s, a, b) { slice(s, a, b) }
+pub fn __glyph_concat(xs, ys) { concat(xs, ys) }
+// keys ⌸ values ▷ +/ (⌈/ ⌊/ ×/, the count): the runtime's, a table per core
+pub fn __glyph_group_reduce(ks, vs, op) { group_reduce(ks, vs, op) }
+// xs ↕ n: every run of n neighbours, as many as ≢ xs - n + 1 (none when
+// n is longer than xs)
+pub fn __glyph_windows(xs, n) { ⍳ (0 ⌈ ((≢ xs) - n + 1)) ¨ (i => ⍳ n ¨ (j => xs[i + j])) }
+pub fn __glyph_windows_text(s, n) { ⍳ (0 ⌈ ((≢ s) - n + 1)) ¨ (i => slice(s, i, i + n)) }
 
 // `s` widened to `width` characters with `fill` in front (or after).
 pub fn pad_start(s: str, width: i64, fill: str = \" \") -> str { text_pad_start(s, width, fill) }
@@ -895,9 +1203,11 @@ pub fn with_doc_tests(src: &str) -> String {
     let lines: Vec<&str> = src.lines().collect();
     let mut tests = String::new();
     for (i, line) in lines.iter().enumerate() {
-        let Some(expr) = line.trim_start().strip_prefix("// > ") else { continue };
-        let Some(want) = lines.get(i + 1).and_then(|l| l.trim_start().strip_prefix("//")) else { continue };
-        let want = want.strip_prefix(' ').unwrap_or(want);
+        // (`⍝`, the comment's glyph, as `//`)
+        let comment = |l: &str| l.trim_start().strip_prefix("//").or_else(|| l.trim_start().strip_prefix('⍝')).map(str::to_string);
+        let Some(expr) = comment(line).and_then(|c| c.strip_prefix(" > ").map(str::to_string)) else { continue };
+        let Some(want) = lines.get(i + 1).and_then(|l| comment(l)) else { continue };
+        let want = want.strip_prefix(' ').map(str::to_string).unwrap_or(want);
         if want.starts_with("> ") {
             continue;
         }
@@ -1082,11 +1392,14 @@ pub fn load_with(input: &Input, target: &Target, tests: bool) -> Result<Program,
         return Err(Report::from_program(&program, diags));
     }
     // static type errors (inference over every reachable specialisation)
-    let tdiags = mimic_check::types::check_types(&program, !input.is_bin());
+    let tinfo = mimic_check::types::infer(&program, &mimic_check::types::default_roots(&program, !input.is_bin()));
     clock.mark("types");
-    if !tdiags.is_empty() {
-        return Err(Report::from_program(&program, tdiags));
+    if !tinfo.errors.is_empty() {
+        return Err(Report::from_program(&program, tinfo.errors));
     }
+    // the array core's glyphs (`⍋`, `∊`, `xs[is] = vs`, …) as the calls
+    // their types choose
+    mimic_check::glyphs::lower(&mut program, &tinfo);
     Ok(program)
 }
 

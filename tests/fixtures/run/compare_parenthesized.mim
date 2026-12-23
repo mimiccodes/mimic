@@ -1,0 +1,12 @@
+module main
+
+fn crosses(ay: f64, by: f64, y: f64) -> bool {
+    (ay > y) != (by > y)
+}
+
+fn main() {
+    print(crosses(1.0, 3.0, 2.0))
+    print(crosses(1.0, 1.5, 2.0))
+    let (a, b) = (1, 2)
+    print((a < b) == (b < a))
+}

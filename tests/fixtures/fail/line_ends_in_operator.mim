@@ -1,0 +1,5 @@
+// expect-error: E0201 expected an expression, found `}`
+module main
+fn main() {
+    let a = 1 +
+}
