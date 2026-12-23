@@ -1932,6 +1932,7 @@ static int elem_num(const mim_val *v, int64_t i, int64_t *iv, double *fv) {
 /* `a == b` on whole values: numbers by value (1 == 1.0), strings and arrays
  * by length and elements, records/variants/tuples by type and fields, maps by
  * their key → value pairs (in any order), functions by identity. */
+static int64_t cplx_equal(const mim_val *a, const mim_val *b);
 int64_t mim_equal(const mim_val *a, const mim_val *b) {
     if (a == b) return 1;
     if (!a || !b) return 0;
@@ -1980,6 +1981,7 @@ int64_t mim_equal(const mim_val *a, const mim_val *b) {
         return 1;
     }
     if ((a->dtype == MIM_CHAR) != (b->dtype == MIM_CHAR)) return 0; /* text is not numbers */
+    if (IS_CPLX(a->dtype) || IS_CPLX(b->dtype)) return cplx_equal(a, b); /* complex: both parts, by value */
     if (a->dtype == b->dtype && !IS_FLOAT(a->dtype))
         return memcmp(a->data, b->data, (size_t)a->len * elsize(a->dtype)) == 0;
     for (int64_t i = 0; i < a->len; i++) {
@@ -2475,6 +2477,7 @@ static int map_equal(const mim_val *a, const mim_val *b) {
 
 /* Whether a float anywhere in v is NaN (lists, records, tuples, variants
  * and a map's values; not its keys, which a map matches by their bits). */
+static int cplx_has_nan(const mim_val *v);
 static int has_nan(const mim_val *v) {
     if (!v || v->dtype == MIM_FN) return 0;
     if (v->dtype == MIM_MAP) {
@@ -2507,6 +2510,7 @@ static int has_nan(const mim_val *v) {
             if (has_nan(x[i])) return 1;
         return 0;
     }
+    if (IS_CPLX(v->dtype)) return cplx_has_nan(v);
     if (IS_FLOAT(v->dtype))
         for (int64_t i = 0; i < v->len; i++) {
             double f = getf(v, i);
@@ -2862,7 +2866,15 @@ static double math_arg(mim_val *x, const char *fn) {
 #define MATH2(name, expr) \
     mim_val *mim_std_math_##name(mim_val *a, mim_val *b) { double x = math_arg(a, #name), y = math_arg(b, #name); return mim_float(expr); }
 
-MATH1(sqrt, sqrt(x))
+/* (math::sqrt and math::exp of a complex number whose type the compiler
+ * did not know: the complex ones) */
+mim_val *mim_std_math_cexp(mim_val *z);
+mim_val *mim_std_math_csqrt(mim_val *z);
+mim_val *mim_std_math_sqrt(mim_val *a) {
+    if (a && a->rank == 0 && IS_CPLX(a->dtype)) return mim_std_math_csqrt(a);
+    double x = math_arg(a, "sqrt");
+    return mim_float(sqrt(x));
+}
 MATH1(sin, sin(x))
 MATH1(cos, cos(x))
 MATH1(tan, tan(x))
@@ -2871,7 +2883,11 @@ MATH1(acos, acos(x))
 MATH1(atan, atan(x))
 MATH2(atan2, atan2(x, y))
 MATH2(hypot, hypot(x, y))
-MATH1(exp, exp(x))
+mim_val *mim_std_math_exp(mim_val *a) {
+    if (a && a->rank == 0 && IS_CPLX(a->dtype)) return mim_std_math_cexp(a);
+    double x = math_arg(a, "exp");
+    return mim_float(exp(x));
+}
 MATH1(ln, log(x))
 MATH1(log2, log2(x))
 MATH1(log10, log10(x))

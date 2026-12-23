@@ -59,7 +59,10 @@ static void *memmem(const void *h, size_t hn, const void *n, size_t nn) {
 
 /* BOXED: a vector of handles (nested arrays, lists of strings/records).
  * OBJ: a record or union variant — `len` field handles plus a descriptor. */
-typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10 } mim_dtype;
+typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10, MIM_C128 = 11, MIM_C64 = 12 } mim_dtype;
+/* complex numbers: two f64 (c128) or two f32 (c64), the real part first,
+ * flat in a list as in C's `double _Complex` arrays */
+#define IS_CPLX(dt) ((dt) == MIM_C128 || (dt) == MIM_C64)
 /* floats of either width (f32 arithmetic is computed in double and rounded
  * to f32 after every operation: exactly f32 arithmetic for + - × ÷) */
 #define IS_FLOAT(dt) ((dt) == MIM_F64 || (dt) == MIM_F32)
@@ -156,7 +159,7 @@ static int64_t floordiv(int64_t x, int64_t y) {
     if ((x % y != 0) && ((x < 0) != (y < 0))) q--;
     return q;
 }
-enum { TY_INT = 1, TY_FLOAT, TY_BOOL, TY_CHAR, TY_STR, TY_INTVEC, TY_FLOATVEC, TY_BOOLVEC, TY_FN, TY_BYTES, TY_F32, TY_I32, TY_F32VEC, TY_I32VEC };
+enum { TY_INT = 1, TY_FLOAT, TY_BOOL, TY_CHAR, TY_STR, TY_INTVEC, TY_FLOATVEC, TY_BOOLVEC, TY_FN, TY_BYTES, TY_F32, TY_I32, TY_F32VEC, TY_I32VEC, TY_COMPLEX, TY_COMPLEXVEC };
 
 static void park_forever(void);
 static void stop_in_order(void);
@@ -868,19 +871,18 @@ void mim_fj_leave(void) {
  *   (cache-line padded) instead of in one contended atomic.
  */
 
-static size_t elsize(int dt) {
-    switch (dt) {
-    case MIM_I64: return 8;
-    case MIM_F64: return 8;
-    case MIM_F32:
-    case MIM_I32: return 4;
-    case MIM_BOXED:
-    case MIM_OBJ:
-    case MIM_FN: return sizeof(void *);
-    case MIM_MAP: return sizeof(uint64_t); /* (a map's words: 8 bytes on every target, mimic_std.c) */
-    default: return 1;
-    }
-}
+/* bytes an element, by dtype: one load from a table (a switch over the
+ * dtypes, once complex numbers were added, became compares on every
+ * allocation and every push) */
+static const uint8_t g_elsize[16] = {
+    [MIM_I64] = 8, [MIM_F64] = 8, [MIM_BOOL] = 1, [MIM_CHAR] = 1,
+    [MIM_BOXED] = sizeof(void *), [MIM_OBJ] = sizeof(void *), [MIM_FN] = sizeof(void *),
+    [MIM_MAP] = sizeof(uint64_t), /* (a map's words: 8 bytes on every target, mimic_std.c) */
+    [MIM_U8] = 1, [MIM_F32] = 4, [MIM_I32] = 4, [MIM_C128] = 16, [MIM_C64] = 8,
+    [13] = 1, [14] = 1, [15] = 1,
+};
+
+static inline size_t elsize(int dt) { return g_elsize[dt & 15]; }
 
 #define SMALL_BYTES 16 /* payload bytes (incl. NUL) served by the free list */
 #define MID_BYTES 64   /* a second free list: short vectors, small records, short strings */
@@ -2281,6 +2283,11 @@ static void seti(mim_val *v, int64_t i, int64_t x) {
     }
 }
 
+static void getc2(const mim_val *v, int64_t i, double *re, double *im);
+mim_val *mim_complex(double re, double im);
+mim_val *mim_complex64(double re, double im);
+static void setc2(mim_val *v, int64_t i, double re, double im);
+
 static const char *dtname(const mim_val *v) {
     static const char *s[] = {"i64", "f64", "bool", "char"};
     static const char *vs[] = {"[i64]", "[f64]", "[bool]", "str"};
@@ -2293,6 +2300,8 @@ static const char *dtname(const mim_val *v) {
     if (v->dtype == MIM_U8) return v->rank == 0 ? "i64" : "[u8]";
     if (v->dtype == MIM_F32) return v->rank == 0 ? "f32" : "[f32]";
     if (v->dtype == MIM_I32) return v->rank == 0 ? "i32" : "[i32]";
+    if (v->dtype == MIM_C128) return v->rank == 0 ? "c128" : "[c128]";
+    if (v->dtype == MIM_C64) return v->rank == 0 ? "c64" : "[c64]";
     return v->rank == 0 ? s[v->dtype] : vs[v->dtype];
 }
 
@@ -2336,7 +2345,9 @@ mim_val *mim_int32(int64_t x) {
  * two widths of the same kind, a list keeps its own type against a single
  * value (`[f32] * 0.5` is `[f32]`), else the wider wins. The type checker
  * (types.rs binary_ty) follows the same rules. */
+static int cplx_dtype(int a, int ra, int b, int rb);
 static int arith_dtype(int a, int ra, int b, int rb) {
+    if (__builtin_expect(IS_CPLX(a) || IS_CPLX(b), 0)) return cplx_dtype(a, ra, b, rb);
     int fa = IS_FLOAT(a), fb = IS_FLOAT(b);
     if (fa != fb) return fa ? a : b;
     if (fa) {
@@ -2531,7 +2542,11 @@ mim_val *mim_array_lit(int64_t n, mim_val **elems) {
     }
     mim_val *v = alloc(dt, 1, n);
     for (int64_t i = 0; i < n; i++) {
-        if (IS_FLOAT(dt)) setf(v, i, getf(elems[i], 0));
+        if (IS_CPLX(dt)) {
+            double re, im;
+            getc2(elems[i], 0, &re, &im);
+            setc2(v, i, re, im);
+        } else if (IS_FLOAT(dt)) setf(v, i, getf(elems[i], 0));
         else seti(v, i, geti(elems[i], 0));
     }
     return v;
@@ -2665,9 +2680,11 @@ int64_t mim_equal(const mim_val *a, const mim_val *b);
 static mim_val *scalar_at(const mim_val *xs, int64_t i);
 static mim_val *slot_get(const mim_val *o, int64_t i);
 
+static mim_val *cplx_binop(int op, mim_val *a, mim_val *b);
 mim_val *mim_binop(int32_t op, mim_val *a, mim_val *b) {
     need(a, "operator");
     need(b, "operator");
+    if (__builtin_expect(IS_CPLX(a->dtype) || IS_CPLX(b->dtype), 0) && !IS_HANDLES(a) && !IS_HANDLES(b)) return cplx_binop(op, a, b);
     /* "a" + "b" joins strings (adding character codes is never meant) */
     if (op == OP_ADD && a->dtype == MIM_CHAR && b->dtype == MIM_CHAR && a->rank == 1 && b->rank == 1) return mim_std_concat(a, b);
     if ((op == OP_EQ || op == OP_NE) && a->dtype == MIM_CHAR && b->dtype == MIM_CHAR && a->rank == 1 && b->rank == 1) {
@@ -2769,8 +2786,10 @@ static void unop_range(void *vc, int64_t lo, int64_t hi) {
     }
 }
 
+static mim_val *cplx_unop(int op, mim_val *a);
 mim_val *mim_unop(int32_t op, mim_val *a) {
     need(a, "operator");
+    if (__builtin_expect(IS_CPLX(a->dtype), 0)) return cplx_unop(op, a);
     if (op == UOP_BNOT && (IS_FLOAT(a->dtype) || a->dtype == MIM_CHAR)) mim_panic("`~` needs an integer");
     int keep = a->dtype == MIM_F64 || a->dtype == MIM_F32 || a->dtype == MIM_I32;
     int dt = op == UOP_NOT || (op == UOP_BNOT && a->dtype == MIM_BOOL) ? MIM_BOOL : (keep ? a->dtype : MIM_I64);
@@ -2844,9 +2863,12 @@ static void sb_i64(sbuf *b, int64_t x) {
 
 static void fmt_f64(char *buf, size_t n, double x); /* (mimic_own.c) */
 
+static void fmt_cplx(sbuf *b, const mim_val *v, int64_t i);
 static void fmt_elem(sbuf *b, const mim_val *v, int64_t i) {
     char buf[64];
     switch (v->dtype) {
+    case MIM_C128:
+    case MIM_C64: fmt_cplx(b, v, i); break; /* 3j4, ¯2j0.5, 1.5j¯1 */
     case MIM_I64:
     case MIM_U8: (void)buf; sb_i64(b, geti(v, i)); break;
     case MIM_BOOL: sb_str(b, geti(v, i) ? "true" : "false"); break;
@@ -3455,9 +3477,11 @@ static void reduce_rows_range(void *vc, int64_t lo, int64_t hi) {
     }
 }
 
+static mim_val *cplx_reduce(int prim, mim_val *a);
 static mim_val *reduce(int prim, mim_val *a) {
     if (IS_HANDLES(a)) mim_panic("cannot reduce a list of records/strings/lists with an arithmetic primitive");
     if (a->rank == 0) { mim_retain(a); return a; }
+    if (__builtin_expect(IS_CPLX(a->dtype), 0)) return cplx_reduce(prim, a);
     if (a->rank >= 2) {
         /* +/ ×/ ⌈/ ⌊/ on a matrix reduce each row: the result drops the last axis */
         int64_t row = dim_of(a, a->rank - 1);
@@ -3726,6 +3750,7 @@ static void *dense(const mim_val *v, int as_f64, int *owned) {
     return buf;
 }
 
+static mim_val *cplx_matmul(const mim_val *a, const mim_val *b, int64_t n, int64_t k, int64_t m);
 static mim_val *matmul(mim_val *a, mim_val *b) {
     if (IS_HANDLES(a) || IS_HANDLES(b) || a->dtype == MIM_CHAR || b->dtype == MIM_CHAR)
         mim_panic("⊠ (matmul) works on arrays of numbers");
@@ -3739,6 +3764,7 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
         snprintf(buf, sizeof buf, "⊠ (matmul): shapes %s and %s do not fit (%lld columns vs %lld rows)", sa, sb, (long long)k, (long long)k2);
         mim_panic(buf);
     }
+    if (IS_CPLX(a->dtype) || IS_CPLX(b->dtype)) return cplx_matmul(a, b, n, k, m); /* complex: row by column, in order */
     /* floats when either side is f64 or f32 (an f32 matrix was taken for
      * integers and its fractions dropped); f32 times f32 gives f32 */
     int f = IS_FLOAT(a->dtype) || IS_FLOAT(b->dtype);
@@ -4009,6 +4035,7 @@ mim_val *mim_prim2(int32_t prim, mim_val *a, mim_val *b) {
 
 /* ==== each =============================================================== */
 
+static mim_val *cplx_at(const mim_val *xs, int64_t i);
 static mim_val *scalar_at(const mim_val *xs, int64_t i) {
     MEMCHECK(xs, "read");
     switch (xs->dtype) {
@@ -4021,6 +4048,8 @@ static mim_val *scalar_at(const mim_val *xs, int64_t i) {
     case MIM_F64: return mim_float(getf(xs, i));
     case MIM_F32: return mim_float32(getf(xs, i));
     case MIM_I32: return mim_int32(geti(xs, i));
+    case MIM_C128:
+    case MIM_C64: return cplx_at(xs, i);
     case MIM_BOOL: return mim_bool(geti(xs, i));
     case MIM_CHAR: {
         mim_val *v = alloc(MIM_CHAR, 0, 1);
@@ -4988,7 +5017,9 @@ void mim_index_fail(mim_val *xs, int64_t i) {
  * are expected becomes floats here, once, not at every read. Returns a new
  * reference; `v` stays the caller's. Anything that cannot be converted is
  * returned as it is, for the usual error at its use. */
+static mim_val *cplx_vec_as(mim_val *v, int32_t dtype);
 mim_val *mim_vec_as(mim_val *v, int32_t dtype) {
+    if (IS_CPLX(dtype) && v && v->rank >= 1 && v->dtype != dtype) return cplx_vec_as(v, dtype);
     /* f32 and i32 lists: from any list of numbers (rounded to f32; i32
      * stops the program on a value it cannot hold, or a fraction) */
     if (v && v->rank >= 1 && (dtype == MIM_F32 || dtype == MIM_I32) && v->dtype != dtype && !IS_HANDLES(v) && v->dtype != MIM_CHAR) {
@@ -5065,6 +5096,7 @@ mim_val *mim_vec_as(mim_val *v, int32_t dtype) {
 
 /* A scalar as f32 or i32 (a `let x: f32 = …` or an f32 field): rounded to
  * f32; i32 stops the program on a value it cannot hold. */
+static mim_val *cplx_scalar_as(mim_val *v, int32_t dtype);
 mim_val *mim_scalar_as(mim_val *v, int32_t dtype) {
     need(v, "a number");
     if (v->rank != 0 || IS_HANDLES(v) || v->dtype == MIM_CHAR) {
@@ -5076,6 +5108,8 @@ mim_val *mim_scalar_as(mim_val *v, int32_t dtype) {
         mim_retain(v);
         return v;
     }
+    if (IS_CPLX(dtype)) return cplx_scalar_as(v, dtype);
+    if (IS_CPLX(v->dtype)) mim_panic("a complex number where a real number is expected: take its part, `math::re(z)`, or its magnitude, `math::abs(z)`");
     if (dtype == MIM_F32) return mim_float32(getf(v, 0));
     double x = getf(v, 0);
     if (x != (double)(int32_t)x) {
@@ -5207,6 +5241,7 @@ mim_val *mim_put_handle_own(mim_val *xs, int64_t i, mim_val *v) {
 }
 
 /* xs[k] = v for a flat position already checked (copy-on-write) */
+static void cplx_set_flat(mim_val **slot, int64_t k, mim_val *v);
 static void set_flat(mim_val **slot, int64_t k, mim_val *v) {
     mim_val *xs = *slot;
     need(v, "indexed assignment");
@@ -5234,6 +5269,10 @@ static void set_flat(mim_val **slot, int64_t k, mim_val *v) {
         return;
     }
     int newdt = xs->dtype;
+    if (__builtin_expect(IS_CPLX(v->dtype) || IS_CPLX(xs->dtype), 0)) { /* complex: the list becomes complex if it was not */
+        cplx_set_flat(slot, k, v);
+        return;
+    }
     if (IS_FLOAT(v->dtype) && !IS_FLOAT(xs->dtype)) newdt = MIM_F64;
     if (newdt == xs->dtype && __atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) > 1) {
         /* shared, same kind of number: one copy of the bytes */
@@ -5353,7 +5392,7 @@ int32_t mim_is_type(mim_val *v, int32_t ty) { return type_ok(v, ty); }
 void mim_check_type(mim_val *v, int32_t ty, const char *what) {
     MEMCHECK(v, "read");
     if (type_ok(v, ty)) return;
-    static const char *names[] = {"", "integer scalar", "f64 scalar", "bool", "char", "str", "[i64]", "[f64]", "[bool]", "function", "[u8]", "f32 scalar", "i32 scalar", "[f32]", "[i32]"};
+    static const char *names[] = {"", "integer scalar", "f64 scalar", "bool", "char", "str", "[i64]", "[f64]", "[bool]", "function", "[u8]", "f32 scalar", "i32 scalar", "[f32]", "[i32]", "complex number", "list of complex numbers"};
     char buf[256];
     snprintf(buf, sizeof buf, "type error: %s expected %s, found %s", what, names[ty], dtname(v));
     mim_panic(buf);
@@ -5378,6 +5417,8 @@ static int type_ok(mim_val *v, int32_t ty) {
         case TY_I32: ok = s && v->dtype == MIM_I32; break;
         case TY_F32VEC: ok = !s && v->dtype == MIM_F32; break;
         case TY_I32VEC: ok = !s && v->dtype == MIM_I32; break;
+        case TY_COMPLEX: ok = s && (IS_CPLX(v->dtype) || IS_NUMDT(v->dtype)); break;
+        case TY_COMPLEXVEC: ok = !s && (IS_CPLX(v->dtype) || IS_NUMDT(v->dtype)); break;
         }
     }
     return ok;
@@ -5394,6 +5435,7 @@ int64_t mim_as_i64(mim_val *v) {
 double mim_as_f64(mim_val *v) {
     need(v, "FFI argument");
     if (v->rank != 0) mim_panic("FFI: expected a scalar argument");
+    if (IS_CPLX(v->dtype)) mim_panic("a complex number where a real number is expected: take its part, `math::re(z)`, or its magnitude, `math::abs(z)`");
     return getf(v, 0);
 }
 
@@ -5432,6 +5474,8 @@ void *mim_dataptr(mim_val *v) {
 /* lists and maps handed over by compiled code, changed in place (last, so
  * the code of everything above stays where it is) */
 #include "mimic_own.c"
+/* complex numbers (0.4.6): last, for the same reason */
+#include "mimic_cplx.c"
 
 /* (last in the runtime, so that adding them moves no other function:
  * programs that never call them keep their code where it was) */

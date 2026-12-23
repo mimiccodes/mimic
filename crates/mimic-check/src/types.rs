@@ -267,6 +267,9 @@ pub enum El {
     /// arithmetic rounds to f32, i32 arithmetic wraps
     F32,
     I32,
+    /// complex numbers (`[c64]`, `[c128]`): two f32 (two f64) each, flat
+    C64,
+    C128,
 }
 
 /// The longest list whose length types carry (see [`Ty::Arr`]): 16, so a
@@ -373,11 +376,19 @@ pub enum Ty {
     /// the runtime's)
     F32,
     I32,
+    /// complex numbers: two f32 (`c64`) or two f64 (`c128`), the real part
+    /// first; kept in registers as a pair of floats
+    C64,
+    C128,
 }
 
 impl Ty {
     pub fn is_scalar(self) -> bool {
-        matches!(self, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Char | Ty::F32 | Ty::I32)
+        matches!(self, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Char | Ty::F32 | Ty::I32 | Ty::C64 | Ty::C128)
+    }
+    /// c64 or c128
+    pub fn is_complex(self) -> bool {
+        matches!(self, Ty::C64 | Ty::C128)
     }
     /// f64 or f32
     pub fn is_float(self) -> bool {
@@ -395,6 +406,8 @@ impl Ty {
             Ty::Char => El::Char,
             Ty::F32 => El::F32,
             Ty::I32 => El::I32,
+            Ty::C64 => El::C64,
+            Ty::C128 => El::C128,
             Ty::Arr(El::Char, _) => El::Str,
             Ty::Obj(t) => El::Obj(t),
             Ty::Tup(t) => El::Tup(t),
@@ -418,6 +431,8 @@ impl Ty {
             El::Dyn => Ty::Dyn,
             El::F32 => Ty::F32,
             El::I32 => Ty::I32,
+            El::C64 => Ty::C64,
+            El::C128 => Ty::C128,
         }
     }
     pub fn join(self, o: Ty) -> Ty {
@@ -467,6 +482,8 @@ impl std::fmt::Display for Ty {
             El::Dyn => "?",
             El::F32 => "f32",
             El::I32 => "i32",
+            El::C64 => "c64",
+            El::C128 => "c128",
         };
         match self {
             Ty::Never => write!(f, "never"),
@@ -475,6 +492,8 @@ impl std::fmt::Display for Ty {
             Ty::F64 => write!(f, "f64"),
             Ty::F32 => write!(f, "f32"),
             Ty::I32 => write!(f, "i32"),
+            Ty::C64 => write!(f, "c64"),
+            Ty::C128 => write!(f, "c128"),
             Ty::Bool => write!(f, "bool"),
             Ty::Char => write!(f, "char"),
             Ty::Arr(El::Char, _) => write!(f, "str"),
@@ -605,7 +624,9 @@ fn ann_ty(t: &Type) -> Option<Ty> {
     Some(match t {
         Type::Named(n, _) => match n.as_str() {
             "i32" => Ty::I32,
-            "f32" => Ty::F32,
+"f32" => Ty::F32,
+            "c64" => Ty::C64,
+            "c128" => Ty::C128,
             "i8" | "i16" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" | "cptr" => Ty::I64,
             "f64" => Ty::F64,
             "bool" => Ty::Bool,
@@ -624,6 +645,8 @@ fn ann_ty(t: &Type) -> Option<Ty> {
             Ty::F64 => Ty::Arr(El::F64, 0),
             Ty::F32 => Ty::Arr(El::F32, 0),
             Ty::I32 => Ty::Arr(El::I32, 0),
+            Ty::C64 => Ty::Arr(El::C64, 0),
+            Ty::C128 => Ty::Arr(El::C128, 0),
             Ty::Bool => Ty::Arr(El::Bool, 0),
             _ => return None,
         },
@@ -815,6 +838,8 @@ fn coerce_ty(a: Ty, got: Ty) -> Result<Ty, String> {
             | (Ty::F64, Ty::I64 | Ty::F64 | Ty::Bool | Ty::F32 | Ty::I32)
             | (Ty::F32, Ty::I64 | Ty::F64 | Ty::Bool | Ty::F32 | Ty::I32)
             | (Ty::I32, Ty::I64 | Ty::Bool | Ty::I32)
+            | (Ty::C64 | Ty::C128, Ty::I64 | Ty::F64 | Ty::Bool | Ty::F32 | Ty::I32 | Ty::C64 | Ty::C128)
+            | (Ty::Arr(El::C64 | El::C128, _), Ty::Arr(El::I64 | El::F64 | El::Bool | El::F32 | El::I32 | El::C64 | El::C128 | El::Dyn, _))
             | (Ty::Arr(El::F32 | El::I32, _), Ty::Arr(El::I64 | El::F64 | El::Bool | El::F32 | El::I32 | El::Dyn, _))
             | (Ty::Arr(El::F64, _), Ty::Arr(El::F32 | El::I32, _))
             | (Ty::Arr(El::I64, _), Ty::Arr(El::I32, _))
@@ -831,7 +856,7 @@ fn coerce_ty(a: Ty, got: Ty) -> Result<Ty, String> {
     }
     Ok(match (a, got) {
         // lists of f32 or i32 (and from them): converted to the annotation
-        (Ty::Arr(e @ (El::F32 | El::I32), _), g) if g != Ty::Never && g != Ty::Arr(e, 0) => Ty::Arr(e, 0),
+        (Ty::Arr(e @ (El::F32 | El::I32 | El::C64 | El::C128), _), g) if g != Ty::Never && g != Ty::Arr(e, 0) => Ty::Arr(e, 0),
         (Ty::Arr(El::F64 | El::I64, _), Ty::Arr(El::F32 | El::I32, _)) => a,
         (Ty::Arr(_, _), g) if g != Ty::Dyn && g != Ty::Never => g, // arrays: a check, not a conversion
         (Ty::Arr(_, _), _) => got,
@@ -1369,6 +1394,18 @@ impl Walk<'_, '_> {
                 if !here || matches!(t, Ty::Never | Ty::Dyn) {
                     continue;
                 }
+                // `math::exp(z)`, `math::sqrt(z)` of a complex number
+                if t.is_complex() && p.mods[module].name == "math" && matches!(decl.name.as_str(), "exp" | "sqrt") {
+                    continue;
+                }
+                // `math::re`, `im`, `conj`, `abs` and `arg` take one number
+                // (in the program's own code: the standard library's generic helpers
+                // have branches typed for kinds they never take)
+                if p.mods[module].name == "math" && matches!(decl.name.as_str(), "re" | "im" | "conj" | "abs" | "arg") && !(t.is_scalar() && t != Ty::Char) && p.mods[self.module].package != "std" {
+                    self.err(Diag::new(&C::TYPE_MISMATCH, format!("argument `{pname}` of `{}`: expected a number, found {t}", path.join("::")), a.span).help("for each element of a list: `zs ¨ (z => math::abs(z))`"));
+                    argt[i] = Ty::Dyn;
+                    continue;
+                }
                 if let Err(m) = coerce_in(p, module, Some(pt), t) {
                     self.err(Diag::new(&C::TYPE_MISMATCH, format!("argument `{pname}` of `{}`: {m}", path.join("::")), a.span));
                     argt[i] = Ty::Dyn;
@@ -1437,6 +1474,22 @@ impl Walk<'_, '_> {
                         // no `let` with a type)
                         ("map_of", a) if a.contains(&Ty::Never) => return Ty::Never,
                         ("map_of", [Ty::Arr(ek, _), Ty::Arr(ev, _)]) if *ek != El::Dyn && *ev != El::Dyn => return map_ty(Ty::of_el(*ek), Ty::of_el(*ev)),
+                        _ => {}
+                    }
+                }
+                // complex numbers (0.4.6): `math::exp` and `math::sqrt` of one
+                // are one of the same type; `math::conj` and `math::abs` keep
+                // a real number's type
+                if self.inf.p.mods[m].name == "math" && self.inf.p.mods[m].package == "std" {
+                    let a = args.first().copied().unwrap_or(Ty::Dyn);
+                    match decl.name.as_str() {
+                        _ if a == Ty::Never => return Ty::Never,
+                        "exp" | "sqrt" | "conj" if a.is_complex() => return a,
+                        "re" | "im" | "arg" => return Ty::F64,
+                        "abs" if a.is_complex() => return Ty::F64,
+                        "abs" | "conj" if matches!(a, Ty::I64 | Ty::F64 | Ty::F32 | Ty::I32) => return a,
+                        "abs" if a == Ty::Bool => return Ty::I64,
+                        "complex" => return Ty::C128,
                         _ => {}
                     }
                 }
@@ -1894,7 +1947,18 @@ impl Walk<'_, '_> {
                     self.err(Diag::new(&C::NO_OPERATOR, "`~` needs an integer (or a bool)", expr.span));
                     return Ty::Dyn;
                 }
+                let el = match t {
+                    Ty::Arr(x, _) => Ty::of_el(x),
+                    t => t,
+                };
+                if el.is_complex() && matches!(op, UnOp::Not | UnOp::BitNot) {
+                    self.err(Diag::new(&C::NO_OPERATOR, format!("operator `{}` is not defined for complex numbers", if *op == UnOp::Not { "not" } else { "~" }), e.span));
+                    return Ty::Dyn;
+                }
                 let scalar = |s: Ty| match (op, s) {
+                    // the magnitude of a complex number: a real number
+                    (UnOp::Abs, Ty::C64 | Ty::C128) => Ty::F64,
+                    (UnOp::Neg, s @ (Ty::C64 | Ty::C128)) => s,
                     (UnOp::Not, _) => Ty::Bool,
                     (UnOp::BitNot, Ty::Bool) => Ty::Bool,
                     (UnOp::BitNot, Ty::Dyn) => Ty::Dyn,
@@ -2000,6 +2064,19 @@ impl Walk<'_, '_> {
                 if matches!(a, Ty::Obj(_)) || matches!(b, Ty::Obj(_)) {
                     self.err(Diag::new(&C::NO_OPERATOR, format!("operator `{}` is not defined for records and variants (use `match`)", op.symbol()), e.span));
                     return Ty::Dyn;
+                }
+                // complex numbers have no order (and no floored division,
+                // remainder, `and`/`or` or bits)
+                if elem(a).is_complex() || elem(b).is_complex() {
+                    let bad = match op {
+                        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Some("complex numbers have no order: compare their magnitudes, `math::abs(z) < math::abs(w)`, or their parts, `math::re(z) < math::re(w)`"),
+                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Eq | BinOp::Ne => None,
+                        _ => Some("complex numbers take `+ - × ÷`, `==` and `≠`"),
+                    };
+                    if let Some(help) = bad {
+                        self.err(Diag::new(&C::NO_OPERATOR, format!("operator `{}` is not defined for complex numbers", op.symbol()), e.span).help(help));
+                        return Ty::Dyn;
+                    }
                 }
                 if op.is_bitwise() {
                     let el = |t: Ty| match t {
@@ -2639,7 +2716,7 @@ pub fn binary_ty(op: BinOp, a: Ty, b: Ty) -> Ty {
             BitAnd | BitOr | BitXor | Shl | Shr | UShr => Ty::I64,
             _ if x == Ty::Dyn || y == Ty::Dyn => Ty::Dyn,
             Div => match num_join(x, xl, y, yl) {
-                t if t.is_float() => t,
+                t if t.is_float() || t.is_complex() => t,
                 _ => Ty::F64, // integers divided: a float
             },
             _ => num_join(x, xl, y, yl),
@@ -2739,6 +2816,19 @@ pub fn num_join(x: Ty, xl: bool, y: Ty, yl: bool) -> Ty {
     if x == Ty::Dyn || y == Ty::Dyn {
         return Ty::Dyn;
     }
+    // complex beats every real number; c64 next to c128 as f32 next to f64,
+    // and c64 next to an f64 is c128 unless one side is a list
+    let (cx, cy) = (x.is_complex(), y.is_complex());
+    if cx || cy {
+        let wide = |t: Ty| matches!(t, Ty::C128 | Ty::F64);
+        return match (x, y) {
+            (Ty::C64, Ty::C64) => Ty::C64,
+            (Ty::C64, t) | (t, Ty::C64) if !wide(t) => Ty::C64,
+            (Ty::C64, _) if xl != yl => if xl { Ty::C64 } else { Ty::C128 },
+            (_, Ty::C64) if xl != yl => if yl { Ty::C64 } else { Ty::C128 },
+            _ => Ty::C128,
+        };
+    }
     let (fx, fy) = (x.is_float(), y.is_float());
     if fx != fy {
         return if fx { x } else { y };
@@ -2769,6 +2859,8 @@ pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
         Ty::Arr(El::F64, _) => Ty::F64,
         Ty::Arr(El::F32, _) => Ty::F32,
         Ty::Arr(El::I32, _) => Ty::I32,
+        Ty::Arr(El::C64, _) => Ty::C64,
+        Ty::Arr(El::C128, _) => Ty::C128,
         Ty::Arr(El::I64 | El::Bool | El::Char | El::U8, _) => Ty::I64,
         Ty::Arr(El::Dyn, _) | Ty::Dyn => Ty::Dyn,
         s => s, // reducing a scalar returns it
@@ -2785,6 +2877,11 @@ pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
         },
         Prim::Gather | Prim::Trail | Prim::Evolve | Prim::Settle => Ty::Dyn,
         // rank ≥ 2 arrays are dynamic values for now (the runtime knows their shape)
+        // (⍉ of a list of rows: a list of rows of the same kind)
+        Prim::Transpose if matches!(a, Ty::Arr(El::Rows(_), _)) => match a {
+            Ty::Arr(El::Rows(r), _) => Ty::Arr(El::Rows(rows_id(no_lens(rows_of(r)))), 0),
+            _ => Ty::Dyn,
+        },
         Prim::Reshape | Prim::Transpose | Prim::MatMul => Ty::Dyn,
         Prim::Each | Prim::Max | Prim::Min | Prim::Abs => {
             let _ = b;
@@ -2839,6 +2936,27 @@ pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
         Prim::Rank | Prim::Outer | Prim::Inner | Prim::Solve => Ty::Dyn,
         // whole values: one truth value
         Prim::DeepEqual => Ty::Bool,
+        // numbers (0.4.6): of two numbers their product; of two vectors a
+        // vector; of matrices (lists of rows) the same kind of rows
+        Prim::Kron => match (a, b) {
+            (x, y) if x.is_scalar() && y.is_scalar() => binary_ty(BinOp::Mul, x, y),
+            (Ty::Arr(x, _), Ty::Arr(y, _)) if !matches!(x, El::Rows(_) | El::Dyn | El::Char | El::Str) && !matches!(y, El::Rows(_) | El::Dyn | El::Char | El::Str) => {
+                Ty::Arr(binary_ty(BinOp::Mul, Ty::of_el(x), Ty::of_el(y)).el(), 0)
+            }
+            (Ty::Arr(El::Rows(r), _), Ty::Arr(El::Rows(q), _)) => match (rows_of(r), rows_of(q)) {
+                (Ty::Arr(x, _), Ty::Arr(y, _)) if !matches!(x, El::Rows(_) | El::Dyn | El::Char | El::Str) && !matches!(y, El::Rows(_) | El::Dyn | El::Char | El::Str) => {
+                    Ty::Arr(El::Rows(rows_id(Ty::Arr(binary_ty(BinOp::Mul, Ty::of_el(x), Ty::of_el(y)).el(), 0))), 0)
+                }
+                _ => Ty::Dyn,
+            },
+            _ => Ty::Dyn,
+        },
+        // the rows of a list of rows become its columns: the same type
+        Prim::Adjoint => match a {
+            Ty::Arr(El::Rows(r), _) => Ty::Arr(El::Rows(rows_id(no_lens(rows_of(r)))), 0),
+            Ty::Arr(..) => Ty::Dyn,
+            _ => Ty::Dyn,
+        },
     }
 }
 
@@ -2847,7 +2965,7 @@ pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
 /// length is not part of its type here, and what is not known until the
 /// program runs fits anything.
 pub fn deep_comparable(a: Ty, b: Ty) -> bool {
-    let num = |t: Ty| matches!(t, Ty::I64 | Ty::F64 | Ty::I32 | Ty::F32);
+    let num = |t: Ty| matches!(t, Ty::I64 | Ty::F64 | Ty::I32 | Ty::F32 | Ty::C64 | Ty::C128);
     match (a, b) {
         _ if a == b => true,
         (Ty::Dyn | Ty::Never, _) | (_, Ty::Dyn | Ty::Never) => true,

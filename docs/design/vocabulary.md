@@ -47,12 +47,14 @@ Scatter, `xs[is] = vs`, and slices, `xs[a ‥ b]`, are indexing forms with no gl
 
 ## Numbers (0.4.6)
 
-* **Complex numbers:** element types `c64` (two `f32`) and `c128` (two `f64`); literals `3j4` and `0.5j¯1`; `math::real`, `math::imag`, `math::abs`, `math::arg`, `math::conj`, `math::cis`. Arithmetic and every glyph work on them; SIMD and GPU kernels handle them as pairs.
+* **Complex numbers:** element types `c64` (two `f32`) and `c128` (two `f64`); literals `3j4` and `0.5j¯1`, printed the same way; `math::re`, `math::im`, `math::abs`, `math::arg`, `math::conj`, `math::cis`, `math::complex`, and `math::exp` and `math::sqrt` of one. Arithmetic and the array glyphs that do not need an order work on them; a complex number is a pair of floats in registers, flat in lists. SIMD and GPU kernels that handle them as pairs are left for later.
 
 | Glyph | Word | Digraph | Arity | Meaning | Fuses as |
 |---|---|---|---|---|---|
-| `⊗` | `kron` | `\K` | 2 | the tensor (Kronecker) product of two matrices or vectors | a 4-D map, blocked |
-| `†` | `adjoint` | `\H` | 1 | the conjugate transpose (the transpose for real numbers) | `⍉` with a map |
+| `⊗` | `kron` | `\6` | 2 | the tensor (Kronecker) product of two matrices or vectors | a 4-D map, blocked |
+| `†` | `adjoint` | `\'` | 1 | the conjugate transpose (the transpose for real numbers) | `⍉` with a map |
+
+The digraphs of `⊗` and `†` were chosen by the owner on 2026-12-23: `\6` and `\'`. The first proposal, `\K` and `\H`, clashed with what exists: they are the digraphs of `⊨` (`match`) and `⊢` (`test`).
 
 * **Libraries on them:** `math::fft` and `math::ifft` (radix 2, 3, 5 and mixed, in parallel), linear algebra (`math::lu`, `math::qr`, `math::svd`, `math::eig`), statistics (`math::mean`, `math::variance`, `math::median`, `math::percentile`, `math::histogram`).
 

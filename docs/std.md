@@ -131,7 +131,18 @@ math::atan2(1.0, 1.0) * 4.0        // π
 | `math::to_int(x)` | the integer part as an `i64`, towards zero: `math::to_int(¯2.7)` is `-2`; `math::to_int(math::round(x))` rounds. NaN, or a number no `i64` holds, stops the program. (An integer becomes a float with `n * 1.0`.) |
 | `math::pi()`, `math::e()` | the constants |
 
-All take and return `f64` (integers are converted). On numbers the compiler knows, each is one machine instruction or one call to the system's math library, so it costs what it does in C and runs inside parallel array kernels. Any function of a standard module can be passed as a value: `xs ¨ math::sqrt`.
+Complex numbers (`3j4`; see [syntax.md](syntax.md#complex-numbers-c128-and-c64)):
+
+| Function | |
+|---|---|
+| `math::re(z)`, `math::im(z)` | the real and imaginary parts, `f64` (of a real number: itself, and 0) |
+| `math::conj(z)` | the conjugate, `3j¯4` for `3j4` (a real number: itself) |
+| `math::abs(z)` | the magnitude \|z\|, an `f64`: `math::abs(3j4)` is `5.0` (a real number: its absolute value, of its own type) |
+| `math::arg(z)` | the angle, `atan2` of the parts, in −π … π |
+| `math::exp(z)`, `math::sqrt(z)` | eᶻ, and the principal square root (its real part ≥ 0: `math::sqrt(¯4j0)` is `0j2`), of the same type as `z` |
+| `math::complex(re, im)`, `math::cis(θ)` | the complex number `re + im·i`, and cos θ + i sin θ |
+
+Apart from these, all take and return `f64` (integers are converted). On numbers the compiler knows, each is one machine instruction or one call to the system's math library, so it costs what it does in C and runs inside parallel array kernels. Any function of a standard module can be passed as a value: `xs ¨ math::sqrt`.
 
 On whole numbers (`i64` in, `i64` or `bool` out):
 

@@ -940,6 +940,7 @@ pub fn type_code(t: &Type) -> Result<i32, Diag> {
         Type::Named(n, s) => match n.as_str() {
             "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" | "cptr" => 1,
             "f32" | "f64" => 2,
+            "c64" | "c128" => 15,
             "bool" => 3,
             "c_char" | "char" => 4,
             "str" | "cstr" => 5,
@@ -950,6 +951,7 @@ pub fn type_code(t: &Type) -> Result<i32, Diag> {
             Type::Named(n, _) if matches!(n.as_str(), "i8" | "i16" | "i32" | "i64" | "u16" | "u32" | "u64" | "isize" | "usize" | "cptr") => 6,
             Type::Named(n, _) if matches!(n.as_str(), "f32" | "f64") => 7,
             Type::Named(n, _) if n == "bool" => 8,
+            Type::Named(n, _) if matches!(n.as_str(), "c64" | "c128") => 16,
             _ => return Err(Diag::new(&C::UNSUPPORTED_TYPE, "only arrays of numbers or bools are supported in this version", *s)),
         },
         Type::Ptr(_, s) => return Err(Diag::new(&C::PTR_OUTSIDE_EXTERN, "`ptr[T]` is only allowed in `extern` declarations", *s)),
