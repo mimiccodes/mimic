@@ -184,8 +184,12 @@ static void each_par(int64_t n, void (*range)(void *, int64_t, int64_t), void *c
     int64_t per = each_cost(key);
     /* (a loop never seen goes to the pool at once, timed there; one whose
      * slot another loop holds is timed here, or the two would each be
-     * shared out blind every time) */
-    if (per == 0 || (per > 0 && each_worth_sharing(per, 1, n))) {
+     * shared out blind every time. Fewer elements than threads are timed
+     * here too: shared out, each runs its own parallel work on one core,
+     * while here a costly one runs it over all of them; ui's diff of a
+     * screen's 2 parts, one a 10,000-row list, ran that list on one core
+     * every frame, 19% slower on 4 threads than before) */
+    if (n >= g_nthreads && (per == 0 || (per > 0 && each_worth_sharing(per, 1, n)))) {
         probe_ctx p = {range, ctx, 0};
         parallel_for_grain(n, each_grain(n, per), probe_range, &p);
         if (p.ns) each_cost_put(key, p.ns);
@@ -206,7 +210,9 @@ static void each_par(int64_t n, void (*range)(void *, int64_t, int64_t), void *c
         }
         if (done == 1) first = spent;
         int64_t pace = done == 1 ? (spent > 20000 ? spent : 0) : spent > 5000 ? (spent - first) / (done - 1) : 0;
-        if (pace > 0 && each_worth_sharing(pace, 1, n - done)) {
+        /* (one element left runs here: alone in the pool it would gain
+         * nothing, and lose its own parallel work) */
+        if (pace > 0 && n - done > 1 && each_worth_sharing(pace, 1, n - done)) {
             each_cost_put(key, pace);
             timed_ctx c = {range, ctx, done};
             parallel_for_grain(n - done, each_grain(n - done, pace), timed_range, &c);
