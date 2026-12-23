@@ -1,0 +1,2 @@
+Changed
+- A fused reduction no longer than the parallel grain (one chunk, run on the calling thread anyway) calls its loop directly with its one partial result on the stack: no division by the grain, no partials buffer and no loop combining them. A reduction inside a map (`lo ‥ hi ¨ (i => a[i] * b[k - i]) ▷ +/` for every `k`, a dot product per row) paid that at every element. The chunk a kernel's partial result goes to is no longer divided out for the first chunk either.
