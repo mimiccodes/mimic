@@ -1,2 +1,0 @@
-Changed
-- A function of the program's own that gives a text made of pieces (`w + " "`, an interpolation, an `if` of them), called for each element of a `join` (`join(⍳ n ¨ (i => piece(words, i)), "")`), appends its pieces to the joined text itself, through a version of it that takes that text: no text is made, appended and let go for each element. `huffman` 127 → 87 million instructions on one core, `aho` (the same input, twice the size) 1,190 → 560 million (M3 Pro); `bwt` and `kmp` make the same input.

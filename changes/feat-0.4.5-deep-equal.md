@@ -1,2 +1,0 @@
-Added
-- `≡` (`deep_equal`, digraph `\3`): whether two values are the same whole value, one truth value, on numbers, texts, lists (of lists too), records, tuples, maps and variants; NaN is equal to nothing; two kinds that could never be equal are an error when checking (E0401). Manual page, docs/syntax.md, tutorial chapter 21, and the word and digraph the owner chose recorded in docs/design/vocabulary.md.
