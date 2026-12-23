@@ -88,11 +88,18 @@ typedef struct { void *key; int64_t ns; } each_cost_slot;
  * slower on one core on one machine) */
 static each_cost_slot *g_each_cost;
 
+/* (the top bits of a 64-bit product: the low ones of the address product
+ * repeat every 4 KB, and two loops 4 KB apart, taking each other's slot,
+ * were each shared out blind every time) */
+static unsigned each_slot(void *key) { return (unsigned)(((uint64_t)(uintptr_t)key * 0x9E3779B97F4A7C15ull) >> 56); }
+
 static int64_t each_cost(void *key) {
     each_cost_slot *t = __atomic_load_n(&g_each_cost, __ATOMIC_ACQUIRE);
     if (!t) return 0;
-    unsigned i = (unsigned)(((uintptr_t)key >> 4) * 2654435761u) & 255;
-    if (__atomic_load_n(&t[i].key, __ATOMIC_RELAXED) != key) return 0;
+    unsigned i = each_slot(key);
+    void *k = __atomic_load_n(&t[i].key, __ATOMIC_RELAXED);
+    /* (-1: the slot is another loop's, so this one has been seen before) */
+    if (k != key) return k ? -1 : 0;
     return __atomic_load_n(&t[i].ns, __ATOMIC_RELAXED);
 }
 
@@ -108,7 +115,7 @@ static void each_cost_put(void *key, int64_t ns) {
             t = expected;
         }
     }
-    unsigned i = (unsigned)(((uintptr_t)key >> 4) * 2654435761u) & 255;
+    unsigned i = each_slot(key);
     __atomic_store_n(&t[i].ns, ns < 1 ? 1 : ns, __ATOMIC_RELAXED);
     __atomic_store_n(&t[i].key, key, __ATOMIC_RELAXED);
 }
@@ -175,7 +182,10 @@ static void each_par(int64_t n, void (*range)(void *, int64_t, int64_t), void *c
         return;
     }
     int64_t per = each_cost(key);
-    if (per == 0 || each_worth_sharing(per, 1, n)) {
+    /* (a loop never seen goes to the pool at once, timed there; one whose
+     * slot another loop holds is timed here, or the two would each be
+     * shared out blind every time) */
+    if (per == 0 || (per > 0 && each_worth_sharing(per, 1, n))) {
         probe_ctx p = {range, ctx, 0};
         parallel_for_grain(n, each_grain(n, per), probe_range, &p);
         if (p.ns) each_cost_put(key, p.ns);
