@@ -1575,7 +1575,10 @@ impl<'ctx> Cg<'ctx, '_> {
             };
             let more = cg.b.build_int_compare(IntPredicate::SLT, i1, hi, "").s()?;
             let latch = cg.b.get_insert_block().unwrap();
-            cg.b.build_conditional_branch(more, body, done).s()?;
+            let back = cg.b.build_conditional_branch(more, body, done).s()?;
+            if let Mode::Reduce(red, false) = mode {
+                cg.lean_reduce_loop(back, red != Red::Prim(Prim::Product));
+            }
             iphi.add_incoming(&[(&lo, entry), (&i1, latch)]);
             let ident = scan_start.unwrap_or_else(|| cg.identity(mode, float));
             accphi.add_incoming(&[(&ident, entry), (&next_acc, latch)]);
@@ -1726,7 +1729,8 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         let more = self.b.build_int_compare(IntPredicate::SLT, i1, bend, "").s()?;
         let latch = self.b.get_insert_block().unwrap();
-        self.b.build_conditional_branch(more, body, bdone).s()?;
+        let back = self.b.build_conditional_branch(more, body, bdone).s()?;
+        self.lean_reduce_loop(back, prim != Prim::Product);
         iphi.add_incoming(&[(&b0, outer), (&i1, latch)]);
         aphi.add_incoming(&[(&ident32, outer), (&next, latch)]);
         self.b.position_at_end(bdone);
@@ -2517,6 +2521,50 @@ impl<'ctx> Cg<'ctx, '_> {
             let tmp = LLVMTemporaryMDNode(c, std::ptr::null_mut(), 0);
             let mut ops = [tmp, full];
             let node = LLVMMDNodeInContext2(c, ops.as_mut_ptr(), 2);
+            LLVMMetadataReplaceAllUsesWith(tmp, node);
+            LLVMSetMetadata(br.as_value_ref() as *mut c_void, kind, LLVMMetadataAsValue(c, node));
+        }
+    }
+
+    /// An integer reduction's loop (`ok`: its combining step takes one
+    /// cycle, a sum, largest, least or bitwise one), on x86, vectorised
+    /// with one vector of partial results, not four: most such reductions
+    /// are short (a dot product per element of a map, ~100 elements), where
+    /// four accumulators meant a vector epilogue, a scalar tail and two
+    /// horizontal sums, each call. A one-cycle add does not need them for
+    /// speed on long ones either. (Not on arm64: there the loop may stay
+    /// scalar, two chains of 3-cycle multiply-adds.)
+    fn lean_reduce_loop(&self, back: inkwell::values::InstructionValue<'ctx>, ok: bool) {
+        if ok && !self.arm64() && std::env::var_os("MIMIC_NOLEAN").is_none() {
+            self.loop_flag(back, &[("llvm.loop.interleave.count", 1)]);
+        }
+    }
+
+    /// `!llvm.loop !{self, !{name, i1 true}}` on the back edge `br`.
+    fn loop_flag(&self, br: inkwell::values::InstructionValue<'ctx>, flags: &[(&str, u64)]) {
+        use inkwell::values::AsValueRef;
+        use std::ffi::c_void;
+        unsafe extern "C" {
+            fn LLVMMDStringInContext2(c: *mut c_void, s: *const std::ffi::c_char, n: usize) -> *mut c_void;
+            fn LLVMMDNodeInContext2(c: *mut c_void, mds: *mut *mut c_void, n: usize) -> *mut c_void;
+            fn LLVMTemporaryMDNode(c: *mut c_void, mds: *mut *mut c_void, n: usize) -> *mut c_void;
+            fn LLVMMetadataReplaceAllUsesWith(tmp: *mut c_void, md: *mut c_void);
+            fn LLVMMetadataAsValue(c: *mut c_void, md: *mut c_void) -> *mut c_void;
+            fn LLVMValueAsMetadata(v: *mut c_void) -> *mut c_void;
+            fn LLVMSetMetadata(v: *mut c_void, kind: u32, md: *mut c_void);
+        }
+        let c = self.ctx.raw() as *mut c_void;
+        let kind = self.ctx.get_kind_id("llvm.loop");
+        unsafe {
+            let tmp = LLVMTemporaryMDNode(c, std::ptr::null_mut(), 0);
+            let mut ops = vec![tmp];
+            for (name, v) in flags {
+                let t = if name.ends_with(".enable") { self.ctx.bool_type().const_int(*v, false) } else { self.ctx.i32_type().const_int(*v, false) };
+                let s = LLVMMDStringInContext2(c, name.as_ptr() as *const _, name.len());
+                let mut fo = [s, LLVMValueAsMetadata(t.as_value_ref() as *mut c_void)];
+                ops.push(LLVMMDNodeInContext2(c, fo.as_mut_ptr(), 2));
+            }
+            let node = LLVMMDNodeInContext2(c, ops.as_mut_ptr(), ops.len());
             LLVMMetadataReplaceAllUsesWith(tmp, node);
             LLVMSetMetadata(br.as_value_ref() as *mut c_void, kind, LLVMMetadataAsValue(c, node));
         }
