@@ -3148,6 +3148,25 @@ pub fn dynamic_origins(p: &Program, fid: FnId, spec: &Spec) -> Vec<(Span, String
     out
 }
 
+/// The result of one of `linalg`'s runtime kernels, from its arguments'
+/// types: a list of rows of numbers in gives rows of `f64` out (the runtime
+/// makes a result of the kind it was given), a vector right-hand side a
+/// vector of `f64`. `None`: the declared type (`any`).
+fn linalg_ty(name: &str, args: &[Ty]) -> Option<Ty> {
+    let rows = |t: &Ty| matches!(t, Ty::Arr(El::Rows(r), _) if matches!(rows_of(*r), Ty::Arr(El::I64 | El::F64 | El::I32 | El::F32 | El::U8 | El::Bool, _)));
+    let vector = |t: &Ty| matches!(t, Ty::Arr(El::I64 | El::F64 | El::I32 | El::F32 | El::U8 | El::Bool, _));
+    let f64_rows = Ty::Arr(El::Rows(rows_id(Ty::Arr(El::F64, 0))), 0);
+    match (name, args) {
+        (_, a) if a.contains(&Ty::Never) => Some(Ty::Never),
+        ("inv" | "cholesky" | "__inv_as", [a, ..]) if rows(a) => Some(f64_rows),
+        ("solve" | "__solve_as", [_, b, ..]) if vector(b) => Some(Ty::Arr(El::F64, 0)),
+        ("solve" | "__solve_as", [a, b, ..]) if rows(a) && rows(b) => Some(f64_rows),
+        // one of lu's or qr's matrices, of the kind of `like`
+        ("__part", [_, _, like]) if rows(like) => Some(f64_rows),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3206,24 +3225,5 @@ mod tests {
         let t = infer(&p, &default_roots(&p, false));
         let s = t.spec(&(fid(&p, "main"), vec![]));
         assert!(s.lets.values().any(|t| *t == Ty::Dyn));
-    }
-}
-
-/// The result of one of `linalg`'s runtime kernels, from its arguments'
-/// types: a list of rows of numbers in gives rows of `f64` out (the runtime
-/// makes a result of the kind it was given), a vector right-hand side a
-/// vector of `f64`. `None`: the declared type (`any`).
-fn linalg_ty(name: &str, args: &[Ty]) -> Option<Ty> {
-    let rows = |t: &Ty| matches!(t, Ty::Arr(El::Rows(r), _) if matches!(rows_of(*r), Ty::Arr(El::I64 | El::F64 | El::I32 | El::F32 | El::U8 | El::Bool, _)));
-    let vector = |t: &Ty| matches!(t, Ty::Arr(El::I64 | El::F64 | El::I32 | El::F32 | El::U8 | El::Bool, _));
-    let f64_rows = Ty::Arr(El::Rows(rows_id(Ty::Arr(El::F64, 0))), 0);
-    match (name, args) {
-        (_, a) if a.contains(&Ty::Never) => Some(Ty::Never),
-        ("inv" | "cholesky" | "__inv_as", [a, ..]) if rows(a) => Some(f64_rows),
-        ("solve" | "__solve_as", [_, b, ..]) if vector(b) => Some(Ty::Arr(El::F64, 0)),
-        ("solve" | "__solve_as", [a, b, ..]) if rows(a) && rows(b) => Some(f64_rows),
-        // one of lu's or qr's matrices, of the kind of `like`
-        ("__part", [_, _, like]) if rows(like) => Some(f64_rows),
-        _ => None,
     }
 }
