@@ -26,6 +26,7 @@ pub const RUNTIME_GPU_C: &str = include_str!("../../../runtime/mimic_gpu.c");
 pub const RUNTIME_WEPOLL_C: &str = include_str!("../../../runtime/third_party/wepoll.c");
 pub const RUNTIME_JSON_C: &str = include_str!("../../../runtime/mimic_json.c");
 pub const RUNTIME_OWN_C: &str = include_str!("../../../runtime/mimic_own.c");
+pub const RUNTIME_CPLX_C: &str = include_str!("../../../runtime/mimic_cplx.c");
 
 /// What to compile: a whole project, or a single standalone `.mim` file.
 pub enum Input {
@@ -1571,7 +1572,7 @@ pub fn runtime_object(tc: &Toolchain, target: &Target, release: bool, cpu: Optio
     }
     let base = toolchain::cc(tc, target);
     let base_args: Vec<String> = base.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-    let key = mimic_syntax::fnv1a(format!("{RUNTIME_C}{RUNTIME_H}{RUNTIME_NET_C}{RUNTIME_STD_C}{RUNTIME_SCHED_C}{RUNTIME_IO_C}{RUNTIME_UI_C}{RUNTIME_SOCKET_C}{RUNTIME_JSON_C}{RUNTIME_WINDOW_C}{RUNTIME_GPU_C}{RUNTIME_OWN_C}{RUNTIME_WEPOLL_C}{}{base_args:?}{flags:?}", target.name()).as_bytes());
+    let key = mimic_syntax::fnv1a(format!("{RUNTIME_C}{RUNTIME_H}{RUNTIME_NET_C}{RUNTIME_STD_C}{RUNTIME_SCHED_C}{RUNTIME_IO_C}{RUNTIME_UI_C}{RUNTIME_SOCKET_C}{RUNTIME_JSON_C}{RUNTIME_WINDOW_C}{RUNTIME_GPU_C}{RUNTIME_OWN_C}{RUNTIME_CPLX_C}{RUNTIME_WEPOLL_C}{}{base_args:?}{flags:?}", target.name()).as_bytes());
     let dir = packages::cache_dir().join("runtime");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let obj = dir.join(format!("mimic_rt-{}-{key:016x}.o", target.name()));
@@ -1618,6 +1619,7 @@ fn runtime_sources(dir: &Path, key: u64) -> Result<PathBuf, String> {
         ("mimic_window.c", RUNTIME_WINDOW_C),
         ("mimic_gpu.c", RUNTIME_GPU_C),
         ("mimic_own.c", RUNTIME_OWN_C),
+        ("mimic_cplx.c", RUNTIME_CPLX_C),
         ("wepoll.c", RUNTIME_WEPOLL_C),
         ("mimic_rt.h", RUNTIME_H),
     ] {

@@ -1932,6 +1932,7 @@ static int elem_num(const mim_val *v, int64_t i, int64_t *iv, double *fv) {
 /* `a == b` on whole values: numbers by value (1 == 1.0), strings and arrays
  * by length and elements, records/variants/tuples by type and fields, maps by
  * their key → value pairs (in any order), functions by identity. */
+static int64_t cplx_equal(const mim_val *a, const mim_val *b);
 int64_t mim_equal(const mim_val *a, const mim_val *b) {
     if (a == b) return 1;
     if (!a || !b) return 0;
@@ -1980,15 +1981,7 @@ int64_t mim_equal(const mim_val *a, const mim_val *b) {
         return 1;
     }
     if ((a->dtype == MIM_CHAR) != (b->dtype == MIM_CHAR)) return 0; /* text is not numbers */
-    if (IS_CPLX(a->dtype) || IS_CPLX(b->dtype)) { /* complex: both parts, by value */
-        for (int64_t i = 0; i < a->len; i++) {
-            double p, q, x, y;
-            getc2(a, i, &p, &q);
-            getc2(b, i, &x, &y);
-            if (p != x || q != y) return 0;
-        }
-        return 1;
-    }
+    if (IS_CPLX(a->dtype) || IS_CPLX(b->dtype)) return cplx_equal(a, b); /* complex: both parts, by value */
     if (a->dtype == b->dtype && !IS_FLOAT(a->dtype))
         return memcmp(a->data, b->data, (size_t)a->len * elsize(a->dtype)) == 0;
     for (int64_t i = 0; i < a->len; i++) {
@@ -2484,6 +2477,7 @@ static int map_equal(const mim_val *a, const mim_val *b) {
 
 /* Whether a float anywhere in v is NaN (lists, records, tuples, variants
  * and a map's values; not its keys, which a map matches by their bits). */
+static int cplx_has_nan(const mim_val *v);
 static int has_nan(const mim_val *v) {
     if (!v || v->dtype == MIM_FN) return 0;
     if (v->dtype == MIM_MAP) {
@@ -2516,12 +2510,7 @@ static int has_nan(const mim_val *v) {
             if (has_nan(x[i])) return 1;
         return 0;
     }
-    if (IS_CPLX(v->dtype))
-        for (int64_t i = 0; i < v->len; i++) {
-            double p, q;
-            getc2(v, i, &p, &q);
-            if (p != p || q != q) return 1;
-        }
+    if (IS_CPLX(v->dtype)) return cplx_has_nan(v);
     if (IS_FLOAT(v->dtype))
         for (int64_t i = 0; i < v->len; i++) {
             double f = getf(v, i);
@@ -2911,81 +2900,6 @@ MATH1(sinh, sinh(x))
 MATH1(cosh, cosh(x))
 MATH1(log1p, log1p(x))
 MATH1(expm1, expm1(x))
-
-/* ==== complex numbers (0.4.6) ============================================
- * `3j4` is __complex(3, 4); math::re, im, conj, abs, arg, exp and sqrt of
- * a complex number (the compiler computes them in registers where it knows
- * the type: these are for values whose type it does not) */
-
-mim_val *mim_std___complex(mim_val *re, mim_val *im) { return mim_complex(math_arg(re, "complex"), math_arg(im, "complex")); }
-mim_val *mim_std_math_complex(mim_val *re, mim_val *im) { return mim_complex(math_arg(re, "complex"), math_arg(im, "complex")); }
-
-/* a number's two parts (a real number: its imaginary part 0) */
-static void cplx_arg(mim_val *z, const char *fn, double *re, double *im) {
-    if (!z || z->rank != 0 || !(IS_CPLX(z->dtype) || (IS_NUMDT(z->dtype) && z->dtype != MIM_BOOL))) {
-        char buf[96];
-        snprintf(buf, sizeof buf, "math::%s: expected a number", fn);
-        mim_panic(buf);
-    }
-    getc2(z, 0, re, im);
-}
-
-static mim_val *cplx_like(const mim_val *z, double re, double im) { return z->dtype == MIM_C64 ? mim_complex64(re, im) : mim_complex(re, im); }
-
-mim_val *mim_std_math_re(mim_val *z) { double re, im; cplx_arg(z, "re", &re, &im); return mim_float(re); }
-mim_val *mim_std_math_im(mim_val *z) { double re, im; cplx_arg(z, "im", &re, &im); return mim_float(im); }
-mim_val *mim_std_math_arg(mim_val *z) { double re, im; cplx_arg(z, "arg", &re, &im); return mim_float(atan2(im, re)); }
-mim_val *mim_std_math_conj(mim_val *z) {
-    double re, im;
-    cplx_arg(z, "conj", &re, &im);
-    if (!IS_CPLX(z->dtype)) { mim_retain(z); return z; }
-    return cplx_like(z, re, -im);
-}
-mim_val *mim_std_math_abs(mim_val *z) {
-    double re, im;
-    cplx_arg(z, "abs", &re, &im);
-    if (IS_CPLX(z->dtype)) return mim_float(hypot(re, im));
-    if (IS_FLOAT(z->dtype)) return z->dtype == MIM_F32 ? mim_float32(fabs(re)) : mim_float(fabs(re));
-    int64_t x = geti(z, 0);
-    return z->dtype == MIM_I32 ? mim_int32(x < 0 ? -x : x) : mim_int(x < 0 ? -x : x);
-}
-
-/* eᶻ and the principal square root (the one with a real part ≥ 0) */
-void mim_cplx_exp(double re, double im, double *r, double *i) {
-    double m = exp(re);
-    *r = im == 0.0 ? m : m * cos(im);
-    *i = im == 0.0 ? im : m * sin(im);
-}
-
-void mim_cplx_sqrt(double re, double im, double *r, double *i) {
-    if (re == 0.0 && im == 0.0) {
-        *r = 0.0;
-        *i = im;
-        return;
-    }
-    double t = sqrt((fabs(re) + hypot(re, im)) / 2.0);
-    if (re >= 0.0) {
-        *r = t;
-        *i = im / (2.0 * t);
-    } else {
-        *r = fabs(im) / (2.0 * t);
-        *i = copysign(t, im);
-    }
-}
-
-mim_val *mim_std_math_cexp(mim_val *z) {
-    double re, im, r, i;
-    cplx_arg(z, "exp", &re, &im);
-    mim_cplx_exp(re, im, &r, &i);
-    return cplx_like(z, r, i);
-}
-
-mim_val *mim_std_math_csqrt(mim_val *z) {
-    double re, im, r, i;
-    cplx_arg(z, "sqrt", &re, &im);
-    mim_cplx_sqrt(re, im, &r, &i);
-    return cplx_like(z, r, i);
-}
 
 /* math::mulmod(a, b, m): a × b modulo m for any m > 0 an i64 holds, the
  * result in 0 … m - 1 (a 128-bit product where the target has one, else
