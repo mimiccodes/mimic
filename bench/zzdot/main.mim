@@ -1,0 +1,21 @@
+module main
+
+// rows of a matrix times a vector: a map whose body reduces a short product
+fn mv(a: [f64], x: [f64], rows: i64, cols: i64) -> [f64] {
+    ⍳ rows ¨ (r => ⍳ cols ¨ (j => a[r * cols + j] * x[j]) ▷ +/)
+}
+
+fn go(t: i64, x: [f64], a: [f64], rows: i64, cols: i64) -> f64 {
+    if t == 0 { x ▷ +/ } else {
+        let y = mv(a, x, rows, cols)
+        go(t - 1, y ¨ (v => v * 0.01 + 1.0), a, rows, cols)
+    }
+}
+
+fn main() {
+    let rows = 200
+    let cols = 200
+    let a = ⍳ (rows * cols) ¨ (i => (i % 13) * 0.5 - 3.0)
+    let x = ⍳ cols ¨ (i => 1.0 + i * 0.01)
+    print(go(3000, x, a, rows, cols))
+}
