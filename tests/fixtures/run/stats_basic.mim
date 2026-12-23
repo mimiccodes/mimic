@@ -1,0 +1,35 @@
+module main
+
+// stats (0.4.6): mean, variance and standard deviation (population and
+// sample), median, quantiles, covariance, correlation and histograms.
+
+// each result rounded to 9 places (the last bits of a sum can differ from
+// one processor to another)
+fn r9(v: f64) -> f64 { math::round(v * 1000000000.0) / 1000000000.0 + 0.0 }
+
+fn main() {
+    let xs = [2.0 4.0 4.0 4.0 5.0 5.0 7.0 9.0]
+    print(r9(stats::mean(xs)))
+    print(r9(stats::variance(xs)))
+    print(r9(stats::stdev(xs)))
+    print(r9(stats::variance(xs, sample: true)))
+    print(r9(stats::median(xs)))
+    print(r9(stats::median([3.0 1.0 2.0])))
+    print(r9(stats::quantile(xs, 0.25)))
+    print(r9(stats::quantile(xs, 0.9)))
+    print(r9(stats::quantile(xs, 0.0)))
+    print(r9(stats::quantile(xs, 1.0)))
+    let ys = [1.0 2.0 3.0 4.0 5.0]
+    let zs = [2.0 4.0 5.0 4.0 5.0]
+    print(r9(stats::covariance(ys, zs)))
+    print(r9(stats::covariance(ys, zs, sample: true)))
+    print(r9(stats::correlation(ys, zs)))
+    print(r9(stats::correlation(ys, ys * ¯2.0)))
+    let h = stats::histogram([1.0 2.0 2.0 3.0 3.0 3.0 4.0], 3)
+    print(h.counts)
+    print(h.edges)
+    print(stats::histogram([5.0 5.0], 2).counts)
+    print(stats::histogram_in([0.5 1.5 9.0 ¯1.0 2.0], 2, 0.0, 2.0).counts)
+    // whole numbers too
+    print(r9(stats::mean([1 2 3 4])))
+}

@@ -1,0 +1,44 @@
+module main
+
+// linalg (0.4.6): LU with pivoting, QR, Cholesky, the determinant, the
+// inverse and solving, on lists of rows and on matrices made by `⥊`.
+
+// each number rounded to 6 places
+// (results can differ in the last bits from one processor to another)
+fn r6(v: f64) -> f64 { math::round(v * 1000000.0) / 1000000.0 + 0.0 }
+fn tidy(rows: [[f64]]) -> [[f64]] { rows ¨ (r => r ¨ (v => r6(v))) }
+
+fn main() {
+    let a = [[2.0 1.0 1.0] [4.0 ¯6.0 0.0] [¯2.0 7.0 2.0]]
+    print(r6(linalg::det(a)))
+    print(tidy(linalg::inv(a)))
+    print(tidy([linalg::solve(a, [5.0 ¯2.0 9.0])]))
+    let f = linalg::lu(a)
+    print(f.p)
+    print(tidy(f.l))
+    print(tidy(f.u))
+    print(tidy([linalg::lu_solve(f, [5.0 ¯2.0 9.0])]))
+    // L ⊠ U is a's rows in p's order
+    print(tidy(f.l +∙× f.u) ≡ (f.p ¨ (i => a[i])))
+    // whole numbers are taken as floats
+    print(r6(linalg::det([[1 2] [3 4]])))
+    // QR of a tall matrix: Q ⊠ R is a, Q's columns orthonormal
+    let t = [[1.0 2.0] [3.0 4.0] [5.0 6.0]]
+    let qr = linalg::qr(t)
+    print(tidy(qr.r))
+    print(tidy(qr.q +∙× qr.r) ≡ t)
+    print(tidy((† qr.q) +∙× qr.q))
+    // Cholesky of a symmetric positive definite matrix
+    let s = [[4.0 12.0 ¯16.0] [12.0 37.0 ¯43.0] [¯16.0 ¯43.0 98.0]]
+    let l = linalg::cholesky(s)
+    print(tidy(l))
+    print(tidy(l +∙× († l)) ≡ s)
+    // matrices made by ⥊ give matrices made by ⥊
+    let m = [4.0 3.0 6.0 3.0] ⥊ [2 2]
+    print(linalg::inv(m) ¨ (v => r6(v)))
+    print(linalg::solve(m, [10.0 12.0]) ¨ (v => r6(v)))
+    print(linalg::solve(m, [1.0 0.0 0.0 1.0] ⥊ [2 2]) ¨ (v => r6(v)))
+    print(r6(linalg::det(m)))
+    // a singular matrix: determinant 0
+    print(linalg::det([[1.0 2.0] [2.0 4.0]]))
+}

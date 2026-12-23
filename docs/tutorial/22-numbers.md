@@ -1,6 +1,6 @@
 ---
 title: Numbers
-description: Complex numbers (c128 and c64, written 3j4), their arithmetic and the math module's functions on them, lists of them, and the tensor product ⊗ and the adjoint †.
+description: Complex numbers (c128 and c64, written 3j4), their arithmetic and the math module's functions on them, lists of them, the tensor product ⊗ and the adjoint †, Fourier transforms, linear algebra and statistics.
 order: 22
 ---
 
@@ -150,3 +150,82 @@ fn main() {
 true
 [[1 4] [2 5] [3 6]]
 ```
+
+## Fourier transforms
+
+`math::fft(xs)` is the discrete Fourier transform of a list of numbers, complex or real, and `math::ifft` its inverse; both give a list of `c128`. Any length works: a power of two goes through an iterative radix-2 transform, any other length through Bluestein's algorithm, and a large list is shared out over the cores. Multiplying two transforms point by point and transforming back multiplies polynomials:
+
+```mimic run
+module main
+
+fn main() {
+    print(math::fft([1.0 2.0 3.0 4.0]))
+    print(math::ifft(math::fft([1.0 2.0 3.0 4.0])))
+    // (1 + 2x + 3x²)(4 + 5x): pad both to 4, multiply the transforms
+    let p = math::ifft(math::fft([1 2 3 0]) * math::fft([4 5 0 0]))
+    print(p ¨ (z => math::to_int(math::round(math::re(z)))))
+}
+```
+
+```output
+[10j0 ¯2j2 ¯2j0 ¯2j¯2]
+[1j0 2j0 3j0 4j0]
+[4 13 22 15]
+```
+
+## Linear algebra: `linalg`
+
+The `linalg` module factors matrices, given as lists of rows or made by `⥊`: `linalg::lu` (with partial pivoting), `linalg::qr` and `linalg::cholesky`; and from LU, `linalg::det`, `linalg::inv` and `linalg::solve`, which `⌹` uses too. A result is a matrix of the same kind as the argument.
+
+```mimic run
+module main
+
+fn main() {
+    let a = [[2.0 1.0] [1.0 3.0]]
+    print(linalg::det(a))
+    print(linalg::solve(a, [3.0 5.0]))
+    let f = linalg::lu(a)          // f.l ⊠ f.u is a's rows in the order f.p
+    print(f.l)
+    print(f.u)
+    print(f.p)
+    print(linalg::cholesky([[4.0 2.0] [2.0 5.0]]))
+}
+```
+
+```output
+5.0
+[0.8 1.4]
+[[1.0 0.0] [0.5 1.0]]
+[[2.0 1.0] [0.0 2.5]]
+[0 1]
+[[2.0 0.0] [1.0 2.0]]
+```
+
+`linalg::lu_solve(f, b)` solves with factors made once, for many right-hand sides. A singular matrix stops `inv` and `solve` with a message.
+
+## Statistics: `stats`
+
+```mimic run
+module main
+
+fn main() {
+    let xs = [2.0 4.0 4.0 4.0 5.0 5.0 7.0 9.0]
+    print(stats::mean(xs))
+    print(stats::stdev(xs))                  // of the population; sample: true for a sample
+    print(stats::median(xs))
+    print(stats::quantile(xs, 0.75))
+    print(stats::correlation([1.0 2.0 3.0], [2.0 4.0 6.0]))
+    print(stats::histogram(xs, 7).counts)    // 7 bins from 2 to 9
+}
+```
+
+```output
+5.0
+2.0
+4.5
+5.5
+1.0
+[1 0 3 2 0 1 1]
+```
+
+`stats::variance`, `stats::covariance` and `stats::histogram_in` (bins over a range you give) complete the module; the sum, smallest and largest are the glyphs `+/`, `⌊/` and `⌈/`.

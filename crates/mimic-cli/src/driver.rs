@@ -576,51 +576,25 @@ pub fn __glyph_order(a) {
     }
     n
 }
-// Gauss–Jordan elimination with partial pivoting, on the n rows of a
-// square matrix each followed by its right-hand sides: those sides solved.
-// Each column's pivot is the largest number left in its column; one too small
-// next to the matrix's largest number means it is singular.
-pub fn __glyph_gauss(rows, n) {
-    let mut m = rows
-    let mut big = 0.0
-    for row in rows {
-        for c in 0 ‥ n { big = big ⌈ abs(row[c]) }
-    }
-    let tiny = big * 0.000000000001
-    for c in 0 ‥ n {
-        let mut best = c
-        for r in (c + 1) ‥ n {
-            if abs(m[r][c]) > abs(m[best][c]) { best = r }
-        }
-        let p = m[best][c]
-        if abs(p) <= tiny { panic(\"⌹ (matdiv): the matrix is singular (it has no inverse, the system no single solution)\") }
-        let pivot = m[best]
-        m[best] = m[c]
-        m[c] = pivot
-        let prev = m
-        m = ⍳ n ¨ (r => if r == c { pivot } else { prev[r] - (prev[r][c] / p) * pivot })
-    }
-    // (each row divided by its pivot once, at the end: fewer roundings)
-    ⍳ n ¨ (r => (m[r] ↓ n) / m[r][r])
-}
-// b ⌹ a: x where a ⊠ x is b
+// b ⌹ a: x where a ⊠ x is b (LU with partial pivoting, linalg's; a pivot
+// too small next to the matrix's largest number means it is singular)
 pub fn __glyph_solve(a, b) {
     let n = __glyph_order(a)
     let k = ≢ b
     if k != n { panic(\"⌹ (matdiv): the matrix has {n} rows, the right-hand side {k} numbers\") }
-    __glyph_gauss(⍳ n ¨ (i => concat(a[i] * 1.0, [b[i] * 1.0])), n) ¨ (row => row[0])
+    linalg::__solve_as(a, b, \"⌹ (matdiv)\")
 }
 // b ⌹ a for b a matrix: each of b's columns solved
 pub fn __glyph_solve_many(a, b) {
     let n = __glyph_order(a)
     let k = ≢ b
     if k != n { panic(\"⌹ (matdiv): the matrix has {n} rows, the right-hand side {k}\") }
-    __glyph_gauss(⍳ n ¨ (i => concat(a[i] * 1.0, b[i] * 1.0)), n)
+    linalg::__solve_as(a, b, \"⌹ (matdiv)\")
 }
 // ⌹ a: the inverse
 pub fn __glyph_inverse(a) {
-    let n = __glyph_order(a)
-    __glyph_gauss(⍳ n ¨ (i => concat(a[i] * 1.0, ⍳ n ¨ (j => if i == j { 1.0 } else { 0.0 }))), n)
+    __glyph_order(a)
+    linalg::__inv_as(a, \"⌹ (matdiv)\")
 }
 // ⌹ for shapes known only now: a matrix made by `⥊` gives one back
 pub fn __glyph_inverse_dyn(a) {
@@ -1114,7 +1088,7 @@ pub module http {
     }
 }
 
-", include_str!("../../../runtime/math.mim"), include_str!("../../../runtime/hash.mim"), include_str!("../../../runtime/text.mim"), include_str!("../../../runtime/graph.mim"), include_str!("../../../runtime/order.mim"), include_str!("../../../runtime/parse.mim"), include_str!("../../../runtime/compress.mim"), include_str!("../../../runtime/ui.mim"));
+", include_str!("../../../runtime/math.mim"), include_str!("../../../runtime/linalg.mim"), include_str!("../../../runtime/stats.mim"), include_str!("../../../runtime/hash.mim"), include_str!("../../../runtime/text.mim"), include_str!("../../../runtime/graph.mim"), include_str!("../../../runtime/order.mim"), include_str!("../../../runtime/parse.mim"), include_str!("../../../runtime/compress.mim"), include_str!("../../../runtime/ui.mim"));
 
 pub fn prelude_file() -> SourceFile {
     let key = PathBuf::from("<prelude>");

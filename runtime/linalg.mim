@@ -1,0 +1,50 @@
+// Linear algebra on real matrices: a list of rows (`[[1.0 2.0] [3.0 4.0]]`)
+// or a matrix made by `⥊`, each result a matrix of the same kind.
+// linalg::lu (with partial pivoting), linalg::qr (Householder) and
+// linalg::cholesky factor a matrix; linalg::det, linalg::inv and
+// linalg::solve are made from LU. The kernels are the runtime's
+// (runtime/mimic_std.c), the large updates spread over the cores.
+// (Appended to the prelude.)
+pub module linalg {
+    pub extern "mimic" pure {
+        // The determinant (0 for a singular matrix).
+        fn det(a: any) -> f64
+        // The inverse (a singular matrix stops the program).
+        fn inv(a: any) -> any
+        // x with a ⊠ x = b: b a vector, or a matrix whose columns are each
+        // solved (a singular matrix stops the program). `b ⌹ a` too.
+        fn solve(a: any, b: any) -> any
+        // L, lower triangular with a positive diagonal, with L ⊠ ⍉ L = a,
+        // for a symmetric positive definite matrix (only its lower
+        // triangle is read; one that is not positive definite stops the
+        // program).
+        fn cholesky(a: any) -> any
+        fn __lu(a: any) -> any
+        fn __qr(a: any) -> any
+        fn __lu_solve(l: any, u: any, p: [i64], b: any) -> [f64]
+        // `b ⌹ a` and `⌹ a` (the prelude's), stopping with `what` named
+        fn __solve_as(a: any, b: any, what: str) -> any
+        fn __inv_as(a: any, what: str) -> any
+    }
+
+    // LU with partial pivoting: L lower triangular with ones on its
+    // diagonal, U upper triangular, and L ⊠ U the rows p[0], p[1], … of a.
+    pub type LU = { l: any, u: any, p: [i64] }
+
+    pub fn lu(a: any) -> LU {
+        let parts = __lu(a)
+        LU { l: parts[0], u: parts[1], p: parts[2] }
+    }
+
+    // b solved with a's LU, made once for many right-hand sides.
+    pub fn lu_solve(f: LU, b: [f64]) -> [f64] { __lu_solve(f.l, f.u, f.p, b) }
+
+    // QR: q's columns orthonormal (as many as the smaller of a's sizes), r
+    // upper triangular with a diagonal ≥ 0, and q ⊠ r = a.
+    pub type QR = { q: any, r: any }
+
+    pub fn qr(a: any) -> QR {
+        let parts = __qr(a)
+        QR { q: parts[0], r: parts[1] }
+    }
+}

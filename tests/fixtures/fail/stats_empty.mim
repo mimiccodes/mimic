@@ -1,0 +1,6 @@
+// expect-panic: stats::mean: the list is empty
+module main
+
+fn main() {
+    print(stats::mean(⍬[f64]))
+}
