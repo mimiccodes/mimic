@@ -25,26 +25,30 @@ pub module linalg {
         // `b ⌹ a` and `⌹ a` (the prelude's), stopping with `what` named
         fn __solve_as(a: any, b: any, what: str) -> any
         fn __inv_as(a: any, what: str) -> any
+        // parts[i] (one of __lu's or __qr's matrices), typed as rows of
+        // f64 when `like`, the matrix factored, is a list of rows
+        fn __part(parts: any, i: i64, like: any) -> any
     }
 
     // LU with partial pivoting: L lower triangular with ones on its
     // diagonal, U upper triangular, and L ⊠ U the rows p[0], p[1], … of a.
-    pub type LU = { l: any, u: any, p: [i64] }
+    // (M: a list of rows of f64 for a list of rows, else a matrix made by ⥊)
+    pub type LU[M] = { l: M, u: M, p: [i64] }
 
-    pub fn lu(a: any) -> LU {
+    pub fn lu(a) {
         let parts = __lu(a)
-        LU { l: parts[0], u: parts[1], p: parts[2] }
+        LU { l: __part(parts, 0, a), u: __part(parts, 1, a), p: parts[2] }
     }
 
     // b solved with a's LU, made once for many right-hand sides.
-    pub fn lu_solve(f: LU, b: [f64]) -> [f64] { __lu_solve(f.l, f.u, f.p, b) }
+    pub fn lu_solve(f, b: [f64]) -> [f64] { __lu_solve(f.l, f.u, f.p, b) }
 
     // QR: q's columns orthonormal (as many as the smaller of a's sizes), r
     // upper triangular with a diagonal ≥ 0, and q ⊠ r = a.
-    pub type QR = { q: any, r: any }
+    pub type QR[M] = { q: M, r: M }
 
-    pub fn qr(a: any) -> QR {
+    pub fn qr(a) {
         let parts = __qr(a)
-        QR { q: parts[0], r: parts[1] }
+        QR { q: __part(parts, 0, a), r: __part(parts, 1, a) }
     }
 }

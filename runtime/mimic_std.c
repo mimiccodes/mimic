@@ -4316,6 +4316,16 @@ mim_val *mim_std_linalg___lu(mim_val *m) {
     return list_take(3, parts);
 }
 
+/* parts[i] (linalg's lu and qr, made as one list of their matrices) */
+mim_val *mim_std_linalg___part(mim_val *parts, mim_val *i, mim_val *like) {
+    (void)like;
+    int64_t k = int_arg(i, "linalg");
+    if (!parts || parts->rank != 1 || !IS_HANDLES(parts) || k < 0 || k >= parts->len) mim_panic("linalg: a factorization's part out of range");
+    mim_val *r = ((mim_val **)parts->data)[k];
+    mim_retain(r);
+    return r;
+}
+
 /* linalg::det(a) */
 mim_val *mim_std_linalg_det(mim_val *m) {
     int64_t n;

@@ -279,7 +279,7 @@ The module is called `order` because `sort` is the global function.
 
 ### `linalg`: linear algebra (pure)
 
-On real matrices: a list of rows (`[[2.0 1.0] [1.0 3.0]]`, whole numbers taken as floats) or a matrix made by `⥊`. A matrix result is of the same kind as the argument. The kernels are the runtime's, compiled C; the large updates run on all cores.
+On real matrices: a list of rows (`[[2.0 1.0] [1.0 3.0]]`, whole numbers taken as floats) or a matrix made by `⥊`. A matrix result is of the same kind as the argument, and typed: on a list of rows, `linalg::inv`, `cholesky` and `solve` give a `[[f64]]` (a `[f64]` for a vector right-hand side), and `lu` and `qr` records whose matrices are `[[f64]]`, so code using them compiles for those types. The kernels are the runtime's, compiled C; the large updates run on all cores.
 
 | Function | Result |
 |---|---|

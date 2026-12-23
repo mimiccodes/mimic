@@ -4,6 +4,7 @@ Added
 - The `stats` module: `stats::mean`, `stats::variance` and `stats::stdev` (population, or `sample: true`), `stats::median`, `stats::quantile` (linear, numpy's default), `stats::covariance`, `stats::correlation`, `stats::histogram` and `stats::histogram_in`.
 - Corpus benchmarks `lu` (LU of a 1,000 × 1,000 matrix and a system solved with it, against LAPACK through numpy) and `fft_map` (the FFT written with a parallel map per stage, as `fft` was); `fft` now multiplies its polynomials with `math::fft`.
 - Tutorial chapter 22: Fourier transforms, linear algebra and statistics.
+- `linalg`'s results are typed: on a list of rows, a matrix result is a `[[f64]]` (a vector right-hand side gives a `[f64]`), and `linalg::lu` and `linalg::qr` give records whose matrices are `[[f64]]` (`LU[M]`, `QR[M]`), so the code using them is compiled for those types, not the dynamic way.
 
 Changed
 - `⌹` solves and inverts by the `linalg` LU kernel (compiled C, partial pivoting) instead of Gauss–Jordan elimination written in Mimic; its messages are the same.

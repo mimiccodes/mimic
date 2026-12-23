@@ -602,6 +602,8 @@ pub fn __glyph_inverse_dyn(a) {
     let x = __glyph_inverse(__glyph_rows_of(a))
     if ≢ (⍴ a) == 2 { __glyph_matrix(x) } else { x }
 }
+// b ⌹ a for b a vector and a a matrix made by `⥊` (or not known): a vector
+pub fn __glyph_solve_vec(a, b) { linalg::__solve_as(a, b, \"⌹ (matdiv)\") }
 pub fn __glyph_solve_dyn(a, b) {
     if __glyph_is_matrix(b) {
         let x = __glyph_solve_many(__glyph_rows_of(a), __glyph_rows_of(b))

@@ -1,0 +1,23 @@
+module main
+
+// linalg's results on lists of rows are typed (0.4.6): they go to
+// parameters declared `[[f64]]` and `[f64]`, and an LU's matrices are rows.
+
+fn total(m: [[f64]]) -> f64 { m ¨ (r => +/ r) ▷ +/ }
+fn diag(m: [[f64]]) -> [f64] { ⍳ (≢ m) ¨ (i => m[i][i]) }
+
+fn main() {
+    let a = [[4.0 2.0] [0.0 2.0]]
+    print(total(linalg::inv(a)))
+    let x: [f64] = linalg::solve(a, [8.0 4.0])
+    print(x)
+    print(total(linalg::solve(a, [[4.0 0.0] [0.0 2.0]])))
+    print(diag(linalg::cholesky([[4.0 2.0] [2.0 5.0]])))
+    let f = linalg::lu(a)
+    print(diag(f.u))
+    print(f.l[1][0])
+    let q = linalg::qr(a)
+    print(diag(q.r) ¨ (v => ∣ v))
+    print(total(⌹ [[2 0] [0 4]]))
+    print([8.0 4.0] ⌹ ([4.0 2.0 0.0 2.0] ⥊ [2 2]))
+}
