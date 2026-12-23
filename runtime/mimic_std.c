@@ -4234,22 +4234,51 @@ static mim_val *la_vec(const double *d, int64_t n) {
     return v;
 }
 
-/* the update of LU's step k: rows lo … hi - 1 (counted after k) of the
- * trailing matrix, each less its multiple of row k */
-typedef struct { double *a; int64_t n, k; } lu_job;
+/* LU by blocks of LU_NB columns (right-looking, as LAPACK's getrf): a
+ * panel of LU_NB columns is factored with partial pivoting, whole rows
+ * exchanged; the panel's rows to its right are solved with its unit lower
+ * triangle (U12); then the trailing matrix takes all LU_NB rank-one updates
+ * in one pass (A22 -= L21 U12), each row read and written once a block
+ * instead of once a column: an n × n matrix that does not fit the cache is
+ * streamed n / LU_NB times, not n. */
+#define LU_NB 8
 
-static void lu_rows(void *ctx, int64_t lo, int64_t hi) {
+typedef struct { double *a; int64_t n, k, nb; } lu_job;
+
+/* rows lo … hi - 1 (counted from k + nb) of the trailing matrix, less
+ * L21 U12 */
+static void lu_trail(void *ctx, int64_t lo, int64_t hi) {
     lu_job *j = (lu_job *)ctx;
-    int64_t n = j->n, k = j->k;
+    int64_t n = j->n, k = j->k, nb = j->nb, c0 = k + nb, w = n - c0;
     double *a = j->a;
-    const double *pk = a + k * n;
-    double piv = pk[k];
-    for (int64_t i = k + 1 + lo; i < k + 1 + hi; i++) {
-        double *pi = a + i * n;
-        double l = pi[k] / piv;
-        pi[k] = l;
-        if (l != 0.0)
-            for (int64_t c = k + 1; c < n; c++) pi[c] -= l * pk[c];
+    const double *u[LU_NB];
+    for (int64_t t = 0; t < nb; t++) u[t] = a + (k + t) * n + c0;
+    for (int64_t i = c0 + lo; i < c0 + hi; i++) {
+        double *row = a + i * n;
+        double l[LU_NB];
+        for (int64_t t = 0; t < nb; t++) l[t] = row[k + t];
+        double *dst = row + c0;
+        if (nb == LU_NB) {
+            for (int64_t c = 0; c < w; c++) {
+                double s = dst[c];
+                s -= l[0] * u[0][c];
+                s -= l[1] * u[1][c];
+                s -= l[2] * u[2][c];
+                s -= l[3] * u[3][c];
+                s -= l[4] * u[4][c];
+                s -= l[5] * u[5][c];
+                s -= l[6] * u[6][c];
+                s -= l[7] * u[7][c];
+                dst[c] = s;
+            }
+        } else {
+            for (int64_t t = 0; t < nb; t++) {
+                double lt = l[t];
+                const double *ut = u[t];
+                if (lt != 0.0)
+                    for (int64_t c = 0; c < w; c++) dst[c] -= lt * ut[c];
+            }
+        }
     }
 }
 
@@ -4261,33 +4290,60 @@ static void lu_rows(void *ctx, int64_t lo, int64_t hi) {
 static int lu_factor(double *a, int64_t n, int64_t *perm) {
     int sign = 1, singular = 0;
     for (int64_t i = 0; i < n; i++) perm[i] = i;
-    for (int64_t k = 0; k < n; k++) {
-        int64_t p = k;
-        double best = fabs(a[k * n + k]);
-        for (int64_t i = k + 1; i < n; i++) {
-            double v = fabs(a[i * n + k]);
-            if (v > best) { best = v; p = i; }
-        }
-        if (best == 0.0) {
-            singular = 1;
-            continue;
-        }
-        if (p != k) {
-            for (int64_t c = 0; c < n; c++) {
-                double t = a[k * n + c];
-                a[k * n + c] = a[p * n + c];
-                a[p * n + c] = t;
+    for (int64_t k = 0; k < n; k += LU_NB) {
+        int64_t nb = n - k < LU_NB ? n - k : LU_NB, end = k + nb;
+        /* the panel: columns k … end - 1, all rows from k down */
+        for (int64_t c = k; c < end; c++) {
+            int64_t p = c;
+            double best = fabs(a[c * n + c]);
+            for (int64_t i = c + 1; i < n; i++) {
+                double v = fabs(a[i * n + c]);
+                if (v > best) { best = v; p = i; }
             }
-            int64_t t = perm[k];
-            perm[k] = perm[p];
-            perm[p] = t;
-            sign = -sign;
+            if (best == 0.0) {
+                singular = 1;
+                continue;
+            }
+            if (p != c) {
+                double *x = a + c * n, *y = a + p * n;
+                for (int64_t q = 0; q < n; q++) {
+                    double t = x[q];
+                    x[q] = y[q];
+                    y[q] = t;
+                }
+                int64_t t = perm[c];
+                perm[c] = perm[p];
+                perm[p] = t;
+                sign = -sign;
+            }
+            const double *pc = a + c * n;
+            double piv = pc[c];
+            for (int64_t i = c + 1; i < n; i++) {
+                double *pi = a + i * n;
+                double l = pi[c] / piv;
+                pi[c] = l;
+                if (l != 0.0)
+                    for (int64_t q = c + 1; q < end; q++) pi[q] -= l * pc[q];
+            }
         }
-        lu_job j = {a, n, k};
-        int64_t rest = n - k - 1;
-        /* (in parallel once a step is about 64k multiply-adds or more) */
-        int64_t grain = rest * rest >= 65536 ? (16384 + rest - 1) / (rest > 0 ? rest : 1) : rest;
-        parallel_for_grain(rest, grain < 1 ? 1 : grain, lu_rows, &j);
+        if (end >= n) break;
+        /* U12: the panel's rows right of it, solved with its unit lower
+         * triangle */
+        for (int64_t r = k + 1; r < end; r++) {
+            double *dst = a + r * n;
+            for (int64_t t = k; t < r; t++) {
+                double l = dst[t];
+                const double *src = a + t * n;
+                if (l != 0.0)
+                    for (int64_t q = end; q < n; q++) dst[q] -= l * src[q];
+            }
+        }
+        /* A22 -= L21 U12, rows shared out (in parallel once about 64k
+         * multiply-adds a task) */
+        lu_job j = {a, n, k, nb};
+        int64_t rest = n - end, per = (n - end) * nb;
+        int64_t grain = rest * per >= 65536 ? (65536 + per - 1) / (per > 0 ? per : 1) : rest;
+        parallel_for_grain(rest, grain < 1 ? 1 : grain, lu_trail, &j);
     }
     return singular ? 0 : sign;
 }
