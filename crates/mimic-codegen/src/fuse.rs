@@ -1374,6 +1374,20 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(f)
     }
 
+    /// For a sum, largest or least of numbers whose range fits in 32 bits:
+    /// the most elements a block of its 32-bit accumulator takes
+    /// (`narrow_reduce`).
+    fn narrow_acc(&self, root: &Node, mode: Mode) -> Option<u64> {
+        match mode {
+            Mode::Reduce(Red::Prim(p @ (Prim::Sum | Prim::Maximum | Prim::Minimum)), false) if self.opt_level >= 2 => node_range(root).and_then(|(l, h)| {
+                let m = l.unsigned_abs().max(h.unsigned_abs());
+                let kb = if p == Prim::Sum { i32::MAX as u64 / m.max(1) } else { 1 << 62 };
+                (m <= i32::MAX as u64 && kb >= MIN_BLOCK).then_some(kb)
+            }),
+            _ => None,
+        }
+    }
+
     fn emit_kernel_(&mut self, root: &Node, plan: &Plan<'ctx>, mode: Mode) -> R<FunctionValue<'ctx>> {
         // (writing bytes with a narrow version: that, rather than vectors
         // of 64-bit lanes)
@@ -1411,14 +1425,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // added into the 64-bit total. Blocks of at least 1024: numbers
         // larger than 2³¹ / 1024 summed in 64 bits as before (blocks of a few
         // made `catalan`'s and `bigmul`'s sums of products twice as slow)
-        let narrow_acc = match mode {
-            Mode::Reduce(Red::Prim(p @ (Prim::Sum | Prim::Maximum | Prim::Minimum)), false) if self.opt_level >= 2 => node_range(&root).and_then(|(l, h)| {
-                let m = l.unsigned_abs().max(h.unsigned_abs());
-                let kb = if p == Prim::Sum { i32::MAX as u64 / m.max(1) } else { 1 << 62 };
-                (m <= i32::MAX as u64 && kb >= MIN_BLOCK).then_some(kb)
-            }),
-            _ => None,
-        };
+        let narrow_acc = self.narrow_acc(&root, mode);
         self.in_new_fn(f, |cg| {
             let ctxp = f.get_nth_param(0).unwrap().into_pointer_value();
             let lo = f.get_nth_param(1).unwrap().into_int_value();
@@ -3171,6 +3178,32 @@ impl<'ctx> Cg<'ctx, '_> {
             return r.ok_or_else(|| "internal compiler error: reduction".into());
         }
         let unit = self.ctx.i64_type().const_zero().into();
+        // a sum in 32-bit blocks no longer than the grain: one chunk on this
+        // thread whatever happens, so its loop is written here, in the
+        // function the reduction is in (a short dot product per element of
+        // a map: no context, no call, no partial results), keeping the
+        // kernel's 32-bit vectors (a plain loop of 64-bit sums made such
+        // reductions slower). Longer ones: the kernel, below.
+        let narrow = match (red, self.narrow_acc(&root, mode)) {
+            (Red::Prim(p), Some(kb)) if !n.get_sign_extended_constant().is_some_and(|c| c <= 64) => Some((p, kb)),
+            _ => None,
+        };
+        let (here_end, here_v, far) = if let Some((p, kb)) = narrow {
+            let f = self.cur_fn.unwrap();
+            let (here, far, join) = (self.ctx.append_basic_block(f, "red_here"), self.ctx.append_basic_block(f, "red_far"), self.ctx.append_basic_block(f, "red_joined"));
+            let grain = self.grain()?;
+            let one = self.b.build_int_compare(IntPredicate::SLE, n, grain, "").s()?;
+            self.b.build_conditional_branch(one, here, far).s()?;
+            self.b.position_at_end(here);
+            let known_len = plan.lens.iter().find_map(|l| l.get_zero_extended_constant());
+            let v = self.narrow_reduce(&root, &plan.slots, p, (i64t.const_zero(), n), kb, known_len)?;
+            let here_end = self.b.get_insert_block().unwrap();
+            self.b.build_unconditional_branch(join).s()?;
+            self.b.position_at_end(far);
+            (Some(here_end), Some(v), Some(join))
+        } else {
+            (None, None, None)
+        };
         let r = self.small_or_kernel(&root, &plan, n, mode, unit, |cg| {
             // the parallel way in a function of its own, handed the
             // kernel's context (its last two slots, the partial results and
@@ -3250,8 +3283,20 @@ impl<'ctx> Cg<'ctx, '_> {
             let r = cg.b.build_call(rf, &[ctx.into(), n.into()], "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: reduction without a result")?;
             Ok(Some(if float { V::F(r.into_float_value()) } else { V::I(r.into_int_value()) }))
         })?;
+        let r = r.ok_or("internal compiler error: reduction without a result")?;
+        let r = match (here_end, here_v, far) {
+            (Some(he), Some(hv), Some(join)) => {
+                let fe = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(join).s()?;
+                self.b.position_at_end(join);
+                let phi = self.b.build_phi(i64t, "red").s()?;
+                phi.add_incoming(&[(&hv, he), (&self.basic(r), fe)]);
+                V::I(phi.as_basic_value().into_int_value())
+            }
+            _ => r,
+        };
         self.release_plan(&plan)?;
-        Ok(r.ok_or("internal compiler error: reduction without a result")?)
+        Ok(r)
     }
 
     /// Whether a kernel computing `root` writes no memory but its own

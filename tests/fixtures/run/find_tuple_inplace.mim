@@ -1,0 +1,29 @@
+module main
+
+// a union-find's `find` with path compression returning `(links, root)`
+// from its branches, called many times from a loop that takes the tuple
+// apart and keeps the list: the list handed over and changed in place
+// (once 9x the instructions when the tuple was made on the heap per call)
+
+fn find(links: [i64], i: i64) -> ([i64], i64) {
+    let p = links[i]
+    if p == i { (links, i) } else {
+        let (l2, r) = find(links, p)
+        let mut c = l2
+        c[i] = r
+        (c, r)
+    }
+}
+
+fn main() {
+    let n = 20000
+    let mut links = ⍳ n ¨ (i => if i % 100 == 0 { i } else { i - 1 })
+    let mut s = 0
+    for k in 0 ‥ 100000 {
+        let (l, r) = find(links, (k * 31) % n)
+        links = l
+        s += r
+    }
+    print(s)
+    print(links[0 ‥ 5])
+}
