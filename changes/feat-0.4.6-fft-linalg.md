@@ -12,3 +12,4 @@ Changed
 
 Gaps
 - set gaps | An FFT written with `¨` is 6× C | ✅ 0.4.6: `math::fft`; `bench/fft` uses it, the `¨` version kept as `bench/fft_map` (its stages through the IR with complex numbers, 0.4.8)
+- add gaps | Found by reviews of compiler changes | The Mimic IR does not take instances of generic records (`linalg::LU[M]`, `linalg::QR[M]`, `ui`'s `Step[S, M]`): a function holding one stays on the old path (typed, not the dynamic way; `MIMIC_IR=why` says "an expression of type `LU[[[f64]]]` it cannot take or embed"). Found typing `linalg`'s results, 2026-12-24 | none | 0.4.8
