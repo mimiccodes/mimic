@@ -12,6 +12,7 @@ use crate::{Cg, OrStr, R, SPEC_LOADS, SPEC_OPS, V};
 use inkwell::values::{BasicValueEnum, IntValue, PointerValue};
 use mimic_check::types::{El, Ty};
 use mimic_ir::{Function, Op, Region};
+use mimic_syntax::ast::RoutePart;
 
 /// A list of i64 kept in registers: its data's pointer, length and room.
 type RegList<'ctx> = (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>);
@@ -677,6 +678,82 @@ impl<'ctx> Cg<'ctx, '_> {
                     } else {
                         let lit = self.lit_text(t);
                         V::B(self.text_eq_inline(p, lit)?)
+                    }
+                }
+                // a text pattern with captures: matched by the runtime, as
+                // the old path does (`mim_route`)
+                // (inline first: the text at least as long as the pattern's
+                // texts and one byte a capture, and its first byte the
+                // pattern's, so most texts that do not match make no call)
+                Op::Route(v, parts) => {
+                    let p = self.basic(get(vals, *v)?).into_pointer_value();
+                    let (n, kinds, texts, ncap) = self.route_tables(parts);
+                    let (i64t, i8t, bool_t) = (self.ctx.i64_type(), self.ctx.i8_type(), self.ctx.bool_type());
+                    let min: usize = ncap + parts.iter().map(|x| if let RoutePart::Text(t) = x { t.len() } else { 0 }).sum::<usize>();
+                    let first = match parts.first() {
+                        Some(RoutePart::Text(t)) => t.as_bytes().first().copied(),
+                        _ => None,
+                    };
+                    let fun = self.cur_fn.ok_or("internal compiler error: a text pattern outside a function")?;
+                    let mut no = Vec::new();
+                    if min > 0 {
+                        let len = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "").s()?.into_int_value();
+                        let long = self.b.build_int_compare(inkwell::IntPredicate::SGE, len, i64t.const_int(min as u64, false), "").s()?;
+                        let next = self.ctx.append_basic_block(fun, "route_long");
+                        no.push(self.b.get_insert_block().unwrap());
+                        let done = self.ctx.append_basic_block(fun, "route_done");
+                        self.b.build_conditional_branch(long, next, done).s()?;
+                        self.b.position_at_end(next);
+                        if let Some(c) = first {
+                            let one = self.ctx.i32_type().const_int(1, false);
+                            let d = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[one], "").s()? };
+                            let b0 = self.b.build_load(i8t, d, "").s()?.into_int_value();
+                            let same = self.b.build_int_compare(inkwell::IntPredicate::EQ, b0, i8t.const_int(c as u64, false), "").s()?;
+                            let call = self.ctx.append_basic_block(fun, "route_call");
+                            no.push(self.b.get_insert_block().unwrap());
+                            self.b.build_conditional_branch(same, call, done).s()?;
+                            self.b.position_at_end(call);
+                        }
+                        let args = [p.into(), i64t.const_int(n, false).into(), kinds.into(), texts.into(), self.ptr.const_null().into()];
+                        let r = self.call_rt("mim_route", &args)?.ok_or("internal compiler error: mim_route gave nothing")?.into_int_value();
+                        let m = self.b.build_int_compare(inkwell::IntPredicate::NE, r, i64t.const_zero(), "").s()?;
+                        let end = self.b.get_insert_block().unwrap();
+                        self.b.build_unconditional_branch(done).s()?;
+                        self.b.position_at_end(done);
+                        let ph = self.b.build_phi(bool_t, "route").s()?;
+                        let f = bool_t.const_zero();
+                        for bb in &no {
+                            ph.add_incoming(&[(&f, *bb)]);
+                        }
+                        ph.add_incoming(&[(&m, end)]);
+                        V::B(ph.as_basic_value().into_int_value())
+                    } else {
+                        let args = [p.into(), i64t.const_int(n, false).into(), kinds.into(), texts.into(), self.ptr.const_null().into()];
+                        let r = self.call_rt("mim_route", &args)?.ok_or("internal compiler error: mim_route gave nothing")?.into_int_value();
+                        V::B(self.b.build_int_compare(inkwell::IntPredicate::NE, r, i64t.const_zero(), "").s()?)
+                    }
+                }
+                // where the captures of a text pattern that matched are:
+                // found once, into a block of the function's stack (the
+                // value stands for it)
+                Op::RouteSpans(v, parts) => {
+                    let p = self.basic(get(vals, *v)?);
+                    let (n, kinds, texts, ncap) = self.route_tables(parts);
+                    let i64t = self.ctx.i64_type();
+                    let spans = self.entry_array(i64t.array_type(2 * ncap.max(1) as u32))?;
+                    self.call_rt("mim_route_spans", &[p.into(), i64t.const_int(n, false).into(), kinds.into(), texts.into(), spans.into()])?;
+                    V::P(spans, false)
+                }
+                // one capture: its text (owned) or its number
+                Op::RouteCap(v, at, k) => {
+                    let p = self.basic(get(vals, *v)?);
+                    let V::P(spans, _) = get(vals, *at)? else { return Err("internal compiler error: a capture without its spans".into()) };
+                    let i64t = self.ctx.i64_type();
+                    let args = [p.into(), spans.into(), i64t.const_int(*k as u64, false).into()];
+                    match ty {
+                        Ty::I64 => V::I(self.call_rt("mim_route_int", &args)?.ok_or("internal compiler error: mim_route_int gave nothing")?.into_int_value()),
+                        Ty::F64 => V::F(self.call_rt("mim_route_float", &args)?.ok_or("internal compiler error: mim_route_float gave nothing")?.into_float_value()),
+                        _ => self.call_rt_ptr("mim_route_text", &args)?,
                     }
                 }
                 // which variant a union's value is (read inline)

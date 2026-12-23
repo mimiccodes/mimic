@@ -113,6 +113,10 @@ mim_val *mim_obj_get_named(mim_val *o, const char *name);
 mim_val *mim_obj_with(mim_val *o, int64_t i, mim_val *v);
 int64_t mim_unwrap_ok(mim_val *v);
 int64_t mim_route(mim_val *str, int64_t n, const int64_t *kinds, const char *const *texts, mim_val **out);
+int64_t mim_route_spans(mim_val *str, int64_t n, const int64_t *kinds, const char *const *texts, int64_t *spans);
+mim_val *mim_route_text(mim_val *str, const int64_t *spans, int64_t k);
+int64_t mim_route_int(mim_val *str, const int64_t *spans, int64_t k);
+double mim_route_float(mim_val *str, const int64_t *spans, int64_t k);
 
 /* FFI marshalling */
 int64_t mim_as_i64(mim_val *v);

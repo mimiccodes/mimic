@@ -3263,6 +3263,45 @@ int64_t mim_route(mim_val *str, int64_t n, const int64_t *kinds, const char *con
     return 1;
 }
 
+/* For code compiled through the Mimic IR: whether a route pattern matches
+ * `str`, as `mim_route`, with capture k's start and end at spans[2k] and
+ * spans[2k + 1]; then each capture read from them. */
+int64_t mim_route_spans(mim_val *str, int64_t n, const int64_t *kinds, const char *const *texts, int64_t *spans) {
+    int64_t cs[32], ce[32];
+    if (n > 32) mim_panic("route pattern has too many parts");
+    if (!route_rec((const char *)str->data, str->len, 0, 0, n, kinds, texts, cs, ce, 0)) mim_panic("route pattern does not match");
+    int k = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (kinds[i] == 0) continue;
+        spans[2 * k] = cs[k];
+        spans[2 * k + 1] = ce[k];
+        k++;
+    }
+    return k;
+}
+
+mim_val *mim_route_text(mim_val *str, const int64_t *spans, int64_t k) {
+    return mim_str((const char *)str->data + spans[2 * k], spans[2 * k + 1] - spans[2 * k]);
+}
+
+static void route_num(mim_val *str, const int64_t *spans, int64_t k, char *buf) {
+    int64_t len = spans[2 * k + 1] - spans[2 * k];
+    memcpy(buf, (const char *)str->data + spans[2 * k], (size_t)(len < 63 ? len : 63));
+    buf[len < 63 ? len : 63] = 0;
+}
+
+int64_t mim_route_int(mim_val *str, const int64_t *spans, int64_t k) {
+    char buf[64];
+    route_num(str, spans, k, buf);
+    return strtoll(buf, NULL, 10);
+}
+
+double mim_route_float(mim_val *str, const int64_t *spans, int64_t k) {
+    char buf[64];
+    route_num(str, spans, k, buf);
+    return strtod(buf, NULL);
+}
+
 /* `{ o with field_i: v }`. CONSUMES `o` (borrows `v`): when the caller held
  * the only reference the record is updated in place, otherwise it is copied. */
 /* A record to update in place (owned): itself when nothing else holds it,
