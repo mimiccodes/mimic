@@ -34,23 +34,18 @@ index=-1
 tmpjson=$(mktemp)
 trap 'rm -f "$tmpjson" "$tmpjson.err"' EXIT
 
-# the built program's path: the compiler is run twice at most; a run that
-# gives no JSON (a crash, a runner hiccup) is said so, with what it printed,
-# instead of leaving a decoding error that names nothing
+# the built program's path; a build that gives no JSON (a crash) fails with
+# the program's name and what the compiler printed. No retry: the compiler is
+# deterministic, so a crash that passes on a second run is a bug to fix (as
+# the freed-memory crash of #481 was), not one to hide
 build_one() { # file profile
-    local attempt
-    for attempt in 1 2; do
-        if "$mimic" build "--$2" --target "$target" --emit-json "$1" > "$tmpjson" 2> "$tmpjson.err" && [ -s "$tmpjson" ]; then
-            if [ "$attempt" = 2 ]; then
-                echo "::warning::$1 ($2): the compiler failed once and passed on the second run"
-            fi
-            python3 -c 'import json, sys; print(json.load(sys.stdin)["artifacts"][0]["path"])' < "$tmpjson"
-            return 0
-        fi
-        echo "build of $1 ($2) failed (attempt $attempt): exit status and output follow" >&2
-        head -c 2000 "$tmpjson" >&2
-        head -c 4000 "$tmpjson.err" >&2
-    done
+    if "$mimic" build "--$2" --target "$target" --emit-json "$1" > "$tmpjson" 2> "$tmpjson.err" && [ -s "$tmpjson" ]; then
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["artifacts"][0]["path"])' < "$tmpjson"
+        return 0
+    fi
+    echo "::error::build of $1 ($2) failed: its output follows" >&2
+    head -c 2000 "$tmpjson" >&2
+    head -c 4000 "$tmpjson.err" >&2
     return 1
 }
 
