@@ -497,10 +497,8 @@ impl Lower<'_> {
             Pattern::As(inner, ..) => self.test(r, v, vt, inner)?,
             // a text: its length, then its bytes
             Pattern::Lit(Expr { kind: ExprKind::Str(t), .. }) if is_text(vt) => Some(self.emit(r, Ty::Bool, Op::TextIs(v, t.clone()), span)),
-            Pattern::Route(_, sp) => {
-                self.why_not(format!("line {}:{}: a text pattern with captures (`{{name}}`) in a `match` (not covered yet)", sp.line, sp.col));
-                return None;
-            }
+            // a text pattern with captures: matched as the runtime does
+            Pattern::Route(parts, _) if is_text(vt) => Some(self.emit(r, Ty::Bool, Op::Route(v, parts.clone()), span)),
             Pattern::Lit(x) => {
                 let k = self.literal(r, x, vt)?;
                 Some(self.emit(r, Ty::Bool, Op::Bin(BinOp::Eq, v, k), span))
@@ -652,6 +650,22 @@ impl Lower<'_> {
                     }
                     let (x, ft) = self.variant_field(r, v, tid, inst, vi, k)?;
                     self.bind(r, x, ft, sub)?;
+                }
+            }
+            // (the text known to match: each capture taken from it)
+            Pattern::Route(parts, _) => {
+                if !is_text(vt) {
+                    return None;
+                }
+                // (found once, each capture then read where it is)
+                let at = self.emit(r, Ty::I64, Op::RouteSpans(v, parts.clone()), span);
+                let mut k = 0;
+                for part in parts {
+                    let mimic_syntax::ast::RoutePart::Capture { name, .. } = part else { continue };
+                    let ct = Ty::of(self.p, *self.spec.route_binds.get(&(id(pat), k))?)?;
+                    let x = self.emit(r, ct, Op::RouteCap(v, at, k as u32), span);
+                    self.env.push((name.clone(), x, ct));
+                    k += 1;
                 }
             }
             Pattern::Record { fields, .. } => {

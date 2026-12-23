@@ -1,0 +1,56 @@
+/ → home
+ → empty
+/users/42 → user #42
+/users/-7 → user #-7
+/users/- → user named -
+/users/abc → user named abc
+/users/7/posts/hello-world → post hello-world by #7
+/users/7/posts/a/b → 404
+/users/ → 404
+/price/2.5 → price 5.0
+/price/1e3 → price 2000.0
+/price/x → 404
+/files/a.txt → file a.txt (5)
+/files/a/b → 404
+x-y-z → pair x | y-z
+-y → 404
+x- → 404
+3.5px → px 3.5
+px → 404
+/ü/日本 → umlaut 日本 (6)
+/ü/ → 404
+/nowhere → 404
+/users/99999999999999999999 → user #9223372036854775807
+12 → 12
+-3 → -3
+#5 → 1005
+ → -1
+# → -1
+1 2 → -1
+007 → 7
+/n/50 → big 50
+/n/-2 → negative -2
+/n/3 → small 3
+/w/abcd → long abcd
+/w/ab → short ab in /w/ab
+/w/ → other
+/n/x → other
+get item 3
+put name of 3
+DELETE item 9
+?
+get a zz
+post b 15
+get /c
+other
+/a/1 → got 1
+/b/two → got two
+/c/3 → none
+6/3 → ratio 6/3
+3\6 → ratio 6/3
+6/ → none
+/a/ → none
+132
+stop: enough
+50
+700
