@@ -2440,26 +2440,14 @@ impl<'ctx> Cg<'ctx, '_> {
         kernel: impl FnOnce(&mut Self) -> R<Option<V<'ctx>>>,
     ) -> R<Option<V<'ctx>>> {
         const SMALL_LOOP: u64 = 64;
-        // A reduction no longer than the grain runs on this thread whatever
-        // happens (the pool takes only longer ones), so it runs inline too:
-        // its outlined way stored a context, divided by the grain, called the
-        // kernel and combined one partial result, each time. A reduction
-        // inside a map or a loop (`lo ‥ hi ¨ (i => a[i] * b[k - i]) ▷ +/`
-        // for every `k`) paid that at every step.
-        let reduce = matches!(mode, Mode::Reduce(..));
         match n.get_sign_extended_constant() {
             Some(c) if c >= 0 && (c as u64) <= SMALL_LOOP => return self.inline_loop(root, plan, n, mode, out),
-            Some(_) if !reduce => return kernel(self),
-            _ => {}
+            Some(_) => return kernel(self),
+            None => {}
         }
         let i64t = self.ctx.i64_type();
         let f = self.cur_fn.unwrap();
-        let mut small = self.b.build_int_compare(IntPredicate::ULE, n, i64t.const_int(SMALL_LOOP, false), "").s()?;
-        if reduce {
-            let g = self.grain()?;
-            let within = self.b.build_int_compare(IntPredicate::ULE, n, g, "").s()?;
-            small = self.b.build_or(small, within, "").s()?;
-        }
+        let small = self.b.build_int_compare(IntPredicate::ULE, n, i64t.const_int(SMALL_LOOP, false), "").s()?;
         let a = self.ctx.append_basic_block(f, "small");
         let k = self.ctx.append_basic_block(f, "large");
         let j = self.ctx.append_basic_block(f, "fused_done");
