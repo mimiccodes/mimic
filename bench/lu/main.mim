@@ -1,0 +1,29 @@
+module main
+
+// lu: LU decomposition with partial pivoting of a 1,000 × 1,000 matrix of
+// numbers from -1 to 1 (from splitmix64) by linalg::lu, then a x = b
+// solved with its factors (linalg::lu_solve) for b = a x0, x0 = (i mod 7)
+// - 3. Prints the sum of x rounded, how many of x round to x0, and
+// log10 |det a| (from U's diagonal) × 1000, rounded. The reference is
+// bench/lu/ref.py (LAPACK, through numpy).
+
+fn mix(v: i64) -> i64 {
+    let x1 = (v + 1) * 0x9E3779B97F4A7C15
+    let x2 = (x1 ^ x1 >>> 30) * 0xBF58476D1CE4E5B9
+    let x3 = (x2 ^ x2 >>> 27) * 0x94D049BB133111EB
+    (x3 ^ x3 >>> 31) >>> 1
+}
+
+fn main() {
+    let n = 1000
+    let a = ⍳ n ¨ (i => ⍳ n ¨ (j => (mix(i * n + j) % 2001 - 1000) / 1000.0))
+    let x0 = ⍳ n ¨ (i => (i % 7 - 3) * 1.0)
+    let b = a ¨ (row => +/ (row × x0))
+    let f = linalg::lu(a)
+    let x = linalg::lu_solve(f, b)
+    let r = x ¨ (v => math::to_int(math::round(v)))
+    let ok = ⍳ n ¨ (i => if r[i] == i % 7 - 3 { 1 } else { 0 })
+    let u = f.u
+    let ld = ⍳ n ¨ (i => math::log10(∣ u[i][i])) ▷ +/
+    print("{+/ r} {+/ ok} {math::to_int(math::round(ld * 1000.0))}")
+}

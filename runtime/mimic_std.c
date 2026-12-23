@@ -3864,3 +3864,678 @@ mim_val *mim_std_panic(mim_val *message) {
     mim_panic(str_arg(message, "panic"));
     return NULL;
 }
+
+/* ==== math::fft and math::ifft (0.4.6) =====================================
+ * The discrete Fourier transform of a list of numbers (complex, or real
+ * taken as complex), any length: a power of two by an iterative radix-2
+ * transform (the first stages block by block in cache, the rest across the
+ * whole list; both in parallel for large lists), any other length by
+ * Bluestein's chirp z-transform through power-of-two ones, all in f64:
+ * the result is a list of c128. ifft divides by the length. */
+
+/* e^(iπk/h) for each half-width h = 1, 2, 4, … and k < h, stage after
+ * stage (w[h - 1 + k]): one table serves every smaller size as its prefix.
+ * The largest made so far is kept; a larger one replaces it (the old one
+ * is not freed, as another thread may still read it: at most twice the
+ * largest table in all). The size is stored with the numbers, so one
+ * pointer read gives both. */
+#define FFT_PI 3.14159265358979323846
+typedef struct { int64_t n; double w[]; } fft_table;
+static fft_table *g_fft_tw;
+
+static const double *fft_twiddles(int64_t n) {
+    fft_table *t = __atomic_load_n(&g_fft_tw, __ATOMIC_ACQUIRE);
+    if (t && t->n >= n) return t->w;
+    t = (fft_table *)malloc(sizeof(fft_table) + sizeof(double) * 2 * (size_t)n);
+    if (!t) mim_panic("out of memory");
+    t->n = n;
+    /* the widest stage computed, each narrower one read from it: the angle
+     * πk/h is π(ks)/(hs) for s a power of two, the same quotient exactly */
+    int64_t top = 1;
+    while (top * 2 < n) top *= 2;
+    double *w = t->w + 2 * (top - 1);
+    for (int64_t k = 0; k < top; k++) {
+        /* (a quarter turn exactly i: small transforms of whole numbers
+         * come out whole) */
+        double a = FFT_PI * (double)k / (double)top;
+        w[2 * k] = 2 * k == top ? 0.0 : cos(a);
+        w[2 * k + 1] = 2 * k == top ? 1.0 : sin(a);
+    }
+    for (int64_t h = 1; h < top; h *= 2)
+        for (int64_t k = 0, s = top / h; k < h; k++) {
+            t->w[2 * (h - 1 + k)] = w[2 * k * s];
+            t->w[2 * (h - 1 + k) + 1] = w[2 * k * s + 1];
+        }
+    __atomic_store_n(&g_fft_tw, t, __ATOMIC_RELEASE);
+    return t->w;
+}
+
+/* the stages of half-width lo … hi - 1 (powers of two) over z[0 … m),
+ * complex numbers as pairs; sign -1 forwards, 1 backwards */
+static void fft_stages(double *z, int64_t m, int64_t lo, int64_t hi, const double *tw, double sign) {
+    for (int64_t h = lo; h < hi; h *= 2) {
+        if (h == 1) {
+            for (int64_t s = 0; s < m; s += 2) {
+                double *a = z + 2 * s, *b = a + 2;
+                double ar = a[0], ai = a[1], br = b[0], bi = b[1];
+                a[0] = ar + br; a[1] = ai + bi;
+                b[0] = ar - br; b[1] = ai - bi;
+            }
+            continue;
+        }
+        const double *w = tw + 2 * (h - 1);
+        for (int64_t s = 0; s < m; s += 2 * h) {
+            double *a = z + 2 * s, *b = a + 2 * h;
+            for (int64_t k = 0; k < h; k++) {
+                double wr = w[2 * k], wi = sign * w[2 * k + 1];
+                double br = b[2 * k], bi = b[2 * k + 1];
+                double xr = wr * br - wi * bi, xi = wr * bi + wi * br;
+                double ar = a[2 * k], ai = a[2 * k + 1];
+                b[2 * k] = ar - xr; b[2 * k + 1] = ai - xi;
+                a[2 * k] = ar + xr; a[2 * k + 1] = ai + xi;
+            }
+        }
+    }
+}
+
+/* 2048 points (32 KiB) to a block: its first stages stay in the L1 cache */
+#define FFT_BLOCK 2048
+
+typedef struct { double *z; int64_t block, h; const double *tw; double sign; } fft_job;
+
+/* blocks lo … hi - 1, each through the stages that stay within a block */
+static void fft_blocks(void *ctx, int64_t lo, int64_t hi) {
+    fft_job *j = (fft_job *)ctx;
+    for (int64_t b = lo; b < hi; b++) fft_stages(j->z + 2 * b * j->block, j->block, 1, j->block, j->tw, j->sign);
+}
+
+/* butterflies lo … hi - 1 of the stage of half-width j->h (h ≥ FFT_BLOCK,
+ * so a chunk of them lies within one group) */
+static void fft_wide(void *ctx, int64_t lo, int64_t hi) {
+    fft_job *j = (fft_job *)ctx;
+    int64_t h = j->h;
+    const double *w = j->tw + 2 * (h - 1);
+    double sign = j->sign;
+    while (lo < hi) {
+        int64_t g = lo / h, k = lo % h, end = (g + 1) * h < hi ? (g + 1) * h : hi;
+        double *a = j->z + 2 * (2 * g * h), *b = a + 2 * h;
+        for (; lo < end; lo++, k++) {
+            double wr = w[2 * k], wi = sign * w[2 * k + 1];
+            double br = b[2 * k], bi = b[2 * k + 1];
+            double xr = wr * br - wi * bi, xi = wr * bi + wi * br;
+            double ar = a[2 * k], ai = a[2 * k + 1];
+            b[2 * k] = ar - xr; b[2 * k + 1] = ai - xi;
+            a[2 * k] = ar + xr; a[2 * k + 1] = ai + xi;
+        }
+    }
+}
+
+/* z (n a power of two, its points already in bit-reversed order)
+ * transformed in place */
+static void fft_pow2_ordered(double *z, int64_t n, double sign) {
+    if (n < 2) return;
+    const double *tw = fft_twiddles(n);
+    int64_t block = n < FFT_BLOCK ? n : FFT_BLOCK;
+    fft_job j = {z, block, 0, tw, sign};
+    /* (parallel from 2^16 points: a block is about 30k operations) */
+    parallel_for_grain(n / block, n >= 65536 ? 1 : n / block, fft_blocks, &j);
+    for (int64_t h = block; h < n; h *= 2) {
+        j.h = h;
+        parallel_for_grain(n / 2, n >= 65536 ? 8192 : n / 2, fft_wide, &j);
+    }
+}
+
+/* r + 1 in the reversed bits of n's (a power of two) */
+static inline int64_t fft_next_rev(int64_t r, int64_t n) {
+    int64_t bit = n >> 1;
+    while (bit && (r & bit)) { r ^= bit; bit >>= 1; }
+    return r | bit;
+}
+
+/* out[rev(i)] = x[i] for n a power of two: the bit-reversed order */
+static void fft_scatter(double *out, const double *x, int64_t n) {
+    for (int64_t i = 0, r = 0; i < n; i++) {
+        out[2 * r] = x[2 * i];
+        out[2 * r + 1] = x[2 * i + 1];
+        r = fft_next_rev(r, n);
+    }
+}
+
+/* the transform of x (n pairs) into out (n pairs; not x): sign -1 forwards */
+static void fft_any(double *out, const double *x, int64_t n, double sign) {
+    if (n == 0) return;
+    if ((n & (n - 1)) == 0) {
+        fft_scatter(out, x, n);
+        fft_pow2_ordered(out, n, sign);
+        return;
+    }
+    /* Bluestein: X_k = c_k Σ (x_t c_t) conj(c_(k-t)), with c_t = e^(sign iπt²/n),
+     * the sum a convolution of length m ≥ 2n - 1 (a power of two) */
+    int64_t m = 1;
+    while (m < 2 * n - 1) m *= 2;
+    double *c = (double *)malloc(sizeof(double) * 2 * (size_t)n);
+    double *a = (double *)calloc(2 * (size_t)m, sizeof(double));
+    double *b = (double *)calloc(2 * (size_t)m, sizeof(double));
+    double *t = (double *)malloc(sizeof(double) * 2 * (size_t)m);
+    if (!c || !a || !b || !t) mim_panic("out of memory");
+    /* k² mod 2n (stepped: (k + 1)² = k² + 2k + 1) keeps the angle small,
+     * so accurate for any n */
+    for (int64_t k = 0, q = 0; k < n; q = (q + 2 * k + 1) % (2 * n), k++) {
+        double ang = sign * FFT_PI * (double)q / (double)n;
+        c[2 * k] = cos(ang);
+        c[2 * k + 1] = sin(ang);
+    }
+    for (int64_t k = 0; k < n; k++) {
+        double xr = x[2 * k], xi = x[2 * k + 1], cr = c[2 * k], ci = c[2 * k + 1];
+        a[2 * k] = xr * cr - xi * ci;
+        a[2 * k + 1] = xr * ci + xi * cr;
+        b[2 * k] = cr;
+        b[2 * k + 1] = -ci;
+        if (k > 0) {
+            b[2 * (m - k)] = cr;
+            b[2 * (m - k) + 1] = -ci;
+        }
+    }
+    fft_scatter(t, a, m);
+    fft_pow2_ordered(t, m, -1.0);
+    fft_scatter(a, b, m);
+    fft_pow2_ordered(a, m, -1.0);
+    for (int64_t k = 0; k < m; k++) {
+        double pr = t[2 * k], pi = t[2 * k + 1], qr = a[2 * k], qi = a[2 * k + 1];
+        b[2 * k] = pr * qr - pi * qi;
+        b[2 * k + 1] = pr * qi + pi * qr;
+    }
+    fft_scatter(t, b, m);
+    fft_pow2_ordered(t, m, 1.0);
+    double inv = 1.0 / (double)m;
+    for (int64_t k = 0; k < n; k++) {
+        double pr = t[2 * k] * inv, pi = t[2 * k + 1] * inv, cr = c[2 * k], ci = c[2 * k + 1];
+        out[2 * k] = pr * cr - pi * ci;
+        out[2 * k + 1] = pr * ci + pi * cr;
+    }
+    free(c);
+    free(a);
+    free(b);
+    free(t);
+}
+
+static mim_val *fft_of(mim_val *xs, double sign, const char *fn) {
+    if (!xs || xs->rank != 1 || !(IS_CPLX(xs->dtype) || (IS_NUMDT(xs->dtype) && xs->dtype != MIM_BOOL))) {
+        char buf[160];
+        snprintf(buf, sizeof buf, "math::%s: expected a list of numbers, found %s", fn, dtname(xs));
+        mim_panic(buf);
+    }
+    int64_t n = xs->len;
+    mim_val *r = alloc(MIM_C128, 1, n);
+    if (n == 0) return r;
+    double *out = (double *)r->data;
+    if ((n & (n - 1)) == 0) {
+        /* a power of two: the input read straight into bit-reversed order */
+        if (xs->dtype == MIM_C128) fft_scatter(out, (const double *)xs->data, n);
+        else if (xs->dtype == MIM_F64) {
+            const double *x = (const double *)xs->data;
+            for (int64_t i = 0, q = 0; i < n; i++, q = fft_next_rev(q, n)) {
+                out[2 * q] = x[i];
+                out[2 * q + 1] = 0.0;
+            }
+        } else
+            for (int64_t i = 0, q = 0; i < n; i++, q = fft_next_rev(q, n)) getc2(xs, i, &out[2 * q], &out[2 * q + 1]);
+        fft_pow2_ordered(out, n, sign);
+    } else {
+        /* the input as pairs of f64: borrowed when it is c128 already */
+        const double *x = xs->dtype == MIM_C128 ? (const double *)xs->data : NULL;
+        double *own = NULL;
+        if (!x) {
+            own = (double *)malloc(sizeof(double) * 2 * (size_t)n);
+            if (!own) mim_panic("out of memory");
+            for (int64_t i = 0; i < n; i++) getc2(xs, i, &own[2 * i], &own[2 * i + 1]);
+            x = own;
+        }
+        fft_any(out, x, n, sign);
+        free(own);
+    }
+    if (sign > 0) {
+        double scale = 1.0 / (double)n;
+        for (int64_t i = 0; i < 2 * n; i++) out[i] *= scale;
+    }
+    return r;
+}
+
+mim_val *mim_std_math_fft(mim_val *xs) { return fft_of(xs, -1.0, "fft"); }
+mim_val *mim_std_math_ifft(mim_val *xs) { return fft_of(xs, 1.0, "ifft"); }
+
+/* ==== linalg (0.4.6) ========================================================
+ * LU with partial pivoting, QR by Householder reflections, Cholesky, the
+ * determinant, the inverse and solving, on real matrices: a list of rows
+ * (`[[f64]]`, or of whole numbers) or a matrix made by `⥊`. A result is a
+ * matrix of the same kind as the argument. Each works on its own row-major
+ * copy; the rows of a large trailing update are shared out over the cores. */
+
+static void la_fail(const char *fn, const char *what) {
+    char buf[240];
+    snprintf(buf, sizeof buf, "%s: %s", fn, what);
+    mim_panic(buf);
+}
+
+static int la_real(const mim_val *v) { return v && IS_NUMDT(v->dtype); }
+
+/* a matrix argument as a fresh row-major buffer of r × c f64; *as_rows: it
+ * was a list of rows */
+static double *la_matrix(const mim_val *a, int64_t *r, int64_t *c, int *as_rows, const char *fn) {
+    if (a && (IS_CPLX(a->dtype) || (a->dtype == MIM_BOXED && a->len > 0 && IS_CPLX(((mim_val *const *)a->data)[0]->dtype))))
+        la_fail(fn, "works on real matrices (f64), not complex ones");
+    if (a && a->rank == 2 && la_real(a)) {
+        *r = dim_of(a, 0);
+        *c = dim_of(a, 1);
+        *as_rows = 0;
+        double *d = (double *)malloc(sizeof(double) * (size_t)(a->len ? a->len : 1));
+        if (!d) mim_panic("out of memory");
+        for (int64_t i = 0; i < a->len; i++) d[i] = getf(a, i);
+        return d;
+    }
+    if (a && a->rank == 1 && (a->dtype == MIM_BOXED || a->len == 0)) {
+        int64_t n = a->len, k = 0;
+        mim_val *const *rows = (mim_val *const *)a->data;
+        for (int64_t i = 0; i < n; i++) {
+            const mim_val *row = rows[i];
+            if (!row || row->rank != 1 || !la_real(row)) la_fail(fn, "expected a matrix: a list of rows of numbers, or one made by ⥊");
+            if (i == 0) k = row->len;
+            else if (row->len != k) {
+                char buf[160];
+                snprintf(buf, sizeof buf, "the rows differ in length (%lld and %lld)", (long long)k, (long long)row->len);
+                la_fail(fn, buf);
+            }
+        }
+        *r = n;
+        *c = k;
+        *as_rows = 1;
+        double *d = (double *)malloc(sizeof(double) * (size_t)(n * k ? n * k : 1));
+        if (!d) mim_panic("out of memory");
+        for (int64_t i = 0; i < n; i++) {
+            const mim_val *row = rows[i];
+            if (row->dtype == MIM_F64) memcpy(d + i * k, row->data, sizeof(double) * (size_t)k);
+            else
+                for (int64_t j = 0; j < k; j++) d[i * k + j] = getf(row, j);
+        }
+        return d;
+    }
+    la_fail(fn, "expected a matrix: a list of rows of numbers, or one made by ⥊");
+    return NULL;
+}
+
+static double *la_square(const mim_val *a, int64_t *n, int *as_rows, const char *fn) {
+    int64_t r, c;
+    double *d = la_matrix(a, &r, &c, as_rows, fn);
+    if (r != c) {
+        char buf[160];
+        snprintf(buf, sizeof buf, "needs a square matrix, not %lld × %lld", (long long)r, (long long)c);
+        free(d);
+        la_fail(fn, buf);
+    }
+    *n = r;
+    return d;
+}
+
+/* r × c numbers as a matrix of the kind asked for */
+static mim_val *la_out(const double *d, int64_t r, int64_t c, int as_rows) {
+    if (!as_rows) {
+        int64_t dims[2] = {r, c};
+        mim_val *m = alloc_shaped(MIM_F64, 2, dims);
+        if (r * c) memcpy(m->data, d, sizeof(double) * (size_t)(r * c));
+        return m;
+    }
+    mim_val *v = alloc(MIM_BOXED, 1, r);
+    for (int64_t i = 0; i < r; i++) {
+        mim_val *row = alloc(MIM_F64, 1, c);
+        if (c) memcpy(row->data, d + i * c, sizeof(double) * (size_t)c);
+        ((mim_val **)v->data)[i] = row;
+    }
+    return v;
+}
+
+static mim_val *la_vec(const double *d, int64_t n) {
+    mim_val *v = alloc(MIM_F64, 1, n);
+    if (n) memcpy(v->data, d, sizeof(double) * (size_t)n);
+    return v;
+}
+
+/* the update of LU's step k: rows lo … hi - 1 (counted after k) of the
+ * trailing matrix, each less its multiple of row k */
+typedef struct { double *a; int64_t n, k; } lu_job;
+
+static void lu_rows(void *ctx, int64_t lo, int64_t hi) {
+    lu_job *j = (lu_job *)ctx;
+    int64_t n = j->n, k = j->k;
+    double *a = j->a;
+    const double *pk = a + k * n;
+    double piv = pk[k];
+    for (int64_t i = k + 1 + lo; i < k + 1 + hi; i++) {
+        double *pi = a + i * n;
+        double l = pi[k] / piv;
+        pi[k] = l;
+        if (l != 0.0)
+            for (int64_t c = k + 1; c < n; c++) pi[c] -= l * pk[c];
+    }
+}
+
+/* a (n × n, row-major) in place as L below the diagonal (its ones not
+ * stored) and U on and above it, rows exchanged as partial pivoting asks:
+ * row i of the result is row perm[i] of a. Returns the sign of the
+ * permutation, or 0 when a column has no pivot (U singular: that column
+ * is passed over, as LAPACK does) */
+static int lu_factor(double *a, int64_t n, int64_t *perm) {
+    int sign = 1, singular = 0;
+    for (int64_t i = 0; i < n; i++) perm[i] = i;
+    for (int64_t k = 0; k < n; k++) {
+        int64_t p = k;
+        double best = fabs(a[k * n + k]);
+        for (int64_t i = k + 1; i < n; i++) {
+            double v = fabs(a[i * n + k]);
+            if (v > best) { best = v; p = i; }
+        }
+        if (best == 0.0) {
+            singular = 1;
+            continue;
+        }
+        if (p != k) {
+            for (int64_t c = 0; c < n; c++) {
+                double t = a[k * n + c];
+                a[k * n + c] = a[p * n + c];
+                a[p * n + c] = t;
+            }
+            int64_t t = perm[k];
+            perm[k] = perm[p];
+            perm[p] = t;
+            sign = -sign;
+        }
+        lu_job j = {a, n, k};
+        int64_t rest = n - k - 1;
+        /* (in parallel once a step is about 64k multiply-adds or more) */
+        int64_t grain = rest * rest >= 65536 ? (16384 + rest - 1) / (rest > 0 ? rest : 1) : rest;
+        parallel_for_grain(rest, grain < 1 ? 1 : grain, lu_rows, &j);
+    }
+    return singular ? 0 : sign;
+}
+
+/* x (n numbers, the right-hand side in perm's order already) solved in
+ * place with LU's factors */
+static void lu_subst(const double *lu, int64_t n, double *x, int64_t stride) {
+    for (int64_t i = 0; i < n; i++) {
+        double s = x[i * stride];
+        const double *row = lu + i * n;
+        for (int64_t c = 0; c < i; c++) s -= row[c] * x[c * stride];
+        x[i * stride] = s;
+    }
+    for (int64_t i = n - 1; i >= 0; i--) {
+        double s = x[i * stride];
+        const double *row = lu + i * n;
+        for (int64_t c = i + 1; c < n; c++) s -= row[c] * x[c * stride];
+        x[i * stride] = s / row[i];
+    }
+}
+
+/* the largest |number| of a matrix, and whether LU's pivots are too small
+ * next to it to trust a solution (as ⌹ decides) */
+static double la_big(const double *a, int64_t len) {
+    double big = 0.0;
+    for (int64_t i = 0; i < len; i++) big = fabs(a[i]) > big ? fabs(a[i]) : big;
+    return big;
+}
+
+static int lu_regular(const double *lu, int64_t n, double big) {
+    double tiny = big * 1e-12;
+    for (int64_t i = 0; i < n; i++)
+        if (!(fabs(lu[i * n + i]) > tiny)) return 0;
+    return 1;
+}
+
+/* linalg::lu(a): [L, U, p] with L·U = the rows p[0], p[1], … of a */
+mim_val *mim_std_linalg___lu(mim_val *m) {
+    int64_t n;
+    int as_rows;
+    double *a = la_square(m, &n, &as_rows, "linalg::lu");
+    int64_t *perm = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n ? n : 1));
+    if (!perm) mim_panic("out of memory");
+    lu_factor(a, n, perm);
+    double *l = (double *)calloc((size_t)(n * n ? n * n : 1), sizeof(double));
+    double *u = (double *)calloc((size_t)(n * n ? n * n : 1), sizeof(double));
+    if (!l || !u) mim_panic("out of memory");
+    for (int64_t i = 0; i < n; i++)
+        for (int64_t c = 0; c < n; c++) {
+            if (c < i) l[i * n + c] = a[i * n + c];
+            else u[i * n + c] = a[i * n + c];
+            if (c == i) l[i * n + c] = 1.0;
+        }
+    mim_val *p = alloc(MIM_I64, 1, n);
+    if (n) memcpy(p->data, perm, sizeof(int64_t) * (size_t)n);
+    mim_val *parts[3] = {la_out(l, n, n, as_rows), la_out(u, n, n, as_rows), p};
+    free(a);
+    free(l);
+    free(u);
+    free(perm);
+    return list_take(3, parts);
+}
+
+/* parts[i] (linalg's lu and qr, made as one list of their matrices) */
+mim_val *mim_std_linalg___part(mim_val *parts, mim_val *i, mim_val *like) {
+    (void)like;
+    int64_t k = int_arg(i, "linalg");
+    if (!parts || parts->rank != 1 || !IS_HANDLES(parts) || k < 0 || k >= parts->len) mim_panic("linalg: a factorization's part out of range");
+    mim_val *r = ((mim_val **)parts->data)[k];
+    mim_retain(r);
+    return r;
+}
+
+/* linalg::det(a) */
+mim_val *mim_std_linalg_det(mim_val *m) {
+    int64_t n;
+    int as_rows;
+    double *a = la_square(m, &n, &as_rows, "linalg::det");
+    int64_t *perm = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n ? n : 1));
+    if (!perm) mim_panic("out of memory");
+    double d = lu_factor(a, n, perm);
+    for (int64_t i = 0; i < n && d != 0.0; i++) d *= a[i * n + i];
+    free(a);
+    free(perm);
+    return mim_float(d);
+}
+
+/* the factors of a, or a stop when it is singular */
+static double *lu_or_stop(mim_val *m, int64_t *n, int *as_rows, int64_t **perm, const char *fn) {
+    double *a = la_square(m, n, as_rows, fn);
+    double big = la_big(a, *n * *n);
+    *perm = (int64_t *)malloc(sizeof(int64_t) * (size_t)(*n ? *n : 1));
+    if (!*perm) mim_panic("out of memory");
+    if (lu_factor(a, *n, *perm) == 0 || !lu_regular(a, *n, big)) {
+        free(a);
+        free(*perm);
+        la_fail(fn, "the matrix is singular (it has no inverse, the system no single solution)");
+    }
+    return a;
+}
+
+/* linalg::solve(a, b): x with a ⊠ x = b; b a vector, or a matrix whose
+ * columns are each solved */
+static mim_val *la_solve(mim_val *m, mim_val *b, const char *fn) {
+    int64_t n, *perm;
+    int as_rows;
+    double *a = lu_or_stop(m, &n, &as_rows, &perm, fn);
+    mim_val *r;
+    if (b && b->rank == 1 && la_real(b)) {
+        if (b->len != n) {
+            char buf[160];
+            snprintf(buf, sizeof buf, "the matrix has %lld rows, the right-hand side %lld numbers", (long long)n, (long long)b->len);
+            la_fail(fn, buf);
+        }
+        double *x = (double *)malloc(sizeof(double) * (size_t)(n ? n : 1));
+        if (!x) mim_panic("out of memory");
+        for (int64_t i = 0; i < n; i++) x[i] = getf(b, perm[i]);
+        lu_subst(a, n, x, 1);
+        r = la_vec(x, n);
+        free(x);
+    } else {
+        int64_t br, bc;
+        int b_rows;
+        double *y = la_matrix(b, &br, &bc, &b_rows, fn);
+        if (br != n) {
+            char buf[160];
+            snprintf(buf, sizeof buf, "the matrix has %lld rows, the right-hand side %lld", (long long)n, (long long)br);
+            la_fail(fn, buf);
+        }
+        double *x = (double *)malloc(sizeof(double) * (size_t)(n * bc ? n * bc : 1));
+        if (!x) mim_panic("out of memory");
+        for (int64_t i = 0; i < n; i++) memcpy(x + i * bc, y + perm[i] * bc, sizeof(double) * (size_t)bc);
+        for (int64_t c = 0; c < bc; c++) lu_subst(a, n, x + c, bc);
+        r = la_out(x, n, bc, as_rows && b_rows);
+        free(x);
+        free(y);
+    }
+    free(a);
+    free(perm);
+    return r;
+}
+
+mim_val *mim_std_linalg_solve(mim_val *m, mim_val *b) { return la_solve(m, b, "linalg::solve"); }
+
+/* `b ⌹ a` (the prelude checks the shapes first, with ⌹'s own messages) */
+mim_val *mim_std_linalg___solve_as(mim_val *m, mim_val *b, mim_val *what) { return la_solve(m, b, str_arg(what, "⌹")); }
+
+/* linalg::inv(a) */
+static mim_val *la_inv(mim_val *m, const char *fn) {
+    int64_t n, *perm;
+    int as_rows;
+    double *a = lu_or_stop(m, &n, &as_rows, &perm, fn);
+    double *x = (double *)calloc((size_t)(n * n ? n * n : 1), sizeof(double));
+    if (!x) mim_panic("out of memory");
+    for (int64_t i = 0; i < n; i++) x[i * n + perm[i]] = 1.0;
+    for (int64_t c = 0; c < n; c++) lu_subst(a, n, x + c, n);
+    mim_val *r = la_out(x, n, n, as_rows);
+    free(a);
+    free(x);
+    free(perm);
+    return r;
+}
+
+mim_val *mim_std_linalg_inv(mim_val *m) { return la_inv(m, "linalg::inv"); }
+mim_val *mim_std_linalg___inv_as(mim_val *m, mim_val *what) { return la_inv(m, str_arg(what, "⌹")); }
+
+/* linalg::__lu_solve(l, u, p, b): b solved with the factors linalg::lu gave */
+mim_val *mim_std_linalg___lu_solve(mim_val *lm, mim_val *um, mim_val *pm, mim_val *b) {
+    int64_t n, n2;
+    int as_rows, as_rows2;
+    double *l = la_square(lm, &n, &as_rows, "linalg::lu_solve"), *u = la_square(um, &n2, &as_rows2, "linalg::lu_solve");
+    if (n2 != n || !pm || pm->rank != 1 || pm->len != n || !b || b->rank != 1 || !la_real(b) || b->len != n)
+        la_fail("linalg::lu_solve", "the factors and the right-hand side differ in size");
+    /* the two factors as one: L below the diagonal, U on and above */
+    for (int64_t i = 0; i < n; i++)
+        for (int64_t c = 0; c < i; c++) u[i * n + c] = l[i * n + c];
+    double *x = (double *)malloc(sizeof(double) * (size_t)(n ? n : 1));
+    if (!x) mim_panic("out of memory");
+    for (int64_t i = 0; i < n; i++) {
+        int64_t p = geti(pm, i);
+        if (p < 0 || p >= n) la_fail("linalg::lu_solve", "the permutation is not one of the rows");
+        x[i] = getf(b, p);
+    }
+    lu_subst(u, n, x, 1);
+    mim_val *r = la_vec(x, n);
+    free(l);
+    free(u);
+    free(x);
+    return r;
+}
+
+/* linalg::cholesky(a): L, lower triangular, with L ⊠ ⍉ L = a (a symmetric
+ * and positive definite; only its lower triangle is read) */
+mim_val *mim_std_linalg_cholesky(mim_val *m) {
+    int64_t n;
+    int as_rows;
+    double *a = la_square(m, &n, &as_rows, "linalg::cholesky");
+    double *l = (double *)calloc((size_t)(n * n ? n * n : 1), sizeof(double));
+    if (!l) mim_panic("out of memory");
+    for (int64_t j = 0; j < n; j++) {
+        double s = a[j * n + j];
+        for (int64_t k = 0; k < j; k++) s -= l[j * n + k] * l[j * n + k];
+        if (!(s > 0.0)) {
+            free(a);
+            free(l);
+            la_fail("linalg::cholesky", "the matrix is not positive definite");
+        }
+        double d = sqrt(s);
+        l[j * n + j] = d;
+        for (int64_t i = j + 1; i < n; i++) {
+            double t = a[i * n + j];
+            const double *li = l + i * n, *lj = l + j * n;
+            for (int64_t k = 0; k < j; k++) t -= li[k] * lj[k];
+            l[i * n + j] = t / d;
+        }
+    }
+    mim_val *r = la_out(l, n, n, as_rows);
+    free(a);
+    free(l);
+    return r;
+}
+
+/* linalg::qr(a): [Q, R] with Q ⊠ R = a, Q's columns orthonormal (r × k,
+ * k the smaller of a's sizes) and R upper triangular (k × c), by
+ * Householder reflections; R's diagonal made ≥ 0 */
+mim_val *mim_std_linalg___qr(mim_val *m) {
+    int64_t r, c;
+    int as_rows;
+    double *a = la_matrix(m, &r, &c, &as_rows, "linalg::qr");
+    int64_t k = r < c ? r : c;
+    /* the reflectors, one a column: v_j over rows j … r - 1 */
+    double *v = (double *)calloc((size_t)(r * k ? r * k : 1), sizeof(double));
+    double *beta = (double *)calloc((size_t)(k ? k : 1), sizeof(double));
+    if (!v || !beta) mim_panic("out of memory");
+    for (int64_t j = 0; j < k; j++) {
+        double norm = 0.0;
+        for (int64_t i = j; i < r; i++) norm = hypot(norm, a[i * c + j]);
+        if (norm == 0.0) continue;
+        double alpha = a[j * c + j] > 0 ? -norm : norm;
+        double vv = 0.0;
+        for (int64_t i = j; i < r; i++) {
+            double x = a[i * c + j] - (i == j ? alpha : 0.0);
+            v[i * k + j] = x;
+            vv += x * x;
+        }
+        if (vv == 0.0) continue;
+        beta[j] = 2.0 / vv;
+        /* a ← (I − β v vᵀ) a, columns j … c - 1 */
+        for (int64_t q = j; q < c; q++) {
+            double s = 0.0;
+            for (int64_t i = j; i < r; i++) s += v[i * k + j] * a[i * c + q];
+            s *= beta[j];
+            for (int64_t i = j; i < r; i++) a[i * c + q] -= s * v[i * k + j];
+        }
+    }
+    /* Q: the reflectors applied to the first k columns of the identity,
+     * last first */
+    double *q = (double *)calloc((size_t)(r * k ? r * k : 1), sizeof(double));
+    double *rr = (double *)calloc((size_t)(k * c ? k * c : 1), sizeof(double));
+    if (!q || !rr) mim_panic("out of memory");
+    for (int64_t i = 0; i < k; i++) q[i * k + i] = 1.0;
+    for (int64_t j = k - 1; j >= 0; j--) {
+        if (beta[j] == 0.0) continue;
+        for (int64_t col = 0; col < k; col++) {
+            double s = 0.0;
+            for (int64_t i = j; i < r; i++) s += v[i * k + j] * q[i * k + col];
+            s *= beta[j];
+            for (int64_t i = j; i < r; i++) q[i * k + col] -= s * v[i * k + j];
+        }
+    }
+    for (int64_t i = 0; i < k; i++)
+        for (int64_t j = i; j < c; j++) rr[i * c + j] = a[i * c + j];
+    /* a negative diagonal of R: that row of R and column of Q negated */
+    for (int64_t i = 0; i < k; i++)
+        if (rr[i * c + i] < 0.0) {
+            for (int64_t j = i; j < c; j++) rr[i * c + j] = -rr[i * c + j];
+            for (int64_t t = 0; t < r; t++) q[t * k + i] = -q[t * k + i];
+        }
+    mim_val *parts[2] = {la_out(q, r, k, as_rows), la_out(rr, k, c, as_rows)};
+    free(a);
+    free(v);
+    free(beta);
+    free(q);
+    free(rr);
+    return list_take(2, parts);
+}

@@ -331,6 +331,8 @@ pub fn lower(prim: Prim, mut args: Vec<Expr>, tys: &[Ty], span: Span) -> ExprKin
             let name = match (shape(t(1)), shape(t(0))) {
                 (Shape::Mat(..), Shape::Vec(..)) => "__glyph_solve",
                 (Shape::Mat(..), Shape::Mat(..)) => "__glyph_solve_many",
+                // a vector of right-hand sides: a vector, whatever the matrix
+                (_, Shape::Vec(..)) => "__glyph_solve_vec",
                 _ => "__glyph_solve_dyn",
             };
             call(name, vec![m, b], span).kind

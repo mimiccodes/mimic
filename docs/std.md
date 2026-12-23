@@ -141,6 +141,7 @@ Complex numbers (`3j4`; see [syntax.md](syntax.md#complex-numbers-c128-and-c64))
 | `math::arg(z)` | the angle, `atan2` of the parts, in −π … π |
 | `math::exp(z)`, `math::sqrt(z)` | eᶻ, and the principal square root (its real part ≥ 0: `math::sqrt(¯4j0)` is `0j2`), of the same type as `z` |
 | `math::complex(re, im)`, `math::cis(θ)` | the complex number `re + im·i`, and cos θ + i sin θ |
+| `math::fft(xs)`, `math::ifft(xs)` | the discrete Fourier transform of a list of numbers (complex or real), X_k = Σ x_t e^(−2πi·kt/n), and its inverse (divided by n, so `math::ifft(math::fft(xs))` is `xs` again to within rounding); a `[c128]` of the same length. Any length: a power of two by an iterative radix-2 transform, any other by Bluestein's algorithm; large lists in parallel |
 
 Apart from these, all take and return `f64` (integers are converted). On numbers the compiler knows, each is one machine instruction or one call to the system's math library, so it costs what it does in C and runs inside parallel array kernels. Any function of a standard module can be passed as a value: `xs ¨ math::sqrt`.
 
@@ -275,6 +276,38 @@ Nodes are numbered `0` … `n - 1`; edge `e` goes from `from[e]` to `to[e]`, wit
 | `order::is_sorted(xs)` | Whether `xs` never goes down |
 
 The module is called `order` because `sort` is the global function.
+
+### `linalg`: linear algebra (pure)
+
+On real matrices: a list of rows (`[[2.0 1.0] [1.0 3.0]]`, whole numbers taken as floats) or a matrix made by `⥊`. A matrix result is of the same kind as the argument, and typed: on a list of rows, `linalg::inv`, `cholesky` and `solve` give a `[[f64]]` (a `[f64]` for a vector right-hand side), and `lu` and `qr` records whose matrices are `[[f64]]`, so code using them compiles for those types. The kernels are the runtime's, compiled C; the large updates run on all cores.
+
+| Function | Result |
+|---|---|
+| `linalg::lu(a)` | LU with partial pivoting: a record `{ l, u, p }`, `l` lower triangular with ones on its diagonal, `u` upper triangular, and `l +∙× u` the rows `p[0]`, `p[1]`, … of `a` |
+| `linalg::lu_solve(f, b)` | `b` solved with `a`'s LU `f`, made once for many right-hand sides |
+| `linalg::qr(a)` | QR by Householder reflections: `{ q, r }`, `q`'s columns orthonormal (as many as the smaller of `a`'s sizes), `r` upper triangular with a diagonal ≥ 0, `q +∙× r` is `a` |
+| `linalg::cholesky(a)` | `l`, lower triangular, with `l +∙× ⍉ l` equal to `a` (symmetric positive definite; only its lower triangle is read) |
+| `linalg::det(a)` | the determinant, from LU (0 for a singular matrix) |
+| `linalg::inv(a)` | the inverse, from LU |
+| `linalg::solve(a, b)` | `x` with `a ⊠ x = b`: `b` a vector, or a matrix whose columns are each solved (`b ⌹ a` solves too) |
+
+A singular matrix stops `inv`, `solve` and `lu_solve` with a message, as `⌹` does; one that is not square stops them all but `qr`. Complex matrices are not taken yet.
+
+### `stats`: statistics (pure)
+
+On lists of numbers (`[f64]`; whole numbers are converted). Sums are `+/`, so they run in parallel over large lists. An empty list stops the program with a message.
+
+| Function | Result |
+|---|---|
+| `stats::mean(xs)` | the arithmetic mean |
+| `stats::variance(xs)`, `stats::stdev(xs)` | the variance and standard deviation of the population (divided by n); with `sample: true`, of a sample (divided by n − 1) |
+| `stats::median(xs)` | the middle number once sorted (of an even count, the mean of the two middle ones) |
+| `stats::quantile(xs, q)` | the q-quantile, 0 ≤ q ≤ 1, interpolated linearly between the sorted numbers (numpy's default, R's type 7) |
+| `stats::covariance(xs, ys)`, `stats::correlation(xs, ys)` | the covariance (`sample: true` as above) and Pearson's correlation of two lists of the same length |
+| `stats::histogram(xs, bins)` | `{ edges, counts }`: `bins` bins of equal width from the smallest number to the largest, the last one closed (numpy's rule); `edges` has `bins + 1` numbers |
+| `stats::histogram_in(xs, bins, lo, hi)` | the same over `[lo, hi]`; numbers outside it are not counted |
+
+The sum, smallest and largest are glyphs: `+/ xs`, `⌊/ xs`, `⌈/ xs`.
 
 ### `parse`: common text formats (pure)
 

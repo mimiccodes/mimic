@@ -3717,7 +3717,59 @@ static void *dense(const mim_val *v, int as_f64, int *owned) {
 }
 
 static mim_val *cplx_matmul(const mim_val *a, const mim_val *b, int64_t n, int64_t k, int64_t m);
+/* a list of rows of numbers as a matrix of their shape (i64 when every
+ * row is, else f64; complex rows of c128), or NULL when it is not one */
+static mim_val *rows_matrix(const mim_val *v) {
+    if (v->dtype != MIM_BOXED || v->rank != 1 || v->len == 0) return NULL;
+    mim_val *const *rows = (mim_val *const *)v->data;
+    int64_t n = v->len, k = rows[0] ? rows[0]->len : 0;
+    int ints = 1, cplx = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const mim_val *row = rows[i];
+        if (!row || row->rank != 1 || row->len != k || !(IS_NUMDT(row->dtype) || IS_CPLX(row->dtype))) return NULL;
+        if (row->dtype != MIM_I64) ints = 0;
+        if (IS_CPLX(row->dtype)) cplx = 1;
+    }
+    int64_t dims[2] = {n, k};
+    mim_val *m = alloc_shaped(cplx ? MIM_C128 : ints ? MIM_I64 : MIM_F64, 2, dims);
+    for (int64_t i = 0; i < n; i++)
+        for (int64_t j = 0; j < k; j++) {
+            if (cplx) {
+                double re, im;
+                getc2(rows[i], j, &re, &im);
+                setc2(m, i * k + j, re, im);
+            } else if (ints) ((int64_t *)m->data)[i * k + j] = ((const int64_t *)rows[i]->data)[j];
+            else ((double *)m->data)[i * k + j] = getf(rows[i], j);
+        }
+    return m;
+}
+
+/* a matrix as a list of its rows */
+static mim_val *matrix_rows(const mim_val *m) {
+    int64_t n = dim_of(m, 0), k = dim_of(m, 1);
+    size_t es = elsize(m->dtype);
+    mim_val *v = alloc(MIM_BOXED, 1, n);
+    for (int64_t i = 0; i < n; i++) {
+        mim_val *row = alloc(m->dtype, 1, k);
+        if (k) memcpy(row->data, m->data + (size_t)(i * k) * es, (size_t)k * es);
+        ((mim_val **)v->data)[i] = row;
+    }
+    return v;
+}
+
 static mim_val *matmul(mim_val *a, mim_val *b) {
+    /* lists of rows (`a +∙× b` whose shapes were known only when the
+     * program ran): as matrices, and the product as rows again */
+    mim_val *ra = rows_matrix(a), *rb = rows_matrix(b);
+    if (ra || rb) {
+        mim_val *p = matmul(ra ? ra : a, rb ? rb : b);
+        if (ra) mim_release(ra);
+        if (rb) mim_release(rb);
+        if (p->rank != 2) return p;
+        mim_val *rows = matrix_rows(p);
+        mim_release(p);
+        return rows;
+    }
     if (IS_HANDLES(a) || IS_HANDLES(b) || a->dtype == MIM_CHAR || b->dtype == MIM_CHAR)
         mim_panic("⊠ (matmul) works on arrays of numbers");
     if (a->rank == 0 || b->rank == 0 || a->rank > 2 || b->rank > 2) mim_panic("⊠ (matmul) multiplies vectors and matrices");

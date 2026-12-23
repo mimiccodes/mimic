@@ -1,0 +1,36 @@
+module main
+
+// math::fft and math::ifft (0.4.6): any length (powers of two by radix 2,
+// others by Bluestein's algorithm), real or complex input, and back.
+
+// each number rounded to 6 places (the transforms are exact only to
+// rounding)
+fn tidy(zs: [c128]) -> [c128] {
+    zs ¨ (z => math::complex(math::round(math::re(z) * 1000000.0) / 1000000.0, math::round(math::im(z) * 1000000.0) / 1000000.0))
+}
+
+// the largest |a - b|
+fn gap(a: [c128], b: [c128]) -> f64 { (a - b) ¨ (z => math::abs(z)) ▷ ⌈/ }
+
+fn main() {
+    print(math::fft([1.0 2.0 3.0 4.0]))
+    print(math::fft([1 0 0 0 0 0 0 0]))
+    print(math::ifft(math::fft([1j1 2j0 0j¯3 4j2])))
+    print(tidy(math::fft([1.0 2.0 3.0])))
+    print(tidy(math::fft([1j0 0j1 ¯1j0 0j¯1 1j0])))
+    print(tidy(math::ifft(math::fft([5 1 4 2 3 9]))))
+    print(math::fft([7.5]))
+    print(≢ math::fft(⍬[f64]))
+    // a convolution by transform: (1 + 2x + 3x²)(4 + 5x) padded to 4
+    let p = math::fft([1 2 3 0]) * math::fft([4 5 0 0])
+    print(math::ifft(p) ¨ (z => math::to_int(math::round(math::re(z)))))
+    // long and odd lengths: back again to within rounding
+    let xs = ⍳ 1000 ¨ (i => math::complex(math::sin(i * 0.1), math::cos(i * 0.37)))
+    print(gap(math::ifft(math::fft(xs)), xs) < 0.000000001)
+    let ys = ⍳ 4096 ¨ (i => math::complex(i % 17 * 1.0, 0.0))
+    print(gap(math::ifft(math::fft(ys)), ys) < 0.000000001)
+    // Parseval: the energy is kept (divided by n)
+    let e1 = xs ¨ (z => math::abs(z) * math::abs(z)) ▷ +/
+    let e2 = math::fft(xs) ¨ (z => math::abs(z) * math::abs(z)) ▷ +/
+    print(math::abs(e1 - e2 / 1000) < 0.000001)
+}

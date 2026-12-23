@@ -3,7 +3,8 @@
 // numbers the compiler knows, single machine instructions or libm calls,
 // which fuse into array kernels); on whole numbers, math::gcd, math::powmod,
 // math::is_prime, math::primes, math::totient (the algorithms of
-// bench/millerrabin, bench/coprime, bench/sieve and bench/totient).
+// bench/millerrabin, bench/coprime, bench/sieve and bench/totient); the
+// Fourier transform, math::fft and math::ifft.
 // (Appended to the prelude.)
 pub module math {
     pub extern "mimic" {
@@ -58,6 +59,13 @@ pub module math {
         fn arg(z: any) -> f64
         // the complex number re + im·j (math::complex(1.0, 2.0) is 1j2)
         fn complex(re: f64, im: f64) -> c128
+        // the discrete Fourier transform of a list of numbers, complex or
+        // real, of any length: X_k = Σ x_t e^(-2πi kt/n). A power of two by
+        // radix 2, any other length by Bluestein's algorithm; in parallel
+        // for large lists
+        fn fft(xs: any) -> [c128]
+        // the inverse: math::ifft(math::fft(xs)) is xs again (divided by n)
+        fn ifft(xs: any) -> [c128]
     }
 
     // e^(iθ) = cos θ + i sin θ: the complex number of magnitude 1 at angle θ

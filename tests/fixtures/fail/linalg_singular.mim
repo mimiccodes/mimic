@@ -1,0 +1,8 @@
+// expect-panic: linalg::inv: the matrix is singular
+module main
+
+// a singular matrix has no inverse
+
+fn main() {
+    print(linalg::inv([[1.0 2.0] [2.0 4.0]]))
+}

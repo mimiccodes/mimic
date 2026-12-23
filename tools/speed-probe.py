@@ -44,13 +44,15 @@ def best(exe, env, runs=5):
     return min(out)
 
 
-def mimic_build(mimic, src, out_dir, tag="mim", home=None):
+def mimic_build(mimic, src, out_dir, tag="mim", home=None, must=True):
     env = {**os.environ, "MIMIC_DEBUG_CPU": "1"}
     # (a compiler of its own: a cache of its own)
     if home:
         env["MIMIC_HOME"] = str(home)
     r = subprocess.run([mimic, "build", str(src), "--emit-json"], capture_output=True, text=True, env=env)
     if r.returncode != 0:
+        if not must:
+            return None, None
         sys.exit(f"build failed: {src}\n{r.stdout}{r.stderr}")
     exe = pathlib.Path(json.loads(r.stdout)["artifacts"][0]["path"])
     dst = out_dir / (src.parent.name + "_" + tag + EXE)
@@ -111,7 +113,11 @@ def main():
             print(f"\nagainst {a.base} (one thread, then all {nproc}; best of 10 each, in turns, each first in turn)")
             for name in a.benches:
                 src = ROOT / "bench" / name
-                bexe, _ = mimic_build(a.base, src / "main.mim", d, "base", d / "home_base")
+                bexe, _ = mimic_build(a.base, src / "main.mim", d, "base", d / "home_base", must=False)
+                # (a benchmark using what the base compiler lacks: new)
+                if bexe is None:
+                    print(f"{name:<15} new: the base compiler cannot build it", flush=True)
+                    continue
                 nexe = d / (src.name + "_mim" + EXE)
                 for label, env in (("1 thr", {"MIMIC_THREADS": "1"}), (f"{nproc} thr", {"MIMIC_THREADS": str(nproc)})):
                     bt, nt = [], []
