@@ -1,2 +1,0 @@
-Added
-- `concat` joins matrices along an axis: `concat(a, b)` of matrices made by `⥊` puts `b`'s rows under `a`'s (a list of one rank less adds one row), and `concat(a, b, axis: 1)` puts them side by side, for lists of rows too (each pair of rows joined, typed). Shapes that do not agree, an axis past the rank and an axis given to two plain lists stop the program with a message naming them. Every existing use of `concat` is unchanged.
