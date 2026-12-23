@@ -93,9 +93,15 @@ def main():
             # (libm named for the C programs using it, `fft`'s sin and cos:
             # glibc keeps it apart from libc)
             libm = [] if os.name == "nt" else ["-lm"]
-            sh([a.mimic, "cc", "-O3", "-march=native", str(src / "main.c"), "-o", str(cexe)] + libm)
-            c = best(cexe, {})
+            # (a benchmark with no C version, `ui`: Mimic's times only)
+            c = None
+            if (src / "main.c").exists():
+                sh([a.mimic, "cc", "-O3", "-march=native", str(src / "main.c"), "-o", str(cexe)] + libm)
+                c = best(cexe, {})
             t = {k: best(mexe, {"MIMIC_THREADS": str(k)}) for k in sorted({1, 2, nproc})}
+            if c is None:
+                print(f"{name:<15} cpu={cpu:<24} no C | " + " | ".join(f"{k} thr {v:.3f} s" for k, v in t.items()), flush=True)
+                continue
             rows.append((name, cpu, c, t, vector_counts(mexe)))
             print(f"{name:<15} cpu={cpu:<24} C {c:.3f} s | " + " | ".join(f"{k} thr {v:.3f} s ({v / c:.2f}x)" for k, v in t.items()) + f" | {rows[-1][4]}", flush=True)
         # the same benchmarks by the base compiler, timed in turns with ours,
