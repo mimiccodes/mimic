@@ -1,0 +1,2 @@
+Changed
+- A sum, largest or least of numbers that fit in 32 bits, no longer than the parallel grain, is a loop in the function the reduction is in, with the kernel's 32-bit vectors, instead of a call to an outlined parallel reduction (context, chunk count, partial results). A short reduction inside a map (`lo ‥ hi ¨ (i => a[i] * b[k - i]) ▷ +/` for every `k`, a dot product per row) paid that call at every element: such a convolution is 10–15% faster on x86.

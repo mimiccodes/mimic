@@ -96,6 +96,13 @@ struct Lower<'a> {
     virt: Vec<Virt>,
     /// what the function returns (a `return` inside a loop carries it)
     ret: Ty,
+    /// What follows a statement `if` or block of the function's own body
+    /// that holds a `return` ([`Lower::ret_stmt`]), innermost last: lowered
+    /// at the end of each of its branches, so each gives the function's
+    /// result. `rets`: how many such statements were lowered (each copies
+    /// what follows it).
+    cont: Vec<Cont>,
+    rets: u32,
     /// The parameters the function takes over (owned, [`Op::Take`]): a
     /// `match` on one rebuilding the variant it matched writes the new
     /// fields into the matched node ([`Lower::reuse_arm`]).
@@ -104,6 +111,17 @@ struct Lower<'a> {
     /// `let` ([`Lower::counted_let`]): each a value kept in registers,
     /// its length then its numbers (see [`crate::Change::Short`]).
     counted: Vec<Val>,
+}
+
+/// What follows a statement holding a `return` (see [`Lower::cont`]): its
+/// statements and tail (null for none), where they are written, and the
+/// `floor` of the statements they belong to.
+#[derive(Clone, Copy)]
+struct Cont {
+    stmts: *const [Stmt],
+    tail: *const Expr,
+    span: mimic_syntax::Span,
+    floor: usize,
 }
 
 /// A loop's state, a tuple on the heap, kept as its parts (see
@@ -160,7 +178,8 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     };
     // (one written in the branches of an `if` or `match`, `find`'s `(parent,
     // i)` and `(compressed, root)`: the old path returns its parts from each
-    // branch, where the IR would make the tuple on the heap and take it apart)
+    // branch, where the IR would make the tuple on the heap and take it apart,
+    // a union-find's `find` 9× the instructions)
     if tail_tuple.is_none() && crate::heap_tuple(p, spec.ret).is_some() {
         return Ok(miss("it returns a tuple holding values on the heap from its branches"));
     }
@@ -174,7 +193,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, counted: Vec::new(), taken: Vec::new() };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new() };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     for (i, (name, t)) in params.iter().enumerate() {
@@ -1359,15 +1378,35 @@ impl Lower<'_> {
                 },
                 // a `for` that can `return` (a block of its own names, then
                 // the loop), in the function's own body
-                Stmt::Expr(Expr { kind: ExprKind::Block(b), .. }) if top && !keep && b.tail.is_none() && matches!(b.stmts.last(), Some(Stmt::While { body, .. }) if block_returns(body)) => {
+                Stmt::Expr(Expr { kind: ExprKind::Block(b), .. }) if top && !keep && b.tail.is_none() && hidden_lets(b) && matches!(b.stmts.last(), Some(Stmt::While { body, .. }) if block_returns(body)) => {
                     let Some((Stmt::While { cond, body, span: ws }, setup)) = b.stmts.split_last() else { unreachable!() };
-                    if !hidden_lets(b) || self.stmts_in(r, setup, None, b.span, floor, true).is_none() {
+                    if self.stmts_in(r, setup, None, b.span, floor, true).is_none() {
                         self.env.truncate(mark);
                         return None;
                     }
                     let v = match self.while_loop(r, cond, body, *ws, floor) {
                         Some(Some((returned, value))) => self.returned_or_rest(r, returned, value, &stmts[i + 1..], tail, span, floor, *ws),
                         _ => None,
+                    };
+                    self.env.truncate(mark);
+                    return v;
+                }
+                // an `if` or a block holding a `return` (a loop inside that
+                // can `return`, `if c { for x in xs { … return x … } }`), in
+                // the function's own body: each branch followed by the rest
+                Stmt::Expr(e) if top && !keep && self.ret_stmt_ok(e) => {
+                    let v = self.ret_stmt(r, e, &stmts[i + 1..], tail, span, floor);
+                    self.env.truncate(mark);
+                    return v;
+                }
+                // `return e` in the function's own body (a branch of an `if`
+                // above): its value the function's, what follows never runs
+                Stmt::Return(e, rsp) if top && !keep && self.inline_depth == 0 && self.in_step == 0 => {
+                    let ty = self.ret;
+                    let v = match e {
+                        Some(e) => self.value_as(r, e, ty),
+                        None if ty == Ty::Unit => Some(self.emit(r, Ty::Unit, Op::Unit, *rsp)),
+                        None => None,
                     };
                     self.env.truncate(mark);
                     return v;
@@ -1687,6 +1726,14 @@ impl Lower<'_> {
                     return None;
                 }
             }
+        }
+        // the end of a branch of a statement holding a `return`: its tail
+        // run for what it does, then what follows the statement
+        if top && !keep && let Some(c) = self.cont.pop() {
+            let v = self.then_rest(r, c, tail, floor);
+            self.cont.push(c);
+            self.env.truncate(mark);
+            return v;
         }
         let v = match tail {
             // (a block's last `if`, run for what it changes)
@@ -4110,12 +4157,19 @@ impl Lower<'_> {
             _ => {
                 let mut cs = Vec::new();
                 let mut heap = false;
+                // (a tuple or record in registers among them: only with no
+                // value on the heap, all of it in registers)
+                let mut regs = None;
                 for t in tys {
                     cs.push(match t {
                         Ty::I64 => mimic_check::types::Ty::I64,
                         Ty::F64 => mimic_check::types::Ty::F64,
                         Ty::Bool => mimic_check::types::Ty::Bool,
                         Ty::Agg(c) if crate::short_list(*c).is_some() => *c,
+                        Ty::Agg(c) => {
+                            regs = Some(*t);
+                            *c
+                        }
                         Ty::List(c) | Ty::Rec(c) => {
                             heap = true;
                             *c
@@ -4126,6 +4180,9 @@ impl Lower<'_> {
                     });
                 }
                 let t = mimic_check::types::Ty::Tup(mimic_check::types::tuple_id(&cs));
+                if let Some(a) = regs.filter(|_| heap || crate::parts(self.p, t).is_none()) {
+                    return self.why_not(format!("line {}:{}: a loop or branch changes a value of type `{}` along with others (not covered yet)", span.line, span.col, a.name())).map(|_| Ty::Unit);
+                }
                 if heap {
                     if cs.len() > 8 {
                         return self.why_not(format!("line {}:{}: a loop or branch changes more than 8 variables, values on the heap among them", span.line, span.col)).map(|_| Ty::Unit);
@@ -4390,6 +4447,112 @@ impl Lower<'_> {
         None
     }
 
+    /// Whether `e`, a statement of the function's own body, is an `if` or a
+    /// block holding a `return` ([`Self::ret_stmt`]) that the IR lowers so.
+    fn ret_stmt_ok(&self, e: &Expr) -> bool {
+        self.inline_depth == 0 && self.in_step == 0 && matches!(e.kind, ExprKind::If { .. } | ExprKind::Block(_)) && has_stmt(e, &|s| matches!(s, Stmt::Return(..)))
+    }
+
+    /// A statement `if` or block `e` of the function's own body holding a
+    /// `return`, `rest` and `tail` after it: each branch lowered with what
+    /// follows `e` at its end ([`Self::cont`]), so a branch that returns
+    /// (from a loop inside it too) gives the function's result as the body
+    /// itself does, and one that does not goes on with the rest.
+    #[allow(clippy::too_many_arguments)]
+    fn ret_stmt(&mut self, r: &mut Region, e: &Expr, rest: &[Stmt], tail: Option<&Expr>, span: mimic_syntax::Span, floor: usize) -> Option<Val> {
+        // (what follows is copied into each branch: a few times at most)
+        self.rets += 1;
+        if self.rets > 8 {
+            return self.why_not(format!("line {}:{}: more than 8 statements holding a `return` (each copies what follows it)", e.span.line, e.span.col)).map(|_| Val(0));
+        }
+        self.cont.push(Cont { stmts: rest as *const [Stmt], tail: tail.map_or(std::ptr::null(), |t| t as *const Expr), span, floor });
+        let v = self.ret_branches(r, e, floor);
+        self.cont.pop();
+        v
+    }
+
+    /// [`Self::ret_stmt`]'s `e`, what follows it on [`Self::cont`].
+    fn ret_branches(&mut self, r: &mut Region, e: &Expr, floor: usize) -> Option<Val> {
+        // (the names bound inside stay in scope for what follows: none
+        // may be one bound outside it)
+        let mut inner = Vec::new();
+        match &e.kind {
+            ExprKind::Block(b) => b.bound_names(&mut inner),
+            _ => Block { stmts: vec![Stmt::Expr(e.clone())], tail: None, span: e.span }.bound_names(&mut inner),
+        }
+        if let Some(n) = inner.iter().find(|n| self.env.iter().any(|(m, ..)| m == *n)) {
+            return self.why_not(format!("line {}:{}: `{n}` is bound again inside a statement holding a `return`", e.span.line, e.span.col)).map(|_| Val(0));
+        }
+        let ty = self.ret;
+        match &e.kind {
+            ExprKind::Block(b) => {
+                self.top = true;
+                self.stmts_in(r, &b.stmts, b.tail.as_deref(), b.span, floor, false)
+            }
+            ExprKind::If { cond, then, els } => {
+                if self.ty(cond)? != Ty::Bool {
+                    return None;
+                }
+                let c = self.expr(r, cond)?;
+                let mark = self.env.len();
+                let mut t = Region::default();
+                self.top = true;
+                let tv = self.stmts_in(&mut t, &then.stmts, then.tail.as_deref(), then.span, floor, false);
+                self.env.truncate(mark);
+                let mut f = Region::default();
+                self.top = true;
+                let fv = match els.as_deref() {
+                    None => self.stmts_in(&mut f, &[], None, e.span, floor, false),
+                    Some(Expr { kind: ExprKind::Block(b), .. }) => self.stmts_in(&mut f, &b.stmts, b.tail.as_deref(), b.span, floor, false),
+                    // (`else if`: its branches followed by the rest too)
+                    Some(x @ Expr { kind: ExprKind::If { .. }, .. }) => self.ret_branches(&mut f, x, floor),
+                    Some(_) => None,
+                };
+                self.top = false;
+                self.env.truncate(mark);
+                let (mut tv, mut fv) = (tv?, fv?);
+                for (g, v) in [(&mut t, &mut tv), (&mut f, &mut fv)] {
+                    if self.types[v.0 as usize] != ty {
+                        if ty != Ty::Unit {
+                            return None;
+                        }
+                        // (a function giving nothing: nothing either way)
+                        *v = self.emit(g, Ty::Unit, Op::Unit, e.span);
+                    }
+                }
+                t.result = Some(tv);
+                f.result = Some(fv);
+                Some(self.emit(r, ty, Op::If { cond: c, then: t, els: f }, e.span))
+            }
+            _ => None,
+        }
+    }
+
+    /// The end of a branch of a statement holding a `return` (see
+    /// [`Self::cont`]): `tail` run for what it does (its value unused),
+    /// then `c`, what follows the statement.
+    fn then_rest(&mut self, r: &mut Region, c: Cont, tail: Option<&Expr>, floor: usize) -> Option<Val> {
+        if let Some(t) = tail {
+            if self.ret_stmt_ok(t) {
+                // (it holds a `return` too: its branches, each followed by `c`)
+                self.cont.push(c);
+                let v = self.ret_branches(r, t, floor);
+                self.cont.pop();
+                return v;
+            }
+            if changes_vars(t) {
+                self.effect(r, t, floor)?;
+            } else {
+                self.expr(r, t)?;
+            }
+        }
+        // (SAFETY: `c` points into the function's declaration, which
+        // outlives its lowering)
+        let (stmts, tail) = unsafe { (&*c.stmts, c.tail.as_ref()) };
+        self.top = true;
+        self.stmts_in(r, stmts, tail, c.span, c.floor, false)
+    }
+
     /// After a loop in the function's own body that can `return`: what it
     /// returned when it did (`returned`), else the rest of the body.
     #[allow(clippy::too_many_arguments)]
@@ -4403,7 +4566,7 @@ impl Lower<'_> {
         // (a last value of another type the function's can take, `[x]`
         // where it returns a list: the rest, then that value as one)
         let ev = match tail {
-            Some(t) if ty != Ty::Unit && self.ty(t).is_none_or(|tt| tt != ty) && matches!(t.kind, ExprKind::Array(_)) => {
+            Some(t) if ty != Ty::Unit && self.cont.is_empty() && self.ty(t).is_none_or(|tt| tt != ty) && matches!(t.kind, ExprKind::Array(_)) => {
                 let mark = self.env.len();
                 let v = self.stmts_in(&mut els, rest, None, span, floor, true).and_then(|_| self.value_as(&mut els, t, ty));
                 self.env.truncate(mark);
@@ -4470,7 +4633,7 @@ impl Lower<'_> {
         // the heap, which the state holds as null until the `return` sets it)
         let ret = block_returns(body).then_some(self.ret);
         if let Some(t) = ret
-            && !(matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit | Ty::List(_) | Ty::Rec(_)) || matches!(t, Ty::Agg(c) if crate::short_list(c).is_some()))
+            && !(matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit | Ty::List(_) | Ty::Rec(_)) || matches!(t, Ty::Agg(c) if crate::parts(self.p, c).is_some()))
         {
             return self.why_not(format!("line {}:{}: a `return` of a `{}` inside a loop (not covered yet)", span.line, span.col, t.name())).map(|_| None);
         }
@@ -4482,8 +4645,10 @@ impl Lower<'_> {
         }
         if let Some(t) = ret {
             tys.push(Ty::Bool);
-            if t != Ty::Unit {
-                tys.push(t);
+            match self.ret_flat(t) {
+                Some(ps) => tys.extend(ps),
+                None if t != Ty::Unit => tys.push(t),
+                None => {}
             }
         }
         let ty = self.state_ty(&tys, span)?;
@@ -4492,15 +4657,21 @@ impl Lower<'_> {
         }
         tys.truncate(n_names);
         let st = LoopState { names, tys, broke: breaks, ty, ret };
-        let parts = st.names.len() + st.broke as usize + ret.map_or(0, |t| 1 + (t != Ty::Unit) as usize);
+        let parts = st.names.len() + st.broke as usize + ret.map_or(0, |t| 1 + self.ret_width(t));
         let mut init_vals = vals;
         if breaks {
             init_vals.push(self.emit(r, Ty::Bool, Op::Bool(false), span));
         }
         if let Some(t) = ret {
             init_vals.push(self.emit(r, Ty::Bool, Op::Bool(false), span));
-            if t != Ty::Unit {
-                init_vals.push(self.zero(r, t, span));
+            match self.ret_flat(t) {
+                Some(ps) => {
+                    for pt in ps {
+                        init_vals.push(self.zero(r, pt, span));
+                    }
+                }
+                None if t != Ty::Unit => init_vals.push(self.zero(r, t, span)),
+                None => {}
             }
         }
         let init = self.pack(r, init_vals, ty, span);
@@ -4542,6 +4713,11 @@ impl Lower<'_> {
                 // (a list or record: taken, owned; null unless it returned)
                 let value = match t {
                     Ty::Unit => self.emit(r, Ty::Unit, Op::Unit, span),
+                    // (a tuple or record in registers, held as its parts)
+                    Ty::Agg(_) if let Some(ps) = self.ret_flat(t) => {
+                        let xs = ps.iter().enumerate().map(|(j, pt)| self.emit(r, *pt, Op::Get(v, k + 1 + j as u32), span)).collect();
+                        self.emit(r, t, Op::Make(xs), span)
+                    }
                     Ty::List(_) | Ty::Rec(_) => self.emit(r, t, Op::Part(v, k + 1), span),
                     _ => self.emit(r, t, Op::Get(v, k + 1), span),
                 };
@@ -4551,6 +4727,24 @@ impl Lower<'_> {
         };
         self.unpack(r, v, &st.names, &st.tys, parts, false, span);
         Some(out)
+    }
+
+    /// A tuple or record in registers a loop returns (not a short list): the
+    /// types of its parts, which the loop's state holds one by one.
+    fn ret_flat(&self, t: Ty) -> Option<Vec<Ty>> {
+        let Ty::Agg(c) = t else { return None };
+        if crate::short_list(c).is_some() {
+            return None;
+        }
+        crate::parts(self.p, c)?.into_iter().map(|pt| Ty::of(self.p, pt)).collect()
+    }
+
+    /// How many parts of a loop's state hold the value it returns.
+    fn ret_width(&self, t: Ty) -> usize {
+        match self.ret_flat(t) {
+            Some(ps) => ps.len(),
+            None => (t != Ty::Unit) as usize,
+        }
     }
 
     /// A number, a truth value, nothing, a short list of zeros, or no list
@@ -4569,6 +4763,15 @@ impl Lower<'_> {
                     _ => Ty::I64,
                 };
                 let xs = (0..n).map(|_| self.zero(r, et, span)).collect();
+                self.emit(r, t, Op::Make(xs), span)
+            }
+            // (a tuple or record in registers: each part's)
+            Ty::Agg(c) if let Some(ps) = crate::parts(self.p, c) => {
+                let mut xs = Vec::new();
+                for pt in ps {
+                    let Some(it) = Ty::of(self.p, pt) else { return self.emit(r, Ty::Unit, Op::Unit, span) };
+                    xs.push(self.zero(r, it, span));
+                }
                 self.emit(r, t, Op::Make(xs), span)
             }
             _ => self.emit(r, Ty::Unit, Op::Unit, span),
@@ -4744,7 +4947,15 @@ impl Lower<'_> {
         }
         if let Some(t) = st.ret {
             vals.push(self.emit(g, Ty::Bool, Op::Bool(ret.is_some()), span));
-            if t != Ty::Unit {
+            if let Some(ps) = self.ret_flat(t) {
+                for (j, pt) in ps.into_iter().enumerate() {
+                    let x = match ret {
+                        Some(x) => self.emit(g, pt, Op::Get(x, j as u32), span),
+                        None => self.zero(g, pt, span),
+                    };
+                    vals.push(x);
+                }
+            } else if t != Ty::Unit {
                 let x = match ret {
                     Some(x) => x,
                     None => self.zero(g, t, span),
