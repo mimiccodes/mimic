@@ -733,6 +733,10 @@ enum V<'ctx> {
     /// is exactly f32 / i32 arithmetic, see `narrow_to`)
     F32(FloatValue<'ctx>),
     I32(IntValue<'ctx>),
+    /// A complex number: its two parts in registers (`{ double, double }`,
+    /// the real part first); `true` for a c64, whose parts are rounded to
+    /// f32 after every operation (as f32 arithmetic is)
+    C(inkwell::values::StructValue<'ctx>, bool),
     /// A list of numbers (or truth values) of a length known statically: the
     /// elements themselves, in registers (`[n x double]`, …); see Ty::Arr.
     A(inkwell::values::ArrayValue<'ctx>, El),
@@ -1446,6 +1450,7 @@ fn type_code(t: Ty) -> i32 {
         Ty::Bool => 3,
         Ty::F32 => 11,
         Ty::I32 => 12,
+        Ty::C64 | Ty::C128 => 15,
         _ => 0,
     }
 }
@@ -1568,6 +1573,7 @@ impl<'ctx> Cg<'ctx, '_> {
             Ty::Bool => self.ctx.bool_type().into(),
             Ty::F32 => self.ctx.f32_type().into(),
             Ty::I32 => self.ctx.i32_type().into(),
+            Ty::C64 | Ty::C128 => self.cplx_ty().into(),
             _ => match fixed(t) {
                 Some((el, n)) => self.el_ty(el).array_type(n).into(),
                 None => match self.flat(t) {
@@ -1754,7 +1760,7 @@ impl<'ctx> Cg<'ctx, '_> {
             V::I(i) | V::B(i) | V::I32(i) => i.into(),
             V::F(f) | V::F32(f) => f.into(),
             V::A(a, _) => a.into(),
-            V::R(r, _) => r.into(),
+            V::R(r, _) | V::C(r, _) => r.into(),
         }
     }
 
@@ -1765,6 +1771,7 @@ impl<'ctx> Cg<'ctx, '_> {
             Ty::Bool => V::B(bv.into_int_value()),
             Ty::F32 => V::F32(bv.into_float_value()),
             Ty::I32 => V::I32(bv.into_int_value()),
+            Ty::C64 | Ty::C128 => V::C(bv.into_struct_value(), t == Ty::C64),
             _ => match fixed(t) {
                 Some((el, _)) => V::A(bv.into_array_value(), el),
                 None if self.flat(t).is_some() => V::R(bv.into_struct_value(), t),
@@ -2691,6 +2698,11 @@ impl<'ctx> Cg<'ctx, '_> {
             V::P(..) => v,
             V::F32(_) => self.call_rt_ptr("mim_float32", &[self.to_f64(v)?.into()])?,
             V::I32(_) => self.call_rt_ptr("mim_int32", &[self.to_i64(v)?.into()])?,
+            V::C(z, c64) => {
+                let re = self.b.build_extract_value(z, 0, "").s()?;
+                let im = self.b.build_extract_value(z, 1, "").s()?;
+                self.call_rt_ptr(if c64 { "mim_complex64" } else { "mim_complex" }, &[re.into(), im.into()])?
+            }
             // a flat record becomes a record on the heap
             V::R(r, t) => {
                 let fs = self.flat(t).ok_or("internal compiler error: not a flat record")?;
@@ -2975,7 +2987,7 @@ impl<'ctx> Cg<'ctx, '_> {
             V::F(f) | V::F32(f) => self.b.build_float_to_signed_int(f, self.ctx.i64_type(), "").s()?,
             V::P(p, _) => self.call_rt("mim_as_i64", &[p.into()])?.unwrap().into_int_value(),
             // a list where a number is expected: the runtime reports it
-            V::A(..) | V::R(..) => return self.to_i64(self.boxed(v)?),
+            V::A(..) | V::R(..) | V::C(..) => return self.to_i64(self.boxed(v)?),
         })
     }
 
@@ -2986,7 +2998,7 @@ impl<'ctx> Cg<'ctx, '_> {
             V::I(i) | V::I32(i) => self.b.build_signed_int_to_float(i, self.ctx.f64_type(), "").s()?,
             V::B(b) => self.b.build_unsigned_int_to_float(b, self.ctx.f64_type(), "").s()?,
             V::P(p, _) => self.call_rt("mim_as_f64", &[p.into()])?.unwrap().into_float_value(),
-            V::A(..) | V::R(..) => return self.to_f64(self.boxed(v)?),
+            V::A(..) | V::R(..) | V::C(..) => return self.to_f64(self.boxed(v)?),
         })
     }
 
@@ -3001,7 +3013,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.drop_tmp(v)?;
                 self.b.build_int_compare(IntPredicate::NE, t, self.ctx.i64_type().const_zero(), "").s()?
             }
-            V::A(..) | V::R(..) => return self.truth(self.boxed(v)?),
+            V::A(..) | V::R(..) | V::C(..) => return self.truth(self.boxed(v)?),
         })
     }
 
@@ -3013,6 +3025,11 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         if matches!(t, Ty::F32 | Ty::I32) {
             return self.narrow_to(v, t, what);
+        }
+        if t.is_complex() {
+            let (re, im) = self.cplx_parts(v)?;
+            self.drop_tmp(v)?;
+            return self.cplx_make(re, im, t == Ty::C64);
         }
         // lists of f32 and i32: converted by the runtime, which rounds to
         // f32 and range-checks i32
@@ -3389,6 +3406,9 @@ impl<'ctx> Cg<'ctx, '_> {
         let ty = match name {
             "mim_int" | "mim_bool" => ptr.fn_type(&[i64t], false),
             "mim_float" | "mim_float32" => ptr.fn_type(&[f64t], false),
+            "mim_complex" | "mim_complex64" => ptr.fn_type(&[f64t, f64t], false),
+            "mim_cplx_re" | "mim_cplx_im" => self.ctx.f64_type().fn_type(&[p], false),
+            "mim_cplx_sqrt" | "mim_cplx_exp" => void.fn_type(&[f64t, f64t, p, p], false),
             "mim_int32" => ptr.fn_type(&[i64t], false),
             "mim_lit_variant" => ptr.fn_type(&[p, p], false),
             "mim_array_lit" => ptr.fn_type(&[i64t, p], false),
@@ -8276,6 +8296,173 @@ impl<'ctx> Cg<'ctx, '_> {
         !matches!(v, V::P(..))
     }
 
+    // ---- complex numbers ----------------------------------------------
+
+    /// `{ double, double }`: a complex number in registers
+    fn cplx_ty(&self) -> inkwell::types::StructType<'ctx> {
+        let f = self.ctx.f64_type();
+        self.ctx.struct_type(&[f.into(), f.into()], false)
+    }
+
+    /// A standard function on complex numbers, given its arguments in
+    /// registers (`__complex`, the literal's; math::re, im, conj, abs, arg,
+    /// complex; math::exp and sqrt of a complex number). None for any
+    /// other call, or arguments on the heap (the runtime's then).
+    fn cplx_call(&self, fid: FnId, name: &str, vals: &[V<'ctx>], ty: Ty) -> R<Option<V<'ctx>>> {
+        let m = &self.p.mods[self.p.fns[fid].module];
+        if m.package != "std" || vals.iter().any(|v| matches!(v, V::P(..) | V::A(..) | V::R(..))) {
+            return Ok(None);
+        }
+        let complex = matches!(vals.first(), Some(V::C(..)));
+        let f64t = self.ctx.f64_type();
+        let r = match (m.name.as_str(), name, vals) {
+            ("prelude", "__complex", [a, b]) | ("math", "complex", [a, b]) => {
+                let (re, im) = (self.to_f64(*a)?, self.to_f64(*b)?);
+                self.cplx_make(re, im, false)?
+            }
+            ("math", "re", [z]) => V::F(self.cplx_parts(*z)?.0),
+            ("math", "im", [z]) => V::F(self.cplx_parts(*z)?.1),
+            ("math", "arg", [z]) => {
+                let (re, im) = self.cplx_parts(*z)?;
+                V::F(self.libm2("atan2", im, re)?)
+            }
+            ("math", "conj", [V::C(z, c64)]) => {
+                let (re, im) = self.cplx_parts(V::C(*z, *c64))?;
+                self.cplx_make(re, self.b.build_float_neg(im, "").s()?, *c64)?
+            }
+            ("math", "conj", [x]) => *x,
+            ("math", "abs", [z @ V::C(..)]) => {
+                let (re, im) = self.cplx_parts(*z)?;
+                V::F(self.libm2("hypot", re, im)?)
+            }
+            ("math", "abs", [x @ (V::F(_) | V::F32(_))]) => {
+                let fabs = self.intrinsic("llvm.fabs")?;
+                let a = self.b.build_call(fabs, &[self.to_f64(*x)?.into()], "").s()?.try_as_basic_value().basic().unwrap().into_float_value();
+                if matches!(x, V::F32(_)) { V::F32(self.b.build_float_trunc(a, self.ctx.f32_type(), "").s()?) } else { V::F(a) }
+            }
+            ("math", "abs", [x @ (V::I(_) | V::I32(_) | V::B(_))]) => {
+                let n = self.to_i64(*x)?;
+                let neg = self.b.build_int_compare(IntPredicate::SLT, n, n.get_type().const_zero(), "").s()?;
+                let m = self.b.build_int_neg(n, "").s()?;
+                let a = V::I(self.b.build_select(neg, m, n, "").s()?.into_int_value());
+                if matches!(x, V::I32(_)) { V::I32(self.b.build_int_truncate(self.to_i64(a)?, self.ctx.i32_type(), "").s()?) } else { a }
+            }
+            ("math", "exp", [z @ V::C(_, c64)]) if complex => {
+                // e^(a + bi) = eᵃ (cos b + i sin b)
+                let (re, im) = self.cplx_parts(*z)?;
+                let call1 = |i: &str, x: FloatValue<'ctx>| -> R<FloatValue<'ctx>> {
+                    let f = self.intrinsic(i)?;
+                    Ok(self.b.build_call(f, &[x.into()], "").s()?.try_as_basic_value().basic().unwrap().into_float_value())
+                };
+                let m = call1("llvm.exp", re)?;
+                let (c, s) = (call1("llvm.cos", im)?, call1("llvm.sin", im)?);
+                self.cplx_make(self.b.build_float_mul(m, c, "").s()?, self.b.build_float_mul(m, s, "").s()?, *c64)?
+            }
+            ("math", "sqrt", [z @ V::C(_, c64)]) if complex => {
+                // the principal root, by the runtime (mimic_std.c)
+                let (re, im) = self.cplx_parts(*z)?;
+                let r = self.entry_alloca_ty(f64t.into(), "sqrt_re")?;
+                let i = self.entry_alloca_ty(f64t.into(), "sqrt_im")?;
+                self.call_rt("mim_cplx_sqrt", &[re.into(), im.into(), r.into(), i.into()])?;
+                let re = self.b.build_load(f64t, r, "").s()?.into_float_value();
+                let im = self.b.build_load(f64t, i, "").s()?.into_float_value();
+                self.cplx_make(re, im, *c64)?
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(self.as_ty(r, ty, &format!("result of `{name}`"))?))
+    }
+
+    /// A call of a C library function of two doubles (`hypot`, `atan2`).
+    fn libm2(&self, name: &str, x: FloatValue<'ctx>, y: FloatValue<'ctx>) -> R<FloatValue<'ctx>> {
+        let f64t = self.ctx.f64_type();
+        let f = self.module.get_function(name).unwrap_or_else(|| self.module.add_function(name, f64t.fn_type(&[f64t.into(), f64t.into()], false), Some(Linkage::External)));
+        Ok(self.b.build_call(f, &[x.into(), y.into()], "").s()?.try_as_basic_value().basic().unwrap().into_float_value())
+    }
+
+    /// A complex number from its parts (a c64's rounded to f32).
+    fn cplx_make(&self, re: FloatValue<'ctx>, im: FloatValue<'ctx>, c64: bool) -> R<V<'ctx>> {
+        let round = |x: FloatValue<'ctx>| -> R<FloatValue<'ctx>> {
+            let n = self.b.build_float_trunc(x, self.ctx.f32_type(), "").s()?;
+            self.b.build_float_ext(n, self.ctx.f64_type(), "").s()
+        };
+        let (re, im) = if c64 { (round(re)?, round(im)?) } else { (re, im) };
+        let z = self.cplx_ty().get_undef();
+        let z = self.b.build_insert_value(z, re, 0, "").s()?;
+        let z = self.b.build_insert_value(z, im, 1, "").s()?;
+        Ok(V::C(z.into_struct_value(), c64))
+    }
+
+    /// The two parts of a number (a real one's imaginary part is 0; a value
+    /// on the heap is read by the runtime, which stops the program when it
+    /// is not a number). Borrows `v`.
+    fn cplx_parts(&self, v: V<'ctx>) -> R<(FloatValue<'ctx>, FloatValue<'ctx>)> {
+        Ok(match v {
+            V::C(z, _) => (self.b.build_extract_value(z, 0, "").s()?.into_float_value(), self.b.build_extract_value(z, 1, "").s()?.into_float_value()),
+            V::P(p, _) => {
+                let re = self.call_rt("mim_cplx_re", &[p.into()])?.unwrap().into_float_value();
+                let im = self.call_rt("mim_cplx_im", &[p.into()])?.unwrap().into_float_value();
+                (re, im)
+            }
+            _ => (self.to_f64(v)?, self.ctx.f64_type().const_zero()),
+        })
+    }
+
+    /// `a op b` with a complex number on either side, in registers: + - × ÷
+    /// give a complex number (a c64 when the types say so), == and ≠ a
+    /// truth value.
+    fn cplx_binary(&self, op: BinOp, a: V<'ctx>, b: V<'ctx>, ty: Ty) -> R<V<'ctx>> {
+        let (p, q) = self.cplx_parts(a)?;
+        let (x, y) = self.cplx_parts(b)?;
+        let bld = &self.b;
+        let c64 = ty == Ty::C64;
+        match op {
+            BinOp::Eq | BinOp::Ne => {
+                let (pr, l) = if op == BinOp::Eq { (FloatPredicate::OEQ, true) } else { (FloatPredicate::UNE, false) };
+                let r1 = bld.build_float_compare(pr, p, x, "").s()?;
+                let r2 = bld.build_float_compare(pr, q, y, "").s()?;
+                Ok(V::B(if l { bld.build_and(r1, r2, "").s()? } else { bld.build_or(r1, r2, "").s()? }))
+            }
+            BinOp::Add => self.cplx_make(bld.build_float_add(p, x, "").s()?, bld.build_float_add(q, y, "").s()?, c64),
+            BinOp::Sub => self.cplx_make(bld.build_float_sub(p, x, "").s()?, bld.build_float_sub(q, y, "").s()?, c64),
+            BinOp::Mul => {
+                let re = bld.build_float_sub(bld.build_float_mul(p, x, "").s()?, bld.build_float_mul(q, y, "").s()?, "").s()?;
+                let im = bld.build_float_add(bld.build_float_mul(p, y, "").s()?, bld.build_float_mul(q, x, "").s()?, "").s()?;
+                self.cplx_make(re, im, c64)
+            }
+            BinOp::Div => {
+                // (p + qi) / (x + yi) = ((px + qy) + (qx − py)i) / (x² + y²),
+                // by Smith's method (no overflow on the way): with |x| ≥ |y|,
+                // r = y/x, d = x + yr: ((p + qr) + (q − pr)i) / d; else the
+                // same with the roles of x and y swapped
+                let fabs = self.intrinsic("llvm.fabs")?;
+                let ax = bld.build_call(fabs, &[x.into()], "").s()?.try_as_basic_value().basic().unwrap().into_float_value();
+                let ay = bld.build_call(fabs, &[y.into()], "").s()?.try_as_basic_value().basic().unwrap().into_float_value();
+                let wide = bld.build_float_compare(FloatPredicate::OGE, ax, ay, "").s()?;
+                // |x| ≥ |y|
+                let r1 = bld.build_float_div(y, x, "").s()?;
+                let d1 = bld.build_float_add(x, bld.build_float_mul(y, r1, "").s()?, "").s()?;
+                let re1 = bld.build_float_div(bld.build_float_add(p, bld.build_float_mul(q, r1, "").s()?, "").s()?, d1, "").s()?;
+                let im1 = bld.build_float_div(bld.build_float_sub(q, bld.build_float_mul(p, r1, "").s()?, "").s()?, d1, "").s()?;
+                // |x| < |y|
+                let r2 = bld.build_float_div(x, y, "").s()?;
+                let d2 = bld.build_float_add(bld.build_float_mul(x, r2, "").s()?, y, "").s()?;
+                let re2 = bld.build_float_div(bld.build_float_add(bld.build_float_mul(p, r2, "").s()?, q, "").s()?, d2, "").s()?;
+                let im2 = bld.build_float_div(bld.build_float_sub(bld.build_float_mul(q, r2, "").s()?, p, "").s()?, d2, "").s()?;
+                // (division by 0: as the runtime, each part over x)
+                let zero = self.ctx.f64_type().const_zero();
+                let both0 = bld.build_and(bld.build_float_compare(FloatPredicate::OEQ, x, zero, "").s()?, bld.build_float_compare(FloatPredicate::OEQ, y, zero, "").s()?, "").s()?;
+                let re0 = bld.build_float_div(p, x, "").s()?;
+                let im0 = bld.build_float_div(q, x, "").s()?;
+                let sel = |c, t: FloatValue<'ctx>, e: FloatValue<'ctx>| -> R<FloatValue<'ctx>> { Ok(bld.build_select(c, t, e, "").s()?.into_float_value()) };
+                let re = sel(both0, re0, sel(wide, re1, re2)?)?;
+                let im = sel(both0, im0, sel(wide, im1, im2)?)?;
+                self.cplx_make(re, im, c64)
+            }
+            _ => Err(format!("operator `{}` is not defined for complex numbers", op.symbol())),
+        }
+    }
+
     /// An f32 or i32 as an f64 or i64 (exactly); anything else as it is.
     pub(crate) fn widen(&self, v: V<'ctx>) -> R<V<'ctx>> {
         Ok(match v {
@@ -9992,6 +10179,15 @@ impl<'ctx> Cg<'ctx, '_> {
                         vals.push(self.expr(a)?);
                     }
                 }
+                // complex numbers (0.4.6): `3j4` (`__complex`), and math::re,
+                // im, conj, abs, arg, complex, and exp and sqrt of one, in
+                // registers
+                if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
+                    && decl.intrinsic
+                    && let Some(r) = self.cplx_call(fid, &decl.name, &vals, ty)?
+                {
+                    return Ok(r);
+                }
                 // math:: on numbers: an LLVM intrinsic or a libm call, no boxing
                 if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
                     && decl.intrinsic
@@ -10465,6 +10661,17 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             ExprKind::Unary { op, expr } => {
                 let a = self.expr(expr)?;
+                // -z and ∣ z (the magnitude) of a complex number: in registers
+                if self.ty_of(expr).is_complex() && matches!(op, UnOp::Neg | UnOp::Abs) {
+                    let (re, im) = self.cplx_parts(a)?;
+                    self.drop_tmp(a)?;
+                    if *op == UnOp::Abs {
+                        let h = self.libm2("hypot", re, im)?;
+                        return self.as_ty(V::F(h), ty, "operator result");
+                    }
+                    let r = self.cplx_make(self.b.build_float_neg(re, "").s()?, self.b.build_float_neg(im, "").s()?, self.ty_of(expr) == Ty::C64)?;
+                    return self.as_ty(r, ty, "operator result");
+                }
                 if Self::is_unboxed(&a) && matches!(ty, Ty::F32 | Ty::I32) {
                     let r = self.scalar_unary(*op, a)?;
                     return self.wrap_to(r, ty);
@@ -10668,6 +10875,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 let b = self.expr(rhs)?;
                 let (ta, tb) = (self.ty_of(lhs), self.ty_of(rhs));
+                // a complex number and a number: in registers
+                if (ta.is_complex() || tb.is_complex()) && ta.is_scalar() && tb.is_scalar() && (ty.is_complex() || ty == Ty::Bool) {
+                    let r = self.cplx_binary(*op, a, b, ty)?;
+                    self.drop_tmp(a)?;
+                    self.drop_tmp(b)?;
+                    return Ok(r);
+                }
                 let small = |t: Ty| matches!(t, Ty::F32 | Ty::I32);
                 if (small(ta) || small(tb) || small(ty)) && Self::is_unboxed(&a) && Self::is_unboxed(&b) && (ty.is_unboxed() || small(ty)) {
                     return self.narrow_binary(*op, a, ta, b, tb, ty);

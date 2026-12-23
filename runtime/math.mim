@@ -47,7 +47,21 @@ pub module math {
         // b to the power e modulo m (m > 0, e ≥ 0), exactly for any m an
         // i64 holds (by squaring, with 128-bit products)
         fn powmod(b: i64, e: i64, m: i64) -> i64
+        // complex numbers (`3j4`, c64 and c128): the real and imaginary
+        // parts, the conjugate, the magnitude |z| and the angle (atan2 of
+        // the parts); math::exp and math::sqrt take them too. On a real
+        // number: itself, 0, itself, its absolute value, 0 or π.
+        fn re(z: any) -> f64
+        fn im(z: any) -> f64
+        fn conj(z: any) -> any
+        fn abs(z: any) -> any
+        fn arg(z: any) -> f64
+        // the complex number re + im·j (math::complex(1.0, 2.0) is 1j2)
+        fn complex(re: f64, im: f64) -> c128
     }
+
+    // e^(iθ) = cos θ + i sin θ: the complex number of magnitude 1 at angle θ
+    pub fn cis(theta: f64) -> c128 { complex(cos(theta), sin(theta)) }
 
     // π
     pub fn pi() -> f64 { 3.141592653589793 }

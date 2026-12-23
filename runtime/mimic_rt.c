@@ -59,7 +59,10 @@ static void *memmem(const void *h, size_t hn, const void *n, size_t nn) {
 
 /* BOXED: a vector of handles (nested arrays, lists of strings/records).
  * OBJ: a record or union variant — `len` field handles plus a descriptor. */
-typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10 } mim_dtype;
+typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10, MIM_C128 = 11, MIM_C64 = 12 } mim_dtype;
+/* complex numbers: two f64 (c128) or two f32 (c64), the real part first,
+ * flat in a list as in C's `double _Complex` arrays */
+#define IS_CPLX(dt) ((dt) == MIM_C128 || (dt) == MIM_C64)
 /* floats of either width (f32 arithmetic is computed in double and rounded
  * to f32 after every operation: exactly f32 arithmetic for + - × ÷) */
 #define IS_FLOAT(dt) ((dt) == MIM_F64 || (dt) == MIM_F32)
@@ -156,7 +159,7 @@ static int64_t floordiv(int64_t x, int64_t y) {
     if ((x % y != 0) && ((x < 0) != (y < 0))) q--;
     return q;
 }
-enum { TY_INT = 1, TY_FLOAT, TY_BOOL, TY_CHAR, TY_STR, TY_INTVEC, TY_FLOATVEC, TY_BOOLVEC, TY_FN, TY_BYTES, TY_F32, TY_I32, TY_F32VEC, TY_I32VEC };
+enum { TY_INT = 1, TY_FLOAT, TY_BOOL, TY_CHAR, TY_STR, TY_INTVEC, TY_FLOATVEC, TY_BOOLVEC, TY_FN, TY_BYTES, TY_F32, TY_I32, TY_F32VEC, TY_I32VEC, TY_COMPLEX, TY_COMPLEXVEC };
 
 static void park_forever(void);
 static void stop_in_order(void);
@@ -874,6 +877,8 @@ static size_t elsize(int dt) {
     case MIM_F64: return 8;
     case MIM_F32:
     case MIM_I32: return 4;
+    case MIM_C128: return 16;
+    case MIM_C64: return 8;
     case MIM_BOXED:
     case MIM_OBJ:
     case MIM_FN: return sizeof(void *);
@@ -2233,6 +2238,30 @@ static void seti(mim_val *v, int64_t i, int64_t x) {
     }
 }
 
+/* element i as a complex number (a real number: its imaginary part 0) */
+static void getc2(const mim_val *v, int64_t i, double *re, double *im) {
+    if (v->dtype == MIM_C128) {
+        *re = ((const double *)v->data)[2 * i];
+        *im = ((const double *)v->data)[2 * i + 1];
+    } else if (v->dtype == MIM_C64) {
+        *re = (double)((const float *)v->data)[2 * i];
+        *im = (double)((const float *)v->data)[2 * i + 1];
+    } else {
+        *re = getf(v, i);
+        *im = 0.0;
+    }
+}
+
+static void setc2(mim_val *v, int64_t i, double re, double im) {
+    if (v->dtype == MIM_C128) {
+        ((double *)v->data)[2 * i] = re;
+        ((double *)v->data)[2 * i + 1] = im;
+    } else {
+        ((float *)v->data)[2 * i] = (float)re;
+        ((float *)v->data)[2 * i + 1] = (float)im;
+    }
+}
+
 static const char *dtname(const mim_val *v) {
     static const char *s[] = {"i64", "f64", "bool", "char"};
     static const char *vs[] = {"[i64]", "[f64]", "[bool]", "str"};
@@ -2245,6 +2274,8 @@ static const char *dtname(const mim_val *v) {
     if (v->dtype == MIM_U8) return v->rank == 0 ? "i64" : "[u8]";
     if (v->dtype == MIM_F32) return v->rank == 0 ? "f32" : "[f32]";
     if (v->dtype == MIM_I32) return v->rank == 0 ? "i32" : "[i32]";
+    if (v->dtype == MIM_C128) return v->rank == 0 ? "c128" : "[c128]";
+    if (v->dtype == MIM_C64) return v->rank == 0 ? "c64" : "[c64]";
     return v->rank == 0 ? s[v->dtype] : vs[v->dtype];
 }
 
@@ -2278,6 +2309,21 @@ mim_val *mim_float32(double x) {
     return v;
 }
 
+/* a complex number: `3j4` is mim_complex(3, 4) */
+mim_val *mim_complex(double re, double im) {
+    mim_val *v = alloc(MIM_C128, 0, 1);
+    ((double *)v->data)[0] = re;
+    ((double *)v->data)[1] = im;
+    return v;
+}
+
+mim_val *mim_complex64(double re, double im) {
+    mim_val *v = alloc(MIM_C64, 0, 1);
+    ((float *)v->data)[0] = (float)re;
+    ((float *)v->data)[1] = (float)im;
+    return v;
+}
+
 mim_val *mim_int32(int64_t x) {
     mim_val *v = alloc(MIM_I32, 0, 1);
     ((int32_t *)v->data)[0] = (int32_t)(uint32_t)x;
@@ -2289,6 +2335,17 @@ mim_val *mim_int32(int64_t x) {
  * value (`[f32] * 0.5` is `[f32]`), else the wider wins. The type checker
  * (types.rs binary_ty) follows the same rules. */
 static int arith_dtype(int a, int ra, int b, int rb) {
+    /* complex beats every real number; c64 next to c128 or f64 as f32 next
+     * to f64 (types.rs num_join) */
+    if (IS_CPLX(a) || IS_CPLX(b)) {
+        int wa = a == MIM_C128 || a == MIM_F64, wb = b == MIM_C128 || b == MIM_F64;
+        if (a == MIM_C64 && b == MIM_C64) return MIM_C64;
+        if (a == MIM_C64 && !wb) return MIM_C64;
+        if (b == MIM_C64 && !wa) return MIM_C64;
+        if (a == MIM_C64 && (ra == 0) != (rb == 0)) return ra ? MIM_C64 : MIM_C128;
+        if (b == MIM_C64 && (ra == 0) != (rb == 0)) return rb ? MIM_C64 : MIM_C128;
+        return MIM_C128;
+    }
     int fa = IS_FLOAT(a), fb = IS_FLOAT(b);
     if (fa != fb) return fa ? a : b;
     if (fa) {
@@ -2483,7 +2540,11 @@ mim_val *mim_array_lit(int64_t n, mim_val **elems) {
     }
     mim_val *v = alloc(dt, 1, n);
     for (int64_t i = 0; i < n; i++) {
-        if (IS_FLOAT(dt)) setf(v, i, getf(elems[i], 0));
+        if (IS_CPLX(dt)) {
+            double re, im;
+            getc2(elems[i], 0, &re, &im);
+            setc2(v, i, re, im);
+        } else if (IS_FLOAT(dt)) setf(v, i, getf(elems[i], 0));
         else seti(v, i, geti(elems[i], 0));
     }
     return v;
@@ -2617,9 +2678,71 @@ int64_t mim_equal(const mim_val *a, const mim_val *b);
 static mim_val *scalar_at(const mim_val *xs, int64_t i);
 static mim_val *slot_get(const mim_val *o, int64_t i);
 
+/* `a / b` on complex numbers (Smith's method: no overflow on the way) */
+static void cplx_div(double a, double b, double c, double d, double *re, double *im) {
+    if (fabs(c) >= fabs(d)) {
+        if (c == 0.0 && d == 0.0) {
+            *re = a / c;
+            *im = b / c;
+            return;
+        }
+        double r = d / c, t = 1.0 / (c + d * r);
+        *re = (a + b * r) * t;
+        *im = (b - a * r) * t;
+    } else {
+        double r = c / d, t = 1.0 / (c * r + d);
+        *re = (a * r + b) * t;
+        *im = (b * r - a) * t;
+    }
+}
+
+typedef struct { int op; const mim_val *a, *b; mim_val *r; int64_t sa, sb; } cbin_ctx;
+
+static void cplx_binop_range(void *vc, int64_t lo, int64_t hi) {
+    cbin_ctx *c = (cbin_ctx *)vc;
+    for (int64_t i = lo; i < hi; i++) {
+        double a, b, x, y, re = 0, im = 0;
+        getc2(c->a, i * c->sa, &a, &b);
+        getc2(c->b, i * c->sb, &x, &y);
+        switch (c->op) {
+        case OP_ADD: re = a + x; im = b + y; break;
+        case OP_SUB: re = a - x; im = b - y; break;
+        case OP_MUL: re = a * x - b * y; im = a * y + b * x; break;
+        case OP_DIV: cplx_div(a, b, x, y, &re, &im); break;
+        case OP_EQ: seti(c->r, i, a == x && b == y); continue;
+        case OP_NE: seti(c->r, i, !(a == x && b == y)); continue;
+        }
+        setc2(c->r, i, re, im);
+    }
+}
+
+/* arithmetic and equality with a complex number on either side */
+static mim_val *cplx_binop(int op, mim_val *a, mim_val *b) {
+    if (op != OP_ADD && op != OP_SUB && op != OP_MUL && op != OP_DIV && op != OP_EQ && op != OP_NE)
+        mim_panic("complex numbers take + - × ÷, == and ≠ (they have no order)");
+    if (a->dtype == MIM_CHAR || b->dtype == MIM_CHAR) mim_panic("arithmetic on text and a complex number");
+    const mim_val *like = a->rank ? a : b->rank ? b : NULL;
+    if (a->rank && b->rank && !same_shape(a, b)) {
+        char buf[200];
+        snprintf(buf, sizeof buf, "length mismatch: %lld vs %lld", (long long)a->len, (long long)b->len);
+        mim_panic(buf);
+    }
+    int dt = op == OP_EQ || op == OP_NE ? MIM_BOOL : arith_dtype(a->dtype, a->rank, b->dtype, b->rank);
+    mim_val *r = like ? alloc_like(dt, like) : alloc(dt, 0, 1);
+    cbin_ctx c = {op, a, b, r, a->rank ? 1 : 0, b->rank ? 1 : 0};
+    parallel_for(like ? like->len : 1, cplx_binop_range, &c);
+    if (!like && dt == MIM_BOOL) {
+        int64_t x = geti(r, 0);
+        mim_release(r);
+        return mim_bool(x);
+    }
+    return r;
+}
+
 mim_val *mim_binop(int32_t op, mim_val *a, mim_val *b) {
     need(a, "operator");
     need(b, "operator");
+    if ((IS_CPLX(a->dtype) || IS_CPLX(b->dtype)) && !IS_HANDLES(a) && !IS_HANDLES(b)) return cplx_binop(op, a, b);
     /* "a" + "b" joins strings (adding character codes is never meant) */
     if (op == OP_ADD && a->dtype == MIM_CHAR && b->dtype == MIM_CHAR && a->rank == 1 && b->rank == 1) return mim_std_concat(a, b);
     if ((op == OP_EQ || op == OP_NE) && a->dtype == MIM_CHAR && b->dtype == MIM_CHAR && a->rank == 1 && b->rank == 1) {
@@ -2723,6 +2846,17 @@ static void unop_range(void *vc, int64_t lo, int64_t hi) {
 
 mim_val *mim_unop(int32_t op, mim_val *a) {
     need(a, "operator");
+    if (IS_CPLX(a->dtype)) { /* -z (and ∣ z, the magnitude, an f64) */
+        if (op != UOP_NEG && op != UOP_ABS) mim_panic("complex numbers take - (negation) and ∣ (magnitude)");
+        mim_val *r = alloc_like(op == UOP_ABS ? MIM_F64 : a->dtype, a);
+        for (int64_t i = 0; i < a->len; i++) {
+            double re, im;
+            getc2(a, i, &re, &im);
+            if (op == UOP_ABS) ((double *)r->data)[i] = hypot(re, im);
+            else setc2(r, i, -re, -im);
+        }
+        return r;
+    }
     if (op == UOP_BNOT && (IS_FLOAT(a->dtype) || a->dtype == MIM_CHAR)) mim_panic("`~` needs an integer");
     int keep = a->dtype == MIM_F64 || a->dtype == MIM_F32 || a->dtype == MIM_I32;
     int dt = op == UOP_NOT || (op == UOP_BNOT && a->dtype == MIM_BOOL) ? MIM_BOOL : (keep ? a->dtype : MIM_I64);
@@ -2786,9 +2920,40 @@ static void sb_i64(sbuf *b, int64_t x) {
 
 static void fmt_f64(char *buf, size_t n, double x); /* (mimic_own.c) */
 
+/* one part of a complex number as its literal writes it: the shortest
+ * digits that read back the same, `¯` for a negative part, no `.0` */
+static void fmt_cpart(sbuf *b, double x, int f32) {
+    char buf[64];
+    if (f32 && isfinite(x)) {
+        for (int prec = 6; prec <= 9; prec++) {
+            snprintf(buf, sizeof buf, "%.*g", prec, x);
+            if (strtof(buf, NULL) == (float)x) break;
+        }
+    } else {
+        fmt_f64(buf, sizeof buf, x);
+    }
+    if (x == 0.0) { /* (−0 too: `4j¯0` would read as a sign that is not there) */
+        sb_str(b, "0");
+    } else if (buf[0] == '-') {
+        sb_str(b, "¯");
+        sb_str(b, buf + 1);
+    } else {
+        sb_str(b, buf);
+    }
+}
+
 static void fmt_elem(sbuf *b, const mim_val *v, int64_t i) {
     char buf[64];
     switch (v->dtype) {
+    case MIM_C128:
+    case MIM_C64: { /* 3j4, ¯2j0.5, 1.5j¯1 */
+        double re, im;
+        getc2(v, i, &re, &im);
+        fmt_cpart(b, re, v->dtype == MIM_C64);
+        sb_str(b, "j");
+        fmt_cpart(b, im, v->dtype == MIM_C64);
+        break;
+    }
     case MIM_I64:
     case MIM_U8: (void)buf; sb_i64(b, geti(v, i)); break;
     case MIM_BOOL: sb_str(b, geti(v, i) ? "true" : "false"); break;
@@ -3400,6 +3565,24 @@ static void reduce_rows_range(void *vc, int64_t lo, int64_t hi) {
 static mim_val *reduce(int prim, mim_val *a) {
     if (IS_HANDLES(a)) mim_panic("cannot reduce a list of records/strings/lists with an arithmetic primitive");
     if (a->rank == 0) { mim_retain(a); return a; }
+    if (IS_CPLX(a->dtype)) { /* +/ and ×/ of complex numbers, in order */
+        if (prim != P_SUM && prim != P_PRODUCT) mim_panic("complex numbers have no order: no maximum or minimum");
+        if (a->rank >= 2) mim_panic("+/ and ×/ of complex numbers take a list");
+        double re = prim == P_SUM ? 0.0 : 1.0, im = 0.0;
+        for (int64_t i = 0; i < a->len; i++) {
+            double x, y;
+            getc2(a, i, &x, &y);
+            if (prim == P_SUM) {
+                re += x;
+                im += y;
+            } else {
+                double t = re * x - im * y;
+                im = re * y + im * x;
+                re = t;
+            }
+        }
+        return a->dtype == MIM_C128 ? mim_complex(re, im) : mim_complex64(re, im);
+    }
     if (a->rank >= 2) {
         /* +/ ×/ ⌈/ ⌊/ on a matrix reduce each row: the result drops the last axis */
         int64_t row = dim_of(a, a->rank - 1);
@@ -3680,6 +3863,27 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
         fmt_shape(sb, sizeof sb, b);
         snprintf(buf, sizeof buf, "⊠ (matmul): shapes %s and %s do not fit (%lld columns vs %lld rows)", sa, sb, (long long)k, (long long)k2);
         mim_panic(buf);
+    }
+    if (IS_CPLX(a->dtype) || IS_CPLX(b->dtype)) { /* complex: row by column, in order */
+        int64_t dims[2];
+        int R = 0;
+        if (a->rank == 2) dims[R++] = n;
+        if (b->rank == 2) dims[R++] = m;
+        int dt = arith_dtype(a->dtype, 1, b->dtype, 1);
+        mim_val *r = R == 0 ? alloc(dt, 0, 1) : alloc_shaped(dt, R, dims);
+        for (int64_t i = 0; i < n; i++)
+            for (int64_t j = 0; j < m; j++) {
+                double re = 0, im = 0;
+                for (int64_t t = 0; t < k; t++) {
+                    double p, q, x, y;
+                    getc2(a, i * k + t, &p, &q);
+                    getc2(b, t * m + j, &x, &y);
+                    re += p * x - q * y;
+                    im += p * y + q * x;
+                }
+                setc2(r, i * m + j, re, im);
+            }
+        return r;
     }
     /* floats when either side is f64 or f32 (an f32 matrix was taken for
      * integers and its fractions dropped); f32 times f32 gives f32 */
@@ -3963,6 +4167,12 @@ static mim_val *scalar_at(const mim_val *xs, int64_t i) {
     case MIM_F64: return mim_float(getf(xs, i));
     case MIM_F32: return mim_float32(getf(xs, i));
     case MIM_I32: return mim_int32(geti(xs, i));
+    case MIM_C128:
+    case MIM_C64: {
+        double re, im;
+        getc2(xs, i, &re, &im);
+        return xs->dtype == MIM_C128 ? mim_complex(re, im) : mim_complex64(re, im);
+    }
     case MIM_BOOL: return mim_bool(geti(xs, i));
     case MIM_CHAR: {
         mim_val *v = alloc(MIM_CHAR, 0, 1);
@@ -4931,6 +5141,25 @@ void mim_index_fail(mim_val *xs, int64_t i) {
  * reference; `v` stays the caller's. Anything that cannot be converted is
  * returned as it is, for the usual error at its use. */
 mim_val *mim_vec_as(mim_val *v, int32_t dtype) {
+    /* lists of complex numbers: from any list of numbers (or of boxed ones) */
+    if (v && v->rank >= 1 && IS_CPLX(dtype) && v->dtype != dtype && v->dtype != MIM_CHAR && v->dtype != MIM_OBJ && v->dtype != MIM_MAP && v->dtype != MIM_FN) {
+        int64_t n = v->len;
+        mim_val **xs = v->dtype == MIM_BOXED ? (mim_val **)v->data : NULL;
+        for (int64_t k = 0; xs && k < n; k++)
+            if (!xs[k] || xs[k]->rank != 0 || !(IS_NUMDT(xs[k]->dtype) || IS_CPLX(xs[k]->dtype))) {
+                mim_retain(v);
+                return v;
+            }
+        mim_val *r = alloc(dtype, v->rank, n);
+        if (v->rank >= 2) set_shape(r, v->rank, SHAPE(v));
+        for (int64_t k = 0; k < n; k++) {
+            double re, im;
+            if (xs) getc2(xs[k], 0, &re, &im);
+            else getc2(v, k, &re, &im);
+            setc2(r, k, re, im);
+        }
+        return r;
+    }
     /* f32 and i32 lists: from any list of numbers (rounded to f32; i32
      * stops the program on a value it cannot hold, or a fraction) */
     if (v && v->rank >= 1 && (dtype == MIM_F32 || dtype == MIM_I32) && v->dtype != dtype && !IS_HANDLES(v) && v->dtype != MIM_CHAR) {
@@ -5018,6 +5247,12 @@ mim_val *mim_scalar_as(mim_val *v, int32_t dtype) {
         mim_retain(v);
         return v;
     }
+    if (IS_CPLX(dtype)) {
+        double re, im;
+        getc2(v, 0, &re, &im);
+        return dtype == MIM_C128 ? mim_complex(re, im) : mim_complex64(re, im);
+    }
+    if (IS_CPLX(v->dtype)) mim_panic("a complex number where a real number is expected: take its part, `math::re(z)`, or its magnitude, `math::abs(z)`");
     if (dtype == MIM_F32) return mim_float32(getf(v, 0));
     double x = getf(v, 0);
     if (x != (double)(int32_t)x) {
@@ -5176,6 +5411,22 @@ static void set_flat(mim_val **slot, int64_t k, mim_val *v) {
         return;
     }
     int newdt = xs->dtype;
+    if (IS_CPLX(v->dtype) || IS_CPLX(xs->dtype)) { /* complex: the list becomes complex if it was not */
+        if (!IS_CPLX(xs->dtype)) {
+            mim_val *c = alloc_like(v->dtype, xs);
+            for (int64_t j = 0; j < xs->len; j++) setc2(c, j, getf(xs, j), 0.0);
+            mim_release(xs);
+            *slot = xs = c;
+        } else if (__atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) > 1) {
+            mim_val *c = copy_whole(xs);
+            mim_release(xs);
+            *slot = xs = c;
+        }
+        double re, im;
+        getc2(v, 0, &re, &im);
+        setc2(xs, k, re, im);
+        return;
+    }
     if (IS_FLOAT(v->dtype) && !IS_FLOAT(xs->dtype)) newdt = MIM_F64;
     if (newdt == xs->dtype && __atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) > 1) {
         /* shared, same kind of number: one copy of the bytes */
@@ -5295,7 +5546,7 @@ int32_t mim_is_type(mim_val *v, int32_t ty) { return type_ok(v, ty); }
 void mim_check_type(mim_val *v, int32_t ty, const char *what) {
     MEMCHECK(v, "read");
     if (type_ok(v, ty)) return;
-    static const char *names[] = {"", "integer scalar", "f64 scalar", "bool", "char", "str", "[i64]", "[f64]", "[bool]", "function", "[u8]", "f32 scalar", "i32 scalar", "[f32]", "[i32]"};
+    static const char *names[] = {"", "integer scalar", "f64 scalar", "bool", "char", "str", "[i64]", "[f64]", "[bool]", "function", "[u8]", "f32 scalar", "i32 scalar", "[f32]", "[i32]", "complex number", "list of complex numbers"};
     char buf[256];
     snprintf(buf, sizeof buf, "type error: %s expected %s, found %s", what, names[ty], dtname(v));
     mim_panic(buf);
@@ -5320,6 +5571,8 @@ static int type_ok(mim_val *v, int32_t ty) {
         case TY_I32: ok = s && v->dtype == MIM_I32; break;
         case TY_F32VEC: ok = !s && v->dtype == MIM_F32; break;
         case TY_I32VEC: ok = !s && v->dtype == MIM_I32; break;
+        case TY_COMPLEX: ok = s && (IS_CPLX(v->dtype) || IS_NUMDT(v->dtype)); break;
+        case TY_COMPLEXVEC: ok = !s && (IS_CPLX(v->dtype) || IS_NUMDT(v->dtype)); break;
         }
     }
     return ok;
@@ -5333,9 +5586,35 @@ int64_t mim_as_i64(mim_val *v) {
     return geti(v, 0);
 }
 
+/* the parts of a number on the heap, for compiled code that keeps a
+ * complex number in registers (a real number: its imaginary part 0) */
+static void cplx_need(const mim_val *v) {
+    need(v, "complex number");
+    if (v->rank != 0 || !(IS_CPLX(v->dtype) || IS_NUMDT(v->dtype))) {
+        char buf[128];
+        snprintf(buf, sizeof buf, "type error: expected a complex number, found %s", dtname(v));
+        mim_panic(buf);
+    }
+}
+
+double mim_cplx_re(mim_val *v) {
+    double re, im;
+    cplx_need(v);
+    getc2(v, 0, &re, &im);
+    return re;
+}
+
+double mim_cplx_im(mim_val *v) {
+    double re, im;
+    cplx_need(v);
+    getc2(v, 0, &re, &im);
+    return im;
+}
+
 double mim_as_f64(mim_val *v) {
     need(v, "FFI argument");
     if (v->rank != 0) mim_panic("FFI: expected a scalar argument");
+    if (IS_CPLX(v->dtype)) mim_panic("a complex number where a real number is expected: take its part, `math::re(z)`, or its magnitude, `math::abs(z)`");
     return getf(v, 0);
 }
 

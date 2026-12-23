@@ -1,0 +1,38 @@
+module main
+
+// ⊗ (kron, \6): the tensor (Kronecker) product; † (adjoint, \'): the
+// conjugate transpose (0.4.6).
+
+fn main() {
+    // two numbers: their product
+    print(3 ⊗ 4)
+    print(2j1 ⊗ 0j1)
+    // two vectors: every product, the left one's index the slower
+    print([1 2] ⊗ [10 20 30])
+    print([1j1 2j0] ⊗ [1 0j1])
+    // two matrices: each number of the left times the whole of the right
+    let a = [[1 2] [3 4]]
+    let b = [[0 1] [1 0]]
+    print(a ⊗ b)
+    print([[1 0] [0 1]] ⊗ [[2]])
+    // made by ⥊: a matrix back
+    print(([1 2 3 4] ⥊ [2 2]) ⊗ ([0 1 1 0] ⥊ [2 2]))
+    // the word and the digraph
+    print([1 2] kron [3 4])
+    print([1 2] \6 [3 4])
+    // † of real numbers is ⍉
+    print(† a)
+    print(† [[1 2 3] [4 5 6]])
+    // of complex numbers: the transpose, each conjugated
+    let h = [[1j1 2j¯1] [0j3 4j0]]
+    print(† h)
+    print(adjoint h)
+    print(\' h)
+    // a Hermitian matrix is its own adjoint
+    let herm = [[2j0 1j1] [1j¯1 3j0]]
+    print(† herm ≡ herm)
+    print(† ([1j1 2j0 0j1 1j0] ⥊ [2 2]))
+    // a vector: each conjugated; a number: its conjugate
+    print(† [1j2 3j¯4])
+    print(† 1j2)
+}

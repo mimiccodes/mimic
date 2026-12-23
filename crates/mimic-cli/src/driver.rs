@@ -240,6 +240,8 @@ pub extern \"mimic\" {
     fn __concat_axis(xs: any, ys: any, axis: i64) -> any
     // `a ≡ b` (the checker writes it): whole values equal all the way down
     fn __deep_equal(a: any, b: any) -> bool
+    // `3j4` (the parser writes it): a complex number from its two parts
+    fn __complex(re: f64, im: f64) -> c128
     fn sort(xs: any) -> any
     fn has(m: any, key: any) -> bool
     fn put(m: any, key: any, value: any) -> any
@@ -631,6 +633,58 @@ pub fn __glyph_solve_dyn(a, b) {
         if ≢ (⍴ a) == 2 or ≢ (⍴ b) == 2 { __glyph_matrix(x) } else { x }
     } else {
         __glyph_solve(__glyph_rows_of(a), b)
+    }
+}
+
+// ---- ⊗ † (0.4.6) -------------------------------------------------------------
+// a ⊗ b: the tensor (Kronecker) product. Two vectors: every product, a's
+// index the slower (≢ a × ≢ b numbers); two matrices (lists of rows, or made
+// by `⥊`): each number of a times the whole of b, in blocks; a matrix and a
+// vector: the vector as a matrix of one row. (Two numbers: their product,
+// written by the checker.)
+pub fn __glyph_kron(a, b) {
+    let ma = __glyph_is_matrix(a)
+    let mb = __glyph_is_matrix(b)
+    if ≢ (⍴ a) == 0 or ≢ (⍴ b) == 0 {
+        a * b
+    } else if ma or mb {
+        let x = if ma { __glyph_rows_of(a) } else { [a] }
+        let y = if mb { __glyph_rows_of(b) } else { [b] }
+        let p = ≢ y
+        let r = ⍳ (≢ x * p) ¨ (i => flatten(x[i div p] ¨ (v => v * y[i % p])))
+        if ≢ (⍴ a) == 2 or ≢ (⍴ b) == 2 { __glyph_matrix(r) } else { r }
+    } else {
+        flatten(a ¨ (v => v * b))
+    }
+}
+// ⍉ m of a list of rows: its columns as rows (all rows as long as the first)
+pub fn __glyph_transpose_rows(m) {
+    let n = ≢ m
+    let k = if n == 0 { 0 } else { ≢ m[0] }
+    for row in m {
+        let w = ≢ row
+        if w != k { panic(\"⍉ (transpose): the rows differ in length ({k} and {w})\") }
+    }
+    ⍳ k ¨ (j => m ¨ (row => row[j]))
+}
+// † m: the conjugate transpose (for real numbers ⍉ m). A list of rows: its
+// columns as rows; a matrix made by `⥊`: ⍉ m; a vector or a number: each
+// conjugated.
+pub fn __glyph_adjoint(m) {
+    if ≢ (⍴ m) == 0 {
+        math::conj(m)
+    } else if ≢ (⍴ m) == 2 {
+        ⍉ m ¨ (z => math::conj(z))
+    } else if __glyph_is_matrix(m) {
+        let n = ≢ m
+        let k = if n == 0 { 0 } else { ≢ m[0] }
+        for row in m {
+            let w = ≢ row
+            if w != k { panic(\"† (adjoint): the rows differ in length ({k} and {w})\") }
+        }
+        __glyph_transpose_rows(m) ¨ (row => row ¨ (z => math::conj(z)))
+    } else {
+        m ¨ (z => math::conj(z))
     }
 }
 

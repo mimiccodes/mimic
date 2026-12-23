@@ -62,6 +62,10 @@ pub enum Prim {
     Sqrt = 43,
     /// `a ≡ b`: whole-value equality, one truth value.
     DeepEqual = 44,
+    /// Numbers (0.4.6). `a ⊗ b`: the tensor (Kronecker) product.
+    Kron = 45,
+    /// `† m`: the conjugate transpose.
+    Adjoint = 46,
 }
 
 pub struct PrimInfo {
@@ -123,6 +127,9 @@ pub const PRIMS: &[PrimInfo] = &[
     PrimInfo { prim: Prim::Solve, glyph: "⌹", word: "matdiv", digraph: Some("\\4"), ascii: None, arity: 2, doc: "b ⌹ m → x where m ⊠ x is b (f64, partial pivoting; singular: an error); ⌹ m → the inverse" },
     PrimInfo { prim: Prim::Sqrt, glyph: "√", word: "sqrt", digraph: Some("\\q"), ascii: None, arity: 1, doc: "√ x → the square root, an f64 (elementwise on lists)" },
     PrimInfo { prim: Prim::DeepEqual, glyph: "≡", word: "deep_equal", digraph: Some("\\3"), ascii: None, arity: 2, doc: "a ≡ b → whether a and b are the same whole value, one truth value: numbers, texts, lists (of lists too), records, tuples, maps and variants compared all the way down ([1 2] ≡ [1 2] is ●; [1 2] ≡ [1 2 3] is ○); NaN is ≡ to nothing" },
+    // numbers (0.4.6)
+    PrimInfo { prim: Prim::Kron, glyph: "⊗", word: "kron", digraph: Some("\\6"), ascii: None, arity: 2, doc: "a ⊗ b → the tensor (Kronecker) product: of two matrices, each element of a times the whole of b, in blocks ([[1 2] [3 4]] ⊗ [[0 1] [1 0]] is 4×4); of two vectors, every product, ≢ a × ≢ b long; a number multiplies" },
+    PrimInfo { prim: Prim::Adjoint, glyph: "†", word: "adjoint", digraph: Some("\\'"), ascii: None, arity: 1, doc: "† m → the conjugate transpose: rows become columns and each complex number its conjugate (for real numbers the same as ⍉)" },
 ];
 
 impl Prim {

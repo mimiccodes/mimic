@@ -29,7 +29,7 @@ enum Shape {
 }
 
 fn num(e: El) -> bool {
-    matches!(e, El::I64 | El::F64 | El::I32 | El::F32 | El::U8 | El::Bool)
+    matches!(e, El::I64 | El::F64 | El::I32 | El::F32 | El::U8 | El::Bool | El::C64 | El::C128)
 }
 
 fn shape(t: Ty) -> Shape {
@@ -59,6 +59,14 @@ fn float(e: El) -> bool {
 /// it is plain (arithmetic, comparison, maximum and minimum).
 fn op_el(op: BinOp, a: El, b: El) -> Option<El> {
     use BinOp::*;
+    // complex numbers: + - × ÷, == and ≠ (no order)
+    if matches!(a, El::C64 | El::C128) || matches!(b, El::C64 | El::C128) {
+        return match op {
+            Eq | Ne => Some(El::Bool),
+            Add | Sub | Mul | Div => Some(if a == El::C64 && b == El::C64 { El::C64 } else { El::C128 }),
+            _ => None,
+        };
+    }
     match op {
         Eq | Ne | Lt | Le | Gt | Ge => Some(El::Bool),
         Div => Some(El::F64),

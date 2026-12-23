@@ -1,0 +1,56 @@
+module main
+
+// Complex numbers (0.4.6): c128 (two f64) and c64 (two f32), written
+// `3j4` (`¯2j0.5`, `0j¯1`), printed the same way; + - × ÷, negation, ==
+// and ≠; the parts, conjugate, magnitude and angle from the math module.
+
+fn mag2(z: c128) -> f64 { math::re(z * math::conj(z)) }
+
+// z times i, k times: a quarter turn each
+fn turn(z: c128, k: i64) -> c128 {
+    let mut w = z
+    for _ in 0 ‥ k { w = w * 0j1 }
+    w
+}
+
+fn main() {
+    let z = 3j4
+    let w = ¯2j0.5
+    print(z)
+    print(w)
+    print(0j¯1)
+    print(z + w)
+    print(z - w)
+    print(z * w)
+    print(z / w)
+    print(-z)
+    print(z + 1)
+    print(2.5 * z)
+    print(1 / 0j1)
+    print(z == 3j4)
+    print(z != 3j4)
+    print(math::re(z))
+    print(math::im(z))
+    print(math::conj(z))
+    print(math::abs(z))
+    print(∣ z)
+    print(math::arg(0j1))
+    print(math::exp(0j0))
+    print(math::sqrt(¯4j0))
+    print(math::sqrt(3j4))
+    print(math::complex(1.0, 2.0))
+    print(math::cis(0.0))
+    print(mag2(z))
+    print(turn(1j0, 3))
+    print("z is {z}")
+    // on real numbers the math module's functions keep their meaning
+    print(math::abs(¯2.5))
+    print(math::abs(¯7))
+    print(math::conj(1.5))
+    print(math::im(4.0))
+    // c64: two f32, rounded as f32 arithmetic is
+    let s: c64 = 0.1j0.2
+    print(s)
+    print(s + s)
+    print(s * s)
+}

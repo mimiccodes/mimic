@@ -1,0 +1,8 @@
+// expect-error: E0407 operator `<` is not defined for complex numbers
+module main
+
+// complex numbers have no order
+
+fn main() {
+    print(1j2 < 3j4)
+}

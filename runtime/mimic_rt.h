@@ -17,7 +17,7 @@
 
 /* BOXED: vector of handles (nested arrays, lists of strings/records).
  * OBJ: record or union variant — `len` field handles plus a descriptor. */
-typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10 } mim_dtype;
+typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10, MIM_C128 = 11, MIM_C64 = 12 } mim_dtype;
 
 typedef struct {
     const char *type_name;
@@ -64,6 +64,9 @@ void mim_panic(const char *msg);
 /* constructors */
 mim_val *mim_int(int64_t x);
 mim_val *mim_float(double x);
+/* complex numbers: two f64 (c128) or two f32 (c64) */
+mim_val *mim_complex(double re, double im);
+mim_val *mim_complex64(double re, double im);
 mim_val *mim_bool(int64_t x);
 mim_val *mim_str(const char *s, int64_t len);
 mim_val *mim_array_lit(int64_t n, mim_val **elems);
