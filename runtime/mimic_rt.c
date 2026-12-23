@@ -871,21 +871,18 @@ void mim_fj_leave(void) {
  *   (cache-line padded) instead of in one contended atomic.
  */
 
-static size_t elsize(int dt) {
-    switch (dt) {
-    case MIM_I64: return 8;
-    case MIM_F64: return 8;
-    case MIM_F32:
-    case MIM_I32: return 4;
-    case MIM_C128: return 16;
-    case MIM_C64: return 8;
-    case MIM_BOXED:
-    case MIM_OBJ:
-    case MIM_FN: return sizeof(void *);
-    case MIM_MAP: return sizeof(uint64_t); /* (a map's words: 8 bytes on every target, mimic_std.c) */
-    default: return 1;
-    }
-}
+/* bytes an element, by dtype: one load from a table (a switch over the
+ * dtypes, once complex numbers were added, became compares on every
+ * allocation and every push) */
+static const uint8_t g_elsize[16] = {
+    [MIM_I64] = 8, [MIM_F64] = 8, [MIM_BOOL] = 1, [MIM_CHAR] = 1,
+    [MIM_BOXED] = sizeof(void *), [MIM_OBJ] = sizeof(void *), [MIM_FN] = sizeof(void *),
+    [MIM_MAP] = sizeof(uint64_t), /* (a map's words: 8 bytes on every target, mimic_std.c) */
+    [MIM_U8] = 1, [MIM_F32] = 4, [MIM_I32] = 4, [MIM_C128] = 16, [MIM_C64] = 8,
+    [13] = 1, [14] = 1, [15] = 1,
+};
+
+static inline size_t elsize(int dt) { return g_elsize[dt & 15]; }
 
 #define SMALL_BYTES 16 /* payload bytes (incl. NUL) served by the free list */
 #define MID_BYTES 64   /* a second free list: short vectors, small records, short strings */
