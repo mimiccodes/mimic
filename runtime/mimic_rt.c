@@ -2813,17 +2813,27 @@ static void sb_str(sbuf *b, const char *s) { sb_put(b, s, strlen(s)); }
 
 /* Decimal digits of an integer (what printf's %lld writes, without printf). */
 static size_t fmt_i64(char *out, int64_t x) {
+    /* two digits a division, written from the end */
+    static const char pairs[201] = "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+                                   "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+                                   "8081828384858687888990919293949596979899";
     char tmp[24];
-    size_t n = 0;
+    size_t n = sizeof tmp;
     uint64_t u = x < 0 ? (uint64_t)0 - (uint64_t)x : (uint64_t)x;
-    do {
-        tmp[n++] = (char)('0' + u % 10);
-        u /= 10;
-    } while (u);
+    while (u >= 100) {
+        unsigned d = (unsigned)(u % 100);
+        u /= 100;
+        tmp[--n] = pairs[2 * d + 1];
+        tmp[--n] = pairs[2 * d];
+    }
+    if (u >= 10) {
+        tmp[--n] = pairs[2 * u + 1];
+        tmp[--n] = pairs[2 * u];
+    } else tmp[--n] = (char)('0' + u);
     size_t o = 0;
     if (x < 0) out[o++] = '-';
-    while (n) out[o++] = tmp[--n];
-    return o;
+    memcpy(out + o, tmp + n, sizeof tmp - n);
+    return o + sizeof tmp - n;
 }
 
 static void sb_i64(sbuf *b, int64_t x) {

@@ -541,6 +541,12 @@ mim_val *mim_std_string(mim_val *v) {
         mim_retain(v);
         return v;
     }
+    /* a whole number: its digits straight into the text (no buffer of the
+     * heap's grown and freed for each one) */
+    if (v && v->rank == 0 && (v->dtype == MIM_I64 || v->dtype == MIM_I32 || v->dtype == MIM_U8)) {
+        char buf[24];
+        return mim_str(buf, (int64_t)fmt_i64(buf, geti(v, 0)));
+    }
     sbuf b = {0};
     fmt_val(&b, v, 0);
     mim_val *r = mim_str(b.p ? b.p : "", (int64_t)b.n);
