@@ -3,6 +3,9 @@
 # with the expected outputs, for tools/run-fixtures.sh on the target machine.
 #
 #   tools/build-fixtures.sh x86_64-windows winfix
+#
+# With MIMIC_SHARD=k/n, only every n-th fixture starting at k (CI splits the
+# programs over jobs).
 set -eu
 target=$1
 dir=$2
@@ -21,12 +24,38 @@ case "$what" in
 esac
 skip=" $(grep -v '^#' "tests/fixtures/run/not-yet-$os.txt" 2>/dev/null | tr '\n' ' ') "
 skipped=0
+shard_k=0
+shard_n=1
+if [ -n "${MIMIC_SHARD:-}" ]; then
+    shard_k=${MIMIC_SHARD%/*}
+    shard_n=${MIMIC_SHARD#*/}
+fi
+index=-1
+tmpjson=$(mktemp)
+trap 'rm -f "$tmpjson" "$tmpjson.err"' EXIT
+
+# the built program's path; a build that gives no JSON (a crash) fails with
+# the program's name and what the compiler printed. No retry: the compiler is
+# deterministic, so a crash that passes on a second run is a bug to fix (as
+# the freed-memory crash of #481 was), not one to hide
+build_one() { # file profile
+    if "$mimic" build "--$2" --target "$target" --emit-json "$1" > "$tmpjson" 2> "$tmpjson.err" && [ -s "$tmpjson" ]; then
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["artifacts"][0]["path"])' < "$tmpjson"
+        return 0
+    fi
+    echo "::error::build of $1 ($2) failed: its output follows" >&2
+    head -c 2000 "$tmpjson" >&2
+    head -c 4000 "$tmpjson.err" >&2
+    return 1
+}
+
 for f in tests/fixtures/run/*.mim; do
+    index=$((index + 1))
+    [ $((index % shard_n)) -eq "$shard_k" ] || continue
     name=$(basename "$f" .mim)
     case "$skip" in *" $name "*) skipped=$((skipped + 1)); continue ;; esac
     for profile in debug release; do
-        exe=$("$mimic" build --$profile --target "$target" --emit-json "$f" |
-            python3 -c 'import json, sys; print(json.load(sys.stdin)["artifacts"][0]["path"])')
+        exe=$(build_one "$f" "$profile")
         cp "$exe" "$dir/$profile/"
     done
     # static Linux (musl) first: what static programs cannot do (load OpenSSL)
