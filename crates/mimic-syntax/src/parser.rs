@@ -1609,7 +1609,7 @@ impl Parser {
     /// Does the next token start an operand (the right argument of a glyph)?
     fn operand_ahead(&self) -> bool {
         match self.toks.get(self.pos).map(|t| &t.tok) {
-            Some(Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Interp(_) | Tok::Ident(_) | Tok::LParen | Tok::LBracket | Tok::True | Tok::False | Tok::Minus | Tok::Not | Tok::Tilde) => true,
+            Some(Tok::Int(_) | Tok::Float(_) | Tok::Complex(..) | Tok::Str(_) | Tok::Interp(_) | Tok::Ident(_) | Tok::LParen | Tok::LBracket | Tok::True | Tok::False | Tok::Minus | Tok::Not | Tok::Tilde) => true,
             Some(Tok::Prim(p)) => p.arity() == 1,
             _ => false,
         }
@@ -1734,7 +1734,7 @@ impl Parser {
     /// types (uppercase names, built-in type names, `[…]`) followed directly by
     /// `(` count, so `xs[i]` and `handlers[k](x)` stay indexing.
     fn type_args_ahead(&mut self) -> Option<Vec<Type>> {
-        const BUILTIN: &[&str] = &["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize", "f32", "f64", "bool", "char", "str", "any"];
+        const BUILTIN: &[&str] = &["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize", "f32", "f64", "c64", "c128", "bool", "char", "str", "any"];
         let save = (self.pos, self.nl_ignore);
         let typey = |t: &Type| match t {
             Type::Named(n, _) | Type::App(n, _, _) => {
@@ -1859,6 +1859,13 @@ impl Parser {
         let kind = match t.tok {
             Tok::Int(i) => ExprKind::Int(i),
             Tok::Float(f) => ExprKind::Float(f),
+            // `3j4`: the prelude's `__complex(3.0, 4.0)`, a c128 the
+            // checker types and the code generator keeps in registers
+            Tok::Complex(re, im) => {
+                let part = |x: f64| Expr { kind: ExprKind::Float(x), span };
+                let callee = Expr { kind: ExprKind::Path(vec!["__complex".into()]), span };
+                ExprKind::Call { callee: Box::new(callee), args: vec![part(re), part(im)] }
+            }
             Tok::Str(s) => ExprKind::Str(s),
             Tok::True => ExprKind::Bool(true),
             Tok::False => ExprKind::Bool(false),

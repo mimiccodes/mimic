@@ -263,6 +263,20 @@ How they read:
 * **`≡` and `==`.** `==` on lists compares element by element and gives a list of truth values (two lists of different lengths stop the program); `≡` compares the whole values and gives one. Like every primitive, `≡` binds tighter than arithmetic: `a ≡ b + 1` is `(a ≡ b) + 1`, so write `a ≡ (b + 1)`.
 * **`∊` against a set written in the program.** `x ∊ (lo ‥ hi)` is `lo <= x and x < hi`, the range in parentheses since a glyph takes the operand right after it (`‥` stops before `hi`, as everywhere: `` c ∊ (`a` ‥ `{`) `` for a lowercase letter), and `x ∊ [1 3 5]`, up to 16 numbers or characters, one comparison each (a bit test or a small table in the machine code), for a whole number `x`.
 
+### Numbers (0.4.6)
+
+| Glyph | Word | Digraph | Arity | Meaning |
+|---|---|---|---|---|
+| `⊗` | `kron` | `\6` | 2 | `a ⊗ b`: the tensor (Kronecker) product. Of two matrices (lists of rows, or made by `⥊`), each number of `a` times the whole of `b`, in blocks: an `m×n` and a `p×q` give an `mp×nq`; of two vectors, every product, `a`'s index the slower (`≢ a × ≢ b` numbers); a matrix and a vector: the vector as one row; two numbers: their product |
+| `†` | `adjoint` | `\'` | 1 | `† m`: the conjugate transpose, rows become columns and each complex number its conjugate; for real numbers the same as `⍉`; a vector or a number: each conjugated |
+
+```mimic
+[1 2] ⊗ [10 20 30]                 // [10 20 30 20 40 60]
+[[1 2] [3 4]] ⊗ [[0 1] [1 0]]      // [[0 1 0 2] [1 0 2 0] [0 3 0 4] [3 0 4 0]]
+† [[1j1 2j¯1] [0j3 4j0]]           // [[1j¯1 0j¯3] [2j1 4j0]]
+```
+
+
 ### Arrays of rank 2 and more
 
 ```mimic
@@ -526,9 +540,9 @@ Array literals can hold strings, records or other arrays: `["ada" "bob"]`, `[u, 
 ## Types (annotations)
 
 The annotation types are:
-* numbers: `i64`, `f64`, `i32`, `f32`, `bool` (and C's `i8`, `i16`, `u8 … u64`, `isize`, `usize`, which are `i64` in Mimic code);
+* numbers: `i64`, `f64`, `i32`, `f32`, `c128`, `c64`, `bool` (and C's `i8`, `i16`, `u8 … u64`, `isize`, `usize`, which are `i64` in Mimic code);
 * `str`;
-* arrays: `[i64]`, `[f64]`, `[bool]`, `[str]`, `[Point]`, and the compact `[f32]`, `[i32]`, `[u8]`;
+* arrays: `[i64]`, `[f64]`, `[bool]`, `[str]`, `[Point]`, `[c128]`, and the compact `[f32]`, `[i32]`, `[c64]`, `[u8]`;
 * sized lists: `[f64 × 3]`, `[i64 × 9]` (also `[i64 * 9]`): a list with its length in its type. A list of up to 16 numbers lives in registers; a longer one made with its length written out (`⍳ 81 ¨ f`) and kept in the function that makes it lives on that function's stack (up to 64 KB); its length is carried in its type at any size, so a list of another known length bound to one, passed for one or returned as one is refused when checking (E0401; written out, E0217), and so is a constant index outside it, on a name declared sized or bound to a call of a function declared to return one (E0217); a list of unknown length is checked where it is bound, and integers become floats in `[f64 × n]` of up to 16 (a longer one keeps integers given to it as they are: gaps row on sized lists);
 * records and unions by name, and generic ones with type arguments: `Option[i64]`, `Pair[str, f64]`, `[Tree[str]]`;
 * tuples: `(i64, str)`, and a name for one, `type V = (i64, i64, i64)` or `type Pair[A, B] = (A, B)`: the name stands for the tuple type in its module and the modules inside it (so it takes no `pub`; elsewhere write the tuple out, or declare a record);
@@ -547,6 +561,17 @@ The annotation types are:
 * **Multiply-add.** As with `f64`, `a * b + c` on `f32` may be one fused multiply-add (one rounding instead of two) unless the program is built with `--strict-math`.
 * **The GPU.** Long maps over `[f32]`, `[i32]`, `[i64]` and `[bool]` with a lot of work per element, including `xs ¨ f` with a pure numeric `f`, can run on the GPU (macOS, Metal), with the results of `--strict-math`. See [design.md](design.md#gpu-kernels).
 * **The other C widths** (`i8`, `i16`, `u16`, `u32`, `u64`, `isize`, `usize`) are still `i64` in Mimic code; they keep their meaning for C functions.
+
+### Complex numbers: `c128` and `c64`
+
+A complex number is written with `j` between its real and imaginary parts, each a number as written anywhere else: `3j4` is 3 + 4i, `¯2j0.5` is −2 + 0.5i, `0j¯1` is −i (`¯` for a negative part, as in `¯3`; `-3j4` is the negation of `3j4`). `math::complex(re, im)` makes one from two floats, and `math::cis(θ)` is cos θ + i sin θ.
+
+* **Two types.** `c128` holds two `f64` (a literal is one), `c64` two `f32`, rounded after every operation as `f32` arithmetic is; an annotation converts (`let s: c64 = 0.1j0.2`, `let zs: [c64] = …`). They are real types: a complex number is a pair of floats in registers, and a list of them stores the pairs one after another, as C's `double _Complex` arrays (16 bytes an element; 8 for `c64`).
+* **Arithmetic.** `+ - × ÷`, negation, `==` and `≠`, with complex or real numbers on either side (a real number is one with an imaginary part of 0): `2.5 × 3j4` is `7.5j10`. Division does not overflow on the way (Smith's method). Complex beats every real type; `c64` against `c128` or `f64` follows the rules of `f32` against `f64`.
+* **No order.** `<`, `<=`, `>`, `>=`, `⌈`, `⌊`, `div`, `%` and the bit operators on a complex number are an error when checking (E0407); compare magnitudes, `math::abs(z) < math::abs(w)`, or parts.
+* **The math module.** `math::re(z)` and `math::im(z)` (the parts, `f64`), `math::conj(z)`, `math::abs(z)` (the magnitude |z|, an `f64`; `∣ z` too), `math::arg(z)` (the angle, `atan2` of the parts), `math::exp(z)` and `math::sqrt(z)` (the principal root: `math::sqrt(¯4j0)` is `0j2`). On a real number `re`, `conj` and `abs` keep their meaning and `im` is 0.
+* **Printing** writes a complex number as its literal: `3j4`, `¯2j0.5`, `1.5j¯1`, each part with the fewest digits that read back as the same number (a zero part as `0`, whatever its sign).
+* **Lists.** `[1j1 2j0 0j¯3]` is a `[c128]`; a list mixing real and complex numbers is complex. `+/` and `×/` add and multiply them, `¨`, `⌽`, `↑`, `↓`, indexing, `xs[i] = z`, `∘.`, `⍉`, `⊠` and `+∙×` take them, and so do `⊗` and `†`. `⌈/`, `⌊/`, `⍋` and `⍒` do not (no order).
 
 ### Generics
 

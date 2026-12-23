@@ -1,0 +1,9 @@
+// expect-error: E0407 operator `>=` is not defined for complex numbers
+module main
+
+// nor do lists of them, element by element
+
+fn main() {
+    let zs = [1j1 2j0]
+    print(zs >= 1)
+}

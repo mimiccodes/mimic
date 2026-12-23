@@ -1,0 +1,10 @@
+// expect-error: E0401 expected f64, found c128
+module main
+
+// a complex number is not a real one: take its part or its magnitude
+
+fn half(x: f64) -> f64 { x / 2.0 }
+
+fn main() {
+    print(half(3j4))
+}
