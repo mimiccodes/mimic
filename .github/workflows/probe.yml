@@ -178,20 +178,6 @@ jobs:
               "$perf" annotate -i perf.data --stdio -s "$sym" 2>/dev/null | grep -v '^\s*0.00' | sort -rn | head -40 || true
             done
           done
-          if [ -n "${{ inputs.base }}" ]; then
-            rm -rf "$HOME/.mimic/cache/run"  # (so the base builds its own)
-            for b in ${{ inputs.profile }}; do
-              exe=$(../base/target/release/mimic build --emit-json bench/$b/main.mim | python -c 'import json,sys; print(json.load(sys.stdin)["artifacts"][0]["path"])')
-              echo "## base $b"
-              MIMIC_THREADS=1 "$perf" stat -e task-clock "$exe" > /dev/null 2> stat.txt; cat stat.txt
-              MIMIC_THREADS=1 "$perf" record -q -F 20000 -o perf.data "$exe" > /dev/null
-              "$perf" report -i perf.data --stdio --no-children --sort sym 2>/dev/null | grep -v '^#' | grep -v '^$' | head -10
-              for sym in $("$perf" report -i perf.data --stdio --no-children --sort sym 2>/dev/null | grep -v '^#' | grep -v '^$' | head -2 | awk '{print $NF}'); do
-                echo "### base $sym"
-                "$perf" annotate -i perf.data --stdio -s "$sym" 2>/dev/null | grep -v '^\s*0.00' | sort -rn | head -40 || true
-              done
-            done
-          fi
 
       # chat_room for Windows on Arm, for the stress job below
       - name: Cross-build chat_room (aarch64-windows)
