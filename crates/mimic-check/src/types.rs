@@ -979,6 +979,11 @@ fn coerce_ty(a: Ty, got: Ty) -> Result<Ty, String> {
             | (Ty::Arr(El::U8, _), Ty::Arr(El::U8 | El::Dyn, _))
     );
     if !ok {
+        // a matrix where a list is declared: say how to declare one
+        if let (Ty::Arr(..), Ty::Shaped(id)) = (a, got) {
+            let rank = shape_dims(id).len();
+            return Err(format!("expected {a}, found {got}: a list has one dimension, this array {rank} (declare it `{}`)", show_shaped(&Ty::of_el(shape_el(id)).to_string(), &vec![0; rank])));
+        }
         return Err(format!("expected {a}, found {got}"));
     }
     Ok(match (a, got) {
