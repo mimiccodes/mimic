@@ -1,0 +1,36 @@
+module main
+
+// backprop: the matrix products of training a layer, mid-size and not
+// square. A batch x (256 × 192) through weights w (192 × 128): the forward
+// product h = x ⊠ w, the weights' gradient ⍉ x ⊠ h (192 × 128) and the
+// input's h ⊠ ⍉ w (256 × 192), 100 steps, each folding the gradients and
+// the first x and w back into x and w (small integers, so every sum is
+// exact and the output the same whatever order a library adds in). Prints
+// the sums of x and w.
+
+fn step(x, w, x0, w0) {
+    let h = x ⊠ w
+    let gw = ⍉ x ⊠ h
+    let gx = h ⊠ ⍉ w
+    // (v % m + m) % m: v mod m, from 0 to m - 1
+    let w2 = ((w + w0 + gw) % 5.0 + 5.0) % 5.0 - 2.0
+    let x2 = ((x + x0 + gx) % 7.0 + 7.0) % 7.0 - 3.0
+    (x2, w2)
+}
+
+fn main() {
+    let (n, d, k) = (256, 192, 128)
+    let x0 = ⍳ (n * d) ¨ (i => 1.0 * ((i * 7 + i div d) % 7 - 3)) ⥊ [n d]
+    let w0 = ⍳ (d * k) ¨ (i => 1.0 * ((i * 3 + i div k) % 5 - 2)) ⥊ [d k]
+    let mut x = x0
+    let mut w = w0
+    let mut s = 0
+    while s < 100 {
+        let (x2, w2) = step(x, w, x0, w0)
+        x = x2
+        w = w2
+        s += 1
+    }
+    print(x ▷ +/ ▷ +/)
+    print(w ▷ +/ ▷ +/)
+}

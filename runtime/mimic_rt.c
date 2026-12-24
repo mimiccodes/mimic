@@ -298,6 +298,7 @@ typedef CONDITION_VARIABLE mim_cond;
 #define cond_init(c) InitializeConditionVariable(c)
 #define cond_wait(c, m) SleepConditionVariableSRW(c, m, INFINITE, 0)
 #define cond_broadcast(c) WakeAllConditionVariable(c)
+#define cond_signal(c) WakeConditionVariable(c)
 #else
 typedef pthread_mutex_t mim_mutex;
 typedef pthread_cond_t mim_cond;
@@ -308,6 +309,7 @@ typedef pthread_cond_t mim_cond;
 #define cond_init(c) pthread_cond_init(c, NULL)
 #define cond_wait(c, m) pthread_cond_wait(c, m)
 #define cond_broadcast(c) pthread_cond_broadcast(c)
+#define cond_signal(c) pthread_cond_signal(c)
 #endif
 
 /* One job at a time, published by the main thread. Workers that pick it up
@@ -469,7 +471,13 @@ static void parallel_for_grain(int64_t n, int64_t grain, mim_task fn, void *ctx)
         __atomic_store_n(&mim_fj_open, 0, __ATOMIC_RELAXED); /* no regions inside */
         g_job = &j;
         g_gen++;
-        cond_broadcast(&g_work);
+        /* as many workers woken as there are chunks besides the one this
+         * thread starts on: a pass of 3 chunks wakes 2, not the whole pool
+         * (all of them then queueing on g_mu to find no chunk left: on 12
+         * cores, as long in the kernel as in the program) */
+        if (nchunks - 1 >= g_nthreads - 1) cond_broadcast(&g_work);
+        else
+            for (int64_t w = 0; w < nchunks - 1; w++) cond_signal(&g_work);
         mutex_unlock(&g_mu);
         t_in_parallel = 1;
         run_chunks(&j, &t_run);
@@ -3636,53 +3644,69 @@ static mim_val *reshape(mim_val *a, mim_val *b) {
 }
 
 /* a ⊠ b: matrix product. Vectors act as a row (left) or a column (right);
- * two vectors give their dot product. Rows of the result run in parallel. */
-typedef struct { const double *x, *y; double *z; int64_t n, k, m; } mm_f_ctx;
-typedef struct { const int64_t *x, *y; int64_t *z; int64_t n, k, m; } mm_i_ctx;
+ * two vectors give their dot product. Either matrix may be read transposed
+ * in place (`⍉ a ⊠ b`, `a ⊠ ⍉ b`): its strides swapped, never copied. */
+typedef struct { const double *x, *y; double *z; int64_t n, k, m, yrs, ycs, rb, nrb; } mm_f_ctx;
+typedef struct { const int64_t *x, *y; int64_t *z; int64_t n, k, m, yrs, ycs, rb, nrb; } mm_i_ctx;
 
-/* The fallback kernel: each task takes a range of 8-column panels of y,
- * packs the panel contiguously (one cache line per step instead of one
- * page) and computes 4×8 tiles of z in registers. Copies of the context in
- * locals + `restrict` let the compiler keep everything in vector registers. */
+/* The fallback kernel. A task is one 8-column panel of y over a block of
+ * rows of x (all of them unless the panels are too few to keep the cores
+ * busy); a task packs its panel contiguously (one cache line per step
+ * instead of one page) unless the task before it packed the same one, and
+ * computes 4×8 tiles of z in registers, each element a sum over p in order
+ * (so neither the split nor the transposes change a result). Element (i, p)
+ * of x is x[i * XRS + p * XCS] (XRS = k, XCS = 1, or for ⍉ x: 1 and n),
+ * (p, j) of y is y[p * yrs + j * ycs]. Copies of the context in locals +
+ * `restrict` let the compiler keep everything in vector registers. */
 #define MM_MR 4
 #define MM_NR 8
-#define MM_KERNEL(NAME, CTX, T, MADD)                                                              \
+#define MM_KERNEL(NAME, CTX, T, MADD, XRS, XCS)                                                    \
     static void NAME(void *vc, int64_t lo, int64_t hi) {                                           \
         const CTX *c = (const CTX *)vc;                                                            \
         const T *restrict x = c->x, *restrict y = c->y;                                            \
         T *restrict z = c->z;                                                                      \
-        const int64_t n = c->n, k = c->k, m = c->m;                                                \
+        const int64_t n = c->n, k = c->k, m = c->m, yrs = c->yrs, ycs = c->ycs;                    \
+        const int64_t rb = c->rb, nrb = c->nrb;                                                    \
         T *pk = (T *)malloc(sizeof(T) * (size_t)(k ? k : 1) * MM_NR);                              \
+        int64_t packed = -1;                                                                       \
         for (int64_t q = lo; q < hi; q++) {                                                        \
-            const int64_t j0 = q * MM_NR, w = m - j0 < MM_NR ? m - j0 : MM_NR;                     \
+            const int64_t panel = q / nrb, i0 = (q % nrb) * rb, i1 = i0 + rb < n ? i0 + rb : n;    \
+            const int64_t j0 = panel * MM_NR, w = m - j0 < MM_NR ? m - j0 : MM_NR;                 \
             if (w == MM_NR) {                                                                      \
-                for (int64_t p = 0; p < k; p++)                                                    \
-                    for (int cc = 0; cc < MM_NR; cc++) pk[p * MM_NR + cc] = y[p * m + j0 + cc];    \
-                int64_t i = 0;                                                                     \
-                for (; i + MM_MR <= n; i += MM_MR) {                                               \
+                if (packed != panel) {                                                             \
+                    for (int64_t p = 0; p < k; p++)                                                \
+                        for (int cc = 0; cc < MM_NR; cc++) pk[p * MM_NR + cc] = y[p * yrs + (j0 + cc) * ycs]; \
+                    packed = panel;                                                                \
+                }                                                                                  \
+                int64_t i = i0;                                                                    \
+                for (; i + MM_MR <= i1; i += MM_MR) {                                              \
                     T acc[MM_MR][MM_NR] = {{0}};                                                   \
-                    const T *x0 = x + i * k;                                                       \
+                    const T *x0 = x + i * (XRS);                                                   \
                     for (int64_t p = 0; p < k; p++) {                                              \
                         const T *yr = pk + p * MM_NR;                                              \
                         for (int r = 0; r < MM_MR; r++) {                                          \
-                            const T xv = x0[r * k + p];                                            \
+                            const T xv = x0[r * (XRS) + p * (XCS)];                                \
                             for (int cc = 0; cc < MM_NR; cc++) acc[r][cc] = MADD(acc[r][cc], xv, yr[cc]); \
                         }                                                                          \
                     }                                                                              \
                     for (int r = 0; r < MM_MR; r++)                                                \
                         for (int cc = 0; cc < MM_NR; cc++) z[(i + r) * m + j0 + cc] = acc[r][cc];  \
                 }                                                                                  \
-                for (; i < n; i++) {                                                               \
+                for (; i < i1; i++) {                                                              \
                     T acc[MM_NR] = {0};                                                            \
                     for (int64_t p = 0; p < k; p++)                                                \
-                        for (int cc = 0; cc < MM_NR; cc++) acc[cc] = MADD(acc[cc], x[i * k + p], pk[p * MM_NR + cc]); \
+                        for (int cc = 0; cc < MM_NR; cc++) acc[cc] = MADD(acc[cc], x[i * (XRS) + p * (XCS)], pk[p * MM_NR + cc]); \
                     for (int cc = 0; cc < MM_NR; cc++) z[i * m + j0 + cc] = acc[cc];               \
                 }                                                                                  \
             } else { /* the last, narrower panel */                                                \
-                for (int64_t i = 0; i < n; i++)                                                    \
+                for (int64_t i = i0; i < i1; i++)                                                  \
                     for (int64_t j = j0; j < m; j++) {                                             \
                         T a = 0;                                                                   \
-                        for (int64_t p = 0; p < k; p++) a = MADD(a, x[i * k + p], y[p * m + j]);   \
+                        /* one multiply-add at a time, as the tiles do (a                          \
+                         * vectorised in-order sum, which a transposed y                           \
+                         * would get, multiplies and adds apart) */                                \
+                        _Pragma("clang loop vectorize(disable)")                                   \
+                        for (int64_t p = 0; p < k; p++) a = MADD(a, x[i * (XRS) + p * (XCS)], y[p * yrs + j * ycs]); \
                         z[i * m + j] = a;                                                          \
                     }                                                                              \
             }                                                                                      \
@@ -3692,8 +3716,10 @@ typedef struct { const int64_t *x, *y; int64_t *z; int64_t n, k, m; } mm_i_ctx;
 
 #define MADD_F(a, x, y) ((a) + (x) * (y))
 #define MADD_I(a, x, y) ((int64_t)((uint64_t)(a) + (uint64_t)(x) * (uint64_t)(y)))
-MM_KERNEL(mm_f_range, mm_f_ctx, double, MADD_F)
-MM_KERNEL(mm_i_range, mm_i_ctx, int64_t, MADD_I)
+MM_KERNEL(mm_f_range, mm_f_ctx, double, MADD_F, k, 1)
+MM_KERNEL(mm_i_range, mm_i_ctx, int64_t, MADD_I, k, 1)
+MM_KERNEL(mm_f_range_t, mm_f_ctx, double, MADD_F, 1, n)
+MM_KERNEL(mm_i_range_t, mm_i_ctx, int64_t, MADD_I, 1, n)
 
 #ifdef MIM_DLBLAS
 typedef void (*dgemm_fn)(int, int, int, int, int, int, double, const double *, int, const double *, int, double, double *, int);
@@ -3796,7 +3822,34 @@ static mim_val *matrix_rows(const mim_val *m) {
     return v;
 }
 
-static mim_val *matmul(mim_val *a, mim_val *b) {
+/* op(a) ⊠ op(b), op ⍉ for the operands flagged in t (1: a, 2: b) */
+static mim_val *matmul_t(mim_val *a, mim_val *b, int t);
+static mim_val *matmul(mim_val *a, mim_val *b) { return matmul_t(a, b, 0); }
+
+/* a matrix of numbers the kernel and BLAS can read transposed in place */
+static int plain_matrix(const mim_val *v) { return v->rank == 2 && IS_NUMDT(v->dtype); }
+
+static mim_val *matmul_t(mim_val *a, mim_val *b, int t) {
+    /* ⍉ of a vector is the vector */
+    if ((t & 1) && a->rank < 2) t &= ~1;
+    if ((t & 2) && b->rank < 2) t &= ~2;
+    int ta = t & 1, tb = (t >> 1) & 1;
+    /* anything else read transposed (rows, complex, a mismatch to report
+     * in the transposed shapes): transposed first, as `⍉` alone does */
+    if (t) {
+        int other = (ta && !plain_matrix(a)) || (tb && !plain_matrix(b)) || IS_CPLX(a->dtype) || IS_CPLX(b->dtype) || !(plain_matrix(a) || (a->rank == 1 && IS_NUMDT(a->dtype))) || !(plain_matrix(b) || (b->rank == 1 && IS_NUMDT(b->dtype)));
+        if (!other) {
+            int64_t ka = a->rank == 2 ? dim_of(a, ta ? 0 : 1) : a->len, kb = b->rank == 2 ? dim_of(b, tb ? 1 : 0) : b->len;
+            other = ka != kb;
+        }
+        if (other) {
+            mim_val *ra = ta ? transpose(a) : a, *rb = tb ? transpose(b) : b;
+            mim_val *p = matmul_t(ra, rb, 0);
+            if (ta) mim_release(ra);
+            if (tb) mim_release(rb);
+            return p;
+        }
+    }
     /* lists of rows (`a +∙× b` whose shapes were known only when the
      * program ran): as matrices, and the product as rows again */
     mim_val *ra = rows_matrix(a), *rb = rows_matrix(b);
@@ -3812,8 +3865,9 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
     if (IS_HANDLES(a) || IS_HANDLES(b) || a->dtype == MIM_CHAR || b->dtype == MIM_CHAR)
         mim_panic("⊠ (matmul) works on arrays of numbers");
     if (a->rank == 0 || b->rank == 0 || a->rank > 2 || b->rank > 2) mim_panic("⊠ (matmul) multiplies vectors and matrices");
-    int64_t n = a->rank == 2 ? dim_of(a, 0) : 1, k = a->rank == 2 ? dim_of(a, 1) : a->len;
-    int64_t k2 = b->rank == 2 ? dim_of(b, 0) : b->len, m = b->rank == 2 ? dim_of(b, 1) : 1;
+    /* x is n × k, y k × m, as read (a transposed one stored k × n, m × k) */
+    int64_t n = a->rank == 2 ? dim_of(a, ta) : 1, k = a->rank == 2 ? dim_of(a, 1 - ta) : a->len;
+    int64_t k2 = b->rank == 2 ? dim_of(b, tb) : b->len, m = b->rank == 2 ? dim_of(b, 1 - tb) : 1;
     if (k != k2) {
         char buf[200], sa[80], sb[80];
         fmt_shape(sa, sizeof sa, a);
@@ -3831,12 +3885,15 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
     if (a->rank == 2) dims[R++] = n;
     if (b->rank == 2) dims[R++] = m;
 #ifdef MIM_DLBLAS
+    /* BLAS row-major arguments: 111 = as stored, 112 = transposed; the
+     * leading dimension is the stored row's length */
+    int bta = ta ? 112 : 111, btb = tb ? 112 : 111, lda = (int)(ta ? n : k), ldb = (int)(tb ? k : m);
     /* large f32 products: the platform BLAS in f32 (on Apple: the matrix units) */
     if (f32 && n * k * m >= 32768 && n < INT32_MAX && k < INT32_MAX && m < INT32_MAX) {
         sgemm_fn g = blas_sgemm();
         if (g) {
             mim_val *r = R == 0 ? alloc(MIM_F32, 0, 1) : alloc_shaped(MIM_F32, R, dims);
-            g(101, 111, 111, (int)n, (int)m, (int)k, 1.0f, (const float *)a->data, (int)k, (const float *)b->data, (int)m, 0.0f, (float *)r->data, (int)m);
+            g(101, bta, btb, (int)n, (int)m, (int)k, 1.0f, (const float *)a->data, lda, (const float *)b->data, ldb, 0.0f, (float *)r->data, (int)m);
             return r;
         }
     }
@@ -3851,23 +3908,47 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
     if (f && n * k * m >= 32768 && n < INT32_MAX && k < INT32_MAX && m < INT32_MAX) {
         dgemm_fn g = blas_dgemm();
         if (g) {
-            /* 101 = row-major, 111 = no transpose */
-            g(101, 111, 111, (int)n, (int)m, (int)k, 1.0, (const double *)x, (int)k, (const double *)y, (int)m, 0.0, (double *)r->data, (int)m);
+            g(101, bta, btb, (int)n, (int)m, (int)k, 1.0, (const double *)x, lda, (const double *)y, ldb, 0.0, (double *)r->data, (int)m);
             done = 1;
         }
     }
 #endif
     if (!done) {
-        /* tasks are 8-column panels; about 256k multiply-adds per task */
-        int64_t panels = (m + MM_NR - 1) / MM_NR, per = n * k * MM_NR;
-        int64_t grain = per > 0 ? (262144 + per - 1) / per : panels;
+        /* Tasks are an 8-column panel over a block of rows; chunks of
+         * about 256k multiply-adds (up to 8 a core; a smaller product runs
+         * on one). The rows are split only when the panels are fewer than
+         * the chunks (a product with few columns, or a mid-size one on many
+         * cores: split by panels alone, 128 × 128 × 16 made 2 tasks and
+         * kept 2 cores busy), in blocks of 16 rows or more, so packing a
+         * panel again for each stays cheap. */
+        int64_t panels = (m + MM_NR - 1) / MM_NR, work = n * k * m;
+        int64_t chunks = 1;
+        if (g_nthreads > 1) {
+            chunks = (work + 262143) / 262144;
+            if (chunks > 8 * (int64_t)g_nthreads) chunks = 8 * (int64_t)g_nthreads;
+            if (chunks < 1) chunks = 1; /* (an empty product) */
+        }
+        int64_t nrb = 1;
+        if (panels < chunks) {
+            nrb = (chunks + panels - 1) / panels;
+            if (nrb > n / 16) nrb = n / 16;
+            if (nrb < 1) nrb = 1;
+        }
+        int64_t rb = (n + nrb - 1) / nrb;
+        rb = (rb + MM_MR - 1) / MM_MR * MM_MR;
+        if (rb < 1) rb = 1;
+        nrb = (n + rb - 1) / rb;
+        if (nrb < 1) nrb = 1;
+        int64_t tasks = panels * nrb, grain = (tasks + chunks - 1) / chunks;
         if (grain < 1) grain = 1;
+        /* (p, j) of y: y[p * m + j], or of ⍉ y (stored m × k): y[j * k + p] */
+        int64_t yrs = tb ? 1 : m, ycs = tb ? k : 1;
         if (f) {
-            mm_f_ctx c = {(const double *)x, (const double *)y, (double *)r->data, n, k, m};
-            parallel_for_grain(panels, grain, mm_f_range, &c);
+            mm_f_ctx c = {(const double *)x, (const double *)y, (double *)r->data, n, k, m, yrs, ycs, rb, nrb};
+            parallel_for_grain(tasks, grain, ta ? mm_f_range_t : mm_f_range, &c);
         } else {
-            mm_i_ctx c = {(const int64_t *)x, (const int64_t *)y, (int64_t *)r->data, n, k, m};
-            parallel_for_grain(panels, grain, mm_i_range, &c);
+            mm_i_ctx c = {(const int64_t *)x, (const int64_t *)y, (int64_t *)r->data, n, k, m, yrs, ycs, rb, nrb};
+            parallel_for_grain(tasks, grain, ta ? mm_i_range_t : mm_i_range, &c);
         }
     }
     if (oa) free(x);
@@ -3881,6 +3962,10 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
     }
     return r;
 }
+
+/* op(a) ⊠ op(b) (`⍉ a ⊠ b`, `a ⊠ ⍉ b`, `⍉ a ⊠ ⍉ b`): t 1 reads a
+ * transposed, 2 b, 3 both; the operands borrowed, as mim_prim2's */
+mim_val *mim_matmul_t(mim_val *a, mim_val *b, int32_t t) { return matmul_t(a, b, t & 3); }
 
 /* +/ ×/ ⌈/ ⌊/ of a list of integers (or bytes, or truth values) to a
  * number in a register: a short one reduced right here, nothing boxed (`all`

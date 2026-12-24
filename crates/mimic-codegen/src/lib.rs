@@ -696,6 +696,15 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
 
 /// Record a decision, when `plan` is listening.
 /// Whether `p` is a text literal laid out by `lit_text` (immortal).
+/// `⍉ m` (the runtime's transpose, of a matrix whose shape is known only
+/// when the program runs): `m`, which a matrix product reads transposed.
+fn transposed(e: &Expr) -> Option<&Expr> {
+    match &e.kind {
+        ExprKind::Prim { prim: Prim::Transpose, args } if args.len() == 1 => Some(&args[0]),
+        _ => None,
+    }
+}
+
 fn lit_text_ptr(p: PointerValue) -> bool {
     use inkwell::llvm_sys::core::{LLVMGetOperand, LLVMGetValueName2, LLVMIsAGetElementPtrInst, LLVMIsAGlobalVariable, LLVMIsGlobalConstant};
     let mut v = inkwell::values::AsValueRef::as_value_ref(&p);
@@ -3419,6 +3428,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_retain" | "mim_release" | "mim_panic" => void.fn_type(&[p], false),
             "mim_rc_inline_free" => void.fn_type(&[], false),
             "mim_binop" | "mim_prim2" => ptr.fn_type(&[i32t, p, p], false),
+            "mim_matmul_t" => ptr.fn_type(&[p, p, i32t], false),
             "mim_unop" | "mim_prim1" => ptr.fn_type(&[i32t, p], false),
             "mim_index" | "mim_text_add_own" | "mim_take_push" => ptr.fn_type(&[p, p], false),
             "mim_text_add_char_own" => ptr.fn_type(&[p, i64t], false),
@@ -11075,6 +11085,29 @@ impl<'ctx> Cg<'ctx, '_> {
                     let r = self.call_rt_ptr("mim_fill", &[self.i32c(dt), n.into(), bits.into()])?;
                     return self.as_ty(r, ty, "primitive result");
                 }
+                // `⍉ a ⊠ b`, `a ⊠ ⍉ b`: the product reads the matrix
+                // transposed in place (the kernel's and BLAS's transpose
+                // flags), never copying it
+                if *prim == Prim::MatMul
+                    && args.len() == 2
+                    && let (l, r) = (transposed(&args[0]), transposed(&args[1]))
+                    && (l.is_some() || r.is_some())
+                {
+                    self.note(
+                        e.span,
+                        "parallel",
+                        "a matrix product of a transposed matrix: read in place, through the same kernel or BLAS as `⊠` (their transpose flags), the transposed copy never made".into(),
+                    );
+                    let a = self.expr(l.unwrap_or(&args[0]))?;
+                    let a = self.boxed(a)?;
+                    let b = self.expr(r.unwrap_or(&args[1]))?;
+                    let b = self.boxed(b)?;
+                    let t = i32::from(l.is_some()) | (i32::from(r.is_some()) << 1);
+                    let res = self.call_rt_ptr("mim_matmul_t", &[self.basic(a).into(), self.basic(b).into(), self.i32c(t)])?;
+                    self.drop_tmp(b)?;
+                    self.drop_tmp(a)?;
+                    return self.as_ty(res, ty, "primitive result");
+                }
                 let a = self.expr(&args[0])?;
                 // +/ ×/ ⌈/ ⌊/ of a short list kept in registers: folded there,
                 // in the runtime's order (left to right, wrapping), not put
@@ -11195,7 +11228,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.note(
                             e.span,
                             "parallel",
-                            "a matrix product: of floats, with 32,768 multiply-adds or more, through the platform's BLAS (Accelerate on Apple, on its matrix units; OpenBLAS on Linux when installed), else Mimic's own kernel, its columns split over the cores".into(),
+                            "a matrix product: of floats, with 32,768 multiply-adds or more, through the platform's BLAS (Accelerate on Apple, on its matrix units; OpenBLAS on Linux when installed), else Mimic's own kernel, its columns (and, when they are few, its rows) split over the cores".into(),
                         );
                     }
                     let b = self.expr(&args[1])?;

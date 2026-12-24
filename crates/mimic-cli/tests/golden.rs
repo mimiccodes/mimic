@@ -1023,6 +1023,14 @@ fn where_code_runs() {
     let out = mimic().args(["why", "forward", "--in"]).arg(&m).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("l.w ⊠ x") && text.contains("matrix product") && text.contains("BLAS"), "{text}");
+    // a transposed operand, written in place or through a `let` used once
+    // by the product: read in place, the transposed copy never made
+    let t = dir.join("t.mim");
+    std::fs::write(&t, "module main\n\nfn grad(x, dy) {\n    let xt = ⍉ x\n    xt ⊠ dy\n}\n\nfn main() {\n    let x = ⍳ 6 ¨ (i => 1.0 * i) ⥊ [3 2]\n    print(grad(x, x))\n    print(x ⊠ ⍉ x)\n}\n").unwrap();
+    let out = mimic().args(["why", "--json", "--in"]).arg(&t).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let read_in_place = |code: &str| v.as_array().unwrap().iter().any(|d| d["code"].as_str().unwrap().contains(code) && d["why"].as_str().unwrap().contains("transposed copy never made"));
+    assert!(read_in_place("xt ⊠ dy") && read_in_place("x ⊠ ⍉ x"), "{v}");
     // where code falls back to dynamic types, with the reason
     let d = dir.join("d.mim");
     std::fs::write(&d, "module main\n\nfn main() {\n    let seen = []\n    let mixed = [1 \"two\" 3]\n    print(\"{≢ seen} {≢ mixed}\")\n}\n").unwrap();
