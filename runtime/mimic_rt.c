@@ -5447,11 +5447,13 @@ void mim_check_type(mim_val *v, int32_t ty, const char *what) {
 /* A value given where an array of rank 2 or more is declared (`want`, as
  * written: `[f64 × _ × 3]`): of rank `rank`, its elements of kind `dt`
  * (MIM_I64, MIM_F64 or MIM_BOOL: integers given for floats were converted
- * by the compiled code first), and each dimension
+ * by the compiled code first; `loose`: before that conversion, so they are
+ * taken here and a wrong rank named with what the value held), and each dimension
  * `dims[k]` that is known (> 0) the same; else the program stops. */
-void mim_check_shape(mim_val *v, int32_t dt, int32_t rank, const int64_t *dims, const char *want, const char *what) {
+void mim_check_shape(mim_val *v, int32_t dt, int32_t rank, const int64_t *dims, const char *want, const char *what, int32_t loose) {
     MEMCHECK(v, "read");
-    int ok = v && v->rank == rank && rank >= 2 && v->dtype == dt;
+    int ok = v && v->rank == rank && rank >= 2
+        && (v->dtype == dt || (loose && ((dt == MIM_F64 && (v->dtype == MIM_I64 || v->dtype == MIM_BOOL)) || (dt == MIM_I64 && v->dtype == MIM_BOOL))));
     for (int k = 0; ok && k < rank; k++)
         if (dims[k] > 0 && SHAPE(v)[k] != dims[k]) ok = 0;
     if (ok) return;

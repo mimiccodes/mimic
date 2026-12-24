@@ -3060,12 +3060,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let b = self.boxed(v)?;
             let V::P(p, _) = b else { return Ok(b) };
             let i64t = self.ctx.i64_type();
-            let dims: Vec<_> = types::shape_dims(id).iter().map(|d| i64t.const_int(*d as u64, false)).collect();
-            let arr = i64t.const_array(&dims);
-            let g = self.module.add_global(arr.get_type(), None, "mim.dims");
-            g.set_linkage(Linkage::Internal);
-            g.set_initializer(&arr);
-            g.set_constant(true);
+            let dims = types::shape_dims(id);
             let dt = match el {
                 El::F64 => 1,
                 El::Bool => 2,
@@ -3092,9 +3087,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.b.build_unconditional_branch(check).s()?;
             }
             self.b.position_at_end(check);
-            let want = self.cstring(&t.to_string())?;
-            let w = self.cstring(what)?;
-            self.call_rt("mim_check_shape", &[p.into(), self.i32c(dt), self.i32c(dims.len() as i32), self.gaddr(g).into(), want.into(), w.into()])?;
+            self.check_shape(p, t, what, false)?;
             self.b.build_unconditional_branch(done).s()?;
             self.b.position_at_end(done);
             return Ok(b);
@@ -3171,6 +3164,30 @@ impl<'ctx> Cg<'ctx, '_> {
             (Ty::Bool, V::I(_) | V::F(_)) => Ok(V::B(self.truth(v)?)),
             _ => self.boxed(v),
         }
+    }
+
+    /// The runtime's check of a value given where an array of rank 2 or
+    /// more (`t`) is declared: its rank, elements and known dimensions; with
+    /// `loose`, integers taken for floats (before they are converted, so a
+    /// wrong rank is reported with the elements the value held).
+    fn check_shape(&self, p: PointerValue<'ctx>, t: Ty, what: &str, loose: bool) -> R<()> {
+        let Ty::Shaped(id) = t else { return Ok(()) };
+        let i64t = self.ctx.i64_type();
+        let dims: Vec<_> = types::shape_dims(id).iter().map(|d| i64t.const_int(*d as u64, false)).collect();
+        let arr = i64t.const_array(&dims);
+        let g = self.module.add_global(arr.get_type(), None, "mim.dims");
+        g.set_linkage(Linkage::Internal);
+        g.set_initializer(&arr);
+        g.set_constant(true);
+        let dt = match types::shape_el(id) {
+            El::F64 => 1,
+            El::Bool => 2,
+            _ => 0,
+        };
+        let want = self.cstring(&t.to_string())?;
+        let w = self.cstring(what)?;
+        self.call_rt("mim_check_shape", &[p.into(), self.i32c(dt), self.i32c(dims.len() as i32), self.gaddr(g).into(), want.into(), w.into(), self.i32c(loose as i32)])?;
+        Ok(())
     }
 
     /// A value as an f32 (rounded, as the runtime's `(float)` of a double)
@@ -3508,7 +3525,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_as_f64" => self.ctx.f64_type().fn_type(&[p], false),
             "mim_cstr" | "mim_dataptr" | "mim_from_cstr" => ptr.fn_type(&[p], false),
             "mim_check_type" => void.fn_type(&[p, i32t, p], false),
-            "mim_check_shape" => void.fn_type(&[p, i32t, i32t, p, p, p], false),
+            "mim_check_shape" => void.fn_type(&[p, i32t, i32t, p, p, p, i32t], false),
             "mim_is_type" => self.ctx.i32_type().fn_type(&[p, i32t], false),
             "mim_rt_init" => void.fn_type(&[i32t, p], false),
             "mim_rt_ensure" => void.fn_type(&[], false),
@@ -8622,6 +8639,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let ok = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
         self.b.build_conditional_branch(ok, done, slow).s()?;
         self.b.position_at_end(slow);
+        self.check_shape(p, to, what, true)?;
         let r = self.call_rt_ptr("mim_vec_as", &[p.into(), self.i32c(dt as i32)])?;
         let r = self.basic(r).into_pointer_value();
         let slow_end = self.b.get_insert_block().unwrap();
@@ -8667,6 +8685,9 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             (Some(w), true, V::P(..)) => {
                 let b = self.boxed(v)?;
+                if let V::P(p, _) = b {
+                    self.check_shape(p, to, what, true)?;
+                }
                 let r = self.call_rt_ptr("mim_vec_as", &[self.basic(b).into(), self.i32c(w)])?;
                 self.drop_tmp(b)?;
                 r

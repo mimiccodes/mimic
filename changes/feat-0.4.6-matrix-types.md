@@ -3,4 +3,5 @@ Added
 
 Gaps
 - set gaps | Matrices are typed only at run time: a function cannot declare that it takes one | ✅ 0.4.6: `[f64 × _ × _]`, `[i64 × 3 × 3]` (one `×` per dimension, `_` for one not known), the type of what `⥊`, `⍉`, `⊠`, `⌹` and `linalg::` make (`tests/fixtures/run/shaped_params.mim`, `run/shaped_linalg.mim`, `fail/shaped_*`)
-- add gaps | Found by a user's machine-learning project | Dimensions of a matrix type cannot be named to say two must agree (`fn mul(a: [f64 × n × k], b: [f64 × k × m]) -> [f64 × n × m]`): only a number or `_` | write the sizes as numbers, or check them in the function | 0.4.7 (shapes II, approved by the owner 2026-12-24)
+- add gaps | Found by a user's machine-learning project | Dimensions of a matrix type cannot be named to say two must agree (`fn mul(a: [f64 × n × k], b: [f64 × k × m]) -> [f64 × n × m]`): only a number or `_` | write the sizes as numbers, or check them in the function | 0.4.7 (shapes II)
+- add gaps | Found by reviews of compiler changes | Matrix operations inside a function (`m[i, j]`, `⊠`, `⍉`, elementwise operations on `[f64 × _ × _]`) are left to the old code generator, so such functions still show in `MIMIC_IR=why` ("it only leaves expressions to the old path"); they compile typed, `m[i, j]` read in place. Found adding matrix types, 2026-12-24 | none | 0.4.8 (with `MIMIC_IR=why` empty on the corpus)

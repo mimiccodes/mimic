@@ -1,4 +1,4 @@
-// expect-panic: expected [f64 × _ × _], found [f64 × 2 × 2 × 2]
+// expect-panic: expected [f64 × _ × _], found [i64 × 2 × 2 × 2]
 module main
 
 // a value whose type is known only when running is checked where it is given
