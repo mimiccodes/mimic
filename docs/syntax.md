@@ -196,7 +196,7 @@ fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }   // a function type
 | `⍉` | `transpose` | 1 | reverse the axes: rows ↔ columns |
 | `⊠` | `matmul` | 2 | matrix product; a vector acts as a row (left) or a column (right) |
 
-`⌈` and `⌊` on their own are max and min. Followed by `/` (`⌈/`, `⌊/`), they are the reductions. Likewise `∧` and `∨` are and and or, and `∧/` and `∨/` reduce a list of booleans (the glyph spellings of `all` and `any`).
+`⌈` and `⌊` on their own are max and min. Followed by `/` (`⌈/`, `⌊/`), they are the reductions. Likewise `∧` and `∨` are and and or, and `∧/` and `∨/` reduce a list of booleans (the glyph spellings of `all` and `any`). Like `+/`, every reduction folds the last axis: of a matrix made by `⥊`, each row (`[true false true true] ⥊ [2 2] ▷ ∧/` is `[false true]`). Of numbers, `∧/` and `∨/` ask whether they are not 0.
 
 Arithmetic and comparison broadcast a scalar against a vector, and work elementwise on two vectors of equal length.
 
