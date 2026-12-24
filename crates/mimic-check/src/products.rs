@@ -6,10 +6,10 @@
 //!
 //! Shapes: a vector is a list of numbers (`[f64]`), a matrix a list of
 //! lists of numbers (`[[f64]]`: one list a row) or a matrix the runtime
-//! knows the shape of (`⥊`, `⍉`, `⊠`: a dynamic type here, its rank
-//! checked when the program runs).
+//! knows the shape of (`⥊`, `⍉`, `⊠`: `[f64 × _ × _]`, or a dynamic type;
+//! lowered as the runtime's, its result typed when its type is known).
 
-use crate::types::{El, Ty, no_lens, rows_id, rows_of, show};
+use crate::types::{El, Ty, no_lens, rows_id, rows_of, shape_dims, shaped_ty, show};
 use crate::Program;
 use mimic_syntax::ast::*;
 use mimic_syntax::glyphs::Prim;
@@ -40,7 +40,8 @@ fn shape(t: Ty) -> Shape {
             _ => Shape::Other,
         },
         Ty::Arr(e, n) if num(e) => Shape::Vec(e, n),
-        Ty::Dyn | Ty::Never | Ty::Arr(El::Dyn, _) => Shape::Unknown,
+        // (a matrix made by `⥊`: its shape is the runtime's)
+        Ty::Dyn | Ty::Never | Ty::Arr(El::Dyn, _) | Ty::Shaped(..) => Shape::Unknown,
         _ => Shape::Other,
     }
 }
@@ -48,7 +49,7 @@ fn shape(t: Ty) -> Shape {
 /// A list a function can be applied over: any list (numbers, texts,
 /// records), or not known.
 fn listish(t: Ty) -> bool {
-    matches!(t, Ty::Arr(..) | Ty::Dyn | Ty::Never) && t != Ty::Arr(El::Char, 0)
+    matches!(t, Ty::Arr(..) | Ty::Shaped(..) | Ty::Dyn | Ty::Never) && t != Ty::Arr(El::Char, 0)
 }
 
 fn float(e: El) -> bool {
@@ -88,7 +89,7 @@ fn opref(e: &Expr) -> Option<BinOp> {
 }
 
 /// The rank of a list whose type is known: 1, 2 for a list of lists, …
-/// (a matrix made by `⥊` has a dynamic type: its rank is the runtime's).
+/// (a matrix made by `⥊` is lowered as the runtime's: its cells are the runtime's).
 fn list_rank(t: Ty) -> Option<i64> {
     match t {
         Ty::Arr(El::Rows(x), _) => list_rank(rows_of(x)).map(|r| r + 1),
@@ -178,6 +179,25 @@ pub fn arg_error(p: &Program, prim: Prim, args: &[Expr], tys: &[Ty]) -> Option<(
 /// argument).
 pub fn result_ty(prim: Prim, args: &[Expr], tys: &[Ty]) -> Ty {
     let t = |i: usize| tys.get(i).copied().unwrap_or(Ty::Dyn);
+    // a matrix made by `⥊` (`[f64 × _ × _]`): the runtime's kernels, typed
+    let matrix = |x: Ty| matches!(x, Ty::Shaped(d) if shape_dims(d).len() == 2);
+    match prim {
+        Prim::Solve if matrix(t(tys.len() - 1)) => {
+            let Ty::Shaped(d) = t(tys.len() - 1) else { unreachable!() };
+            if tys.len() == 1 {
+                return shaped_ty(El::F64, &shape_dims(d));
+            }
+            return match t(0) {
+                Ty::Shaped(e) if shape_dims(e).len() == 2 => shaped_ty(El::F64, &shape_dims(e)),
+                Ty::Arr(e, _) if num(e) => Ty::Arr(El::F64, 0),
+                _ => Ty::Dyn,
+            };
+        }
+        Prim::Inner if (matrix(t(0)) || matrix(t(3))) && args.get(1).and_then(opref) == Some(BinOp::Add) && args.get(2).and_then(opref) == Some(BinOp::Mul) => {
+            return crate::types::shaped_prim(Prim::MatMul, t(0), t(3)).unwrap_or(Ty::Dyn);
+        }
+        _ => {}
+    }
     match prim {
         Prim::Outer => match (shape(t(0)), args.get(1).and_then(opref), shape(t(2))) {
             (Shape::Vec(a, _), Some(op), Shape::Vec(b, _)) => op_el(op, a, b).map(rows).unwrap_or(Ty::Dyn),

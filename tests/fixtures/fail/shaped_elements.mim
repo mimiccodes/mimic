@@ -1,0 +1,8 @@
+// expect-error: E0217 an array of 2 dimensions holds numbers or truth values (`i64`, `f64`, `bool`), not `str`
+module main
+
+fn f(m: [str × _ × _]) -> i64 { 0 }
+
+fn main() {
+    print(f(0))
+}

@@ -1593,7 +1593,7 @@ fn mentions_any(t: &Type, names: &[String]) -> bool {
     match t {
         Type::Named(n, _) => names.contains(n),
         Type::App(n, ts, _) => names.contains(n) || ts.iter().any(|x| mentions_any(x, names)),
-        Type::Array(x, _) | Type::Sized(x, _, _) | Type::Ptr(x, _) => mentions_any(x, names),
+        Type::Array(x, _) | Type::Sized(x, _, _) | Type::Shaped(x, _, _) | Type::Ptr(x, _) => mentions_any(x, names),
         Type::Map(a, b, _) => mentions_any(a, names) || mentions_any(b, names),
         Type::Tuple(ts, _) => ts.iter().any(|x| mentions_any(x, names)),
         Type::Fn(ps, r, _) => ps.iter().any(|x| mentions_any(x, names)) || r.as_deref().is_some_and(|x| mentions_any(x, names)),

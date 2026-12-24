@@ -24,6 +24,9 @@ use crate::codes as C;
 use crate::lexer::{StrPart, Tok, Token, keyword, lex};
 use crate::{Diag, Span};
 
+/// The element types an array of rank 2 or more (`[f64 × _ × _]`) holds.
+const SHAPED_ELEMS: &[&str] = &["i64", "f64", "bool", "i8", "i16", "u8", "u16", "u32", "u64", "isize", "usize"];
+
 /// Type and variant names start with an uppercase letter; that one rule keeps
 /// `Inc` (a variant) apart from `x` (a variable) and `User { … }` (a record)
 /// apart from `if flag { … }` (a block).
@@ -949,17 +952,32 @@ impl Parser {
                 return Ok(Type::Map(Box::new(inner), Box::new(v), s));
             }
             // `[i64 × 9]` (`[i64 * 9]`): the length in the type
-            if self.eat(&Tok::Star) {
-                let at = self.span();
-                let Tok::Int(n) = self.peek_tok().tok.clone() else {
-                    return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list's length is a whole number: `[i64 × 9]`", at));
-                };
-                if n < 1 {
-                    return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list holds at least one element", at));
+            // `[f64 × _ × _]`, `[f64 × 3 × 3]`: an array of rank 2 or more
+            // (made by `⥊`), each dimension a whole number or `_` (not known)
+            if self.at(&Tok::Star) {
+                let mut dims: Vec<u64> = Vec::new();
+                while self.eat(&Tok::Star) {
+                    let at = self.span();
+                    match self.peek_tok().tok.clone() {
+                        Tok::Int(n) if n >= 1 => dims.push(n as u64),
+                        Tok::Int(_) => return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list holds at least one element", at)),
+                        Tok::Ident(u) if u == "_" => dims.push(0),
+                        _ => return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list's length is a whole number: `[i64 × 9]` (an array's dimension also `_`: `[f64 × _ × _]`)", at)),
+                    }
+                    self.next();
                 }
-                self.next();
                 self.expect(&Tok::RBracket)?;
-                return Ok(Type::Sized(Box::new(inner), n as u64, s.to(self.prev_span())));
+                let sp = s.to(self.prev_span());
+                return Ok(match dims[..] {
+                    [0] => Type::Array(Box::new(inner), sp),
+                    [n] => Type::Sized(Box::new(inner), n, sp),
+                    _ => {
+                        if !matches!(&inner, Type::Named(n, _) if SHAPED_ELEMS.contains(&n.as_str())) {
+                            return Err(Diag::new(&C::BAD_SIZED_LIST, format!("an array of {} dimensions holds numbers or truth values (`i64`, `f64`, `bool`), not `{inner}`", dims.len()), inner.span()));
+                        }
+                        Type::Shaped(Box::new(inner), dims, sp)
+                    }
+                });
             }
             self.expect(&Tok::RBracket)?;
             return Ok(Type::Array(Box::new(inner), s));
@@ -1740,7 +1758,7 @@ impl Parser {
             Type::Named(n, _) | Type::App(n, _, _) => {
                 n.split("::").last().is_some_and(|l| l.starts_with(|c: char| c.is_ascii_uppercase())) || BUILTIN.contains(&n.as_str())
             }
-            Type::Array(..) | Type::Sized(..) | Type::Map(..) | Type::Tuple(..) => true,
+            Type::Array(..) | Type::Sized(..) | Type::Shaped(..) | Type::Map(..) | Type::Tuple(..) => true,
             _ => false,
         };
         let attempt = (|| {

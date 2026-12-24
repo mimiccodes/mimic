@@ -1,0 +1,14 @@
+// expect-panic: expected [f64 × _ × _], found [f64 × 2 × 2 × 2]
+module main
+
+// a value whose type is known only when running is checked where it is given
+
+fn trace(m: [f64 × _ × _]) -> f64 { m[0, 0] + m[1, 1] }
+
+fn some(k: i64) {
+    if k > 0 { ⍳ 8 ⥊ [2 2 2] } else { 0 }
+}
+
+fn main() {
+    print(trace(some(parse_int("3") else { 0 })))
+}
