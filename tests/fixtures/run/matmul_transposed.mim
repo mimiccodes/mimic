@@ -1,0 +1,94 @@
+module main
+
+// ⍉ a ⊠ b, a ⊠ ⍉ b and ⍉ a ⊠ ⍉ b: the product reads the transposed matrix
+// in place (never copied), and gives what the copy would. Integers and
+// floats, square and not, Mimic's kernel (small) and BLAS where used (large),
+// and a `let` of a transpose used once by ⊠.
+
+fn backward(x, dy) {
+    let xt = ⍉ x
+    xt ⊠ dy
+}
+
+fn forward_t(x, w) {
+    let wt = ⍉ w
+    let h = x ⊠ wt
+    h
+}
+
+fn both(a, b) {
+    let at = ⍉ a
+    let bt = ⍉ b
+    at ⊠ bt
+}
+
+// a transpose used twice is made once (and read as a copy)
+fn twice(a, b) {
+    let at = ⍉ a
+    (at ⊠ b, at)
+}
+
+fn check(got, want) {
+    print(got ≡ want)
+}
+
+fn main() {
+    // integers: 3 × 2 and 3 × 4
+    let a = ⍳ 6 ⥊ [3 2]
+    let b = ((⍳ 12) % 5 - 2) ⥊ [3 4]
+    print(⍉ a ⊠ b)
+    print(backward(a, b))
+    let c = ((⍳ 8) * 3 % 7) ⥊ [4 2]
+    print(b ⊠ ⍉ (((⍳ 12) % 4) ⥊ [3 4]))
+    print(c ⊠ ⍉ a)
+    print(forward_t(c, a))
+    print(⍉ b ⊠ ⍉ (((⍳ 12) % 3) ⥊ [4 3]))
+    print(both(b, ((⍳ 12) % 3) ⥊ [4 3]))
+    let (p, at) = twice(a, b)
+    print(p)
+    print(at)
+    // a vector on either side: ⍉ of a vector is the vector
+    print([1 2 3] ⊠ ⍉ ((⍳ 6) ⥊ [2 3]))
+    print(⍉ ((⍳ 6) ⥊ [2 3]) ⊠ [1 2])
+    print(⍉ [1 2] ⊠ ((⍳ 6) ⥊ [2 3]))
+    // nothing to sum over: zeros
+    let e0 = ((⍳ 0) * 1.0) ⥊ [0 3]
+    print(⍉ e0 ⊠ (((⍳ 0) * 1.0) ⥊ [0 4]))
+    // floats, small: the kernel's edge tiles (5 × 7, 7 × 11)
+    let x = ((⍳ 35) % 9 * 0.5 - 1.25) ⥊ [7 5]
+    let y = ((⍳ 77) % 4 - 1.5) ⥊ [7 11]
+    print(⍉ x ⊠ y ▷ +/)
+    print(backward(x, y) ▷ +/)
+    let z = ((⍳ 77) % 6 * 0.75) ⥊ [11 7]
+    print(⍉ x ⊠ ⍉ z ▷ +/)
+    print(y ⊠ z ▷ +/)
+    print(x ⊠ ⍉ (((⍳ 15) * 0.5) ⥊ [3 5]) ▷ +/)
+    // floats, large enough for BLAS where there is one: 70 × 90 and 70 × 50
+    let u = ((⍳ 6300) % 13 * 0.5 - 2.75) ⥊ [70 90]
+    let v = ((⍳ 3500) % 11 * 0.25 - 1.0) ⥊ [70 50]
+    let g = ⍉ u ⊠ v
+    print(⍴ g)
+    print(g ▷ +/ ▷ +/)
+    let ut = ⍉ u
+    let ut2 = ut
+    check(g, ut2 ⊠ v)
+    let w = ((⍳ 4500) % 7 * 0.5 - 1.5) ⥊ [50 90]
+    let h = u ⊠ ⍉ w
+    print(⍴ h)
+    print(h ▷ +/ ▷ +/)
+    let wt = ⍉ w
+    let wt2 = wt
+    check(h, u ⊠ wt2)
+    let k = ⍉ v ⊠ ⍉ (((⍳ 6300) % 5 * 0.5) ⥊ [90 70])
+    print(⍴ k)
+    print(k ▷ +/ ▷ +/)
+    // integers, large: the kernel's row blocks and panels
+    let m = ((⍳ 9000) % 17 - 8) ⥊ [60 150]
+    let q = ((⍳ 6000) % 9 - 4) ⥊ [60 100]
+    let r = ⍉ m ⊠ q
+    print(⍴ r)
+    print(r ▷ +/ ▷ +/)
+    let mt = ⍉ m
+    let mt2 = mt
+    check(r, mt2 ⊠ q)
+}

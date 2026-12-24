@@ -303,7 +303,7 @@ How matrices behave:
 * **Storage.** Elements are stored flat in row-major order, so elementwise operations are the same fused, parallel loops as for vectors.
 * **Shapes must match.** Operands of an elementwise operation must have the same shape, or one of them must be a scalar. A mismatch stops the program with `shape mismatch: [2 3] vs [3 2]`.
 * **Primitives bind tightly.** Like every dyadic primitive, `⥊` binds tighter than arithmetic: `(⍳ 6) * 2 ⥊ [2 3]` reshapes `2`. Use parentheses, or the pipe, which binds loosest: `(⍳ 6) * 2 ▷ reshape([2 3])`.
-* **Matrix product speed.** `⊠` on floats uses the platform BLAS where one exists (Apple's Accelerate, which uses the matrix units, or OpenBLAS on Linux). Otherwise it uses Mimic's own packed, register-blocked kernel on all cores.
+* **Matrix product speed.** `⊠` on floats uses the platform BLAS where one exists (Apple's Accelerate, which uses the matrix units, or OpenBLAS on Linux). Otherwise it uses Mimic's own packed, register-blocked kernel on all cores. A transposed operand (`⍉ a ⊠ b`, `a ⊠ ⍉ b`, or a `let` of `⍉ a` used once, by the product) is read in place, never copied.
 * **List functions refuse matrices.** `push`, `sort`, `gather` and `trail` work on lists and stop on a matrix. Reshape it first.
 * **Joining matrices.** `concat(a, b)` puts `b`'s rows under `a`'s (a list one rank less is one more row), and `concat(a, b, axis: 1)` puts them side by side; the other axes must agree, else the program stops naming both shapes. `axis: 1` joins lists of rows too, row by row.
 * **Typing.** Matrices are checked at run time for now. A matrix passed to a `[f64]` parameter is a type error, because `[f64]` means a vector.
