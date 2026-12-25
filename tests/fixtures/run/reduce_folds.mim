@@ -1,0 +1,40 @@
+module main
+
+// Every fold (+/ ×/ ⌈/ ⌊/ ∧/ ∨/) over truth values, integers and floats,
+// of rank 1, 2 and 3: a fold reduces the last axis (each row). `∧/` of a
+// matrix compared each row's count of trues with the number of rows, not
+// the row's length: `[[t f] [t t] [t t]] ▷ ∧/` gave [false false false].
+// Of numbers, `∧/` and `∨/` ask whether they are not 0 (`∨/` summed them:
+// `[1.5 -2.0 0.25] ▷ ∨/` was false).
+
+fn folds(x) {
+    print(x ▷ +/)
+    print(x ▷ ×/)
+    print(x ▷ ⌈/)
+    print(x ▷ ⌊/)
+    print(x ▷ ∧/)
+    print(x ▷ ∨/)
+}
+
+fn main() {
+    // truth values: a mixed row, a row all true, a row all false
+    let b1 = [true false true]
+    folds(b1)
+    folds([true true])
+    folds([false false])
+    let b2 = [true false true true true true false false] ⥊ [4 2]
+    folds(b2)
+    folds([true true true true] ⥊ [2 2])
+    folds([true true true true true true] ⥊ [3 2])
+    let b3 = ((⍳ 24) % 3 != 0) ⥊ [2 3 4]
+    folds(b3)
+    folds(((⍳ 12) % 4 != 1) ⥊ [3 2 2])
+    // integers: zero, negatives
+    folds([3 -1 4])
+    folds(((⍳ 12) - 4) ⥊ [3 4])
+    folds(((⍳ 24) % 5 - 1) ⥊ [2 3 4])
+    // floats
+    folds([1.5 -2.0 0.25])
+    folds(((⍳ 6) * 0.5 - 1.0) ⥊ [2 3])
+    folds(((⍳ 12) * 0.25 + 0.5) ⥊ [2 3 2])
+}

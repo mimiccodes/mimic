@@ -118,6 +118,8 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
         });
         stmts(&mut d.body, &ty);
     }
+    // `let xt = ⍉ x` used once, by `⊠`: `⍉ x` there, read in place
+    crate::transposes::inline(p);
 }
 
 fn call(name: &str, args: Vec<Expr>, span: Span) -> ExprKind {

@@ -317,9 +317,13 @@ pub fn zip(a, b) {
 // Each element with its position: [(0, x0) (1, x1) …].
 pub fn enumerate(xs) { ⍳ (≢ xs) ¨ (i => (i, xs[i])) }
 
-// Is any (or every) element of a list of bools true? `any(xs > 2)`.
-pub fn any(mask) { (+/ mask) > 0 }
-pub fn all(mask) { (+/ mask) == (≢ mask) }
+// Is any (or every) element of a list of bools true? `any(xs > 2)`. Of
+// a matrix, of each row (`∨/`, `∧/`, as `+/` sums each row); of numbers,
+// whether they are not 0. (Counting the falses, not comparing the trues
+// with `≢ mask`, the number of rows of a matrix: `∧/` of a 3 × 2 matrix
+// was true only for rows of 3 trues, so never.)
+pub fn any(mask) { (+/ (mask != false)) > 0 }
+pub fn all(mask) { (+/ (mask == false)) == 0 }
 
 // How many elements `f` says yes to.
 pub fn count(xs, f) { +/ (xs ¨ f) }

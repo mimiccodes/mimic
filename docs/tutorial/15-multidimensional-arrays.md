@@ -149,6 +149,7 @@ fn main() {
 `⊠` is built for speed:
 * **Floats** go to the platform's BLAS when one is available. On Apple machines that means the Accelerate framework, which uses the chip's matrix units.
 * **Otherwise**, and for integers, `⊠` uses Mimic's own cache-blocked kernel on all cores. Multiplying two 1024×1024 float matrices takes about 0.05 seconds on an M3 Pro, either way.
+* **A transposed operand is read in place.** `⍉ a ⊠ b`, `a ⊠ ⍉ b` and `⍉ a ⊠ ⍉ b` never make the transposed copy: the kernel and BLAS read the matrix as it is stored. The same holds when the transpose is named first and used once, by the product (`let xt = ⍉ x` then `xt ⊠ dy`), as the backward pass of a layer writes it.
 
 ## Example: Fibonacci by matrix power
 
