@@ -181,7 +181,7 @@ pub fn worth(f: &Function) -> bool {
                 // a function the old path compiles gains nothing here, and
                 // the old path compiling it with the rest fuses across it,
                 // as `nbody`'s `main` showed)
-                Op::Take(_) | Op::With { .. } | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Record { .. } | Op::Field { .. } | Op::Map(_) | Op::Reduce(..) | Op::Index(..) | Op::TextIs(..) => *work = true,
+                Op::Take(_) | Op::With { .. } | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Record { .. } | Op::Field { .. } | Op::Map(_) | Op::Reduce(..) | Op::Index(..) | Op::TextIs(..) | Op::Route(..) | Op::RouteSpans(..) | Op::RouteCap(..) => *work = true,
                 // (a short list in registers read or changed at an index:
                 // the old path does that in registers too; with nothing
                 // else left to it, the function is the IR's anyway. Counted
@@ -220,7 +220,7 @@ pub mod own;
 pub mod reuse;
 pub mod sink;
 
-use mimic_syntax::ast::{BinOp, UnOp};
+use mimic_syntax::ast::{BinOp, RoutePart, UnOp};
 use std::fmt::{self, Write as _};
 
 /// A list of i64: on the heap, or short and in registers.
@@ -400,6 +400,10 @@ impl Ty {
             // path, changed by `Op::Put` when its key and value are of the
             // kinds [`map_put_ok`] takes)
             C::Map(_) => Ty::Rec(t),
+            // (an array of rank 2 or more: a list on the heap whose header
+            // points to its dimensions, moved and released as a list is;
+            // its operations are the old path's, embedded)
+            C::Shaped(..) => Ty::List(t),
             _ => return None,
         })
     }
@@ -418,6 +422,14 @@ pub fn own_union(p: &mimic_check::Program, t: mimic_check::types::Ty) -> bool {
 fn unions() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("MIMIC_IR_UNIONS").as_deref() != Ok("0"))
+}
+
+/// Whether a record kept in registers is put on the heap where its plain
+/// record is wanted, one of another shape made elsewhere
+/// (`MIMIC_IR_RECSHAPE=0`: not, to compare).
+fn rec_shapes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_RECSHAPE").as_deref() != Ok("0"))
 }
 
 /// Whether `m[k] = v` on a map of the checker's type `map` can be an
@@ -640,6 +652,16 @@ pub enum Op {
     /// Whether a text (borrowed) is this one, byte for byte: a `match` arm's
     /// text pattern (`"go" => …`).
     TextIs(Val, String),
+    /// Whether a text (borrowed) matches a text pattern with captures
+    /// (`"/users/{id: i64}" => …`), as the runtime's `mim_route` does.
+    Route(Val, Vec<RoutePart>),
+    /// The captures of a text pattern known to match the text (borrowed),
+    /// found once: where each starts and ends, for [`Op::RouteCap`] (the
+    /// value stands for them; it is read by nothing else).
+    RouteSpans(Val, Vec<RoutePart>),
+    /// Capture `k` of the text (borrowed) found by its [`Op::RouteSpans`]:
+    /// a text of its own (owned), or an i64 or f64 (the pattern's type).
+    RouteCap(Val, Val, u32),
     /// The value an `Option` or `Result` on the heap (borrowed) that is
     /// `Some` or `Ok` holds: a value of its own (owned when on the heap).
     Payload(Val),
@@ -879,7 +901,8 @@ impl Op {
             Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Null | Op::Param(_) | Op::Take(_) => vec![],
             Op::Bin(_, a, b) | Op::Index(a, b, _, _) | Op::Set(a, _, b) | Op::GetAt(a, b) | Op::MapFind { map: a, key: b, .. } | Op::MapAt { map: a, entry: b, .. } => vec![*a, *b],
             Op::SetAt(a, b, c) => vec![*a, *b, *c],
-            Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::TextIs(a, _) | Op::Payload(a) | Op::Check(a, _) => vec![*a],
+            Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::TextIs(a, _) | Op::Route(a, _) | Op::RouteSpans(a, _) | Op::Payload(a) | Op::Check(a, _) => vec![*a],
+            Op::RouteCap(a, b, _) => vec![*a, *b],
             Op::Record { fields, .. } => fields.clone(),
             Op::With { base, fields, changes, .. } => std::iter::once(*base).chain(fields.iter().map(|f| f.1)).chain(changes.iter().flat_map(|(_, cs)| cs.iter().flat_map(|c| c.vals()))).collect(),
             Op::Put { list, index, value, .. } => vec![*list, *index, *value],
@@ -1276,7 +1299,19 @@ pub fn tail_loops_ok(f: &Function, reg: &mut dyn FnMut(usize) -> bool) -> bool {
 /// record): a call's, an `if`'s (both branches then yield owned values), a
 /// record made or changed, a parameter taken over, …
 pub fn owns(i: &Inst) -> bool {
-    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Null | Op::Embed { .. } | Op::MapCell { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Loop { .. } | Op::Part(..) | Op::Share(_) | Op::Payload(_) | Op::Index(_, _, _, false))
+    matches!(i.ty, Ty::List(_) | Ty::Rec(_)) && matches!(i.op, Op::Call { .. } | Op::If { .. } | Op::Null | Op::Embed { .. } | Op::MapCell { .. } | Op::Map(_) | Op::Record { .. } | Op::Field { borrow: false, .. } | Op::With { .. } | Op::Take(_) | Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::Loop { .. } | Op::Part(..) | Op::Share(_) | Op::Payload(_) | Op::RouteCap(..) | Op::Index(_, _, _, false))
+}
+
+/// A text pattern with captures as written (`/users/{id: i64}`).
+pub fn route_text(parts: &[RoutePart]) -> String {
+    parts
+        .iter()
+        .map(|p| match p {
+            RoutePart::Text(t) => t.clone(),
+            RoutePart::Capture { name, ty: Some(t) } => format!("{{{name}: {t}}}"),
+            RoutePart::Capture { name, ty: None } => format!("{{{name}}}"),
+        })
+        .collect()
 }
 
 // ---- printing ---------------------------------------------------------------
@@ -1317,6 +1352,15 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             }
             Op::TextIs(v, t) => {
                 let _ = writeln!(out, "{v} is {t:?}: bool");
+            }
+            Op::Route(v, parts) => {
+                let _ = writeln!(out, "{v} is {:?}: bool", route_text(parts));
+            }
+            Op::RouteSpans(v, parts) => {
+                let _ = writeln!(out, "{v} captures of {:?}", route_text(parts));
+            }
+            Op::RouteCap(v, at, k) => {
+                let _ = writeln!(out, "{v} capture {k} at {at}: {}", i.ty.name());
             }
             Op::Tag(v) => {
                 let _ = writeln!(out, "tag {v}: i64");
@@ -1565,9 +1609,20 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                     return Err(format!("{}: {} the variant of {v}, not a union on the heap", f.name, i.dst));
                 }
             }
-            Op::TextIs(v, _) => {
+            Op::TextIs(v, _) | Op::Route(v, _) => {
                 if !matches!(ty(*v, types)?, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, _))) || i.ty != Ty::Bool {
                     return Err(format!("{}: {} tests {v}, not a text, as a text", f.name, i.dst));
+                }
+            }
+            Op::RouteSpans(v, _) => {
+                if !matches!(ty(*v, types)?, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, _))) || i.ty != Ty::I64 {
+                    return Err(format!("{}: {} the captures of {v}, not a text", f.name, i.dst));
+                }
+            }
+            Op::RouteCap(v, at, _) => {
+                let text = |t: Ty| matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, _)));
+                if !text(ty(*v, types)?) || ty(*at, types)? != Ty::I64 || !(text(i.ty) || matches!(i.ty, Ty::I64 | Ty::F64)) {
+                    return Err(format!("{}: {} a capture of {v}, not a text, or not a text or number", f.name, i.dst));
                 }
             }
             Op::MapFind { map, key, of } => {

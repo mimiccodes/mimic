@@ -189,6 +189,10 @@ impl Report {
             [one] => out.push_str(&format!("For more about this error: `mimic man {one}`\n")),
             many => out.push_str(&format!("For more about these errors: `mimic man {}` (and {})\n", many[0], many[1..].join(", "))),
         }
+        // (warnings only: the program compiles)
+        if !self.entries.is_empty() && self.errors() == 0 {
+            return out;
+        }
         let n = self.errors().max(1);
         out.push_str(&format!("error: could not compile due to {n} previous error{}", if n == 1 { "" } else { "s" }));
         // a file that does not parse is not checked further: say so, or

@@ -12,6 +12,21 @@ fn fixtures(kind: &str) -> Vec<PathBuf> {
     v
 }
 
+/// The items this run is responsible for: with `MIMIC_SHARD=k/n` in the
+/// environment (CI splits the fixture tests across jobs), every n-th item
+/// starting at k; all of them without it. `tools/shard-tests.py` runs the
+/// tests that go through the fixtures in every shard and shares the others.
+fn shard<T>(items: Vec<T>) -> Vec<T> {
+    let Some((k, n)) = std::env::var("MIMIC_SHARD").ok().and_then(|s| {
+        let (k, n) = s.split_once('/')?;
+        Some((k.parse::<usize>().ok()?, n.parse::<usize>().ok()?))
+    }) else {
+        return items;
+    };
+    assert!(n > 0 && k < n, "MIMIC_SHARD is k/n with k < n");
+    items.into_iter().enumerate().filter(|(i, _)| i % n == k).map(|(_, x)| x).collect()
+}
+
 /// A file's `file:` URI, as editors send it (no `\\?\` prefix on Windows).
 fn file_uri(p: &Path) -> String {
     let s = p.canonicalize().unwrap().display().to_string();
@@ -50,7 +65,7 @@ fn mimic() -> Command {
 #[test]
 fn run_fixtures() {
     let mut failures = Vec::new();
-    for f in fixtures("run") {
+    for f in shard(fixtures("run")) {
         // (profile, env): the third run forces every kernel through the thread pool, one element
         // per chunk, with the leak check on. The last runs everything natively:
         // nets and native code must agree on every program.
@@ -83,7 +98,7 @@ fn run_fixtures() {
 #[test]
 fn fail_fixtures() {
     let mut failures = Vec::new();
-    for f in fixtures("fail") {
+    for f in shard(fixtures("fail")) {
         let src = std::fs::read_to_string(&f).unwrap();
         let first = src.lines().next().unwrap();
         if let Some(w) = first.strip_prefix("// expect-panic: ") {
@@ -1008,6 +1023,18 @@ fn where_code_runs() {
     let out = mimic().args(["why", "forward", "--in"]).arg(&m).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("l.w ⊠ x") && text.contains("matrix product") && text.contains("BLAS"), "{text}");
+    // (a matrix in a field declared `[f64]`: compiles as before, with a
+    // warning, 0.4.6; an error in 0.4.7)
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("warning[E0401]") && err.contains("declare it `[f64 × _ × _]`; this becomes an error in 0.4.7"), "{err}");
+    // a transposed operand, written in place or through a `let` used once
+    // by the product: read in place, the transposed copy never made
+    let t = dir.join("t.mim");
+    std::fs::write(&t, "module main\n\nfn grad(x, dy) {\n    let xt = ⍉ x\n    xt ⊠ dy\n}\n\nfn main() {\n    let x = ⍳ 6 ¨ (i => 1.0 * i) ⥊ [3 2]\n    print(grad(x, x))\n    print(x ⊠ ⍉ x)\n}\n").unwrap();
+    let out = mimic().args(["why", "--json", "--in"]).arg(&t).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let read_in_place = |code: &str| v.as_array().unwrap().iter().any(|d| d["code"].as_str().unwrap().contains(code) && d["why"].as_str().unwrap().contains("transposed copy never made"));
+    assert!(read_in_place("xt ⊠ dy") && read_in_place("x ⊠ ⍉ x"), "{v}");
     // where code falls back to dynamic types, with the reason
     let d = dir.join("d.mim");
     std::fs::write(&d, "module main\n\nfn main() {\n    let seen = []\n    let mixed = [1 \"two\" 3]\n    print(\"{≢ seen} {≢ mixed}\")\n}\n").unwrap();
@@ -1223,7 +1250,7 @@ fn nets() -> Vec<PathBuf> {
 #[test]
 fn net_fixtures() {
     let mut failures = Vec::new();
-    for f in nets() {
+    for f in shard(nets()) {
         let want = std::fs::read_to_string(f.with_extension("out")).unwrap();
         for args in [&["--debug", "--threads", "1"][..], &["--debug", "--threads", "8"], &["--release"]] {
             let out = mimic().args(["net", "run"]).arg(&f).args(args).output().unwrap();

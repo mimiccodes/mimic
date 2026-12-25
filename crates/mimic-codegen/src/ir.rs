@@ -12,6 +12,7 @@ use crate::{Cg, OrStr, R, SPEC_LOADS, SPEC_OPS, V};
 use inkwell::values::{BasicValueEnum, IntValue, PointerValue};
 use mimic_check::types::{El, Ty};
 use mimic_ir::{Function, Op, Region};
+use mimic_syntax::ast::RoutePart;
 
 /// A list of i64 kept in registers: its data's pointer, length and room.
 type RegList<'ctx> = (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>);
@@ -194,6 +195,15 @@ pub(crate) struct LoopFacts<'ctx> {
     /// (mimic_ir::parts_held_lists): changed with no question of who
     /// else holds them
     held: std::collections::HashSet<u32>,
+    /// a list's length read in the function: the length's value, the list's
+    lens: std::collections::HashMap<u32, u32>,
+    /// a loop state's part (the state's value, the part) that starts at 0
+    /// or above, only grows, and is below a list's length in the step (a
+    /// `for` that can `break` or `return`, `… else { not (s.k < ≢ xs) }`):
+    /// that list's value
+    below: std::collections::HashMap<(u32, u32), u32>,
+    /// the values reading such a part in the step: the list's value
+    below_vals: std::collections::HashMap<u32, u32>,
 }
 
 /// An IR loop being compiled: the block before it, the values made inside
@@ -670,6 +680,82 @@ impl<'ctx> Cg<'ctx, '_> {
                         V::B(self.text_eq_inline(p, lit)?)
                     }
                 }
+                // a text pattern with captures: matched by the runtime, as
+                // the old path does (`mim_route`)
+                // (inline first: the text at least as long as the pattern's
+                // texts and one byte a capture, and its first byte the
+                // pattern's, so most texts that do not match make no call)
+                Op::Route(v, parts) => {
+                    let p = self.basic(get(vals, *v)?).into_pointer_value();
+                    let (n, kinds, texts, ncap) = self.route_tables(parts);
+                    let (i64t, i8t, bool_t) = (self.ctx.i64_type(), self.ctx.i8_type(), self.ctx.bool_type());
+                    let min: usize = ncap + parts.iter().map(|x| if let RoutePart::Text(t) = x { t.len() } else { 0 }).sum::<usize>();
+                    let first = match parts.first() {
+                        Some(RoutePart::Text(t)) => t.as_bytes().first().copied(),
+                        _ => None,
+                    };
+                    let fun = self.cur_fn.ok_or("internal compiler error: a text pattern outside a function")?;
+                    let mut no = Vec::new();
+                    if min > 0 {
+                        let len = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "").s()?.into_int_value();
+                        let long = self.b.build_int_compare(inkwell::IntPredicate::SGE, len, i64t.const_int(min as u64, false), "").s()?;
+                        let next = self.ctx.append_basic_block(fun, "route_long");
+                        no.push(self.b.get_insert_block().unwrap());
+                        let done = self.ctx.append_basic_block(fun, "route_done");
+                        self.b.build_conditional_branch(long, next, done).s()?;
+                        self.b.position_at_end(next);
+                        if let Some(c) = first {
+                            let one = self.ctx.i32_type().const_int(1, false);
+                            let d = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[one], "").s()? };
+                            let b0 = self.b.build_load(i8t, d, "").s()?.into_int_value();
+                            let same = self.b.build_int_compare(inkwell::IntPredicate::EQ, b0, i8t.const_int(c as u64, false), "").s()?;
+                            let call = self.ctx.append_basic_block(fun, "route_call");
+                            no.push(self.b.get_insert_block().unwrap());
+                            self.b.build_conditional_branch(same, call, done).s()?;
+                            self.b.position_at_end(call);
+                        }
+                        let args = [p.into(), i64t.const_int(n, false).into(), kinds.into(), texts.into(), self.ptr.const_null().into()];
+                        let r = self.call_rt("mim_route", &args)?.ok_or("internal compiler error: mim_route gave nothing")?.into_int_value();
+                        let m = self.b.build_int_compare(inkwell::IntPredicate::NE, r, i64t.const_zero(), "").s()?;
+                        let end = self.b.get_insert_block().unwrap();
+                        self.b.build_unconditional_branch(done).s()?;
+                        self.b.position_at_end(done);
+                        let ph = self.b.build_phi(bool_t, "route").s()?;
+                        let f = bool_t.const_zero();
+                        for bb in &no {
+                            ph.add_incoming(&[(&f, *bb)]);
+                        }
+                        ph.add_incoming(&[(&m, end)]);
+                        V::B(ph.as_basic_value().into_int_value())
+                    } else {
+                        let args = [p.into(), i64t.const_int(n, false).into(), kinds.into(), texts.into(), self.ptr.const_null().into()];
+                        let r = self.call_rt("mim_route", &args)?.ok_or("internal compiler error: mim_route gave nothing")?.into_int_value();
+                        V::B(self.b.build_int_compare(inkwell::IntPredicate::NE, r, i64t.const_zero(), "").s()?)
+                    }
+                }
+                // where the captures of a text pattern that matched are:
+                // found once, into a block of the function's stack (the
+                // value stands for it)
+                Op::RouteSpans(v, parts) => {
+                    let p = self.basic(get(vals, *v)?);
+                    let (n, kinds, texts, ncap) = self.route_tables(parts);
+                    let i64t = self.ctx.i64_type();
+                    let spans = self.entry_array(i64t.array_type(2 * ncap.max(1) as u32))?;
+                    self.call_rt("mim_route_spans", &[p.into(), i64t.const_int(n, false).into(), kinds.into(), texts.into(), spans.into()])?;
+                    V::P(spans, false)
+                }
+                // one capture: its text (owned) or its number
+                Op::RouteCap(v, at, k) => {
+                    let p = self.basic(get(vals, *v)?);
+                    let V::P(spans, _) = get(vals, *at)? else { return Err("internal compiler error: a capture without its spans".into()) };
+                    let i64t = self.ctx.i64_type();
+                    let args = [p.into(), spans.into(), i64t.const_int(*k as u64, false).into()];
+                    match ty {
+                        Ty::I64 => V::I(self.call_rt("mim_route_int", &args)?.ok_or("internal compiler error: mim_route_int gave nothing")?.into_int_value()),
+                        Ty::F64 => V::F(self.call_rt("mim_route_float", &args)?.ok_or("internal compiler error: mim_route_float gave nothing")?.into_float_value()),
+                        _ => self.call_rt_ptr("mim_route_text", &args)?,
+                    }
+                }
                 // which variant a union's value is (read inline)
                 Op::Tag(v) => {
                     let b = get(vals, *v)?;
@@ -1015,6 +1101,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 // owned here, so nothing to release)
                 Op::Len(v) if self.reg_lists.contains_key(&v.0) => V::I(self.reg_lists[&v.0].1),
                 Op::Len(v) => {
+                    self.ir_loops.lens.insert(i.dst.0, v.0);
                     let b = self.boxed(get(vals, *v)?)?;
                     let p = self.basic(b).into_pointer_value();
                     let i64t = self.ctx.i64_type();
@@ -1604,7 +1691,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 Op::Index(v, k, el, borrow) => {
                     let b = self.boxed(get(vals, *v)?)?;
                     let ix = self.to_i64(get(vals, *k)?)?;
+                    let below = self.ir_loops.below_vals.get(&k.0) == Some(&v.0) && matches!(el, El::I64 | El::F64 | El::U8 | El::Bool) && !self.ir_loops.held.contains(&v.0);
                     let bound = match self.ir_ranges0.get(&k.0) {
+                        // (a loop's counter below the list's length in its
+                        // step, the list made before the loop: its kind
+                        // checked there)
+                        _ if below && let V::P(p, _) = get(vals, *v)? => self.loop_check(*v, p, 0, *el)?.map_or(crate::range::Bound::Proven { kinded: false }, crate::range::Bound::Pre),
                         // (a list made before the loop: checked there)
                         Some(&(lo, hi)) if lo >= 0 && hi < i64::MAX => match get(vals, *v)? {
                             // (the list itself, not a copy made here)
@@ -1638,6 +1730,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                 }
                 Op::Get(v, k) => {
+                    if let Some(&l) = self.ir_loops.below.get(&(v.0, *k)) {
+                        self.ir_loops.below_vals.insert(i.dst.0, l);
+                    }
                     let base = get(vals, *v)?;
                     match base {
                         V::A(a, el) => self.elem_at(a, el, *k)?,
@@ -3918,9 +4013,18 @@ impl<'ctx> Cg<'ctx, '_> {
                 },
             }
         };
+        let n_parts = parts.len() as u32;
         for (k, start) in parts {
             let Some((lo, hi)) = start else { continue };
             let key = (var.0, k.unwrap_or(u32::MAX));
+            if let Some(k) = k
+                && lo >= 0
+                && grows_part(step, step.result, var, k)
+                && let Some(n) = done.and_then(|d| below_end(d, step, var, k, n_parts))
+                && let Some(&l) = self.ir_loops.lens.get(&n.0)
+            {
+                self.ir_loops.below.insert(key, l);
+            }
             let (mut whole, mut inner) = (None, None);
             if let Some((n, how)) = done.and_then(|d| counter_end(d, step, var, k)) {
                 let nr = self.ir_ranges0.get(&n.0).copied();
@@ -4446,6 +4550,18 @@ fn counter_end(d: &Region, step: &Region, var: mimic_ir::Val, k: Option<u32>) ->
     };
     // (made before the loop: the same at every step)
     (n != var && def_in(d, n).is_none() && def_in(step, n).is_none()).then_some((n, how))
+}
+
+/// A loop's `done` (past a first question whether it broke, see
+/// [`breaks_as`]) asking `not (s.k < n)`, `n` made before the loop: `n`.
+/// In the step, part `k` is below it.
+fn below_end(d: &Region, step: &Region, var: mimic_ir::Val, k: u32, n_parts: u32) -> Option<mimic_ir::Val> {
+    use mimic_syntax::ast::{BinOp, UnOp};
+    let r = breaks_as(d, var, n_parts).map_or(d, |(r, _)| r);
+    let Op::Un(UnOp::Not, c) = &def_in(r, r.result?)?.op else { return None };
+    let Op::Bin(BinOp::Lt, a, n) = &def_in(r, *c)?.op else { return None };
+    let is_c = matches!(def_in(r, *a).or_else(|| def_in(d, *a)).map(|i| &i.op), Some(Op::Get(w, j)) if *w == var && *j == k);
+    (is_c && def_in(d, *n).is_none() && def_in(r, *n).is_none() && def_in(step, *n).is_none()).then_some(*n)
 }
 
 /// Whether `m`, made in the step `r`, is the state (`k` None) or its part

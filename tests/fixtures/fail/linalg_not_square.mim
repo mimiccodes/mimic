@@ -1,0 +1,6 @@
+// expect-panic: linalg::det: needs a square matrix, not 2 × 3
+module main
+
+fn main() {
+    print(linalg::det([[1.0 2.0 3.0] [4.0 5.0 6.0]]))
+}

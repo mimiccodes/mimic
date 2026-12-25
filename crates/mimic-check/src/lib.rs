@@ -15,6 +15,7 @@ mod fn_args;
 mod glyph_runs;
 pub mod glyphs;
 mod products;
+mod transposes;
 pub mod types;
 
 pub type ModId = usize;
@@ -926,7 +927,7 @@ fn check_ctype(t: &Type, is_ret: bool) -> Result<(), Diag> {
             }
             check_ctype(inner, false)
         }
-        Type::Array(_, s) | Type::Sized(_, _, s) => Err(Diag::new(&C::NOT_C_TYPE, "arrays cross the FFI boundary as `ptr[T]`", *s)),
+        Type::Array(_, s) | Type::Sized(_, _, s) | Type::Shaped(_, _, s) => Err(Diag::new(&C::NOT_C_TYPE, "arrays cross the FFI boundary as `ptr[T]`", *s)),
         Type::App(n, _, s) => Err(Diag::new(&C::NOT_C_TYPE, format!("`{n}[…]` is not a C type; use one of {}", C_TYPES.join(", ")), *s)),
         Type::Map(_, _, s) => Err(Diag::new(&C::NOT_C_TYPE, "maps cannot cross the FFI boundary", *s)),
         Type::Tuple(_, s) => Err(Diag::new(&C::NOT_C_TYPE, "tuples cannot cross the FFI boundary; use a record (a C struct)", *s)),
@@ -940,6 +941,7 @@ pub fn type_code(t: &Type) -> Result<i32, Diag> {
         Type::Named(n, s) => match n.as_str() {
             "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" | "cptr" => 1,
             "f32" | "f64" => 2,
+            "c64" | "c128" => 15,
             "bool" => 3,
             "c_char" | "char" => 4,
             "str" | "cstr" => 5,
@@ -950,12 +952,14 @@ pub fn type_code(t: &Type) -> Result<i32, Diag> {
             Type::Named(n, _) if matches!(n.as_str(), "i8" | "i16" | "i32" | "i64" | "u16" | "u32" | "u64" | "isize" | "usize" | "cptr") => 6,
             Type::Named(n, _) if matches!(n.as_str(), "f32" | "f64") => 7,
             Type::Named(n, _) if n == "bool" => 8,
+            Type::Named(n, _) if matches!(n.as_str(), "c64" | "c128") => 16,
             _ => return Err(Diag::new(&C::UNSUPPORTED_TYPE, "only arrays of numbers or bools are supported in this version", *s)),
         },
         Type::Ptr(_, s) => return Err(Diag::new(&C::PTR_OUTSIDE_EXTERN, "`ptr[T]` is only allowed in `extern` declarations", *s)),
         Type::Fn(..) => 9, // TY_FN: any function value
         Type::App(n, _, s) => return Err(Diag::new(&C::UNKNOWN_TYPE, format!("`{n}[…]` is checked statically"), *s)),
         Type::Map(_, _, s) => return Err(Diag::new(&C::UNKNOWN_TYPE, "maps are checked statically", *s)),
+        Type::Shaped(_, _, s) => return Err(Diag::new(&C::UNKNOWN_TYPE, "arrays of rank 2 or more are checked statically", *s)),
         Type::Tuple(_, s) => return Err(Diag::new(&C::UNKNOWN_TYPE, "tuples are checked statically", *s)),
     })
 }
@@ -1056,7 +1060,7 @@ impl Checker<'_> {
                     Err(Diag::new(&C::UNKNOWN_TYPE, format!("unknown type `{n}`"), *s).did_you_mean(n, *s, names.iter().map(String::as_str)))
                 }
             },
-            Type::Array(inner, _) | Type::Sized(inner, _, _) => self.ann_result(inner),
+            Type::Array(inner, _) | Type::Sized(inner, _, _) | Type::Shaped(inner, _, _) => self.ann_result(inner),
             Type::Map(k, v, _) => self.ann_result(k).and_then(|_| self.ann_result(v)),
             Type::Tuple(ts, _) => ts.iter().try_for_each(|t| self.ann_result(t)),
             Type::Ptr(_, s) => Err(Diag::new(&C::PTR_OUTSIDE_EXTERN, "`ptr[T]` is only allowed in `extern` declarations", *s)),

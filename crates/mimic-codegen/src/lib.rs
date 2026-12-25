@@ -376,6 +376,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         cur_spec: None,
         cur_ret: Ty::Unit,
         ret_what: String::new(),
+        ret_floats: false,
         scopes: Vec::new(),
         native_frame: false,
         cur_depth: None,
@@ -695,6 +696,15 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
 
 /// Record a decision, when `plan` is listening.
 /// Whether `p` is a text literal laid out by `lit_text` (immortal).
+/// `⍉ m` (the runtime's transpose, of a matrix whose shape is known only
+/// when the program runs): `m`, which a matrix product reads transposed.
+fn transposed(e: &Expr) -> Option<&Expr> {
+    match &e.kind {
+        ExprKind::Prim { prim: Prim::Transpose, args } if args.len() == 1 => Some(&args[0]),
+        _ => None,
+    }
+}
+
 fn lit_text_ptr(p: PointerValue) -> bool {
     use inkwell::llvm_sys::core::{LLVMGetOperand, LLVMGetValueName2, LLVMIsAGetElementPtrInst, LLVMIsAGlobalVariable, LLVMIsGlobalConstant};
     let mut v = inkwell::values::AsValueRef::as_value_ref(&p);
@@ -733,6 +743,10 @@ enum V<'ctx> {
     /// is exactly f32 / i32 arithmetic, see `narrow_to`)
     F32(FloatValue<'ctx>),
     I32(IntValue<'ctx>),
+    /// A complex number: its two parts in registers (`{ double, double }`,
+    /// the real part first); `true` for a c64, whose parts are rounded to
+    /// f32 after every operation (as f32 arithmetic is)
+    C(inkwell::values::StructValue<'ctx>, bool),
     /// A list of numbers (or truth values) of a length known statically: the
     /// elements themselves, in registers (`[n x double]`, …); see Ty::Arr.
     A(inkwell::values::ArrayValue<'ctx>, El),
@@ -969,6 +983,9 @@ struct Cg<'ctx, 'p> {
     cur_spec: Option<Rc<Spec>>,
     cur_ret: Ty,
     ret_what: String,
+    /// The function declares a sized list of floats longer than registers
+    /// hold (`-> [f64 × 20]`): integers it returns are made floats.
+    ret_floats: bool,
     scopes: Vec<Vec<Local<'ctx>>>,
     native_frame: bool,
     /// Recursion depth (hidden `i32` argument of `Native` bodies).
@@ -1446,6 +1463,7 @@ fn type_code(t: Ty) -> i32 {
         Ty::Bool => 3,
         Ty::F32 => 11,
         Ty::I32 => 12,
+        Ty::C64 | Ty::C128 => 15,
         _ => 0,
     }
 }
@@ -1550,6 +1568,7 @@ fn ty_suffix(tys: &[Ty]) -> String {
             Ty::Bool => "b".to_string(),
             Ty::Dyn => "d".to_string(),
             Ty::Map(id) => format!("m{id}"),
+            Ty::Shaped(id) => format!("s{id}"),
             // a list of known length: its own specialisation
             Ty::Arr(e, n) if *n > 0 => format!("{}x{n}", Ty::Arr(*e, 0)).replace(['[', ']'], "_"),
             other => format!("{other}").replace(['[', ']', '(', ')', '?'], "_"),
@@ -1568,6 +1587,7 @@ impl<'ctx> Cg<'ctx, '_> {
             Ty::Bool => self.ctx.bool_type().into(),
             Ty::F32 => self.ctx.f32_type().into(),
             Ty::I32 => self.ctx.i32_type().into(),
+            Ty::C64 | Ty::C128 => self.cplx_ty().into(),
             _ => match fixed(t) {
                 Some((el, n)) => self.el_ty(el).array_type(n).into(),
                 None => match self.flat(t) {
@@ -1754,7 +1774,7 @@ impl<'ctx> Cg<'ctx, '_> {
             V::I(i) | V::B(i) | V::I32(i) => i.into(),
             V::F(f) | V::F32(f) => f.into(),
             V::A(a, _) => a.into(),
-            V::R(r, _) => r.into(),
+            V::R(r, _) | V::C(r, _) => r.into(),
         }
     }
 
@@ -1765,6 +1785,7 @@ impl<'ctx> Cg<'ctx, '_> {
             Ty::Bool => V::B(bv.into_int_value()),
             Ty::F32 => V::F32(bv.into_float_value()),
             Ty::I32 => V::I32(bv.into_int_value()),
+            Ty::C64 | Ty::C128 => V::C(bv.into_struct_value(), t == Ty::C64),
             _ => match fixed(t) {
                 Some((el, _)) => V::A(bv.into_array_value(), el),
                 None if self.flat(t).is_some() => V::R(bv.into_struct_value(), t),
@@ -2691,6 +2712,11 @@ impl<'ctx> Cg<'ctx, '_> {
             V::P(..) => v,
             V::F32(_) => self.call_rt_ptr("mim_float32", &[self.to_f64(v)?.into()])?,
             V::I32(_) => self.call_rt_ptr("mim_int32", &[self.to_i64(v)?.into()])?,
+            V::C(z, c64) => {
+                let re = self.b.build_extract_value(z, 0, "").s()?;
+                let im = self.b.build_extract_value(z, 1, "").s()?;
+                self.call_rt_ptr(if c64 { "mim_complex64" } else { "mim_complex" }, &[re.into(), im.into()])?
+            }
             // a flat record becomes a record on the heap
             V::R(r, t) => {
                 let fs = self.flat(t).ok_or("internal compiler error: not a flat record")?;
@@ -2975,7 +3001,7 @@ impl<'ctx> Cg<'ctx, '_> {
             V::F(f) | V::F32(f) => self.b.build_float_to_signed_int(f, self.ctx.i64_type(), "").s()?,
             V::P(p, _) => self.call_rt("mim_as_i64", &[p.into()])?.unwrap().into_int_value(),
             // a list where a number is expected: the runtime reports it
-            V::A(..) | V::R(..) => return self.to_i64(self.boxed(v)?),
+            V::A(..) | V::R(..) | V::C(..) => return self.to_i64(self.boxed(v)?),
         })
     }
 
@@ -2986,7 +3012,7 @@ impl<'ctx> Cg<'ctx, '_> {
             V::I(i) | V::I32(i) => self.b.build_signed_int_to_float(i, self.ctx.f64_type(), "").s()?,
             V::B(b) => self.b.build_unsigned_int_to_float(b, self.ctx.f64_type(), "").s()?,
             V::P(p, _) => self.call_rt("mim_as_f64", &[p.into()])?.unwrap().into_float_value(),
-            V::A(..) | V::R(..) => return self.to_f64(self.boxed(v)?),
+            V::A(..) | V::R(..) | V::C(..) => return self.to_f64(self.boxed(v)?),
         })
     }
 
@@ -3001,7 +3027,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.drop_tmp(v)?;
                 self.b.build_int_compare(IntPredicate::NE, t, self.ctx.i64_type().const_zero(), "").s()?
             }
-            V::A(..) | V::R(..) => return self.truth(self.boxed(v)?),
+            V::A(..) | V::R(..) | V::C(..) => return self.truth(self.boxed(v)?),
         })
     }
 
@@ -3013,6 +3039,11 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         if matches!(t, Ty::F32 | Ty::I32) {
             return self.narrow_to(v, t, what);
+        }
+        if t.is_complex() {
+            let (re, im) = self.cplx_parts(v)?;
+            self.drop_tmp(v)?;
+            return self.cplx_make(re, im, t == Ty::C64);
         }
         // lists of f32 and i32: converted by the runtime, which rounds to
         // f32 and range-checks i32
@@ -3030,6 +3061,45 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         if let Some(fs) = self.flat(t) {
             return self.as_flat(v, t, &fs, what);
+        }
+        // an array of rank 2 or more (`[f64 × _ × 3]`): held as the runtime
+        // holds it, checked here (its rank, elements and known dimensions)
+        if let Ty::Shaped(id) = t {
+            let el = types::shape_el(id);
+            let b = self.boxed(v)?;
+            let V::P(p, _) = b else { return Ok(b) };
+            let i64t = self.ctx.i64_type();
+            let dims = types::shape_dims(id);
+            let dt = match el {
+                El::F64 => 1,
+                El::Bool => 2,
+                _ => 0,
+            };
+            // (no dimension known: its kind and rank, one 64-bit load and
+            // compare, the runtime called only when they differ)
+            let f = self.cur_fn.unwrap();
+            let (check, done) = (self.ctx.append_basic_block(f, "shape_check"), self.ctx.append_basic_block(f, "shape_ok"));
+            if types::shape_dims(id).iter().all(|d| *d == 0) {
+                let look = self.ctx.append_basic_block(f, "shape_look");
+                let null = self.b.build_is_null(p, "").s()?;
+                self.b.build_conditional_branch(null, check, look).s()?;
+                self.b.position_at_end(look);
+                let i32t = self.ctx.i32_type();
+                let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into()], false);
+                let kind = self.b.build_load(i64t, self.b.build_struct_gep(hdr, p, 1, "").s()?, "kind").s()?.into_int_value();
+                let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+                let (r, d) = (dims.len() as u64, dt as u64);
+                let want = if little { (r << 32) | d } else { (d << 32) | r };
+                let ok = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
+                self.b.build_conditional_branch(ok, done, check).s()?;
+            } else {
+                self.b.build_unconditional_branch(check).s()?;
+            }
+            self.b.position_at_end(check);
+            self.check_shape(p, t, what, false)?;
+            self.b.build_unconditional_branch(done).s()?;
+            self.b.position_at_end(done);
+            return Ok(b);
         }
         match (t, v) {
             (Ty::I64, V::I(_)) | (Ty::F64, V::F(_)) | (Ty::Bool, V::B(_)) => Ok(v),
@@ -3103,6 +3173,30 @@ impl<'ctx> Cg<'ctx, '_> {
             (Ty::Bool, V::I(_) | V::F(_)) => Ok(V::B(self.truth(v)?)),
             _ => self.boxed(v),
         }
+    }
+
+    /// The runtime's check of a value given where an array of rank 2 or
+    /// more (`t`) is declared: its rank, elements and known dimensions; with
+    /// `loose`, integers taken for floats (before they are converted, so a
+    /// wrong rank is reported with the elements the value held).
+    fn check_shape(&self, p: PointerValue<'ctx>, t: Ty, what: &str, loose: bool) -> R<()> {
+        let Ty::Shaped(id) = t else { return Ok(()) };
+        let i64t = self.ctx.i64_type();
+        let dims: Vec<_> = types::shape_dims(id).iter().map(|d| i64t.const_int(*d as u64, false)).collect();
+        let arr = i64t.const_array(&dims);
+        let g = self.module.add_global(arr.get_type(), None, "mim.dims");
+        g.set_linkage(Linkage::Internal);
+        g.set_initializer(&arr);
+        g.set_constant(true);
+        let dt = match types::shape_el(id) {
+            El::F64 => 1,
+            El::Bool => 2,
+            _ => 0,
+        };
+        let want = self.cstring(&t.to_string())?;
+        let w = self.cstring(what)?;
+        self.call_rt("mim_check_shape", &[p.into(), self.i32c(dt), self.i32c(dims.len() as i32), self.gaddr(g).into(), want.into(), w.into(), self.i32c(loose as i32)])?;
+        Ok(())
     }
 
     /// A value as an f32 (rounded, as the runtime's `(float)` of a double)
@@ -3389,12 +3483,16 @@ impl<'ctx> Cg<'ctx, '_> {
         let ty = match name {
             "mim_int" | "mim_bool" => ptr.fn_type(&[i64t], false),
             "mim_float" | "mim_float32" => ptr.fn_type(&[f64t], false),
+            "mim_complex" | "mim_complex64" => ptr.fn_type(&[f64t, f64t], false),
+            "mim_cplx_re" | "mim_cplx_im" => self.ctx.f64_type().fn_type(&[p], false),
+            "mim_cplx_sqrt" | "mim_cplx_exp" => void.fn_type(&[f64t, f64t, p, p], false),
             "mim_int32" => ptr.fn_type(&[i64t], false),
             "mim_lit_variant" => ptr.fn_type(&[p, p], false),
             "mim_array_lit" => ptr.fn_type(&[i64t, p], false),
             "mim_retain" | "mim_release" | "mim_panic" => void.fn_type(&[p], false),
             "mim_rc_inline_free" => void.fn_type(&[], false),
             "mim_binop" | "mim_prim2" => ptr.fn_type(&[i32t, p, p], false),
+            "mim_matmul_t" => ptr.fn_type(&[p, p, i32t], false),
             "mim_unop" | "mim_prim1" => ptr.fn_type(&[i32t, p], false),
             "mim_index" | "mim_text_add_own" | "mim_take_push" => ptr.fn_type(&[p, p], false),
             "mim_text_add_char_own" => ptr.fn_type(&[p, i64t], false),
@@ -3437,12 +3535,14 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_as_f64" => self.ctx.f64_type().fn_type(&[p], false),
             "mim_cstr" | "mim_dataptr" | "mim_from_cstr" => ptr.fn_type(&[p], false),
             "mim_check_type" => void.fn_type(&[p, i32t, p], false),
+            "mim_check_shape" => void.fn_type(&[p, i32t, i32t, p, p, p, i32t], false),
             "mim_is_type" => self.ctx.i32_type().fn_type(&[p, i32t], false),
             "mim_rt_init" => void.fn_type(&[i32t, p], false),
             "mim_rt_ensure" => void.fn_type(&[], false),
             "mim_closure" => ptr.fn_type(&[p, i64t, p], false),
             "mim_closure_checked" => ptr.fn_type(&[p, p, i64t, p], false),
             "mim_index_fail" | "mim_text_index_fail" => void.fn_type(&[p, i64t], false),
+            "mim_dim_fail" => void.fn_type(&[i64t, i64t, i64t], false),
             "mim_char_of_i64" => ptr.fn_type(&[i64t], false),
             "mim_is_int_raw" | "mim_to_int_raw" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_perm_range" => self.ctx.i64_type().fn_type(&[p, i64t, i64t], false),
@@ -3496,6 +3596,10 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_check_record" => void.fn_type(&[p, p, p], false),
             "mim_vec_len" => self.ctx.i64_type().fn_type(&[p, i32t], false),
             "mim_route" => self.ctx.i64_type().fn_type(&[p, i64t, p, p, p], false),
+            "mim_route_spans" => self.ctx.i64_type().fn_type(&[p, i64t, p, p, p], false),
+            "mim_route_text" => ptr.fn_type(&[p, p, i64t], false),
+            "mim_route_int" => self.ctx.i64_type().fn_type(&[p, p, i64t], false),
+            "mim_route_float" => self.ctx.f64_type().fn_type(&[p, p, i64t], false),
             "mim_std_bytes_from_lists" | "mim_std_sort" | "mim_std_chars" => ptr.fn_type(&[p], false),
             "mim_std_bytes_from_each" => ptr.fn_type(&[p, p], false),
             "mim_str" | "mim_text_of_bytes" => ptr.fn_type(&[p, i64t], false),
@@ -3532,7 +3636,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         // (a failure never returns: it reports and exits, or parks when
         // another thread already reports, so the values stay readable)
-        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_text_index_fail" | "mim_bounds_fail" | "mim_byte_fail" | "mim_panic" | "mim_vec_len") {
+        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_dim_fail" | "mim_text_index_fail" | "mim_bounds_fail" | "mim_byte_fail" | "mim_panic" | "mim_vec_len") {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nofree"));
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nosync"));
         }
@@ -4042,6 +4146,8 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         self.cur_ret = spec.ret;
         self.ret_what = format!("return value of `{path}`");
+        // (and `-> [f64 × _ × _]`: integers made floats, as for `let`)
+        self.ret_floats = mimic_check::types::long_floats(decl.ret.as_ref()) || matches!(decl.ret, Some(mimic_syntax::ast::Type::Shaped(..)));
         self.native_frame = false;
         self.lazy_deep = None;
         self.cur_kind = kind;
@@ -4065,6 +4171,16 @@ impl<'ctx> Cg<'ctx, '_> {
             let slot = self.entry_alloca(t, &prm.name)?;
             self.b.build_store(slot, fv.get_nth_param(i as u32).unwrap()).s()?;
             self.dbg_var(&prm.name, slot, t, decl.span.line, Some(i as u32 + 1));
+            // a sized list longer than registers hold (`b: [f64 × 81]`): its
+            // length checked as the function starts, as a `let`'s is
+            if let Some(mimic_syntax::ast::Type::Sized(_, n, _)) = &prm.ty
+                && *n as usize > types::MAX_FIXED
+                && matches!(t, Ty::Arr(_, 0))
+            {
+                let w = self.b.build_global_string_ptr(&format!("parameter `{}`", prm.name), "").s()?;
+                let p = fv.get_nth_param(i as u32).unwrap().into_pointer_value();
+                self.call_rt("mim_sized_len", &[p.into(), self.ctx.i64_type().const_int(*n, false).into(), w.as_pointer_value().into()])?;
+            }
             let c = consumed.get(i).copied().unwrap_or(false);
             let mut m = sites.get(i).is_some_and(|s| !s.is_empty());
             // a list (or a value of unknown type) taken over: it moves on at
@@ -4335,7 +4451,9 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             t => {
                 let w = self.ret_what.clone();
-                let v = self.as_ty(v, t, &w)?;
+                // (`-> [f64 × 20]`: integers made floats; the runtime gives a
+                // list of floats back as it is)
+                let v = if self.ret_floats { self.convert_slot(v, Ty::Dyn, t, &w)? } else { self.as_ty(v, t, &w)? };
                 self.own(v)?
             }
         };
@@ -4462,6 +4580,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let saved_lazy = self.lazy_deep.take();
         let saved_ret = self.cur_ret;
         let saved_what = std::mem::take(&mut self.ret_what);
+        let saved_floats = std::mem::replace(&mut self.ret_floats, false);
         let saved_futures = std::mem::take(&mut self.futures);
         let saved_kind = std::mem::replace(&mut self.cur_kind, Kind::Plain);
         let saved_takes = std::mem::take(&mut self.take_fields);
@@ -4485,6 +4604,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.lazy_deep = saved_lazy;
         self.cur_ret = saved_ret;
         self.ret_what = saved_what;
+        self.ret_floats = saved_floats;
         self.futures = saved_futures;
         self.cur_kind = saved_kind;
         self.take_fields = saved_takes;
@@ -4800,7 +4920,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 "isize" | "usize" => self.size.into(),
                 _ => self.ctx.i64_type().into(),
             },
-            Type::Ptr(..) | Type::Array(..) | Type::Sized(..) | Type::Fn(..) | Type::App(..) | Type::Map(..) | Type::Tuple(..) => self.ptr.into(),
+            Type::Ptr(..) | Type::Array(..) | Type::Sized(..) | Type::Shaped(..) | Type::Fn(..) | Type::App(..) | Type::Map(..) | Type::Tuple(..) => self.ptr.into(),
         }
     }
 
@@ -5162,6 +5282,16 @@ impl<'ctx> Cg<'ctx, '_> {
                 let t = self.cur_spec.as_ref().and_then(|sp| sp.lets.get(&id(s)).copied()).unwrap_or(Ty::Dyn);
                 let v = self.typed_map_lit(v, value, t)?;
                 let what = if matches!(&value.kind, ExprKind::Path(p) if p.len() == 1 && p[0].contains('·')) { format!("parameter `{name}`") } else { format!("`let {name}`") };
+                // integers bound to a sized list of floats longer than
+                // registers hold (`let b: [f64 × 40] = ⍳ 40`): made floats
+                let v = match s {
+                    Stmt::Let { ty, .. } if mimic_check::types::long_floats(ty.as_ref()) && matches!(self.ty_of(value), Ty::Arr(El::I64 | El::Bool, _)) => self.convert_slot(v, self.ty_of(value), t, &what)?,
+                    // (integers bound to `[f64 × _ × _]`: made floats)
+                    _ if matches!((self.ty_of(value), t), (Ty::Shaped(a), Ty::Shaped(b)) if types::shape_el(a) != types::shape_el(b)) || matches!((self.ty_of(value), t), (Ty::Dyn, Ty::Shaped(..))) => {
+                        self.convert_slot(v, self.ty_of(value), t, &what)?
+                    }
+                    _ => v,
+                };
                 let v = self.as_ty(v, t, &what)?;
                 // a sized list longer than registers hold (`[i64 × 81]`): its
                 // length checked here, as a shorter one's is
@@ -8276,6 +8406,173 @@ impl<'ctx> Cg<'ctx, '_> {
         !matches!(v, V::P(..))
     }
 
+    // ---- complex numbers ----------------------------------------------
+
+    /// `{ double, double }`: a complex number in registers
+    fn cplx_ty(&self) -> inkwell::types::StructType<'ctx> {
+        let f = self.ctx.f64_type();
+        self.ctx.struct_type(&[f.into(), f.into()], false)
+    }
+
+    /// A standard function on complex numbers, given its arguments in
+    /// registers (`__complex`, the literal's; math::re, im, conj, abs, arg,
+    /// complex; math::exp and sqrt of a complex number). None for any
+    /// other call, or arguments on the heap (the runtime's then).
+    fn cplx_call(&self, fid: FnId, name: &str, vals: &[V<'ctx>], ty: Ty) -> R<Option<V<'ctx>>> {
+        let m = &self.p.mods[self.p.fns[fid].module];
+        if m.package != "std" || vals.iter().any(|v| matches!(v, V::P(..) | V::A(..) | V::R(..))) {
+            return Ok(None);
+        }
+        let complex = matches!(vals.first(), Some(V::C(..)));
+        let f64t = self.ctx.f64_type();
+        let r = match (m.name.as_str(), name, vals) {
+            ("prelude", "__complex", [a, b]) | ("math", "complex", [a, b]) => {
+                let (re, im) = (self.to_f64(*a)?, self.to_f64(*b)?);
+                self.cplx_make(re, im, false)?
+            }
+            ("math", "re", [z]) => V::F(self.cplx_parts(*z)?.0),
+            ("math", "im", [z]) => V::F(self.cplx_parts(*z)?.1),
+            ("math", "arg", [z]) => {
+                let (re, im) = self.cplx_parts(*z)?;
+                V::F(self.libm2("atan2", im, re)?)
+            }
+            ("math", "conj", [V::C(z, c64)]) => {
+                let (re, im) = self.cplx_parts(V::C(*z, *c64))?;
+                self.cplx_make(re, self.b.build_float_neg(im, "").s()?, *c64)?
+            }
+            ("math", "conj", [x]) => *x,
+            ("math", "abs", [z @ V::C(..)]) => {
+                let (re, im) = self.cplx_parts(*z)?;
+                V::F(self.libm2("hypot", re, im)?)
+            }
+            ("math", "abs", [x @ (V::F(_) | V::F32(_))]) => {
+                let fabs = self.intrinsic("llvm.fabs")?;
+                let a = self.b.build_call(fabs, &[self.to_f64(*x)?.into()], "").s()?.try_as_basic_value().basic().unwrap().into_float_value();
+                if matches!(x, V::F32(_)) { V::F32(self.b.build_float_trunc(a, self.ctx.f32_type(), "").s()?) } else { V::F(a) }
+            }
+            ("math", "abs", [x @ (V::I(_) | V::I32(_) | V::B(_))]) => {
+                let n = self.to_i64(*x)?;
+                let neg = self.b.build_int_compare(IntPredicate::SLT, n, n.get_type().const_zero(), "").s()?;
+                let m = self.b.build_int_neg(n, "").s()?;
+                let a = V::I(self.b.build_select(neg, m, n, "").s()?.into_int_value());
+                if matches!(x, V::I32(_)) { V::I32(self.b.build_int_truncate(self.to_i64(a)?, self.ctx.i32_type(), "").s()?) } else { a }
+            }
+            ("math", "exp", [z @ V::C(_, c64)]) if complex => {
+                // e^(a + bi) = eᵃ (cos b + i sin b)
+                let (re, im) = self.cplx_parts(*z)?;
+                let call1 = |i: &str, x: FloatValue<'ctx>| -> R<FloatValue<'ctx>> {
+                    let f = self.intrinsic(i)?;
+                    Ok(self.b.build_call(f, &[x.into()], "").s()?.try_as_basic_value().basic().unwrap().into_float_value())
+                };
+                let m = call1("llvm.exp", re)?;
+                let (c, s) = (call1("llvm.cos", im)?, call1("llvm.sin", im)?);
+                self.cplx_make(self.b.build_float_mul(m, c, "").s()?, self.b.build_float_mul(m, s, "").s()?, *c64)?
+            }
+            ("math", "sqrt", [z @ V::C(_, c64)]) if complex => {
+                // the principal root, by the runtime (mimic_std.c)
+                let (re, im) = self.cplx_parts(*z)?;
+                let r = self.entry_alloca_ty(f64t.into(), "sqrt_re")?;
+                let i = self.entry_alloca_ty(f64t.into(), "sqrt_im")?;
+                self.call_rt("mim_cplx_sqrt", &[re.into(), im.into(), r.into(), i.into()])?;
+                let re = self.b.build_load(f64t, r, "").s()?.into_float_value();
+                let im = self.b.build_load(f64t, i, "").s()?.into_float_value();
+                self.cplx_make(re, im, *c64)?
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(self.as_ty(r, ty, &format!("result of `{name}`"))?))
+    }
+
+    /// A call of a C library function of two doubles (`hypot`, `atan2`).
+    fn libm2(&self, name: &str, x: FloatValue<'ctx>, y: FloatValue<'ctx>) -> R<FloatValue<'ctx>> {
+        let f64t = self.ctx.f64_type();
+        let f = self.module.get_function(name).unwrap_or_else(|| self.module.add_function(name, f64t.fn_type(&[f64t.into(), f64t.into()], false), Some(Linkage::External)));
+        Ok(self.b.build_call(f, &[x.into(), y.into()], "").s()?.try_as_basic_value().basic().unwrap().into_float_value())
+    }
+
+    /// A complex number from its parts (a c64's rounded to f32).
+    fn cplx_make(&self, re: FloatValue<'ctx>, im: FloatValue<'ctx>, c64: bool) -> R<V<'ctx>> {
+        let round = |x: FloatValue<'ctx>| -> R<FloatValue<'ctx>> {
+            let n = self.b.build_float_trunc(x, self.ctx.f32_type(), "").s()?;
+            self.b.build_float_ext(n, self.ctx.f64_type(), "").s()
+        };
+        let (re, im) = if c64 { (round(re)?, round(im)?) } else { (re, im) };
+        let z = self.cplx_ty().get_undef();
+        let z = self.b.build_insert_value(z, re, 0, "").s()?;
+        let z = self.b.build_insert_value(z, im, 1, "").s()?;
+        Ok(V::C(z.into_struct_value(), c64))
+    }
+
+    /// The two parts of a number (a real one's imaginary part is 0; a value
+    /// on the heap is read by the runtime, which stops the program when it
+    /// is not a number). Borrows `v`.
+    fn cplx_parts(&self, v: V<'ctx>) -> R<(FloatValue<'ctx>, FloatValue<'ctx>)> {
+        Ok(match v {
+            V::C(z, _) => (self.b.build_extract_value(z, 0, "").s()?.into_float_value(), self.b.build_extract_value(z, 1, "").s()?.into_float_value()),
+            V::P(p, _) => {
+                let re = self.call_rt("mim_cplx_re", &[p.into()])?.unwrap().into_float_value();
+                let im = self.call_rt("mim_cplx_im", &[p.into()])?.unwrap().into_float_value();
+                (re, im)
+            }
+            _ => (self.to_f64(v)?, self.ctx.f64_type().const_zero()),
+        })
+    }
+
+    /// `a op b` with a complex number on either side, in registers: + - × ÷
+    /// give a complex number (a c64 when the types say so), == and ≠ a
+    /// truth value.
+    fn cplx_binary(&self, op: BinOp, a: V<'ctx>, b: V<'ctx>, ty: Ty) -> R<V<'ctx>> {
+        let (p, q) = self.cplx_parts(a)?;
+        let (x, y) = self.cplx_parts(b)?;
+        let bld = &self.b;
+        let c64 = ty == Ty::C64;
+        match op {
+            BinOp::Eq | BinOp::Ne => {
+                let (pr, l) = if op == BinOp::Eq { (FloatPredicate::OEQ, true) } else { (FloatPredicate::UNE, false) };
+                let r1 = bld.build_float_compare(pr, p, x, "").s()?;
+                let r2 = bld.build_float_compare(pr, q, y, "").s()?;
+                Ok(V::B(if l { bld.build_and(r1, r2, "").s()? } else { bld.build_or(r1, r2, "").s()? }))
+            }
+            BinOp::Add => self.cplx_make(bld.build_float_add(p, x, "").s()?, bld.build_float_add(q, y, "").s()?, c64),
+            BinOp::Sub => self.cplx_make(bld.build_float_sub(p, x, "").s()?, bld.build_float_sub(q, y, "").s()?, c64),
+            BinOp::Mul => {
+                let re = bld.build_float_sub(bld.build_float_mul(p, x, "").s()?, bld.build_float_mul(q, y, "").s()?, "").s()?;
+                let im = bld.build_float_add(bld.build_float_mul(p, y, "").s()?, bld.build_float_mul(q, x, "").s()?, "").s()?;
+                self.cplx_make(re, im, c64)
+            }
+            BinOp::Div => {
+                // (p + qi) / (x + yi) = ((px + qy) + (qx − py)i) / (x² + y²),
+                // by Smith's method (no overflow on the way): with |x| ≥ |y|,
+                // r = y/x, d = x + yr: ((p + qr) + (q − pr)i) / d; else the
+                // same with the roles of x and y swapped
+                let fabs = self.intrinsic("llvm.fabs")?;
+                let ax = bld.build_call(fabs, &[x.into()], "").s()?.try_as_basic_value().basic().unwrap().into_float_value();
+                let ay = bld.build_call(fabs, &[y.into()], "").s()?.try_as_basic_value().basic().unwrap().into_float_value();
+                let wide = bld.build_float_compare(FloatPredicate::OGE, ax, ay, "").s()?;
+                // |x| ≥ |y|
+                let r1 = bld.build_float_div(y, x, "").s()?;
+                let d1 = bld.build_float_add(x, bld.build_float_mul(y, r1, "").s()?, "").s()?;
+                let re1 = bld.build_float_div(bld.build_float_add(p, bld.build_float_mul(q, r1, "").s()?, "").s()?, d1, "").s()?;
+                let im1 = bld.build_float_div(bld.build_float_sub(q, bld.build_float_mul(p, r1, "").s()?, "").s()?, d1, "").s()?;
+                // |x| < |y|
+                let r2 = bld.build_float_div(x, y, "").s()?;
+                let d2 = bld.build_float_add(bld.build_float_mul(x, r2, "").s()?, y, "").s()?;
+                let re2 = bld.build_float_div(bld.build_float_add(bld.build_float_mul(p, r2, "").s()?, q, "").s()?, d2, "").s()?;
+                let im2 = bld.build_float_div(bld.build_float_sub(bld.build_float_mul(q, r2, "").s()?, p, "").s()?, d2, "").s()?;
+                // (division by 0: as the runtime, each part over x)
+                let zero = self.ctx.f64_type().const_zero();
+                let both0 = bld.build_and(bld.build_float_compare(FloatPredicate::OEQ, x, zero, "").s()?, bld.build_float_compare(FloatPredicate::OEQ, y, zero, "").s()?, "").s()?;
+                let re0 = bld.build_float_div(p, x, "").s()?;
+                let im0 = bld.build_float_div(q, x, "").s()?;
+                let sel = |c, t: FloatValue<'ctx>, e: FloatValue<'ctx>| -> R<FloatValue<'ctx>> { Ok(bld.build_select(c, t, e, "").s()?.into_float_value()) };
+                let re = sel(both0, re0, sel(wide, re1, re2)?)?;
+                let im = sel(both0, im0, sel(wide, im1, im2)?)?;
+                self.cplx_make(re, im, c64)
+            }
+            _ => Err(format!("operator `{}` is not defined for complex numbers", op.symbol())),
+        }
+    }
+
     /// An f32 or i32 as an f64 or i64 (exactly); anything else as it is.
     pub(crate) fn widen(&self, v: V<'ctx>) -> R<V<'ctx>> {
         Ok(match v {
@@ -8316,11 +8613,21 @@ impl<'ctx> Cg<'ctx, '_> {
     /// converted copy, to release after the call.
     #[allow(clippy::type_complexity)]
     fn convert_arg(&mut self, v: V<'ctx>, to: Ty, what: &str) -> R<(V<'ctx>, Option<(PointerValue<'ctx>, IntValue<'ctx>)>)> {
-        let dt: u64 = match to {
-            Ty::Arr(El::I64, _) => 0,
-            Ty::Arr(El::F64, _) => 1,
-            Ty::Arr(El::Bool, _) => 2,
+        let el = match to {
+            Ty::Arr(el, _) => el,
+            Ty::Shaped(id) => types::shape_el(id),
+            _ => El::Dyn,
+        };
+        let dt: u64 = match el {
+            El::I64 => 0,
+            El::F64 => 1,
+            El::Bool => 2,
             _ => return Ok((self.as_ty(v, to, what)?, None)),
+        };
+        // (an array of rank 2 or more: of its rank)
+        let rank: u64 = match to {
+            Ty::Shaped(d) => types::shape_dims(d).len() as u64,
+            _ => 1,
         };
         // (a list in registers, or one this call owns: the simple way)
         let V::P(p, false) = v else { return Ok((self.convert_slot(v, Ty::Dyn, to, what)?, None)) };
@@ -8338,10 +8645,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let kind_p = self.b.build_struct_gep(hdr, p, 1, "").s()?;
         let kind = self.b.build_load(i64t, kind_p, "kind").s()?.into_int_value();
         let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
-        let want = if little { (1u64 << 32) | dt } else { (dt << 32) | 1 };
+        let want = if little { (rank << 32) | dt } else { (dt << 32) | rank };
         let ok = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
         self.b.build_conditional_branch(ok, done, slow).s()?;
         self.b.position_at_end(slow);
+        self.check_shape(p, to, what, true)?;
         let r = self.call_rt_ptr("mim_vec_as", &[p.into(), self.i32c(dt as i32)])?;
         let r = self.basic(r).into_pointer_value();
         let slow_end = self.b.get_insert_block().unwrap();
@@ -8358,14 +8666,20 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn convert_slot(&mut self, v: V<'ctx>, from: Ty, to: Ty, what: &str) -> R<V<'ctx>> {
-        let want = match to {
+        // (an array of rank 2 or more: as a list of its elements)
+        let (from, to_el) = match (from, to) {
+            (Ty::Shaped(a), Ty::Shaped(b)) => (Ty::Arr(types::shape_el(a), 0), Ty::Arr(types::shape_el(b), 0)),
+            (f, Ty::Shaped(b)) => (f, Ty::Arr(types::shape_el(b), 0)),
+            (f, t) => (f, t),
+        };
+        let want = match to_el {
             Ty::Arr(El::F64, _) => Some(1),
             Ty::Arr(El::I64, _) => Some(0),
             Ty::Arr(El::Bool, _) => Some(2),
             _ => None,
         };
         let differs = matches!(
-            (from, to),
+            (from, to_el),
             (Ty::Arr(El::I64 | El::Bool, _), Ty::Arr(El::F64, _)) | (Ty::Arr(El::Bool, _), Ty::Arr(El::I64, _)) | (Ty::Dyn | Ty::Arr(El::Dyn, _), Ty::Arr(El::F64 | El::I64 | El::Bool, _))
         );
         let v = match (want, differs, v) {
@@ -8381,6 +8695,9 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             (Some(w), true, V::P(..)) => {
                 let b = self.boxed(v)?;
+                if let V::P(p, _) = b {
+                    self.check_shape(p, to, what, true)?;
+                }
                 let r = self.call_rt_ptr("mim_vec_as", &[self.basic(b).into(), self.i32c(w)])?;
                 self.drop_tmp(b)?;
                 r
@@ -9992,6 +10309,15 @@ impl<'ctx> Cg<'ctx, '_> {
                         vals.push(self.expr(a)?);
                     }
                 }
+                // complex numbers (0.4.6): `3j4` (`__complex`), and math::re,
+                // im, conj, abs, arg, complex, and exp and sqrt of one, in
+                // registers
+                if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
+                    && decl.intrinsic
+                    && let Some(r) = self.cplx_call(fid, &decl.name, &vals, ty)?
+                {
+                    return Ok(r);
+                }
                 // math:: on numbers: an LLVM intrinsic or a libm call, no boxing
                 if let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
                     && decl.intrinsic
@@ -10265,6 +10591,64 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.call_user(id(e), fid, vals)
             }
             // `cs[i]` of a chars view (chars.rs): the letter of its byte i
+            // m[i, j] of an array of rank 2 or more, one index per
+            // dimension: each checked against its dimension (one written in
+            // its type is a constant), the element read in place
+            ExprKind::Index { base, index }
+                if let (Ty::Shaped(sid), ExprKind::Tuple(ix)) = (self.ty_of(base), &index.kind)
+                    && ix.len() == types::shape_dims(sid).len()
+                    && ix.iter().all(|x| self.ty_of(x) == Ty::I64)
+                    && ty.is_unboxed() =>
+            {
+                let (el, dims) = (types::shape_el(sid), types::shape_dims(sid));
+                let b = self.expr(base)?;
+                let b = self.boxed(b)?;
+                let V::P(p, _) = b else { return Err("internal compiler error: a matrix not on the heap".into()) };
+                let mut is = Vec::new();
+                for x in ix {
+                    let v = self.expr(x)?;
+                    is.push(self.to_i64(v)?);
+                }
+                let (i32t, i64t) = (self.ctx.i32_type(), i64t);
+                let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+                let desc = self.b.build_load(self.ptr, self.b.build_struct_gep(hdr, p, 4, "").s()?, "dims").s()?.into_pointer_value();
+                let f = self.cur_fn.unwrap();
+                let mut off = i64t.const_zero();
+                for (k, (i, d)) in is.iter().zip(&dims).enumerate() {
+                    let d = if *d > 0 {
+                        i64t.const_int(*d as u64, false)
+                    } else {
+                        let dp = unsafe { self.b.build_in_bounds_gep(i64t, desc, &[i64t.const_int(k as u64, false)], "").s()? };
+                        self.b.build_load(i64t, dp, "dim").s()?.into_int_value()
+                    };
+                    let bad = self.b.build_int_compare(IntPredicate::UGE, *i, d, "").s()?;
+                    let (fail, ok) = (self.ctx.append_basic_block(f, "dim_fail"), self.ctx.append_basic_block(f, "dim_ok"));
+                    self.b.build_conditional_branch(bad, fail, ok).s()?;
+                    self.b.position_at_end(fail);
+                    self.call_rt("mim_dim_fail", &[(*i).into(), i64t.const_int(k as u64, false).into(), d.into()])?;
+                    self.b.build_unreachable().s()?;
+                    self.b.position_at_end(ok);
+                    off = self.b.build_int_add(self.b.build_int_mul(off, d, "").s()?, *i, "").s()?;
+                }
+                let data = unsafe { self.b.build_in_bounds_gep(self.ctx.i8_type(), p, &[i64t.const_int(32, false)], "data").s()? };
+                let v = match el {
+                    El::F64 => {
+                        let ep = unsafe { self.b.build_in_bounds_gep(self.ctx.f64_type(), data, &[off], "").s()? };
+                        V::F(self.b.build_load(self.ctx.f64_type(), ep, "").s()?.into_float_value())
+                    }
+                    El::Bool => {
+                        let ep = unsafe { self.b.build_in_bounds_gep(self.ctx.i8_type(), data, &[off], "").s()? };
+                        let byte = self.b.build_load(self.ctx.i8_type(), ep, "").s()?.into_int_value();
+                        V::B(self.b.build_int_compare(IntPredicate::NE, byte, self.ctx.i8_type().const_zero(), "").s()?)
+                    }
+                    _ => {
+                        let ep = unsafe { self.b.build_in_bounds_gep(i64t, data, &[off], "").s()? };
+                        V::I(self.b.build_load(i64t, ep, "").s()?.into_int_value())
+                    }
+                };
+                self.drop_tmp(b)?;
+                self.as_ty(v, ty, "element")
+            }
             ExprKind::Index { base, index } if self.chars_view(base) && self.ty_of(index) == Ty::I64 => {
                 let r = self.chars_at(index)?;
                 self.as_ty(r, ty, "element")
@@ -10465,6 +10849,17 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             ExprKind::Unary { op, expr } => {
                 let a = self.expr(expr)?;
+                // -z and ∣ z (the magnitude) of a complex number: in registers
+                if self.ty_of(expr).is_complex() && matches!(op, UnOp::Neg | UnOp::Abs) {
+                    let (re, im) = self.cplx_parts(a)?;
+                    self.drop_tmp(a)?;
+                    if *op == UnOp::Abs {
+                        let h = self.libm2("hypot", re, im)?;
+                        return self.as_ty(V::F(h), ty, "operator result");
+                    }
+                    let r = self.cplx_make(self.b.build_float_neg(re, "").s()?, self.b.build_float_neg(im, "").s()?, self.ty_of(expr) == Ty::C64)?;
+                    return self.as_ty(r, ty, "operator result");
+                }
                 if Self::is_unboxed(&a) && matches!(ty, Ty::F32 | Ty::I32) {
                     let r = self.scalar_unary(*op, a)?;
                     return self.wrap_to(r, ty);
@@ -10668,6 +11063,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 let b = self.expr(rhs)?;
                 let (ta, tb) = (self.ty_of(lhs), self.ty_of(rhs));
+                // a complex number and a number: in registers
+                if (ta.is_complex() || tb.is_complex()) && ta.is_scalar() && tb.is_scalar() && (ty.is_complex() || ty == Ty::Bool) {
+                    let r = self.cplx_binary(*op, a, b, ty)?;
+                    self.drop_tmp(a)?;
+                    self.drop_tmp(b)?;
+                    return Ok(r);
+                }
                 let small = |t: Ty| matches!(t, Ty::F32 | Ty::I32);
                 if (small(ta) || small(tb) || small(ty)) && Self::is_unboxed(&a) && Self::is_unboxed(&b) && (ty.is_unboxed() || small(ty)) {
                     return self.narrow_binary(*op, a, ta, b, tb, ty);
@@ -10832,6 +11234,29 @@ impl<'ctx> Cg<'ctx, '_> {
                     let r = self.call_rt_ptr("mim_fill", &[self.i32c(dt), n.into(), bits.into()])?;
                     return self.as_ty(r, ty, "primitive result");
                 }
+                // `⍉ a ⊠ b`, `a ⊠ ⍉ b`: the product reads the matrix
+                // transposed in place (the kernel's and BLAS's transpose
+                // flags), never copying it
+                if *prim == Prim::MatMul
+                    && args.len() == 2
+                    && let (l, r) = (transposed(&args[0]), transposed(&args[1]))
+                    && (l.is_some() || r.is_some())
+                {
+                    self.note(
+                        e.span,
+                        "parallel",
+                        "a matrix product of a transposed matrix: read in place, through the same kernel or BLAS as `⊠` (their transpose flags), the transposed copy never made".into(),
+                    );
+                    let a = self.expr(l.unwrap_or(&args[0]))?;
+                    let a = self.boxed(a)?;
+                    let b = self.expr(r.unwrap_or(&args[1]))?;
+                    let b = self.boxed(b)?;
+                    let t = i32::from(l.is_some()) | (i32::from(r.is_some()) << 1);
+                    let res = self.call_rt_ptr("mim_matmul_t", &[self.basic(a).into(), self.basic(b).into(), self.i32c(t)])?;
+                    self.drop_tmp(b)?;
+                    self.drop_tmp(a)?;
+                    return self.as_ty(res, ty, "primitive result");
+                }
                 let a = self.expr(&args[0])?;
                 // +/ ×/ ⌈/ ⌊/ of a short list kept in registers: folded there,
                 // in the runtime's order (left to right, wrapping), not put
@@ -10952,7 +11377,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.note(
                             e.span,
                             "parallel",
-                            "a matrix product: of floats, with 32,768 multiply-adds or more, through the platform's BLAS (Accelerate on Apple, on its matrix units; OpenBLAS on Linux when installed), else Mimic's own kernel, its columns split over the cores".into(),
+                            "a matrix product: of floats, with 32,768 multiply-adds or more, through the platform's BLAS (Accelerate on Apple, on its matrix units; OpenBLAS on Linux when installed), else Mimic's own kernel, its columns (and, when they are few, its rows) split over the cores".into(),
                         );
                     }
                     let b = self.expr(&args[1])?;

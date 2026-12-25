@@ -1836,7 +1836,7 @@ fn highlight(text: &str) -> std::collections::HashMap<usize, Style> {
                 }
                 let st = match &t.tok {
                     Tok::Str(_) | Tok::Interp(_) => Style::default().fg(STRING),
-                    Tok::Int(_) | Tok::Float(_) => Style::default().fg(NUMBER),
+                    Tok::Int(_) | Tok::Float(_) | Tok::Complex(..) => Style::default().fg(NUMBER),
                     Tok::Prim(_) => Style::default().fg(BRIGHT),
                     Tok::True | Tok::False => Style::default().fg(NUMBER),
                     Tok::Ident(w) if w.starts_with(char::is_uppercase) => Style::default().fg(TYPE),

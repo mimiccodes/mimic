@@ -159,6 +159,9 @@ pub enum Type {
     Array(Box<Type>, Span),
     /// `[i64 × 9]`: a list with its length in its type
     Sized(Box<Type>, u64, Span),
+    /// `[f64 × _ × _]`, `[i64 × 3 × 3]`: an array of rank 2 or more (made by
+    /// `⥊`), each dimension known (≥ 1) or not (0, written `_`)
+    Shaped(Box<Type>, Vec<u64>, Span),
     /// `[str: i64]`: a map from keys to values
     Map(Box<Type>, Box<Type>, Span),
     /// `(i64, str)`: a tuple
@@ -171,7 +174,7 @@ pub enum Type {
 impl Type {
     pub fn span(&self) -> Span {
         match self {
-            Type::Named(_, s) | Type::App(_, _, s) | Type::Array(_, s) | Type::Sized(_, _, s) | Type::Map(_, _, s) | Type::Tuple(_, s) | Type::Ptr(_, s) | Type::Fn(_, _, s) => *s,
+            Type::Named(_, s) | Type::App(_, _, s) | Type::Array(_, s) | Type::Sized(_, _, s) | Type::Shaped(_, _, s) | Type::Map(_, _, s) | Type::Tuple(_, s) | Type::Ptr(_, s) | Type::Fn(_, _, s) => *s,
         }
     }
 }
@@ -186,6 +189,13 @@ impl std::fmt::Display for Type {
             }
             Type::Array(t, _) => write!(f, "[{t}]"),
             Type::Sized(t, n, _) => write!(f, "[{t} × {n}]"),
+            Type::Shaped(t, dims, _) => {
+                write!(f, "[{t}")?;
+                for d in dims {
+                    if *d == 0 { write!(f, " × _")? } else { write!(f, " × {d}")? }
+                }
+                write!(f, "]")
+            }
             Type::Map(k, v, _) => write!(f, "[{k}: {v}]"),
             Type::Tuple(ts, _) => {
                 let a: Vec<String> = ts.iter().map(|t| t.to_string()).collect();

@@ -318,7 +318,11 @@ pub(crate) fn rename(op: &mut Op, m: &HashMap<Val, Val>) {
             g(b);
             g(c);
         }
-        Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::TextIs(a, _) | Op::Payload(a) | Op::Check(a, _) => g(a),
+        Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::TextIs(a, _) | Op::Route(a, _) | Op::RouteSpans(a, _) | Op::Payload(a) | Op::Check(a, _) => g(a),
+        Op::RouteCap(a, b, _) => {
+            g(a);
+            g(b);
+        }
         Op::Record { fields, .. } => fields.iter_mut().for_each(g),
         Op::With { base, fields, changes, .. } => {
             g(base);

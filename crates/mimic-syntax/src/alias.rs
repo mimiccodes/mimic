@@ -70,7 +70,7 @@ fn subst(t: &mut Type, aliases: &[Alias], skip: &[String], depth: usize) -> Resu
     match t {
         Type::Named(..) => Ok(()),
         Type::App(_, ts, _) | Type::Tuple(ts, _) => ts.iter_mut().try_for_each(|x| subst(x, aliases, skip, depth)),
-        Type::Array(x, _) | Type::Sized(x, _, _) | Type::Ptr(x, _) => subst(x, aliases, skip, depth),
+        Type::Array(x, _) | Type::Sized(x, _, _) | Type::Shaped(x, _, _) | Type::Ptr(x, _) => subst(x, aliases, skip, depth),
         Type::Map(k, v, _) => {
             subst(k, aliases, skip, depth)?;
             subst(v, aliases, skip, depth)
@@ -91,7 +91,7 @@ fn bind(t: &mut Type, params: &[String], args: &[Type]) {
             }
         }
         Type::App(_, ts, _) | Type::Tuple(ts, _) => ts.iter_mut().for_each(|x| bind(x, params, args)),
-        Type::Array(x, _) | Type::Sized(x, _, _) | Type::Ptr(x, _) => bind(x, params, args),
+        Type::Array(x, _) | Type::Sized(x, _, _) | Type::Shaped(x, _, _) | Type::Ptr(x, _) => bind(x, params, args),
         Type::Map(k, v, _) => {
             bind(k, params, args);
             bind(v, params, args);

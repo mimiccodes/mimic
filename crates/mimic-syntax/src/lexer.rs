@@ -19,6 +19,8 @@ pub enum Tok {
     Ident(String),
     Int(i64),
     Float(f64),
+    /// a complex number, `3j4` (real part 3, imaginary part 4)
+    Complex(f64, f64),
     Str(String),
     Prim(Prim),
     // keywords
@@ -99,6 +101,7 @@ impl Tok {
             Tok::Ident(s) => format!("identifier `{s}`"),
             Tok::Int(i) => format!("integer `{i}`"),
             Tok::Float(f) => format!("number `{f}`"),
+            Tok::Complex(r, i) => format!("complex number `{r}j{i}`"),
             Tok::Str(_) => "string".into(),
             Tok::Prim(p) => format!("primitive `{}` ({})", p.info().glyph, p.info().word),
             Tok::Newline => "end of line".into(),
@@ -695,6 +698,27 @@ impl<'a> Lexer<'a> {
         }
         let mut span = start;
         span.end = self.pos;
+        // a complex number: `3j4`, `¯2j0.5`, `0j¯1` (the imaginary part after `j`)
+        if self.peek() == Some('j') && self.peek2().is_some_and(|d| d.is_ascii_digit() || d == '¯') {
+            let re: f64 = text.parse().map_err(|_| Diag::new(&C::BAD_NUMBER, "invalid complex literal", span))?;
+            self.bump();
+            let neg = self.peek() == Some('¯');
+            if neg {
+                self.bump();
+            }
+            let at = Span { start: self.pos, ..span };
+            let im = self.number(at, neg)?;
+            let plain = self.src[at.start..self.pos].chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '_' | 'e' | 'E' | '+' | '-'));
+            let im = match im {
+                Tok::Int(v) if plain => v as f64,
+                Tok::Float(v) if plain => v,
+                _ => {
+                    span.end = self.pos;
+                    return Err(Diag::new(&C::BAD_NUMBER, "invalid complex literal: write it as `3j4`, `¯2j0.5` or `0j¯1`", span));
+                }
+            };
+            return Ok(Tok::Complex(if negative { -re } else { re }, im));
+        }
         if is_float {
             let v: f64 = text.parse().map_err(|_| Diag::new(&C::BAD_NUMBER, "invalid float literal", span))?;
             Ok(Tok::Float(if negative { -v } else { v }))
@@ -883,6 +907,15 @@ mod tests {
         assert_eq!(toks("a +∙× b"), toks("a + inner_product × b"));
         assert_eq!(toks("x ∊ xs"), toks("x in xs"));
         assert!(lex("a ∘ b").is_err());
+    }
+
+    #[test]
+    fn complex_numbers() {
+        assert_eq!(toks("3j4 ¯2j0.5 0j¯1 1.5e2j1"), vec![Tok::Complex(3.0, 4.0), Tok::Complex(-2.0, 0.5), Tok::Complex(0.0, -1.0), Tok::Complex(150.0, 1.0), Tok::Eof]);
+        // `j` not followed by a number is a name after a number, as before
+        assert_eq!(toks("3 j"), vec![Tok::Int(3), Tok::Ident("j".into()), Tok::Eof]);
+        assert!(lex("3j4s").is_err());
+        assert!(lex("3j0x10").is_err());
     }
 
     #[test]

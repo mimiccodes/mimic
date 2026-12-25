@@ -17,7 +17,7 @@
 
 /* BOXED: vector of handles (nested arrays, lists of strings/records).
  * OBJ: record or union variant — `len` field handles plus a descriptor. */
-typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10 } mim_dtype;
+typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10, MIM_C128 = 11, MIM_C64 = 12 } mim_dtype;
 
 typedef struct {
     const char *type_name;
@@ -64,6 +64,9 @@ void mim_panic(const char *msg);
 /* constructors */
 mim_val *mim_int(int64_t x);
 mim_val *mim_float(double x);
+/* complex numbers: two f64 (c128) or two f32 (c64) */
+mim_val *mim_complex(double re, double im);
+mim_val *mim_complex64(double re, double im);
 mim_val *mim_bool(int64_t x);
 mim_val *mim_str(const char *s, int64_t len);
 mim_val *mim_array_lit(int64_t n, mim_val **elems);
@@ -81,6 +84,7 @@ mim_val *mim_prim1(int32_t prim, mim_val *a);
 int64_t mim_reduce_i64(int32_t prim, mim_val *a);
 int64_t mim_count_u8_table(const uint8_t *b, int64_t n, const uint8_t *tab);
 mim_val *mim_prim2(int32_t prim, mim_val *a, mim_val *b);
+mim_val *mim_matmul_t(mim_val *a, mim_val *b, int32_t t);
 /* pure != 0: f has no side effects, so elements may be processed in parallel */
 mim_val *mim_each(mim_val *xs, mim_fn1 f, int32_t pure);
 mim_val *mim_index(mim_val *xs, mim_val *i);
@@ -93,6 +97,8 @@ void mim_set_index(mim_val **slot, mim_val *i, mim_val *v);
 mim_val *mim_set_in_v(mim_val *xs, int64_t n, mim_val **idx, mim_val *v);
 int64_t mim_truthy(mim_val *v);
 void mim_check_type(mim_val *v, int32_t ty, const char *what);
+void mim_dim_fail(int64_t i, int64_t k, int64_t d);
+void mim_check_shape(mim_val *v, int32_t dt, int32_t rank, const int64_t *dims, const char *want, const char *what, int32_t loose);
 
 /* strings, records, variants */
 mim_val *mim_format(mim_val *v);
@@ -110,6 +116,10 @@ mim_val *mim_obj_get_named(mim_val *o, const char *name);
 mim_val *mim_obj_with(mim_val *o, int64_t i, mim_val *v);
 int64_t mim_unwrap_ok(mim_val *v);
 int64_t mim_route(mim_val *str, int64_t n, const int64_t *kinds, const char *const *texts, mim_val **out);
+int64_t mim_route_spans(mim_val *str, int64_t n, const int64_t *kinds, const char *const *texts, int64_t *spans);
+mim_val *mim_route_text(mim_val *str, const int64_t *spans, int64_t k);
+int64_t mim_route_int(mim_val *str, const int64_t *spans, int64_t k);
+double mim_route_float(mim_val *str, const int64_t *spans, int64_t k);
 
 /* FFI marshalling */
 int64_t mim_as_i64(mim_val *v);

@@ -26,6 +26,7 @@ pub const RUNTIME_GPU_C: &str = include_str!("../../../runtime/mimic_gpu.c");
 pub const RUNTIME_WEPOLL_C: &str = include_str!("../../../runtime/third_party/wepoll.c");
 pub const RUNTIME_JSON_C: &str = include_str!("../../../runtime/mimic_json.c");
 pub const RUNTIME_OWN_C: &str = include_str!("../../../runtime/mimic_own.c");
+pub const RUNTIME_CPLX_C: &str = include_str!("../../../runtime/mimic_cplx.c");
 
 /// What to compile: a whole project, or a single standalone `.mim` file.
 pub enum Input {
@@ -240,6 +241,8 @@ pub extern \"mimic\" {
     fn __concat_axis(xs: any, ys: any, axis: i64) -> any
     // `a ≡ b` (the checker writes it): whole values equal all the way down
     fn __deep_equal(a: any, b: any) -> bool
+    // `3j4` (the parser writes it): a complex number from its two parts
+    fn __complex(re: f64, im: f64) -> c128
     fn sort(xs: any) -> any
     fn has(m: any, key: any) -> bool
     fn put(m: any, key: any, value: any) -> any
@@ -314,9 +317,13 @@ pub fn zip(a, b) {
 // Each element with its position: [(0, x0) (1, x1) …].
 pub fn enumerate(xs) { ⍳ (≢ xs) ¨ (i => (i, xs[i])) }
 
-// Is any (or every) element of a list of bools true? `any(xs > 2)`.
-pub fn any(mask) { (+/ mask) > 0 }
-pub fn all(mask) { (+/ mask) == (≢ mask) }
+// Is any (or every) element of a list of bools true? `any(xs > 2)`. Of
+// a matrix, of each row (`∨/`, `∧/`, as `+/` sums each row); of numbers,
+// whether they are not 0. (Counting the falses, not comparing the trues
+// with `≢ mask`, the number of rows of a matrix: `∧/` of a 3 × 2 matrix
+// was true only for rows of 3 trues, so never.)
+pub fn any(mask) { (+/ (mask != false)) > 0 }
+pub fn all(mask) { (+/ (mask == false)) == 0 }
 
 // How many elements `f` says yes to.
 pub fn count(xs, f) { +/ (xs ¨ f) }
@@ -574,63 +581,91 @@ pub fn __glyph_order(a) {
     }
     n
 }
-// Gauss–Jordan elimination with partial pivoting, on the n rows of a
-// square matrix each followed by its right-hand sides: those sides solved.
-// Each column's pivot is the largest number left in its column; one too small
-// next to the matrix's largest number means it is singular.
-pub fn __glyph_gauss(rows, n) {
-    let mut m = rows
-    let mut big = 0.0
-    for row in rows {
-        for c in 0 ‥ n { big = big ⌈ abs(row[c]) }
-    }
-    let tiny = big * 0.000000000001
-    for c in 0 ‥ n {
-        let mut best = c
-        for r in (c + 1) ‥ n {
-            if abs(m[r][c]) > abs(m[best][c]) { best = r }
-        }
-        let p = m[best][c]
-        if abs(p) <= tiny { panic(\"⌹ (matdiv): the matrix is singular (it has no inverse, the system no single solution)\") }
-        let pivot = m[best]
-        m[best] = m[c]
-        m[c] = pivot
-        let prev = m
-        m = ⍳ n ¨ (r => if r == c { pivot } else { prev[r] - (prev[r][c] / p) * pivot })
-    }
-    // (each row divided by its pivot once, at the end: fewer roundings)
-    ⍳ n ¨ (r => (m[r] ↓ n) / m[r][r])
-}
-// b ⌹ a: x where a ⊠ x is b
+// b ⌹ a: x where a ⊠ x is b (LU with partial pivoting, linalg's; a pivot
+// too small next to the matrix's largest number means it is singular)
 pub fn __glyph_solve(a, b) {
     let n = __glyph_order(a)
     let k = ≢ b
     if k != n { panic(\"⌹ (matdiv): the matrix has {n} rows, the right-hand side {k} numbers\") }
-    __glyph_gauss(⍳ n ¨ (i => concat(a[i] * 1.0, [b[i] * 1.0])), n) ¨ (row => row[0])
+    linalg::__solve_as(a, b, \"⌹ (matdiv)\")
 }
 // b ⌹ a for b a matrix: each of b's columns solved
 pub fn __glyph_solve_many(a, b) {
     let n = __glyph_order(a)
     let k = ≢ b
     if k != n { panic(\"⌹ (matdiv): the matrix has {n} rows, the right-hand side {k}\") }
-    __glyph_gauss(⍳ n ¨ (i => concat(a[i] * 1.0, b[i] * 1.0)), n)
+    linalg::__solve_as(a, b, \"⌹ (matdiv)\")
 }
 // ⌹ a: the inverse
 pub fn __glyph_inverse(a) {
-    let n = __glyph_order(a)
-    __glyph_gauss(⍳ n ¨ (i => concat(a[i] * 1.0, ⍳ n ¨ (j => if i == j { 1.0 } else { 0.0 }))), n)
+    __glyph_order(a)
+    linalg::__inv_as(a, \"⌹ (matdiv)\")
 }
 // ⌹ for shapes known only now: a matrix made by `⥊` gives one back
 pub fn __glyph_inverse_dyn(a) {
     let x = __glyph_inverse(__glyph_rows_of(a))
     if ≢ (⍴ a) == 2 { __glyph_matrix(x) } else { x }
 }
+// b ⌹ a for b a vector and a a matrix made by `⥊` (or not known): a vector
+pub fn __glyph_solve_vec(a, b) { linalg::__solve_as(a, b, \"⌹ (matdiv)\") }
 pub fn __glyph_solve_dyn(a, b) {
     if __glyph_is_matrix(b) {
         let x = __glyph_solve_many(__glyph_rows_of(a), __glyph_rows_of(b))
         if ≢ (⍴ a) == 2 or ≢ (⍴ b) == 2 { __glyph_matrix(x) } else { x }
     } else {
         __glyph_solve(__glyph_rows_of(a), b)
+    }
+}
+
+// ---- ⊗ † (0.4.6) -------------------------------------------------------------
+// a ⊗ b: the tensor (Kronecker) product. Two vectors: every product, a's
+// index the slower (≢ a × ≢ b numbers); two matrices (lists of rows, or made
+// by `⥊`): each number of a times the whole of b, in blocks; a matrix and a
+// vector: the vector as a matrix of one row. (Two numbers: their product,
+// written by the checker.)
+pub fn __glyph_kron(a, b) {
+    let ma = __glyph_is_matrix(a)
+    let mb = __glyph_is_matrix(b)
+    if ≢ (⍴ a) == 0 or ≢ (⍴ b) == 0 {
+        a * b
+    } else if ma or mb {
+        let x = if ma { __glyph_rows_of(a) } else { [a] }
+        let y = if mb { __glyph_rows_of(b) } else { [b] }
+        let p = ≢ y
+        let r = ⍳ (≢ x * p) ¨ (i => flatten(x[i div p] ¨ (v => v * y[i % p])))
+        if ≢ (⍴ a) == 2 or ≢ (⍴ b) == 2 { __glyph_matrix(r) } else { r }
+    } else {
+        flatten(a ¨ (v => v * b))
+    }
+}
+// ⍉ m of a list of rows: its columns as rows (all rows as long as the first)
+pub fn __glyph_transpose_rows(m) {
+    let n = ≢ m
+    let k = if n == 0 { 0 } else { ≢ m[0] }
+    for row in m {
+        let w = ≢ row
+        if w != k { panic(\"⍉ (transpose): the rows differ in length ({k} and {w})\") }
+    }
+    ⍳ k ¨ (j => m ¨ (row => row[j]))
+}
+// † m: the conjugate transpose (for real numbers ⍉ m). A list of rows: its
+// columns as rows; a matrix made by `⥊`: ⍉ m; a vector or a number: each
+// conjugated.
+pub fn __glyph_adjoint(m) {
+    if ≢ (⍴ m) == 0 {
+        math::conj(m)
+    } else if ≢ (⍴ m) == 2 {
+        ⍉ m ¨ (z => math::conj(z))
+    } else if __glyph_is_matrix(m) {
+        let n = ≢ m
+        let k = if n == 0 { 0 } else { ≢ m[0] }
+        for row in m {
+            let w = ≢ row
+            if w != k { panic(\"† (adjoint): the rows differ in length ({k} and {w})\") }
+        }
+        __glyph_transpose_rows(m) ¨ (row => row ¨ (z => math::conj(z)))
+    } else {
+        m ¨ (z => math::conj(z))
     }
 }
 
@@ -1060,7 +1095,7 @@ pub module http {
     }
 }
 
-", include_str!("../../../runtime/math.mim"), include_str!("../../../runtime/hash.mim"), include_str!("../../../runtime/text.mim"), include_str!("../../../runtime/graph.mim"), include_str!("../../../runtime/order.mim"), include_str!("../../../runtime/parse.mim"), include_str!("../../../runtime/compress.mim"), include_str!("../../../runtime/ui.mim"));
+", include_str!("../../../runtime/math.mim"), include_str!("../../../runtime/linalg.mim"), include_str!("../../../runtime/stats.mim"), include_str!("../../../runtime/hash.mim"), include_str!("../../../runtime/text.mim"), include_str!("../../../runtime/graph.mim"), include_str!("../../../runtime/order.mim"), include_str!("../../../runtime/parse.mim"), include_str!("../../../runtime/compress.mim"), include_str!("../../../runtime/ui.mim"));
 
 pub fn prelude_file() -> SourceFile {
     let key = PathBuf::from("<prelude>");
@@ -1392,10 +1427,14 @@ pub fn load_with(input: &Input, target: &Target, tests: bool) -> Result<Program,
         return Err(Report::from_program(&program, diags));
     }
     // static type errors (inference over every reachable specialisation)
-    let tinfo = mimic_check::types::infer(&program, &mimic_check::types::default_roots(&program, !input.is_bin()));
+    let mut tinfo = mimic_check::types::infer(&program, &mimic_check::types::default_roots(&program, !input.is_bin()));
     clock.mark("types");
     if !tinfo.errors.is_empty() {
         return Err(Report::from_program(&program, tinfo.errors));
+    }
+    // warnings: the program compiles (a matrix where a list is declared)
+    if !tinfo.warnings.is_empty() {
+        eprint!("{}", Report::from_program(&program, std::mem::take(&mut tinfo.warnings)).human());
     }
     // the array core's glyphs (`⍋`, `∊`, `xs[is] = vs`, …) as the calls
     // their types choose
@@ -1517,7 +1556,7 @@ pub fn runtime_object(tc: &Toolchain, target: &Target, release: bool, cpu: Optio
     }
     let base = toolchain::cc(tc, target);
     let base_args: Vec<String> = base.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-    let key = mimic_syntax::fnv1a(format!("{RUNTIME_C}{RUNTIME_H}{RUNTIME_NET_C}{RUNTIME_STD_C}{RUNTIME_SCHED_C}{RUNTIME_IO_C}{RUNTIME_UI_C}{RUNTIME_SOCKET_C}{RUNTIME_JSON_C}{RUNTIME_WINDOW_C}{RUNTIME_GPU_C}{RUNTIME_OWN_C}{RUNTIME_WEPOLL_C}{}{base_args:?}{flags:?}", target.name()).as_bytes());
+    let key = mimic_syntax::fnv1a(format!("{RUNTIME_C}{RUNTIME_H}{RUNTIME_NET_C}{RUNTIME_STD_C}{RUNTIME_SCHED_C}{RUNTIME_IO_C}{RUNTIME_UI_C}{RUNTIME_SOCKET_C}{RUNTIME_JSON_C}{RUNTIME_WINDOW_C}{RUNTIME_GPU_C}{RUNTIME_OWN_C}{RUNTIME_CPLX_C}{RUNTIME_WEPOLL_C}{}{base_args:?}{flags:?}", target.name()).as_bytes());
     let dir = packages::cache_dir().join("runtime");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let obj = dir.join(format!("mimic_rt-{}-{key:016x}.o", target.name()));
@@ -1564,6 +1603,7 @@ fn runtime_sources(dir: &Path, key: u64) -> Result<PathBuf, String> {
         ("mimic_window.c", RUNTIME_WINDOW_C),
         ("mimic_gpu.c", RUNTIME_GPU_C),
         ("mimic_own.c", RUNTIME_OWN_C),
+        ("mimic_cplx.c", RUNTIME_CPLX_C),
         ("wepoll.c", RUNTIME_WEPOLL_C),
         ("mimic_rt.h", RUNTIME_H),
     ] {
@@ -1724,7 +1764,7 @@ fn hand_header(b: &mut mimic_syntax::ast::ExternBlock) -> Result<String, (String
         }
         h += "};\n";
     }
-    let (uses, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut b.fns).into_iter().partition(|f| f.params.iter().any(|(_, t)| mentions(t)) || f.ret.as_ref().is_some_and(&mentions));
+    let (uses, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut b.fns).into_iter().partition(|f| f.params.iter().any(|(_, t)| mentions(t)) || f.ret.as_ref().is_some_and(mentions));
     b.fns = rest;
     for f in &uses {
         let bad = |what: &str| (format!("`{}`: {what} needs a C type", f.name), f.span);

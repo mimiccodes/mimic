@@ -1,6 +1,6 @@
 //! The array core's glyphs (0.4.5) after their types are known.
 //!
-//! `⍋ ⍒ ⍸ ∊ ⊐ ⊇ ⌸ » « ⊖ ⊤ ⊥ √ ≡`, an index that is a list (`xs[is]`,
+//! `⍋ ⍒ ⍸ ∊ ⊐ ⊇ ⌸ » « ⊖ ⊤ ⊥ √ ≡`, and 0.4.6's `⊗ †`, an index that is a list (`xs[is]`,
 //! `xs[a ‥ b]`) and an assignment through one (`xs[is] = vs`) become calls
 //! of the standard library's `__glyph_*` functions (in the prelude, written
 //! in Mimic with `¨`, `⌿` and loops), chosen by the types of their
@@ -51,7 +51,7 @@ fn wanted(p: &Program) -> HashSet<usize> {
         let FnKind::User(d) = &f.kind else { continue };
         assigns(&d.body, &mut want);
         let mut on_expr = |e: &Expr| match &e.kind {
-            ExprKind::Prim { prim, args } if core(*prim) => want.extend(args.iter().map(id)),
+            ExprKind::Prim { prim, args } if core(*prim) || *prim == Prim::Transpose => want.extend(args.iter().map(id)),
             ExprKind::Index { base, index } => {
                 want.insert(id(&**base));
                 want.insert(id(&**index));
@@ -118,6 +118,8 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
         });
         stmts(&mut d.body, &ty);
     }
+    // `let xt = ⍉ x` used once, by `⊠`: `⍉ x` there, read in place
+    crate::transposes::inline(p);
 }
 
 fn call(name: &str, args: Vec<Expr>, span: Span) -> ExprKind {
@@ -127,7 +129,7 @@ fn call(name: &str, args: Vec<Expr>, span: Span) -> ExprKind {
 
 /// A scalar: a number, a truth value, a string, a record (not a list).
 fn one(t: Ty) -> bool {
-    !matches!(t, Ty::Arr(..) | Ty::Dyn | Ty::Never) || t == Ty::Arr(El::Char, 0)
+    !matches!(t, Ty::Arr(..) | Ty::Shaped(..) | Ty::Dyn | Ty::Never) || t == Ty::Arr(El::Char, 0)
 }
 
 fn text(t: Ty) -> bool {
@@ -182,6 +184,13 @@ fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) {
     }
     let ExprKind::Prim { prim, args } = &e.kind else { return };
     let prim = *prim;
+    // `⍉` of a list of rows (typed): its columns as rows (the runtime's
+    // `⍉` turns matrices made by `⥊`, and gave a list of rows back as it was)
+    if prim == Prim::Transpose && args.len() == 1 && matches!(ty(&args[0]), Ty::Arr(El::Rows(_), _)) {
+        let ExprKind::Prim { args, .. } = std::mem::replace(&mut e.kind, ExprKind::Int(0)) else { unreachable!() };
+        e.kind = call("__glyph_transpose_rows", args, span);
+        return;
+    }
     if !core(prim) || not_yet(prim) {
         return;
     }
@@ -243,6 +252,15 @@ fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) {
         Prim::Sqrt => "__glyph_sqrt",
         // the runtime's structural equality, NaN equal to nothing
         Prim::DeepEqual => "__deep_equal",
+        // two numbers: their product
+        Prim::Kron if a.is_scalar() && b.is_scalar() => {
+            let rhs = args.pop().unwrap();
+            let lhs = args.pop().unwrap();
+            e.kind = ExprKind::Binary { op: BinOp::Mul, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+            return;
+        }
+        Prim::Kron => "__glyph_kron",
+        Prim::Adjoint => "__glyph_adjoint",
         _ => unreachable!("{prim:?} is lowered"),
     };
     e.kind = call(name, args, span);

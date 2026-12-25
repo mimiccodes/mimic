@@ -1,0 +1,37 @@
+module main
+
+// `{ s with last: [7, s.i * 2] }`, `s` used for the last time and its list
+// of another length, in every place a state is stepped: a `for` and a
+// `while` over a `mut` variable, a function calling itself, `evolve`, a
+// record holding floats and text, and in branches. The new values read the
+// record before it moves into the result (each once crashed)
+
+type S = { i: i64, last: [i64] }
+type U = { i: i64, last: [i64], n: i64 }
+type F = { x: f64, last: [f64], tag: str }
+
+fn f(s: S) -> S { { s with last: [7, s.i * 2] } }
+fn g(s: S) -> S { { s with i: s.i + 1, last: [7, s.i * 2] } }
+fn h(s: U) -> U { { s with last: [s.n, s.i * 2, 9] } }
+fn k(s: S) -> S { if s.i % 2 == 0 { { s with i: s.i + 1, last: [7, s.i * 2] } } else { { s with i: s.i + 1, last: [] } } }
+fn go(s: S, n: i64) -> S { if n == 0 { s } else { go({ s with i: s.i + 1, last: [7, s.i * 2] }, n - 1) } }
+fn fl(s: F) -> F { { s with last: [1.5, s.x * 2.0], tag: "t{s.x}" } }
+
+fn main() {
+    print(f(S { i: 4, last: [] }))
+    print(f(S { i: 4, last: [1, 2, 3] }))
+    print(S { i: 0, last: [] } ▷ evolve(5, g))
+    print(U { i: 2, last: [1], n: 5 } ▷ evolve(3, h))
+    print(S { i: 0, last: [] } ▷ evolve(7, k))
+    let mut s = S { i: 1, last: [] }
+    for j in 0 ‥ 4 { s = { s with i: s.i + j, last: [7, s.i * 2] } }
+    print(s)
+    let mut t = S { i: 1, last: [] }
+    while t.i < 50 { t = { t with i: t.i * 3, last: [7, t.i * 2, t.i] } }
+    print(t)
+    print(go(S { i: 0, last: [] }, 100000).last)
+    print(fl(F { x: 2.0, last: [], tag: "" }))
+    let u = S { i: 9, last: [] }
+    let v = { u with last: [u.i * 2, 7] }
+    print(v.last)
+}

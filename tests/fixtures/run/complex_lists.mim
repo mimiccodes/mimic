@@ -1,0 +1,43 @@
+module main
+
+// Lists of complex numbers (0.4.6): stored flat, two floats an element;
+// the array primitives where they make sense.
+
+fn energy(zs: [c128]) -> f64 { zs ¨ (z => math::abs(z) * math::abs(z)) ▷ +/ }
+
+fn main() {
+    let zs = [1j1 2j0 0j¯3]
+    print(zs)
+    print(≢ zs)
+    print(zs[1])
+    print(zs ▷ +/)
+    print(zs ▷ ×/)
+    print(zs * 2)
+    print(zs + zs)
+    print(zs * 0j1)
+    print(zs == [1j1 2j0 0j3])
+    print(zs ¨ (z => z * z))
+    print(zs ¨ (z => math::conj(z)))
+    print(energy(zs))
+    print(⌽ zs)
+    print(zs ↑ 2)
+    print(zs ↓ 1)
+    // mixed with real numbers: complex
+    print([1 2.5 0j1])
+    // a list changed in place
+    let mut ys = zs
+    ys[0] = 5j¯5
+    print(ys)
+    print(zs)
+    // outer and matrix products, transpose
+    print([1j0 2j0] ∘.× [1j1 0j1])
+    let m = [[1j1 2j0] [0j1 1j0]]
+    print(⍉ m)
+    print(m +∙× m)
+    let k = [1j1 2j0 0j1 1j0] ⥊ [2 2]
+    print(k ⊠ k)
+    // c64 lists
+    let fs: [c64] = [0.5j1 1j0.25]
+    print(fs)
+    print(fs ▷ +/)
+}

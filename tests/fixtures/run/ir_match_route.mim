@@ -1,0 +1,119 @@
+module main
+
+// `match` on text patterns with captures (`"/users/{id: i64}"`) compiled
+// through the Mimic IR: text, i64 and f64 captures, a capture at the start,
+// the end or the whole text, two captures with text between, guards, `as`,
+// in a tuple and in a variant, alternatives (`|`), and as a statement changing variables,
+// leaving a loop or returning from it; the empty text, no match, prefixes
+// shared by several arms, text beyond ASCII, a number too large
+
+type Req = Get(str) | Post(str, i64) | Ping
+
+fn route(path: str) -> str {
+    match path {
+        "/" => "home"
+        "" => "empty"
+        "/users/{id: i64}" => "user #{id}"
+        "/users/{id: i64}/posts/{slug}" => "post {slug} by #{id}"
+        "/users/{name}" => "user named {name}"
+        "/price/{p: f64}" => "price {p × 2.0}"
+        "/files/{rest}" => "file {rest} ({≢ rest})"
+        "{a}-{b}" => "pair {a} | {b}"
+        "{x: f64}px" => "px {x}"
+        "/ü/{w}" => "umlaut {w} ({≢ w})"
+        _ => "404"
+    }
+}
+
+fn whole(s: str) -> i64 {
+    match s {
+        "{n: i64}" => n
+        "#{n: i64}" => n + 1000
+        _ => -1
+    }
+}
+
+fn guarded(s: str) -> str {
+    match s {
+        "/n/{k: i64}" if k > 10 => "big {k}"
+        "/n/{k: i64}" if k < 0 => "negative {k}"
+        "/n/{k: i64}" => "small {k}"
+        "/w/{w}" if ≢ w > 3 => "long {w}"
+        "/w/{w}" as all => "short {w} in {all}"
+        _ => "other"
+    }
+}
+
+fn pairs(m: str, p: str) -> str {
+    match (m, p) {
+        ("GET", "/items/{id: i64}") => "get item {id}"
+        ("PUT", "/items/{id: i64}/{field}") => "put {field} of {id}"
+        (_, "/items/{id: i64}") => "{m} item {id}"
+        _ => "?"
+    }
+}
+
+fn req(r: Req) -> str {
+    match r {
+        Get("/a/{x}") => "get a {x}"
+        Post("/b/{y: i64}", n) => "post b {y + n}"
+        Get(p) => "get {p}"
+        _ => "other"
+    }
+}
+
+fn either(s: str) -> str {
+    match s {
+        "/a/{x}" | "/b/{x}" => "got {x}"
+        "{x: i64}/{y: i64}" | "{y: i64}\\{x: i64}" => "ratio {x}/{y}"
+        _ => "none"
+    }
+}
+
+fn total(xs: [str]) -> i64 {
+    let mut s = 0
+    let mut seen = 0
+    for x in xs {
+        match x {
+            "add/{n: i64}" => { s += n }
+            "sub/{n: i64}" => { s -= n }
+            "stop/{why}" => {
+                print("stop: {why}")
+                break
+            }
+            "ret/{n: i64}" => { return n * 100 }
+            _ => { seen += 1 }
+        }
+    }
+    s * 10 + seen
+}
+
+fn main() {
+    let ps = ["/", "", "/users/42", "/users/-7", "/users/-", "/users/abc", "/users/7/posts/hello-world",
+              "/users/7/posts/a/b", "/users/", "/price/2.5", "/price/1e3", "/price/x", "/files/a.txt",
+              "/files/a/b", "x-y-z", "-y", "x-", "3.5px", "px", "/ü/日本", "/ü/", "/nowhere",
+              "/users/99999999999999999999"]
+    for p in ps {
+        print("{p} → {route(p)}")
+    }
+    for s in ["12", "-3", "#5", "", "#", "1 2", "007"] {
+        print("{s} → {whole(s)}")
+    }
+    for s in ["/n/50", "/n/-2", "/n/3", "/w/abcd", "/w/ab", "/w/", "/n/x"] {
+        print("{s} → {guarded(s)}")
+    }
+    print(pairs("GET", "/items/3"))
+    print(pairs("PUT", "/items/3/name"))
+    print(pairs("DELETE", "/items/9"))
+    print(pairs("GET", "/items/z"))
+    print(req(Get("/a/zz")))
+    print(req(Post("/b/5", 10)))
+    print(req(Get("/c")))
+    print(req(Ping))
+    for s in ["/a/1", "/b/two", "/c/3", "6/3", "3\\6", "6/", "/a/"] {
+        print("{s} → {either(s)}")
+    }
+    print(total(["add/5", "sub/2", "x", "add/10", "y"]))
+    print(total(["add/5", "stop/enough", "add/10"]))
+    print(total(["add/5", "ret/7", "add/10"]))
+}

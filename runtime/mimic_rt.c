@@ -59,7 +59,10 @@ static void *memmem(const void *h, size_t hn, const void *n, size_t nn) {
 
 /* BOXED: a vector of handles (nested arrays, lists of strings/records).
  * OBJ: a record or union variant — `len` field handles plus a descriptor. */
-typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10 } mim_dtype;
+typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10, MIM_C128 = 11, MIM_C64 = 12 } mim_dtype;
+/* complex numbers: two f64 (c128) or two f32 (c64), the real part first,
+ * flat in a list as in C's `double _Complex` arrays */
+#define IS_CPLX(dt) ((dt) == MIM_C128 || (dt) == MIM_C64)
 /* floats of either width (f32 arithmetic is computed in double and rounded
  * to f32 after every operation: exactly f32 arithmetic for + - × ÷) */
 #define IS_FLOAT(dt) ((dt) == MIM_F64 || (dt) == MIM_F32)
@@ -156,7 +159,7 @@ static int64_t floordiv(int64_t x, int64_t y) {
     if ((x % y != 0) && ((x < 0) != (y < 0))) q--;
     return q;
 }
-enum { TY_INT = 1, TY_FLOAT, TY_BOOL, TY_CHAR, TY_STR, TY_INTVEC, TY_FLOATVEC, TY_BOOLVEC, TY_FN, TY_BYTES, TY_F32, TY_I32, TY_F32VEC, TY_I32VEC };
+enum { TY_INT = 1, TY_FLOAT, TY_BOOL, TY_CHAR, TY_STR, TY_INTVEC, TY_FLOATVEC, TY_BOOLVEC, TY_FN, TY_BYTES, TY_F32, TY_I32, TY_F32VEC, TY_I32VEC, TY_COMPLEX, TY_COMPLEXVEC };
 
 static void park_forever(void);
 static void stop_in_order(void);
@@ -295,6 +298,7 @@ typedef CONDITION_VARIABLE mim_cond;
 #define cond_init(c) InitializeConditionVariable(c)
 #define cond_wait(c, m) SleepConditionVariableSRW(c, m, INFINITE, 0)
 #define cond_broadcast(c) WakeAllConditionVariable(c)
+#define cond_signal(c) WakeConditionVariable(c)
 #else
 typedef pthread_mutex_t mim_mutex;
 typedef pthread_cond_t mim_cond;
@@ -305,6 +309,7 @@ typedef pthread_cond_t mim_cond;
 #define cond_init(c) pthread_cond_init(c, NULL)
 #define cond_wait(c, m) pthread_cond_wait(c, m)
 #define cond_broadcast(c) pthread_cond_broadcast(c)
+#define cond_signal(c) pthread_cond_signal(c)
 #endif
 
 /* One job at a time, published by the main thread. Workers that pick it up
@@ -466,7 +471,13 @@ static void parallel_for_grain(int64_t n, int64_t grain, mim_task fn, void *ctx)
         __atomic_store_n(&mim_fj_open, 0, __ATOMIC_RELAXED); /* no regions inside */
         g_job = &j;
         g_gen++;
-        cond_broadcast(&g_work);
+        /* as many workers woken as there are chunks besides the one this
+         * thread starts on: a pass of 3 chunks wakes 2, not the whole pool
+         * (all of them then queueing on g_mu to find no chunk left: on 12
+         * cores, as long in the kernel as in the program) */
+        if (nchunks - 1 >= g_nthreads - 1) cond_broadcast(&g_work);
+        else
+            for (int64_t w = 0; w < nchunks - 1; w++) cond_signal(&g_work);
         mutex_unlock(&g_mu);
         t_in_parallel = 1;
         run_chunks(&j, &t_run);
@@ -567,42 +578,8 @@ static void timed_range(void *c, int64_t lo, int64_t hi) {
 }
 
 
-void mim_par_for_timed(int64_t n, void (*f)(void *, int64_t, int64_t), void *ctx) {
-    if (n <= 0) return;
-    if (n == 1 || g_nthreads <= 1 || t_in_parallel) {
-        f(ctx, 0, n);
-        return;
-    }
-    /* many elements: the usual chunks (one cheap first element says little
-     * about the rest, and there is work enough to share either way) */
-    if (n > mim_grain) {
-        parallel_for(n, f, ctx);
-        return;
-    }
-    /* a few elements here, 1, then 2, 4, 8, … at a time, timed: once the
-     * rest would take longer than waking the pool costs (at the pace so
-     * far), the pool takes the rest. Not from the first element alone: a
-     * cheap first one (an edge case, an empty input) says little about the
-     * others, and n-queens' first start, two queens in one column, costs
-     * nothing while every other start is a search. */
-    struct timespec a, b;
-    clock_gettime(CLOCK_MONOTONIC, &a);
-    int64_t done = 0, step = 1;
-    while (done < n) {
-        int64_t hi = done + step < n ? done + step : n;
-        f(ctx, done, hi);
-        done = hi;
-        if (done == n) return;
-        clock_gettime(CLOCK_MONOTONIC, &b);
-        int64_t spent = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
-        if (spent / done * (n - done) > 50000) {
-            timed_ctx c = {f, ctx, done};
-            parallel_for_grain(n - done, fine_grain(n - done), timed_range, &c);
-            return;
-        }
-        step *= 2;
-    }
-}
+/* (mimic_own.c: by the cost seen, as a short `¨` is shared out) */
+void mim_par_for_timed(int64_t n, void (*f)(void *, int64_t, int64_t), void *ctx);
 
 /* a pure `¨` over n elements, shared out when worth it (mimic_own.c) */
 static void each_par(int64_t n, void (*range)(void *, int64_t, int64_t), void *ctx, void *key);
@@ -868,19 +845,18 @@ void mim_fj_leave(void) {
  *   (cache-line padded) instead of in one contended atomic.
  */
 
-static size_t elsize(int dt) {
-    switch (dt) {
-    case MIM_I64: return 8;
-    case MIM_F64: return 8;
-    case MIM_F32:
-    case MIM_I32: return 4;
-    case MIM_BOXED:
-    case MIM_OBJ:
-    case MIM_FN: return sizeof(void *);
-    case MIM_MAP: return sizeof(uint64_t); /* (a map's words: 8 bytes on every target, mimic_std.c) */
-    default: return 1;
-    }
-}
+/* bytes an element, by dtype: one load from a table (a switch over the
+ * dtypes, once complex numbers were added, became compares on every
+ * allocation and every push) */
+static const uint8_t g_elsize[16] = {
+    [MIM_I64] = 8, [MIM_F64] = 8, [MIM_BOOL] = 1, [MIM_CHAR] = 1,
+    [MIM_BOXED] = sizeof(void *), [MIM_OBJ] = sizeof(void *), [MIM_FN] = sizeof(void *),
+    [MIM_MAP] = sizeof(uint64_t), /* (a map's words: 8 bytes on every target, mimic_std.c) */
+    [MIM_U8] = 1, [MIM_F32] = 4, [MIM_I32] = 4, [MIM_C128] = 16, [MIM_C64] = 8,
+    [13] = 1, [14] = 1, [15] = 1,
+};
+
+static inline size_t elsize(int dt) { return g_elsize[dt & 15]; }
 
 #define SMALL_BYTES 16 /* payload bytes (incl. NUL) served by the free list */
 #define MID_BYTES 64   /* a second free list: short vectors, small records, short strings */
@@ -1675,7 +1651,28 @@ static inline int spare_keep(mim_val *v, size_t bytes) {
     return 0;
 }
 
-static mim_val *alloc(int dtype, int rank, int64_t len) {
+/* The header of a block just taken, counted live. */
+static inline mim_val *alloc_init(heap_state *h, mim_val *v, int dtype, int rank, int64_t len, size_t bytes) {
+    v->rc = 1;
+    v->dtype = dtype;
+    v->rank = rank;
+    v->len = len;
+    v->desc = NULL;
+    if (elsize(dtype) == 1) ((char *)v->data)[bytes - 1] = 0;
+    padded_count *lc = live_of(h);
+    __atomic_store_n(&lc->n, lc->n + 1, __ATOMIC_RELAXED);
+    if (__builtin_expect(mim_prof_on, 0)) {
+        __atomic_store_n(&lc->bytes, lc->bytes + (int64_t)bytes, __ATOMIC_RELAXED);
+        __atomic_store_n(&lc->allocs, lc->allocs + 1, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+/* Everything but a block from a non-empty free list: refilling a list, a
+ * loop's spares, the system's heap (kept out of alloc, so alloc's usual way
+ * saves no registers and makes no call: text programs make a value for
+ * every word or field, and alloc was a sixth of their time on Linux) */
+static __attribute__((noinline)) mim_val *alloc_slow(int dtype, int rank, int64_t len) {
     size_t bytes = payload_bytes(dtype, len);
     heap_state *h = &t_heap;
     int c = size_class(bytes);
@@ -1703,19 +1700,24 @@ static mim_val *alloc(int dtype, int rank, int64_t len) {
         if (!v) mim_panic("out of memory");
         mim_big_pages(v, sizeof(mim_val) + bytes);
     }
-    v->rc = 1;
-    v->dtype = dtype;
-    v->rank = rank;
-    v->len = len;
-    v->desc = NULL;
-    if (elsize(dtype) == 1) ((char *)v->data)[bytes - 1] = 0;
-    padded_count *lc = live_of(h);
-    __atomic_store_n(&lc->n, lc->n + 1, __ATOMIC_RELAXED);
-    if (mim_prof_on) {
-        __atomic_store_n(&lc->bytes, lc->bytes + (int64_t)bytes, __ATOMIC_RELAXED);
-        __atomic_store_n(&lc->allocs, lc->allocs + 1, __ATOMIC_RELAXED);
+    return alloc_init(h, v, dtype, rank, len, bytes);
+}
+
+static mim_val *alloc(int dtype, int rank, int64_t len) {
+#ifndef MIM_COUNT_RC
+    size_t bytes = payload_bytes(dtype, len);
+    int c = size_class(bytes);
+    if (__builtin_expect(c < SIZE_CLASSES, 1)) {
+        heap_state *h = &t_heap;
+        mim_val *v = h->free[c];
+        if (__builtin_expect(v != NULL, 1)) {
+            h->free[c] = *(mim_val **)v;
+            h->free_len[c]--;
+            return alloc_init(h, v, dtype, rank, len, bytes);
+        }
     }
-    return v;
+#endif
+    return alloc_slow(dtype, rank, len);
 }
 
 void mim_release(mim_val *v);
@@ -1773,7 +1775,7 @@ static inline int drop_ref(mim_val *v) {
 /* Give one value's block back (what it holds is released already). Never
  * inlined (as it was not: a map's release in it made it look small enough
  * to inline into the release walk, which lists and records then paid for) */
-static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
+static __attribute__((noinline)) void free_block_slow(heap_state *h, mim_val *v) {
     int dt = v->dtype;
     if (dt == MIM_MAP) map_dealloc_meta(v);
     if (v->rank >= 2 && dt != MIM_MAP) free((void *)v->desc); /* the shape of a matrix */
@@ -1801,6 +1803,28 @@ static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
         if (t_loop_depth <= 0 && (t_spare[0].v || t_spare[1].v)) spares_drop();
         big_free(v);
     }
+}
+
+/* A block of a free list's size given back to it, the rest by
+ * free_block_slow (kept out, so this one saves no registers and makes no
+ * call). */
+static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
+#ifndef MIM_MEMCHECK
+    int dt = v->dtype;
+    /* (a record's or closure's desc is its shape, not a room: those too) */
+    if (__builtin_expect(v->rank < 2 && dt != MIM_MAP && (v->desc == NULL || dt == MIM_OBJ || dt == MIM_FN), 1)) {
+        int c = size_class(payload_bytes(dt, v->len));
+        if (__builtin_expect(c < SIZE_CLASSES && h->free_len[c] < FREE_LIST_CAP, 1)) {
+            padded_count *lc = live_of(h);
+            __atomic_store_n(&lc->n, lc->n - 1, __ATOMIC_RELAXED);
+            *(mim_val **)v = h->free[c];
+            h->free[c] = v;
+            h->free_len[c]++;
+            return;
+        }
+    }
+#endif
+    free_block_slow(h, v);
 }
 
 static void release_all(mim_val **items, int64_t n);
@@ -2233,6 +2257,11 @@ static void seti(mim_val *v, int64_t i, int64_t x) {
     }
 }
 
+static void getc2(const mim_val *v, int64_t i, double *re, double *im);
+mim_val *mim_complex(double re, double im);
+mim_val *mim_complex64(double re, double im);
+static void setc2(mim_val *v, int64_t i, double re, double im);
+
 static const char *dtname(const mim_val *v) {
     static const char *s[] = {"i64", "f64", "bool", "char"};
     static const char *vs[] = {"[i64]", "[f64]", "[bool]", "str"};
@@ -2245,6 +2274,8 @@ static const char *dtname(const mim_val *v) {
     if (v->dtype == MIM_U8) return v->rank == 0 ? "i64" : "[u8]";
     if (v->dtype == MIM_F32) return v->rank == 0 ? "f32" : "[f32]";
     if (v->dtype == MIM_I32) return v->rank == 0 ? "i32" : "[i32]";
+    if (v->dtype == MIM_C128) return v->rank == 0 ? "c128" : "[c128]";
+    if (v->dtype == MIM_C64) return v->rank == 0 ? "c64" : "[c64]";
     return v->rank == 0 ? s[v->dtype] : vs[v->dtype];
 }
 
@@ -2288,7 +2319,9 @@ mim_val *mim_int32(int64_t x) {
  * two widths of the same kind, a list keeps its own type against a single
  * value (`[f32] * 0.5` is `[f32]`), else the wider wins. The type checker
  * (types.rs binary_ty) follows the same rules. */
+static int cplx_dtype(int a, int ra, int b, int rb);
 static int arith_dtype(int a, int ra, int b, int rb) {
+    if (__builtin_expect(IS_CPLX(a) || IS_CPLX(b), 0)) return cplx_dtype(a, ra, b, rb);
     int fa = IS_FLOAT(a), fb = IS_FLOAT(b);
     if (fa != fb) return fa ? a : b;
     if (fa) {
@@ -2483,7 +2516,11 @@ mim_val *mim_array_lit(int64_t n, mim_val **elems) {
     }
     mim_val *v = alloc(dt, 1, n);
     for (int64_t i = 0; i < n; i++) {
-        if (IS_FLOAT(dt)) setf(v, i, getf(elems[i], 0));
+        if (IS_CPLX(dt)) {
+            double re, im;
+            getc2(elems[i], 0, &re, &im);
+            setc2(v, i, re, im);
+        } else if (IS_FLOAT(dt)) setf(v, i, getf(elems[i], 0));
         else seti(v, i, geti(elems[i], 0));
     }
     return v;
@@ -2617,9 +2654,11 @@ int64_t mim_equal(const mim_val *a, const mim_val *b);
 static mim_val *scalar_at(const mim_val *xs, int64_t i);
 static mim_val *slot_get(const mim_val *o, int64_t i);
 
+static mim_val *cplx_binop(int op, mim_val *a, mim_val *b);
 mim_val *mim_binop(int32_t op, mim_val *a, mim_val *b) {
     need(a, "operator");
     need(b, "operator");
+    if (__builtin_expect(IS_CPLX(a->dtype) || IS_CPLX(b->dtype), 0) && !IS_HANDLES(a) && !IS_HANDLES(b)) return cplx_binop(op, a, b);
     /* "a" + "b" joins strings (adding character codes is never meant) */
     if (op == OP_ADD && a->dtype == MIM_CHAR && b->dtype == MIM_CHAR && a->rank == 1 && b->rank == 1) return mim_std_concat(a, b);
     if ((op == OP_EQ || op == OP_NE) && a->dtype == MIM_CHAR && b->dtype == MIM_CHAR && a->rank == 1 && b->rank == 1) {
@@ -2721,8 +2760,10 @@ static void unop_range(void *vc, int64_t lo, int64_t hi) {
     }
 }
 
+static mim_val *cplx_unop(int op, mim_val *a);
 mim_val *mim_unop(int32_t op, mim_val *a) {
     need(a, "operator");
+    if (__builtin_expect(IS_CPLX(a->dtype), 0)) return cplx_unop(op, a);
     if (op == UOP_BNOT && (IS_FLOAT(a->dtype) || a->dtype == MIM_CHAR)) mim_panic("`~` needs an integer");
     int keep = a->dtype == MIM_F64 || a->dtype == MIM_F32 || a->dtype == MIM_I32;
     int dt = op == UOP_NOT || (op == UOP_BNOT && a->dtype == MIM_BOOL) ? MIM_BOOL : (keep ? a->dtype : MIM_I64);
@@ -2766,17 +2807,27 @@ static void sb_str(sbuf *b, const char *s) { sb_put(b, s, strlen(s)); }
 
 /* Decimal digits of an integer (what printf's %lld writes, without printf). */
 static size_t fmt_i64(char *out, int64_t x) {
+    /* two digits a division, written from the end */
+    static const char pairs[201] = "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+                                   "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+                                   "8081828384858687888990919293949596979899";
     char tmp[24];
-    size_t n = 0;
+    size_t n = sizeof tmp;
     uint64_t u = x < 0 ? (uint64_t)0 - (uint64_t)x : (uint64_t)x;
-    do {
-        tmp[n++] = (char)('0' + u % 10);
-        u /= 10;
-    } while (u);
+    while (u >= 100) {
+        unsigned d = (unsigned)(u % 100);
+        u /= 100;
+        tmp[--n] = pairs[2 * d + 1];
+        tmp[--n] = pairs[2 * d];
+    }
+    if (u >= 10) {
+        tmp[--n] = pairs[2 * u + 1];
+        tmp[--n] = pairs[2 * u];
+    } else tmp[--n] = (char)('0' + u);
     size_t o = 0;
     if (x < 0) out[o++] = '-';
-    while (n) out[o++] = tmp[--n];
-    return o;
+    memcpy(out + o, tmp + n, sizeof tmp - n);
+    return o + sizeof tmp - n;
 }
 
 static void sb_i64(sbuf *b, int64_t x) {
@@ -2786,9 +2837,12 @@ static void sb_i64(sbuf *b, int64_t x) {
 
 static void fmt_f64(char *buf, size_t n, double x); /* (mimic_own.c) */
 
+static void fmt_cplx(sbuf *b, const mim_val *v, int64_t i);
 static void fmt_elem(sbuf *b, const mim_val *v, int64_t i) {
     char buf[64];
     switch (v->dtype) {
+    case MIM_C128:
+    case MIM_C64: fmt_cplx(b, v, i); break; /* 3j4, ¯2j0.5, 1.5j¯1 */
     case MIM_I64:
     case MIM_U8: (void)buf; sb_i64(b, geti(v, i)); break;
     case MIM_BOOL: sb_str(b, geti(v, i) ? "true" : "false"); break;
@@ -3217,6 +3271,45 @@ int64_t mim_route(mim_val *str, int64_t n, const int64_t *kinds, const char *con
     return 1;
 }
 
+/* For code compiled through the Mimic IR: whether a route pattern matches
+ * `str`, as `mim_route`, with capture k's start and end at spans[2k] and
+ * spans[2k + 1]; then each capture read from them. */
+int64_t mim_route_spans(mim_val *str, int64_t n, const int64_t *kinds, const char *const *texts, int64_t *spans) {
+    int64_t cs[32], ce[32];
+    if (n > 32) mim_panic("route pattern has too many parts");
+    if (!route_rec((const char *)str->data, str->len, 0, 0, n, kinds, texts, cs, ce, 0)) mim_panic("route pattern does not match");
+    int k = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (kinds[i] == 0) continue;
+        spans[2 * k] = cs[k];
+        spans[2 * k + 1] = ce[k];
+        k++;
+    }
+    return k;
+}
+
+mim_val *mim_route_text(mim_val *str, const int64_t *spans, int64_t k) {
+    return mim_str((const char *)str->data + spans[2 * k], spans[2 * k + 1] - spans[2 * k]);
+}
+
+static void route_num(mim_val *str, const int64_t *spans, int64_t k, char *buf) {
+    int64_t len = spans[2 * k + 1] - spans[2 * k];
+    memcpy(buf, (const char *)str->data + spans[2 * k], (size_t)(len < 63 ? len : 63));
+    buf[len < 63 ? len : 63] = 0;
+}
+
+int64_t mim_route_int(mim_val *str, const int64_t *spans, int64_t k) {
+    char buf[64];
+    route_num(str, spans, k, buf);
+    return strtoll(buf, NULL, 10);
+}
+
+double mim_route_float(mim_val *str, const int64_t *spans, int64_t k) {
+    char buf[64];
+    route_num(str, spans, k, buf);
+    return strtod(buf, NULL);
+}
+
 /* `{ o with field_i: v }`. CONSUMES `o` (borrows `v`): when the caller held
  * the only reference the record is updated in place, otherwise it is copied. */
 /* A record to update in place (owned): itself when nothing else holds it,
@@ -3397,9 +3490,11 @@ static void reduce_rows_range(void *vc, int64_t lo, int64_t hi) {
     }
 }
 
+static mim_val *cplx_reduce(int prim, mim_val *a);
 static mim_val *reduce(int prim, mim_val *a) {
     if (IS_HANDLES(a)) mim_panic("cannot reduce a list of records/strings/lists with an arithmetic primitive");
     if (a->rank == 0) { mim_retain(a); return a; }
+    if (__builtin_expect(IS_CPLX(a->dtype), 0)) return cplx_reduce(prim, a);
     if (a->rank >= 2) {
         /* +/ ×/ ⌈/ ⌊/ on a matrix reduce each row: the result drops the last axis */
         int64_t row = dim_of(a, a->rank - 1);
@@ -3549,53 +3644,69 @@ static mim_val *reshape(mim_val *a, mim_val *b) {
 }
 
 /* a ⊠ b: matrix product. Vectors act as a row (left) or a column (right);
- * two vectors give their dot product. Rows of the result run in parallel. */
-typedef struct { const double *x, *y; double *z; int64_t n, k, m; } mm_f_ctx;
-typedef struct { const int64_t *x, *y; int64_t *z; int64_t n, k, m; } mm_i_ctx;
+ * two vectors give their dot product. Either matrix may be read transposed
+ * in place (`⍉ a ⊠ b`, `a ⊠ ⍉ b`): its strides swapped, never copied. */
+typedef struct { const double *x, *y; double *z; int64_t n, k, m, yrs, ycs, rb, nrb; } mm_f_ctx;
+typedef struct { const int64_t *x, *y; int64_t *z; int64_t n, k, m, yrs, ycs, rb, nrb; } mm_i_ctx;
 
-/* The fallback kernel: each task takes a range of 8-column panels of y,
- * packs the panel contiguously (one cache line per step instead of one
- * page) and computes 4×8 tiles of z in registers. Copies of the context in
- * locals + `restrict` let the compiler keep everything in vector registers. */
+/* The fallback kernel. A task is one 8-column panel of y over a block of
+ * rows of x (all of them unless the panels are too few to keep the cores
+ * busy); a task packs its panel contiguously (one cache line per step
+ * instead of one page) unless the task before it packed the same one, and
+ * computes 4×8 tiles of z in registers, each element a sum over p in order
+ * (so neither the split nor the transposes change a result). Element (i, p)
+ * of x is x[i * XRS + p * XCS] (XRS = k, XCS = 1, or for ⍉ x: 1 and n),
+ * (p, j) of y is y[p * yrs + j * ycs]. Copies of the context in locals +
+ * `restrict` let the compiler keep everything in vector registers. */
 #define MM_MR 4
 #define MM_NR 8
-#define MM_KERNEL(NAME, CTX, T, MADD)                                                              \
+#define MM_KERNEL(NAME, CTX, T, MADD, XRS, XCS)                                                    \
     static void NAME(void *vc, int64_t lo, int64_t hi) {                                           \
         const CTX *c = (const CTX *)vc;                                                            \
         const T *restrict x = c->x, *restrict y = c->y;                                            \
         T *restrict z = c->z;                                                                      \
-        const int64_t n = c->n, k = c->k, m = c->m;                                                \
+        const int64_t n = c->n, k = c->k, m = c->m, yrs = c->yrs, ycs = c->ycs;                    \
+        const int64_t rb = c->rb, nrb = c->nrb;                                                    \
         T *pk = (T *)malloc(sizeof(T) * (size_t)(k ? k : 1) * MM_NR);                              \
+        int64_t packed = -1;                                                                       \
         for (int64_t q = lo; q < hi; q++) {                                                        \
-            const int64_t j0 = q * MM_NR, w = m - j0 < MM_NR ? m - j0 : MM_NR;                     \
+            const int64_t panel = q / nrb, i0 = (q % nrb) * rb, i1 = i0 + rb < n ? i0 + rb : n;    \
+            const int64_t j0 = panel * MM_NR, w = m - j0 < MM_NR ? m - j0 : MM_NR;                 \
             if (w == MM_NR) {                                                                      \
-                for (int64_t p = 0; p < k; p++)                                                    \
-                    for (int cc = 0; cc < MM_NR; cc++) pk[p * MM_NR + cc] = y[p * m + j0 + cc];    \
-                int64_t i = 0;                                                                     \
-                for (; i + MM_MR <= n; i += MM_MR) {                                               \
+                if (packed != panel) {                                                             \
+                    for (int64_t p = 0; p < k; p++)                                                \
+                        for (int cc = 0; cc < MM_NR; cc++) pk[p * MM_NR + cc] = y[p * yrs + (j0 + cc) * ycs]; \
+                    packed = panel;                                                                \
+                }                                                                                  \
+                int64_t i = i0;                                                                    \
+                for (; i + MM_MR <= i1; i += MM_MR) {                                              \
                     T acc[MM_MR][MM_NR] = {{0}};                                                   \
-                    const T *x0 = x + i * k;                                                       \
+                    const T *x0 = x + i * (XRS);                                                   \
                     for (int64_t p = 0; p < k; p++) {                                              \
                         const T *yr = pk + p * MM_NR;                                              \
                         for (int r = 0; r < MM_MR; r++) {                                          \
-                            const T xv = x0[r * k + p];                                            \
+                            const T xv = x0[r * (XRS) + p * (XCS)];                                \
                             for (int cc = 0; cc < MM_NR; cc++) acc[r][cc] = MADD(acc[r][cc], xv, yr[cc]); \
                         }                                                                          \
                     }                                                                              \
                     for (int r = 0; r < MM_MR; r++)                                                \
                         for (int cc = 0; cc < MM_NR; cc++) z[(i + r) * m + j0 + cc] = acc[r][cc];  \
                 }                                                                                  \
-                for (; i < n; i++) {                                                               \
+                for (; i < i1; i++) {                                                              \
                     T acc[MM_NR] = {0};                                                            \
                     for (int64_t p = 0; p < k; p++)                                                \
-                        for (int cc = 0; cc < MM_NR; cc++) acc[cc] = MADD(acc[cc], x[i * k + p], pk[p * MM_NR + cc]); \
+                        for (int cc = 0; cc < MM_NR; cc++) acc[cc] = MADD(acc[cc], x[i * (XRS) + p * (XCS)], pk[p * MM_NR + cc]); \
                     for (int cc = 0; cc < MM_NR; cc++) z[i * m + j0 + cc] = acc[cc];               \
                 }                                                                                  \
             } else { /* the last, narrower panel */                                                \
-                for (int64_t i = 0; i < n; i++)                                                    \
+                for (int64_t i = i0; i < i1; i++)                                                  \
                     for (int64_t j = j0; j < m; j++) {                                             \
                         T a = 0;                                                                   \
-                        for (int64_t p = 0; p < k; p++) a = MADD(a, x[i * k + p], y[p * m + j]);   \
+                        /* one multiply-add at a time, as the tiles do (a                          \
+                         * vectorised in-order sum, which a transposed y                           \
+                         * would get, multiplies and adds apart) */                                \
+                        _Pragma("clang loop vectorize(disable)")                                   \
+                        for (int64_t p = 0; p < k; p++) a = MADD(a, x[i * (XRS) + p * (XCS)], y[p * yrs + j * ycs]); \
                         z[i * m + j] = a;                                                          \
                     }                                                                              \
             }                                                                                      \
@@ -3605,8 +3716,10 @@ typedef struct { const int64_t *x, *y; int64_t *z; int64_t n, k, m; } mm_i_ctx;
 
 #define MADD_F(a, x, y) ((a) + (x) * (y))
 #define MADD_I(a, x, y) ((int64_t)((uint64_t)(a) + (uint64_t)(x) * (uint64_t)(y)))
-MM_KERNEL(mm_f_range, mm_f_ctx, double, MADD_F)
-MM_KERNEL(mm_i_range, mm_i_ctx, int64_t, MADD_I)
+MM_KERNEL(mm_f_range, mm_f_ctx, double, MADD_F, k, 1)
+MM_KERNEL(mm_i_range, mm_i_ctx, int64_t, MADD_I, k, 1)
+MM_KERNEL(mm_f_range_t, mm_f_ctx, double, MADD_F, 1, n)
+MM_KERNEL(mm_i_range_t, mm_i_ctx, int64_t, MADD_I, 1, n)
 
 #ifdef MIM_DLBLAS
 typedef void (*dgemm_fn)(int, int, int, int, int, int, double, const double *, int, const double *, int, double, double *, int);
@@ -3668,12 +3781,93 @@ static void *dense(const mim_val *v, int as_f64, int *owned) {
     return buf;
 }
 
-static mim_val *matmul(mim_val *a, mim_val *b) {
+static mim_val *cplx_matmul(const mim_val *a, const mim_val *b, int64_t n, int64_t k, int64_t m);
+/* a list of rows of numbers as a matrix of their shape (i64 when every
+ * row is, else f64; complex rows of c128), or NULL when it is not one */
+static mim_val *rows_matrix(const mim_val *v) {
+    if (v->dtype != MIM_BOXED || v->rank != 1 || v->len == 0) return NULL;
+    mim_val *const *rows = (mim_val *const *)v->data;
+    int64_t n = v->len, k = rows[0] ? rows[0]->len : 0;
+    int ints = 1, cplx = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const mim_val *row = rows[i];
+        if (!row || row->rank != 1 || row->len != k || !(IS_NUMDT(row->dtype) || IS_CPLX(row->dtype))) return NULL;
+        if (row->dtype != MIM_I64) ints = 0;
+        if (IS_CPLX(row->dtype)) cplx = 1;
+    }
+    int64_t dims[2] = {n, k};
+    mim_val *m = alloc_shaped(cplx ? MIM_C128 : ints ? MIM_I64 : MIM_F64, 2, dims);
+    for (int64_t i = 0; i < n; i++)
+        for (int64_t j = 0; j < k; j++) {
+            if (cplx) {
+                double re, im;
+                getc2(rows[i], j, &re, &im);
+                setc2(m, i * k + j, re, im);
+            } else if (ints) ((int64_t *)m->data)[i * k + j] = ((const int64_t *)rows[i]->data)[j];
+            else ((double *)m->data)[i * k + j] = getf(rows[i], j);
+        }
+    return m;
+}
+
+/* a matrix as a list of its rows */
+static mim_val *matrix_rows(const mim_val *m) {
+    int64_t n = dim_of(m, 0), k = dim_of(m, 1);
+    size_t es = elsize(m->dtype);
+    mim_val *v = alloc(MIM_BOXED, 1, n);
+    for (int64_t i = 0; i < n; i++) {
+        mim_val *row = alloc(m->dtype, 1, k);
+        if (k) memcpy(row->data, m->data + (size_t)(i * k) * es, (size_t)k * es);
+        ((mim_val **)v->data)[i] = row;
+    }
+    return v;
+}
+
+/* op(a) ⊠ op(b), op ⍉ for the operands flagged in t (1: a, 2: b) */
+static mim_val *matmul_t(mim_val *a, mim_val *b, int t);
+static mim_val *matmul(mim_val *a, mim_val *b) { return matmul_t(a, b, 0); }
+
+/* a matrix of numbers the kernel and BLAS can read transposed in place */
+static int plain_matrix(const mim_val *v) { return v->rank == 2 && IS_NUMDT(v->dtype); }
+
+static mim_val *matmul_t(mim_val *a, mim_val *b, int t) {
+    /* ⍉ of a vector is the vector */
+    if ((t & 1) && a->rank < 2) t &= ~1;
+    if ((t & 2) && b->rank < 2) t &= ~2;
+    int ta = t & 1, tb = (t >> 1) & 1;
+    /* anything else read transposed (rows, complex, a mismatch to report
+     * in the transposed shapes): transposed first, as `⍉` alone does */
+    if (t) {
+        int other = (ta && !plain_matrix(a)) || (tb && !plain_matrix(b)) || IS_CPLX(a->dtype) || IS_CPLX(b->dtype) || !(plain_matrix(a) || (a->rank == 1 && IS_NUMDT(a->dtype))) || !(plain_matrix(b) || (b->rank == 1 && IS_NUMDT(b->dtype)));
+        if (!other) {
+            int64_t ka = a->rank == 2 ? dim_of(a, ta ? 0 : 1) : a->len, kb = b->rank == 2 ? dim_of(b, tb ? 1 : 0) : b->len;
+            other = ka != kb;
+        }
+        if (other) {
+            mim_val *ra = ta ? transpose(a) : a, *rb = tb ? transpose(b) : b;
+            mim_val *p = matmul_t(ra, rb, 0);
+            if (ta) mim_release(ra);
+            if (tb) mim_release(rb);
+            return p;
+        }
+    }
+    /* lists of rows (`a +∙× b` whose shapes were known only when the
+     * program ran): as matrices, and the product as rows again */
+    mim_val *ra = rows_matrix(a), *rb = rows_matrix(b);
+    if (ra || rb) {
+        mim_val *p = matmul(ra ? ra : a, rb ? rb : b);
+        if (ra) mim_release(ra);
+        if (rb) mim_release(rb);
+        if (p->rank != 2) return p;
+        mim_val *rows = matrix_rows(p);
+        mim_release(p);
+        return rows;
+    }
     if (IS_HANDLES(a) || IS_HANDLES(b) || a->dtype == MIM_CHAR || b->dtype == MIM_CHAR)
         mim_panic("⊠ (matmul) works on arrays of numbers");
     if (a->rank == 0 || b->rank == 0 || a->rank > 2 || b->rank > 2) mim_panic("⊠ (matmul) multiplies vectors and matrices");
-    int64_t n = a->rank == 2 ? dim_of(a, 0) : 1, k = a->rank == 2 ? dim_of(a, 1) : a->len;
-    int64_t k2 = b->rank == 2 ? dim_of(b, 0) : b->len, m = b->rank == 2 ? dim_of(b, 1) : 1;
+    /* x is n × k, y k × m, as read (a transposed one stored k × n, m × k) */
+    int64_t n = a->rank == 2 ? dim_of(a, ta) : 1, k = a->rank == 2 ? dim_of(a, 1 - ta) : a->len;
+    int64_t k2 = b->rank == 2 ? dim_of(b, tb) : b->len, m = b->rank == 2 ? dim_of(b, 1 - tb) : 1;
     if (k != k2) {
         char buf[200], sa[80], sb[80];
         fmt_shape(sa, sizeof sa, a);
@@ -3681,6 +3875,7 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
         snprintf(buf, sizeof buf, "⊠ (matmul): shapes %s and %s do not fit (%lld columns vs %lld rows)", sa, sb, (long long)k, (long long)k2);
         mim_panic(buf);
     }
+    if (IS_CPLX(a->dtype) || IS_CPLX(b->dtype)) return cplx_matmul(a, b, n, k, m); /* complex: row by column, in order */
     /* floats when either side is f64 or f32 (an f32 matrix was taken for
      * integers and its fractions dropped); f32 times f32 gives f32 */
     int f = IS_FLOAT(a->dtype) || IS_FLOAT(b->dtype);
@@ -3690,12 +3885,15 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
     if (a->rank == 2) dims[R++] = n;
     if (b->rank == 2) dims[R++] = m;
 #ifdef MIM_DLBLAS
+    /* BLAS row-major arguments: 111 = as stored, 112 = transposed; the
+     * leading dimension is the stored row's length */
+    int bta = ta ? 112 : 111, btb = tb ? 112 : 111, lda = (int)(ta ? n : k), ldb = (int)(tb ? k : m);
     /* large f32 products: the platform BLAS in f32 (on Apple: the matrix units) */
     if (f32 && n * k * m >= 32768 && n < INT32_MAX && k < INT32_MAX && m < INT32_MAX) {
         sgemm_fn g = blas_sgemm();
         if (g) {
             mim_val *r = R == 0 ? alloc(MIM_F32, 0, 1) : alloc_shaped(MIM_F32, R, dims);
-            g(101, 111, 111, (int)n, (int)m, (int)k, 1.0f, (const float *)a->data, (int)k, (const float *)b->data, (int)m, 0.0f, (float *)r->data, (int)m);
+            g(101, bta, btb, (int)n, (int)m, (int)k, 1.0f, (const float *)a->data, lda, (const float *)b->data, ldb, 0.0f, (float *)r->data, (int)m);
             return r;
         }
     }
@@ -3710,23 +3908,47 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
     if (f && n * k * m >= 32768 && n < INT32_MAX && k < INT32_MAX && m < INT32_MAX) {
         dgemm_fn g = blas_dgemm();
         if (g) {
-            /* 101 = row-major, 111 = no transpose */
-            g(101, 111, 111, (int)n, (int)m, (int)k, 1.0, (const double *)x, (int)k, (const double *)y, (int)m, 0.0, (double *)r->data, (int)m);
+            g(101, bta, btb, (int)n, (int)m, (int)k, 1.0, (const double *)x, lda, (const double *)y, ldb, 0.0, (double *)r->data, (int)m);
             done = 1;
         }
     }
 #endif
     if (!done) {
-        /* tasks are 8-column panels; about 256k multiply-adds per task */
-        int64_t panels = (m + MM_NR - 1) / MM_NR, per = n * k * MM_NR;
-        int64_t grain = per > 0 ? (262144 + per - 1) / per : panels;
+        /* Tasks are an 8-column panel over a block of rows; chunks of
+         * about 256k multiply-adds (up to 8 a core; a smaller product runs
+         * on one). The rows are split only when the panels are fewer than
+         * the chunks (a product with few columns, or a mid-size one on many
+         * cores: split by panels alone, 128 × 128 × 16 made 2 tasks and
+         * kept 2 cores busy), in blocks of 16 rows or more, so packing a
+         * panel again for each stays cheap. */
+        int64_t panels = (m + MM_NR - 1) / MM_NR, work = n * k * m;
+        int64_t chunks = 1;
+        if (g_nthreads > 1) {
+            chunks = (work + 262143) / 262144;
+            if (chunks > 8 * (int64_t)g_nthreads) chunks = 8 * (int64_t)g_nthreads;
+            if (chunks < 1) chunks = 1; /* (an empty product) */
+        }
+        int64_t nrb = 1;
+        if (panels < chunks) {
+            nrb = (chunks + panels - 1) / panels;
+            if (nrb > n / 16) nrb = n / 16;
+            if (nrb < 1) nrb = 1;
+        }
+        int64_t rb = (n + nrb - 1) / nrb;
+        rb = (rb + MM_MR - 1) / MM_MR * MM_MR;
+        if (rb < 1) rb = 1;
+        nrb = (n + rb - 1) / rb;
+        if (nrb < 1) nrb = 1;
+        int64_t tasks = panels * nrb, grain = (tasks + chunks - 1) / chunks;
         if (grain < 1) grain = 1;
+        /* (p, j) of y: y[p * m + j], or of ⍉ y (stored m × k): y[j * k + p] */
+        int64_t yrs = tb ? 1 : m, ycs = tb ? k : 1;
         if (f) {
-            mm_f_ctx c = {(const double *)x, (const double *)y, (double *)r->data, n, k, m};
-            parallel_for_grain(panels, grain, mm_f_range, &c);
+            mm_f_ctx c = {(const double *)x, (const double *)y, (double *)r->data, n, k, m, yrs, ycs, rb, nrb};
+            parallel_for_grain(tasks, grain, ta ? mm_f_range_t : mm_f_range, &c);
         } else {
-            mm_i_ctx c = {(const int64_t *)x, (const int64_t *)y, (int64_t *)r->data, n, k, m};
-            parallel_for_grain(panels, grain, mm_i_range, &c);
+            mm_i_ctx c = {(const int64_t *)x, (const int64_t *)y, (int64_t *)r->data, n, k, m, yrs, ycs, rb, nrb};
+            parallel_for_grain(tasks, grain, ta ? mm_i_range_t : mm_i_range, &c);
         }
     }
     if (oa) free(x);
@@ -3740,6 +3962,10 @@ static mim_val *matmul(mim_val *a, mim_val *b) {
     }
     return r;
 }
+
+/* op(a) ⊠ op(b) (`⍉ a ⊠ b`, `a ⊠ ⍉ b`, `⍉ a ⊠ ⍉ b`): t 1 reads a
+ * transposed, 2 b, 3 both; the operands borrowed, as mim_prim2's */
+mim_val *mim_matmul_t(mim_val *a, mim_val *b, int32_t t) { return matmul_t(a, b, t & 3); }
 
 /* +/ ×/ ⌈/ ⌊/ of a list of integers (or bytes, or truth values) to a
  * number in a register: a short one reduced right here, nothing boxed (`all`
@@ -3951,6 +4177,7 @@ mim_val *mim_prim2(int32_t prim, mim_val *a, mim_val *b) {
 
 /* ==== each =============================================================== */
 
+static mim_val *cplx_at(const mim_val *xs, int64_t i);
 static mim_val *scalar_at(const mim_val *xs, int64_t i) {
     MEMCHECK(xs, "read");
     switch (xs->dtype) {
@@ -3963,6 +4190,8 @@ static mim_val *scalar_at(const mim_val *xs, int64_t i) {
     case MIM_F64: return mim_float(getf(xs, i));
     case MIM_F32: return mim_float32(getf(xs, i));
     case MIM_I32: return mim_int32(geti(xs, i));
+    case MIM_C128:
+    case MIM_C64: return cplx_at(xs, i);
     case MIM_BOOL: return mim_bool(geti(xs, i));
     case MIM_CHAR: {
         mim_val *v = alloc(MIM_CHAR, 0, 1);
@@ -4325,29 +4554,10 @@ mim_val *mim_each_fn(mim_val *xs, mim_val *f) {
     each_fn_ctx c = {xs, f, tmp, 0};
     if (f->dtype == MIM_FN && FN_DESC(f)->pure == 2 && n > 1 && run_on_loop(n, each_fn_range, &c)) {
         /* effects that may overlap (waiting): a task per element */
-    } else if (f->dtype == MIM_FN && FN_DESC(f)->pure && n > 1 && g_nthreads > 1 && !t_in_parallel) {
-        /* Waking the threads costs tens of microseconds: time the first
-         * elements (1, 2, 4, … at a time, as mim_par_for_timed does), and
-         * share out the rest once it is worth that. */
-        struct timespec a, b;
-        clock_gettime(CLOCK_MONOTONIC, &a);
-        int64_t done = 0, step = 1;
-        while (done < n) {
-            int64_t hi = done + step < n ? done + step : n;
-            each_fn_range(&c, done, hi);
-            done = hi;
-            if (done == n) break;
-            clock_gettime(CLOCK_MONOTONIC, &b);
-            int64_t spent = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
-            if (each_worth_sharing(spent, done, n - done)) {
-                c.base = done;
-                parallel_for_grain(n - done, fine_grain(n - done), each_fn_range, &c);
-                break;
-            }
-            step *= 2;
-        }
     } else if (f->dtype == MIM_FN && FN_DESC(f)->pure) {
-        parallel_for_grain(n, fine_grain(n), each_fn_range, &c);
+        /* (timed, and shared out when worth waking the threads, by what
+         * the function has cost per element before: each_par) */
+        each_par(n, each_fn_range, &c, (void *)FN_DESC(f));
     } else {
         each_fn_range(&c, 0, n);
     }
@@ -4907,6 +5117,14 @@ static int64_t multi_offset(mim_val *xs, mim_val *t, int *nidx, int64_t *cell) {
  * such a vector): the error, as mim_index would give it; never returns */
 /* `(xs ⌿ mask)[k]` found no k-th kept element: the message indexing the
  * filtered list would give */
+/* compiled `m[i, j]` of an array of rank 2 or more: index i of dimension k
+ * (of length d) out of bounds, the message the runtime's indexing gives */
+void mim_dim_fail(int64_t i, int64_t k, int64_t d) {
+    char buf[160];
+    snprintf(buf, sizeof buf, "index %lld out of bounds for dimension %d of length %lld", (long long)i, (int)k, (long long)d);
+    mim_panic(buf);
+}
+
 void mim_bounds_fail(int64_t i, int64_t len) {
     char buf[128];
     snprintf(buf, sizeof buf, "index %lld out of bounds for length %lld", (long long)i, (long long)len);
@@ -4930,7 +5148,9 @@ void mim_index_fail(mim_val *xs, int64_t i) {
  * are expected becomes floats here, once, not at every read. Returns a new
  * reference; `v` stays the caller's. Anything that cannot be converted is
  * returned as it is, for the usual error at its use. */
+static mim_val *cplx_vec_as(mim_val *v, int32_t dtype);
 mim_val *mim_vec_as(mim_val *v, int32_t dtype) {
+    if (IS_CPLX(dtype) && v && v->rank >= 1 && v->dtype != dtype) return cplx_vec_as(v, dtype);
     /* f32 and i32 lists: from any list of numbers (rounded to f32; i32
      * stops the program on a value it cannot hold, or a fraction) */
     if (v && v->rank >= 1 && (dtype == MIM_F32 || dtype == MIM_I32) && v->dtype != dtype && !IS_HANDLES(v) && v->dtype != MIM_CHAR) {
@@ -5007,6 +5227,7 @@ mim_val *mim_vec_as(mim_val *v, int32_t dtype) {
 
 /* A scalar as f32 or i32 (a `let x: f32 = …` or an f32 field): rounded to
  * f32; i32 stops the program on a value it cannot hold. */
+static mim_val *cplx_scalar_as(mim_val *v, int32_t dtype);
 mim_val *mim_scalar_as(mim_val *v, int32_t dtype) {
     need(v, "a number");
     if (v->rank != 0 || IS_HANDLES(v) || v->dtype == MIM_CHAR) {
@@ -5018,6 +5239,8 @@ mim_val *mim_scalar_as(mim_val *v, int32_t dtype) {
         mim_retain(v);
         return v;
     }
+    if (IS_CPLX(dtype)) return cplx_scalar_as(v, dtype);
+    if (IS_CPLX(v->dtype)) mim_panic("a complex number where a real number is expected: take its part, `math::re(z)`, or its magnitude, `math::abs(z)`");
     if (dtype == MIM_F32) return mim_float32(getf(v, 0));
     double x = getf(v, 0);
     if (x != (double)(int32_t)x) {
@@ -5149,6 +5372,7 @@ mim_val *mim_put_handle_own(mim_val *xs, int64_t i, mim_val *v) {
 }
 
 /* xs[k] = v for a flat position already checked (copy-on-write) */
+static void cplx_set_flat(mim_val **slot, int64_t k, mim_val *v);
 static void set_flat(mim_val **slot, int64_t k, mim_val *v) {
     mim_val *xs = *slot;
     need(v, "indexed assignment");
@@ -5176,6 +5400,10 @@ static void set_flat(mim_val **slot, int64_t k, mim_val *v) {
         return;
     }
     int newdt = xs->dtype;
+    if (__builtin_expect(IS_CPLX(v->dtype) || IS_CPLX(xs->dtype), 0)) { /* complex: the list becomes complex if it was not */
+        cplx_set_flat(slot, k, v);
+        return;
+    }
     if (IS_FLOAT(v->dtype) && !IS_FLOAT(xs->dtype)) newdt = MIM_F64;
     if (newdt == xs->dtype && __atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) > 1) {
         /* shared, same kind of number: one copy of the bytes */
@@ -5295,9 +5523,36 @@ int32_t mim_is_type(mim_val *v, int32_t ty) { return type_ok(v, ty); }
 void mim_check_type(mim_val *v, int32_t ty, const char *what) {
     MEMCHECK(v, "read");
     if (type_ok(v, ty)) return;
-    static const char *names[] = {"", "integer scalar", "f64 scalar", "bool", "char", "str", "[i64]", "[f64]", "[bool]", "function", "[u8]", "f32 scalar", "i32 scalar", "[f32]", "[i32]"};
+    static const char *names[] = {"", "integer scalar", "f64 scalar", "bool", "char", "str", "[i64]", "[f64]", "[bool]", "function", "[u8]", "f32 scalar", "i32 scalar", "[f32]", "[i32]", "complex number", "list of complex numbers"};
     char buf[256];
     snprintf(buf, sizeof buf, "type error: %s expected %s, found %s", what, names[ty], dtname(v));
+    mim_panic(buf);
+}
+
+/* A value given where an array of rank 2 or more is declared (`want`, as
+ * written: `[f64 × _ × 3]`): of rank `rank`, its elements of kind `dt`
+ * (MIM_I64, MIM_F64 or MIM_BOOL: integers given for floats were converted
+ * by the compiled code first; `loose`: before that conversion, so they are
+ * taken here and a wrong rank named with what the value held), and each dimension
+ * `dims[k]` that is known (> 0) the same; else the program stops. */
+void mim_check_shape(mim_val *v, int32_t dt, int32_t rank, const int64_t *dims, const char *want, const char *what, int32_t loose) {
+    MEMCHECK(v, "read");
+    int ok = v && v->rank == rank && rank >= 2
+        && (v->dtype == dt || (loose && ((dt == MIM_F64 && (v->dtype == MIM_I64 || v->dtype == MIM_BOOL)) || (dt == MIM_I64 && v->dtype == MIM_BOOL))));
+    for (int k = 0; ok && k < rank; k++)
+        if (dims[k] > 0 && SHAPE(v)[k] != dims[k]) ok = 0;
+    if (ok) return;
+    char got[160];
+    if (v && v->rank >= 2 && v->dtype != MIM_MAP) {
+        const char *el = v->dtype == MIM_F64 ? "f64" : v->dtype == MIM_I64 ? "i64" : v->dtype == MIM_BOOL ? "bool" : dtname(v);
+        int n = snprintf(got, sizeof got, "[%s", el);
+        for (int k = 0; k < v->rank && n < (int)sizeof got - 24; k++) n += snprintf(got + n, sizeof got - (size_t)n, " × %lld", (long long)SHAPE(v)[k]);
+        snprintf(got + n, sizeof got - (size_t)n, "]");
+    } else {
+        snprintf(got, sizeof got, "%s", v ? dtname(v) : "nothing");
+    }
+    char buf[400];
+    snprintf(buf, sizeof buf, "type error: %s expected %s, found %s", what, want, got);
     mim_panic(buf);
 }
 
@@ -5320,6 +5575,8 @@ static int type_ok(mim_val *v, int32_t ty) {
         case TY_I32: ok = s && v->dtype == MIM_I32; break;
         case TY_F32VEC: ok = !s && v->dtype == MIM_F32; break;
         case TY_I32VEC: ok = !s && v->dtype == MIM_I32; break;
+        case TY_COMPLEX: ok = s && (IS_CPLX(v->dtype) || IS_NUMDT(v->dtype)); break;
+        case TY_COMPLEXVEC: ok = !s && (IS_CPLX(v->dtype) || IS_NUMDT(v->dtype)); break;
         }
     }
     return ok;
@@ -5336,6 +5593,7 @@ int64_t mim_as_i64(mim_val *v) {
 double mim_as_f64(mim_val *v) {
     need(v, "FFI argument");
     if (v->rank != 0) mim_panic("FFI: expected a scalar argument");
+    if (IS_CPLX(v->dtype)) mim_panic("a complex number where a real number is expected: take its part, `math::re(z)`, or its magnitude, `math::abs(z)`");
     return getf(v, 0);
 }
 
@@ -5374,6 +5632,8 @@ void *mim_dataptr(mim_val *v) {
 /* lists and maps handed over by compiled code, changed in place (last, so
  * the code of everything above stays where it is) */
 #include "mimic_own.c"
+/* complex numbers (0.4.6): last, for the same reason */
+#include "mimic_cplx.c"
 
 /* (last in the runtime, so that adding them moves no other function:
  * programs that never call them keep their code where it was) */

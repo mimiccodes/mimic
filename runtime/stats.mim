@@ -1,0 +1,107 @@
+// Statistics on lists of numbers: stats::mean(xs), stats::variance and
+// stats::stdev (of the population, or of a sample with `sample: true`),
+// stats::median, stats::quantile, stats::covariance, stats::correlation
+// and stats::histogram. Sums are `+/`, so they run in parallel over large
+// lists. (Appended to the prelude.)
+pub module stats {
+    // The arithmetic mean.
+    pub fn mean(xs: [f64]) -> f64 {
+        let n = nonempty(≢ xs, "mean")
+        (+/ xs) / n
+    }
+
+    // The variance: the mean squared distance from the mean (of the
+    // population, divided by n), or with `sample: true` the unbiased
+    // estimate from a sample (divided by n - 1).
+    pub fn variance(xs: [f64], sample: bool = false) -> f64 {
+        let n = nonempty(≢ xs, "variance")
+        let m = (+/ xs) / n
+        let d = xs - m
+        (+/ (d × d)) / dof(n, sample, "variance")
+    }
+
+    // The standard deviation: the square root of the variance.
+    pub fn stdev(xs: [f64], sample: bool = false) -> f64 { math::sqrt(variance(xs, sample: sample)) }
+
+    // The middle number once sorted (of an even count, the mean of the two
+    // middle ones).
+    pub fn median(xs: [f64]) -> f64 { quantile(xs, 0.5) }
+
+    // The q-quantile (0 ≤ q ≤ 1) by linear interpolation between the sorted
+    // numbers, as numpy's default and R's type 7: q = 0.25 is the first
+    // quartile, 0.5 the median.
+    pub fn quantile(xs: [f64], q: f64) -> f64 {
+        let n = nonempty(≢ xs, "quantile")
+        if not (q >= 0.0 and q <= 1.0) { panic("stats::quantile: q must be between 0 and 1, not {q}") }
+        let s = xs ⊇ ⍋ xs
+        let h = q × (n - 1)
+        let lo = math::to_int(math::floor(h))
+        if lo + 1 >= n { s[n - 1] } else { s[lo] + (h - lo) × (s[lo + 1] - s[lo]) }
+    }
+
+    // The covariance of two lists of the same length (of the population,
+    // or of a sample with `sample: true`).
+    pub fn covariance(xs: [f64], ys: [f64], sample: bool = false) -> f64 {
+        let n = paired(xs, ys, "covariance")
+        let dx = xs - (+/ xs) / n
+        let dy = ys - (+/ ys) / n
+        (+/ (dx × dy)) / dof(n, sample, "covariance")
+    }
+
+    // Pearson's correlation coefficient, from -1 to 1 (NaN when either list
+    // is constant).
+    pub fn correlation(xs: [f64], ys: [f64]) -> f64 {
+        let n = paired(xs, ys, "correlation")
+        let dx = xs - (+/ xs) / n
+        let dy = ys - (+/ ys) / n
+        (+/ (dx × dy)) / math::sqrt((+/ (dx × dx)) × (+/ (dy × dy)))
+    }
+
+    // A histogram: `bins` bins of equal width from the smallest number to
+    // the largest, the last one closed (as numpy's): `edges` has bins + 1
+    // numbers, `counts` how many numbers fell in each bin.
+    pub type Histogram = { edges: [f64], counts: [i64] }
+
+    pub fn histogram(xs: [f64], bins: i64) -> Histogram {
+        nonempty(≢ xs, "histogram")
+        let lo = ⌊/ xs
+        let hi = ⌈/ xs
+        // (all the numbers equal: a bin of width 1 around them, as numpy)
+        if lo == hi { histogram_in(xs, bins, lo - 0.5, hi + 0.5) } else { histogram_in(xs, bins, lo, hi) }
+    }
+
+    // The same over [lo, hi] given: numbers outside it are not counted.
+    pub fn histogram_in(xs: [f64], bins: i64, lo: f64, hi: f64) -> Histogram {
+        if bins < 1 { panic("stats::histogram: bins must be at least 1, not {bins}") }
+        if not (hi > lo) { panic("stats::histogram: the range's end must be above its start ({lo} and {hi})") }
+        let width = (hi - lo) / bins
+        let mut counts = ⍳ bins ¨ (_ => 0)
+        for x in xs {
+            if x >= lo and x <= hi {
+                let b = math::to_int(math::floor((x - lo) / width)) ⌊ (bins - 1)
+                counts[b] += 1
+            }
+        }
+        Histogram { edges: ⍳ (bins + 1) ¨ (k => if k == bins { hi } else { lo + k × width }), counts: counts }
+    }
+
+    // ---- the parts ----
+
+    fn nonempty(n: i64, what: str) -> i64 {
+        if n == 0 { panic("stats::{what}: the list is empty") }
+        n
+    }
+
+    fn paired(xs: [f64], ys: [f64], what: str) -> i64 {
+        let n = nonempty(≢ xs, what)
+        let m = ≢ ys
+        if m != n { panic("stats::{what}: the lists differ in length ({n} and {m})") }
+        n
+    }
+
+    // what the sum of squares is divided by
+    fn dof(n: i64, sample: bool, what: str) -> i64 {
+        if sample and n < 2 { panic("stats::{what}: a sample needs at least 2 numbers") }
+        if sample { n - 1 } else { n }
+    }
+}

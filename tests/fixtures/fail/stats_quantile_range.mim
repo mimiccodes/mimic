@@ -1,0 +1,6 @@
+// expect-panic: stats::quantile: q must be between 0 and 1
+module main
+
+fn main() {
+    print(stats::quantile([1.0 2.0], 1.5))
+}

@@ -24,6 +24,9 @@ use crate::codes as C;
 use crate::lexer::{StrPart, Tok, Token, keyword, lex};
 use crate::{Diag, Span};
 
+/// The element types an array of rank 2 or more (`[f64 × _ × _]`) holds.
+const SHAPED_ELEMS: &[&str] = &["i64", "f64", "bool", "i8", "i16", "u8", "u16", "u32", "u64", "isize", "usize"];
+
 /// Type and variant names start with an uppercase letter; that one rule keeps
 /// `Inc` (a variant) apart from `x` (a variable) and `User { … }` (a record)
 /// apart from `if flag { … }` (a block).
@@ -949,17 +952,32 @@ impl Parser {
                 return Ok(Type::Map(Box::new(inner), Box::new(v), s));
             }
             // `[i64 × 9]` (`[i64 * 9]`): the length in the type
-            if self.eat(&Tok::Star) {
-                let at = self.span();
-                let Tok::Int(n) = self.peek_tok().tok.clone() else {
-                    return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list's length is a whole number: `[i64 × 9]`", at));
-                };
-                if n < 1 {
-                    return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list holds at least one element", at));
+            // `[f64 × _ × _]`, `[f64 × 3 × 3]`: an array of rank 2 or more
+            // (made by `⥊`), each dimension a whole number or `_` (not known)
+            if self.at(&Tok::Star) {
+                let mut dims: Vec<u64> = Vec::new();
+                while self.eat(&Tok::Star) {
+                    let at = self.span();
+                    match self.peek_tok().tok.clone() {
+                        Tok::Int(n) if n >= 1 => dims.push(n as u64),
+                        Tok::Int(_) => return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list holds at least one element", at)),
+                        Tok::Ident(u) if u == "_" => dims.push(0),
+                        _ => return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list's length is a whole number: `[i64 × 9]` (an array's dimension also `_`: `[f64 × _ × _]`)", at)),
+                    }
+                    self.next();
                 }
-                self.next();
                 self.expect(&Tok::RBracket)?;
-                return Ok(Type::Sized(Box::new(inner), n as u64, s.to(self.prev_span())));
+                let sp = s.to(self.prev_span());
+                return Ok(match dims[..] {
+                    [0] => Type::Array(Box::new(inner), sp),
+                    [n] => Type::Sized(Box::new(inner), n, sp),
+                    _ => {
+                        if !matches!(&inner, Type::Named(n, _) if SHAPED_ELEMS.contains(&n.as_str())) {
+                            return Err(Diag::new(&C::BAD_SIZED_LIST, format!("an array of {} dimensions holds numbers or truth values (`i64`, `f64`, `bool`), not `{inner}`", dims.len()), inner.span()));
+                        }
+                        Type::Shaped(Box::new(inner), dims, sp)
+                    }
+                });
             }
             self.expect(&Tok::RBracket)?;
             return Ok(Type::Array(Box::new(inner), s));
@@ -1609,7 +1627,7 @@ impl Parser {
     /// Does the next token start an operand (the right argument of a glyph)?
     fn operand_ahead(&self) -> bool {
         match self.toks.get(self.pos).map(|t| &t.tok) {
-            Some(Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Interp(_) | Tok::Ident(_) | Tok::LParen | Tok::LBracket | Tok::True | Tok::False | Tok::Minus | Tok::Not | Tok::Tilde) => true,
+            Some(Tok::Int(_) | Tok::Float(_) | Tok::Complex(..) | Tok::Str(_) | Tok::Interp(_) | Tok::Ident(_) | Tok::LParen | Tok::LBracket | Tok::True | Tok::False | Tok::Minus | Tok::Not | Tok::Tilde) => true,
             Some(Tok::Prim(p)) => p.arity() == 1,
             _ => false,
         }
@@ -1734,13 +1752,13 @@ impl Parser {
     /// types (uppercase names, built-in type names, `[…]`) followed directly by
     /// `(` count, so `xs[i]` and `handlers[k](x)` stay indexing.
     fn type_args_ahead(&mut self) -> Option<Vec<Type>> {
-        const BUILTIN: &[&str] = &["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize", "f32", "f64", "bool", "char", "str", "any"];
+        const BUILTIN: &[&str] = &["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize", "f32", "f64", "c64", "c128", "bool", "char", "str", "any"];
         let save = (self.pos, self.nl_ignore);
         let typey = |t: &Type| match t {
             Type::Named(n, _) | Type::App(n, _, _) => {
                 n.split("::").last().is_some_and(|l| l.starts_with(|c: char| c.is_ascii_uppercase())) || BUILTIN.contains(&n.as_str())
             }
-            Type::Array(..) | Type::Sized(..) | Type::Map(..) | Type::Tuple(..) => true,
+            Type::Array(..) | Type::Sized(..) | Type::Shaped(..) | Type::Map(..) | Type::Tuple(..) => true,
             _ => false,
         };
         let attempt = (|| {
@@ -1859,6 +1877,13 @@ impl Parser {
         let kind = match t.tok {
             Tok::Int(i) => ExprKind::Int(i),
             Tok::Float(f) => ExprKind::Float(f),
+            // `3j4`: the prelude's `__complex(3.0, 4.0)`, a c128 the
+            // checker types and the code generator keeps in registers
+            Tok::Complex(re, im) => {
+                let part = |x: f64| Expr { kind: ExprKind::Float(x), span };
+                let callee = Expr { kind: ExprKind::Path(vec!["__complex".into()]), span };
+                ExprKind::Call { callee: Box::new(callee), args: vec![part(re), part(im)] }
+            }
             Tok::Str(s) => ExprKind::Str(s),
             Tok::True => ExprKind::Bool(true),
             Tok::False => ExprKind::Bool(false),

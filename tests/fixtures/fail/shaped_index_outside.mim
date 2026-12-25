@@ -1,0 +1,7 @@
+// expect-error: E0217 index 3 is outside dimension 1, which has 3
+module main
+
+fn main() {
+    let a = ⍳ 6 ⥊ [2 3]
+    print(a[1, 3])
+}

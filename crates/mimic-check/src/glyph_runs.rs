@@ -165,7 +165,7 @@ pub(crate) fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) -> bool {
             };
             let ExprKind::Call { args: kv, .. } = &args[0].kind else { unreachable!() };
             let vt = ty(&kv[1]);
-            let scalar = !matches!(vt, Ty::Arr(..) | Ty::Dyn | Ty::Never) || vt == Ty::Arr(El::Char, 0);
+            let scalar = !matches!(vt, Ty::Arr(..) | Ty::Shaped(..) | Ty::Dyn | Ty::Never) || vt == Ty::Arr(El::Char, 0);
             let count = op_n == 0 && matches!(kv[1].kind, ExprKind::Int(1));
             let (_, mut kv) = called_parts(args.pop().unwrap());
             let vs = kv.pop().unwrap();

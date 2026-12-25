@@ -1,0 +1,8 @@
+// expect-error: E0401 argument `m` of `trace`: expected [f64 × _ × _] (an array of 2 dimensions made by `⥊`), found [f64]
+module main
+
+fn trace(m: [f64 × _ × _]) -> f64 { m[0, 0] + m[1, 1] }
+
+fn main() {
+    print(trace([1.0 2.0 3.0 4.0]))
+}

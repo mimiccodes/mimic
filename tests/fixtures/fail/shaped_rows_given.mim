@@ -1,0 +1,10 @@
+// expect-error: E0401 a list of rows is not an array made by `⥊` (make one with `xs ⥊ [rows cols]`, or declare the parameter `[[f64]]`)
+module main
+
+// a list of rows and a matrix made by ⥊ are held differently: no silent copy
+
+fn trace(m: [f64 × _ × _]) -> f64 { m[0, 0] + m[1, 1] }
+
+fn main() {
+    print(trace([[1.0 2.0] [3.0 4.0]]))
+}

@@ -11,6 +11,18 @@ another never touch the same lines:
 The first line names the section of **Unreleased** (Added, Changed or
 Fixed); the rest goes in as written, one or more `- ` entries.
 
+A change that also moves a row of a table in docs/gaps.md or docs/versions.md
+says so after its entries, under a line `Gaps` (or `Audit`), so the tables
+are written once, at the release, and pull requests never meet in them:
+
+    Gaps
+    - set gaps | text found in one row | the row's new last cell
+    - add versions | heading of the table | cell | cell
+
+`set` replaces the last cell of the one table row (of docs/<file>.md) that
+contains the text; `add` appends a row to the first table under the heading
+that starts with the given words. Cells are separated by ` | `.
+
     tools/changelog.py           # gather: into CHANGELOG.md, fragments removed
     tools/changelog.py --check   # each fragment well formed (nothing changed)
 
@@ -25,24 +37,98 @@ ROOT = Path(__file__).resolve().parent.parent
 CHANGES = ROOT / "changes"
 CHANGELOG = ROOT / "CHANGELOG.md"
 SECTIONS = ("Added", "Changed", "Fixed")
+TABLE_HEADS = ("Gaps", "Audit")
+TABLE_FILES = ("gaps", "versions")
+
+
+def split_tables(body):
+    """(entries, table lines): the `Gaps` / `Audit` block ends the entries."""
+    lines = body.splitlines()
+    for i, l in enumerate(lines):
+        if l.strip() in TABLE_HEADS:
+            return "\n".join(lines[:i]).strip(), [x.strip() for x in lines[i + 1:] if x.strip()]
+    return body.strip(), []
+
+
+def parse_edit(line):
+    """(verb, file, cells) of one line of a `Gaps` block, or an error text."""
+    m = re.match(r"^- (set|add) (\w+) \| (.+)$", line)
+    if not m or m.group(2) not in TABLE_FILES:
+        return f"{line!r}: expected `- set|add {'|'.join(TABLE_FILES)} | cell | ...`"
+    cells = [c.strip() for c in m.group(3).split(" | ")]
+    if len(cells) < 2 or not all(cells):
+        return f"{line!r}: needs at least two cells separated by ` | `"
+    return m.group(1), m.group(2), cells
+
+
+def apply_edit(texts, edit):
+    """`texts` ({file: text}) with one edit applied; an error text if it does not fit."""
+    verb, f, cells = edit
+    text = texts[f]
+    lines = text.split("\n")
+    if verb == "set":
+        hits = [i for i, l in enumerate(lines) if l.startswith("|") and cells[0] in l]
+        if len(hits) != 1:
+            return f"docs/{f}.md: {len(hits)} table rows contain {cells[0]!r} (must be one)"
+        if len(cells) != 2:
+            return f"set {f}: give the text to find and the new last cell, two cells"
+        row = lines[hits[0]].rstrip()
+        cut = row[:-1].rstrip().rfind("|") if row.endswith("|") else row.rfind("|")
+        lines[hits[0]] = row[: cut + 1] + " " + cells[1] + (" |" if row.endswith("|") else "")
+    else:
+        heads = [i for i, l in enumerate(lines) if re.match(r"^#+ ", l) and l.lstrip("# ").startswith(cells[0])]
+        if len(heads) != 1:
+            return f"docs/{f}.md: {len(heads)} headings start with {cells[0]!r} (must be one)"
+        i = heads[0] + 1
+        while i < len(lines) and not lines[i].startswith("|"):
+            if lines[i].startswith("#"):
+                return f"docs/{f}.md: no table under {cells[0]!r}"
+            i += 1
+        while i < len(lines) and lines[i].startswith("|"):
+            i += 1
+        lines.insert(i, "| " + " | ".join(cells[1:]) + " |")
+    texts[f] = "\n".join(lines)
+    return None
 
 
 def fragments():
-    """(path, section, body) for each fragment, in file-name order."""
+    """(path, section, body, table edits) for each fragment, in file-name order."""
     out, bad = [], []
     for p in sorted(CHANGES.glob("*.md")):
         if p.name == "README.md":
             continue
+        rel = p.relative_to(ROOT)
         lines = p.read_text(encoding="utf-8").strip().splitlines()
         section = lines[0].strip() if lines else ""
-        body = "\n".join(lines[1:]).strip()
+        body, table = split_tables("\n".join(lines[1:]).strip())
+        edits = []
+        for l in table:
+            e = parse_edit(l)
+            if isinstance(e, str):
+                bad.append(f"{rel}: {e}")
+            else:
+                edits.append(e)
         if section not in SECTIONS:
-            bad.append(f"{p.relative_to(ROOT)}: the first line must be one of {', '.join(SECTIONS)} (is {section!r})")
-        elif not body.startswith("- "):
-            bad.append(f"{p.relative_to(ROOT)}: the entry must start with `- `")
+            bad.append(f"{rel}: the first line must be one of {', '.join(SECTIONS)} (is {section!r})")
+        elif body and not body.startswith("- "):
+            bad.append(f"{rel}: the entry must start with `- `")
+        elif not body and not table:
+            bad.append(f"{rel}: the entry must start with `- `")
         else:
-            out.append((p, section, body))
+            out.append((p, section, body, edits))
     return out, bad
+
+
+def tables(frags):
+    """The tables' texts with every fragment's edits applied, and the errors."""
+    texts = {f: (ROOT / "docs" / f"{f}.md").read_text(encoding="utf-8") for f in TABLE_FILES}
+    bad = []
+    for p, _, _, edits in frags:
+        for e in edits:
+            err = apply_edit(texts, e)
+            if err:
+                bad.append(f"{p.relative_to(ROOT)}: {err}")
+    return texts, bad
 
 
 def gather(text, frags):
@@ -56,7 +142,7 @@ def gather(text, frags):
     end = start + nxt.start() if nxt else len(text)
     part = text[start:end]
     for section in reversed(SECTIONS):
-        bodies = [b for _, s, b in frags if s == section]
+        bodies = [b for _, s, b, _ in frags if s == section and b]
         if not bodies:
             continue
         add = "\n".join(bodies) + "\n"
@@ -78,6 +164,10 @@ def main():
     if bad:
         print("\n".join(bad), file=sys.stderr)
         sys.exit(1)
+    texts, bad = tables(frags)
+    if bad:
+        print("\n".join(bad), file=sys.stderr)
+        sys.exit(1)
     if "--check" in sys.argv[1:]:
         print(f"{len(frags)} changelog fragment(s), all well formed")
         return
@@ -86,7 +176,9 @@ def main():
         return
     text = CHANGELOG.read_text(encoding="utf-8")
     CHANGELOG.write_text(gather(text, frags), encoding="utf-8")
-    for p, _, _ in frags:
+    for f, t in texts.items():
+        (ROOT / "docs" / f"{f}.md").write_text(t, encoding="utf-8")
+    for p, _, _, _ in frags:
         p.unlink()
     print(f"gathered {len(frags)} changelog fragment(s) into CHANGELOG.md")
 

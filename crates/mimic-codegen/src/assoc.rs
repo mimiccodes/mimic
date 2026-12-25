@@ -566,6 +566,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     V::I32(_) => V::I32(x.into_int_value()),
                     V::A(_, el) => V::A(x.into_array_value(), el),
                     V::R(_, t) => V::R(x.into_struct_value(), t),
+                    V::C(_, c64) => V::C(x.into_struct_value(), c64),
                     V::P(..) => V::P(x.into_pointer_value(), false),
                 });
                 // (a number not negative, as the IR knows: LLVM told, so a

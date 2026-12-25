@@ -1,0 +1,8 @@
+// expect-error: E0401 dimension 1 is 3, not 2
+module main
+
+fn det2(m: [i64 × 2 × 2]) -> i64 { m[0, 0] * m[1, 1] - m[0, 1] * m[1, 0] }
+
+fn main() {
+    print(det2(⍳ 6 ⥊ [2 3]))
+}
