@@ -97,6 +97,8 @@ void mim_set_index(mim_val **slot, mim_val *i, mim_val *v);
 mim_val *mim_set_in_v(mim_val *xs, int64_t n, mim_val **idx, mim_val *v);
 int64_t mim_truthy(mim_val *v);
 void mim_check_type(mim_val *v, int32_t ty, const char *what);
+void mim_dim_fail(int64_t i, int64_t k, int64_t d);
+void mim_check_shape(mim_val *v, int32_t dt, int32_t rank, const int64_t *dims, const char *want, const char *what, int32_t loose);
 
 /* strings, records, variants */
 mim_val *mim_format(mim_val *v);

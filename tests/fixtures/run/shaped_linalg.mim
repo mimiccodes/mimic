@@ -1,0 +1,23 @@
+module main
+
+// linalg:: and ⌹ on matrices made by `⥊` give typed matrices (0.4.6):
+// they go to parameters declared `[f64 × _ × _]`.
+
+fn total(m: [f64 × _ × _]) -> f64 { m ▷ +/ ▷ +/ }
+fn diag(m: [f64 × _ × _]) -> [f64] { ⍳ (≢ m) ¨ (i => m[i, i]) }
+
+fn main() {
+    let a = [4.0 2.0 0.0 2.0] ⥊ [2 2]
+    print(total(linalg::inv(a)))
+    print(diag(linalg::cholesky([4.0 2.0 2.0 5.0] ⥊ [2 2])))
+    let x: [f64] = linalg::solve(a, [8.0 4.0])
+    print(x)
+    print(total(linalg::solve(a, [4.0 0.0 0.0 2.0] ⥊ [2 2])))
+    let f = linalg::lu(a)
+    print(diag(f.u))
+    let q = linalg::qr(a)
+    print(diag(q.r) ¨ (v => ∣ v))
+    print(linalg::det(a))
+    print(total(⌹ a))
+    print([8.0 4.0] ⌹ a)
+}

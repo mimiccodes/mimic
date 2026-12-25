@@ -3297,7 +3297,7 @@ impl Lower<'_> {
             }
             // ≢ xs of a list (an array expression the old path computes
             // fused, without building it: embedded whole)
-            ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 && ty == Ty::I64 && matches!(self.ty(&args[0])?, Ty::List(_)) => {
+            ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 && ty == Ty::I64 && matches!(self.ty(&args[0])?, Ty::List(t) if !matches!(t, mimic_check::types::Ty::Shaped(..))) => {
                 let v = self.direct(r, &args[0])?;
                 Some(self.emit(r, ty, Op::Len(v), e.span))
             }

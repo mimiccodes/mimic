@@ -31,7 +31,7 @@ fn plain_type(t: &Type) -> bool {
     match t {
         Type::Named(n, _) => matches!(n.as_str(), "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" | "f32" | "f64" | "bool" | "str"),
         Type::App(..) | Type::Ptr(..) => false,
-        Type::Array(x, _) | Type::Sized(x, _, _) => plain_type(x),
+        Type::Array(x, _) | Type::Sized(x, _, _) | Type::Shaped(x, _, _) => plain_type(x),
         Type::Map(a, b, _) => plain_type(a) && plain_type(b),
         Type::Tuple(ts, _) => ts.iter().all(plain_type),
         Type::Fn(ps, r, _) => ps.iter().all(plain_type) && r.as_deref().is_none_or(plain_type),

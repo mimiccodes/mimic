@@ -5117,6 +5117,14 @@ static int64_t multi_offset(mim_val *xs, mim_val *t, int *nidx, int64_t *cell) {
  * such a vector): the error, as mim_index would give it; never returns */
 /* `(xs ⌿ mask)[k]` found no k-th kept element: the message indexing the
  * filtered list would give */
+/* compiled `m[i, j]` of an array of rank 2 or more: index i of dimension k
+ * (of length d) out of bounds, the message the runtime's indexing gives */
+void mim_dim_fail(int64_t i, int64_t k, int64_t d) {
+    char buf[160];
+    snprintf(buf, sizeof buf, "index %lld out of bounds for dimension %d of length %lld", (long long)i, (int)k, (long long)d);
+    mim_panic(buf);
+}
+
 void mim_bounds_fail(int64_t i, int64_t len) {
     char buf[128];
     snprintf(buf, sizeof buf, "index %lld out of bounds for length %lld", (long long)i, (long long)len);
@@ -5518,6 +5526,33 @@ void mim_check_type(mim_val *v, int32_t ty, const char *what) {
     static const char *names[] = {"", "integer scalar", "f64 scalar", "bool", "char", "str", "[i64]", "[f64]", "[bool]", "function", "[u8]", "f32 scalar", "i32 scalar", "[f32]", "[i32]", "complex number", "list of complex numbers"};
     char buf[256];
     snprintf(buf, sizeof buf, "type error: %s expected %s, found %s", what, names[ty], dtname(v));
+    mim_panic(buf);
+}
+
+/* A value given where an array of rank 2 or more is declared (`want`, as
+ * written: `[f64 × _ × 3]`): of rank `rank`, its elements of kind `dt`
+ * (MIM_I64, MIM_F64 or MIM_BOOL: integers given for floats were converted
+ * by the compiled code first; `loose`: before that conversion, so they are
+ * taken here and a wrong rank named with what the value held), and each dimension
+ * `dims[k]` that is known (> 0) the same; else the program stops. */
+void mim_check_shape(mim_val *v, int32_t dt, int32_t rank, const int64_t *dims, const char *want, const char *what, int32_t loose) {
+    MEMCHECK(v, "read");
+    int ok = v && v->rank == rank && rank >= 2
+        && (v->dtype == dt || (loose && ((dt == MIM_F64 && (v->dtype == MIM_I64 || v->dtype == MIM_BOOL)) || (dt == MIM_I64 && v->dtype == MIM_BOOL))));
+    for (int k = 0; ok && k < rank; k++)
+        if (dims[k] > 0 && SHAPE(v)[k] != dims[k]) ok = 0;
+    if (ok) return;
+    char got[160];
+    if (v && v->rank >= 2 && v->dtype != MIM_MAP) {
+        const char *el = v->dtype == MIM_F64 ? "f64" : v->dtype == MIM_I64 ? "i64" : v->dtype == MIM_BOOL ? "bool" : dtname(v);
+        int n = snprintf(got, sizeof got, "[%s", el);
+        for (int k = 0; k < v->rank && n < (int)sizeof got - 24; k++) n += snprintf(got + n, sizeof got - (size_t)n, " × %lld", (long long)SHAPE(v)[k]);
+        snprintf(got + n, sizeof got - (size_t)n, "]");
+    } else {
+        snprintf(got, sizeof got, "%s", v ? dtname(v) : "nothing");
+    }
+    char buf[400];
+    snprintf(buf, sizeof buf, "type error: %s expected %s, found %s", what, want, got);
     mim_panic(buf);
 }
 

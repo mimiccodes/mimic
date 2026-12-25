@@ -129,7 +129,7 @@ fn call(name: &str, args: Vec<Expr>, span: Span) -> ExprKind {
 
 /// A scalar: a number, a truth value, a string, a record (not a list).
 fn one(t: Ty) -> bool {
-    !matches!(t, Ty::Arr(..) | Ty::Dyn | Ty::Never) || t == Ty::Arr(El::Char, 0)
+    !matches!(t, Ty::Arr(..) | Ty::Shaped(..) | Ty::Dyn | Ty::Never) || t == Ty::Arr(El::Char, 0)
 }
 
 fn text(t: Ty) -> bool {

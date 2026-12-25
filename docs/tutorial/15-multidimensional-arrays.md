@@ -207,9 +207,56 @@ fn main() {
  [54 70 86]]
 ```
 
+## Matrices in types
+
+A matrix has a type of its own. `[f64 × _ × _]` is a matrix of floats of any size: one `×` per dimension, each a whole number when the size is fixed, or `_` when it is not. A function declares that it takes or gives one like any other type:
+
+```mimic run
+module main
+
+fn trace(m: [f64 × _ × _]) -> f64 {
+    let mut t = 0.0
+    for i in 0 ‥ ≢ m {
+        t += m[i, i]
+    }
+    t
+}
+
+fn identity(n: i64) -> [f64 × _ × _] {
+    let mut m = 0.0 ⥊ [n n]
+    for i in 0 ‥ n {
+        m[i, i] = 1.0
+    }
+    m
+}
+
+fn rotate90(m: [i64 × 2 × 2]) -> [i64 × 2 × 2] { ⌽ ⍉ m }
+
+fn main() {
+    print(trace(identity(4)))
+    print(trace([1 2 3 4] ⥊ [2 2]))   // integers become floats
+    print(rotate90([1 2 3 4] ⥊ [2 2]))
+}
+```
+
+```output
+4.0
+5.0
+[[2 4]
+ [1 3]]
+```
+
+The compiler knows the type of what `⥊`, `⍉`, `⊠`, `⌹` and `linalg::` make, so such functions compile for matrices, and `m[i, j]` reads the number in place. It refuses what does not fit, before the program runs:
+
+* a vector, `[f64]`, or a matrix of another rank, given for `[f64 × _ × _]`;
+* a matrix whose size is written in the type and differs: a 2×3 one given for `[i64 × 2 × 2]`;
+* a list of rows, `[[1.0 2.0] [3.0 4.0]]`, which is held differently: make it with `⥊`, or declare the parameter `[[f64]]`;
+* `a ⊠ b` where `a`'s columns and `b`'s rows are both known and differ, and an index written as a number outside a known size.
+
+A matrix given where a list, `[f64]`, is declared (a field, a parameter, a `let`, a result) still compiles, with a warning to declare it `[f64 × _ × _]`. In 0.4.7 that becomes an error.
+
 ## Limits for now
 
-* **Run-time checks.** Matrices are checked when the program runs, not when it compiles. A function parameter annotated `[f64]` means a vector, and passing a matrix to it is an error.
 * **List functions refuse matrices.** `push`, `concat`, `sort`, `gather` and `trail` work on lists. Flatten a matrix into a vector first with `m ▷ reshape([count])`, where `count` is its number of elements (`⍴ m ▷ ×/`).
 
 Back to the [index](index.md).

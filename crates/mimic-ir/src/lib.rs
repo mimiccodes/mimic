@@ -400,6 +400,10 @@ impl Ty {
             // path, changed by `Op::Put` when its key and value are of the
             // kinds [`map_put_ok`] takes)
             C::Map(_) => Ty::Rec(t),
+            // (an array of rank 2 or more: a list on the heap whose header
+            // points to its dimensions, moved and released as a list is;
+            // its operations are the old path's, embedded)
+            C::Shaped(..) => Ty::List(t),
             _ => return None,
         })
     }

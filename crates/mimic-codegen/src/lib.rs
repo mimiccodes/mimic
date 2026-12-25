@@ -1568,6 +1568,7 @@ fn ty_suffix(tys: &[Ty]) -> String {
             Ty::Bool => "b".to_string(),
             Ty::Dyn => "d".to_string(),
             Ty::Map(id) => format!("m{id}"),
+            Ty::Shaped(id) => format!("s{id}"),
             // a list of known length: its own specialisation
             Ty::Arr(e, n) if *n > 0 => format!("{}x{n}", Ty::Arr(*e, 0)).replace(['[', ']'], "_"),
             other => format!("{other}").replace(['[', ']', '(', ')', '?'], "_"),
@@ -3061,6 +3062,45 @@ impl<'ctx> Cg<'ctx, '_> {
         if let Some(fs) = self.flat(t) {
             return self.as_flat(v, t, &fs, what);
         }
+        // an array of rank 2 or more (`[f64 × _ × 3]`): held as the runtime
+        // holds it, checked here (its rank, elements and known dimensions)
+        if let Ty::Shaped(id) = t {
+            let el = types::shape_el(id);
+            let b = self.boxed(v)?;
+            let V::P(p, _) = b else { return Ok(b) };
+            let i64t = self.ctx.i64_type();
+            let dims = types::shape_dims(id);
+            let dt = match el {
+                El::F64 => 1,
+                El::Bool => 2,
+                _ => 0,
+            };
+            // (no dimension known: its kind and rank, one 64-bit load and
+            // compare, the runtime called only when they differ)
+            let f = self.cur_fn.unwrap();
+            let (check, done) = (self.ctx.append_basic_block(f, "shape_check"), self.ctx.append_basic_block(f, "shape_ok"));
+            if types::shape_dims(id).iter().all(|d| *d == 0) {
+                let look = self.ctx.append_basic_block(f, "shape_look");
+                let null = self.b.build_is_null(p, "").s()?;
+                self.b.build_conditional_branch(null, check, look).s()?;
+                self.b.position_at_end(look);
+                let i32t = self.ctx.i32_type();
+                let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into()], false);
+                let kind = self.b.build_load(i64t, self.b.build_struct_gep(hdr, p, 1, "").s()?, "kind").s()?.into_int_value();
+                let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+                let (r, d) = (dims.len() as u64, dt as u64);
+                let want = if little { (r << 32) | d } else { (d << 32) | r };
+                let ok = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
+                self.b.build_conditional_branch(ok, done, check).s()?;
+            } else {
+                self.b.build_unconditional_branch(check).s()?;
+            }
+            self.b.position_at_end(check);
+            self.check_shape(p, t, what, false)?;
+            self.b.build_unconditional_branch(done).s()?;
+            self.b.position_at_end(done);
+            return Ok(b);
+        }
         match (t, v) {
             (Ty::I64, V::I(_)) | (Ty::F64, V::F(_)) | (Ty::Bool, V::B(_)) => Ok(v),
             (Ty::I64, V::B(_)) => Ok(V::I(self.to_i64(v)?)),
@@ -3133,6 +3173,30 @@ impl<'ctx> Cg<'ctx, '_> {
             (Ty::Bool, V::I(_) | V::F(_)) => Ok(V::B(self.truth(v)?)),
             _ => self.boxed(v),
         }
+    }
+
+    /// The runtime's check of a value given where an array of rank 2 or
+    /// more (`t`) is declared: its rank, elements and known dimensions; with
+    /// `loose`, integers taken for floats (before they are converted, so a
+    /// wrong rank is reported with the elements the value held).
+    fn check_shape(&self, p: PointerValue<'ctx>, t: Ty, what: &str, loose: bool) -> R<()> {
+        let Ty::Shaped(id) = t else { return Ok(()) };
+        let i64t = self.ctx.i64_type();
+        let dims: Vec<_> = types::shape_dims(id).iter().map(|d| i64t.const_int(*d as u64, false)).collect();
+        let arr = i64t.const_array(&dims);
+        let g = self.module.add_global(arr.get_type(), None, "mim.dims");
+        g.set_linkage(Linkage::Internal);
+        g.set_initializer(&arr);
+        g.set_constant(true);
+        let dt = match types::shape_el(id) {
+            El::F64 => 1,
+            El::Bool => 2,
+            _ => 0,
+        };
+        let want = self.cstring(&t.to_string())?;
+        let w = self.cstring(what)?;
+        self.call_rt("mim_check_shape", &[p.into(), self.i32c(dt), self.i32c(dims.len() as i32), self.gaddr(g).into(), want.into(), w.into(), self.i32c(loose as i32)])?;
+        Ok(())
     }
 
     /// A value as an f32 (rounded, as the runtime's `(float)` of a double)
@@ -3471,12 +3535,14 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_as_f64" => self.ctx.f64_type().fn_type(&[p], false),
             "mim_cstr" | "mim_dataptr" | "mim_from_cstr" => ptr.fn_type(&[p], false),
             "mim_check_type" => void.fn_type(&[p, i32t, p], false),
+            "mim_check_shape" => void.fn_type(&[p, i32t, i32t, p, p, p, i32t], false),
             "mim_is_type" => self.ctx.i32_type().fn_type(&[p, i32t], false),
             "mim_rt_init" => void.fn_type(&[i32t, p], false),
             "mim_rt_ensure" => void.fn_type(&[], false),
             "mim_closure" => ptr.fn_type(&[p, i64t, p], false),
             "mim_closure_checked" => ptr.fn_type(&[p, p, i64t, p], false),
             "mim_index_fail" | "mim_text_index_fail" => void.fn_type(&[p, i64t], false),
+            "mim_dim_fail" => void.fn_type(&[i64t, i64t, i64t], false),
             "mim_char_of_i64" => ptr.fn_type(&[i64t], false),
             "mim_is_int_raw" | "mim_to_int_raw" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_perm_range" => self.ctx.i64_type().fn_type(&[p, i64t, i64t], false),
@@ -3570,7 +3636,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         // (a failure never returns: it reports and exits, or parks when
         // another thread already reports, so the values stay readable)
-        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_text_index_fail" | "mim_bounds_fail" | "mim_byte_fail" | "mim_panic" | "mim_vec_len") {
+        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_dim_fail" | "mim_text_index_fail" | "mim_bounds_fail" | "mim_byte_fail" | "mim_panic" | "mim_vec_len") {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nofree"));
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nosync"));
         }
@@ -4080,7 +4146,8 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         self.cur_ret = spec.ret;
         self.ret_what = format!("return value of `{path}`");
-        self.ret_floats = mimic_check::types::long_floats(decl.ret.as_ref());
+        // (and `-> [f64 × _ × _]`: integers made floats, as for `let`)
+        self.ret_floats = mimic_check::types::long_floats(decl.ret.as_ref()) || matches!(decl.ret, Some(mimic_syntax::ast::Type::Shaped(..)));
         self.native_frame = false;
         self.lazy_deep = None;
         self.cur_kind = kind;
@@ -4853,7 +4920,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 "isize" | "usize" => self.size.into(),
                 _ => self.ctx.i64_type().into(),
             },
-            Type::Ptr(..) | Type::Array(..) | Type::Sized(..) | Type::Fn(..) | Type::App(..) | Type::Map(..) | Type::Tuple(..) => self.ptr.into(),
+            Type::Ptr(..) | Type::Array(..) | Type::Sized(..) | Type::Shaped(..) | Type::Fn(..) | Type::App(..) | Type::Map(..) | Type::Tuple(..) => self.ptr.into(),
         }
     }
 
@@ -5219,6 +5286,10 @@ impl<'ctx> Cg<'ctx, '_> {
                 // registers hold (`let b: [f64 × 40] = ⍳ 40`): made floats
                 let v = match s {
                     Stmt::Let { ty, .. } if mimic_check::types::long_floats(ty.as_ref()) && matches!(self.ty_of(value), Ty::Arr(El::I64 | El::Bool, _)) => self.convert_slot(v, self.ty_of(value), t, &what)?,
+                    // (integers bound to `[f64 × _ × _]`: made floats)
+                    _ if matches!((self.ty_of(value), t), (Ty::Shaped(a), Ty::Shaped(b)) if types::shape_el(a) != types::shape_el(b)) || matches!((self.ty_of(value), t), (Ty::Dyn, Ty::Shaped(..))) => {
+                        self.convert_slot(v, self.ty_of(value), t, &what)?
+                    }
                     _ => v,
                 };
                 let v = self.as_ty(v, t, &what)?;
@@ -8542,11 +8613,21 @@ impl<'ctx> Cg<'ctx, '_> {
     /// converted copy, to release after the call.
     #[allow(clippy::type_complexity)]
     fn convert_arg(&mut self, v: V<'ctx>, to: Ty, what: &str) -> R<(V<'ctx>, Option<(PointerValue<'ctx>, IntValue<'ctx>)>)> {
-        let dt: u64 = match to {
-            Ty::Arr(El::I64, _) => 0,
-            Ty::Arr(El::F64, _) => 1,
-            Ty::Arr(El::Bool, _) => 2,
+        let el = match to {
+            Ty::Arr(el, _) => el,
+            Ty::Shaped(id) => types::shape_el(id),
+            _ => El::Dyn,
+        };
+        let dt: u64 = match el {
+            El::I64 => 0,
+            El::F64 => 1,
+            El::Bool => 2,
             _ => return Ok((self.as_ty(v, to, what)?, None)),
+        };
+        // (an array of rank 2 or more: of its rank)
+        let rank: u64 = match to {
+            Ty::Shaped(d) => types::shape_dims(d).len() as u64,
+            _ => 1,
         };
         // (a list in registers, or one this call owns: the simple way)
         let V::P(p, false) = v else { return Ok((self.convert_slot(v, Ty::Dyn, to, what)?, None)) };
@@ -8564,10 +8645,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let kind_p = self.b.build_struct_gep(hdr, p, 1, "").s()?;
         let kind = self.b.build_load(i64t, kind_p, "kind").s()?.into_int_value();
         let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
-        let want = if little { (1u64 << 32) | dt } else { (dt << 32) | 1 };
+        let want = if little { (rank << 32) | dt } else { (dt << 32) | rank };
         let ok = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
         self.b.build_conditional_branch(ok, done, slow).s()?;
         self.b.position_at_end(slow);
+        self.check_shape(p, to, what, true)?;
         let r = self.call_rt_ptr("mim_vec_as", &[p.into(), self.i32c(dt as i32)])?;
         let r = self.basic(r).into_pointer_value();
         let slow_end = self.b.get_insert_block().unwrap();
@@ -8584,14 +8666,20 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn convert_slot(&mut self, v: V<'ctx>, from: Ty, to: Ty, what: &str) -> R<V<'ctx>> {
-        let want = match to {
+        // (an array of rank 2 or more: as a list of its elements)
+        let (from, to_el) = match (from, to) {
+            (Ty::Shaped(a), Ty::Shaped(b)) => (Ty::Arr(types::shape_el(a), 0), Ty::Arr(types::shape_el(b), 0)),
+            (f, Ty::Shaped(b)) => (f, Ty::Arr(types::shape_el(b), 0)),
+            (f, t) => (f, t),
+        };
+        let want = match to_el {
             Ty::Arr(El::F64, _) => Some(1),
             Ty::Arr(El::I64, _) => Some(0),
             Ty::Arr(El::Bool, _) => Some(2),
             _ => None,
         };
         let differs = matches!(
-            (from, to),
+            (from, to_el),
             (Ty::Arr(El::I64 | El::Bool, _), Ty::Arr(El::F64, _)) | (Ty::Arr(El::Bool, _), Ty::Arr(El::I64, _)) | (Ty::Dyn | Ty::Arr(El::Dyn, _), Ty::Arr(El::F64 | El::I64 | El::Bool, _))
         );
         let v = match (want, differs, v) {
@@ -8607,6 +8695,9 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             (Some(w), true, V::P(..)) => {
                 let b = self.boxed(v)?;
+                if let V::P(p, _) = b {
+                    self.check_shape(p, to, what, true)?;
+                }
                 let r = self.call_rt_ptr("mim_vec_as", &[self.basic(b).into(), self.i32c(w)])?;
                 self.drop_tmp(b)?;
                 r
@@ -10500,6 +10591,64 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.call_user(id(e), fid, vals)
             }
             // `cs[i]` of a chars view (chars.rs): the letter of its byte i
+            // m[i, j] of an array of rank 2 or more, one index per
+            // dimension: each checked against its dimension (one written in
+            // its type is a constant), the element read in place
+            ExprKind::Index { base, index }
+                if let (Ty::Shaped(sid), ExprKind::Tuple(ix)) = (self.ty_of(base), &index.kind)
+                    && ix.len() == types::shape_dims(sid).len()
+                    && ix.iter().all(|x| self.ty_of(x) == Ty::I64)
+                    && ty.is_unboxed() =>
+            {
+                let (el, dims) = (types::shape_el(sid), types::shape_dims(sid));
+                let b = self.expr(base)?;
+                let b = self.boxed(b)?;
+                let V::P(p, _) = b else { return Err("internal compiler error: a matrix not on the heap".into()) };
+                let mut is = Vec::new();
+                for x in ix {
+                    let v = self.expr(x)?;
+                    is.push(self.to_i64(v)?);
+                }
+                let (i32t, i64t) = (self.ctx.i32_type(), i64t);
+                let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+                let desc = self.b.build_load(self.ptr, self.b.build_struct_gep(hdr, p, 4, "").s()?, "dims").s()?.into_pointer_value();
+                let f = self.cur_fn.unwrap();
+                let mut off = i64t.const_zero();
+                for (k, (i, d)) in is.iter().zip(&dims).enumerate() {
+                    let d = if *d > 0 {
+                        i64t.const_int(*d as u64, false)
+                    } else {
+                        let dp = unsafe { self.b.build_in_bounds_gep(i64t, desc, &[i64t.const_int(k as u64, false)], "").s()? };
+                        self.b.build_load(i64t, dp, "dim").s()?.into_int_value()
+                    };
+                    let bad = self.b.build_int_compare(IntPredicate::UGE, *i, d, "").s()?;
+                    let (fail, ok) = (self.ctx.append_basic_block(f, "dim_fail"), self.ctx.append_basic_block(f, "dim_ok"));
+                    self.b.build_conditional_branch(bad, fail, ok).s()?;
+                    self.b.position_at_end(fail);
+                    self.call_rt("mim_dim_fail", &[(*i).into(), i64t.const_int(k as u64, false).into(), d.into()])?;
+                    self.b.build_unreachable().s()?;
+                    self.b.position_at_end(ok);
+                    off = self.b.build_int_add(self.b.build_int_mul(off, d, "").s()?, *i, "").s()?;
+                }
+                let data = unsafe { self.b.build_in_bounds_gep(self.ctx.i8_type(), p, &[i64t.const_int(32, false)], "data").s()? };
+                let v = match el {
+                    El::F64 => {
+                        let ep = unsafe { self.b.build_in_bounds_gep(self.ctx.f64_type(), data, &[off], "").s()? };
+                        V::F(self.b.build_load(self.ctx.f64_type(), ep, "").s()?.into_float_value())
+                    }
+                    El::Bool => {
+                        let ep = unsafe { self.b.build_in_bounds_gep(self.ctx.i8_type(), data, &[off], "").s()? };
+                        let byte = self.b.build_load(self.ctx.i8_type(), ep, "").s()?.into_int_value();
+                        V::B(self.b.build_int_compare(IntPredicate::NE, byte, self.ctx.i8_type().const_zero(), "").s()?)
+                    }
+                    _ => {
+                        let ep = unsafe { self.b.build_in_bounds_gep(i64t, data, &[off], "").s()? };
+                        V::I(self.b.build_load(i64t, ep, "").s()?.into_int_value())
+                    }
+                };
+                self.drop_tmp(b)?;
+                self.as_ty(v, ty, "element")
+            }
             ExprKind::Index { base, index } if self.chars_view(base) && self.ty_of(index) == Ty::I64 => {
                 let r = self.chars_at(index)?;
                 self.as_ty(r, ty, "element")

@@ -1,0 +1,7 @@
+// expect-error: E0217 the matrices' sizes do not fit
+module main
+
+fn main() {
+    let a = ⍳ 6 ⥊ [2 3]
+    print(a ⊠ a)
+}

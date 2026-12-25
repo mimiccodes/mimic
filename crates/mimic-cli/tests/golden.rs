@@ -1023,6 +1023,10 @@ fn where_code_runs() {
     let out = mimic().args(["why", "forward", "--in"]).arg(&m).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("l.w ⊠ x") && text.contains("matrix product") && text.contains("BLAS"), "{text}");
+    // (a matrix in a field declared `[f64]`: compiles as before, with a
+    // warning, 0.4.6; an error in 0.4.7)
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("warning[E0401]") && err.contains("declare it `[f64 × _ × _]`; this becomes an error in 0.4.7"), "{err}");
     // a transposed operand, written in place or through a `let` used once
     // by the product: read in place, the transposed copy never made
     let t = dir.join("t.mim");

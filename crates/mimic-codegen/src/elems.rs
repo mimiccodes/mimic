@@ -586,7 +586,7 @@ fn type_names(t: &Type, out: &mut Vec<String>) {
             out.push(n.clone());
             ts.iter().for_each(|t| type_names(t, out));
         }
-        Type::Array(t, _) | Type::Sized(t, _, _) | Type::Ptr(t, _) => type_names(t, out),
+        Type::Array(t, _) | Type::Sized(t, _, _) | Type::Shaped(t, _, _) | Type::Ptr(t, _) => type_names(t, out),
         Type::Map(a, b, _) => {
             type_names(a, out);
             type_names(b, out);
