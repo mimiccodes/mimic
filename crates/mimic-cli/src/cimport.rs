@@ -1207,28 +1207,6 @@ fn from_cache(v: &Value) -> Imported {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn maps_c_types_by_data_model() {
-        let lp64 = DataModel { long_bits: 64, ptr_bits: 64 };
-        let ilp32 = DataModel { long_bits: 32, ptr_bits: 32 };
-        assert_eq!(map_type("long", None, &lp64, false).unwrap(), "i64");
-        assert_eq!(map_type("long", None, &ilp32, false).unwrap(), "i32");
-        assert_eq!(map_type("size_t", Some("unsigned long"), &lp64, false).unwrap(), "u64");
-        assert_eq!(map_type("const char *", None, &lp64, false).unwrap(), "cstr");
-        assert_eq!(map_type("double *", None, &lp64, false).unwrap(), "ptr[f64]");
-        assert_eq!(map_type("double *", None, &lp64, true).unwrap(), "cptr");
-        assert_eq!(map_type("sqlite3 *", None, &lp64, false).unwrap(), "cptr");
-        assert_eq!(map_type("sqlite3 **", None, &lp64, false).unwrap(), "ptr[cptr]");
-        assert_eq!(map_type("const unsigned char *", None, &lp64, true).unwrap(), "cstr");
-        assert!(map_type("int (*)(void *, int)", None, &lp64, false).is_err());
-        assert_eq!(map_type("enum color", None, &lp64, false).unwrap(), "i32");
-    }
-}
-
 /// The value Clang computed for a constant expression (`ConstantExpr` below
 /// an enum value), as i64 (unsigned values wrap, as in C).
 fn constant_value(node: &Value) -> Option<i64> {
@@ -1417,5 +1395,27 @@ fn macro_constants(macros: &str, include_line: &str, run: &dyn Fn(&Path) -> Opti
         };
         // an expression (`stdout`, `errno`): read through a getter
         add_getter(out, name, getter, &format!("({name})"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_c_types_by_data_model() {
+        let lp64 = DataModel { long_bits: 64, ptr_bits: 64 };
+        let ilp32 = DataModel { long_bits: 32, ptr_bits: 32 };
+        assert_eq!(map_type("long", None, &lp64, false).unwrap(), "i64");
+        assert_eq!(map_type("long", None, &ilp32, false).unwrap(), "i32");
+        assert_eq!(map_type("size_t", Some("unsigned long"), &lp64, false).unwrap(), "u64");
+        assert_eq!(map_type("const char *", None, &lp64, false).unwrap(), "cstr");
+        assert_eq!(map_type("double *", None, &lp64, false).unwrap(), "ptr[f64]");
+        assert_eq!(map_type("double *", None, &lp64, true).unwrap(), "cptr");
+        assert_eq!(map_type("sqlite3 *", None, &lp64, false).unwrap(), "cptr");
+        assert_eq!(map_type("sqlite3 **", None, &lp64, false).unwrap(), "ptr[cptr]");
+        assert_eq!(map_type("const unsigned char *", None, &lp64, true).unwrap(), "cstr");
+        assert!(map_type("int (*)(void *, int)", None, &lp64, false).is_err());
+        assert_eq!(map_type("enum color", None, &lp64, false).unwrap(), "i32");
     }
 }

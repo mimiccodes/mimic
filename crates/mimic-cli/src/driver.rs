@@ -1764,7 +1764,7 @@ fn hand_header(b: &mut mimic_syntax::ast::ExternBlock) -> Result<String, (String
         }
         h += "};\n";
     }
-    let (uses, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut b.fns).into_iter().partition(|f| f.params.iter().any(|(_, t)| mentions(t)) || f.ret.as_ref().is_some_and(&mentions));
+    let (uses, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut b.fns).into_iter().partition(|f| f.params.iter().any(|(_, t)| mentions(t)) || f.ret.as_ref().is_some_and(mentions));
     b.fns = rest;
     for f in &uses {
         let bad = |what: &str| (format!("`{}`: {what} needs a C type", f.name), f.span);
