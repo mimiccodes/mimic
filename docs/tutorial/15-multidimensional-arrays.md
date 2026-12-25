@@ -252,6 +252,8 @@ The compiler knows the type of what `⥊`, `⍉`, `⊠`, `⌹` and `linalg::` ma
 * a list of rows, `[[1.0 2.0] [3.0 4.0]]`, which is held differently: make it with `⥊`, or declare the parameter `[[f64]]`;
 * `a ⊠ b` where `a`'s columns and `b`'s rows are both known and differ, and an index written as a number outside a known size.
 
+A matrix given where a list, `[f64]`, is declared (a field, a parameter, a `let`, a result) still compiles, with a warning to declare it `[f64 × _ × _]`. In 0.4.7 that becomes an error.
+
 ## Limits for now
 
 * **List functions refuse matrices.** `push`, `concat`, `sort`, `gather` and `trail` work on lists. Flatten a matrix into a vector first with `m ▷ reshape([count])`, where `count` is its number of elements (`⍴ m ▷ ×/`).

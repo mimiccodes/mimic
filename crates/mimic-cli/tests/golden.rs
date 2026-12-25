@@ -1019,10 +1019,14 @@ fn where_code_runs() {
     // a matrix product, of record fields too: how it runs ("nothing to
     // decide" before, reported by a user)
     let m = dir.join("m.mim");
-    std::fs::write(&m, "module main\n\ntype L = { w: [f64 × _ × _], b: [f64] }\n\nfn forward(l: L, x) {\n    l.w ⊠ x\n}\n\nfn main() {\n    let l = L { w: ⍳ 4 ¨ (i => 1.0 * i) ⥊ [2 2], b: [0.0 0.0] }\n    print(forward(l, ⍳ 4 ¨ (i => 2.0 * i) ⥊ [2 2]))\n}\n").unwrap();
+    std::fs::write(&m, "module main\n\ntype L = { w: [f64], b: [f64] }\n\nfn forward(l: L, x) {\n    l.w ⊠ x\n}\n\nfn main() {\n    let l = L { w: ⍳ 4 ¨ (i => 1.0 * i) ⥊ [2 2], b: [0.0 0.0] }\n    print(forward(l, ⍳ 4 ¨ (i => 2.0 * i) ⥊ [2 2]))\n}\n").unwrap();
     let out = mimic().args(["why", "forward", "--in"]).arg(&m).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("l.w ⊠ x") && text.contains("matrix product") && text.contains("BLAS"), "{text}");
+    // (a matrix in a field declared `[f64]`: compiles as before, with a
+    // warning, 0.4.6; an error in 0.4.7)
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("warning[E0401]") && err.contains("declare it `[f64 × _ × _]`; this becomes an error in 0.4.7"), "{err}");
     // where code falls back to dynamic types, with the reason
     let d = dir.join("d.mim");
     std::fs::write(&d, "module main\n\nfn main() {\n    let seen = []\n    let mixed = [1 \"two\" 3]\n    print(\"{≢ seen} {≢ mixed}\")\n}\n").unwrap();

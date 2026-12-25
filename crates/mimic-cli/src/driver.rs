@@ -1423,10 +1423,14 @@ pub fn load_with(input: &Input, target: &Target, tests: bool) -> Result<Program,
         return Err(Report::from_program(&program, diags));
     }
     // static type errors (inference over every reachable specialisation)
-    let tinfo = mimic_check::types::infer(&program, &mimic_check::types::default_roots(&program, !input.is_bin()));
+    let mut tinfo = mimic_check::types::infer(&program, &mimic_check::types::default_roots(&program, !input.is_bin()));
     clock.mark("types");
     if !tinfo.errors.is_empty() {
         return Err(Report::from_program(&program, tinfo.errors));
+    }
+    // warnings: the program compiles (a matrix where a list is declared)
+    if !tinfo.warnings.is_empty() {
+        eprint!("{}", Report::from_program(&program, std::mem::take(&mut tinfo.warnings)).human());
     }
     // the array core's glyphs (`⍋`, `∊`, `xs[is] = vs`, …) as the calls
     // their types choose

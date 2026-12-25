@@ -685,6 +685,8 @@ pub struct Spec {
 pub struct TypeInfo {
     pub specs: HashMap<Key, Spec>,
     pub errors: Vec<FileDiag>,
+    /// Warnings: the program compiles (see [`shaped_as_list`]).
+    pub warnings: Vec<FileDiag>,
 }
 
 impl TypeInfo {
@@ -946,6 +948,12 @@ fn coerce_ty(a: Ty, got: Ty) -> Result<Ty, String> {
     if let Ty::Shaped(..) = a {
         return coerce_shaped(a, got);
     }
+    // a matrix where a list is declared (`[f64]`): taken the dynamic way, as
+    // before it had a type (a warning in 0.4.6, see [`shaped_as_list`]; an
+    // error in 0.4.7)
+    if matches!(a, Ty::Arr(..)) && a != Ty::Arr(El::Char, 0) && matches!(got, Ty::Shaped(..)) {
+        return coerce_ty(a, Ty::Dyn);
+    }
     // a list of anything (e.g. an unbound `[T]`) takes any list
     if a == Ty::Arr(El::Dyn, 0) && matches!(got, Ty::Arr(_, _) | Ty::Never | Ty::Dyn) {
         return Ok(got);
@@ -979,11 +987,6 @@ fn coerce_ty(a: Ty, got: Ty) -> Result<Ty, String> {
             | (Ty::Arr(El::U8, _), Ty::Arr(El::U8 | El::Dyn, _))
     );
     if !ok {
-        // a matrix where a list is declared: say how to declare one
-        if let (Ty::Arr(..), Ty::Shaped(id)) = (a, got) {
-            let rank = shape_dims(id).len();
-            return Err(format!("expected {a}, found {got}: a list has one dimension, this array {rank} (declare it `{}`)", show_shaped(&Ty::of_el(shape_el(id)).to_string(), &vec![0; rank])));
-        }
         return Err(format!("expected {a}, found {got}"));
     }
     Ok(match (a, got) {
@@ -1056,7 +1059,98 @@ fn infer_long(p: &Program, roots: &[Key]) -> TypeInfo {
     inf.pass();
     let mut seen = std::collections::HashSet::new();
     let errors = inf.errors.into_iter().filter(|e| seen.insert((e.file, e.diag.span.start, e.diag.msg.clone()))).collect();
-    TypeInfo { specs: inf.specs, errors }
+    let warnings = shaped_as_list(p, &inf.specs);
+    TypeInfo { specs: inf.specs, errors, warnings }
+}
+
+/// Whether an annotation declares a list (`[f64]`, `[i64 × 3]`), not text.
+fn list_ann(t: Option<&Type>) -> bool {
+    matches!(t, Some(Type::Array(..) | Type::Sized(..)))
+}
+
+/// Matrices made by `⥊` (`[f64 × _ × _]`) given where a list is declared
+/// (`[f64]`): a parameter, a `let`, a record field or a function's result.
+/// They compile and run as before (the dynamic way): a warning in 0.4.6,
+/// an error in 0.4.7.
+fn shaped_as_list(p: &Program, specs: &HashMap<Key, Spec>) -> Vec<FileDiag> {
+    let mut out: Vec<FileDiag> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut keys: Vec<&Key> = specs.keys().collect();
+    keys.sort_by_key(|k| k.0);
+    for k in keys {
+        let f = &p.fns[k.0];
+        let FnKind::User(d) = &f.kind else { continue };
+        if p.mods[f.module].package == "std" && p.root_package != "std" {
+            continue;
+        }
+        let spec = &specs[k];
+        let ty = |e: &Expr| spec.exprs.get(&id(e)).copied();
+        let mut warn = |t: Option<Ty>, span: Span| {
+            if let Some(Ty::Shaped(sid)) = t
+                && seen.insert((f.file, span.start, span.line))
+            {
+                let rank = shape_dims(sid).len();
+                let decl = show_shaped(&Ty::of_el(shape_el(sid)).to_string(), &vec![0; rank]);
+                let mut diag = Diag::new(&C::TYPE_MISMATCH, format!("a list has one dimension, this array {rank}: declare it `{decl}`; this becomes an error in 0.4.7"), span)
+                    .note("a matrix made by `⥊` given where a list (`[f64]`) is declared is taken the dynamic way, as before matrices had types");
+                diag.severity = mimic_syntax::Severity::Warning;
+                out.push(FileDiag { file: f.file, diag });
+            }
+        };
+        // the function's result
+        if list_ann(d.ret.as_ref()) {
+            let mut rs = Vec::new();
+            results_block(&d.body, &mut rs);
+            for (rid, span) in rs {
+                warn(spec.exprs.get(&rid).copied(), span);
+            }
+        }
+        d.body.walk(&mut |e| match &e.kind {
+            ExprKind::Call { args, .. } => {
+                if let Some((cf, _)) = spec.calls.get(&id(e))
+                    && let FnKind::User(cd) = &p.fns[*cf].kind
+                {
+                    for (a, prm) in args.iter().zip(&cd.params) {
+                        if list_ann(prm.ty.as_ref()) {
+                            warn(ty(a), a.span);
+                        }
+                    }
+                }
+            }
+            ExprKind::Record { fields, .. } => {
+                if let Some(Ty::Obj(oid)) = ty(e)
+                    && let TypeKind::Record(fs) = &p.types[obj_tid(oid)].decl.kind
+                {
+                    for (n, x, _) in fields {
+                        if fs.iter().any(|(fname, ft, _)| fname == n && list_ann(Some(ft))) {
+                            warn(ty(x), x.span);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        });
+        // `let xs: [f64] = …` in every block of the body
+        let mut blocks: Vec<*const Block> = vec![&d.body];
+        d.body.walk(&mut |e| match &e.kind {
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::If { then: b, .. } | ExprKind::Arms { body: b, .. } => blocks.push(b),
+            _ => {}
+        });
+        let mut i = 0;
+        while i < blocks.len() {
+            // SAFETY: the blocks are parts of `d`'s body, borrowed for this call
+            let b = unsafe { &*blocks[i] };
+            for st in &b.stmts {
+                if let Stmt::Let { ty: t, value, .. } = st
+                    && list_ann(t.as_ref())
+                {
+                    warn(ty(value), value.span);
+                }
+            }
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Default roots: the entry point, every fully annotated function (so type
@@ -1696,7 +1790,7 @@ impl Walk<'_, '_> {
             let m = self.inf.p.fns[fid].module;
             for (i, prm) in d.params.iter().enumerate() {
                 if i < args.len()
-                    && matches!(args[i], Ty::Dyn | Ty::Arr(El::Dyn, _))
+                    && matches!(args[i], Ty::Dyn | Ty::Arr(El::Dyn, _) | Ty::Shaped(..))
                     && let Some(t) = prm.ty.as_ref().and_then(|t| ann_in(self.inf.p, m, t)).map(regs_only)
                     && matches!(t, Ty::Arr(El::I64 | El::F64 | El::Bool, 0))
                 {
@@ -3126,14 +3220,10 @@ fn matmul_el(x: El, y: El) -> El {
 /// The result of a primitive with an array of rank 2 or more among its
 /// arguments, when the checker knows it (None: as of any other value).
 pub fn shaped_prim(p: Prim, a: Ty, b: Ty) -> Option<Ty> {
-    let num = |e: El| shaped_el(e);
-    let Ty::Shaped(id) = a else {
-        // a vector times a matrix: the vector as one row, a vector
-        return match (p, a, b) {
-            (Prim::MatMul, Ty::Arr(x, _), Ty::Shaped(j)) if num(x) && shape_dims(j).len() == 2 => Some(shaped(matmul_el(x, shape_el(j)), &shape_dims(j)[1..])),
-            _ => None,
-        };
-    };
+    // (a vector times a matrix, or a matrix times a vector: of no fixed
+    // type, as before matrices had types, since a value declared `[f64]`
+    // may hold a matrix until 0.4.7)
+    let Ty::Shaped(id) = a else { return None };
     let (el, d) = (shape_el(id), shape_dims(id));
     Some(match p {
         Prim::Shape => Ty::Arr(El::I64, fixed_len(El::I64, d.len())),
@@ -3156,7 +3246,6 @@ pub fn shaped_prim(p: Prim, a: Ty, b: Ty) -> Option<Ty> {
         Prim::Sqrt => shaped_ty(El::F64, &d),
         Prim::MatMul if d.len() == 2 => match b {
             Ty::Shaped(j) if shape_dims(j).len() == 2 => shaped(matmul_el(el, shape_el(j)), &[d[0], shape_dims(j)[1]]),
-            Ty::Arr(y, _) if num(y) => shaped(matmul_el(el, y), &d[..1]),
             _ => return None,
         },
         _ => return None,
