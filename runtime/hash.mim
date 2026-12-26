@@ -7,12 +7,11 @@
 pub module hash {
     // ---- checksums ----
 
-    // CRC-32 (IEEE 802.3, as zlib and PNG use it): reflected polynomial
-    // 0xEDB88320, initial value and final xor all ones.
-    pub fn crc32(data: [u8]) -> i64 {
-        let t = crc32_table()
-        (Acc { i: 0, h: 0xFFFFFFFF, b: 0 } ▷ evolve(chunks(data), a => crc_chunk(a, data, t))).h ^ 0xFFFFFFFF
-    }
+    // CRC-32 (IEEE 802.3, as zlib, gzip and PNG use it): reflected
+    // polynomial 0xEDB88320, initial value and final xor all ones. (The
+    // runtime's, which compress::gzip uses: eight bytes a step, or the
+    // processor's CRC instructions on arm64.)
+    pub fn crc32(data: [u8]) -> i64 { sum_c(data, 0) }
 
     // CRC-64/XZ (as xz uses it): reflected polynomial 0xC96C5795D7870F42,
     // initial value and final xor all ones. A 64-bit result, so it may be
@@ -22,11 +21,8 @@ pub module hash {
         (Acc { i: 0, h: ¯1, b: 0 } ▷ evolve(chunks(data), a => crc_chunk(a, data, t))).h ^ ¯1
     }
 
-    // Adler-32 (as zlib uses it).
-    pub fn adler32(data: [u8]) -> i64 {
-        let a = Acc { i: 0, h: 1, b: 0 } ▷ evolve(≢ data, a => adler_step(a, data))
-        (a.b % 65521) << 16 | a.h % 65521
-    }
+    // Adler-32 (as zlib uses it; the runtime's, which compress::zlib uses).
+    pub fn adler32(data: [u8]) -> i64 { sum_c(data, 1) }
 
     // FNV-1a with 32 bits.
     pub fn fnv1a32(data: [u8]) -> i64 { (Acc { i: 0, h: 0x811C9DC5, b: 0 } ▷ evolve(chunks(data), a => fnv32_chunk(a, data))).h }
@@ -134,7 +130,6 @@ pub module hash {
     fn crc_entry(c: i64, k: i64, poly: i64) -> i64 {
         if k == 8 { c } else { crc_entry(if c & 1 == 1 { c >>> 1 ^ poly } else { c >>> 1 }, k + 1, poly) }
     }
-    fn crc32_table() -> [i64] { ⍳ 256 ¨ (b => crc_entry(b, 0, 0xEDB88320)) }
     fn crc64_table() -> [i64] { ⍳ 256 ¨ (b => crc_entry(b, 0, 0xC96C5795D7870F42)) }
     // a loop's place, its value, and a second value (`evolve` steps: loops
     // in debug builds too, where a function calling itself per byte would
@@ -151,12 +146,10 @@ pub module hash {
     fn crc_bytes(d: [u8], t: [i64], i: i64, end: i64, c: i64) -> i64 { if i == end { c } else { crc_bytes(d, t, i + 1, end, t[(c ^ d[i]) & 255] ^ c >>> 8) } }
     fn crc_chunk(a: Acc, d: [u8], t: [i64]) -> Acc { { a with i: chunk_end(d, a.i), h: crc_bytes(d, t, a.i, chunk_end(d, a.i), a.h) } }
 
-    // Adler-32: a (in h) and b reduced every 5,552 bytes (they cannot
-    // overflow before)
-    fn adler_step(a: Acc, d: [u8]) -> Acc {
-        let x = a.h + d[a.i]
-        let y = a.b + x
-        if a.i % 5552 == 5551 { { a with i: a.i + 1, h: x % 65521, b: y % 65521 } } else { { a with i: a.i + 1, h: x, b: y } }
+    // CRC-32 (0) and Adler-32 (1) in the runtime (mim_std_hash_sum_c,
+    // runtime/mimic_deflate.c)
+    extern "mimic" pure {
+        fn sum_c(data: [u8], which: i64) -> i64
     }
 
     fn fnv32_bytes(d: [u8], i: i64, end: i64, h: i64) -> i64 { if i == end { h } else { fnv32_bytes(d, i + 1, end, ((h ^ d[i]) * 0x01000193) & 0xFFFFFFFF) } }
