@@ -1,0 +1,8 @@
+// expect-error: E0504 the `else` block of a bit `let … else` must leave: end it with `return`, `break` or `panic(…)`
+module main
+
+fn main() {
+    let d: [u8] = [2, 7]
+    let ⟪1: 8, x: 8⟫ = d else { print("bad magic") }
+    print(x)
+}

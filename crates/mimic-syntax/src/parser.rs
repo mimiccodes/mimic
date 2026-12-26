@@ -2562,6 +2562,7 @@ impl Parser {
         use bits::{Spec, Val};
         self.nl_ignore += 1;
         let mut post = Vec::new();
+        let mut pre = Vec::new();
         let r = (|| {
             let mut segs = Vec::new();
             loop {
@@ -2642,7 +2643,7 @@ impl Parser {
                     let Some((_, fields)) = self.records.iter().find(|(n, _)| *n == rn).cloned() else {
                         return Err(Diag::new(&C::BAD_BITS, format!("`{rn}` is not a segment type: a record used as one is declared in this file, its fields whole numbers (`u4`, `u16`, `i12`) or floats"), rs));
                     };
-                    bits::record_segs(&rn, &fields, val, span, &mut segs, &mut post)?;
+                    bits::record_segs(&rn, &fields, val, span, &mut segs, &mut post, &mut pre)?;
                 } else {
                     segs.push(bits::Seg { val, spec, span });
                 }
@@ -2655,7 +2656,7 @@ impl Parser {
         self.nl_ignore -= 1;
         let segs = r?;
         let end = self.expect(&Tok::BitsClose)?;
-        Ok(bits::BitPat { segs, post, span: open.to(end) })
+        Ok(bits::BitPat { segs, post, pre, span: open.to(end) })
     }
 
     fn if_rest(&mut self, start: Span) -> PResult<Expr> {

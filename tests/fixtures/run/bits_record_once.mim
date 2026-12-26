@@ -1,0 +1,13 @@
+module main
+
+// A record segment computed by a call: the call runs once, not once a field.
+type P = { a: u8, b: u16 }
+
+fn mk() -> P {
+    print("mk")
+    P { a: 1, b: 515 }
+}
+
+fn main() {
+    print(⟪0: 8, mk(): P, 9: 8⟫)
+}
