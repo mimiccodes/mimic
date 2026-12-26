@@ -24,7 +24,7 @@ fn view(s: State) -> ui::Node[Msg] {
         ui::text(time::format(s.now), size: 28, weight: "bold"),
         ui::row([
             ui::button("Roll a die", on_click: Roll),
-            ui::text(if s.rolling { "rolling…" } else { "" }, color: "#888"),
+            ui::text(if s.rolling { "rolling…" } else { "" }, color: #888),
         ]),
         ui::text("rolls: {s.rolls}"),
     ])

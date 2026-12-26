@@ -22,7 +22,7 @@ fn view(s: State) -> ui::Node[Msg] {
         ui::form(on_submit: Add, [ui::input(s.draft, on_input: Typed, placeholder: "item"), ui::submit("Add")]),
         ui::column(⍳ ≢ s.items ¨ (i => ui::keyed(s.items[i], ui::row([ui::text(s.items[i]), ui::spacer(), ui::button("×", on_click: Remove(i))])))),
         ui::divider(),
-        ui::row([ui::checkbox(s.ok, on_change: Check), ui::text(if s.ok { "checked" } else { "not checked" }, strike: not s.ok, color: "#888888")]),
+        ui::row([ui::checkbox(s.ok, on_change: Check), ui::text(if s.ok { "checked" } else { "not checked" }, strike: not s.ok, color: #888888)]),
         ui::grid(columns: 2, [ui::text("a"), ui::text("b"), ui::text("c"), ui::button("count {s.n}", on_click: Count)]),
         ui::link("Mimic", "https://example.com/"),
     ])

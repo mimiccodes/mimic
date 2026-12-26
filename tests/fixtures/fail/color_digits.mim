@@ -1,0 +1,6 @@
+// expect-error: E0103 `#ff888` is not a color
+module main
+
+fn main() {
+    print(#ff888)
+}

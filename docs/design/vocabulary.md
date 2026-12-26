@@ -73,8 +73,8 @@ The digraphs of `⊗` and `†` were chosen by the owner on 2026-12-23: `\6` and
   Sizes in bits; byte order `big` (the default, network order) or `little`; `bytes` for the rest. A match compiles to loads and shifts, with no copies.
 * **Packed records:** `type Header = packed { magic: u32, flags: u16, size: u64 }`, with exactly that layout in memory (for files, hardware and C).
 * **Byte views:** a part of a `[u8]` without copying (`data[4 ‥ 20]` as a view), for parsers and protocols.
-* **Swizzles:** `v.x`, `v.xy`, `c.rgb`, `p.zyx` on lists of up to 4 numbers (`x y z w`, `r g b a`). Register moves, no calls.
-* **Literals:** colors `#ff8800` and `#ff880080` (as `[r g b a]` numbers), and units `12px`, `50%`, `2em` for UI layout (beside today's durations, `250ms`).
+* **Swizzles:** `v.x`, `v.xy`, `c.rgb`, `p.zyx` on lists of numbers (`x y z w`, `r g b a`), read and written (`v.xy = w`). Register moves, no calls. Built in 0.4.7 (owner, 2026-12-26).
+* **Literals:** colors `#ff8800` and `#ff880080`, a `[u8 × 4]` (floats ÷ 255 where `[f32 × 4]` or `[f64 × 4]` is declared), and angles `90deg` (radians), beside the durations (`250ms`). Units for layout (`12px`, `50%`, `2em`) were not added (owner, 2026-12-26): sizes are pixel numbers, with `ui::em`, `ui::percent` and `ui::fill`.
 
 ## Open questions
 

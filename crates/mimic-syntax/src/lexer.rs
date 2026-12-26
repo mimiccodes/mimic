@@ -21,6 +21,9 @@ pub enum Tok {
     Float(f64),
     /// a complex number, `3j4` (real part 3, imaginary part 4)
     Complex(f64, f64),
+    /// a color, `#ff8800` (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`): its red,
+    /// green, blue and alpha bytes, alpha `ff` when not written
+    Color([u8; 4]),
     Str(String),
     Prim(Prim),
     // keywords
@@ -106,6 +109,7 @@ impl Tok {
             Tok::Int(i) => format!("integer `{i}`"),
             Tok::Float(f) => format!("number `{f}`"),
             Tok::Complex(r, i) => format!("complex number `{r}j{i}`"),
+            Tok::Color([r, g, b, a]) => format!("color `#{r:02x}{g:02x}{b:02x}{a:02x}`"),
             Tok::Str(_) => "string".into(),
             Tok::Prim(p) => format!("primitive `{}` ({})", p.info().glyph, p.info().word),
             Tok::Newline => "end of line".into(),
@@ -556,6 +560,31 @@ impl<'a> Lexer<'a> {
                     Tok::Prim(if c == '⌈' { Prim::Max } else { Prim::Min })
                 }
             }
+            // `#ff8800`: a color, its four bytes (`#` before anything but a
+            // hex digit stays free)
+            '#' if next.is_some_and(|d| d.is_ascii_hexdigit()) => {
+                let rest = &self.src[self.pos..];
+                let n = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').count();
+                let digits = &rest[..n];
+                for _ in 0..n {
+                    self.bump();
+                }
+                let mut span = start;
+                span.end = self.pos;
+                let bad = || Diag::new(&C::BAD_NUMBER, format!("`#{digits}` is not a color: a color is `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, in hex digits"), span);
+                if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(bad());
+                }
+                let h = |i: usize, w: usize| u8::from_str_radix(&digits[i..i + w], 16).unwrap_or(0) * if w == 1 { 17 } else { 1 };
+                let c = match n {
+                    3 => [h(0, 1), h(1, 1), h(2, 1), 255],
+                    4 => [h(0, 1), h(1, 1), h(2, 1), h(3, 1)],
+                    6 => [h(0, 2), h(2, 2), h(4, 2), 255],
+                    8 => [h(0, 2), h(2, 2), h(4, 2), h(6, 2)],
+                    _ => return Err(bad()),
+                };
+                Tok::Color(c)
+            }
             // `a`: a character's code, a number (97): text code compares and
             // computes with it without making a one-letter string
             '`' => {
@@ -747,6 +776,17 @@ impl<'a> Lexer<'a> {
             "h" => Some(3600e9),
             _ => None,
         };
+        // an angle: `90deg`, the f64 in radians
+        if unit == "deg" {
+            for _ in 0..unit_len {
+                self.bump();
+            }
+            let mut span = start;
+            span.end = self.pos;
+            let v: f64 = text.parse().map_err(|_| Diag::new(&C::BAD_NUMBER, "invalid angle", span))?;
+            let r = v.to_radians();
+            return Ok(Tok::Float(if negative { -r } else { r }));
+        }
         if let Some(sc) = scale {
             for _ in 0..unit_len {
                 self.bump();
@@ -1000,6 +1040,10 @@ mod tests {
     #[test]
     fn complex_numbers() {
         assert_eq!(toks("3j4 ¯2j0.5 0j¯1 1.5e2j1"), vec![Tok::Complex(3.0, 4.0), Tok::Complex(-2.0, 0.5), Tok::Complex(0.0, -1.0), Tok::Complex(150.0, 1.0), Tok::Eof]);
+        // colors (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`) and angles
+        assert_eq!(toks("#ff8800 #F80 #f808 #ff880080"), vec![Tok::Color([255, 136, 0, 255]), Tok::Color([255, 136, 0, 255]), Tok::Color([255, 136, 0, 136]), Tok::Color([255, 136, 0, 128]), Tok::Eof]);
+        assert!(lex("#ff88").is_ok() && lex("#ff888").is_err() && lex("#ff880g").is_err() && lex("#12345678a").is_err());
+        assert_eq!(toks("180deg"), vec![Tok::Float(std::f64::consts::PI), Tok::Eof]);
         // `j` not followed by a number is a name after a number, as before
         assert_eq!(toks("3 j"), vec![Tok::Int(3), Tok::Ident("j".into()), Tok::Eof]);
         assert!(lex("3j4s").is_err());

@@ -1582,7 +1582,7 @@ const LEND_SHORT: u64 = 64;
 
 fn fixed(t: Ty) -> Option<(El, u32)> {
     match t {
-        Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), n) if n > 0 && n as usize <= types::MAX_FIXED => Some((el, n)),
+        Ty::Arr(el, n) if types::reg_el(el) && n > 0 && n as usize <= types::MAX_FIXED => Some((el, n)),
         _ => None,
     }
 }
@@ -1734,22 +1734,74 @@ impl<'ctx> Cg<'ctx, '_> {
         }
     }
 
+    /// An element of a list in registers: the register of the element's own
+    /// type (`f32` a `float`, a `u16` an `i16`, a byte an `i8`), laid out
+    /// as the list on the heap lays it out (but a truth value, an `i1`).
     fn el_ty(&self, el: El) -> BasicTypeEnum<'ctx> {
         match el {
             El::F64 => self.ctx.f64_type().into(),
             El::Bool => self.ctx.bool_type().into(),
+            El::F32 => self.ctx.f32_type().into(),
+            El::I32 => self.ctx.i32_type().into(),
+            El::Int(k) => self.int_ty(k).into(),
+            El::U8 => self.ctx.i8_type().into(),
             _ => self.ctx.i64_type().into(),
         }
+    }
+
+    /// An element of a list on the heap: a byte for a truth value or a
+    /// byte, else as in registers.
+    fn el_mem_ty(&self, el: El) -> BasicTypeEnum<'ctx> {
+        match el {
+            El::Bool | El::U8 => self.ctx.i8_type().into(),
+            _ => self.el_ty(el),
+        }
+    }
+
+    /// An element read from the heap (of [`Self::el_mem_ty`]) as it is held
+    /// in registers.
+    fn el_from_mem(&self, x: BasicValueEnum<'ctx>, el: El) -> R<V<'ctx>> {
+        Ok(match el {
+            El::Bool => V::B(self.b.build_int_compare(IntPredicate::NE, x.into_int_value(), self.ctx.i8_type().const_zero(), "").s()?),
+            _ => self.el_val(x, el),
+        })
+    }
+
+    /// An element in registers (of [`Self::el_ty`]) as the heap holds it.
+    fn el_to_mem(&self, x: BasicValueEnum<'ctx>, el: El) -> R<BasicValueEnum<'ctx>> {
+        Ok(match el {
+            El::Bool => self.b.build_int_z_extend(x.into_int_value(), self.ctx.i8_type(), "").s()?.into(),
+            _ => x,
+        })
+    }
+
+    /// An element of a list in registers as a scalar value (a byte reads
+    /// as an i64).
+    fn el_val(&self, x: BasicValueEnum<'ctx>, el: El) -> V<'ctx> {
+        if el == El::U8
+            && let Ok(w) = self.b.build_int_z_extend(x.into_int_value(), self.ctx.i64_type(), "")
+        {
+            return V::I(w);
+        }
+        self.val_of(x, Ty::of_el(el), false)
+    }
+
+    /// `v` converted to an element of `el` in registers (a byte: the low
+    /// 8 bits of a number checked to be one).
+    fn el_basic(&self, v: V<'ctx>, el: El) -> R<BasicValueEnum<'ctx>> {
+        Ok(match el {
+            El::F64 => self.to_f64(v)?.into(),
+            El::Bool => self.truth(v)?.into(),
+            El::I64 => self.to_i64(v)?.into(),
+            El::U8 => self.basic(self.as_ty(v, Ty::Int(types::Ik::U8), "a byte")?),
+            _ => self.basic(self.as_ty(v, Ty::of_el(el), "an element of a list")?),
+        })
     }
 
     /// Element `k` (a constant) of a list in registers, as a scalar value.
     fn elem_at(&self, a: inkwell::values::ArrayValue<'ctx>, el: El, k: u32) -> R<V<'ctx>> {
         let x = self.b.build_extract_value(a, k, "").s()?;
-        Ok(match el {
-            El::F64 => V::F(x.into_float_value()),
-            El::Bool => V::B(x.into_int_value()),
-            _ => V::I(x.into_int_value()),
-        })
+        Ok(self.el_val(x, el))
     }
 
     /// A list in registers from its elements (converted to `el`).
@@ -1757,11 +1809,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let at = self.el_ty(el).array_type(elems.len() as u32);
         let mut a = at.get_undef();
         for (k, v) in elems.iter().enumerate() {
-            let x: BasicValueEnum = match el {
-                El::F64 => self.to_f64(*v)?.into(),
-                El::Bool => self.truth(*v)?.into(),
-                _ => self.to_i64(*v)?.into(),
-            };
+            let x = self.el_basic(*v, el)?;
             a = self.b.build_insert_value(a, x, k as u32, "").s()?.into_array_value();
         }
         Ok(V::A(a, el))
@@ -2357,7 +2405,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// loads them in on arm64, each load finding its numbers in one store
     /// (gridcheck's boxes 4% fewer cycles than a number at a time).
     fn boxed_in_runs(&self, a: inkwell::values::ArrayValue<'ctx>, el: El) -> R<V<'ctx>> {
-        if el == El::Bool {
+        if !matches!(el, El::I64 | El::F64) {
             return self.boxed(V::A(a, el));
         }
         let n = a.get_type().len();
@@ -2763,18 +2811,13 @@ impl<'ctx> Cg<'ctx, '_> {
             // a list in registers becomes a vector on the heap
             V::A(a, el) => {
                 let n = a.get_type().len();
-                let dt = match el {
-                    El::F64 => 1,
-                    El::Bool => 2,
-                    _ => 0,
-                };
-                let r = self.alloc_vec(dt, self.ctx.i64_type().const_int(n as u64, false))?;
+                let r = self.alloc_vec(fuse::dtype_of(el), self.ctx.i64_type().const_int(n as u64, false))?;
                 let V::P(p, _) = r else { unreachable!() };
                 let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[self.ctx.i32_type().const_int(1, false)], "data").s()? };
-                let et: BasicTypeEnum = if el == El::Bool { self.ctx.i8_type().into() } else { self.el_ty(el) };
+                let et = self.el_mem_ty(el);
                 for k in 0..n {
                     let x = self.b.build_extract_value(a, k, "").s()?;
-                    let x: BasicValueEnum = if el == El::Bool { self.b.build_int_z_extend(x.into_int_value(), self.ctx.i8_type(), "").s()?.into() } else { x };
+                    let x = self.el_to_mem(x, el)?;
                     let ep = unsafe { self.b.build_in_bounds_gep(et, data, &[self.ctx.i64_type().const_int(k as u64, false)], "").s()? };
                     self.b.build_store(ep, x).s()?;
                 }
@@ -3431,16 +3474,12 @@ impl<'ctx> Cg<'ctx, '_> {
     fn load_fixed(&self, q: PointerValue<'ctx>, el: El, n: u32) -> R<V<'ctx>> {
         let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
         let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), q, &[i32t.const_int(1, false)], "data").s()? };
-        let et: BasicTypeEnum = if el == El::Bool { self.ctx.i8_type().into() } else { self.el_ty(el) };
+        let et = self.el_mem_ty(el);
         let mut elems = Vec::new();
         for k in 0..n {
             let ep = unsafe { self.b.build_in_bounds_gep(et, data, &[i64t.const_int(k as u64, false)], "").s()? };
             let x = self.b.build_load(et, ep, "").s()?;
-            elems.push(match el {
-                El::F64 => V::F(x.into_float_value()),
-                El::Bool => V::B(self.b.build_int_compare(IntPredicate::NE, x.into_int_value(), self.ctx.i8_type().const_zero(), "").s()?),
-                _ => V::I(x.into_int_value()),
-            });
+            elems.push(self.el_from_mem(x, el)?);
         }
         self.fixed_from(el, &elems)
     }
@@ -3623,11 +3662,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             V::P(p, _) => {
                 let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
-                let dt: u64 = match el {
-                    El::F64 => 1,
-                    El::Bool => 2,
-                    _ => 0,
-                };
+                let dt = fuse::dtype_of(el) as u64;
                 let w = self.cstring(what)?;
                 // the runtime returns a vector of that type and length (a new
                 // reference), or stops the program
@@ -3988,6 +4023,14 @@ impl<'ctx> Cg<'ctx, '_> {
             ft = self.repr(s.ret).fn_type(&ps, false);
         }
         let f = self.module.add_function(&name, ft, Some(Linkage::Internal));
+        // (MIMIC_LLVM_KEEP=swap,lift: these functions kept whole and named
+        // in the LLVM code, for the tests that read it, tests/fixtures/llvm)
+        if let Ok(keep) = std::env::var("MIMIC_LLVM_KEEP")
+            && keep.split(',').any(|n| n == self.p.fns[k.0].name)
+        {
+            f.set_linkage(Linkage::External);
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("noinline"), 0));
+        }
         // a vector parameter always points at a live header (rc, dtype, rank,
         // len, data): LLVM may read it early, so header checks leave loops
         // (not one the function consumes: it may be gone before the end)
@@ -5638,11 +5681,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         let iv = self.expr(i)?;
                         let iv = self.to_i64(iv)?;
                         let v = self.expr(value)?;
-                        let x: BasicValueEnum = match el {
-                            El::F64 => self.to_f64(v)?.into(),
-                            El::Bool => self.truth(v)?.into(),
-                            _ => self.to_i64(v)?.into(),
-                        };
+                        let x = self.el_basic(v, el)?;
                         let ok = self.b.build_int_compare(IntPredicate::ULT, iv, i64t.const_int(n as u64, false), "").s()?;
                         let f = self.cur_fn.unwrap();
                         let good = self.ctx.append_basic_block(f, "set_ok");
@@ -8944,6 +8983,10 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn convert_slot(&mut self, v: V<'ctx>, from: Ty, to: Ty, what: &str) -> R<V<'ctx>> {
+        // a list in registers made another in registers: element by element
+        if let (Some((el, n)), V::A(..)) = (fixed(to), v) {
+            return self.as_fixed(v, el, n, what);
+        }
         // (an array of rank 2 or more: as a list of its elements)
         let (from, to_el) = match (from, to) {
             (Ty::Shaped(a), Ty::Shaped(b)) => (Ty::Arr(types::shape_el(a), 0), Ty::Arr(types::shape_el(b), 0)),
@@ -9084,14 +9127,10 @@ impl<'ctx> Cg<'ctx, '_> {
             self.b.position_at_end(good);
         }
         let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), q, &[i32t.const_int(1, false)], "data").s()? };
-        let et: BasicTypeEnum = if el == El::Bool { self.ctx.i8_type().into() } else { self.el_ty(el) };
+        let et = self.el_mem_ty(el);
         let ep = unsafe { self.b.build_in_bounds_gep(et, data, &[i], "").s()? };
         let x = self.b.build_load(et, ep, "").s()?;
-        Ok(match el {
-            El::F64 => V::F(x.into_float_value()),
-            El::Bool => V::B(self.b.build_int_compare(IntPredicate::NE, x.into_int_value(), self.ctx.i8_type().const_zero(), "").s()?),
-            _ => V::I(x.into_int_value()),
-        })
+        self.el_from_mem(x, el)
     }
 
     /// `xs[i]` on a local list kept in registers (its stack slot `slot`):
@@ -9150,11 +9189,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let V::A(arr, el) = a else { return Err("internal compiler error: not a list in registers".into()) };
         let n = arr.get_type().len();
         let i64t = self.ctx.i64_type();
-        let x: BasicValueEnum = match el {
-            El::F64 => self.to_f64(x)?.into(),
-            El::Bool => self.truth(x)?.into(),
-            _ => self.to_i64(x)?.into(),
-        };
+        let x = self.el_basic(x, el)?;
         if let Some(k) = i.get_zero_extended_constant().filter(|k| *k < n as u64) {
             return Ok(V::A(self.b.build_insert_value(arr, x, k as u32, "").s()?.into_array_value(), el));
         }
@@ -9195,22 +9230,14 @@ impl<'ctx> Cg<'ctx, '_> {
         let n = arr.get_type().len();
         if n >= DYN_IN_MEMORY && self.tapes_on() {
             let x = self.tape_get(arr, i)?;
-            return Ok(match el {
-                El::F64 => V::F(x.into_float_value()),
-                El::Bool => V::B(x.into_int_value()),
-                _ => V::I(x.into_int_value()),
-            });
+            return Ok(self.el_val(x, el));
         }
         if n >= DYN_IN_MEMORY && self.arm64() {
             let slot = self.entry_alloca_ty(arr.get_type().into(), "dyn_list")?;
             self.b.build_store(slot, arr).s()?;
             let at = unsafe { self.b.build_in_bounds_gep(arr.get_type(), slot, &[i64t.const_zero(), i], "").s()? };
             let x = self.b.build_load(arr.get_type().get_element_type(), at, "").s()?;
-            return Ok(match el {
-                El::F64 => V::F(x.into_float_value()),
-                El::Bool => V::B(x.into_int_value()),
-                _ => V::I(x.into_int_value()),
-            });
+            return Ok(self.el_val(x, el));
         }
         let mut x = self.b.build_extract_value(arr, 0, "").s()?;
         for k in 1..n {
@@ -9218,11 +9245,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let y = self.b.build_extract_value(arr, k, "").s()?;
             x = self.b.build_select(is_k, y, x, "").s()?;
         }
-        Ok(match el {
-            El::F64 => V::F(x.into_float_value()),
-            El::Bool => V::B(x.into_int_value()),
-            _ => V::I(x.into_int_value()),
-        })
+        Ok(self.el_val(x, el))
     }
 
     /// `xs[i]` on a numeric vector known by type: read the element straight
@@ -10969,7 +10992,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.as_ty(r, ty, "element")
             }
             // an element of a list in registers
-            ExprKind::Index { base, index } if fixed(self.ty_of(base)).is_some() && self.ty_of(index) == Ty::I64 && ty.is_unboxed() => {
+            ExprKind::Index { base, index } if fixed(self.ty_of(base)).is_some() && self.ty_of(index) == Ty::I64 && (ty.is_unboxed() || matches!(ty, Ty::F32 | Ty::I32 | Ty::Int(_))) => {
                 // a local (or parameter): read its stack slot, no copy
                 if let ExprKind::Path(path) = &base.kind
                     && let Some((slot, lt)) = (path.len() == 1).then(|| self.lookup(&path[0]).map(|l| (l.slot, l.ty))).flatten()
