@@ -2296,8 +2296,8 @@ impl Parser {
             return Err(Diag::new(&C::EMPTY_MATCH, "`match` needs at least one arm", start));
         }
         // arms of bit patterns: a chain of `if`s, as the Mimic IR compiles
-        if bit.contains(&true) {
-            return Ok(bits::chain(scrut, arms, &bit, start.to(end)));
+        if bit.iter().any(Option::is_some) {
+            return bits::chain(scrut, arms, &bit, start.to(end));
         }
         Ok(Expr { kind: ExprKind::Match { scrut: Box::new(scrut), arms }, span: start.to(end) })
     }
@@ -2501,13 +2501,13 @@ impl Parser {
 
     /// Arms whose pattern is a bit pattern: the name standing for it, a
     /// guard checking it, and a body reading its segments first.
-    fn lower_bit_arms(&mut self, arms: &mut [Arm]) -> PResult<Vec<bool>> {
-        let mut bit = vec![false; arms.len()];
+    fn lower_bit_arms(&mut self, arms: &mut [Arm]) -> PResult<Vec<Option<bits::ArmInfo>>> {
+        let mut bit = vec![None; arms.len()];
         for (j, arm) in arms.iter_mut().enumerate() {
             let Pattern::Bind(name, _) = &arm.pat else { continue };
             let Some(i) = self.bit_pats.iter().position(|(n, _)| n == name) else { continue };
-            bit[j] = true;
             let (name, pat) = self.bit_pats.remove(i);
+            bit[j] = Some(bits::ArmInfo { name: name.clone(), pat: pat.clone(), guard: arm.guard.clone(), body: arm.body.clone() });
             let (guard, binds) = bits::lower_arm(&name, &pat, arm.guard.take())?;
             arm.guard = Some(guard);
             let body = std::mem::replace(&mut arm.body, Expr { kind: ExprKind::Bool(false), span: arm.span });
@@ -2661,8 +2661,8 @@ impl Parser {
                 Arm { pat: Pattern::Wild(els.span), guard: None, span: els.span, body: els },
             ];
             let bit = self.lower_bit_arms(&mut arms)?;
-            if bit.contains(&true) {
-                return Ok(bits::chain(scrut, arms, &bit, span));
+            if bit.iter().any(Option::is_some) {
+                return bits::chain(scrut, arms, &bit, span);
             }
             return Ok(Expr { kind: ExprKind::Match { scrut: Box::new(scrut), arms }, span });
         }

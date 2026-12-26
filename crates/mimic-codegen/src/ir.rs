@@ -1792,7 +1792,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     let b = self.boxed(get(vals, *v)?)?;
                     let ix = self.to_i64(get(vals, *k)?)?;
                     let below = self.ir_loops.below_vals.get(&k.0) == Some(&v.0) && matches!(el, El::I64 | El::F64 | El::U8 | El::Bool) && !self.ir_loops.held.contains(&v.0);
+                    // (an index below a length the path has tested: no
+                    // check of its own but the list's kind)
+                    let known = matches!(el, El::I64 | El::F64 | El::U8 | El::Bool) && self.index_below_len(f, *v, *k);
                     let bound = match self.ir_ranges0.get(&k.0) {
+                        _ if known => crate::range::Bound::Proven { kinded: false },
                         // (a loop's counter below the list's length in its
                         // step, the list made before the loop: its kind
                         // checked there)
@@ -3960,7 +3964,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.b.build_conditional_branch(a, more_bb, done).s()?;
             }
             self.b.position_at_end(more_bb);
-            let b = self.ir_region(f, more, vals)?;
+            let mark = (self.ir_len_ge.len(), self.ir_nonneg.len());
+            if !decided {
+                self.len_facts(f, cond_v, 0);
+            }
+            let b = self.ir_region(f, more, vals);
+            self.ir_len_ge.truncate(mark.0);
+            self.ir_nonneg.truncate(mark.1);
+            let b = b?;
             let b = self.truth(b)?;
             let more_end = self.b.get_insert_block().unwrap();
             self.b.build_unconditional_branch(done).s()?;
@@ -3989,7 +4000,15 @@ impl<'ctx> Cg<'ctx, '_> {
         for (bb, region) in [(then_bb, then), (else_bb, els)] {
             self.b.position_at_end(bb);
             self.reg_recs.clone_from(&before);
-            let v = self.ir_region(f, region, vals)?;
+            // (the lengths the condition tests, known in its `then`)
+            let mark = (self.ir_len_ge.len(), self.ir_nonneg.len());
+            if bb == then_bb {
+                self.len_facts(f, cond_v, 0);
+            }
+            let v = self.ir_region(f, region, vals);
+            self.ir_len_ge.truncate(mark.0);
+            self.ir_nonneg.truncate(mark.1);
+            let v = v?;
             if let Some(rr) = region.result.and_then(|x| self.reg_recs.get(&x.0)).cloned() {
                 if !self.terminated() {
                     recs.push((rr, self.b.get_insert_block().unwrap()));
@@ -4605,6 +4624,100 @@ fn reads_elem(body: &Region, v: mimic_ir::Val, depth: u32) -> bool {
         Some(Op::Bin(_, a, b)) => reads_elem(body, *a, depth + 1) || reads_elem(body, *b, depth + 1),
         Some(Op::Un(_, a)) => reads_elem(body, *a, depth + 1),
         _ => false,
+    }
+}
+
+impl<'ctx> Cg<'ctx, '_> {
+    /// The lengths a truth value `c` tests (`≢ d >= 20`, `≢ d > n`, both
+    /// sides of an `and`, an `and` made as an `if`): each a list and a
+    /// length it is known to have at least where `c` holds.
+    fn len_facts(&mut self, f: &Function, c: mimic_ir::Val, depth: u32) {
+        if depth > 8 {
+            return;
+        }
+        let Some(d) = def_in(&f.body, c) else { return };
+        match &d.op {
+            Op::Bin(op @ (mimic_syntax::ast::BinOp::Ge | mimic_syntax::ast::BinOp::Gt | mimic_syntax::ast::BinOp::Eq), a, b) => {
+                let (a, b, gt) = (*a, *b, *op == mimic_syntax::ast::BinOp::Gt);
+                let Some(Op::Len(l)) = def_in(&f.body, a).map(|i| i.op.clone()) else {
+                    // `x >= 0`: x not negative
+                    if !gt && *op == mimic_syntax::ast::BinOp::Ge && self.ir_ranges0.get(&b.0).is_some_and(|r| r.0 >= 0) {
+                        self.ir_nonneg.push(a.0);
+                    }
+                    return;
+                };
+                let more = i64::from(gt);
+                // `≢ d >= 20`: a length known when compiling
+                if let Some(&(lo, _)) = self.ir_ranges0.get(&b.0)
+                    && lo.saturating_add(more) > 0
+                {
+                    self.ir_len_ge.push((l.0, None, lo.saturating_add(more)));
+                }
+                // `≢ d >= at + 20`: past a place known only when running
+                if let Some((s, c)) = self.plus_const(f, b) {
+                    self.ir_len_ge.push((l.0, Some(s.0), c.saturating_add(more)));
+                }
+            }
+            Op::Bin(mimic_syntax::ast::BinOp::And, a, b) => {
+                let (a, b) = (*a, *b);
+                self.len_facts(f, a, depth + 1);
+                self.len_facts(f, b, depth + 1);
+            }
+            Op::If { cond, then, els } if const_bool(els) == Some(false) => {
+                let (c0, r) = (*cond, then.result);
+                self.len_facts(f, c0, depth + 1);
+                if let Some(r) = r {
+                    self.len_facts(f, r, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'ctx> Cg<'ctx, '_> {
+    /// `v` as `s + c`, `c` a number known when compiling.
+    fn plus_const(&self, f: &Function, v: mimic_ir::Val) -> Option<(mimic_ir::Val, i64)> {
+        let Op::Bin(mimic_syntax::ast::BinOp::Add, a, b) = def_in(&f.body, v)?.op else { return None };
+        let k = |x: mimic_ir::Val| self.ir_ranges0.get(&x.0).filter(|r| r.0 == r.1).map(|r| r.0);
+        match (k(a), k(b)) {
+            (_, Some(c)) => Some((a, c)),
+            (Some(c), _) => Some((b, c)),
+            _ => None,
+        }
+    }
+
+    /// Whether `v` is never negative here: by its range, a test on the
+    /// path (`n >= 0`), or as a sum of such.
+    fn nonneg(&self, f: &Function, v: mimic_ir::Val, depth: u32) -> bool {
+        if self.ir_ranges0.get(&v.0).is_some_and(|r| r.0 >= 0) || self.ir_nonneg.contains(&v.0) {
+            return true;
+        }
+        if depth > 6 {
+            return false;
+        }
+        match def_in(&f.body, v).map(|i| &i.op) {
+            Some(Op::Bin(mimic_syntax::ast::BinOp::Add, a, b)) => self.nonneg(f, *a, depth + 1) && self.nonneg(f, *b, depth + 1),
+            _ => false,
+        }
+    }
+
+    /// Whether index `k` of list `l` is below a length the path has tested
+    /// (and not negative): `d[3]` where `≢ d >= 20`, `d[at + 3]` where
+    /// `≢ d >= at + 20` and `at` is not negative.
+    fn index_below_len(&self, f: &Function, l: mimic_ir::Val, k: mimic_ir::Val) -> bool {
+        let facts: Vec<(Option<u32>, i64)> = self.ir_len_ge.iter().filter(|x| x.0 == l.0).map(|x| (x.1, x.2)).collect();
+        if facts.is_empty() {
+            return false;
+        }
+        if let Some(&(lo, hi)) = self.ir_ranges0.get(&k.0)
+            && lo >= 0
+            && facts.iter().any(|&(s, n)| s.is_none() && hi < n)
+        {
+            return true;
+        }
+        let Some((s, d)) = self.plus_const(f, k) else { return false };
+        d >= 0 && facts.iter().any(|&(fs, n)| fs == Some(s.0) && d < n) && self.nonneg(f, s, 0)
     }
 }
 

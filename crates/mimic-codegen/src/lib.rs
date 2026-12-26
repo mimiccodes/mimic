@@ -405,6 +405,8 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         ir_index: None,
         ir_ranges: std::collections::HashMap::new(),
         ir_ranges0: std::collections::HashMap::new(),
+        ir_len_ge: Vec::new(),
+        ir_nonneg: Vec::new(),
         ir_loops: Default::default(),
         ir_tuples: std::collections::HashMap::new(),
         below: Vec::new(),
@@ -1058,6 +1060,11 @@ struct Cg<'ctx, 'p> {
     ir_ranges: std::collections::HashMap<u32, range::Range>,
     /// the same without what calls give parameters (for bounds checks)
     ir_ranges0: std::collections::HashMap<u32, range::Range>,
+    /// lengths known on the path being compiled (ir.rs `len_facts`): a
+    /// list's value and a length it has at least (`if ≢ d >= 20 { … }`)
+    ir_len_ge: Vec<(u32, Option<u32>, i64)>,
+    /// values known not to be negative on that path (`if n >= 0 { … }`)
+    ir_nonneg: Vec<u32>,
     /// what is known of the IR loops being compiled (ir.rs)
     ir_loops: ir::LoopFacts<'ctx>,
     /// the ranges of a tuple's parts made in registers, by value

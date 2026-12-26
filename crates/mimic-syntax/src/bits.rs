@@ -606,7 +606,9 @@ fn put_bits(run: &mut Vec<Option<Expr>>, at: u64, w: u32, le: bool, v: &str, s: 
 /// the Mimic IR compiles that, and a `match` on a list it leaves to the old
 /// path. The arms after the first one of another kind stay a `match`
 /// (one `_` or name: its body).
-pub(crate) fn chain(scrut: Expr, arms: Vec<Arm>, bit: &[bool], span: Span) -> Expr {
+pub(crate) fn chain(scrut: Expr, arms: Vec<Arm>, info: &[Option<ArmInfo>], span: Span) -> Result<Expr, Diag> {
+    let bit: Vec<bool> = info.iter().map(Option::is_some).collect();
+    let bit = bit.as_slice();
     let first = arms.iter().zip(bit).find(|(_, b)| **b).map(|(a, _)| match &a.pat {
         Pattern::Bind(n, _) => n.clone(),
         _ => unreachable!("a bit arm is a name"),
@@ -634,7 +636,17 @@ pub(crate) fn chain(scrut: Expr, arms: Vec<Arm>, bit: &[bool], span: Span) -> Ex
             _ => e(ExprKind::Match { scrut: Box::new(path(&m, span)), arms: tail }, span),
         });
     }
-    for (a, b) in arms[..=k].iter().zip(&bit[..=k]).rev() {
+    for ((a, b), inf) in arms[..=k].iter().zip(&bit[..=k]).zip(&info[..=k]).rev() {
+        // a bit arm whose fallback is small (the last arm's `_ => -1`):
+        // its tests nested, each field read once, the fallback written at
+        // each test that fails
+        if let Some(inf) = inf {
+            let fall = rest.clone().unwrap_or_else(|| no_arm(span));
+            if small(&fall) {
+                rest = Some(lower_nested(&inf.name, &inf.pat, inf.guard.clone(), inf.body.clone(), &fall, &m)?);
+                continue;
+            }
+        }
         let guard = a.guard.clone().unwrap_or(e(ExprKind::Bool(true), span));
         let body = if *b {
             a.body.clone()
@@ -658,7 +670,80 @@ pub(crate) fn chain(scrut: Expr, arms: Vec<Arm>, bit: &[bool], span: Span) -> Ex
         };
         rest = Some(if_(guard, body, Some(rest.take().unwrap_or_else(|| no_arm(span)))));
     }
-    block(stmts, rest.expect("an arm"))
+    Ok(block(stmts, rest.expect("an arm")))
+}
+
+/// A bit arm before `lower_arm` wrote it: its name for the value, its
+/// pattern, its own guard and its body.
+#[derive(Clone, Debug)]
+pub(crate) struct ArmInfo {
+    pub name: String,
+    pub pat: BitPat,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+}
+
+/// An expression cheap to write more than once: a value, a name, or a
+/// call of such (`None`, `-1`, `Err("short")`).
+fn small(x: &Expr) -> bool {
+    match &x.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Path(_) => true,
+        ExprKind::Unary { expr, .. } => small(expr),
+        ExprKind::Call { callee, args } => small(callee) && args.len() <= 3 && args.iter().all(small),
+        ExprKind::Block(b) => b.stmts.is_empty() && b.tail.as_deref().is_some_and(small),
+        _ => false,
+    }
+}
+
+/// A bit arm as nested tests, each segment read once: a test that fails
+/// gives `fall`. `m` names the value matched (bound by the chain); the
+/// arm's own name for it is bound to it first.
+fn lower_nested(name: &str, pat: &BitPat, guard: Option<Expr>, body: Expr, fall: &Expr, m: &str) -> Result<Expr, Diag> {
+    let s = pat.span;
+    let mut inner = match guard {
+        Some(g) => if_(g, body, Some(fall.clone())),
+        None => body,
+    };
+    // (each test as early as the names it reads allow, never before the
+    // length test that covers the bytes it reads; then consecutive tests
+    // one `if` of `and`s and consecutive names one block: few levels)
+    let mut order: Vec<Step> = Vec::new();
+    for st in steps(name, pat)? {
+        if let Step::Bind(..) = st {
+            order.push(st);
+            continue;
+        }
+        let cond = test_of(&st, name, s);
+        let mut at = order.len();
+        while at > 0 && matches!(&order[at - 1], Step::Bind(n, ..) if !mentions(&cond, n)) {
+            at -= 1;
+        }
+        order.insert(at, st);
+    }
+    let mut k = order.len();
+    while k > 0 {
+        if let Step::Bind(..) = order[k - 1] {
+            let mut lets = Vec::new();
+            while k > 0 && let Step::Bind(n, t, v) = &order[k - 1] {
+                lets.push(let_(n, *t, v.clone()));
+                k -= 1;
+            }
+            lets.reverse();
+            inner = block(lets, inner);
+        } else {
+            let mut conds = Vec::new();
+            while k > 0 && !matches!(order[k - 1], Step::Bind(..)) {
+                conds.push(test_of(&order[k - 1], name, s));
+                k -= 1;
+            }
+            conds.reverse();
+            let c = conds.into_iter().reduce(|a, b| bin(BinOp::And, a, b)).expect("a test");
+            inner = if_(c, inner, Some(fall.clone()));
+        }
+    }
+    // (`name` is bound to the value by the chain, before its arms)
+    let _ = m;
+    Ok(inner)
 }
 
 /// No arm of a `match` on bytes matched.
@@ -741,4 +826,15 @@ pub(crate) fn record_segs(rec: &str, fields: &[(String, String)], val: Val, span
         post.push((name, e(ExprKind::Record { path: vec![rec.to_string()], fields: made }, span)));
     }
     Ok(())
+}
+
+/// A test step as a truth value.
+fn test_of(st: &Step, b: &str, s: Span) -> Expr {
+    match st {
+        Step::Need(n) => bin(BinOp::Ge, len(b, s), n.clone()),
+        Step::Exact(n) => bin(BinOp::Eq, len(b, s), n.clone()),
+        Step::Test(v, k, _) => bin(BinOp::Eq, v.clone(), int(*k, s)),
+        Step::NonNeg(n) => bin(BinOp::Ge, path(n, s), int(0, s)),
+        Step::Bind(..) => e(ExprKind::Bool(true), s),
+    }
 }
