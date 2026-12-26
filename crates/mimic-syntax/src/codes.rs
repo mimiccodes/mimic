@@ -200,7 +200,15 @@ written as a step.";
 integers, `[f64 × 3]` three floats. The length is a whole number of at least
 one. A list written out with another count, or an index the compiler can see
 is outside it (`p[3]` on `[f64 × 3]`), is refused when checking; a list whose
-length is known only when running is checked when it is bound.";
+length is known only when running is checked when it is bound.
+
+Arrays of rank 2 or more too: `⊠` of matrices whose sizes do not fit, an
+elementwise operation on arrays of different sizes. A function may name a
+dimension, `fn mul(a: [f64 × n × k], b: [f64 × k × m]) -> [f64 × n × m]`:
+the same name says the sizes agree, so a call giving sizes known to differ is
+refused, and so is a name in the result that no parameter names, or two
+different names where an operation needs one (`a ⊠ b` of two `[f64 × n × k]`).
+Sizes known only when running are checked once as the function starts.";
 
     BAD_BITS = "E0218" "bit-syntax" "a binary `⟪…⟫` (`<<…>>`) with a segment that does not fit the rules"
 "Bit syntax builds and matches bytes: `⟪version: 4, length: u16, rest: bytes⟫`

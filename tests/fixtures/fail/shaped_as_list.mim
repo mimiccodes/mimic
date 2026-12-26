@@ -1,0 +1,12 @@
+// expect-error: E0401 a list has one dimension, this array 2: declare it `[f64 × _ × _]`
+module main
+
+// A matrix made by ⥊ where a list ([f64]) is declared: an error since
+// 0.4.7 (a warning in 0.4.6). Declare it [f64 × _ × _].
+
+type Layer = { w: [f64], b: [f64] }
+
+fn main() {
+    let l = Layer { w: ⍳ 4 ¨ (i => 1.0 * i) ⥊ [2 2], b: [0.0 0.0] }
+    print(l.b)
+}
