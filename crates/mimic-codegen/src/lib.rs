@@ -583,10 +583,6 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         cg.module
             .run_passes(&format!("default<O{}>", settings.opt_level.min(3)), &tm, PassBuilderOptions::create())
             .s()?;
-        // bytes read one by one and joined by shifts (`(d[i] << 8) | d[i +
-        // 1]`, what a bit pattern's field is): one wide load and a byte
-        // swap, now that the checks between the loads are gone
-        cg.module.run_passes("function(aggressive-instcombine,instcombine<no-verify-fixpoint>)", &tm, PassBuilderOptions::create()).s()?;
         if cg.hoist_rows()? {
             cg.module.run_passes("function(instcombine<no-verify-fixpoint>,gvn,loop-mssa(licm),early-cse,simplifycfg,instcombine<no-verify-fixpoint>)", &tm, PassBuilderOptions::create()).s()?;
         }
