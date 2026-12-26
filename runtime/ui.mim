@@ -28,7 +28,9 @@ pub module ui {
     // A length on the screen: so many pixels (a plain number given for one
     // is pixels), times the font's size (`ui::em(1.5)`), a share of the space
     // around it (`ui::percent(50)`), or all of it (`ui::fill`).
-    pub type Size = Px(f64) | Em(f64) | Percent(f64) | Fill
+    // (Two numbers, kept in registers: `unit` 0 pixels, 1 em, 2 per cent,
+    // 3 all the space.)
+    pub type Size = { amount: f64, unit: i64 }
 
     // What a tab's session waits for.
     type Incoming[M] = FromBrowser(str) | FromWork(M) | Gone
@@ -92,17 +94,18 @@ pub module ui {
 
     // ---- sizes and colors -----------------------------------------------------
 
-    // `n` pixels (a number given where a size is declared is this).
-    pub fn px(n: f64) -> Size { Px(n) }
+    // `n` pixels (a number given where a size is declared is this). No
+    // pixels, every default, is one value made once, not one per element.
+    pub fn px(n: f64) -> Size { Size { amount: n, unit: 0 } }
 
     // `n` times the size of the font.
-    pub fn em(n: f64) -> Size { Em(n) }
+    pub fn em(n: f64) -> Size { Size { amount: n, unit: 1 } }
 
     // `n` per cent of the space around.
-    pub fn percent(n: f64) -> Size { Percent(n) }
+    pub fn percent(n: f64) -> Size { Size { amount: n, unit: 2 } }
 
     // All the space there is.
-    pub const fill: Size = Fill
+    pub const fill: Size = Size { amount: 100.0, unit: 3 }
 
     // Colors are `[u8 × 4]`, written `#rrggbb` (`#3366ff`); one whose alpha is
     // 0 (`#0000`, the default) leaves the color to the theme.
@@ -148,9 +151,7 @@ pub module ui {
             ("align-items", align),
             ("background", color_css(background)),
             ("flex", if grow { "1" } else { "" }),
-            ("width", size_css(width)),
-            ("height", size_css(height)),
-        ])
+        ]) + sized(width, height)
         Elem("div", [Prop("style", style)], children)
     }
 
@@ -763,13 +764,25 @@ pub module ui {
 
     fn css(pairs: [(str, str)]) -> str { join(pairs ⌿ (pairs ¨ (p => p.1 != "")) ¨ (p => "{p.0}:{p.1}"), ";") }
 
+    // a box's width and height in CSS, after its other settings ("" when
+    // neither is set, the usual case: no pairs made for them)
+    fn sized(width: Size, height: Size) -> str {
+        if width.amount == 0.0 and width.unit == 0 and height.amount == 0.0 and height.unit == 0 {
+            ""
+        } else {
+            let more = css([("width", size_css(width)), ("height", size_css(height))])
+            if more == "" { "" } else { ";" + more }
+        }
+    }
+
     // a size in CSS ("12px", "1.5em", "50%"); 0 pixels: none
     fn size_css(s: Size) -> str {
-        match s {
-            Px(n) => if n == 0.0 { "" } else { "{number(n)}px" },
-            Em(n) => "{number(n)}em",
-            Percent(n) => "{number(n)}%",
-            Fill => "100%",
+        if s.unit == 0 {
+            if s.amount == 0.0 { "" } else { "{number(s.amount)}px" }
+        } else if s.unit == 1 {
+            "{number(s.amount)}em"
+        } else {
+            "{number(s.amount)}%"
         }
     }
 
