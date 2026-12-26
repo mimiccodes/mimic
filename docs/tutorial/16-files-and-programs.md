@@ -17,7 +17,7 @@ They live in a few standard **modules**, used by path from any file, with no imp
 | `fs` | files and directories | `fs::read`, `fs::write`, `fs::list_dir`, `fs::remove` |
 | `bytes` | binary data | `bytes::from`, `bytes::clamped`, `bytes::hex`, `bytes::base64`, `bytes::to_text` |
 | `hash` | checksums and hashes of bytes | `hash::crc32`, `hash::xxhash64`, `hash::sha256` |
-| `compress` | compression and compact encodings | `compress::rle`, `compress::lzw`, `compress::varints` |
+| `compress` | compression and compact encodings | `compress::deflate`, `compress::gunzip`, `compress::rle`, `compress::varints` |
 | `path` | paths as text | `path::join`, `path::file_name`, `path::extension` |
 | `io` | standard input and error | `io::read_line`, `io::read_input`, `io::eprint` |
 | `os` | the program and other programs | `os::args`, `os::env`, `os::run`, `os::exit` |
@@ -156,7 +156,29 @@ The 64-bit hashes use all 64 bits, so as an `i64` about half of them are negativ
 
 ### Compression
 
-The `compress` module packs bytes and numbers: run-length encoding (`rle`) for data with long runs, LZW (`lzw`) for text with repeats, and varints (`varints`) for lists of numbers that change by small steps. Each decoder returns a `Result`, and `Err` for bytes it did not make.
+The `compress` module packs bytes and numbers. `deflate` is the compression of zlib, gzip, zip and PNG, and `inflate` reads it back; `zlib`/`unzlib` and `gzip`/`gunzip` add those formats' headers and checksums, so a `.gz` file or a PNG's pixel data opens with one call. Each takes a `level` from 1 (fastest) to 9 (smallest), 6 by default.
+
+```mimic run
+module main
+
+fn main() {
+    let text = bytes::of_text(repeat("to be or not to be ", 50))
+    let packed = compress::gzip(text)
+    print("{≢ text} bytes, {≢ packed} packed")
+    let back = compress::gunzip(packed) else { return print("not gzip") }
+    let same = bytes::to_text(back) else { "?" }
+    print(same == repeat("to be or not to be ", 50))
+    print(compress::unzlib(bytes::of_text("not zlib at all")))
+}
+```
+
+```output
+950 bytes, 43 packed
+true
+Err("compress::unzlib: not zlib data (its header's check fails)")
+```
+
+For simpler data there are run-length encoding (`rle`) for data with long runs, LZW (`lzw`) for text with repeats, and varints (`varints`) for lists of numbers that change by small steps. Each decoder returns a `Result`, and `Err` for bytes it did not make.
 
 ```mimic run
 module main
