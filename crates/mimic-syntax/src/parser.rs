@@ -195,7 +195,8 @@ fn prim_expr(prim: Prim, mut args: Vec<Expr>, span: Span) -> Expr {
 
 pub fn parse_file(src: &str) -> Result<File, Diag> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new() };
+    let records = bits::scan_records(&toks);
+    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), records };
     p.file()
 }
 
@@ -363,7 +364,7 @@ fn place(target: Expr, value: Expr, span: Span) -> PResult<Stmt> {
 
 pub fn parse_expr(src: &str) -> Result<Expr, Diag> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new() };
+    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), records: Vec::new() };
     p.skip_newlines();
     let e = p.expr()?;
     p.skip_newlines();
@@ -391,6 +392,9 @@ pub(crate) struct Parser {
     bit_pats: Vec<(String, bits::BitPat)>,
     /// Statements a statement adds after itself (`let ⟪…⟫ = data`)
     extra: Vec<Stmt>,
+    /// The file's records whose fields are all named types (`type Ipv4 =
+    /// { version: u4, … }`): a record type as a segment of a binary
+    records: Vec<(String, Vec<(String, String)>)>,
 }
 
 type PResult<T> = Result<T, Diag>;
@@ -2523,6 +2527,7 @@ impl Parser {
     fn bits_body(&mut self, pattern: bool, open: Span) -> PResult<bits::BitPat> {
         use bits::{Spec, Val};
         self.nl_ignore += 1;
+        let mut post = Vec::new();
         let r = (|| {
             let mut segs = Vec::new();
             loop {
@@ -2558,11 +2563,17 @@ impl Parser {
                 } else {
                     Val::Expr(self.expr()?)
                 };
+                let mut record = None;
                 let spec = if let Some(t) = text {
                     Spec::Text(t)
                 } else if self.eat(&Tok::Colon) {
                     let t = self.next();
                     match t.tok {
+                        // a record of the file: its fields in order
+                        Tok::Ident(n) if is_upper(&n) => {
+                            record = Some((n, t.span));
+                            Spec::Rest
+                        }
                         Tok::Int(w) => Spec::Int { w: u32::try_from(w).unwrap_or(0), signed: false, le: false },
                         Tok::Ident(n) if n == "bytes" => {
                             if self.at(&Tok::LParen) && self.adjacent() {
@@ -2592,7 +2603,15 @@ impl Parser {
                 {
                     return Err(Diag::new(&C::BAD_BITS, format!("a segment is 1 to 64 bits wide, not {w}"), start));
                 }
-                segs.push(bits::Seg { val, spec, span: start.to(self.prev_span()) });
+                let span = start.to(self.prev_span());
+                if let Some((rn, rs)) = record {
+                    let Some((_, fields)) = self.records.iter().find(|(n, _)| *n == rn).cloned() else {
+                        return Err(Diag::new(&C::BAD_BITS, format!("`{rn}` is not a segment type: a record used as one is declared in this file, its fields whole numbers (`u4`, `u16`, `i12`) or floats"), rs));
+                    };
+                    bits::record_segs(&rn, &fields, val, span, &mut segs, &mut post)?;
+                } else {
+                    segs.push(bits::Seg { val, spec, span });
+                }
                 if !self.eat(&Tok::Comma) {
                     break;
                 }
@@ -2602,7 +2621,7 @@ impl Parser {
         self.nl_ignore -= 1;
         let segs = r?;
         let end = self.expect(&Tok::BitsClose)?;
-        Ok(bits::BitPat { segs, span: open.to(end) })
+        Ok(bits::BitPat { segs, post, span: open.to(end) })
     }
 
     fn if_rest(&mut self, start: Span) -> PResult<Expr> {

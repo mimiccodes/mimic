@@ -1327,6 +1327,33 @@ mim_val *mim_join_i64(const mim_piece *ps, int64_t np) {
     return r;
 }
 
+/* the same of bytes (a binary built, `let b: [u8] = [x, y]`): each number
+ * a byte, else the program stops; each list's elements copied in */
+void mim_byte_fail(int64_t v, int64_t i) __attribute__((noreturn));
+mim_val *mim_join_u8(const mim_piece *ps, int64_t np) {
+    mim_val *r = alloc(MIM_U8, 1, join_len(ps, np));
+    uint8_t *out = (uint8_t *)r->data;
+    int64_t at = 0;
+    for (int64_t p = 0; p < np; p++) {
+        if (ps[p].kind == 3) {
+            if (ps[p].n < 0 || ps[p].n > 255) mim_byte_fail(ps[p].n, at);
+            out[at++] = (uint8_t)ps[p].n;
+            continue;
+        }
+        mim_val *xs = ps[p].xs;
+        int64_t len = dim_of(xs, 0);
+        if (xs->dtype == MIM_U8) memcpy(out + at, xs->data, (size_t)len);
+        else
+            for (int64_t j = 0; j < len; j++) {
+                int64_t x = geti(xs, j);
+                if (x < 0 || x > 255) mim_byte_fail(x, at + j);
+                out[at + j] = (uint8_t)x;
+            }
+        at += len;
+    }
+    return r;
+}
+
 /* the same list made in `buf`, a stack block of `cap` numbers (escape
  * analysis: a list that stays in its function), laid out as a list on the
  * heap with its count immortal; a longer one is made on the heap */
@@ -3197,6 +3224,21 @@ mim_val *mim_std_slice(mim_val *s, mim_val *from, mim_val *to) {
     while (i > 0 && i < n && ((unsigned char)a[i] & 0xC0) == 0x80) i--;
     while (j < n && j > 0 && ((unsigned char)a[j] & 0xC0) == 0x80) j++;
     return mim_text_of_bytes(a + i, j > i ? j - i : 0);
+}
+
+/* b[lo ‥ hi] of bytes (`__bytes_slice`, the checker writes it for a list
+ * of bytes): those bytes, as bytes; none when hi <= lo; one outside the
+ * list stops the program, as reading it would */
+mim_val *mim_std___bytes_slice(mim_val *xs, mim_val *lo, mim_val *hi) {
+    int64_t a = geti(lo, 0), b = geti(hi, 0), n = b > a ? b - a : 0, len = xs->len;
+    if (n > 0 && a < 0) mim_index_fail(xs, a);
+    if (n > 0 && b > len) mim_index_fail(xs, len);
+    mim_val *r = alloc(MIM_U8, 1, n);
+    if (n == 0) return r;
+    if (xs->dtype == MIM_U8) memcpy(r->data, xs->data + a, (size_t)n);
+    else
+        for (int64_t j = 0; j < n; j++) ((uint8_t *)r->data)[j] = (uint8_t)geti(xs, a + j);
+    return r;
 }
 
 /* an integer in base 2..36 ("ff", "-1010", "0xff" for 16): 1 and the value,

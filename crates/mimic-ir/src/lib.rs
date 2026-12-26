@@ -640,6 +640,10 @@ pub enum Op {
     SetAt(Val, Val, Val),
     /// The length of a list.
     Len(Val),
+    /// A number given where another kind of number is declared (`let b:
+    /// u8 = x & 255`, `let p: i64 = port`): converted, a narrower whole
+    /// number checked (a value it cannot hold stops the program).
+    Convert(Val),
     /// Another reference of its own to a list or record that lives on
     /// (retained; owned): what an `if`'s branch gives when it gives a value
     /// held outside it and still used after (placed by [`own`]).
@@ -950,7 +954,7 @@ impl Op {
             Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Null | Op::Param(_) | Op::Take(_) => vec![],
             Op::Bin(_, a, b) | Op::Index(a, b, _, _) | Op::Set(a, _, b) | Op::GetAt(a, b) | Op::MapFind { map: a, key: b, .. } | Op::MapAt { map: a, entry: b, .. } => vec![*a, *b],
             Op::SetAt(a, b, c) => vec![*a, *b, *c],
-            Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::TextIs(a, _) | Op::Route(a, _) | Op::RouteSpans(a, _) | Op::Payload(a) | Op::Check(a, _) => vec![*a],
+            Op::Un(_, a) | Op::Convert(a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::TextIs(a, _) | Op::Route(a, _) | Op::RouteSpans(a, _) | Op::Payload(a) | Op::Check(a, _) => vec![*a],
             Op::RouteCap(a, b, _) => vec![*a, *b],
             Op::Record { fields, .. } => fields.clone(),
             Op::With { base, fields, changes, .. } => std::iter::once(*base).chain(fields.iter().map(|f| f.1)).chain(changes.iter().flat_map(|(_, cs)| cs.iter().flat_map(|c| c.vals()))).collect(),
@@ -1438,6 +1442,9 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             Op::Un(op, a) => {
                 let _ = writeln!(out, "{op:?} {a}: {}", i.ty.name());
             }
+            Op::Convert(a) => {
+                let _ = writeln!(out, "convert {a}: {}", i.ty.name());
+            }
             Op::Call { callee, args, takes, moves, .. } => {
                 let a: Vec<String> = args.iter().enumerate().map(|(k, v)| if moves[k] { format!("move {v}") } else if takes[k] { format!("lend {v}") } else { v.to_string() }).collect();
                 let _ = writeln!(out, "call fn#{callee}({}): {}", a.join(", "), i.ty.name());
@@ -1653,6 +1660,11 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
             Op::Un(_, a) => {
                 ty(*a, types)?;
             }
+            Op::Convert(a) => {
+                if !ty(*a, types)?.is_num() || !i.ty.is_num() {
+                    return Err(format!("{}: convert {} of a value that is not a number", f.name, i.dst));
+                }
+            }
             Op::Tag(v) => {
                 if !matches!(ty(*v, types)?, Ty::Rec(mimic_check::types::Ty::Obj(_))) || i.ty != Ty::I64 {
                     return Err(format!("{}: {} the variant of {v}, not a union on the heap", f.name, i.dst));
@@ -1803,8 +1815,12 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 let list = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0));
                 // (a list of f64: of numbers alone)
                 let floats = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F64, 0));
+                let bytes = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0));
                 for p in ps {
                     let ok = match *p {
+                        // (bytes: whole lists of bytes and numbers, each checked)
+                        Piece::Whole(l) if i.ty == bytes => ty(l, types)? == bytes,
+                        Piece::Num(x) if i.ty == bytes => ty(x, types)? == Ty::I64,
                         Piece::Whole(l) => ty(l, types)? == list && i.ty == list,
                         Piece::Take(l, n) | Piece::Drop(l, n) => ty(l, types)? == list && ty(n, types)? == Ty::I64 && i.ty == list,
                         Piece::Num(x) => (ty(x, types)? == Ty::I64 && i.ty == list) || (ty(x, types)? == Ty::F64 && i.ty == floats),

@@ -459,7 +459,7 @@ fn pure_region(r: &Region, pure: &mut dyn FnMut(mimic_check::FnId) -> bool, made
             // (a number of a state of parts: a scan's)
             Op::Part(..) => matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_)),
             Op::Pack { .. } => Some(i.dst) == made,
-            Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Bin(..) | Op::Un(..) | Op::Get(..) | Op::GetAt(..) | Op::Len(_) | Op::Make(_) | Op::Check(..) | Op::Tag(_) => true,
+            Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Bin(..) | Op::Un(..) | Op::Convert(_) | Op::Get(..) | Op::GetAt(..) | Op::Len(_) | Op::Make(_) | Op::Check(..) | Op::Tag(_) => true,
             // (a map's key looked up, its value read: the map unchanged)
             Op::MapFind { .. } | Op::MapAt { .. } => true,
             // (a list's element: a number or a truth value, read in place)

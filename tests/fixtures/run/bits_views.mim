@@ -1,0 +1,30 @@
+module main
+
+// Bytes taken apart by a bit pattern and slices of bytes are read where
+// they are, not copied, when they are only measured and indexed: the same
+// results as copies, an index outside the slice still stops the program.
+
+fn first_and_length(d: [u8]) -> i64 {
+    match d {
+        ⟪n: u8, body: bytes(n), rest: bytes⟫ => if ≢ body > 0 { body[0] * 1000 + ≢ body * 10 + ≢ rest } else { ≢ rest }
+        _ => -1
+    }
+}
+
+fn sum_slice(d: [u8], a: i64, b: i64) -> i64 {
+    let s = d[a ‥ b]
+    let mut t = 0
+    for i in 0 ‥ ≢ s {
+        t += s[i]
+    }
+    t
+}
+
+fn main() {
+    let d: [u8] = [3 7 8 9 1 2]
+    print(first_and_length(d))
+    print(first_and_length([0 5]))
+    print(first_and_length([9 1]))
+    print(sum_slice(d, 1, 4))
+    print(sum_slice(d, 2, 2))
+}

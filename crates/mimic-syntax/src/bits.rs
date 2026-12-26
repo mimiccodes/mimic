@@ -61,6 +61,9 @@ pub(crate) struct Seg {
 #[derive(Clone, Debug)]
 pub(crate) struct BitPat {
     pub segs: Vec<Seg>,
+    /// Names bound after the segments: a record segment's record, made of
+    /// its fields' segments (`h: Ipv4`)
+    pub post: Vec<(String, Expr)>,
     pub span: Span,
 }
 
@@ -364,6 +367,9 @@ fn steps(b: &str, pat: &BitPat) -> Result<Vec<Step>, Diag> {
     }
     if !has_rest {
         out.push(Step::Exact(at.bytes(s)));
+    }
+    for (n, v) in &pat.post {
+        out.push(Step::Bind(n.clone(), None, v.clone()));
     }
     Ok(out)
 }
@@ -672,4 +678,67 @@ fn mentions(e: &Expr, name: &str) -> bool {
         }
     });
     found
+}
+
+/// `type Name = { field: type, … }` in the tokens, every field's type a
+/// name (a record a binary may use as one of its segments).
+pub(crate) fn scan_records(toks: &[crate::lexer::Token]) -> Vec<(String, Vec<(String, String)>)> {
+    use crate::lexer::Tok;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 3 < toks.len() {
+        if let (Tok::Type, Tok::Ident(name), Tok::Assign, Tok::LBrace) = (&toks[i].tok, &toks[i + 1].tok, &toks[i + 2].tok, &toks[i + 3].tok) {
+            let mut j = i + 4;
+            let mut fields = Vec::new();
+            let ok = loop {
+                while matches!(toks.get(j).map(|t| &t.tok), Some(Tok::Newline | Tok::Comma)) {
+                    j += 1;
+                }
+                match (toks.get(j).map(|t| &t.tok), toks.get(j + 1).map(|t| &t.tok), toks.get(j + 2).map(|t| &t.tok)) {
+                    (Some(Tok::RBrace), ..) => break true,
+                    (Some(Tok::Ident(f)), Some(Tok::Colon), Some(Tok::Ident(t))) => {
+                        fields.push((f.clone(), t.clone()));
+                        j += 3;
+                    }
+                    _ => break false,
+                }
+            };
+            if ok && !fields.is_empty() {
+                out.push((name.clone(), fields));
+            }
+            i = j;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A record `rec` as segments: each field at its type's width, in
+/// declaration order. Matched, its fields are bound to hidden names and the
+/// record made of them after the segments (`post`); built, each field of
+/// the value is written.
+pub(crate) fn record_segs(rec: &str, fields: &[(String, String)], val: Val, span: Span, segs: &mut Vec<Seg>, post: &mut Vec<(String, Expr)>) -> Result<(), Diag> {
+    let mut made = Vec::new();
+    for (f, t) in fields {
+        let spec = match spec_of(t) {
+            Some(s @ (Spec::Int { .. } | Spec::Float { .. })) => s,
+            _ => return Err(err(span, format!("`{rec}` is a segment only when its fields are whole numbers or floats: `{f}` is a `{t}`"))),
+        };
+        let v = match &val {
+            Val::Bind(_) => {
+                let n = fresh("bits_f");
+                made.push((f.clone(), path(&n, span), span));
+                Val::Bind(n)
+            }
+            Val::Wild => Val::Wild,
+            Val::Lit(_) => return Err(err(span, format!("a `{rec}` segment holds a record, not a number"))),
+            // (the value read once per field: a name, as it usually is)
+            Val::Expr(x) => Val::Expr(e(ExprKind::Field { base: Box::new(x.clone()), name: f.clone() }, span)),
+        };
+        segs.push(Seg { val: v, spec, span });
+    }
+    if let Val::Bind(name) = val {
+        post.push((name, e(ExprKind::Record { path: vec![rec.to_string()], fields: made }, span)));
+    }
+    Ok(())
 }

@@ -899,6 +899,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     let r = self.scalar_unary(*op, get(vals, *a)?)?;
                     self.as_ty(r, ty, "operator result")?
                 }
+                // (checked where narrower, as a `let` of the old path)
+                Op::Convert(a) => self.as_ty(get(vals, *a)?, ty, "value")?,
                 Op::Call { site, callee, args, moves, .. } => {
                     // an owned value at its last use, to a callee that takes
                     // it over: handed over as it is; any other lent (a callee
@@ -1595,7 +1597,32 @@ impl<'ctx> Cg<'ctx, '_> {
                 // header and its numbers written here, in its stack block
                 // when it stays in the function (escape.rs), else in a new
                 // list
-                Op::Join(ps) if !ps.is_empty() && ps.iter().all(|p| matches!(p, mimic_ir::Piece::Num(_))) => {
+                // bytes written out (a binary's fixed part, `let b: [u8] =
+                // [x, y]`): each number checked to be a byte and stored
+                Op::Join(ps) if !ps.is_empty() && ps.iter().all(|p| matches!(p, mimic_ir::Piece::Num(_))) && matches!(ty, Ty::Arr(El::U8, _)) => {
+                    let i64t = self.ctx.i64_type();
+                    let i8t = self.ctx.i8_type();
+                    let out = self.alloc_vec(crate::fuse::dtype_of(El::U8), i64t.const_int(ps.len() as u64, false))?;
+                    let data = self.data_of(out)?.into_pointer_value();
+                    for (k, p) in ps.iter().enumerate() {
+                        let mimic_ir::Piece::Num(x) = *p else { unreachable!() };
+                        let x = self.to_i64(get(vals, x)?)?;
+                        // (a value outside 0 … 255: stops, as bytes::from does)
+                        let bad = self.b.build_int_compare(inkwell::IntPredicate::UGT, x, i64t.const_int(255, false), "").s()?;
+                        let fun = self.cur_fn.unwrap();
+                        let (fail, ok) = (self.ctx.append_basic_block(fun, "byte_bad"), self.ctx.append_basic_block(fun, "byte_ok"));
+                        self.b.build_conditional_branch(bad, fail, ok).s()?;
+                        self.b.position_at_end(fail);
+                        self.call_rt("mim_byte_fail", &[x.into(), i64t.const_int(k as u64, false).into()])?;
+                        self.b.build_unreachable().s()?;
+                        self.b.position_at_end(ok);
+                        let at = unsafe { self.b.build_in_bounds_gep(i8t, data, &[i64t.const_int(k as u64, false)], "").s()? };
+                        let st = self.b.build_store(at, self.b.build_int_truncate(x, i8t, "").s()?).s()?;
+                        self.tbaa(st, "elem")?;
+                    }
+                    out
+                }
+                Op::Join(ps) if !ps.is_empty() && ps.iter().all(|p| matches!(p, mimic_ir::Piece::Num(_))) && !matches!(ty, Ty::Arr(El::U8, _)) => {
                     let i64t = self.ctx.i64_type();
                     let n = i64t.const_int(ps.len() as u64, false);
                     // (of f64: their kind, floats stored)
@@ -1655,7 +1682,13 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.b.build_store(at(self, 2)?, i64t.const_int(kind, false)).s()?;
                     }
                     let np = i64t.const_int(ps.len() as u64, false);
+                    // (bytes: each number checked to be one, on the heap)
+                    let bytes = matches!(ty, Ty::Arr(El::U8, _));
                     let r = match self.stack_of(f, i.dst) {
+                        _ if bytes => {
+                            let jf = self.module.get_function("mim_join_u8").unwrap_or_else(|| self.module.add_function("mim_join_u8", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+                            self.b.build_call(jf, &[table.into(), np.into()], "").s()?
+                        }
                         Some(cap) => {
                             let buf = self.block_of(f, i.dst, cap)?;
                             let jf = self.module.get_function("mim_join_i64_into").unwrap_or_else(|| self.module.add_function("mim_join_i64_into", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
