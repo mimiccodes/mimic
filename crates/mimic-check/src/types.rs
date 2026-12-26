@@ -554,7 +554,14 @@ pub fn numeric_el(el: El) -> bool {
 
 pub fn fixed_len(el: El, n: usize) -> u32 {
     let most = if LONG.with(|l| l.get()) { u32::MAX as usize } else { MAX_FIXED };
-    if matches!(el, El::I64 | El::F64 | El::Bool) && (1..=most).contains(&n) { n as u32 } else { 0 }
+    if reg_el(el) && (1..=most).contains(&n) { n as u32 } else { 0 }
+}
+
+/// The elements of a list whose length the compiler keeps (and which, of
+/// 1 … [`MAX_FIXED`] elements, lives in registers): numbers of every kind
+/// but complex ones, and truth values.
+pub fn reg_el(el: El) -> bool {
+    matches!(el, El::I64 | El::F64 | El::Bool | El::F32 | El::I32 | El::U8 | El::Int(_))
 }
 
 /// `t` with the lengths of lists longer than [`MAX_FIXED`] dropped (in
@@ -578,7 +585,7 @@ pub fn regs_only(t: Ty) -> Ty {
 /// (At most [`MAX_FIXED`]: a record's shape is kept in registers.)
 fn shape_len(declared: Ty, given: Option<Ty>) -> u8 {
     match (declared, given) {
-        (Ty::Arr(el @ (El::I64 | El::F64 | El::Bool), 0), Some(Ty::Arr(g, n))) if n > 0 && n as usize <= MAX_FIXED && matches!(g, El::I64 | El::F64 | El::Bool) => {
+        (Ty::Arr(el, 0), Some(Ty::Arr(g, n))) if reg_el(el) && n > 0 && n as usize <= MAX_FIXED && reg_el(g) => {
             fixed_len(el, n as usize) as u8
         }
         _ => 0,
@@ -2027,6 +2034,8 @@ impl Walk<'_, '_> {
                         // a whole number into a list of a sized type: that list (converted
                         // where it is stored, one the type cannot hold stopping the program)
                         ("put", [a @ Ty::Arr(El::I32 | El::Int(_), _), Ty::I64 | Ty::Bool | Ty::I32 | Ty::Int(_), v]) if v.is_int() || *v == Ty::Bool => return *a,
+                        // a number into a list of f32: that list (rounded where stored)
+                        ("put", [a @ Ty::Arr(El::F32, _), Ty::I64 | Ty::Bool, v]) if v.is_int() || matches!(v, Ty::F32 | Ty::F64) => return *a,
                         ("sort", [a @ Ty::Arr(El::I64 | El::F64, _)]) => return *a,
                         // a typed map: its keys, its values, itself back
                         ("keys", [Ty::Map(id)]) => return list_of(map_kv(*id).0),

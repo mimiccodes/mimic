@@ -610,10 +610,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     // a number written in the program: as integers (a
                     // multiply by its inverse, or shifts); f64 only for a
                     // captured divisor, a real division in every lane
-                    if !guarded {
-                        return self.floor_div_int(op, x, y);
-                    }
-                    return self.floor_div_f64(op, x, y);
+                    // (computed wide, then the expression's type: a
+                    // sized number's result narrowed below)
+                    if !guarded { self.floor_div_int(op, x, y)? } else { self.floor_div_f64(op, x, y)? }
                 }
                 _ => return None,
             }
