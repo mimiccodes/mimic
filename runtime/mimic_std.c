@@ -961,7 +961,9 @@ mim_val *mim_own_i64(mim_val *xs) {
     if (own_plain(xs) && xs->dtype == MIM_I64) return xs;
     int64_t n = xs ? xs->len : 0;
     mim_val *r = mim_alloc_vec(MIM_I64, n);
-    for (int64_t k = 0; k < n; k++) ((int64_t *)r->data)[k] = geti(xs, k);
+    if (n > 0 && xs->dtype == MIM_I64) memcpy(r->data, xs->data, sizeof(int64_t) * (size_t)n); /* (held elsewhere: one copy) */
+    else
+        for (int64_t k = 0; k < n; k++) ((int64_t *)r->data)[k] = geti(xs, k);
     mim_release(xs);
     return r;
 }
