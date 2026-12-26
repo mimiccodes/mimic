@@ -442,6 +442,20 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(self.val_of(phi.as_basic_value(), ty, true))
     }
 
+    /// Whether every list `f` reads comes from typed code: `f` is not
+    /// called from C (exported) and calls no function of C's that is not
+    /// the runtime's own (a list C made has the kind C gave it).
+    fn lists_typed(&self, f: &Function) -> bool {
+        fn from_c(p: &mimic_check::Program, r: &Region) -> bool {
+            r.insts.iter().any(|i| {
+                matches!(&i.op, Op::Call { callee, .. } if matches!(&p.fns[*callee].kind, mimic_check::FnKind::Extern { trusted: false, decl } if !decl.intrinsic))
+                    || i.op.regions().into_iter().any(|g| from_c(p, g))
+            })
+        }
+        let exported = self.cur_fid.is_some_and(|fid| matches!(&self.p.fns[fid].kind, mimic_check::FnKind::User(d) if d.export_c));
+        !exported && !from_c(self.p, &f.body)
+    }
+
     pub(crate) fn ir_body(&mut self, f: &Function) -> R<V<'ctx>> {
         // (IR values are numbered afresh in each function: what is known of
         // them is the function's own)
@@ -453,6 +467,8 @@ impl<'ctx> Cg<'ctx, '_> {
         let saved_regs = (std::mem::take(&mut self.reg_lists), std::mem::take(&mut self.regs_vals), self.regs_param.take());
         let saved_inl = std::mem::replace(&mut self.ir_inlined, f.inlined.clone());
         let saved_loops = std::mem::take(&mut self.ir_loops);
+        let typed = self.lists_typed(f);
+        let saved_typed = std::mem::replace(&mut self.ir_kinds_typed, typed);
         // a list parameter kept in registers through calls of itself (regs.rs)
         let r = (|| {
             self.regs_param = self.cur_key.clone().and_then(|k| self.regs_choose(f, &k));
@@ -472,6 +488,7 @@ impl<'ctx> Cg<'ctx, '_> {
         (self.reg_lists, self.regs_vals, self.regs_param) = saved_regs;
         self.ir_inlined = saved_inl;
         self.ir_loops = saved_loops;
+        self.ir_kinds_typed = saved_typed;
         (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0, self.ir_chars) = saved;
         self.ir_rows = saved_rows;
         self.ir_consts = saved_consts;
@@ -1170,7 +1187,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     // (a list of other numbers wanted as bytes, or bytes as i64s: converted)
                     let et = self.ty_of(e);
-                    if matches!((et, ty), (Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _), Ty::Arr(El::U8, _)) | (Ty::Arr(El::U8 | El::I32 | El::Int(_), _), Ty::Arr(El::I64 | El::F64, _))) {
+                    if matches!((et, ty), (Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _), Ty::Arr(El::U8, _)) | (Ty::Arr(El::U8 | El::I32 | El::Int(_), _), Ty::Arr(El::I64 | El::F64, _)))
+                        || crate::list_conv(et, ty).is_some_and(|(_, d)| d >= 2 || crate::dynish(et))
+                    {
                         self.convert_slot(out, et, ty, "value")?
                     } else {
                         self.as_ty(out, ty, "value")?
@@ -1964,7 +1983,18 @@ impl<'ctx> Cg<'ctx, '_> {
                             _ => crate::range::Bound::Unknown,
                         },
                     };
-                    let x = if matches!(el, El::Obj(_) | El::Str | El::Rows(_)) { self.handle_at(b, ix)? } else { self.index_fast(b, ix, bound, *el, ty)? };
+                    let x = if matches!(el, El::Obj(_) | El::Str | El::Rows(_)) {
+                        self.handle_at(b, ix)?
+                    } else {
+                        // (a list of numbers of a concrete type, in a function
+                        // whose lists all come from typed code: its kind was
+                        // made right where it was bound, not checked again)
+                        let typed = matches!(el, El::I64 | El::F64 | El::U8 | El::Bool) && self.ir_kinds_typed;
+                        let saved = std::mem::replace(&mut self.kinds_typed, typed);
+                        let x = self.index_fast(b, ix, bound, *el, ty);
+                        self.kinds_typed = saved;
+                        x?
+                    };
                     // a record kept in registers: read into them
                     if matches!(i.ty, mimic_ir::Ty::Agg(_)) {
                         self.as_ty(x, ty, "element")?
