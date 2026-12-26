@@ -3893,7 +3893,9 @@ impl Lower<'_> {
                     && let Some(x) = els
                 {
                     let (mark, env_mark) = (r.insts.len(), self.env.len());
-                    if let Some(v) = self.if_stops(r, cond, then, x, top, e.span) {
+                    if let Some(v) = self.if_stops(r, cond, then, x, top, e.span)
+                        && self.types[v.0 as usize] == ty
+                    {
                         return Some(v);
                     }
                     r.insts.truncate(mark);
