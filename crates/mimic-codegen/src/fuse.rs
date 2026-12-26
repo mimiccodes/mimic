@@ -62,6 +62,15 @@ pub(crate) fn dtype_of(e: El) -> i32 {
     }
 }
 
+/// `v`, the value of `n`, as a `u64` when `n` gives one (a `[u64]`'s
+/// element, a value wrapped to `u64`), which kernels hold as an `i64`.
+fn unsigned_mark<'ctx>(n: &Node, v: V<'ctx>) -> V<'ctx> {
+    match (n, v) {
+        (Node::Leaf(_, El::Int(types::Ik::U64)) | Node::Narrow(El::Int(types::Ik::U64), _), V::I(x)) => V::N(x, types::Ik::U64),
+        _ => v,
+    }
+}
+
 /// The fused computation of one element, given the loop index.
 #[derive(Clone, Debug)]
 pub(crate) enum Node {
@@ -1019,6 +1028,9 @@ impl<'ctx> Cg<'ctx, '_> {
             Node::Bin(op, a, b) => {
                 let x = self.eval_node(a, i, slots)?;
                 let y = self.eval_node(b, i, slots)?;
+                // (a u64 is read as an i64 of the same bits: marked as
+                // one, so meeting a float it is its unsigned value)
+                let (x, y) = (unsigned_mark(a, x), unsigned_mark(b, y));
                 self.scalar_binary(*op, x, y)?
             }
             Node::Un(op, a) => {
@@ -3196,6 +3208,15 @@ impl<'ctx> Cg<'ctx, '_> {
             let phi = self.b.build_phi(i64t, "count").s()?;
             phi.add_incoming(&[(&c, table_end), (&r, loop_end)]);
             return Ok(V::I(phi.as_basic_value().into_int_value()));
+        }
+        // `⌈/` and `⌊/` of u64s: the order of their bits with the top one
+        // flipped is the signed order the loop compares in
+        if matches!(prim, Prim::Maximum | Prim::Minimum) && !float && matches!(root, Node::Leaf(_, El::Int(types::Ik::U64)) | Node::Narrow(El::Int(types::Ik::U64), _)) {
+            let top = Node::ConstI(i64::MIN);
+            let r = self.fused_reduce_loop(Red::Prim(prim), Node::Bin(BinOp::BitXor, Box::new(root), Box::new(top)), plan, float)?;
+            let r = self.to_i64(r)?;
+            let r = self.b.build_xor(r, self.ctx.i64_type().const_int(1 << 63, false), "").s()?;
+            return Ok(V::N(r, types::Ik::U64));
         }
         self.fused_reduce_loop(Red::Prim(prim), root, plan, float)
     }

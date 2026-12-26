@@ -1,0 +1,21 @@
+module main
+
+// `+/` and `×/` of sized whole numbers wrap within their type, whether the
+// list is reduced as it is (the runtime) or computed and reduced in one
+// loop (fused); `⌈/` and `⌊/` of u64s compare unsigned there too.
+
+fn total(xs: [u16]) -> u16 { +/ (xs + 1) }
+
+fn main() {
+    let xs: [u16] = [60000 60000]
+    print(+/ xs)
+    print(+/ (xs + 1))
+    print(total(xs))
+    let zs: [i8] = [100 100 100]
+    print(+/ (zs + 1))
+    print(×/ (zs + 1))
+    let ys: [u64] = [1 0x8000_0000_0000_0000]
+    print(⌈/ (ys + 1))
+    print(⌊/ (ys + 1))
+    print(⌈/ ys)
+}

@@ -1197,7 +1197,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.ir_twice(&name, at, ty, &mut |cg| cg.reduce_tree(*p, t, &|v| get(vals, v), *el, i.span))?
                     } else {
                         let out = self.reduce_tree(*p, t, &|v| get(vals, v), *el, i.span)?;
-                        self.as_ty(out, ty, "reduction")?
+                        self.reduced_as(*p, out, ty)?
                     }
                 }
                 // a record on the heap, built as the code generator builds one:

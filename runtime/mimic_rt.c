@@ -2446,7 +2446,9 @@ static int arith_dtype(int a, int ra, int b, int rb) {
         return join_ints(a, b);
     }
     int z = za ? a : b, o = za ? b : a, rz = za ? ra : rb, ro = za ? rb : ra;
-    if (o == MIM_BOOL || o == MIM_CHAR || (o == MIM_U8 && ro == 0)) return z; /* small values join it (a list of bytes is read as i64s) */
+    /* small values join it (a list of bytes is read as i64s); a u8 next to
+     * an i8: i16, which holds both, unless the i8s are a list */
+    if (o == MIM_BOOL || o == MIM_CHAR || (o == MIM_U8 && ro == 0)) return o == MIM_U8 && z == MIM_I8 && rz == 0 ? MIM_I16 : z;
     if ((rz == 0) != (ro == 0)) return rz ? z : MIM_I64;
     return z == MIM_U64 ? MIM_U64 : MIM_I64; /* (i64 and u64: u64, as in C) */
 }

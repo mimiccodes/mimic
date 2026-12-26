@@ -74,6 +74,19 @@ fn wanted(p: &Program) -> HashSet<usize> {
 /// found (every specialisation of a function: where they disagree, the
 /// generic form, which works for any).
 pub fn lower(p: &mut Program, info: &TypeInfo) {
+    // color literals where four floats are declared: floats ÷ 255
+    if !info.colors.is_empty() {
+        for f in &mut p.fns {
+            let FnKind::User(d) = &mut f.kind else { continue };
+            d.body.walk_mut(&mut |e| {
+                if let Some(&wide) = info.colors.get(&id(e))
+                    && let Some(c) = color_of(e)
+                {
+                    *e = color_floats(c, if wide { "f64" } else { "f32" }, e.span);
+                }
+            });
+        }
+    }
     // first, as they move only expressions no later rewrite asks for
     small_vectors(p, info);
     let want = wanted(p);
@@ -337,17 +350,47 @@ fn small_vectors(p: &mut Program, info: &TypeInfo) {
             let m = &p.mods[p.fns[fid].module];
             let inside = m.name == "ui" && m.package == "std";
             let FnKind::User(d) = &mut p.fns[fid].kind else { continue };
+            let path = |n: &str, span: Span| Expr { kind: ExprKind::Path(if inside { vec![n.into()] } else { vec!["ui".into(), n.into()] }), span };
+            let mut fresh = 0usize;
             d.body.walk_mut(&mut |e| {
-                let Some(how) = info.ui_args.get(&id(e)) else { return };
+                // a size as a number: so many pixels
+                if info.ui_args.get(&id(e)) == Some(&crate::types::UiArg::Pixels) {
+                    let span = e.span;
+                    let arg = std::mem::replace(e, Expr { kind: ExprKind::Int(0), span });
+                    e.kind = ExprKind::Call { callee: Box::new(path("px", span)), args: vec![arg] };
+                    return;
+                }
+                // a call given colors as text: each read by `__color_of_text`,
+                // and the node made given, by `__css_text`, the text that is
+                // no color it reads, for the page's CSS (as before 0.4.7)
                 let span = e.span;
-                let conv = match how {
-                    crate::types::UiArg::TextColor => "__color_of_text",
-                    crate::types::UiArg::Pixels => "px",
-                };
-                let path = if inside { vec![conv.into()] } else { vec!["ui".into(), conv.into()] };
-                let callee = Expr { kind: ExprKind::Path(path), span };
-                let arg = std::mem::replace(e, Expr { kind: ExprKind::Int(0), span });
-                e.kind = ExprKind::Call { callee: Box::new(callee), args: vec![arg] };
+                let ExprKind::Call { args, .. } = &mut e.kind else { return };
+                let mut lets = Vec::new();
+                let mut texts = Vec::new();
+                for a in args.iter_mut() {
+                    let Some(crate::types::UiArg::TextColor(prop)) = info.ui_args.get(&id(&*a)).copied() else { continue };
+                    let sp = a.span;
+                    let t = if matches!(&a.kind, ExprKind::Str(_)) || matches!(&a.kind, ExprKind::Path(p) if p.len() == 1) {
+                        a.clone()
+                    } else {
+                        fresh += 1;
+                        let n = format!("__uicolor{}_{fresh}", sp.start);
+                        let v = std::mem::replace(a, Expr { kind: ExprKind::Int(0), span: sp });
+                        lets.push(Stmt::Let { name: n.clone(), mutable: false, ty: None, value: v, span: sp });
+                        Expr { kind: ExprKind::Path(vec![n]), span: sp }
+                    };
+                    *a = Expr { kind: ExprKind::Call { callee: Box::new(path("__color_of_text", sp)), args: vec![t.clone()] }, span: sp };
+                    texts.push((prop, t));
+                }
+                if texts.is_empty() {
+                    return;
+                }
+                let mut node = std::mem::replace(e, Expr { kind: ExprKind::Int(0), span });
+                for (prop, t) in texts {
+                    let prop = Expr { kind: ExprKind::Str(prop.into()), span };
+                    node = Expr { kind: ExprKind::Call { callee: Box::new(path("__css_text", span)), args: vec![node, prop, t] }, span };
+                }
+                *e = if lets.is_empty() { node } else { Expr { kind: ExprKind::Block(Block { stmts: lets, tail: Some(Box::new(node)), span }), span } };
             });
         }
     }
