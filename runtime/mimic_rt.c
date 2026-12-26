@@ -2252,6 +2252,7 @@ int32_t mim_rt_shutdown(int32_t leak_check) {
 /* ==== element access ===================================================== */
 
 static double getf(const mim_val *v, int64_t i) {
+    if (__builtin_expect(v->dtype == MIM_F64, 1)) return ((double *)v->data)[i];
     switch (v->dtype) {
     case MIM_F64: return ((double *)v->data)[i];
     case MIM_I64: return (double)((int64_t *)v->data)[i];
@@ -2269,6 +2270,8 @@ static double getf(const mim_val *v, int64_t i) {
 /* (a u64 above 2^63 - 1 reads as its bit pattern, a negative i64: the
  * operations that differ for it look at the dtype) */
 static int64_t geti(const mim_val *v, int64_t i) {
+    /* (i64 first: the common case, ahead of the switch over every width) */
+    if (__builtin_expect(v->dtype == MIM_I64, 1)) return ((int64_t *)v->data)[i];
     switch (v->dtype) {
     case MIM_F64: return (int64_t)((double *)v->data)[i];
     case MIM_I64: return ((int64_t *)v->data)[i];
@@ -2306,6 +2309,10 @@ static void setf(mim_val *v, int64_t i, double x) {
 }
 
 static void seti(mim_val *v, int64_t i, int64_t x) {
+    if (__builtin_expect(v->dtype == MIM_I64, 1)) {
+        ((int64_t *)v->data)[i] = x;
+        return;
+    }
     switch (v->dtype) {
     case MIM_F64: ((double *)v->data)[i] = (double)x; break;
     case MIM_I64: ((int64_t *)v->data)[i] = x; break;
