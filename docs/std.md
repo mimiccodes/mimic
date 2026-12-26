@@ -257,6 +257,15 @@ How channels behave:
 | `compress::lzw(b)`, `compress::unlzw(codes)` | LZW with 12-bit codes (0 … 255 the bytes, new strings 256 … 4,095, then the dictionary stays): the codes as `[i64]`. `unlzw` returns a `Result`: `Err` for a code it could not have made |
 | `compress::varints(xs)`, `compress::unvarints(b)` | Numbers as zigzag LEB128: each the difference from the one before, zigzag-mapped, 7 bits a byte, so small steps take one byte. `unvarints` returns a `Result`: `Err` when the bytes end inside a number or one runs past 10 bytes |
 
+### `color`: colors (pure)
+
+A color is a `[u8 × 4]` of red, green, blue and alpha, written `#ff8800` in a program (see [color literals](syntax.md#colors)); its parts read and write as `c.r`, `c.rgb`, `c.a` (swizzles).
+
+| Function | Result |
+|---|---|
+| `color::hex(text)` | The color written in hex digits, with or without `#`: `"#f80"`, `"#f808"`, `"#ff8800"`, `"#ff880080"` (alpha ff when not written); other text stops the program |
+| `color::rgba(r, g, b, a: 255)` | The color of these bytes; a number outside 0 … 255 stops the program |
+
 ### `graph`: graph algorithms (pure)
 
 Nodes are numbered `0` … `n - 1`; edge `e` goes from `from[e]` to `to[e]`, with weight `w[e]` where one is needed. Each function is checked against networkx.
@@ -649,7 +658,7 @@ ui::run(State { count: 0 }, view, update)               // http://localhost:8080
 
 | Element | Settings (named, all optional) |
 |---|---|
-| `ui::column(children)`, `ui::row(children)` | `gap`, `padding`, `align`, `background`, `grow` |
+| `ui::column(children)`, `ui::row(children)` | `gap`, `padding`, `align`, `background`, `grow`, `width`, `height` |
 | `ui::grid(children)` | `columns`, `gap` |
 | `ui::text(content)` | `size`, `weight`, `color`, `strike` |
 | `ui::button(label, on_click: message)` | |
@@ -659,6 +668,8 @@ ui::run(State { count: 0 }, view, update)               // http://localhost:8080
 | `ui::link(label, url)`, `ui::image(url)` | `width`, `height`, `alt` (image) |
 | `ui::spacer()`, `ui::divider()` | |
 | `ui::keyed(key, node)` | `node`, known by `key` among its siblings (see below) |
+
+Sizes (`gap`, `padding`, `size`, `width`, `height`) are a `ui::Size`: a number is so many pixels, and `ui::em(1.5)` (times the font's size), `ui::percent(50)` (of the space around) and `ui::fill` (all of it) are the others; 0 pixels leaves it to the theme. Colors (`color`, `background`) are `[u8 × 4]`, written `#3366ff` (see [color literals](syntax.md#colors)); alpha 0 (`#0000`, the default) leaves it to the theme. A color given as text (`"#888"`, `"red"`) still works in 0.4.7, with a warning, and is an error from 0.4.8.
 
 | Function | Result |
 |---|---|

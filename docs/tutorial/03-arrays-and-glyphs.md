@@ -231,6 +231,32 @@ fn main() {
 9.0
 ```
 
+## Swizzles and colors
+
+A short list is also a vector or a color, and its elements have letters, as in shaders: `x y z w`, or `r g b a`. One to four letters pick elements in any order, repeats included, and give a list of as many (one letter gives the element). On a `let mut` list they are places too:
+
+```mimic run
+module main
+
+fn main() {
+    let mut p: [f64 × 4] = [1 2 3 1]
+    print(p.zyx)
+    p.xy = p.yx
+    p.z += 10
+    print(p)
+    let orange = #ff8800
+    print((orange, orange.rgb, orange.a))
+}
+```
+
+```output
+[3.0 2.0 1.0]
+[2.0 1.0 13.0 1.0]
+([255 136 0 255], [255 136 0], 255)
+```
+
+On a list in registers a swizzle is the elements themselves, renamed: no instruction, no check. `#ff8800` is a color, a `[u8 × 4]` of red, green, blue and alpha (`#rgb`, `#rgba` and `#rrggbbaa` too); given where `[f32 × 4]` or `[f64 × 4]` is declared it is those bytes divided by 255, the form graphics code uses. `color::hex(text)` and `color::rgba(r, g, b)` make one while the program runs.
+
 Arrays with more than one dimension are covered in the [arrays in depth](15-multidimensional-arrays.md) chapter.
 
 Next: [loops and loop words](04-no-loops.md).

@@ -1,0 +1,7 @@
+// expect-error: E0217 `.xz`: `z` is element 2, and this list has 2
+module main
+
+fn main() {
+    let v: [f64 × 2] = [1 2]
+    print(v.xz)
+}
