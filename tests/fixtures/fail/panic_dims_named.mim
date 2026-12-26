@@ -1,0 +1,13 @@
+// expect-panic: in a call of `mul`, the size `k` is 3 in `a` (dimension 1) but 4 in `b` (dimension 0)
+module main
+
+// sizes known only when running: the names checked as the function starts
+
+fn mul(a: [f64 × n × k], b: [f64 × k × m]) -> [f64 × n × m] { a ⊠ b }
+
+fn main() {
+    let r = parse_int("4") else { 0 }
+    let a = ⍳ 6 ¨ (i => 1.0 * i) ⥊ [2 3]
+    let b = ⍳ (r * 2) ¨ (i => 1.0 * i) ⥊ [r 2]
+    print(mul(a, b))
+}
