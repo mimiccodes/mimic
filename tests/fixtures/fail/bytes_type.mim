@@ -1,4 +1,7 @@
-// expect-error: E0401 expected [u8], found [i64]
+// expect-error: E0401 argument `d` of `size`: `300` does not fit in a u8, which holds 0 … 255
 module main
+// a list of whole numbers given where bytes are declared is converted (each
+// checked when running); a number written in it that is no byte is refused
+// when checking
 fn size(d: [u8]) -> i64 { ≢ d }
-fn main() { print(size([1 2 3])) }
+fn main() { print(size([1 2 300])) }
