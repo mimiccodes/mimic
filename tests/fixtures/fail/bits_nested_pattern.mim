@@ -1,0 +1,10 @@
+// expect-error: E0218 a bit pattern is the whole pattern of a `match` arm
+module main
+
+fn main() {
+    let o: Option[[u8]] = Some([1])
+    match o {
+        Some(⟪x⟫) => print(x)
+        _ => print(0)
+    }
+}

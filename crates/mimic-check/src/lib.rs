@@ -945,6 +945,8 @@ pub fn type_code(t: &Type) -> Result<i32, Diag> {
             "bool" => 3,
             "c_char" | "char" => 4,
             "str" | "cstr" => 5,
+            // `u4`, `i12`: whole numbers of any width
+            n if types::Ik::of_name(n).is_some() => 1,
             other => return Err(Diag::new(&C::UNKNOWN_TYPE, format!("unknown type `{other}`"), *s)),
         },
         Type::Array(inner, s) | Type::Sized(inner, _, s) => match &**inner {
@@ -955,6 +957,13 @@ pub fn type_code(t: &Type) -> Result<i32, Diag> {
             Type::Named(n, _) if matches!(n.as_str(), "f32" | "f64") => 7,
             Type::Named(n, _) if n == "bool" => 8,
             Type::Named(n, _) if matches!(n.as_str(), "c64" | "c128") => 16,
+            // (`[u4]`, `[i12]`: lists of the type they are stored as)
+            Type::Named(n, _) if types::Ik::of_name(n).is_some() => match types::Ik::of_name(n).map(|k| k.storage_ty()) {
+                Some(types::Ty::Int(k)) if k == types::Ik::U8 => 10,
+                Some(types::Ty::Int(k)) => 96 + k.dtype(),
+                Some(types::Ty::I32) => 6,
+                _ => 6,
+            },
             _ => return Err(Diag::new(&C::UNSUPPORTED_TYPE, "only arrays of numbers or bools are supported in this version", *s)),
         },
         Type::Ptr(_, s) => return Err(Diag::new(&C::PTR_OUTSIDE_EXTERN, "`ptr[T]` is only allowed in `extern` declarations", *s)),

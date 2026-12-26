@@ -1,0 +1,10 @@
+// expect-error: E0218 `bytes` without a length is the rest: the last segment of a pattern
+module main
+
+fn main() {
+    let d: [u8] = [1 2 3]
+    match d {
+        ⟪a: bytes, b⟫ => print(b)
+        _ => print(0)
+    }
+}

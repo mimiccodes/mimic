@@ -196,7 +196,7 @@ fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }   // a function type
 | `⍉` | `transpose` | 1 | reverse the axes: rows ↔ columns |
 | `⊠` | `matmul` | 2 | matrix product; a vector acts as a row (left) or a column (right) |
 
-`⌈` and `⌊` on their own are max and min. Followed by `/` (`⌈/`, `⌊/`), they are the reductions. Likewise `∧` and `∨` are and and or, and `∧/` and `∨/` reduce a list of booleans (the glyph spellings of `all` and `any`). Like `+/`, every reduction folds the last axis: of a matrix made by `⥊`, each row (`[true false true true] ⥊ [2 2] ▷ ∧/` is `[false true]`). Of numbers, `∧/` and `∨/` ask whether they are not 0.
+`⌈` and `⌊` on their own are max and min. Followed by `/` (`⌈/`, `⌊/`), they are the reductions. Likewise `∧` and `∨` are and and or, and `∧/` and `∨/` reduce a list of booleans (the glyph spellings of `all` and `any`). Like `+/`, every reduction folds the last axis: of a matrix made by `⥊`, or a list of rows written out, each row (`[true false true true] ⥊ [2 2] ▷ ∧/` is `[false true]`). Of numbers, `∧/` and `∨/` ask whether they are not 0.
 
 Arithmetic and comparison broadcast a scalar against a vector, and work elementwise on two vectors of equal length.
 
@@ -337,7 +337,7 @@ Every keyword has a glyph, and every glyph a digraph (`\U` types `⇑`). Words a
 | `●` | `true` | `\1` | `⊢` | `test` | `\H` |
 | `○` | `false` | `\0` | `∀` | `for` (loops, property tests) | `\F` |
 | `⟳` | `while` | `\O` | `↯` | `break` | `\B` |
-| `≝` | `const` | `\c` | | | |
+| `≝` | `const` | `\c` | `⟪ ⟫` | `<< >>` (a binary: [bit syntax](#bit-syntax-bytes-built-and-matched)) | `\(` `\)` |
 | `▷` | `\|>` | `\>` | `→` | `->` | |
 | `⇒` | `=>` | | `⍝` | `//` comment | |
 
@@ -538,6 +538,30 @@ fn route(path: str) -> str {
 * A capture is non-empty, never spans a `/`, and must parse as its type. `"/users/abc"` does not match `{id: i64}`.
 * Two captures need text between them.
 
+## Bit syntax: bytes built and matched
+
+A binary, `⟪…⟫` (words `<<…>>`, digraphs `\(` `\)`), is a list of bytes written as its fields, bit after bit, most significant first, as network and file formats lay them out. The same form builds bytes and takes them apart:
+
+```mimic
+let h = ⟪4: 4, 5: 4, 0, total: 16, src: u32, dst: u32, body: bytes⟫   // a [u8]
+
+match packet {
+    ⟪4: 4, ihl: 4, _: 8, total: 16, rest: bytes⟫ if ihl >= 5 => "IPv4, {total} bytes"
+    ⟪6: 4, _: bytes⟫                                       => "IPv6"
+    _                                                     => "something else"
+}
+
+let ⟪size: u32, "IHDR", w: u32, h: u32, _: bytes⟫ = chunk else { return 0 }
+```
+
+* **Segments** are `value: kind`, or `value` alone for one byte. The kind is a width in bits (`4`, `16`: unsigned), a whole-number type of any width from 1 to 64 bits (`u4`, `i12`, `u16`, `u64`), the same with `le` for little-endian (`u16le`, `i32le`: whole bytes only; big-endian is the default), `f32`/`f64` (`f32le`, `f64le`), `bytes(n)` (n bytes) or `bytes` (the rest). A text, `"IHDR"`, is its bytes.
+* **Building**: each value is any expression; it must fit its segment (`⟪300⟫` stops the program: `a u8 segment cannot hold 300`; mask to keep the low bits, `n & 0xFF`), a signed segment keeps the value's two's complement bits, and a `bytes` segment is a `[u8]` (of `n` bytes for `bytes(n)`). The result is a `[u8]`.
+* **Matching**, in a `match` arm, an `if let` or a `let`: each value is a name to bind, `_` to skip, or a number or text the bytes must hold. A name is bound as the smallest sized type holding its width (`u4` → `u8`, `13` bits → `u16`, `i12` → `i16`, `f32` → `f32`), a `bytes` segment as a `[u8]`. Sizes may use names bound before them in the pattern, and any expression: `size: u16, data: bytes(size)`, `ihl: 4, _: bytes(4 * (ihl - 5))`. A pattern without `bytes` at its end matches exactly that many bytes.
+* **A failed match** goes on to the next arm (a `match` on bytes needs a final `_`); `let … else { … }` runs its block, which must leave; a plain `let` stops the program with what it expected and found: `the bit pattern on line 7 does not match: 16 bytes given, it needs at least 20`.
+* **Whole bytes**: a binary is a whole number of bytes, and a `bytes` segment starts on a byte (E0218). A segment is at most 64 bits and, unaligned, spans at most 8 bytes.
+* **Speed**: the length is checked once for all the segments at fixed places and once after each `bytes(n)`, not per field; each field is one to eight byte reads shifted and masked, which the compiler joins into word loads.
+* **`<<` and `>>`**: written as words, `<<` starts a binary only where an expression or a pattern starts (after `=`, `(`, `,`, `=>`, `{`, an operator, a keyword or at the start of a line); after a value it shifts, and `(<<)` is the shift as a function. Right inside a binary written `<<…>>`, `>>` ends it, so a shift there goes in parentheses: `<<(x >> 4): 4, x: 4>>`; nested `>>>>` ends two. Inside a list written out, elements that are binaries are separated by commas: `[a, <<b: 8>>]` (`[a <<b …]` shifts). Written `⟪…⟫` none of this applies.
+
 ## Named and default arguments
 
 ```mimic
@@ -554,6 +578,8 @@ label(size: 9, text: "y")   // named arguments in any order
 ## Lists of anything
 
 Array literals can hold strings, records or other arrays: `["ada" "bob"]`, `[u, older]`. Indexing and `¨` work on them as usual, and their element types are tracked statically, so `users[0].age` is checked at compile time.
+
+A list of rows of numbers or truth values written out (`[[1 2] [3 4]]`, `[[true false] [true true]]`) works row by row, as a matrix made by `⥊` does: arithmetic with a number or with another such list (`n + 1`, `n * n`), a comparison with one number (`m == false`), and every fold of each row (`[[1 2] [3 4]] ▷ +/` is `[3 7]`, `[[true false] [true true]] ▷ ∧/` is `[false true]`, as `all` is). `==` and `≠` between two lists of rows compare whole rows. A list of texts compared with one text compares each element with it (`["a" "b"] == "a"` is `[true false]`).
 
 ## Types (annotations)
 
@@ -609,6 +635,8 @@ print((c.bgr, p.www))                // ([0 136 255], [1.0 1.0 1.0])
 * **Conversions.** A value goes where a wider type is declared (a `let`, a parameter, a field, a result) as it is: `let n: i64 = a` of a `u16`, a `[u8]` given to `[i64]`. A value of a wider type given where a narrower one is declared is converted and checked: one the type cannot hold stops the program (`a u16 cannot hold 70000`), as `bytes::from` does and as `i32` always did; mask first to keep the low bits (`let lo: u16 = n & 0xFFFF`). A number written in the program that the declared type cannot hold is an error when checking (E0401: `let x: u8 = 300`, `[1 70000]` given to a `[u16]`). An `i64` and a `u64` convert into each other by their bit pattern, as in C (neither holds all of the other's values, and hashing code moves between them), so a `u64` above 2^63 is written in hexadecimal: `0xcbf29ce484222325`; `-1` written for a `u64` is an error.
 * **Bytes.** `u8` is the byte. An element of a `[u8]` (`b[i]`, what `¨` hands a function over one, `+/`) reads as an `i64` from 0 to 255, as before, so `b[i] << 24` and `+/ bytes` count past 255; a `u8` of its own (`let x: u8 = …`, a field, a parameter) wraps as the other types do. Arithmetic on a whole `[u8]` gives an `[i64]`, and that list given where `[u8]` is declared is stored as bytes again (each checked to be 0 … 255): `let lit: [u8] = pixels + 40` is computed and written as bytes in one fused loop.
 * **In fused code and SIMD.** Maps and elementwise arithmetic over lists of sized numbers run in fused loops reading and writing each element at its width (LLVM vectorises them in lanes of that width), and `xs ¨ f` with `f` on sized numbers has a vector version as for `i32`. The `u64` operations that are unsigned (above) run one element at a time.
+* **Any width.** `u1` … `u64` and `i1` … `i63` (`u4`, `u3`, `i12`) are types too, for header fields and flags: a value of one is stored in the next of 8, 16, 32 or 64 bits and computed on there (`u4 + u4` is a `u8`), and a value given to one (a `let`, a parameter, a field, a result) is checked against its own range: `a u3 cannot hold 8`, and a constant that cannot fit is E0401. A list of them (`[u4]`) is a list of the type they are stored as.
+* **In records** a field of a sized type is held as a raw number in the record, as `i64`, `f64` and `bool` fields are, not as a box of its own.
 
 ### Complex numbers: `c128` and `c64`
 

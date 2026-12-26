@@ -108,9 +108,12 @@ typedef struct {
     int32_t nfields;
     const char *const *fields; /* record field names (NULL for variants) */
     /* fields stored as raw 8-byte numbers instead of handles (bit i: field
-     * i): i64, f64 (fbits) or bool (bbits, 0/1); the program's own types */
+     * i): i64, f64 (fbits) or bool (bbits, 0/1); both fbits and bbits: a
+     * u64 (the other sized whole numbers are stored as i64s); the program's
+     * own types */
     uint64_t raw, fbits, bbits;
 } mim_desc;
+#define MIM_SLOT_U64(d, i) (((((d)->fbits & (d)->bbits) >> (i)) & 1) != 0)
 
 /* The standard library's type descriptors, defined by each compiled program.
  * On Windows they are weak: a program that never uses one (a raw `.mnet`)
@@ -2789,6 +2792,39 @@ int64_t mim_equal(const mim_val *a, const mim_val *b);
 static mim_val *scalar_at(const mim_val *xs, int64_t i);
 static mim_val *slot_get(const mim_val *o, int64_t i);
 
+/* a list whose elements are all lists of numbers or truth values (not texts),
+ * or lists of such lists: rows, as `[[1 2] [3 4]]` */
+static int rows_of_numbers(const mim_val *v) {
+    if (v->dtype != MIM_BOXED || v->rank != 1 || v->len == 0) return 0;
+    for (int64_t i = 0; i < v->len; i++) {
+        const mim_val *e = ((mim_val *const *)v->data)[i];
+        if (!e) return 0;
+        if (IS_HANDLES(e)) { if (!rows_of_numbers(e)) return 0; }
+        else if (e->rank == 0 || e->dtype == MIM_CHAR) return 0;
+    }
+    return 1;
+}
+static int plain_number(const mim_val *v) { return !IS_HANDLES(v) && v->rank == 0 && v->dtype != MIM_CHAR; }
+
+static mim_val *reduce(int prim, mim_val *a);
+mim_val *mim_binop(int32_t op, mim_val *a, mim_val *b);
+/* each row of a list of rows reduced (prim >= 0) or combined by op, packed as a literal would be */
+static mim_val *each_row(mim_val *a, mim_val *b, int ra, int rb, int32_t op, int prim) {
+    int64_t n = ra ? a->len : b->len;
+    mim_val **out = malloc((size_t)n * sizeof *out);
+    if (!out) mim_panic("out of memory");
+    for (int64_t i = 0; i < n; i++) {
+        mim_val *ea = ra ? ((mim_val **)a->data)[i] : a;
+        if (prim >= 0) { out[i] = reduce(prim, ea); continue; }
+        mim_val *eb = rb ? ((mim_val **)b->data)[i] : b;
+        out[i] = mim_binop(op, ea, eb);
+    }
+    mim_val *r = mim_array_lit(n, out);
+    for (int64_t i = 0; i < n; i++) mim_release(out[i]);
+    free(out);
+    return r;
+}
+
 static mim_val *cplx_binop(int op, mim_val *a, mim_val *b);
 mim_val *mim_binop(int32_t op, mim_val *a, mim_val *b) {
     need(a, "operator");
@@ -2806,6 +2842,16 @@ mim_val *mim_binop(int32_t op, mim_val *a, mim_val *b) {
         return mim_bool(op == OP_LT ? c < 0 : op == OP_LE ? c <= 0 : op == OP_GT ? c > 0 : c >= 0);
     }
     if (IS_HANDLES(a) || IS_HANDLES(b)) {
+        /* a list of rows of numbers (`[[1 2] [3 4]]`, `[[bool]]`) works row by
+         * row, as a matrix made by ⥊ does: with one number on the other side,
+         * or, for arithmetic, with another list of rows of the same length.
+         * Two lists of rows compared with == / != still compare whole rows. */
+        int ra = rows_of_numbers(a), rb = rows_of_numbers(b);
+        int eqop = op == OP_EQ || op == OP_NE;
+        if ((ra && (rb ? !eqop : plain_number(b))) || (rb && !ra && plain_number(a))) {
+            if (ra && rb && a->len != b->len) mim_panic("length mismatch: lists of rows of different lengths");
+            return each_row(a, b, ra, rb, op, -1);
+        }
         /* == / != compare records, variants, tuples and maps as whole values;
          * on two lists (or a list and one value) they compare elementwise */
         if (op != OP_EQ && op != OP_NE) mim_panic("arithmetic is not defined on records or lists of values");
@@ -2813,11 +2859,15 @@ mim_val *mim_binop(int32_t op, mim_val *a, mim_val *b) {
             int eq = (int)mim_equal(a, b);
             return mim_bool(op == OP_EQ ? eq : !eq);
         }
-        if (a->rank == 1 && b->rank == 1 && a->len != b->len) mim_panic("length mismatch in ==");
-        int64_t n = a->rank == 1 ? a->len : b->len;
+        /* a text next to a list of texts (or of other values) is one value,
+         * compared with each element: `["a" "b"] == "a"` */
+        int wa = a->rank == 1 && !(a->dtype == MIM_CHAR && IS_HANDLES(b));
+        int wb = b->rank == 1 && !(b->dtype == MIM_CHAR && IS_HANDLES(a));
+        if (wa && wb && a->len != b->len) mim_panic("length mismatch in ==");
+        int64_t n = wa ? a->len : b->len;
         mim_val *r = alloc(MIM_BOOL, 1, n);
         for (int64_t i = 0; i < n; i++) {
-            mim_val *ea = a->rank == 1 ? scalar_at(a, i) : a, *eb = b->rank == 1 ? scalar_at(b, i) : b;
+            mim_val *ea = wa ? scalar_at(a, i) : a, *eb = wb ? scalar_at(b, i) : b;
             int eq = (int)mim_equal(ea, eb);
             if (ea != a) mim_release(ea);
             if (eb != b) mim_release(eb);
@@ -3183,6 +3233,7 @@ static mim_val *slot_get(const mim_val *o, int64_t i) {
         return f;
     }
     uint64_t bits = ((const uint64_t *)o->data)[i];
+    if (MIM_SLOT_U64(o->desc, i)) return mim_intk(MIM_U64, (int64_t)bits);
     if ((o->desc->fbits >> i) & 1) {
         double x;
         memcpy(&x, &bits, sizeof x);
@@ -3206,7 +3257,9 @@ static void slot_init(mim_val *o, int64_t i, mim_val *v) {
         mim_panic(buf);
     }
     uint64_t bits;
-    if ((o->desc->fbits >> i) & 1) {
+    if (MIM_SLOT_U64(o->desc, i)) {
+        bits = (uint64_t)geti(v, 0);
+    } else if ((o->desc->fbits >> i) & 1) {
         double x = IS_FLOAT(v->dtype) ? getf(v, 0) : (double)geti(v, 0);
         memcpy(&bits, &x, sizeof bits);
     } else if ((o->desc->bbits >> i) & 1) {
@@ -3647,6 +3700,8 @@ static void reduce_rows_range(void *vc, int64_t lo, int64_t hi) {
 
 static mim_val *cplx_reduce(int prim, mim_val *a);
 static mim_val *reduce(int prim, mim_val *a) {
+    /* +/ ×/ ⌈/ ⌊/ on a list of rows reduce each row, as on a matrix */
+    if (rows_of_numbers(a)) return each_row(a, NULL, 1, 0, 0, prim);
     if (IS_HANDLES(a)) mim_panic("cannot reduce a list of records/strings/lists with an arithmetic primitive");
     if (a->rank == 0) { mim_retain(a); return a; }
     if (__builtin_expect(IS_CPLX(a->dtype), 0)) return cplx_reduce(prim, a);

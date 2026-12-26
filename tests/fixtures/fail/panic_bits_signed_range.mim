@@ -1,0 +1,7 @@
+// expect-panic: an i4 segment cannot hold -9
+module main
+
+fn main() {
+    let v = -9
+    print(⟪v: i4, 0: 4⟫)
+}
