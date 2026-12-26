@@ -1071,14 +1071,18 @@ fn where_code_runs() {
     // a matrix product, of record fields too: how it runs ("nothing to
     // decide" before, reported by a user)
     let m = dir.join("m.mim");
-    std::fs::write(&m, "module main\n\ntype L = { w: [f64], b: [f64] }\n\nfn forward(l: L, x) {\n    l.w ⊠ x\n}\n\nfn main() {\n    let l = L { w: ⍳ 4 ¨ (i => 1.0 * i) ⥊ [2 2], b: [0.0 0.0] }\n    print(forward(l, ⍳ 4 ¨ (i => 2.0 * i) ⥊ [2 2]))\n}\n").unwrap();
+    // (the field declared a matrix: `[f64]` was a warning in 0.4.6, an
+    // error since 0.4.7)
+    std::fs::write(&m, "module main\n\ntype L = { w: [f64 × _ × _], b: [f64] }\n\nfn forward(l: L, x) {\n    l.w ⊠ x\n}\n\nfn main() {\n    let l = L { w: ⍳ 4 ¨ (i => 1.0 * i) ⥊ [2 2], b: [0.0 0.0] }\n    print(forward(l, ⍳ 4 ¨ (i => 2.0 * i) ⥊ [2 2]))\n}\n").unwrap();
     let out = mimic().args(["why", "forward", "--in"]).arg(&m).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("l.w ⊠ x") && text.contains("matrix product") && text.contains("BLAS"), "{text}");
-    // (a matrix in a field declared `[f64]`: compiles as before, with a
-    // warning, 0.4.6; an error in 0.4.7)
+    // a matrix in a field declared `[f64]`: an error (a warning in 0.4.6)
+    let ml = dir.join("ml.mim");
+    std::fs::write(&ml, "module main\n\ntype L = { w: [f64], b: [f64] }\n\nfn main() {\n    let l = L { w: ⍳ 4 ¨ (i => 1.0 * i) ⥊ [2 2], b: [0.0 0.0] }\n    print(l.b)\n}\n").unwrap();
+    let out = mimic().arg("check").arg(&ml).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("warning[E0401]") && err.contains("declare it `[f64 × _ × _]`; this becomes an error in 0.4.7"), "{err}");
+    assert!(!out.status.success() && err.contains("error[E0401]") && err.contains("declare it `[f64 × _ × _]`"), "{err}");
     // a transposed operand, written in place or through a `let` used once
     // by the product: read in place, the transposed copy never made
     let t = dir.join("t.mim");

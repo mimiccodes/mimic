@@ -253,7 +253,37 @@ The compiler knows the type of what `⥊`, `⍉`, `⊠`, `⌹` and `linalg::` ma
 * a list of rows, `[[1.0 2.0] [3.0 4.0]]`, which is held differently: make it with `⥊`, or declare the parameter `[[f64]]`;
 * `a ⊠ b` where `a`'s columns and `b`'s rows are both known and differ, and an index written as a number outside a known size.
 
-A matrix given where a list, `[f64]`, is declared (a field, a parameter, a `let`, a result) still compiles, with a warning to declare it `[f64 × _ × _]`. In 0.4.7 that becomes an error.
+A matrix given where a list, `[f64]`, is declared (a field, a parameter, a `let`, a result) is refused too: declare it `[f64 × _ × _]`.
+
+### Naming the sizes
+
+A function can name a size instead of writing `_`. The same name in two places says the two sizes agree, and in the body the name is the size, a whole number:
+
+```mimic run
+module main
+
+fn mul(a: [f64 × n × k], b: [f64 × k × m]) -> [f64 × n × m] { a ⊠ b }
+
+fn trace(m: [f64 × n × n]) -> f64 { +/ (⍳ n ¨ (i => m[i, i])) }
+
+fn dot(a: [f64 × n], b: [f64 × n]) -> f64 { +/ (a × b) }
+
+fn main() {
+    let a = [1.0 2.0 3.0 4.0 5.0 6.0] ⥊ [2 3]
+    let b = [1.0 0.0 0.0 1.0 1.0 1.0] ⥊ [3 2]
+    print(⍴ mul(a, b))
+    print(trace(mul(a, b)))
+    print(dot([1.0 2.0 3.0], [4.0 5.0 6.0]))
+}
+```
+
+```output
+[2 2]
+15.0
+32.0
+```
+
+`mul(a, a)` is refused before the program runs: `k` would be 3 for `a`'s columns and 2 for its rows. When the sizes are known only as the program runs, they are checked once as the function starts, and a mismatch stops the program with both sizes. The result's names come from the parameters, so `mul` of a 2×3 and a 3×2 matrix is known to be 2×2; a name in the result that no parameter names is an error. Two different names are two sizes that need not agree, so `a ⊠ b` of two `[f64 × n × k]` is refused: `⊠` needs `k` and `n` to be one size.
 
 ## Limits for now
 

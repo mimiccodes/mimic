@@ -3119,7 +3119,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let b = self.boxed(v)?;
             let V::P(p, _) = b else { return Ok(b) };
             let i64t = self.ctx.i64_type();
-            let dims = types::shape_dims(id);
+            let dims = types::known_dims(id);
             let dt = match el {
                 El::F64 => 1,
                 El::Bool => 2,
@@ -3129,7 +3129,7 @@ impl<'ctx> Cg<'ctx, '_> {
             // compare, the runtime called only when they differ)
             let f = self.cur_fn.unwrap();
             let (check, done) = (self.ctx.append_basic_block(f, "shape_check"), self.ctx.append_basic_block(f, "shape_ok"));
-            if types::shape_dims(id).iter().all(|d| *d == 0) {
+            if types::known_dims(id).iter().all(|d| *d == 0) {
                 let look = self.ctx.append_basic_block(f, "shape_look");
                 let null = self.b.build_is_null(p, "").s()?;
                 self.b.build_conditional_branch(null, check, look).s()?;
@@ -3237,7 +3237,7 @@ impl<'ctx> Cg<'ctx, '_> {
     fn check_shape(&self, p: PointerValue<'ctx>, t: Ty, what: &str, loose: bool) -> R<()> {
         let Ty::Shaped(id) = t else { return Ok(()) };
         let i64t = self.ctx.i64_type();
-        let dims: Vec<_> = types::shape_dims(id).iter().map(|d| i64t.const_int(*d as u64, false)).collect();
+        let dims: Vec<_> = types::known_dims(id).iter().map(|d| i64t.const_int(*d as u64, false)).collect();
         let arr = i64t.const_array(&dims);
         let g = self.module.add_global(arr.get_type(), None, "mim.dims");
         g.set_linkage(Linkage::Internal);
@@ -10872,6 +10872,35 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.chars_alt = chars_alt;
                 self.call_user(id(e), fid, vals)
             }
+            // `(⍴ m)[k]` of an array of rank 2 or more, k a number written
+            // in the program below its rank: dimension k read from the
+            // array, no list of its dimensions made (a function naming its
+            // dimensions, `[f64 × n × k]`, reads them so as it starts)
+            ExprKind::Index { base, index }
+                if let (ExprKind::Prim { prim: mimic_syntax::glyphs::Prim::Shape, args }, ExprKind::Int(k)) = (&base.kind, &index.kind)
+                    && args.len() == 1
+                    && let Ty::Shaped(sid) = self.ty_of(&args[0])
+                    && *k >= 0
+                    && (*k as usize) < types::shape_dims(sid).len()
+                    && ty.is_unboxed() =>
+            {
+                let k = *k as u64;
+                let b = self.expr(&args[0])?;
+                let b = self.boxed(b)?;
+                let V::P(p, _) = b else { return Err("internal compiler error: a matrix not on the heap".into()) };
+                let (i32t, i64t) = (self.ctx.i32_type(), i64t);
+                let known = types::known_dims(sid)[k as usize];
+                let d = if known > 0 {
+                    i64t.const_int(known as u64, false)
+                } else {
+                    let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+                    let desc = self.b.build_load(self.ptr, self.b.build_struct_gep(hdr, p, 4, "").s()?, "dims").s()?.into_pointer_value();
+                    let dp = unsafe { self.b.build_in_bounds_gep(i64t, desc, &[i64t.const_int(k, false)], "").s()? };
+                    self.b.build_load(i64t, dp, "dim").s()?.into_int_value()
+                };
+                self.drop_tmp(b)?;
+                self.as_ty(V::I(d), ty, "dimension")
+            }
             // `cs[i]` of a chars view (chars.rs): the letter of its byte i
             // m[i, j] of an array of rank 2 or more, one index per
             // dimension: each checked against its dimension (one written in
@@ -10882,7 +10911,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     && ix.iter().all(|x| self.ty_of(x) == Ty::I64)
                     && ty.is_unboxed() =>
             {
-                let (el, dims) = (types::shape_el(sid), types::shape_dims(sid));
+                let (el, dims) = (types::shape_el(sid), types::known_dims(sid));
                 let b = self.expr(base)?;
                 let b = self.boxed(b)?;
                 let V::P(p, _) = b else { return Err("internal compiler error: a matrix not on the heap".into()) };

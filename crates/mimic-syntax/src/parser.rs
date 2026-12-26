@@ -26,6 +26,8 @@ use crate::{Diag, Span};
 
 #[path = "bits.rs"]
 mod bits;
+#[path = "dims.rs"]
+mod dims;
 
 /// The element types an array of rank 2 or more (`[f64 × _ × _]`) holds.
 const SHAPED_ELEMS: &[&str] = &["i64", "f64", "bool", "i8", "i16", "u8", "u16", "u32", "u64", "isize", "usize"];
@@ -195,7 +197,7 @@ fn prim_expr(prim: Prim, mut args: Vec<Expr>, span: Span) -> Expr {
 
 pub fn parse_file(src: &str) -> Result<File, Diag> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new() };
+    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), dims_ok: false };
     p.file()
 }
 
@@ -363,7 +365,7 @@ fn place(target: Expr, value: Expr, span: Span) -> PResult<Stmt> {
 
 pub fn parse_expr(src: &str) -> Result<Expr, Diag> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new() };
+    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), dims_ok: false };
     p.skip_newlines();
     let e = p.expr()?;
     p.skip_newlines();
@@ -391,6 +393,8 @@ pub(crate) struct Parser {
     bit_pats: Vec<(String, bits::BitPat)>,
     /// Statements a statement adds after itself (`let ⟪…⟫ = data`)
     extra: Vec<Stmt>,
+    /// The type being read may name its dimensions (`[f64 × n × k]`)
+    dims_ok: bool,
 }
 
 type PResult<T> = Result<T, Diag>;
@@ -888,7 +892,7 @@ impl Parser {
                 return Err(Diag::new(&C::PARAM_RULES, "parameters are immutable; bind a `let mut` copy inside the body", s));
             }
             let (pn, ps) = self.decl_ident()?;
-            let ty = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
+            let ty = if self.eat(&Tok::Colon) { Some(self.dims_ty()?) } else { None };
             let default = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
             if default.is_none() && params.iter().any(|p: &Param| p.default.is_some()) {
                 self.nl_ignore -= 1;
@@ -901,7 +905,7 @@ impl Parser {
         }
         self.nl_ignore -= 1;
         self.expect(&Tok::RParen)?;
-        let ret = if self.eat(&Tok::Arrow) { Some(self.ty()?) } else { None };
+        let ret = if self.eat(&Tok::Arrow) { Some(self.dims_ty()?) } else { None };
         // contracts: `requires cond` and `ensures cond` lines before the body
         let (mut requires, mut ensures) = (Vec::new(), Vec::new());
         loop {
@@ -922,7 +926,9 @@ impl Parser {
                 }
             }
         }
-        let body = self.block()?;
+        let mut body = self.block()?;
+        // named dimensions: bound and checked as the function starts
+        dims::prologue(&name, &params, ret.as_ref(), &mut body)?;
         Ok(FnDecl { name, type_params, is_pub, params, ret, body, export_c: false, requires, ensures, is_const: false, span: start })
     }
 
@@ -950,8 +956,20 @@ impl Parser {
         Ok(out)
     }
 
+    /// A type where a dimension may be named (`[f64 × n × k]`): a
+    /// function's parameter or result.
+    fn dims_ty(&mut self) -> PResult<Type> {
+        self.dims_ok = true;
+        let t = self.ty();
+        self.dims_ok = false;
+        t
+    }
+
     fn ty(&mut self) -> PResult<Type> {
         let s = self.span();
+        // (names for dimensions only at the top of a parameter's or the
+        // result's type, not inside another type)
+        let dims_ok = std::mem::replace(&mut self.dims_ok, false);
         if self.eat(&Tok::LBracket) {
             let inner = self.ty()?;
             if self.eat(&Tok::Colon) {
@@ -962,23 +980,37 @@ impl Parser {
             // `[i64 × 9]` (`[i64 * 9]`): the length in the type
             // `[f64 × _ × _]`, `[f64 × 3 × 3]`: an array of rank 2 or more
             // (made by `⥊`), each dimension a whole number or `_` (not known)
+            // `[f64 × n × k]`, `[f64 × n]`: dimensions named (in a function's
+            // parameters and result), the same name for sizes that agree
             if self.at(&Tok::Star) {
-                let mut dims: Vec<u64> = Vec::new();
+                let mut dims: Vec<Dim> = Vec::new();
                 while self.eat(&Tok::Star) {
                     let at = self.span();
                     match self.peek_tok().tok.clone() {
-                        Tok::Int(n) if n >= 1 => dims.push(n as u64),
+                        Tok::Int(n) if n >= 1 => dims.push(Dim::Size(n as u64)),
                         Tok::Int(_) => return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list holds at least one element", at)),
-                        Tok::Ident(u) if u == "_" => dims.push(0),
-                        _ => return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list's length is a whole number: `[i64 × 9]` (an array's dimension also `_`: `[f64 × _ × _]`)", at)),
+                        Tok::Ident(u) if u == "_" => dims.push(Dim::Any),
+                        Tok::Ident(n) if n.starts_with(|c: char| c.is_ascii_lowercase()) && !n.contains("::") => {
+                            if !dims_ok {
+                                return Err(Diag::new(
+                                    &C::BAD_SIZED_LIST,
+                                    format!("a dimension is named (`{n}`) only in a function's parameters and result: `fn f(m: [f64 × {n} × {n}]) -> [f64 × {n}]`; write a number or `_` here"),
+                                    at,
+                                ));
+                            }
+                            dims.push(Dim::Name(n))
+                        }
+                        _ => return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list's length is a whole number: `[i64 × 9]` (an array's dimension also `_` or a name: `[f64 × _ × _]`, `[f64 × n × k]`)", at)),
                     }
                     self.next();
                 }
                 self.expect(&Tok::RBracket)?;
                 let sp = s.to(self.prev_span());
-                return Ok(match dims[..] {
-                    [0] => Type::Array(Box::new(inner), sp),
-                    [n] => Type::Sized(Box::new(inner), n, sp),
+                return Ok(match &dims[..] {
+                    [Dim::Any] => Type::Array(Box::new(inner), sp),
+                    [Dim::Size(n)] => Type::Sized(Box::new(inner), *n, sp),
+                    // (a list whose length is named: any elements)
+                    [Dim::Name(_)] => Type::Shaped(Box::new(inner), dims, sp),
                     _ => {
                         if !matches!(&inner, Type::Named(n, _) if SHAPED_ELEMS.contains(&n.as_str())) {
                             return Err(Diag::new(&C::BAD_SIZED_LIST, format!("an array of {} dimensions holds numbers or truth values (`i64`, `f64`, `bool`), not `{inner}`", dims.len()), inner.span()));
