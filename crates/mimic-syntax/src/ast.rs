@@ -669,27 +669,19 @@ impl Block {
     /// Every name this block binds anywhere inside it (lets, lambda and arms
     /// parameters, pattern bindings).
     pub fn bound_names(&self, out: &mut Vec<String>) {
-        for s in &self.stmts {
-            match s {
-                Stmt::Let { name, .. } | Stmt::LetElse { name, .. } => out.push(name.clone()),
-                Stmt::LetTuple { names, .. } => out.extend(names.iter().cloned()),
-                _ => {}
-            }
-            if let Stmt::LetElse { els, .. } = s {
-                els.bound_names(out);
-            }
-            if let Stmt::While { body, .. } = s {
-                body.bound_names(out);
-            }
-        }
+        // (the block's own statements, then every expression inside it
+        // once: a nested block's statements where the walk meets it. A
+        // nested block walked again for each block around it made this
+        // exponential in how deeply blocks nest)
+        self.stmt_names(out);
         self.walk(&mut |e| match &e.kind {
             ExprKind::Lambda { params, .. } => out.extend(params.iter().cloned()),
             ExprKind::Arms { params, body } => {
                 out.extend(params.iter().map(|(n, _)| n.clone()));
-                body.bound_names(out);
+                body.stmt_names(out);
             }
-            ExprKind::Block(b) | ExprKind::Unsafe(b) => b.bound_names(out),
-            ExprKind::If { then, .. } => then.bound_names(out),
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => b.stmt_names(out),
+            ExprKind::If { then, .. } => then.stmt_names(out),
             ExprKind::Match { arms, .. } => {
                 for a in arms {
                     a.pat.bound_names(out);
@@ -697,6 +689,25 @@ impl Block {
             }
             _ => {}
         });
+    }
+
+    /// The names this block's own statements bind, and those of the blocks
+    /// inside its statements (a `let … else`'s, a loop's body), not of the
+    /// blocks inside its expressions.
+    fn stmt_names(&self, out: &mut Vec<String>) {
+        for s in &self.stmts {
+            match s {
+                Stmt::Let { name, .. } | Stmt::LetElse { name, .. } => out.push(name.clone()),
+                Stmt::LetTuple { names, .. } => out.extend(names.iter().cloned()),
+                _ => {}
+            }
+            if let Stmt::LetElse { els, .. } = s {
+                els.stmt_names(out);
+            }
+            if let Stmt::While { body, .. } = s {
+                body.stmt_names(out);
+            }
+        }
     }
 }
 

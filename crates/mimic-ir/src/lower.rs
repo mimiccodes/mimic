@@ -14,6 +14,8 @@ enum JoinPiece<'e> {
     Take(&'e Expr, &'e Expr),
     Drop(&'e Expr, &'e Expr),
     Short(&'e Expr, u32),
+    /// `bytes::from([x, y, …])` in a join of bytes: each number a byte
+    Nums(&'e [Expr]),
 }
 
 /// The first value number a lazy `let` stands for in `env` (lower ones are
@@ -1685,6 +1687,24 @@ impl Lower<'_> {
                     // a number converted to the sized whole number declared
                     // (`let b: u8 = x & 255`, checked): the old path's conversion
                     let to_list = |t: Ty| matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_) | mimic_check::types::El::I64 | mimic_check::types::El::F64, 0)));
+                    // `let b: [u8] = ⍳ n ¨ (k => …)`: the map written as bytes
+                    // in its own loop, each value checked (as the old path's
+                    // fused loop does), not made as numbers and converted
+                    if ty.is_some()
+                        && lt == Some(Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)))
+                        && vt == Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0))
+                    {
+                        let (mark, env_mark) = (r.insts.len(), self.env.len());
+                        if let Some(t) = self.tree(r, value).filter(|t| !matches!(t, Tree::Leaf(..)))
+                            && let Some(lt) = lt
+                        {
+                            let v = self.emit(r, lt, Op::Map(t), value.span);
+                            self.env.push((name.clone(), v, lt));
+                            continue;
+                        }
+                        r.insts.truncate(mark);
+                        self.env.truncate(env_mark);
+                    }
                     // (a number of one kind given to another: converted here)
                     if ty.is_some()
                         && let Some(lt) = lt
@@ -2850,6 +2870,18 @@ impl Lower<'_> {
             if top {
                 return None;
             }
+            // (bytes written out: `bytes::from([x, y])`, numbers of i64)
+            if let ExprKind::Call { callee, args } = &e.kind
+                && matches!(&callee.kind, ExprKind::Path(p) if p.len() == 2 && p[0] == "bytes" && p[1] == "from")
+                && let [a] = args.as_slice()
+                && let ExprKind::Array(xs) = &a.kind
+                && !xs.is_empty()
+                && xs.iter().all(|x| lw.ty(x) == Some(Ty::I64))
+                && list == Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0))
+            {
+                out.push(JoinPiece::Nums(xs));
+                return Some(());
+            }
             match &e.kind {
                 ExprKind::Prim { prim: p @ (Prim::Take | Prim::Drop), args } if args.len() == 2 && lw.ty(&args[0])? == list && lw.ty(&args[1])? == Ty::I64 => {
                     out.push(if *p == Prim::Take { JoinPiece::Take(&args[0], &args[1]) } else { JoinPiece::Drop(&args[0], &args[1]) });
@@ -2866,8 +2898,8 @@ impl Lower<'_> {
         let mut out = Vec::new();
         walk(self, e, list, true, &mut out)?;
         if list == bytes {
-            // (bytes: whole lists only)
-            return out.iter().all(|p| matches!(p, JoinPiece::Whole(_))).then_some(out);
+            // (bytes: whole lists and bytes written out)
+            return out.iter().all(|p| matches!(p, JoinPiece::Whole(_) | JoinPiece::Nums(_))).then_some(out);
         }
         let worth = out.iter().any(|p| matches!(p, JoinPiece::Take(..) | JoinPiece::Drop(..))) || matches!(out.first(), Some(JoinPiece::Short(..)));
         worth.then_some(out)
@@ -3592,6 +3624,11 @@ impl Lower<'_> {
                             let v = self.expr(r, x)?;
                             for k in 0..n {
                                 ps.push(crate::Piece::Num(self.emit(r, Ty::I64, Op::Get(v, k), x.span)));
+                            }
+                        }
+                        JoinPiece::Nums(xs) => {
+                            for x in xs {
+                                ps.push(crate::Piece::Num(self.expr(r, x)?));
                             }
                         }
                     }

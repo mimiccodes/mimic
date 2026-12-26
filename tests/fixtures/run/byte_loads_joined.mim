@@ -1,0 +1,36 @@
+module main
+
+// Bytes read one after another and joined by shifts into a big-endian
+// number, after a length test that covers them: read as one load of 2, 4
+// or 8 bytes and a byte swap. Without such a test, or with gaps or other
+// shifts, each byte is read and checked as before; the results are the same.
+
+fn u16_at(d: [u8], i: i64) -> i64 {
+    if ≢ d >= i + 2 and i >= 0 { (d[i] << 8) | d[i + 1] } else { -1 }
+}
+
+fn u32_at(d: [u8]) -> i64 {
+    if ≢ d >= 8 { (d[4] << 24) | (d[5] << 16) | (d[6] << 8) | d[7] } else { -1 }
+}
+
+fn u64_first(d: [u8]) -> i64 {
+    if ≢ d >= 8 {
+        (d[0] << 56) | (d[1] << 48) | (d[2] << 40) | (d[3] << 32) | (d[4] << 24) | (d[5] << 16) | (d[6] << 8) | d[7]
+    } else { -1 }
+}
+
+// little-endian order and no length test: byte by byte
+fn le16(d: [u8]) -> i64 { d[0] | (d[1] << 8) }
+
+fn main() {
+    let d: [u8] = [1 2 3 4 0xDE 0xAD 0xBE 0xEF 9]
+    print(u16_at(d, 0))
+    print(u16_at(d, 7))
+    print(u16_at(d, 8))
+    print(u32_at(d))
+    print(u64_first(d))
+    print(le16(d))
+    let b: [u8] = ⍳ 6 ¨ (k => k * 50)
+    print(b)
+    print(u16_at(b, 4))
+}

@@ -1354,6 +1354,17 @@ mim_val *mim_join_u8(const mim_piece *ps, int64_t np) {
     return r;
 }
 
+/* the elements of `xs`, a list given as bytes, written as bytes at `dst`
+ * (a binary built with a list that is not bytes): each checked */
+void mim_bytes_into(mim_val *xs, uint8_t *dst) {
+    int64_t len = dim_of(xs, 0);
+    for (int64_t j = 0; j < len; j++) {
+        int64_t x = geti(xs, j);
+        if (x < 0 || x > 255) mim_byte_fail(x, j);
+        dst[j] = (uint8_t)x;
+    }
+}
+
 /* the same list made in `buf`, a stack block of `cap` numbers (escape
  * analysis: a list that stays in its function), laid out as a list on the
  * heap with its count immortal; a longer one is made on the heap */

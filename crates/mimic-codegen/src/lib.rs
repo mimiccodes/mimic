@@ -407,6 +407,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         ir_ranges0: std::collections::HashMap::new(),
         ir_len_ge: Vec::new(),
         ir_nonneg: Vec::new(),
+        ir_kinded: Vec::new(),
         ir_loops: Default::default(),
         ir_tuples: std::collections::HashMap::new(),
         below: Vec::new(),
@@ -582,6 +583,10 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         cg.module
             .run_passes(&format!("default<O{}>", settings.opt_level.min(3)), &tm, PassBuilderOptions::create())
             .s()?;
+        // bytes read one by one and joined by shifts (`(d[i] << 8) | d[i +
+        // 1]`, what a bit pattern's field is): one wide load and a byte
+        // swap, now that the checks between the loads are gone
+        cg.module.run_passes("function(aggressive-instcombine,instcombine<no-verify-fixpoint>)", &tm, PassBuilderOptions::create()).s()?;
         if cg.hoist_rows()? {
             cg.module.run_passes("function(instcombine<no-verify-fixpoint>,gvn,loop-mssa(licm),early-cse,simplifycfg,instcombine<no-verify-fixpoint>)", &tm, PassBuilderOptions::create()).s()?;
         }
@@ -1065,6 +1070,10 @@ struct Cg<'ctx, 'p> {
     ir_len_ge: Vec<(u32, Option<u32>, i64)>,
     /// values known not to be negative on that path (`if n >= 0 { … }`)
     ir_nonneg: Vec<u32>,
+    /// lists whose kind an element read has checked earlier on the path:
+    /// the reads after it check only the index (so bytes read one after
+    /// another stay in one block, and LLVM joins them into one load)
+    ir_kinded: Vec<u32>,
     /// what is known of the IR loops being compiled (ir.rs)
     ir_loops: ir::LoopFacts<'ctx>,
     /// the ranges of a tuple's parts made in registers, by value

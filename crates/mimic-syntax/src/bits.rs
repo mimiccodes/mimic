@@ -468,10 +468,11 @@ pub(crate) fn lower_build(pat: &BitPat) -> Result<Expr, Diag> {
         if run.is_empty() {
             return Ok(());
         }
-        let name = fresh("bits_run");
+        // (the bytes written out: `bytes::from([…])`, joined with the
+        // other pieces into one list where it is built)
         let elems = run.drain(..).map(|x| x.unwrap_or_else(|| int(0, span))).collect();
-        stmts.push(let_(&name, Some("[u8]"), e(ExprKind::Array(elems), span)));
-        pieces.push(path(&name, span));
+        let _ = stmts;
+        pieces.push(call("bytes::from", vec![e(ExprKind::Array(elems), span)], span));
         *bits = 0;
         Ok(())
     };
@@ -550,6 +551,15 @@ pub(crate) fn lower_build(pat: &BitPat) -> Result<Expr, Diag> {
         return Err(err(s, format!("a binary is whole bytes: this one ends {} bits into a byte", bits % 8)));
     }
     flush(&mut run, &mut bits, &mut pieces, &mut stmts, s)?;
+    // (one piece of bytes written out: a list of bytes made at once)
+    if pieces.len() == 1
+        && let ExprKind::Call { args, .. } = &pieces[0].kind
+        && let [arr @ Expr { kind: ExprKind::Array(_), .. }] = args.as_slice()
+    {
+        let out = fresh("bits_out");
+        stmts.push(let_(&out, Some("[u8]"), arr.clone()));
+        return Ok(block(stmts, path(&out, s)));
+    }
     let mut it = pieces.into_iter();
     let first = match it.next() {
         Some(p) => p,
