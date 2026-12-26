@@ -1957,7 +1957,7 @@ int64_t mim_equal(const mim_val *a, const mim_val *b) {
         for (int64_t i = 0; i < a->len; i++) {
             if (slot_raw(a, i)) { /* the same type: the same layout */
                 uint64_t p = ((const uint64_t *)a->data)[i], q = ((const uint64_t *)b->data)[i];
-                if ((a->desc->fbits >> i) & 1) {
+                if ((a->desc->fbits >> i) & 1 && !MIM_SLOT_U64(a->desc, i)) {
                     double u, w;
                     memcpy(&u, &p, sizeof u);
                     memcpy(&w, &q, sizeof w);
@@ -2504,7 +2504,7 @@ static int has_nan(const mim_val *v) {
         mim_val **x = (mim_val **)v->data;
         for (int64_t i = 0; i < v->len; i++) {
             if (slot_raw(v, i)) {
-                if ((v->desc->fbits >> i) & 1) {
+                if ((v->desc->fbits >> i) & 1 && !MIM_SLOT_U64(v->desc, i)) {
                     double u;
                     memcpy(&u, &((const uint64_t *)v->data)[i], sizeof u);
                     if (u != u) return 1;

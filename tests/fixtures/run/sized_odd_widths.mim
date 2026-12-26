@@ -1,0 +1,33 @@
+module main
+
+// Whole numbers of any width from 1 to 64 bits: `u4`, `u3`, `i12` are
+// stored in the next of 8, 16, 32 or 64 bits and computed on there, and a
+// value given to one (a `let`, a field, a parameter) is checked against
+// its own range. With a bit pattern they read and write header fields.
+
+type Hdr = { version: u4, ihl: u4, flags: u3, ttl: u8, total: u16, small: i12 }
+
+fn header(d: [u8]) -> Hdr {
+    let ⟪version: 4, ihl: 4, flags: 3, _: 5, ttl, total: 16, small: i12, _: 4⟫ = d
+    Hdr { version: version, ihl: ihl, flags: flags, ttl: ttl, total: total, small: small }
+}
+
+fn bytes_of(h: Hdr) -> [u8] {
+    ⟪h.version: 4, h.ihl: 4, h.flags: 3, 0: 5, h.ttl, h.total: 16, h.small: i12, 0: 4⟫
+}
+
+fn main() {
+    let h = Hdr { version: 4, ihl: 5, flags: 2, ttl: 64, total: 1500, small: -100 }
+    print(h)
+    print(h.version + h.ihl)
+    let x: u4 = 15
+    print(x + 1)
+    let h2 = { h with flags: 7, small: 2047 }
+    print("{h2.flags} {h2.small}")
+    let b = bytes_of(h2)
+    print(b)
+    print(header(b) == h2)
+    let n: i64 = 9
+    let y: u4 = n
+    print(y)
+}

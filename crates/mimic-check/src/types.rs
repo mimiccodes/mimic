@@ -349,98 +349,141 @@ pub enum El {
 /// (u8 is the byte: an element of a `[u8]` reads as an i64, 0 … 255, as
 /// before; a `u8` of its own wraps as the others do.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Ik {
-    I8,
-    I16,
-    I32,
-    U8,
-    U16,
-    U32,
-    U64,
+pub struct Ik {
+    /// its width in bits: 1 … 64 (signed: 1 … 63; i64 is [`Ty::I64`])
+    w: u8,
+    signed: bool,
 }
 
+/// The names of the whole-number types of every width: `u1` … `u64`,
+/// `i1` … `i64` (`i64` itself is [`Ty::I64`], not an [`Ik`]).
+static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| (1..=64).flat_map(|w| [format!("u{w}"), format!("i{w}")]).collect());
+
+/// Sized whole numbers of a width other than 8, 16, 32 or 64 bits (`u4`,
+/// `i12`): stored in the next of those widths and computed on there, and
+/// checked against their own range where a value is given to one (a `let`,
+/// a parameter, a field, a result).
 impl Ik {
+    pub const I8: Ik = Ik { w: 8, signed: true };
+    pub const I16: Ik = Ik { w: 16, signed: true };
+    pub const I32: Ik = Ik { w: 32, signed: true };
+    pub const U8: Ik = Ik { w: 8, signed: false };
+    pub const U16: Ik = Ik { w: 16, signed: false };
+    pub const U32: Ik = Ik { w: 32, signed: false };
+    pub const U64: Ik = Ik { w: 64, signed: false };
     pub const ALL: [Ik; 7] = [Ik::I8, Ik::I16, Ik::I32, Ik::U8, Ik::U16, Ik::U32, Ik::U64];
+    /// A whole-number type of `w` bits (unsigned: 1 … 64; signed: 1 … 63).
+    pub fn of_width(w: u32, signed: bool) -> Option<Ik> {
+        (w >= 1 && w <= if signed { 63 } else { 64 }).then_some(Ik { w: w as u8, signed })
+    }
+    /// The bits it is stored and computed in: 8, 16, 32 or 64.
     pub fn bits(self) -> u32 {
-        match self {
-            Ik::I8 | Ik::U8 => 8,
-            Ik::I16 | Ik::U16 => 16,
-            Ik::I32 | Ik::U32 => 32,
-            Ik::U64 => 64,
+        match self.w {
+            ..=8 => 8,
+            9..=16 => 16,
+            17..=32 => 32,
+            _ => 64,
         }
+    }
+    /// Its own width: `u4`'s 4 (`bits` is 8).
+    pub fn width(self) -> u32 {
+        self.w as u32
+    }
+    /// The type it is stored as (`u4`: `u8`; `i12`: `i16`; `i40`: none,
+    /// an i64, see [`Ik::storage_ty`]).
+    pub fn storage(self) -> Ik {
+        Ik { w: self.bits() as u8, signed: self.signed }
+    }
+    /// The type its values are computed as: the type it is stored as (an
+    /// i64 for a signed type wider than 32 bits).
+    pub fn storage_ty(self) -> Ty {
+        if self.signed && self.bits() == 64 { Ty::I64 } else { Ty::int(self.storage()) }
+    }
+    /// Whether it is stored at its own width (8, 16, 32 or 64 bits).
+    pub fn exact(self) -> bool {
+        self.w as u32 == self.bits()
     }
     pub fn signed(self) -> bool {
-        matches!(self, Ik::I8 | Ik::I16 | Ik::I32)
+        self.signed
     }
     pub fn name(self) -> &'static str {
-        match self {
-            Ik::I8 => "i8",
-            Ik::I16 => "i16",
-            Ik::I32 => "i32",
-            Ik::U8 => "u8",
-            Ik::U16 => "u16",
-            Ik::U32 => "u32",
-            Ik::U64 => "u64",
-        }
+        &NAMES[2 * (self.w as usize - 1) + usize::from(self.signed)]
     }
     pub fn of_name(n: &str) -> Option<Ik> {
-        Ik::ALL.into_iter().find(|k| k.name() == n)
+        let signed = match n.as_bytes().first()? {
+            b'u' => false,
+            b'i' => true,
+            _ => return None,
+        };
+        let d = &n[1..];
+        if d.is_empty() || d.starts_with('0') || !d.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        Ik::of_width(d.parse().ok()?, signed)
     }
-    /// The runtime's dtype (`MIM_I8` … in mimic_rt.c).
+    /// The runtime's dtype (`MIM_I8` … in mimic_rt.c), of the type it is
+    /// stored as.
     pub fn dtype(self) -> i32 {
-        match self {
-            Ik::I8 => 13,
-            Ik::I16 => 14,
-            Ik::I32 => 10,
-            Ik::U8 => 8,
-            Ik::U16 => 15,
-            Ik::U32 => 16,
-            Ik::U64 => 17,
+        match (self.bits(), self.signed) {
+            (8, true) => 13,
+            (16, true) => 14,
+            (32, true) => 10,
+            (64, true) => 0,
+            (8, false) => 8,
+            (16, false) => 15,
+            (32, false) => 16,
+            _ => 17,
         }
     }
     /// The C type it is (`uint16_t`, …).
     pub fn c_name(self) -> &'static str {
-        match self {
-            Ik::I8 => "int8_t",
-            Ik::I16 => "int16_t",
-            Ik::I32 => "int32_t",
-            Ik::U8 => "uint8_t",
-            Ik::U16 => "uint16_t",
-            Ik::U32 => "uint32_t",
-            Ik::U64 => "uint64_t",
+        match (self.bits(), self.signed) {
+            (8, true) => "int8_t",
+            (16, true) => "int16_t",
+            (32, true) => "int32_t",
+            (64, true) => "int64_t",
+            (8, false) => "uint8_t",
+            (16, false) => "uint16_t",
+            (32, false) => "uint32_t",
+            _ => "uint64_t",
         }
     }
-    /// `v` wrapped into this type (as an i64; a u64 as its bit pattern).
+    /// `v` wrapped into the type it is stored as (as an i64; a u64 as its
+    /// bit pattern).
     pub fn wrap(self, v: i64) -> i64 {
-        match self {
-            Ik::I8 => v as i8 as i64,
-            Ik::I16 => v as i16 as i64,
-            Ik::I32 => v as i32 as i64,
-            Ik::U8 => v as u8 as i64,
-            Ik::U16 => v as u16 as i64,
-            Ik::U32 => v as u32 as i64,
-            Ik::U64 => v,
+        match (self.bits(), self.signed) {
+            (8, true) => v as i8 as i64,
+            (16, true) => v as i16 as i64,
+            (32, true) => v as i32 as i64,
+            (8, false) => v as u8 as i64,
+            (16, false) => v as u16 as i64,
+            (32, false) => v as u32 as i64,
+            _ => v,
         }
     }
     /// Whether the number `v` is a value of this type (a u64: any of 0 or more).
     pub fn fits(self, v: i64) -> bool {
-        if self == Ik::U64 { v >= 0 } else { self.wrap(v) == v }
+        if self == Ik::U64 {
+            return v >= 0;
+        }
+        let (lo, hi) = self.range();
+        lo <= v && v <= hi
     }
     /// Whether every value of `o` is one of this type.
     pub fn holds(self, o: Ik) -> bool {
         match (self.signed(), o.signed()) {
             (false, true) => false,
-            (true, false) => self.bits() > o.bits(),
-            _ => self.bits() >= o.bits(),
+            (true, false) => self.width() > o.width(),
+            _ => self.width() >= o.width(),
         }
     }
     /// The smallest and largest values (a u64's largest: i64::MAX, the
     /// largest an i64 shows; see [`Ik::fits`]).
     pub fn range(self) -> (i64, i64) {
-        if self == Ik::U64 {
+        if self.w == 64 {
             return (0, i64::MAX);
         }
-        if self.signed() { (-(1i64 << (self.bits() - 1)), (1i64 << (self.bits() - 1)) - 1) } else { (0, (1i64 << self.bits()) - 1) }
+        if self.signed() { (-(1i64 << (self.w - 1)), (1i64 << (self.w - 1)) - 1) } else { (0, (1i64 << self.w) - 1) }
     }
 }
 
@@ -874,7 +917,7 @@ fn ann_ty(t: &Type) -> Option<Ty> {
 "f32" => Ty::F32,
             "c64" => Ty::C64,
             "c128" => Ty::C128,
-            "i8" | "i16" | "u8" | "u16" | "u32" | "u64" => Ty::Int(Ik::of_name(n)?),
+            n if Ik::of_name(n).is_some() => Ty::int(Ik::of_name(n)?),
             "i64" | "isize" | "usize" | "cptr" => Ty::I64,
             "f64" => Ty::F64,
             "bool" => Ty::Bool,
@@ -893,7 +936,11 @@ fn ann_ty(t: &Type) -> Option<Ty> {
             Ty::F64 => Ty::Arr(El::F64, 0),
             Ty::F32 => Ty::Arr(El::F32, 0),
             Ty::I32 => Ty::Arr(El::I32, 0),
-            Ty::Int(k) => Ty::Arr(El::int(k), 0),
+            // (a list of `u4`, `i12`: of the type they are stored as)
+            Ty::Int(k) => match k.storage_ty() {
+                Ty::I64 => Ty::Arr(El::I64, 0),
+                t => Ty::Arr(El::int(t.int_k()?), 0),
+            },
             Ty::C64 => Ty::Arr(El::C64, 0),
             Ty::C128 => Ty::Arr(El::C128, 0),
             Ty::Bool => Ty::Arr(El::Bool, 0),
@@ -3413,6 +3460,12 @@ fn literal_branch_as(e: &Expr, other: Ty) -> Option<Ty> {
 /// list keeps its own type against a single value (`[f32] * 0.5` stays
 /// `[f32]`), else the wider wins. The runtime (arith_dtype) does the same.
 pub fn num_join(x: Ty, xl: bool, y: Ty, yl: bool) -> Ty {
+    // `u4`, `i12`: computed as the type they are stored as
+    let odd = |t: Ty| match t {
+        Ty::Int(k) if !k.exact() => k.storage_ty(),
+        t => t,
+    };
+    let (x, y) = (odd(x), odd(y));
     if x == Ty::Dyn || y == Ty::Dyn {
         return Ty::Dyn;
     }

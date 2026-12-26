@@ -1,0 +1,7 @@
+Hdr { version: 4, ihl: 5, flags: 2, ttl: 64, total: 1500, small: -100 }
+9
+16
+7 2047
+[69 224 64 5 220 127 240]
+true
+9

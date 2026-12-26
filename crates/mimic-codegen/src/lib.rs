@@ -3306,6 +3306,9 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.drop_tmp(b)?;
                 let x = self.to_i64(r)?;
                 self.drop_tmp(r)?;
+                if !k.exact() {
+                    self.width_check(x, k)?;
+                }
                 return Ok(V::N(self.trunc_int(x, k)?, k));
             }
         };
@@ -3320,11 +3323,34 @@ impl<'ctx> Cg<'ctx, '_> {
         if k == Ik::U64 {
             return Ok(V::N(x, k));
         }
+        // `u4`, `i12`: the range of their own width
+        if !k.exact() {
+            self.width_check(x, k)?;
+            return Ok(V::N(self.trunc_int(x, k)?, k));
+        }
         let n = self.trunc_int(x, k)?;
         let back = self.ext_int(n, k)?;
         let bad = self.b.build_int_compare(IntPredicate::NE, back, x, "").s()?;
         self.int_range_fail(bad, V::I(x), k)?;
         Ok(V::N(n, k))
+    }
+
+    /// Stop the program unless the i64 `x` is a value of `k` (`u4`: 0 … 15).
+    fn width_check(&self, x: IntValue<'ctx>, k: types::Ik) -> R<()> {
+        let i64t = self.ctx.i64_type();
+        let (lo, hi) = k.range();
+        let below = self.b.build_int_compare(IntPredicate::SLT, x, i64t.const_int(lo as u64, true), "").s()?;
+        let above = self.b.build_int_compare(IntPredicate::SGT, x, i64t.const_int(hi as u64, true), "").s()?;
+        let bad = self.b.build_or(below, above, "").s()?;
+        let f = self.cur_fn.unwrap();
+        let (bb, ok) = (self.ctx.append_basic_block(f, "width_range"), self.ctx.append_basic_block(f, "width_ok"));
+        self.b.build_conditional_branch(bad, bb, ok).s()?;
+        self.b.position_at_end(bb);
+        let name = self.global_cstr(k.name());
+        self.call_rt("mim_width_fail", &[x.into(), name.into()])?;
+        self.b.build_unreachable().s()?;
+        self.b.position_at_end(ok);
+        Ok(())
     }
 
     /// When `bad`: the runtime says that `v` does not fit `k` and stops.
@@ -3680,6 +3706,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_is_int_raw" | "mim_to_int_raw" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_perm_range" => self.ctx.i64_type().fn_type(&[p, i64t, i64t], false),
             "mim_byte_fail" => void.fn_type(&[i64t, i64t], false),
+            "mim_width_fail" => void.fn_type(&[i64t, p], false),
             "mim_bounds_fail" => void.fn_type(&[i64t, i64t], false),
             "mim_sized_len" => void.fn_type(&[self.ptr.into(), i64t, self.ptr.into()], false),
             "mim_sort_i64_small" | "mim_sort_f64_small" => void.fn_type(&[p, i64t], false),
@@ -3769,7 +3796,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         // (a failure never returns: it reports and exits, or parks when
         // another thread already reports, so the values stay readable)
-        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_dim_fail" | "mim_text_index_fail" | "mim_bounds_fail" | "mim_byte_fail" | "mim_panic" | "mim_vec_len") {
+        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_dim_fail" | "mim_text_index_fail" | "mim_bounds_fail" | "mim_byte_fail" | "mim_width_fail" | "mim_panic" | "mim_vec_len") {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nofree"));
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nosync"));
         }
@@ -7187,6 +7214,8 @@ impl<'ctx> Cg<'ctx, '_> {
         for i in 0..n as usize {
             match self.raw_field(t, variant, i) {
                 Some(El::F64) => (raw, fb) = (raw | 1 << i, fb | 1 << i),
+                // (a u64: both marks, so the runtime reads it unsigned)
+                Some(El::Int(types::Ik::U64)) => (raw, fb, bb) = (raw | 1 << i, fb | 1 << i, bb | 1 << i),
                 Some(El::Bool) => (raw, bb) = (raw | 1 << i, bb | 1 << i),
                 Some(_) => raw |= 1 << i,
                 None => {}
@@ -7407,7 +7436,9 @@ impl<'ctx> Cg<'ctx, '_> {
             Ty::I64 => Some(El::I64),
             Ty::F64 => Some(El::F64),
             Ty::Bool => Some(El::Bool),
-            _ => None,
+            // sized whole numbers (`u8` … `u64`, `i32`): the slot holds the
+            // value widened to 64 bits (the runtime reads it as an i64)
+            t => t.int_k().map(El::int),
         }
     }
 
@@ -7426,7 +7457,11 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(match el {
             El::F64 => V::F(x.into_float_value()),
             El::Bool => V::B(self.b.build_int_compare(IntPredicate::NE, x.into_int_value(), i64t.const_zero(), "").s()?),
-            _ => V::I(x.into_int_value()),
+            _ => match el.int_k() {
+                // a sized whole number: the slot's low bits
+                Some(k) => V::N(self.trunc_int(x.into_int_value(), k)?, k),
+                None => V::I(x.into_int_value()),
+            },
         })
     }
 
@@ -7443,6 +7478,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.b.build_store(fp, self.b.build_int_z_extend(x, i64t, "").s()?).s()?;
             }
             _ => {
+                // a sized field: the value checked to fit it, then widened
+                let v = match el.int_k() {
+                    Some(k) => self.as_ty(v, Ty::int(k), "field")?,
+                    None => v,
+                };
                 let x = self.to_i64(v)?;
                 self.b.build_store(fp, x).s()?;
             }

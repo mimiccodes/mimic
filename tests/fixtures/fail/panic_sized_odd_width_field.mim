@@ -1,0 +1,12 @@
+// expect-panic: a u3 cannot hold 8
+module main
+
+// a value given to a field of a width other than 8, 16, 32 or 64 bits is
+// checked against that width
+
+type Flags = { f: u3, g: u8 }
+
+fn main() {
+    let n = 8
+    print(Flags { f: n, g: 1 })
+}

@@ -108,9 +108,12 @@ typedef struct {
     int32_t nfields;
     const char *const *fields; /* record field names (NULL for variants) */
     /* fields stored as raw 8-byte numbers instead of handles (bit i: field
-     * i): i64, f64 (fbits) or bool (bbits, 0/1); the program's own types */
+     * i): i64, f64 (fbits) or bool (bbits, 0/1); both fbits and bbits: a
+     * u64 (the other sized whole numbers are stored as i64s); the program's
+     * own types */
     uint64_t raw, fbits, bbits;
 } mim_desc;
+#define MIM_SLOT_U64(d, i) (((((d)->fbits & (d)->bbits) >> (i)) & 1) != 0)
 
 /* The standard library's type descriptors, defined by each compiled program.
  * On Windows they are weak: a program that never uses one (a raw `.mnet`)
@@ -3176,6 +3179,7 @@ static mim_val *slot_get(const mim_val *o, int64_t i) {
         return f;
     }
     uint64_t bits = ((const uint64_t *)o->data)[i];
+    if (MIM_SLOT_U64(o->desc, i)) return mim_intk(MIM_U64, (int64_t)bits);
     if ((o->desc->fbits >> i) & 1) {
         double x;
         memcpy(&x, &bits, sizeof x);
@@ -3199,7 +3203,9 @@ static void slot_init(mim_val *o, int64_t i, mim_val *v) {
         mim_panic(buf);
     }
     uint64_t bits;
-    if ((o->desc->fbits >> i) & 1) {
+    if (MIM_SLOT_U64(o->desc, i)) {
+        bits = (uint64_t)geti(v, 0);
+    } else if ((o->desc->fbits >> i) & 1) {
         double x = IS_FLOAT(v->dtype) ? getf(v, 0) : (double)geti(v, 0);
         memcpy(&bits, &x, sizeof bits);
     } else if ((o->desc->bbits >> i) & 1) {
