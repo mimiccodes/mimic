@@ -3537,7 +3537,7 @@ pub fn shaped_prim(p: Prim, a: Ty, b: Ty) -> Option<Ty> {
 /// (all the way down): what the runtime works on row by row.
 pub fn num_rows(t: Ty) -> bool {
     match t {
-        Ty::Arr(El::I64 | El::F64 | El::Bool | El::I32 | El::F32 | El::U8, _) => true,
+        Ty::Arr(El::I64 | El::F64 | El::Bool | El::I32 | El::F32 | El::U8 | El::Int(_), _) => true,
         Ty::Arr(El::Rows(r), _) => num_rows(rows_of(r)),
         _ => false,
     }
