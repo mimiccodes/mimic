@@ -540,9 +540,9 @@ Array literals can hold strings, records or other arrays: `["ada" "bob"]`, `[u, 
 ## Types (annotations)
 
 The annotation types are:
-* numbers: `i64`, `f64`, `i32`, `f32`, `c128`, `c64`, `bool` (and C's `i8`, `i16`, `u8 … u64`, `isize`, `usize`, which are `i64` in Mimic code);
+* numbers: `i64`, `f64`, `i32`, `f32`, `c128`, `c64`, `bool`, the sized whole numbers `i8`, `i16`, `u8`, `u16`, `u32`, `u64` (see [Sized whole numbers](#sized-whole-numbers-i8--u64)), and C's `isize`, `usize` (which are `i64` in Mimic code);
 * `str`;
-* arrays: `[i64]`, `[f64]`, `[bool]`, `[str]`, `[Point]`, `[c128]`, and the compact `[f32]`, `[i32]`, `[c64]`, `[u8]`;
+* arrays: `[i64]`, `[f64]`, `[bool]`, `[str]`, `[Point]`, `[c128]`, and the compact `[f32]`, `[i32]`, `[c64]`, `[u8]`, `[i8]`, `[i16]`, `[u16]`, `[u32]`, `[u64]` (each element at its own width);
 * sized lists: `[f64 × 3]`, `[i64 × 9]` (also `[i64 * 9]`): a list with its length in its type. A list of up to 16 numbers lives in registers; a longer one made with its length written out (`⍳ 81 ¨ f`) and kept in the function that makes it lives on that function's stack (up to 64 KB); its length is carried in its type at any size, so a list of another known length bound to one, passed for one or returned as one is refused when checking (E0401; written out, E0217), and so is a constant index outside it, on a name declared sized or bound to a call of a function declared to return one (E0217); a list of unknown length is checked where it is bound, and integers given to `[f64 × n]` become floats where it is bound, at any length;
 * arrays of rank 2 or more (made by `⥊`): `[f64 × _ × _]`, `[i64 × 3 × 3]`, `[bool × _ × 4 × _]`, each dimension a whole number or `_` (not known); numbers and truth values only (see [Arrays of rank 2 and more](#arrays-of-rank-2-and-more));
 * records and unions by name, and generic ones with type arguments: `Option[i64]`, `Pair[str, f64]`, `[Tree[str]]`;
@@ -561,7 +561,19 @@ The annotation types are:
 * **Numbers written in the program** take the 32-bit type of what they meet: `z * 0.5` on an `f32` is `f32`, `n + 1` on an `i32` is `i32` (wrapping), and `if c { 0 } else { n }` is an `i32`. (A float literal next to an `i32` is still an `f64`.)
 * **Multiply-add.** As with `f64`, `a * b + c` on `f32` may be one fused multiply-add (one rounding instead of two) unless the program is built with `--strict-math`.
 * **The GPU.** Long maps over `[f32]`, `[i32]`, `[i64]` and `[bool]` with a lot of work per element, including `xs ¨ f` with a pure numeric `f`, can run on the GPU (macOS, Metal), with the results of `--strict-math`. See [design.md](design.md#gpu-kernels).
-* **The other C widths** (`i8`, `i16`, `u16`, `u32`, `u64`, `isize`, `usize`) are still `i64` in Mimic code; they keep their meaning for C functions.
+* **The other widths** (`i8`, `i16`, `u8`, `u16`, `u32`, `u64`) follow the same rules: see the next section. (`isize` and `usize` are still `i64` in Mimic code; they keep their meaning for C functions.)
+
+### Sized whole numbers: `i8` … `u64`
+
+`i8`, `i16`, `i32`, `u8`, `u16`, `u32` and `u64` are real types, as `i32` is: a value of one is a register of its width, a list of them (`[u16]`) stores each element at its width (2 bytes for a `u16`, not 8), and a record field, a parameter or a result of one keeps it. They map to C's `int8_t` … `uint64_t`.
+
+* **Arithmetic wraps within the type**, as C's unsigned arithmetic and Rust's `wrapping_*` do: `let a: u16 = 65535` then `a + 1` is `0`; an `i8` of 127 plus 1 is -128. `+ - × div % & | ^ << >> >>> ~` and negation all wrap; `+/` of a `[u16]` wraps too.
+* **Numbers written in the program take the type** of the sized value they meet, when they fit: `a + 1` on a `u16` is a `u16`, `h * 16777619` on a `u32` a `u32`. One that does not fit keeps its own type (`a + 70000` is an `i64`).
+* **Mixing widens**, never losing a value. Between two sized types, the result is the one that holds every value of the other (`u8` and `u16`: `u16`; `i8` and `i32`: `i32`), else the smallest signed type holding both (`u16` and `i16`: `i32`; `u32` and `i32`: `i64`); `u64` with a signed type is `u64`, as in C. A sized value next to an `i64` gives an `i64` (a `u64` gives a `u64`), and a list keeps its own type against a single value (`ys + n` on a `[u16]` is a `[u16]`), as with `i32`. A `u8`, a truth value or a character joins the other type. Floats beat whole numbers.
+* **Unsigned means unsigned.** `div`, `%`, `<` and the other comparisons, `⌈ ⌊` and `>>` of `u64` numbers are unsigned, `/` gives the float of the unsigned value, and printing shows it: a `u64` of `0xFFFF_FFFF_FFFF_FFFF` prints `18446744073709551615`. (`>>` of any unsigned number fills with zeros; `>>>` of a signed one shifts the bits of its own width.)
+* **Conversions.** A value goes where a wider type is declared (a `let`, a parameter, a field, a result) as it is: `let n: i64 = a` of a `u16`, a `[u8]` given to `[i64]`. A value of a wider type given where a narrower one is declared is converted and checked: one the type cannot hold stops the program (`a u16 cannot hold 70000`), as `bytes::from` does and as `i32` always did; mask first to keep the low bits (`let lo: u16 = n & 0xFFFF`). A number written in the program that the declared type cannot hold is an error when checking (E0401: `let x: u8 = 300`, `[1 70000]` given to a `[u16]`). An `i64` and a `u64` convert into each other by their bit pattern, as in C (neither holds all of the other's values, and hashing code moves between them), so a `u64` above 2^63 is written in hexadecimal: `0xcbf29ce484222325`; `-1` written for a `u64` is an error.
+* **Bytes.** `u8` is the byte. An element of a `[u8]` (`b[i]`, what `¨` hands a function over one, `+/`) reads as an `i64` from 0 to 255, as before, so `b[i] << 24` and `+/ bytes` count past 255; a `u8` of its own (`let x: u8 = …`, a field, a parameter) wraps as the other types do. Arithmetic on a whole `[u8]` gives an `[i64]`, and that list given where `[u8]` is declared is stored as bytes again (each checked to be 0 … 255): `let lit: [u8] = pixels + 40` is computed and written as bytes in one fused loop.
+* **In fused code and SIMD.** Maps and elementwise arithmetic over lists of sized numbers run in fused loops reading and writing each element at its width (LLVM vectorises them in lanes of that width), and `xs ¨ f` with `f` on sized numbers has a vector version as for `i32`. The `u64` operations that are unsigned (above) run one element at a time.
 
 ### Complex numbers: `c128` and `c64`
 

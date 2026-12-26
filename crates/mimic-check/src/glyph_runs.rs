@@ -213,7 +213,7 @@ pub(crate) fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) -> bool {
             }
         }
         // `x ∊ lo ‥ hi`, `x ∊ [a b c]`: comparisons
-        Prim::In if args.len() == 2 && small_set(&args[1]) && matches!(ty(&args[0]), Ty::I64 | Ty::I32) => {
+        Prim::In if args.len() == 2 && small_set(&args[1]) && ty(&args[0]).is_int() => {
             let [x, set] = take2(args);
             in_set(x, set, span)
         }

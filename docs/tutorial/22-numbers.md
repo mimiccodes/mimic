@@ -1,12 +1,67 @@
 ---
 title: Numbers
-description: Complex numbers (c128 and c64, written 3j4), their arithmetic and the math module's functions on them, lists of them, the tensor product ⊗ and the adjoint †, Fourier transforms, linear algebra and statistics.
+description: Sized whole numbers (i8 … u64) and bytes, complex numbers (c128 and c64, written 3j4), their arithmetic and the math module's functions on them, lists of them, the tensor product ⊗ and the adjoint †, Fourier transforms, linear algebra and statistics.
 order: 22
 ---
 
 # Numbers
 
-Mimic's numbers so far were whole numbers (`i64`, `i32`) and floats (`f64`, `f32`). This chapter adds complex numbers, and two glyphs that come with them in linear algebra: `⊗`, the tensor product, and `†`, the adjoint.
+Mimic's numbers so far were whole numbers (`i64`, `i32`) and floats (`f64`, `f32`). This chapter adds whole numbers of every width, signed and unsigned, then complex numbers, and two glyphs that come with them in linear algebra: `⊗`, the tensor product, and `†`, the adjoint.
+
+## Sized whole numbers
+
+`i8`, `i16`, `i32`, `u8`, `u16`, `u32` and `u64` are whole numbers of 8 to 64 bits, signed (`i`) or unsigned (`u`), as C's `int8_t` … `uint64_t`. A value of one is a register of that width, and a list of them stores each element at its width: a `[u16]` of a million numbers takes 2 MB, not 8.
+
+Their arithmetic wraps within the type, as C's unsigned arithmetic does. A number written in the program takes the type it meets, so a hash on 32 bits needs no mask:
+
+```mimic run
+module main
+
+// FNV-1a on 32 bits: the multiply wraps at 2^32
+fn fnv(h: u32, b: u8) -> u32 { (h ^ b) * 16777619 }
+
+fn main() {
+    let a: u16 = 65535
+    print(a + 1)                    // wraps: 0
+    print(a + 70000)                // 70000 is no u16: an i64
+    let big: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    print(big)                      // unsigned
+    print(big div 2)
+    print(big > 1)
+    print(fnv(fnv(fnv(2166136261, `a`), `b`), `c`))   // FNV-1a of "abc"
+}
+```
+
+```output
+0
+135535
+18446744073709551615
+9223372036854775807
+true
+440920331
+```
+
+Mixing types widens without losing a value: a `u8` and a `u16` give a `u16`, a `u16` and an `i16` an `i32`, and a sized number next to an `i64` an `i64`. A value goes where a wider type is declared as it is; given where a narrower one is declared it is checked, and one that does not fit stops the program (`a u16 cannot hold 70000`). Mask first to keep the low bits: `let lo: u16 = n & 0xFFFF`. A number written in the program that cannot fit is an error when checking: `let x: u8 = 300` (E0401).
+
+Bytes are `u8`. An element of a `[u8]` reads as an `i64` from 0 to 255, so `b[i] << 24` and `+/ bytes` count past 255, and `fs::read_bytes`' list goes where an `[i64]` is wanted. Arithmetic on a whole `[u8]` gives an `[i64]`; declared `[u8]`, it is computed and stored as bytes in one loop, each one checked:
+
+```mimic run
+module main
+
+fn total(xs: [i64]) -> i64 { xs ▷ +/ }
+
+fn main() {
+    let px = bytes::from([10 200 30])
+    print(total(px))
+    let lit: [u8] = px + 40
+    print(lit)
+}
+```
+
+```output
+240
+[50 240 70]
+```
 
 ## Complex numbers
 

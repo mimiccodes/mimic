@@ -739,11 +739,16 @@ enum V<'ctx> {
     I(IntValue<'ctx>),
     F(FloatValue<'ctx>),
     B(IntValue<'ctx>),
-    /// an f32 (LLVM `float`) and an i32 (LLVM `i32`): 32-bit numbers in
-    /// registers; arithmetic widens them, computes and narrows again (which
-    /// is exactly f32 / i32 arithmetic, see `narrow_to`)
+    /// an f32 (LLVM `float`): a 32-bit float in registers; arithmetic
+    /// widens it, computes and narrows again (which is exactly f32
+    /// arithmetic, see `narrow_to`)
     F32(FloatValue<'ctx>),
-    I32(IntValue<'ctx>),
+    /// a sized whole number (i8, i16, i32, u8, u16, u32, u64): an LLVM
+    /// integer of its width; arithmetic widens it (as its sign says),
+    /// computes on 64 bits and wraps the result to the width again, which
+    /// is exactly the type's wrapping arithmetic (u64's division, order and
+    /// shift right are unsigned: see `narrow_binary`)
+    N(IntValue<'ctx>, types::Ik),
     /// A complex number: its two parts in registers (`{ double, double }`,
     /// the real part first); `true` for a c64, whose parts are rounded to
     /// f32 after every operation (as f32 arithmetic is)
@@ -1471,6 +1476,9 @@ fn type_code(t: Ty) -> i32 {
         Ty::F32 => 11,
         Ty::I32 => 12,
         Ty::C64 | Ty::C128 => 15,
+        // (the sized integers: TY_SIZED plus the dtype, a list TY_SIZEDVEC plus it)
+        Ty::Int(k) => 64 + k.dtype(),
+        Ty::Arr(El::Int(k), _) => 96 + k.dtype(),
         _ => 0,
     }
 }
@@ -1594,6 +1602,7 @@ impl<'ctx> Cg<'ctx, '_> {
             Ty::Bool => self.ctx.bool_type().into(),
             Ty::F32 => self.ctx.f32_type().into(),
             Ty::I32 => self.ctx.i32_type().into(),
+            Ty::Int(k) => self.int_ty(k).into(),
             Ty::C64 | Ty::C128 => self.cplx_ty().into(),
             _ => match fixed(t) {
                 Some((el, n)) => self.el_ty(el).array_type(n).into(),
@@ -1654,7 +1663,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// Kept in registers: a list of known length or a flat record.
     fn in_regs(&self, t: Ty) -> bool {
-        matches!(t, Ty::F32 | Ty::I32) || fixed(t).is_some() || self.flat(t).is_some()
+        matches!(t, Ty::F32 | Ty::I32 | Ty::Int(_)) || fixed(t).is_some() || self.flat(t).is_some()
     }
 
     /// The LLVM type of one element of a list kept in registers.
@@ -1778,7 +1787,7 @@ impl<'ctx> Cg<'ctx, '_> {
     fn basic(&self, v: V<'ctx>) -> BasicValueEnum<'ctx> {
         match v {
             V::P(p, _) => p.into(),
-            V::I(i) | V::B(i) | V::I32(i) => i.into(),
+            V::I(i) | V::B(i) | V::N(i, _) => i.into(),
             V::F(f) | V::F32(f) => f.into(),
             V::A(a, _) => a.into(),
             V::R(r, _) | V::C(r, _) => r.into(),
@@ -1791,7 +1800,8 @@ impl<'ctx> Cg<'ctx, '_> {
             Ty::F64 => V::F(bv.into_float_value()),
             Ty::Bool => V::B(bv.into_int_value()),
             Ty::F32 => V::F32(bv.into_float_value()),
-            Ty::I32 => V::I32(bv.into_int_value()),
+            Ty::I32 => V::N(bv.into_int_value(), types::Ik::I32),
+            Ty::Int(k) => V::N(bv.into_int_value(), k),
             Ty::C64 | Ty::C128 => V::C(bv.into_struct_value(), t == Ty::C64),
             _ => match fixed(t) {
                 Some((el, _)) => V::A(bv.into_array_value(), el),
@@ -2718,7 +2728,7 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(match v {
             V::P(..) => v,
             V::F32(_) => self.call_rt_ptr("mim_float32", &[self.to_f64(v)?.into()])?,
-            V::I32(_) => self.call_rt_ptr("mim_int32", &[self.to_i64(v)?.into()])?,
+            V::N(_, k) => self.call_rt_ptr("mim_intk", &[self.i32c(k.dtype()), self.to_i64(v)?.into()])?,
             V::C(z, c64) => {
                 let re = self.b.build_extract_value(z, 0, "").s()?;
                 let im = self.b.build_extract_value(z, 1, "").s()?;
@@ -3000,11 +3010,40 @@ impl<'ctx> Cg<'ctx, '_> {
         })
     }
 
+    /// The LLVM integer of the width of `k`.
+    pub(crate) fn int_ty(&self, k: types::Ik) -> inkwell::types::IntType<'ctx> {
+        match k.bits() {
+            8 => self.ctx.i8_type(),
+            16 => self.ctx.i16_type(),
+            32 => self.ctx.i32_type(),
+            _ => self.ctx.i64_type(),
+        }
+    }
+
+    /// A sized whole number of `k` (an LLVM integer of its width) as an
+    /// i64: extended as its sign says (a u64: its bit pattern).
+    pub(crate) fn ext_int(&self, i: IntValue<'ctx>, k: types::Ik) -> R<IntValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        Ok(if k.bits() == 64 {
+            i
+        } else if k.signed() {
+            self.b.build_int_s_extend(i, i64t, "").s()?
+        } else {
+            self.b.build_int_z_extend(i, i64t, "").s()?
+        })
+    }
+
+    /// An i64 wrapped to the width of `k` (the low bits, as C's casts).
+    pub(crate) fn trunc_int(&self, x: IntValue<'ctx>, k: types::Ik) -> R<IntValue<'ctx>> {
+        let t = self.int_ty(k);
+        Ok(if x.get_type().get_bit_width() == k.bits() { x } else { self.b.build_int_truncate(x, t, "").s()? })
+    }
+
     fn to_i64(&self, v: V<'ctx>) -> R<IntValue<'ctx>> {
         Ok(match v {
             V::I(i) => i,
             V::B(b) => self.b.build_int_z_extend(b, self.ctx.i64_type(), "").s()?,
-            V::I32(i) => self.b.build_int_s_extend(i, self.ctx.i64_type(), "").s()?,
+            V::N(i, k) => self.ext_int(i, k)?,
             V::F(f) | V::F32(f) => self.b.build_float_to_signed_int(f, self.ctx.i64_type(), "").s()?,
             V::P(p, _) => self.call_rt("mim_as_i64", &[p.into()])?.unwrap().into_int_value(),
             // a list where a number is expected: the runtime reports it
@@ -3016,8 +3055,9 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(match v {
             V::F(f) => f,
             V::F32(f) => self.b.build_float_ext(f, self.ctx.f64_type(), "").s()?,
-            V::I(i) | V::I32(i) => self.b.build_signed_int_to_float(i, self.ctx.f64_type(), "").s()?,
-            V::B(b) => self.b.build_unsigned_int_to_float(b, self.ctx.f64_type(), "").s()?,
+            V::I(i) => self.b.build_signed_int_to_float(i, self.ctx.f64_type(), "").s()?,
+            V::N(i, k) if k.signed() => self.b.build_signed_int_to_float(i, self.ctx.f64_type(), "").s()?,
+            V::N(i, _) | V::B(i) => self.b.build_unsigned_int_to_float(i, self.ctx.f64_type(), "").s()?,
             V::P(p, _) => self.call_rt("mim_as_f64", &[p.into()])?.unwrap().into_float_value(),
             V::A(..) | V::R(..) | V::C(..) => return self.to_f64(self.boxed(v)?),
         })
@@ -3027,7 +3067,7 @@ impl<'ctx> Cg<'ctx, '_> {
     fn truth(&self, v: V<'ctx>) -> R<IntValue<'ctx>> {
         Ok(match v {
             V::B(b) => b,
-            V::I(i) | V::I32(i) => self.b.build_int_compare(IntPredicate::NE, i, i.get_type().const_zero(), "").s()?,
+            V::I(i) | V::N(i, _) => self.b.build_int_compare(IntPredicate::NE, i, i.get_type().const_zero(), "").s()?,
             V::F(f) | V::F32(f) => self.b.build_float_compare(FloatPredicate::UNE, f, f.get_type().const_zero(), "").s()?,
             V::P(p, _) => {
                 let t = self.call_rt("mim_truthy", &[p.into()])?.unwrap().into_int_value();
@@ -3044,7 +3084,7 @@ impl<'ctx> Cg<'ctx, '_> {
         if let Some((el, n)) = fixed(t) {
             return self.as_fixed(v, el, n, what);
         }
-        if matches!(t, Ty::F32 | Ty::I32) {
+        if t == Ty::F32 || t.int_k().is_some() {
             return self.narrow_to(v, t, what);
         }
         if t.is_complex() {
@@ -3057,6 +3097,9 @@ impl<'ctx> Cg<'ctx, '_> {
         let narrow = match t {
             Ty::Arr(El::F32, _) => Some(9),
             Ty::Arr(El::I32, _) => Some(10),
+            // (the other sized types: only when not already such a list, a
+            // test of its header)
+            Ty::Arr(El::Int(k), _) => return self.list_as_int(v, k),
             _ => None,
         };
         if let Some(dt) = narrow {
@@ -3177,7 +3220,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 Ok(r)
             }
             (Ty::I64, V::F(_)) => Ok(V::I(self.to_i64(v)?)),
-            (Ty::Bool, V::I(_) | V::F(_)) => Ok(V::B(self.truth(v)?)),
+            (Ty::Bool, V::I(_) | V::F(_) | V::N(..)) => Ok(V::B(self.truth(v)?)),
+            // a sized whole number widened (a u64 of 2^63 or more does not
+            // fit an i64: the program stops)
+            // (a u64 as its bit pattern, as in C)
+            (Ty::I64, V::N(..)) => Ok(V::I(self.to_i64(v)?)),
+            (Ty::F64, V::N(..)) => Ok(V::F(self.to_f64(v)?)),
             _ => self.boxed(v),
         }
     }
@@ -3210,50 +3258,134 @@ impl<'ctx> Cg<'ctx, '_> {
     /// or an i32 (one that does not fit stops the program, as the runtime
     /// does).
     pub(crate) fn narrow_to(&self, v: V<'ctx>, t: Ty, what: &str) -> R<V<'ctx>> {
-        let (f32t, i32t) = (self.ctx.f32_type(), self.ctx.i32_type());
+        let f32t = self.ctx.f32_type();
+        if let Some(k) = t.int_k() {
+            return self.int_to(v, k, what);
+        }
         match (t, v) {
-            (Ty::F32, V::F32(_)) | (Ty::I32, V::I32(_)) => Ok(v),
-            (Ty::F32, V::F(_) | V::I(_) | V::I32(_) | V::B(_)) => {
+            (Ty::F32, V::F32(_)) => Ok(v),
+            (Ty::F32, V::F(_) | V::I(_) | V::N(..) | V::B(_)) => {
                 let d = self.to_f64(v)?;
                 Ok(V::F32(self.b.build_float_trunc(d, f32t, "").s()?))
             }
-            (Ty::I32, V::I(x)) => {
-                let n = self.b.build_int_truncate(x, i32t, "").s()?;
-                if x.get_sign_extended_constant().is_some_and(|c| c == c as i32 as i64) {
-                    return Ok(V::I32(n));
-                }
-                // out of range: the runtime says so (and stops)
-                let back = self.b.build_int_s_extend(n, self.ctx.i64_type(), "").s()?;
-                let bad = self.b.build_int_compare(IntPredicate::NE, back, x, "").s()?;
-                let f = self.cur_fn.unwrap();
-                let (bb, ok) = (self.ctx.append_basic_block(f, "i32_range"), self.ctx.append_basic_block(f, "i32_ok"));
-                self.b.build_conditional_branch(bad, bb, ok).s()?;
-                self.b.position_at_end(bb);
-                let boxed = self.boxed(v)?;
-                self.call_rt("mim_scalar_as", &[self.basic(boxed).into(), self.i32c(10)])?;
-                self.b.build_unconditional_branch(ok).s()?;
-                self.b.position_at_end(ok);
-                Ok(V::I32(n))
-            }
-            (Ty::I32, V::B(_)) => Ok(V::I32(self.b.build_int_truncate(self.to_i64(v)?, i32t, "").s()?)),
             _ => {
-                // anything else (a handle, a float as an i32): the runtime
+                // anything else (a handle): the runtime
                 let b = self.boxed(v)?;
-                let w = self.cstring(what)?;
-                let _ = w;
-                let dt = if t == Ty::F32 { 9 } else { 10 };
-                let r = self.call_rt_ptr("mim_scalar_as", &[self.basic(b).into(), self.i32c(dt)])?;
+                let r = self.call_rt_ptr("mim_scalar_as", &[self.basic(b).into(), self.i32c(9)])?;
                 self.drop_tmp(b)?;
-                let out = if t == Ty::F32 {
-                    let d = self.to_f64(r)?;
-                    V::F32(self.b.build_float_trunc(d, f32t, "").s()?)
-                } else {
-                    V::I32(self.b.build_int_truncate(self.to_i64(r)?, i32t, "").s()?)
-                };
+                let d = self.to_f64(r)?;
                 self.drop_tmp(r)?;
-                Ok(out)
+                Ok(V::F32(self.b.build_float_trunc(d, f32t, "").s()?))
             }
         }
+    }
+
+    /// A value given where a sized whole number of `k` is declared: the
+    /// same number (a wider one checked: one the type cannot hold stops the
+    /// program, as the runtime's conversion does; a constant was checked
+    /// when checking). A u64 takes an i64's bit pattern, as in C.
+    pub(crate) fn int_to(&self, v: V<'ctx>, k: types::Ik, _what: &str) -> R<V<'ctx>> {
+        use types::Ik;
+        let i64t = self.ctx.i64_type();
+        let x = match v {
+            V::N(_, k2) if k2 == k => return Ok(v),
+            // (a narrower type this one holds: no check)
+            V::N(i, k2) if k.holds(k2) => return Ok(V::N(self.trunc_int(self.ext_int(i, k2)?, k)?, k)),
+            V::B(b) => return Ok(V::N(self.trunc_int(self.b.build_int_z_extend(b, i64t, "").s()?, k)?, k)),
+            V::I(x) => x,
+            V::N(i, k2) => {
+                // (a u64 to a signed type: one of 2^63 or more does not fit)
+                let x = self.ext_int(i, k2)?;
+                if k2 == Ik::U64 && k != Ik::U64 {
+                    let neg = self.b.build_int_compare(IntPredicate::SLT, x, i64t.const_zero(), "").s()?;
+                    self.int_range_fail(neg, v, k)?;
+                }
+                // (into a u64: the bit pattern, as from an i64)
+                if k == Ik::U64 {
+                    return Ok(V::N(x, k));
+                }
+                x
+            }
+            _ => {
+                // a float or a handle: the runtime converts (and checks)
+                let b = self.boxed(v)?;
+                let r = self.call_rt_ptr("mim_scalar_as", &[self.basic(b).into(), self.i32c(k.dtype())])?;
+                self.drop_tmp(b)?;
+                let x = self.to_i64(r)?;
+                self.drop_tmp(r)?;
+                return Ok(V::N(self.trunc_int(x, k)?, k));
+            }
+        };
+        if let Some(c) = x.get_sign_extended_constant()
+            && (k == Ik::U64 || k.fits(c))
+        {
+            return Ok(V::N(self.trunc_int(x, k)?, k));
+        }
+        // an i64 and a u64 convert into each other by their bit pattern,
+        // as in C: neither holds all of the other's values, and hashing code
+        // moves between them
+        if k == Ik::U64 {
+            return Ok(V::N(x, k));
+        }
+        let n = self.trunc_int(x, k)?;
+        let back = self.ext_int(n, k)?;
+        let bad = self.b.build_int_compare(IntPredicate::NE, back, x, "").s()?;
+        self.int_range_fail(bad, V::I(x), k)?;
+        Ok(V::N(n, k))
+    }
+
+    /// When `bad`: the runtime says that `v` does not fit `k` and stops.
+    fn int_range_fail(&self, bad: IntValue<'ctx>, v: V<'ctx>, k: types::Ik) -> R<()> {
+        let f = self.cur_fn.unwrap();
+        let (bb, ok) = (self.ctx.append_basic_block(f, "int_range"), self.ctx.append_basic_block(f, "int_ok"));
+        self.b.build_conditional_branch(bad, bb, ok).s()?;
+        self.b.position_at_end(bb);
+        let boxed = self.boxed(v)?;
+        self.call_rt("mim_scalar_as", &[self.basic(boxed).into(), self.i32c(k.dtype())])?;
+        self.b.build_unreachable().s()?;
+        self.b.position_at_end(ok);
+        Ok(())
+    }
+
+    /// A list given where a list of the sized type `k` is declared: as it
+    /// is when it is one already (a test of its header), else converted by
+    /// the runtime (each value checked).
+    fn list_as_int(&self, v: V<'ctx>, k: types::Ik) -> R<V<'ctx>> {
+        let b = self.boxed(v)?;
+        let V::P(p, owned) = b else { return Ok(b) };
+        let i64t = self.ctx.i64_type();
+        let f = self.cur_fn.ok_or("internal compiler error: a conversion outside a function")?;
+        let (check, keep, slow, done) = (
+            self.ctx.append_basic_block(f, "int_list"),
+            self.ctx.append_basic_block(f, "int_list_keep"),
+            self.ctx.append_basic_block(f, "int_list_conv"),
+            self.ctx.append_basic_block(f, "int_list_done"),
+        );
+        let null = self.b.build_is_null(p, "").s()?;
+        self.b.build_conditional_branch(null, slow, check).s()?;
+        self.b.position_at_end(check);
+        let vt = self.val_ty();
+        let kind = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 1, "").s()?, "kind").s()?.into_int_value();
+        let ok = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(self.kind_want(El::Int(k)), false), "").s()?;
+        self.b.build_conditional_branch(ok, keep, slow).s()?;
+        // (the result is owned either way, as a converted list is)
+        self.b.position_at_end(keep);
+        if !owned {
+            self.call_rt("mim_retain", &[p.into()])?;
+        }
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(slow);
+        let r = self.call_rt_ptr("mim_vec_as", &[p.into(), self.i32c(k.dtype())])?;
+        let r = self.basic(r).into_pointer_value();
+        if owned {
+            self.call_rt("mim_release", &[p.into()])?;
+        }
+        let slow_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let phi = self.b.build_phi(self.ptr, "").s()?;
+        phi.add_incoming(&[(&p, keep), (&r, slow_end)]);
+        Ok(V::P(phi.as_basic_value().into_pointer_value(), true))
     }
 
     /// The `n` elements of a vector `q` known to hold exactly that many of
@@ -3494,6 +3626,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_cplx_re" | "mim_cplx_im" => self.ctx.f64_type().fn_type(&[p], false),
             "mim_cplx_sqrt" | "mim_cplx_exp" => void.fn_type(&[f64t, f64t, p, p], false),
             "mim_int32" => ptr.fn_type(&[i64t], false),
+            "mim_intk" => ptr.fn_type(&[i32t, i64t], false),
             "mim_lit_variant" => ptr.fn_type(&[p, p], false),
             "mim_array_lit" => ptr.fn_type(&[i64t, p], false),
             "mim_retain" | "mim_release" | "mim_panic" => void.fn_type(&[p], false),
@@ -3896,7 +4029,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         let es = types::tuple_elems(id);
         let ok = (2..=4).contains(&es.len())
-            && es.iter().all(|e| matches!(e, Ty::I64 | Ty::F64 | Ty::Bool) || (fixed(*e).is_none() && self.flat(*e).is_none() && !matches!(e, Ty::Unit | Ty::Never | Ty::F32 | Ty::I32) && self.repr(*e).is_pointer_type()));
+            && es.iter().all(|e| matches!(e, Ty::I64 | Ty::F64 | Ty::Bool) || (fixed(*e).is_none() && self.flat(*e).is_none() && !matches!(e, Ty::Unit | Ty::Never | Ty::F32 | Ty::I32 | Ty::Int(_)) && self.repr(*e).is_pointer_type()));
         ok.then_some(es)
     }
 
@@ -4155,6 +4288,12 @@ impl<'ctx> Cg<'ctx, '_> {
         self.ret_what = format!("return value of `{path}`");
         // (and `-> [f64 × _ × _]`: integers made floats, as for `let`)
         self.ret_floats = mimic_check::types::long_floats(decl.ret.as_ref()) || matches!(decl.ret, Some(mimic_syntax::ast::Type::Shaped(..)));
+        // (`-> [i64]` giving bytes or sized numbers, `-> [u8]` giving other
+        // whole numbers: converted as a `let` converts them)
+        let tail = decl.body.tail.as_deref().and_then(|t| spec.exprs.get(&id(t)).copied());
+        if matches!((tail, spec.ret), (Some(Ty::Arr(El::U8 | El::I32 | El::Int(_), _)), Ty::Arr(El::I64 | El::F64, _)) | (Some(Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _)), Ty::Arr(El::U8, _))) {
+            self.ret_floats = true;
+        }
         self.native_frame = false;
         self.lazy_deep = None;
         self.cur_kind = kind;
@@ -4325,7 +4464,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // a constant whose value lives on the heap (a list, text, a record):
         // computed the first time, then that immortal value every time after
         let cache_slot = if decl.is_const
-            && !matches!(spec.ret, Ty::I64 | Ty::F64 | Ty::Bool | Ty::F32 | Ty::I32 | Ty::Unit | Ty::Never)
+            && !matches!(spec.ret, Ty::I64 | Ty::F64 | Ty::Bool | Ty::F32 | Ty::I32 | Ty::Int(_) | Ty::Unit | Ty::Never)
             && fixed(spec.ret).is_none()
             && self.flat(spec.ret).is_none()
         {
@@ -4973,6 +5112,11 @@ impl<'ctx> Cg<'ctx, '_> {
             Type::Named(n, _) if n == "bool" => V::B(r.into_int_value()),
             Type::Named(n, _) if n == "cstr" => self.call_rt_ptr("mim_from_cstr", &[r.into()])?,
             Type::Named(n, _) if n == "cptr" => V::I(self.b.build_ptr_to_int(r.into_pointer_value(), self.ctx.i64_type(), "").s()?),
+            // C's sized whole numbers (uint16_t, …): of that type, as they are
+            Type::Named(n, _) if matches!(n.as_str(), "i8" | "i16" | "u8" | "u16" | "u32" | "u64") => {
+                let k = types::Ik::of_name(n).ok_or("internal compiler error: a C type")?;
+                V::N(r.into_int_value(), k)
+            }
             Type::Named(n, _) => {
                 let i = r.into_int_value();
                 V::I(if i.get_type().get_bit_width() < 64 {
@@ -5285,8 +5429,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.view_let(name, value)?;
             }
             Stmt::Let { name, mutable, value, span, .. } => {
-                let v = self.expr(value)?;
                 let t = self.cur_spec.as_ref().and_then(|sp| sp.lets.get(&id(s)).copied()).unwrap_or(Ty::Dyn);
+                // whole numbers computed element by element, bound as bytes
+                // (`let b: [u8] = pixels + 40`): written as bytes in the one
+                // loop that computes them, each checked, as `bytes::from`'s
+                let bytes_fused = matches!(t, Ty::Arr(El::U8 | El::Int(_), _)) && fuse::num_el(self.ty_of(value)) == Some(El::I64) && self.is_fae(value);
+                let v = if let (true, Ty::Arr(el, _)) = (bytes_fused, t) { self.fused_as(value, el)? } else { self.expr(value)? };
                 let v = self.typed_map_lit(v, value, t)?;
                 let what = if matches!(&value.kind, ExprKind::Path(p) if p.len() == 1 && p[0].contains('·')) { format!("parameter `{name}`") } else { format!("`let {name}`") };
                 // integers bound to a sized list of floats longer than
@@ -5295,6 +5443,10 @@ impl<'ctx> Cg<'ctx, '_> {
                     Stmt::Let { ty, .. } if mimic_check::types::long_floats(ty.as_ref()) && matches!(self.ty_of(value), Ty::Arr(El::I64 | El::Bool, _)) => self.convert_slot(v, self.ty_of(value), t, &what)?,
                     // (integers bound to `[f64 × _ × _]`: made floats)
                     _ if matches!((self.ty_of(value), t), (Ty::Shaped(a), Ty::Shaped(b)) if types::shape_el(a) != types::shape_el(b)) || matches!((self.ty_of(value), t), (Ty::Dyn, Ty::Shaped(..))) => {
+                        self.convert_slot(v, self.ty_of(value), t, &what)?
+                    }
+                    // (bytes or sized numbers widened, whole numbers made bytes)
+                    _ if !bytes_fused && matches!((self.ty_of(value), t), (Ty::Arr(El::U8 | El::I32 | El::Int(_), _), Ty::Arr(El::I64 | El::F64, _)) | (Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _), Ty::Arr(El::U8, _))) => {
                         self.convert_slot(v, self.ty_of(value), t, &what)?
                     }
                     _ => v,
@@ -8457,12 +8609,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 let a = self.b.build_call(fabs, &[self.to_f64(*x)?.into()], "").s()?.try_as_basic_value().basic().unwrap().into_float_value();
                 if matches!(x, V::F32(_)) { V::F32(self.b.build_float_trunc(a, self.ctx.f32_type(), "").s()?) } else { V::F(a) }
             }
-            ("math", "abs", [x @ (V::I(_) | V::I32(_) | V::B(_))]) => {
+            ("math", "abs", [x @ V::N(_, k)]) if !k.signed() => *x,
+            ("math", "abs", [x @ (V::I(_) | V::N(..) | V::B(_))]) => {
                 let n = self.to_i64(*x)?;
                 let neg = self.b.build_int_compare(IntPredicate::SLT, n, n.get_type().const_zero(), "").s()?;
                 let m = self.b.build_int_neg(n, "").s()?;
                 let a = V::I(self.b.build_select(neg, m, n, "").s()?.into_int_value());
-                if matches!(x, V::I32(_)) { V::I32(self.b.build_int_truncate(self.to_i64(a)?, self.ctx.i32_type(), "").s()?) } else { a }
+                if let V::N(_, k) = x { V::N(self.trunc_int(self.to_i64(a)?, *k)?, *k) } else { a }
             }
             ("math", "exp", [z @ V::C(_, c64)]) if complex => {
                 // e^(a + bi) = eᵃ (cos b + i sin b)
@@ -8580,30 +8733,95 @@ impl<'ctx> Cg<'ctx, '_> {
         }
     }
 
-    /// An f32 or i32 as an f64 or i64 (exactly); anything else as it is.
+    /// An f32 or a sized whole number as an f64 or i64 (exactly; a u64 as
+    /// its bit pattern); anything else as it is.
     pub(crate) fn widen(&self, v: V<'ctx>) -> R<V<'ctx>> {
         Ok(match v {
             V::F32(_) => V::F(self.to_f64(v)?),
-            V::I32(_) => V::I(self.to_i64(v)?),
+            V::N(..) => V::I(self.to_i64(v)?),
             _ => v,
         })
     }
 
-    /// `op` on scalars where f32 or i32 is involved: the operands made the
-    /// type the two make together (types::num_join), the operation done
-    /// wide, the result narrowed to `ty` (a comparison stays a truth
-    /// value). For + - × ÷ that is exactly f32 (i32) arithmetic.
+    /// `op` on scalars where f32 or a sized whole number is involved: the
+    /// operands made the type the two make together (types::num_join), the
+    /// operation done wide, the result narrowed to `ty` (a comparison stays
+    /// a truth value). For + - × ÷ that is exactly f32 arithmetic, and for
+    /// whole numbers the type's wrapping arithmetic (see [`Self::int_binary`]).
     fn narrow_binary(&self, op: BinOp, a: V<'ctx>, ta: Ty, b: V<'ctx>, tb: Ty, ty: Ty) -> R<V<'ctx>> {
         let joint = types::num_join(ta, false, tb, false);
-        let (a, b) = if matches!(joint, Ty::F32 | Ty::I32) { (self.narrow_to(a, joint, "operand")?, self.narrow_to(b, joint, "operand")?) } else { (a, b) };
+        if let Some(k) = joint.int_k()
+            && !matches!(op, BinOp::And | BinOp::Or)
+            && !(op.is_bitwise() && ta == Ty::Bool && tb == Ty::Bool)
+        {
+            let r = self.int_binary(op, a, b, k)?;
+            return if ty.int_k().is_some() { self.wrap_to(r, ty) } else { self.as_ty(r, ty, "operator result") };
+        }
+        let (a, b) = if joint == Ty::F32 { (self.narrow_to(a, joint, "operand")?, self.narrow_to(b, joint, "operand")?) } else { (a, b) };
         let r = self.scalar_binary(op, a, b)?;
-        if matches!(ty, Ty::F32 | Ty::I32) { self.wrap_to(r, ty) } else { self.as_ty(r, ty, "operator result") }
+        if ty == Ty::F32 || ty.int_k().is_some() { self.wrap_to(r, ty) } else { self.as_ty(r, ty, "operator result") }
     }
 
-    /// An arithmetic result as an f32 (rounded) or an i32 (wrapped).
+    /// `op` on two whole numbers made values of the sized type `k` (each
+    /// wrapped into it, as C converts them): computed on 64 bits, which the
+    /// caller wraps to `k` again. The values of a type narrower than 64
+    /// bits are exact in an i64, so only u64 needs operations of its own:
+    /// `div`, `%`, the order, `⌈ ⌊` and `>>` unsigned, `/` of its unsigned
+    /// value; and `>>>` of a signed one shifts its own bits only.
+    pub(crate) fn int_binary(&self, op: BinOp, a: V<'ctx>, b: V<'ctx>, k: types::Ik) -> R<V<'ctx>> {
+        use BinOp::*;
+        use types::Ik;
+        let as_k = |v: V<'ctx>| -> R<IntValue<'ctx>> {
+            let x = match v {
+                V::F(_) | V::F32(_) | V::P(..) => return Err("internal compiler error: a whole-number operation on a value that is not one".into()),
+                _ => self.to_i64(v)?,
+            };
+            self.ext_int(self.trunc_int(x, k)?, k)
+        };
+        let (x, y) = (as_k(a)?, as_k(b)?);
+        let bld = &self.b;
+        let i64t = self.ctx.i64_type();
+        if op == Div {
+            let f = |v: IntValue<'ctx>| -> R<FloatValue<'ctx>> {
+                Ok(if k == Ik::U64 { bld.build_unsigned_int_to_float(v, self.ctx.f64_type(), "").s()? } else { bld.build_signed_int_to_float(v, self.ctx.f64_type(), "").s()? })
+            };
+            return Ok(V::F(bld.build_float_div(f(x)?, f(y)?, "").s()?));
+        }
+        if k == Ik::U64 {
+            let cmp = |p: IntPredicate| -> R<V<'ctx>> { Ok(V::B(bld.build_int_compare(p, x, y, "").s()?)) };
+            match op {
+                IntDiv | Mod => {
+                    let z = bld.build_int_compare(IntPredicate::EQ, y, i64t.const_zero(), "").s()?;
+                    self.panic_if(z, if op == IntDiv { "integer division by zero" } else { "integer modulo by zero" })?;
+                    let bld = &self.b;
+                    return Ok(V::I(if op == IntDiv { bld.build_int_unsigned_div(x, y, "").s()? } else { bld.build_int_unsigned_rem(x, y, "").s()? }));
+                }
+                Lt => return cmp(IntPredicate::ULT),
+                Le => return cmp(IntPredicate::ULE),
+                Gt => return cmp(IntPredicate::UGT),
+                Ge => return cmp(IntPredicate::UGE),
+                Max | Min => {
+                    let c = bld.build_int_compare(if op == Max { IntPredicate::UGT } else { IntPredicate::ULT }, x, y, "").s()?;
+                    return Ok(V::I(bld.build_select(c, x, y, "").s()?.into_int_value()));
+                }
+                Shr => return self.scalar_binary(UShr, V::I(x), V::I(y)),
+                _ => {}
+            }
+        }
+        if op == UShr && k.signed() {
+            let mask = i64t.const_int((1u64 << k.bits()) - 1, false);
+            let xm = bld.build_and(x, mask, "").s()?;
+            return self.scalar_binary(UShr, V::I(xm), V::I(y));
+        }
+        self.scalar_binary(op, V::I(x), V::I(y))
+    }
+
+    /// An arithmetic result as an f32 (rounded) or a sized whole number
+    /// (wrapped).
     fn wrap_to(&self, v: V<'ctx>, ty: Ty) -> R<V<'ctx>> {
-        match (ty, v) {
-            (Ty::I32, V::I(x)) => Ok(V::I32(self.b.build_int_truncate(x, self.ctx.i32_type(), "").s()?)),
+        match (ty.int_k(), v) {
+            (Some(k), V::I(x)) => Ok(V::N(self.trunc_int(x, k)?, k)),
+            (Some(k), V::N(..) | V::B(_)) => Ok(V::N(self.trunc_int(self.to_i64(v)?, k)?, k)),
             _ => self.narrow_to(v, ty, "operator result"),
         }
     }
@@ -8629,6 +8847,7 @@ impl<'ctx> Cg<'ctx, '_> {
             El::I64 => 0,
             El::F64 => 1,
             El::Bool => 2,
+            El::U8 => 8,
             _ => return Ok((self.as_ty(v, to, what)?, None)),
         };
         // (an array of rank 2 or more: of its rank)
@@ -8683,24 +8902,30 @@ impl<'ctx> Cg<'ctx, '_> {
             Ty::Arr(El::F64, _) => Some(1),
             Ty::Arr(El::I64, _) => Some(0),
             Ty::Arr(El::Bool, _) => Some(2),
+            // (bytes from other whole numbers: each checked)
+            Ty::Arr(El::U8, _) => Some(8),
             _ => None,
         };
         let differs = matches!(
             (from, to_el),
             (Ty::Arr(El::I64 | El::Bool, _), Ty::Arr(El::F64, _)) | (Ty::Arr(El::Bool, _), Ty::Arr(El::I64, _)) | (Ty::Dyn | Ty::Arr(El::Dyn, _), Ty::Arr(El::F64 | El::I64 | El::Bool, _))
+            // sized whole numbers and bytes widened; whole numbers made bytes
+            | (Ty::Arr(El::U8 | El::I32 | El::Int(_), _), Ty::Arr(El::F64 | El::I64, _))
+            | (Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _) | Ty::Dyn | Ty::Arr(El::Dyn, _), Ty::Arr(El::U8, _))
         );
         let v = match (want, differs, v) {
             // a list in registers: convert its elements, then store it
-            (Some(w), true, V::A(a, _)) => {
+            (Some(w), true, V::A(a, _)) if w != 8 => {
                 let el = match w {
                     1 => El::F64,
                     2 => El::Bool,
+                    8 => El::U8,
                     _ => El::I64,
                 };
                 let c = self.as_fixed(v, el, a.get_type().len(), what)?;
                 self.boxed(c)?
             }
-            (Some(w), true, V::P(..)) => {
+            (Some(w), true, V::P(..) | V::A(..)) => {
                 let b = self.boxed(v)?;
                 if let V::P(p, _) = b {
                     self.check_shape(p, to, what, true)?;
@@ -9296,6 +9521,7 @@ impl<'ctx> Cg<'ctx, '_> {
             El::U8 => 8,
             El::F32 => 9,
             El::I32 => 10,
+            El::Int(k) => k.dtype() as u64,
             _ => 0,
         };
         let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
@@ -9513,12 +9739,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 let x = x.into_float_value();
                 V::F(self.b.build_float_ext(x, self.ctx.f64_type(), "").s()?)
             }
-            El::I32 => {
-                let ep = unsafe { self.b.build_in_bounds_gep(self.ctx.i32_type(), data, &[i], "").s()? };
-                let x = self.b.build_load(self.ctx.i32_type(), ep, "").s()?;
+            El::I32 | El::Int(_) => {
+                let k = el.int_k().unwrap();
+                let t = self.int_ty(k);
+                let ep = unsafe { self.b.build_in_bounds_gep(t, data, &[i], "").s()? };
+                let x = self.b.build_load(t, ep, "").s()?;
                 self.tbaa(x, "elem")?;
-                let x = x.into_int_value();
-                V::I(self.b.build_int_s_extend(x, i64t, "").s()?)
+                V::N(x.into_int_value(), k)
             }
             _ => {
                 let ep = unsafe { self.b.build_in_bounds_gep(i64t, data, &[i], "").s()? };
@@ -9624,7 +9851,7 @@ impl<'ctx> Cg<'ctx, '_> {
         match (self.in_regs(ty), v) {
             (true, V::P(..)) => self.as_ty(v, ty, "value"),
             // (a number written in the program, typed f32 or i32)
-            (true, V::F(_) | V::I(_)) if matches!(ty, Ty::F32 | Ty::I32) => self.narrow_to(v, ty, "value"),
+            (true, V::F(_) | V::I(_)) if ty == Ty::F32 || ty.int_k().is_some() => self.narrow_to(v, ty, "value"),
             (false, V::A(..) | V::R(..)) => self.boxed(v),
             _ => Ok(v),
         }
@@ -10867,7 +11094,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     let r = self.cplx_make(self.b.build_float_neg(re, "").s()?, self.b.build_float_neg(im, "").s()?, self.ty_of(expr) == Ty::C64)?;
                     return self.as_ty(r, ty, "operator result");
                 }
-                if Self::is_unboxed(&a) && matches!(ty, Ty::F32 | Ty::I32) {
+                if Self::is_unboxed(&a) && (ty == Ty::F32 || ty.int_k().is_some()) {
+                    // (∣ of an unsigned number: itself)
+                    if *op == UnOp::Abs && ty.int_k().is_some_and(|k| !k.signed()) {
+                        return self.wrap_to(a, ty);
+                    }
                     let r = self.scalar_unary(*op, a)?;
                     return self.wrap_to(r, ty);
                 }
@@ -11077,7 +11308,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.drop_tmp(b)?;
                     return Ok(r);
                 }
-                let small = |t: Ty| matches!(t, Ty::F32 | Ty::I32);
+                let small = |t: Ty| matches!(t, Ty::F32 | Ty::I32 | Ty::Int(_));
                 if (small(ta) || small(tb) || small(ty)) && Self::is_unboxed(&a) && Self::is_unboxed(&b) && (ty.is_unboxed() || small(ty)) {
                     return self.narrow_binary(*op, a, ta, b, tb, ty);
                 }
@@ -11734,7 +11965,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         continue;
                     }
                     let (_, ft) = self.record_field(tid, n);
-                    let v = if matches!(ft, Ty::Arr(El::F64 | El::I64, _)) { self.convert_slot(v, self.ty_of(x), ft, &format!("field `{n}`"))? } else { v };
+                    let v = if matches!(ft, Ty::Arr(El::F64 | El::I64 | El::U8, _)) { self.convert_slot(v, self.ty_of(x), ft, &format!("field `{n}`"))? } else { v };
                     let v = self.own(self.boxed(v)?)?;
                     let old = self.b.build_load(self.ptr, fp, "old").s()?.into_pointer_value();
                     self.b.build_store(fp, self.basic(v)).s()?;
@@ -11879,7 +12110,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         _ => Ty::Dyn,
                     };
                     let v = if path_base { early[j] } else { self.expr(x)? };
-                    let v = if matches!(ft, Ty::Arr(El::F64 | El::I64, _)) { self.convert_slot(v, self.ty_of(x), ft, &format!("field `{n}`"))? } else { v };
+                    let v = if matches!(ft, Ty::Arr(El::F64 | El::I64 | El::U8, _)) { self.convert_slot(v, self.ty_of(x), ft, &format!("field `{n}`"))? } else { v };
                     let v = self.boxed(v)?;
                     cur = self.call_rt_ptr("mim_obj_with", &[self.basic(cur).into(), i64t.const_int(i as u64, false).into(), self.basic(v).into()])?;
                     self.drop_tmp(v)?;

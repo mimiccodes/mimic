@@ -140,7 +140,7 @@ fn sweep(r: &mut Region, uses: &HashMap<Val, usize>) -> bool {
 /// A number or truth value (what reuse gives again; a value on the heap
 /// has references to count).
 fn plain(t: Ty) -> bool {
-    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool)
+    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_))
 }
 
 impl Cx<'_> {
