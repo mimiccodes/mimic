@@ -423,7 +423,7 @@ impl Ty {
             // (text, lists of text, of lists, of records and of tuples too:
             // the IR moves and releases them as any list; reading their
             // elements is left to the old path)
-            C::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64 | mimic_check::types::El::U8 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_) | mimic_check::types::El::Char | mimic_check::types::El::Str | mimic_check::types::El::Rows(_) | mimic_check::types::El::Obj(_) | mimic_check::types::El::Tup(_), 0) => Ty::List(t),
+            C::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64 | mimic_check::types::El::F32 | mimic_check::types::El::U8 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_) | mimic_check::types::El::Char | mimic_check::types::El::Str | mimic_check::types::El::Rows(_) | mimic_check::types::El::Obj(_) | mimic_check::types::El::Tup(_), 0) => Ty::List(t),
             // (a plain record: not an instance of a generic one. A shaped
             // one, built from lists of known length, is the same record on
             // the heap: its declared type; a field read of known length is
@@ -567,9 +567,9 @@ pub fn heap_tuple(p: &mimic_check::Program, t: mimic_check::types::Ty) -> Option
 
 /// A short list's element type and length (1 … 16 numbers or truth values).
 pub fn short_list(t: mimic_check::types::Ty) -> Option<(mimic_check::types::El, u32)> {
-    use mimic_check::types::{El, Ty as C};
+    use mimic_check::types::Ty as C;
     match t {
-        C::Arr(el @ (El::I64 | El::F64 | El::Bool), n) if n > 0 && n as usize <= mimic_check::types::MAX_FIXED => Some((el, n)),
+        C::Arr(el, n) if mimic_check::types::reg_el(el) && n > 0 && n as usize <= mimic_check::types::MAX_FIXED => Some((el, n)),
         _ => None,
     }
 }

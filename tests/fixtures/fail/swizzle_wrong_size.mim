@@ -1,0 +1,8 @@
+// expect-error: E0401 `.xyz` takes a list of 3 numbers
+module main
+
+fn main() {
+    let mut v: [f64 × 4] = [1 2 3 4]
+    v.xyz = 2.0
+    print(v)
+}

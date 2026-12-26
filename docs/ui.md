@@ -103,9 +103,9 @@ fn update(s: State, m: Msg) -> ui::Step[State, Msg] {
 | Layout | `column`, `row`, `stack` (layers), `grid(columns: n)`, `scroll`, `spacer` |
 | Content | `text`, `image(url)`, `link(text, url)`, `icon(name)`, `divider` |
 | Input | `button`, `input`, `textarea`, `checkbox`, `slider`, `select(options)` |
-| Shared settings | `gap`, `padding`, `width`/`height` (`ui::fill`, a number or `ui::fit`), `align`, `background`, `color`, `radius`, `border` |
+| Shared settings | `gap`, `padding`, `width`/`height` (`ui::fill`, a number, `ui::em(n)` or `ui::percent(n)`), `align`, `background`, `color`, `radius`, `border` |
 
-Colours are `"#3366ff"` or names. Sizes are numbers (logical pixels). There is a theme with sensible defaults and a light and a dark mode, so a plain program already looks good. `ui::raw_html(text)` is an escape hatch for the browser target only.
+Colours are color literals, `#3366ff` (a `[u8 × 4]`, see [syntax.md](syntax.md#colors)); one whose alpha is 0 (`#0000`, the default) leaves the colour to the theme. Text (`"#3366ff"`, `"red"`) still works in 0.4.7, with a warning, and becomes an error in 0.4.8. Sizes are a `ui::Size`: a number is so many logical pixels (`gap: 12`), and `ui::em(1.5)` (times the font's size), `ui::percent(50)` (of the space around) and `ui::fill` (all of it) are the others; the browser and windows show all four, the terminal counts pixels. There is a theme with sensible defaults and a light and a dark mode, so a plain program already looks good. `ui::raw_html(text)` is an escape hatch for the browser target only.
 
 ### 5. Lists keep their identity
 
