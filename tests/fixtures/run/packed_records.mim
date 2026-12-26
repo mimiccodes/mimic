@@ -1,0 +1,26 @@
+module main
+
+// Records whose fields are sized whole numbers hold them as raw numbers,
+// as `i64`, `f64` and `bool` fields are: built, read, updated with `with`,
+// stepped in a loop, kept in lists, printed and compared.
+
+type H = { version: u8, len: u16, seq: u32, big: u64, small: i16, name: str, n: i64 }
+
+fn bump(h: H) -> H { { h with len: h.len + 1, seq: h.seq + 1 } }
+
+fn step(h: H, i: i64) -> H { { h with seq: h.seq + 3, small: h.small - 1 } }
+
+fn main() {
+    let h = H { version: 4, len: 65535, seq: 4000000000, big: 0xFFFFFFFFFFFFFFFF, small: -5, name: "x", n: 7 }
+    print(h)
+    let b = bump(h)
+    print("{b.version} {b.len} {b.seq} {b.big} {b.small}")
+    let mut s = h
+    for i in 0 ‥ 10 { s = step(s, i) }
+    print("{s.seq} {s.small}")
+    let hs = ⍳ 3 ¨ (i => H { version: 1, len: i, seq: i * 2, big: i, small: -i, name: "a", n: i })
+    print(+/ (hs ¨ (x => x.seq)))
+    print(hs[2])
+    print(h == b)
+    print(h == { b with len: 65535, seq: 4000000000 })
+}

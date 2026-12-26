@@ -955,7 +955,11 @@ static void jenc_field(sbuf *b, const mim_val *v, int64_t k, int indent, int dep
         return;
     }
     uint64_t bits = ((const uint64_t *)v->data)[k];
-    if ((v->desc->fbits >> k) & 1) {
+    if (MIM_SLOT_U64(v->desc, k)) {
+        char t[24];
+        snprintf(t, sizeof t, "%llu", (unsigned long long)bits);
+        sb_str(b, t);
+    } else if ((v->desc->fbits >> k) & 1) {
         double x;
         memcpy(&x, &bits, sizeof x);
         jenc_num(b, x);

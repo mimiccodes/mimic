@@ -42,5 +42,6 @@ The chapters build on each other, so read them in order the first time. Every ex
 | 20 | [Interfaces](20-interfaces.md) | `view(state)`, `update(state, message)`, `ui::run` in the browser, a to-do list |
 | 21 | [The array core](21-the-array-core.md) | `⍋ ⍒` grades, `⍸ ∊ ⊐` finding, `⊇` and `xs[is] = vs`, `» « ⊖` shifts and rotation, `⊤ ⊥` bases, `√`, `⌸` and grouped totals, `⍷` runs, `↕` windows, `⌺` stencils, slices, `⍤` rows, `∘. ∙` products, `⌹` solving |
 | 22 | [Numbers](22-numbers.md) | Complex numbers (`3j4`, `c128`, `c64`), `math::re`, `im`, `conj`, `abs`, `arg`, `⊗` tensor products, `†` the adjoint, `math::fft`, `linalg::` (LU, QR, Cholesky, solve), `stats::` |
+| 23 | [Bits and bytes](23-bits-and-bytes.md) | Bit syntax `⟪…⟫` / `<<…>>`: bytes built from their fields and taken apart in `match`, `let` and `if let`; widths in bits, `u16le`, `bytes(n)`; records of sized numbers |
 
 For the complete rules, see the reference in [`docs/`](../): [syntax](../syntax.md), [standard library](../std.md), [FFI](../ffi.md), [targets](../targets.md) and [CLI](../cli.md).

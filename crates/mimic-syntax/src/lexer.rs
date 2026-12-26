@@ -92,6 +92,10 @@ pub enum Tok {
     Shl,
     Shr,
     UShr,
+    /// `⟪` (word `<<`, digraph `\(`): a binary of bit segments starts
+    BitsOpen,
+    /// `⟫` (word `>>`, digraph `\)`): it ends
+    BitsClose,
     Eof,
 }
 
@@ -175,6 +179,8 @@ fn tok_text(t: &Tok) -> &'static str {
         Tok::Shl => "<<",
         Tok::Shr => ">>",
         Tok::UShr => ">>>",
+        Tok::BitsOpen => "⟪",
+        Tok::BitsClose => "⟫",
         _ => "?",
     }
 }
@@ -190,7 +196,7 @@ pub struct Token {
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
-    Lexer { src, pos: 0, line: 1, col: 1, out: Vec::new(), delims: Vec::new() }.run()
+    Lexer { src, pos: 0, line: 1, col: 1, out: Vec::new(), delims: Vec::new(), bits: Vec::new() }.run()
 }
 
 struct Lexer<'a> {
@@ -202,6 +208,9 @@ struct Lexer<'a> {
     /// The brackets open here, innermost last: true for a list written out
     /// (`[1 -1]`), false for an index, parentheses and braces
     delims: Vec<bool>,
+    /// The binaries open here, innermost last: the depth of `delims` just
+    /// inside each, and whether it was written `<<` (closed by `>>`)
+    bits: Vec<(usize, bool)>,
 }
 
 pub(crate) fn keyword(w: &str) -> Option<Tok> {
@@ -245,6 +254,35 @@ impl<'a> Lexer<'a> {
     fn assign_follows(&self) -> bool {
         let rest = &self.src[self.pos..];
         (rest.starts_with('=') && !rest.starts_with("==")) || rest.starts_with('↩') || rest.starts_with("\\=")
+    }
+
+    /// At a `<<`: does a binary start here? Where an expression or a
+    /// pattern starts: not after a value (a name, a literal, a closing
+    /// bracket, a primitive), where it shifts, and not in `(<<)`, the shift
+    /// as a value.
+    fn bits_start(&self) -> bool {
+        if self.src[self.pos..].trim_start_matches([' ', '\t']).starts_with(')') {
+            return false;
+        }
+        !self.out.last().is_some_and(|t| {
+            matches!(
+                t.tok,
+                Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::Complex(..) | Tok::Str(_) | Tok::Interp(_) | Tok::True | Tok::False
+                    | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::BitsClose | Tok::Prim(_)
+            )
+        })
+    }
+
+    fn open_bits(&mut self, ascii: bool) -> Tok {
+        self.delims.push(false);
+        self.bits.push((self.delims.len(), ascii));
+        Tok::BitsOpen
+    }
+
+    fn close_bits(&mut self) -> Tok {
+        self.bits.pop();
+        self.delims.pop();
+        Tok::BitsClose
     }
 
     fn eat_assign(&mut self) {
@@ -342,6 +380,9 @@ impl<'a> Lexer<'a> {
             }
             ')' | ']' | '}' => {
                 self.delims.pop();
+                while self.bits.last().is_some_and(|b| b.0 > self.delims.len()) {
+                    self.bits.pop();
+                }
                 match c {
                     ')' => Tok::RParen,
                     ']' => Tok::RBracket,
@@ -414,7 +455,24 @@ impl<'a> Lexer<'a> {
             }
             '<' if next == Some('<') => {
                 self.bump();
-                Tok::Shl
+                if self.bits_start() {
+                    self.open_bits(true)
+                } else {
+                    Tok::Shl
+                }
+            }
+            // `>>` (or the start of `>>>`) right inside a binary written
+            // `<<`: its end (a shift there goes in parentheses)
+            '>' if next == Some('>') && self.bits.last() == Some(&(self.delims.len(), true)) => {
+                self.bump();
+                self.close_bits()
+            }
+            '⟪' => self.open_bits(false),
+            '⟫' => {
+                if self.bits.last() != Some(&(self.delims.len(), false)) {
+                    return Err(Diag::new(&C::UNEXPECTED_TOKEN, "`⟫` without its `⟪`", start));
+                }
+                self.close_bits()
             }
             '>' if next == Some('>') => {
                 self.bump();
@@ -559,6 +617,9 @@ impl<'a> Lexer<'a> {
                     .ok_or_else(|| Diag::new(&C::UNKNOWN_DIGRAPH, format!("unknown digraph `{key}` (run `mimic glyphs`)"), start))?;
                 // Re-lex the glyph it stands for. ⌈/ and ⌊/ digraphs already include the slash.
                 return Ok(match g {
+                    "⟪" => self.open_bits(false),
+                    "⟫" if self.bits.last() == Some(&(self.delims.len(), false)) => self.close_bits(),
+                    "⟫" => return Err(Diag::new(&C::UNEXPECTED_TOKEN, "`\\)` (`⟫`) without its `⟪`", start)),
                     "⌈/" => Tok::Prim(Prim::Maximum),
                     "⌊/" => Tok::Prim(Prim::Minimum),
                     _ => {
@@ -871,6 +932,33 @@ mod tests {
                 assert_eq!(toks(d), toks(w), "{d} for {w}");
             }
         }
+    }
+
+    #[test]
+    fn bits_open_where_a_value_starts() {
+        use Tok::*;
+        // where an expression or a pattern starts, `<<` opens a binary and
+        // `>>` at its own depth closes it
+        assert_eq!(toks("<<a: 4>>"), toks("⟪a: 4⟫"));
+        assert_eq!(toks("\\(a: 4\\)"), toks("⟪a: 4⟫"));
+        assert_eq!(toks("x = <<a: 8>>")[2], BitsOpen);
+        assert_eq!(toks("f(<<1, 2>>)")[2], BitsOpen);
+        assert_eq!(toks("match d { <<a: 8>> => a }")[3], BitsOpen);
+        // after a value it shifts, and `(<<)` is the shift as a value
+        assert!(toks("a << b >> c").contains(&Shl) && toks("a << b >> c").contains(&Shr));
+        assert!(toks("xs[i] << 2").contains(&Shl));
+        assert_eq!(toks("(<<)")[1], Shl);
+        assert_eq!(toks("[a <<b]")[2], Shl);
+        // a shift inside goes in parentheses; `>>>>` closes two
+        let t = toks("<<(x >> 4): 4, b: <<c: 8>>>>");
+        assert!(t.contains(&Shr));
+        assert_eq!(t.iter().filter(|t| **t == BitsClose).count(), 2);
+        // after the binary, `>>` shifts again
+        let t = toks("<<a: 8>> >> 1");
+        assert_eq!(t[t.len() - 3], Shr);
+        // inside `⟪ ⟫`, `>>` is a shift
+        assert!(toks("⟪x >> 4: 4⟫").contains(&Shr));
+        assert!(lex("a ⟫").is_err());
     }
 
     #[test]

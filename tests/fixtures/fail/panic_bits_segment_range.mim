@@ -1,0 +1,9 @@
+// expect-panic: a u4 segment cannot hold 20
+module main
+
+// a value built into a segment must fit it (mask to keep the low bits)
+
+fn main() {
+    let v = 20
+    print(⟪v: 4, 0: 4⟫)
+}
