@@ -81,6 +81,15 @@ a chunk of 2 bytes
 not a chunk
 ```
 
+A name keeps the type it is bound as, and arithmetic on a sized type wraps within it (as the [Numbers](22-numbers.md) chapter shows): a port bound as a `u16` times 3 wraps at 65,536, and a sequence number bound as a `u32` plus 1 wraps at 2^32, as TCP's do. To compute past the type, widen it first: a value goes where a wider type is declared as it is.
+
+```mimic
+⟪sport: u16, dport: u16, seq: u32, _: bytes⟫ => {
+    let p: i64 = sport              // widened: no wrap below
+    p * 3 + seq                     // a u32 next to an i64: an i64
+}
+```
+
 A pattern without `bytes` at its end matches exactly that many bytes. When the bytes do not match, a `match` goes on to its next arm, so a `match` on bytes ends with `_`. A `let` can take bytes apart too. With `else`, its block runs when they do not match, and it must leave. Without `else`, the program stops and says what it expected and what it found:
 
 ```mimic
@@ -89,6 +98,17 @@ let ⟪137, "PNG", 13, 10, 26, 10, body: bytes⟫ = file   // stops on anything 
 ```
 
 The length is checked once for every segment at a fixed place, and once more after each `bytes(n)`, never field by field. Each field is a few byte reads shifted and masked, which the compiler joins into word loads.
+
+A `bytes` segment, and a slice `b[lo ‥ hi]` of bytes, bound to a name that is then only measured and indexed (`≢ body`, `body[i]`) is never copied: the compiler reads the bytes where they are, each index checked against the slice's own length. Passed on to a function, kept in a record or returned, it is copied there, once.
+
+A record whose fields are whole numbers or floats is a segment kind too: its fields in the order they are declared, at their types' widths.
+
+```mimic
+type Ipv4 = { version: u4, ihl: u4, tos: u8, total: u16, id: u16, flags: u3, frag: u13, ttl: u8, proto: u8, sum: u16, src: u32, dst: u32 }
+
+let packet = ⟪header: Ipv4, body: bytes⟫          // built from the record's fields
+let ⟪h: Ipv4, rest: bytes⟫ = packet               // matched into one
+```
 
 ## Writing `<<` and `>>`
 

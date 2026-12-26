@@ -1281,7 +1281,9 @@ mim_val *mim_std_concat_plain(mim_val *xss) {
  * as one list at its whole length, each piece copied in (the IR's
  * Op::Join): `concat([x], concat(t ↑ r, t ↓ (r + 1)))` makes one list where
  * it made four. A piece: a list whole (kind 0), its take (1) or drop (2) of
- * `n` as `↑`/`↓` count it, or the number `n` (3). */
+ * `n` as `↑`/`↓` count it, the number `n` (3), or a place for `n` elements
+ * left for a map the caller writes there (4: the place's address written
+ * back into `xs`; the map's elements go straight into the list). */
 typedef struct {
     mim_val *xs;
     int64_t n;
@@ -1295,6 +1297,10 @@ static int64_t join_len(const mim_piece *ps, int64_t np) {
             total++;
             continue;
         }
+        if (ps[p].kind == 4) {
+            total += ps[p].n;
+            continue;
+        }
         mim_val *xs = ps[p].xs;
         if (!xs || xs->rank == 0) mim_panic(ps[p].kind ? "take/drop expects a vector on the left" : "concat expects lists");
         int64_t len = dim_of(xs, 0), n = ps[p].n, k = n < 0 ? -n : n;
@@ -1304,11 +1310,16 @@ static int64_t join_len(const mim_piece *ps, int64_t np) {
     return total;
 }
 
-static void join_fill(const mim_piece *ps, int64_t np, mim_val *r) {
+static void join_fill(mim_piece *ps, int64_t np, mim_val *r) {
     int64_t *out = (int64_t *)r->data, at = 0;
     for (int64_t p = 0; p < np; p++) {
         if (ps[p].kind == 3) {
             out[at++] = ps[p].n;
+            continue;
+        }
+        if (ps[p].kind == 4) {
+            ps[p].xs = (mim_val *)(void *)(out + at);
+            at += ps[p].n;
             continue;
         }
         mim_val *xs = ps[p].xs;
@@ -1328,16 +1339,59 @@ static void join_fill(const mim_piece *ps, int64_t np, mim_val *r) {
     }
 }
 
-mim_val *mim_join_i64(const mim_piece *ps, int64_t np) {
+mim_val *mim_join_i64(mim_piece *ps, int64_t np) {
     mim_val *r = alloc(MIM_I64, 1, join_len(ps, np));
     join_fill(ps, np, r);
     return r;
 }
 
+/* the same of bytes (a binary built, `let b: [u8] = [x, y]`): each number
+ * a byte, else the program stops; each list's elements copied in */
+void mim_byte_fail(int64_t v, int64_t i) __attribute__((noreturn));
+mim_val *mim_join_u8(mim_piece *ps, int64_t np) {
+    mim_val *r = alloc(MIM_U8, 1, join_len(ps, np));
+    uint8_t *out = (uint8_t *)r->data;
+    int64_t at = 0;
+    for (int64_t p = 0; p < np; p++) {
+        if (ps[p].kind == 3) {
+            if (ps[p].n < 0 || ps[p].n > 255) mim_byte_fail(ps[p].n, at);
+            out[at++] = (uint8_t)ps[p].n;
+            continue;
+        }
+        if (ps[p].kind == 4) {
+            ps[p].xs = (mim_val *)(void *)(out + at);
+            at += ps[p].n;
+            continue;
+        }
+        mim_val *xs = ps[p].xs;
+        int64_t len = dim_of(xs, 0);
+        if (xs->dtype == MIM_U8) memcpy(out + at, xs->data, (size_t)len);
+        else
+            for (int64_t j = 0; j < len; j++) {
+                int64_t x = geti(xs, j);
+                if (x < 0 || x > 255) mim_byte_fail(x, at + j);
+                out[at + j] = (uint8_t)x;
+            }
+        at += len;
+    }
+    return r;
+}
+
+/* the elements of `xs`, a list given as bytes, written as bytes at `dst`
+ * (a binary built with a list that is not bytes): each checked */
+void mim_bytes_into(mim_val *xs, uint8_t *dst) {
+    int64_t len = dim_of(xs, 0);
+    for (int64_t j = 0; j < len; j++) {
+        int64_t x = geti(xs, j);
+        if (x < 0 || x > 255) mim_byte_fail(x, j);
+        dst[j] = (uint8_t)x;
+    }
+}
+
 /* the same list made in `buf`, a stack block of `cap` numbers (escape
  * analysis: a list that stays in its function), laid out as a list on the
  * heap with its count immortal; a longer one is made on the heap */
-mim_val *mim_join_i64_into(const mim_piece *ps, int64_t np, void *buf, int64_t cap) {
+mim_val *mim_join_i64_into(mim_piece *ps, int64_t np, void *buf, int64_t cap) {
     int64_t total = join_len(ps, np);
     if (total > cap) return mim_join_i64(ps, np);
     mim_val *r = (mim_val *)buf;
@@ -3204,6 +3258,21 @@ mim_val *mim_std_slice(mim_val *s, mim_val *from, mim_val *to) {
     while (i > 0 && i < n && ((unsigned char)a[i] & 0xC0) == 0x80) i--;
     while (j < n && j > 0 && ((unsigned char)a[j] & 0xC0) == 0x80) j++;
     return mim_text_of_bytes(a + i, j > i ? j - i : 0);
+}
+
+/* b[lo ‥ hi] of bytes (`__bytes_slice`, the checker writes it for a list
+ * of bytes): those bytes, as bytes; none when hi <= lo; one outside the
+ * list stops the program, as reading it would */
+mim_val *mim_std___bytes_slice(mim_val *xs, mim_val *lo, mim_val *hi) {
+    int64_t a = geti(lo, 0), b = geti(hi, 0), n = b > a ? b - a : 0, len = xs->len;
+    if (n > 0 && a < 0) mim_index_fail(xs, a);
+    if (n > 0 && b > len) mim_index_fail(xs, len);
+    mim_val *r = alloc(MIM_U8, 1, n);
+    if (n == 0) return r;
+    if (xs->dtype == MIM_U8) memcpy(r->data, xs->data + a, (size_t)n);
+    else
+        for (int64_t j = 0; j < n; j++) ((uint8_t *)r->data)[j] = (uint8_t)geti(xs, a + j);
+    return r;
 }
 
 /* an integer in base 2..36 ("ff", "-1010", "0xff" for 16): 1 and the value,

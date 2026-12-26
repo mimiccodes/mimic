@@ -197,7 +197,7 @@ fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>
                 let len = ps.iter().try_fold(0u64, |n, p| match p {
                     Piece::Num(_) => Some(n + 1),
                     Piece::Whole(v) => known.get(v).map(|k| n + k),
-                    Piece::Take(..) | Piece::Drop(..) => None,
+                    Piece::Take(..) | Piece::Drop(..) | Piece::Map(_) => None,
                 });
                 out.push((i.dst, len.unwrap_or(SHORT)));
             }

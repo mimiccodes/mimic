@@ -58,7 +58,7 @@ fn region(r: &mut Region) {
 /// at all, without changing what the program does.
 fn movable(op: &Op) -> bool {
     match op {
-        Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Un(..) | Op::Make(_) | Op::Get(..) | Op::Set(..) | Op::Len(_) => true,
+        Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Un(..) | Op::Convert(_) | Op::Make(_) | Op::Get(..) | Op::Set(..) | Op::Len(_) => true,
         // a division by zero stops the program: it must stay where it is
         Op::Bin(op, ..) => !matches!(op, BinOp::Div | BinOp::Mod | BinOp::IntDiv),
         // (a reduction is work: it stays where the program does it)

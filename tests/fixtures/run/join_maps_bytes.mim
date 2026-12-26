@@ -1,0 +1,37 @@
+module main
+
+// A map given to `[u8]` that only a binary built after it reads is written
+// straight into the binary, no list of its own made: the same bytes as a
+// list made and copied in, of any length (none, a few, more than a loop
+// of its own unrolls), first, last or between other pieces.
+
+fn packet(i: i64, n: i64, m: i64) -> [u8] {
+    let head: [u8] = ⍳ n ¨ (k => k + 1)
+    let body: [u8] = ⍳ m ¨ (k => (i + k * 7) & 255)
+    let tail: [u8] = ⍳ 3 ¨ (k => 250 + k)
+    ⟪(n + m): 16, head: bytes, i: 8, body: bytes, 0: 4, 15: 4, tail: bytes⟫
+}
+
+fn only(n: i64) -> [u8] {
+    let xs: [u8] = ⍳ n ¨ (k => k * 3)
+    ⟪xs: bytes⟫
+}
+
+fn weigh(b: [u8]) -> i64 {
+    let mut t = 0
+    for k in 0 ‥ ≢ b {
+        t += b[k] * (k + 1)
+    }
+    t
+}
+
+fn main() {
+    print(bytes::hex(packet(5, 0, 0)))
+    print(bytes::hex(packet(9, 4, 6)))
+    print(bytes::hex(only(5)))
+    print(≢ only(0))
+    let big = packet(200, 70, 300)
+    print(≢ big)
+    print(weigh(big))
+    print(big[2] + big[71] + big[72] + big[≢ big - 1])
+}

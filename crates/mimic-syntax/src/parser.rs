@@ -197,7 +197,8 @@ fn prim_expr(prim: Prim, mut args: Vec<Expr>, span: Span) -> Expr {
 
 pub fn parse_file(src: &str) -> Result<File, Diag> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), dims_ok: false };
+    let records = bits::scan_records(&toks);
+    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), records, dims_ok: false };
     p.file()
 }
 
@@ -365,7 +366,7 @@ fn place(target: Expr, value: Expr, span: Span) -> PResult<Stmt> {
 
 pub fn parse_expr(src: &str) -> Result<Expr, Diag> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), dims_ok: false };
+    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), records: Vec::new(), dims_ok: false };
     p.skip_newlines();
     let e = p.expr()?;
     p.skip_newlines();
@@ -393,6 +394,9 @@ pub(crate) struct Parser {
     bit_pats: Vec<(String, bits::BitPat)>,
     /// Statements a statement adds after itself (`let ⟪…⟫ = data`)
     extra: Vec<Stmt>,
+    /// The file's records whose fields are all named types (`type Ipv4 =
+    /// { version: u4, … }`): a record type as a segment of a binary
+    records: Vec<(String, Vec<(String, String)>)>,
     /// The type being read may name its dimensions (`[f64 × n × k]`)
     dims_ok: bool,
 }
@@ -2326,8 +2330,8 @@ impl Parser {
             return Err(Diag::new(&C::EMPTY_MATCH, "`match` needs at least one arm", start));
         }
         // arms of bit patterns: a chain of `if`s, as the Mimic IR compiles
-        if bit.contains(&true) {
-            return Ok(bits::chain(scrut, arms, &bit, start.to(end)));
+        if bit.iter().any(Option::is_some) {
+            return bits::chain(scrut, arms, &bit, start.to(end));
         }
         Ok(Expr { kind: ExprKind::Match { scrut: Box::new(scrut), arms }, span: start.to(end) })
     }
@@ -2531,13 +2535,13 @@ impl Parser {
 
     /// Arms whose pattern is a bit pattern: the name standing for it, a
     /// guard checking it, and a body reading its segments first.
-    fn lower_bit_arms(&mut self, arms: &mut [Arm]) -> PResult<Vec<bool>> {
-        let mut bit = vec![false; arms.len()];
+    fn lower_bit_arms(&mut self, arms: &mut [Arm]) -> PResult<Vec<Option<bits::ArmInfo>>> {
+        let mut bit = vec![None; arms.len()];
         for (j, arm) in arms.iter_mut().enumerate() {
             let Pattern::Bind(name, _) = &arm.pat else { continue };
             let Some(i) = self.bit_pats.iter().position(|(n, _)| n == name) else { continue };
-            bit[j] = true;
             let (name, pat) = self.bit_pats.remove(i);
+            bit[j] = Some(bits::ArmInfo { name: name.clone(), pat: pat.clone(), guard: arm.guard.clone(), body: arm.body.clone() });
             let (guard, binds) = bits::lower_arm(&name, &pat, arm.guard.take())?;
             arm.guard = Some(guard);
             let body = std::mem::replace(&mut arm.body, Expr { kind: ExprKind::Bool(false), span: arm.span });
@@ -2557,6 +2561,7 @@ impl Parser {
     fn bits_body(&mut self, pattern: bool, open: Span) -> PResult<bits::BitPat> {
         use bits::{Spec, Val};
         self.nl_ignore += 1;
+        let mut post = Vec::new();
         let r = (|| {
             let mut segs = Vec::new();
             loop {
@@ -2592,11 +2597,17 @@ impl Parser {
                 } else {
                     Val::Expr(self.expr()?)
                 };
+                let mut record = None;
                 let spec = if let Some(t) = text {
                     Spec::Text(t)
                 } else if self.eat(&Tok::Colon) {
                     let t = self.next();
                     match t.tok {
+                        // a record of the file: its fields in order
+                        Tok::Ident(n) if is_upper(&n) => {
+                            record = Some((n, t.span));
+                            Spec::Rest
+                        }
                         Tok::Int(w) => Spec::Int { w: u32::try_from(w).unwrap_or(0), signed: false, le: false },
                         Tok::Ident(n) if n == "bytes" => {
                             if self.at(&Tok::LParen) && self.adjacent() {
@@ -2626,7 +2637,15 @@ impl Parser {
                 {
                     return Err(Diag::new(&C::BAD_BITS, format!("a segment is 1 to 64 bits wide, not {w}"), start));
                 }
-                segs.push(bits::Seg { val, spec, span: start.to(self.prev_span()) });
+                let span = start.to(self.prev_span());
+                if let Some((rn, rs)) = record {
+                    let Some((_, fields)) = self.records.iter().find(|(n, _)| *n == rn).cloned() else {
+                        return Err(Diag::new(&C::BAD_BITS, format!("`{rn}` is not a segment type: a record used as one is declared in this file, its fields whole numbers (`u4`, `u16`, `i12`) or floats"), rs));
+                    };
+                    bits::record_segs(&rn, &fields, val, span, &mut segs, &mut post)?;
+                } else {
+                    segs.push(bits::Seg { val, spec, span });
+                }
                 if !self.eat(&Tok::Comma) {
                     break;
                 }
@@ -2636,7 +2655,7 @@ impl Parser {
         self.nl_ignore -= 1;
         let segs = r?;
         let end = self.expect(&Tok::BitsClose)?;
-        Ok(bits::BitPat { segs, span: open.to(end) })
+        Ok(bits::BitPat { segs, post, span: open.to(end) })
     }
 
     fn if_rest(&mut self, start: Span) -> PResult<Expr> {
@@ -2676,8 +2695,8 @@ impl Parser {
                 Arm { pat: Pattern::Wild(els.span), guard: None, span: els.span, body: els },
             ];
             let bit = self.lower_bit_arms(&mut arms)?;
-            if bit.contains(&true) {
-                return Ok(bits::chain(scrut, arms, &bit, span));
+            if bit.iter().any(Option::is_some) {
+                return bits::chain(scrut, arms, &bit, span);
             }
             return Ok(Expr { kind: ExprKind::Match { scrut: Box::new(scrut), arms }, span });
         }
