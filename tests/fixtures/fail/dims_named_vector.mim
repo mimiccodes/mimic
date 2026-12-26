@@ -1,0 +1,8 @@
+// expect-error: E0217 in a call of `dot`, the size `n` is 3 in `a` (its length) but 2 in `b` (its length)
+module main
+
+fn dot(a: [f64 × n], b: [f64 × n]) -> f64 { +/ (a × b) }
+
+fn main() {
+    print(dot([1.0 2.0 3.0], [4.0 5.0]))
+}

@@ -1,0 +1,11 @@
+// expect-error: E0217 the matrices' sizes do not fit
+module main
+
+// two different names are two sizes that need not agree: ⊠ needs them to
+
+fn bad(a: [f64 × n × k], b: [f64 × n × k]) -> [f64 × n × k] { a ⊠ b }
+
+fn main() {
+    let a = ⍳ 4 ¨ (i => 1.0 * i) ⥊ [2 2]
+    print(bad(a, a))
+}
