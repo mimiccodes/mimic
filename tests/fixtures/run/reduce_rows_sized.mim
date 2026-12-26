@@ -1,0 +1,14 @@
+module main
+
+// lists of rows of sized whole numbers fold and compare row by row, as
+// lists of rows of i64 do
+
+fn main() {
+    let a: [u16] = [1 2 3]
+    let b: [u16] = [4 5 6]
+    let m = [a b]
+    print(m ▷ +/)
+    print(m ▷ ⌈/)
+    print(m == 2)
+    print(all([[true false] [true true] [false false]]))
+}
