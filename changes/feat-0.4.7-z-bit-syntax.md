@@ -7,3 +7,4 @@ Added
 Gaps
 - set gaps | Record fields of a sized type (`length: u16`) are held as handles | ✅ 0.4.7: held as raw numbers, as `i64` fields are (`run/packed_records`)
 - add gaps | Found by the 0.4.0 corpus | A `bytes` or `bytes(n)` segment of a bit pattern binds a copy of those bytes, and `b[a ‥ c]` bound to a name is made once, not a view into the list it comes from (views of `[u8]` across calls were planned for 0.4.7) | read the bytes where they are (`d[i]` with the offsets the pattern gives) | 0.4.7 (open: views need a runtime-wide change of how lists hold their elements)
+- add gaps | Found by the 0.4.0 corpus | `concat(⍬[u8], s)` of a slice `s` of a `[u8]` gives a list that is not bytes (`compress::unzlib` refuses it), found writing the PNG reader | declare it: `let all: [u8] = concat(a, s)` | 0.4.7
