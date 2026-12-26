@@ -729,3 +729,64 @@ impl Pattern {
         }
     }
 }
+
+/// A color literal, `#ff8800`: `{ let __color: [u8 × 4] = [255 136 0 255]; __color }`,
+/// a list every pass already types and compiles. Given where `[f32 × 4]` or
+/// `[f64 × 4]` is declared it is [`color_floats`] instead.
+pub fn color_expr(c: [u8; 4], span: Span) -> Expr {
+    let xs = c.iter().map(|&b| Expr { kind: ExprKind::Int(b as i64), span }).collect();
+    typed_list("__color", "u8", xs, span)
+}
+
+/// The color literal `e` is (see [`color_expr`]), if it is one.
+pub fn color_of(e: &Expr) -> Option<[u8; 4]> {
+    let ExprKind::Block(b) = &e.kind else { return None };
+    let ([Stmt::Let { name, ty: Some(Type::Sized(el, 4, _)), value, .. }], Some(tail)) = (b.stmts.as_slice(), &b.tail) else { return None };
+    if !name.starts_with("__color") || !matches!(&**el, Type::Named(n, _) if n == "u8") || !matches!(&tail.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == *name) {
+        return None;
+    }
+    let ExprKind::Array(xs) = &value.kind else { return None };
+    let mut out = [0u8; 4];
+    for (o, x) in out.iter_mut().zip(xs) {
+        let ExprKind::Int(v) = x.kind else { return None };
+        *o = v as u8;
+    }
+    (xs.len() == 4).then_some(out)
+}
+
+/// The color `c` as four floats from 0 to 1 (each byte ÷ 255), of the
+/// element type `el` (`f32` or `f64`).
+pub fn color_floats(c: [u8; 4], el: &str, span: Span) -> Expr {
+    let xs = c.iter().map(|&b| Expr { kind: ExprKind::Float(b as f64 / 255.0), span }).collect();
+    typed_list("__colorf", el, xs, span)
+}
+
+/// Whether `t` declares four floats (`[f32 × 4]`, `[f64 × 4]`): its
+/// element type's name.
+pub fn float4(t: &Type) -> Option<&str> {
+    match t {
+        Type::Sized(el, 4, _) => match &**el {
+            Type::Named(n, _) if n == "f32" || n == "f64" => Some(n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn typed_list(prefix: &str, el: &str, xs: Vec<Expr>, span: Span) -> Expr {
+    let tmp = format!("{prefix}{}", span.start);
+    let ty = Type::Sized(Box::new(Type::Named(el.into(), span)), 4, span);
+    let bind = Stmt::Let { name: tmp.clone(), mutable: false, ty: Some(ty), value: Expr { kind: ExprKind::Array(xs), span }, span };
+    let tail = Expr { kind: ExprKind::Path(vec![tmp]), span };
+    Expr { kind: ExprKind::Block(Block { stmts: vec![bind], tail: Some(Box::new(tail)), span }), span }
+}
+
+/// A swizzle's indices: `xzy` is `[0, 2, 1]`, `rgb` is `[0, 1, 2]`. One to
+/// four letters, all of `xyzw` or all of `rgba` (repeats allowed).
+pub fn swizzle(name: &str) -> Option<Vec<usize>> {
+    let n = name.chars().count();
+    if !(1..=4).contains(&n) {
+        return None;
+    }
+    ["xyzw", "rgba"].iter().find_map(|set| name.chars().map(|c| set.find(c)).collect::<Option<Vec<usize>>>())
+}

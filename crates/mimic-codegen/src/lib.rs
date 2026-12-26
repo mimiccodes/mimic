@@ -3949,6 +3949,14 @@ impl<'ctx> Cg<'ctx, '_> {
             ft = self.repr(s.ret).fn_type(&ps, false);
         }
         let f = self.module.add_function(&name, ft, Some(Linkage::Internal));
+        // (MIMIC_LLVM_KEEP=swap,lift: these functions kept whole and named
+        // in the LLVM code, for the tests that read it, tests/fixtures/llvm)
+        if let Ok(keep) = std::env::var("MIMIC_LLVM_KEEP")
+            && keep.split(',').any(|n| n == self.p.fns[k.0].name)
+        {
+            f.set_linkage(Linkage::External);
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("noinline"), 0));
+        }
         // a vector parameter always points at a live header (rc, dtype, rank,
         // len, data): LLVM may read it early, so header checks leave loops
         // (not one the function consumes: it may be gone before the end)

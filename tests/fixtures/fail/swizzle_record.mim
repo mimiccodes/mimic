@@ -1,0 +1,9 @@
+// expect-error: E0403 `P` has no field `yx`
+module main
+
+type P = { x: f64, y: f64 }
+
+fn main() {
+    let p = P { x: 1.0, y: 2.0 }
+    print(p.yx)
+}

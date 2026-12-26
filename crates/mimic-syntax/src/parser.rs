@@ -1627,7 +1627,7 @@ impl Parser {
     /// Does the next token start an operand (the right argument of a glyph)?
     fn operand_ahead(&self) -> bool {
         match self.toks.get(self.pos).map(|t| &t.tok) {
-            Some(Tok::Int(_) | Tok::Float(_) | Tok::Complex(..) | Tok::Str(_) | Tok::Interp(_) | Tok::Ident(_) | Tok::LParen | Tok::LBracket | Tok::True | Tok::False | Tok::Minus | Tok::Not | Tok::Tilde) => true,
+            Some(Tok::Int(_) | Tok::Float(_) | Tok::Complex(..) | Tok::Color(_) | Tok::Str(_) | Tok::Interp(_) | Tok::Ident(_) | Tok::LParen | Tok::LBracket | Tok::True | Tok::False | Tok::Minus | Tok::Not | Tok::Tilde) => true,
             Some(Tok::Prim(p)) => p.arity() == 1,
             _ => false,
         }
@@ -1884,6 +1884,8 @@ impl Parser {
                 let callee = Expr { kind: ExprKind::Path(vec!["__complex".into()]), span };
                 ExprKind::Call { callee: Box::new(callee), args: vec![part(re), part(im)] }
             }
+            // `#ff8800`: a `[u8 × 4]` (mimic_syntax::ast::color_expr)
+            Tok::Color(c) => return Ok(crate::ast::color_expr(c, span)),
             Tok::Str(s) => ExprKind::Str(s),
             Tok::True => ExprKind::Bool(true),
             Tok::False => ExprKind::Bool(false),

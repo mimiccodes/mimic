@@ -27,7 +27,7 @@ fn view(s: State) -> ui::Node[Msg] {
         ]),
         ui::column(gap: 6, s.todos ¨ item),
         ui::row([
-            ui::text("{left} left", color: "#888"),
+            ui::text("{left} left", color: #888),
             ui::spacer(),
             ui::button("Clear done", on_click: ClearDone),
         ]),
@@ -38,7 +38,7 @@ fn view(s: State) -> ui::Node[Msg] {
 fn item(t: Todo) -> ui::Node[Msg] {
     ui::keyed("{t.id}", ui::row([
         ui::checkbox(t.done, on_change: on => Toggle(t.id, on)),
-        ui::text(t.text, strike: t.done, color: if t.done { "#999" } else { "" }),
+        ui::text(t.text, strike: t.done, color: if t.done { #999 } else { #0000 }),
         ui::spacer(),
         ui::button("×", on_click: Remove(t.id)),
     ]))

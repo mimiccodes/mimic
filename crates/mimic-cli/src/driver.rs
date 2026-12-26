@@ -1096,7 +1096,7 @@ pub module http {
     }
 }
 
-", include_str!("../../../runtime/math.mim"), include_str!("../../../runtime/linalg.mim"), include_str!("../../../runtime/stats.mim"), include_str!("../../../runtime/hash.mim"), include_str!("../../../runtime/text.mim"), include_str!("../../../runtime/graph.mim"), include_str!("../../../runtime/order.mim"), include_str!("../../../runtime/parse.mim"), include_str!("../../../runtime/compress.mim"), include_str!("../../../runtime/ui.mim"));
+", include_str!("../../../runtime/math.mim"), include_str!("../../../runtime/linalg.mim"), include_str!("../../../runtime/stats.mim"), include_str!("../../../runtime/hash.mim"), include_str!("../../../runtime/text.mim"), include_str!("../../../runtime/graph.mim"), include_str!("../../../runtime/order.mim"), include_str!("../../../runtime/parse.mim"), include_str!("../../../runtime/compress.mim"), include_str!("../../../runtime/color.mim"), include_str!("../../../runtime/ui.mim"));
 
 pub fn prelude_file() -> SourceFile {
     let key = PathBuf::from("<prelude>");
@@ -2330,7 +2330,7 @@ fn build_key(input: &Input, p: &Program, profile: &Profile, target: &Target, cpu
         text.push_str(&format!("{:?}{:?}", pr.manifest.ffi_link, pr.manifest.ffi_search));
     }
     // switches that change the code made (the IR, parts turned off for tests)
-    for v in ["MIMIC_IR", "MIMIC_IR_ONLY", "MIMIC_DEBUG_DISABLE", "MIMIC_COUNT_RC", "MIMIC_INLINE"] {
+    for v in ["MIMIC_IR", "MIMIC_IR_ONLY", "MIMIC_DEBUG_DISABLE", "MIMIC_COUNT_RC", "MIMIC_INLINE", "MIMIC_LLVM_KEEP"] {
         text.push_str(&format!("|{v}={}", std::env::var(v).unwrap_or_default()));
     }
     let exe = std::env::current_exe().ok().and_then(|e| fs::metadata(e).ok());

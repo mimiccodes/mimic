@@ -1,0 +1,22 @@
+module main
+
+// Swizzles compile to register moves: built as a release, the optimised
+// LLVM code (`--emit-ir`) of each function named below holds no call, no
+// load or store and no check, only its elements moved.
+// llvm-moves: swap
+// llvm-moves: lift
+
+fn swap(v: [f64 × 4]) -> [f64 × 4] { v.yxwz }
+
+fn lift(v: [i64 × 3]) -> [i64 × 4] {
+    let mut w: [i64 × 4] = [v.z v.y v.x 0]
+    w.xy = v.yz
+    w
+}
+
+fn main() {
+    let n = parse_int("3") else { 0 }
+    let v: [f64 × 4] = ⍳ 4 ¨ (i => 1.0 × (i + n))
+    print(swap(v))
+    print(lift([n 2 1]))
+}

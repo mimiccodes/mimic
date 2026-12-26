@@ -1,0 +1,6 @@
+// expect-panic: color::hex: "#12345" is not a color
+module main
+
+fn main() {
+    print(color::hex("#12345"))
+}

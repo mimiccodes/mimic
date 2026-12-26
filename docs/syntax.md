@@ -497,9 +497,27 @@ let pages = urls ¨ fetch_page   // all at once
 
 **The program behaves as if it ran in order.** Because synchronizing effects wait for everything started before them, a write can never overtake an earlier read of the same file, and output never interleaves, because futures never print. The only things that may reorder are overlapping effects among themselves, and their results are the same in any order. On platforms without threads (WebAssembly), futures simply run where they are written.
 
-## Durations
+## Durations and angles
 
 `2s`, `500ms`, `1.5min`, `10us`, `3h` are `i64` nanoseconds, so `250ms + 1s` and `timeout div 1s` just work.
+
+`90deg` is an angle: the `f64` in radians (`1.5707963267948966`), so `math::sin(30deg)` is `0.5`. (Sizes on the screen have no suffix: they are numbers of pixels, or `ui::em(1.5)` and `ui::percent(50)`; see [ui.md](ui.md).)
+
+## Colors
+
+`#ff8800` is a color: a `[u8 × 4]` of red, green, blue and alpha, here `[255 136 0 255]`. It is written in hex digits as in CSS: `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, in either case, alpha `ff` when it is not written (`#f80` is `#ff8800`). Any other number of digits, or a letter after them, is an error (E0103). A `#` before anything but a hex digit means nothing yet.
+
+```mimic
+let orange = #ff8800                 // [255 136 0 255]: [u8 × 4]
+let glass = #ffffff40                // alpha 64
+let tint: [f32 × 4] = #ff8800        // [1.0 0.533 0.0 1.0]
+print((orange.rgb, orange.a))        // ([255 136 0], 255)
+```
+
+* **Floats where floats are declared.** Given where `[f32 × 4]` or `[f64 × 4]` is declared (a `let`, a constant, a parameter, a record's field, a function's result), a color is its bytes divided by 255, made when compiling: the form shaders and graphics code use. (They are the bytes as written: turning sRGB into linear light is the graphics code's own business.)
+* **Made when running:** `color::hex("ff8800")` (with or without `#`; other text stops the program) and `color::rgba(255, 136, 0)` (alpha 255 when left out; a number outside 0 … 255 stops the program).
+* **Swizzles** read and write a color's parts: `c.rgb`, `c.a`, `c.bgra` (see [Swizzles](#swizzles-vxyz)).
+* `ui::`'s colors are `[u8 × 4]` (`ui::text("Total", color: #888)`); one whose alpha is 0 leaves the color to the theme.
 
 ## Route patterns
 
@@ -550,6 +568,23 @@ The annotation types are:
 * maps: `[str: i64]`, a map's key and value types, also worked out from a literal (`["ada": 1815]` is `[str: i64]`). A lookup has the value's type, `keys`/`values` give typed lists, and a key or value of another type is refused when checking (E0401); an integer value next to floats is promoted, as in a list;
 * types from other modules by path: `http::Response`, `time::DateTime`;
 * function types: `fn(i64) -> i64`.
+
+### Swizzles: `v.xyz`
+
+A list of numbers picks its elements by letters, as shaders do: `x y z w`, or `r g b a` for colors, the elements 0 to 3. One to four letters of one set make a swizzle: `v.x` is `v[0]`, `v.zyx` is `[v[2] v[1] v[0]]` (a `[T × 3]` of the list's own element type), and letters may repeat when reading (`v.xxyy`, `c.rrr`).
+
+```mimic
+let mut p: [f64 × 4] = [1 2 3 1]
+let flat = p.xz                      // [1.0 3.0]
+p.xy = p.yx                          // [2.0 1.0 3.0 1.0]
+p.xyz += [0.5 0.5 0.5]
+let c = #ff8800
+print((c.bgr, p.www))                // ([0 136 255], [1.0 1.0 1.0])
+```
+
+* **Writing.** On a `let mut` list (or a list inside one, `s.pos.xz = q`), `v.xy = w` writes `w`'s elements into those places, and `v.zw += d`, `-=`, `×=`, `÷=` work too; each letter may be named once (`v.xx = …` is an error, E0401). One letter takes a number, more take a list of as many.
+* **Where.** On lists of numbers (and truth values) only. A record's field always wins: `p.xy` on a record with a field `xy` reads the field, and records never swizzle. Tuples keep `t.0`. Mixing the sets (`v.xg`), and a letter past a length the compiler knows (`.z` of a `[f64 × 2]`), are errors when checking (E0217); on a list whose length is known only when running, a letter past its end stops the program as `v[i]` does.
+* **Register moves.** A swizzle is the indices written as numbers: on a short list of `i64`, `f64` or truth values, which lives in registers, it is the elements themselves, renamed, with no instruction and no check (the fixture `tests/fixtures/llvm/swizzle_moves.mim` checks the optimised code), and LLVM's vectoriser makes a shuffle of it where the elements sit in one vector register.
 
 ### 32-bit numbers: `f32` and `i32`
 

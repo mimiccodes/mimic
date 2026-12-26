@@ -1,0 +1,33 @@
+// Colors: four bytes, red, green, blue and alpha. `#ff8800` is
+// `[255 136 0 255]`, a `[u8 × 4]` (where `[f32 × 4]` or `[f64 × 4]` is
+// declared, the same divided by 255). For colors made when the program runs:
+// color::hex("ff8800") from text, color::rgba(255, 136, 0) from numbers.
+// (Appended to the prelude.)
+pub module color {
+    // The color written in hex digits, with or without `#`: "#f80", "#f808",
+    // "#ff8800", "#ff880080" (alpha ff when not written). Other text stops
+    // the program.
+    pub fn hex(text: str) -> [u8 × 4] {
+        let t = if starts_with(text, "#") { slice(text, 1, ≢ text) } else { text }
+        let ds = chars(t) ¨ (c => digit(char_code(c)))
+        let n = ≢ ds
+        if not (n == 3 or n == 4 or n == 6 or n == 8) or contains(ds, -1) {
+            panic("color::hex: \"{text}\" is not a color: write #rgb, #rgba, #rrggbb or #rrggbbaa")
+        }
+        let short = n <= 4
+        let at = (i: i64) => if short { ds[i] × 17 } else { ds[2 × i] × 16 + ds[2 × i + 1] }
+        let a = if n == 4 or n == 8 { at(3) } else { 255 }
+        rgba(at(0), at(1), at(2), a)
+    }
+
+    // The color of these bytes (0 to 255; another number stops the program).
+    pub fn rgba(r: i64, g: i64, b: i64, a: i64 = 255) -> [u8 × 4] {
+        let c: [u8 × 4] = [r g b a]
+        c
+    }
+
+    // the value of the hex digit of this code, or -1
+    fn digit(c: i64) -> i64 {
+        if c >= 48 and c <= 57 { c - 48 } else if c >= 97 and c <= 102 { c - 87 } else if c >= 65 and c <= 70 { c - 55 } else { -1 }
+    }
+}

@@ -504,6 +504,11 @@ thread_local! {
 /// Those lengths stay inside a function: a call's arguments and the types
 /// the compiler is handed have them dropped ([`regs_only`]), so a list
 /// longer than 16 is never taken as one kept in registers.
+/// Elements a swizzle picks: numbers and truth values.
+pub fn numeric_el(el: El) -> bool {
+    matches!(el, El::I64 | El::F64 | El::Bool | El::F32 | El::I32 | El::U8 | El::Int(_) | El::C64 | El::C128)
+}
+
 pub fn fixed_len(el: El, n: usize) -> u32 {
     let most = if LONG.with(|l| l.get()) { u32::MAX as usize } else { MAX_FIXED };
     if matches!(el, El::I64 | El::F64 | El::Bool) && (1..=most).contains(&n) { n as u32 } else { 0 }
@@ -858,6 +863,20 @@ pub struct TypeInfo {
     pub errors: Vec<FileDiag>,
     /// Warnings: the program compiles (see [`shaped_as_list`]).
     pub warnings: Vec<FileDiag>,
+    /// Arguments of `ui::` functions taken as what the parameter declares
+    /// (see [`UiArg`]), by expression: `mimic_check::glyphs::lower`
+    /// writes the conversion.
+    pub ui_args: HashMap<usize, UiArg>,
+}
+
+/// An argument of a `ui::` function given as the parameter did before 0.4.7.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiArg {
+    /// a color as text (`"#888"`, `"red"`) where `[u8 × 4]` is declared: a
+    /// warning in 0.4.7, an error in 0.4.8
+    TextColor,
+    /// a number where a `ui::Size` is declared: so many pixels
+    Pixels,
 }
 
 impl TypeInfo {
@@ -1225,7 +1244,7 @@ fn regs_only_spec(s: &mut Spec) {
 }
 
 fn infer_long(p: &Program, roots: &[Key]) -> TypeInfo {
-    let mut inf = Infer { p, specs: HashMap::new(), order: Vec::new(), errors: Vec::new(), report: false };
+    let mut inf = Infer { p, specs: HashMap::new(), order: Vec::new(), errors: Vec::new(), report: false, ui_args: HashMap::new(), ui_warnings: Vec::new() };
     for r in roots {
         inf.ensure(r.clone());
     }
@@ -1239,8 +1258,24 @@ fn infer_long(p: &Program, roots: &[Key]) -> TypeInfo {
     inf.pass();
     let mut seen = std::collections::HashSet::new();
     let errors = inf.errors.into_iter().filter(|e| seen.insert((e.file, e.diag.span.start, e.diag.msg.clone()))).collect();
-    let warnings = shaped_as_list(p, &inf.specs);
-    TypeInfo { specs: inf.specs, errors, warnings }
+    let mut warnings = shaped_as_list(p, &inf.specs);
+    let mut seen = std::collections::HashSet::new();
+    warnings.extend(inf.ui_warnings.into_iter().filter(|w| seen.insert((w.file, w.diag.span.start))));
+    TypeInfo { specs: inf.specs, errors, warnings, ui_args: inf.ui_args }
+}
+
+/// How an argument of type `t` is taken by a parameter of a `ui::` function
+/// declared `ann` (a color as text, a size as a number), if it is.
+fn ui_arg(p: &Program, f: FnId, ann: Option<&Type>, t: Ty) -> Option<UiArg> {
+    let m = &p.mods[p.fns[f].module];
+    if m.name != "ui" || m.package != "std" {
+        return None;
+    }
+    match ann? {
+        Type::Sized(el, 4, _) if matches!(&**el, Type::Named(n, _) if n == "u8") && t == Ty::Arr(El::Char, 0) => Some(UiArg::TextColor),
+        Type::Named(n, _) if n == "Size" && (t.is_int() || matches!(t, Ty::F64 | Ty::F32)) => Some(UiArg::Pixels),
+        _ => None,
+    }
 }
 
 /// Whether an annotation declares a list (`[f64]`, `[i64 × 3]`), not text.
@@ -1386,6 +1421,8 @@ struct Infer<'p> {
     order: Vec<Key>,
     errors: Vec<FileDiag>,
     report: bool,
+    ui_args: HashMap<usize, UiArg>,
+    ui_warnings: Vec<FileDiag>,
 }
 
 impl Infer<'_> {
@@ -1843,6 +1880,25 @@ impl Walk<'_, '_> {
             // defaults filled in by `normalize` live in the callee's file
             let here = a.span.start >= call.span.start && a.span.end <= call.span.end;
             if prm.ty.is_none() || !here || matches!(t, Ty::Never) {
+                continue;
+            }
+            // `ui::`'s colors given as text, its sizes as numbers
+            if let Some(how) = ui_arg(p, f, prm.ty.as_ref(), t) {
+                if self.inf.report {
+                    self.inf.ui_args.insert(id(a), how);
+                    if how == UiArg::TextColor && p.mods[self.module].package != "std" {
+                        let mut d = Diag::new(&C::TYPE_MISMATCH, format!("argument `{}` of `{}`: a color is `[u8 × 4]` since 0.4.7, written `#rrggbb` (or `color::hex(text)`); text becomes an error in 0.4.8", prm.name, path.join("::")), a.span)
+                            .note("the text is read as a color when the program runs, as before");
+                        if let ExprKind::Str(t) = &a.kind
+                            && t.starts_with('#')
+                        {
+                            d = d.help(format!("write `{t}`, without the quotes"));
+                        }
+                        d.severity = mimic_syntax::Severity::Warning;
+                        self.inf.ui_warnings.push(FileDiag { file: self.file, diag: d });
+                    }
+                }
+                argt[i] = coerce_in(p, module, prm.ty.as_ref(), Ty::Dyn).unwrap_or(Ty::Dyn);
                 continue;
             }
             match coerce_in(p, module, prm.ty.as_ref(), t) {
@@ -2746,6 +2802,30 @@ impl Walk<'_, '_> {
                     }
                     return obj_shaped(tid, &obj_args(oid), &lens);
                 }
+                // `v.xy = w`: a swizzle written (the parser's `{ v with xy: w }`)
+                if let Ty::Arr(el, n) = b
+                    && numeric_el(el)
+                    && fields.iter().all(|(f, _, _)| mimic_syntax::ast::swizzle(f).is_some())
+                {
+                    for (f, v, sp) in fields {
+                        let ix = mimic_syntax::ast::swizzle(f).unwrap_or_default();
+                        self.swizzle_in(f, &ix, n, *sp);
+                        if (1..ix.len()).any(|k| ix[..k].contains(&ix[k])) {
+                            self.err(Diag::new(&C::TYPE_MISMATCH, format!("`.{f}` is written to: each element may be named once"), *sp));
+                        }
+                        let vt = self.out.exprs.get(&id(v)).copied().unwrap_or(Ty::Dyn);
+                        let fits = match vt {
+                            Ty::Never | Ty::Dyn => true,
+                            Ty::Arr(e, k) => ix.len() > 1 && numeric_el(e) && (k == 0 || k as usize == ix.len()),
+                            t => ix.len() == 1 && (t.is_int() || matches!(t, Ty::F64 | Ty::F32 | Ty::Bool | Ty::C64 | Ty::C128)),
+                        };
+                        if !fits {
+                            let want = if ix.len() == 1 { "a number".to_string() } else { format!("a list of {} numbers", ix.len()) };
+                            self.err(Diag::new(&C::TYPE_MISMATCH, format!("`.{f}` takes {want}, found {}", show(self.inf.p, vt)), *sp));
+                        }
+                    }
+                    return b;
+                }
                 match b {
                     Ty::Obj(_) | Ty::Never => b,
                     _ => {
@@ -3115,10 +3195,30 @@ impl Walk<'_, '_> {
                     }
                 }
             }
+            // a swizzle: `v.x`, `v.zyx`, `c.rgb` of a list of numbers
+            Ty::Arr(el, n) if numeric_el(el) && mimic_syntax::ast::swizzle(name).is_some() => {
+                let ix = mimic_syntax::ast::swizzle(name).unwrap_or_default();
+                self.swizzle_in(name, &ix, n, span);
+                if ix.len() == 1 { Ty::of_el(el) } else { Ty::Arr(el, fixed_len(el, ix.len())) }
+            }
             other => {
-                self.err(Diag::new(&C::NO_FIELD, format!("`.{name}`: a {} has no fields", show(p, other)), span));
+                let mut d = Diag::new(&C::NO_FIELD, format!("`.{name}`: a {} has no fields", show(p, other)), span);
+                if matches!(other, Ty::Arr(el, _) if numeric_el(el)) {
+                    d = d.help("a swizzle picks elements of a list of numbers by `x y z w` or `r g b a`, one to four of one set (`v.zyx`, `c.rgb`)");
+                }
+                self.err(d);
                 Ty::Dyn
             }
+        }
+    }
+
+    /// A swizzle's letters past a list's known length (E0217).
+    fn swizzle_in(&mut self, name: &str, ix: &[usize], n: u32, span: mimic_syntax::Span) {
+        if n > 0
+            && let Some(&i) = ix.iter().find(|&&i| i >= n as usize)
+        {
+            let letter = name.chars().nth(ix.iter().position(|&j| j == i).unwrap_or(0)).unwrap_or('?');
+            self.err(Diag::new(&C::BAD_SIZED_LIST, format!("`.{name}`: `{letter}` is element {i}, and this list has {n}"), span));
         }
     }
 

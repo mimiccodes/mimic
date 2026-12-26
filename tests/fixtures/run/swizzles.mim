@@ -1,0 +1,63 @@
+module main
+
+// swizzles (`v.zyx`, `c.rgb`), color literals (`#ff8800`) and angles (`90deg`)
+
+type Body = { mass: f64, pos: [f64 × 3] }
+
+// a record's own field wins over a swizzle
+type Odd = { x: i64, xy: i64 }
+
+fn swap(v: [f64 × 4]) -> [f64 × 4] { v.yxwz }
+
+fn reflect(d: [f64 × 3], n: [f64 × 3]) -> [f64 × 3] { d - 2.0 × (d +∙× n) × n }
+
+fn shade(c: [u8 × 4]) -> [u8 × 4] {
+    let mut d = c
+    d.rgb = c.rgb ¨ (v => v div 2)
+    d
+}
+
+fn tint(c: [f32 × 4]) -> f32 { c.r + c.g + c.b }
+
+fn blue(c: [u8 × 4] = #0a0b0c) -> i64 { c.b }
+
+fn alpha(c: [f64 × 4] = #00000080) -> f64 { c.a }
+
+const accent: [u8 × 4] = #3366ff
+
+const sky: [f64 × 4] = #80c0ff
+
+pub fn main() {
+    let mut p: [f64 × 4] = [1 2 3 1]
+    print((p.x, p.w))
+    print((p.xz, p.zyx, p.xxyy))
+    p.xy = p.yx
+    print(p)
+    p.xyz += [0.5 0.5 0.5]
+    print(p)
+    p.w = 7.0
+    p.z -= 1
+    print((p, swap(p)))
+    print(reflect(p.xyz, [0.0 1.0 0.0]))
+    let mut b = Body { mass: 2.0, pos: [1 2 3] }
+    b.pos.xz = [9 8]
+    print((b.pos, b.pos.zyx))
+    let o = Odd { x: 1, xy: 2 }
+    print((o.x, o.xy))
+    let ip = [10 20 30]
+    print((ip.rgb, ip.bgr, ip.g))
+    // colors
+    let c = #ff8800
+    print((c, c.rgb, c.a, c.bgra))
+    print((#f80, #f808, #ff880080, #FFF))
+    print((accent, shade(accent)))
+    print(sky)
+    let f: [f32 × 4] = #ff8000
+    print((f, tint(#ffffff)))
+    print((color::hex("#3366ff"), color::hex("f80"), color::rgba(1, 2, 3)))
+    let cs = [#ff0000 #00ff00]
+    print((cs, cs[1].g))
+    print((blue(), alpha()))
+    // angles
+    print((90deg, math::sin(30deg) × 2.0 ▷ math::round, 180deg == math::pi()))
+}
