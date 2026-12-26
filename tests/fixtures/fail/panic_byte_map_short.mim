@@ -1,0 +1,16 @@
+// expect-panic: 256 at index 4
+module main
+
+// a short map given to `[u8]` (written in the function, not a kernel) whose
+// values are not proven bytes still checks each one: the first one that is
+// not a byte stops the program, named at its index in the map
+
+fn build(n: i64, x: i64) -> [u8] {
+    let xs: [u8] = ⍳ n ¨ (k => k + x)
+    ⟪1, xs: bytes⟫
+}
+
+fn main() {
+    print(bytes::hex(build(4, 252)))
+    print(bytes::hex(build(6, 252)))
+}
