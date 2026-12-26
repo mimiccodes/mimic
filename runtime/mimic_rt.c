@@ -5634,6 +5634,8 @@ void *mim_dataptr(mim_val *v) {
 #include "mimic_own.c"
 /* complex numbers (0.4.6): last, for the same reason */
 #include "mimic_cplx.c"
+/* compress::deflate and inflate (0.4.7): the same */
+#include "mimic_deflate.c"
 
 /* (last in the runtime, so that adding them moves no other function:
  * programs that never call them keep their code where it was) */

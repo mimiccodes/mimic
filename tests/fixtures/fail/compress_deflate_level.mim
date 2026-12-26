@@ -1,0 +1,8 @@
+// expect-panic: compress::deflate: level 10 is not one of 0 … 9
+module main
+
+// a level past zlib's 0 … 9 stops the program
+
+fn main() {
+    print(≢ compress::deflate(bytes::of_text("hello"), level: 10))
+}
