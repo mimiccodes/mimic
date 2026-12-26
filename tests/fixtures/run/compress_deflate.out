@@ -1,0 +1,31 @@
+0: L0 5 L1 2 L6 2 L9 2
+1: L0 6 L1 3 L6 3 L9 3
+4000: L0 4005 L1 37 L6 22 L9 22
+191807: L0 191822 L1 28759 L6 16419 L9 14837
+70000: L0 70010 L1 70025 L6 70025 L9 70025
+50000: L0 50005 L1 4352 L6 3116 L9 2645
+true
+hello
+hello
+Ok([])
+abracadabra abracadabra
+true
+hello
+two members
+3224951573 3224951573
+2857761736 2857761736
+Err("compress::inflate: the data ends early")
+Err("compress::inflate: a block of type 3, which does not exist")
+Err("compress::inflate: a stored block whose length does not match its complement")
+Err("compress::inflate: the data ends early")
+Err("compress::inflate: 1 byte after the end of the data")
+Err("compress::inflate: a distance back past the start of the data")
+Err("compress::inflate: a block of type 3, which does not exist")
+Err("compress::unzlib: the Adler-32 checksum does not match")
+Err("compress::unzlib: not zlib data (its header's check fails)")
+Err("compress::unzlib: a preset dictionary, which is not supported")
+Err("compress::unzlib: the data ends early")
+Err("compress::gunzip: not gzip data (no 1f 8b at its start)")
+Err("compress::gunzip: the CRC-32 checksum does not match")
+Err("compress::gunzip: the length in the trailer does not match")
+an error

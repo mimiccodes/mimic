@@ -1,0 +1,10 @@
+Added
+- `compress::deflate(b, level: 6)` and `compress::inflate(b)`: DEFLATE (RFC 1951), the compression of zlib, gzip, zip and PNG, with `compress::zlib`/`unzlib` (RFC 1950, with its Adler-32) and `compress::gzip`/`gunzip` (RFC 1952, with its CRC-32 and length; every member of a file, and a header's name, comment and extra field skipped). Levels 0 … 9 (6 by default): LZ77 with hash chains, greedy at 1 … 3 and lazy at 4 … 9, each block stored, fixed or dynamic, whichever is smallest; within 0.1% of zlib's size at the same level, and smaller on binary data at level 1. Every decoder reads all three kinds of block and returns `Err` for corrupt data, a wrong checksum, data that ends early or bytes after its end, never a crash. In the runtime (runtime/mimic_deflate.c), no library, so a program stays self-contained on every system; inflate as fast as zlib.
+- `bench/deflate`: about 3 MB of words through zlib at level 6 and gzip at level 1 and back, in Mimic, C and Rust (the same DEFLATE code), Python's zlib the reference.
+
+Changed
+- `hash::crc32` and `hash::adler32` are the runtime's sums that `compress::gzip` and `compress::zlib` use (eight bytes a step, the CRC instructions on arm64): the same results, several times faster.
+
+Gaps
+- set gaps | No image or PNG decoding: `compress` has no deflate (zlib), which PNG needs | `compress::inflate`/`deflate`, `zlib`/`unzlib` and `gzip`/`gunzip` done in 0.4.7; still open: a PNG's pixels read with bit syntax (0.4.7) and `gfx::` images (0.7.0)
+- add gaps | Found by the 0.4.0 corpus | `data = push(data, b)` in a loop over a `let mut data = bytes::of_text(…)` (or `bytes::from([])`) copies the whole list at every push: 20,000 pushes 72 M instructions, 80,000 pushes 744 M (quadratic; the same loop on `[i64]` 16 M for either). The function stays on the old code generator (`MIMIC_IR=why`: "`let mut data` holds another type than its value's": `push` of an `i64` onto `[u8]` is typed as another list). Found writing `bench/deflate` (0.4.7), which builds its bytes with `flatten` instead | open, 0.4.7 (with the sized integers)
