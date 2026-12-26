@@ -917,7 +917,7 @@ static void jenc_elems(sbuf *b, const mim_val *v, int64_t from, int64_t n, int i
         case MIM_BOXED: jenc(b, ((mim_val *const *)v->data)[i], indent, depth + 1); continue;
         case MIM_I64: sb_i64(b, geti(v, i)); continue;
         case MIM_F64: jenc_num(b, getf(v, i)); continue;
-        case MIM_I32: sb_i64(b, geti(v, i)); continue;
+        case MIM_I32: case MIM_I8: case MIM_I16: case MIM_U16: case MIM_U32: sb_i64(b, geti(v, i)); continue;
         case MIM_F32: { sbuf t = {0}; fmt_elem(&t, v, i); sb_put(b, t.p, t.n); free(t.p); continue; } /* shortest f32 text */
         case MIM_BOOL: sb_str(b, geti(v, i) ? "true" : "false"); continue;
         default: break;
@@ -955,7 +955,11 @@ static void jenc_field(sbuf *b, const mim_val *v, int64_t k, int indent, int dep
         return;
     }
     uint64_t bits = ((const uint64_t *)v->data)[k];
-    if ((v->desc->fbits >> k) & 1) {
+    if (MIM_SLOT_U64(v->desc, k)) {
+        char t[24];
+        snprintf(t, sizeof t, "%llu", (unsigned long long)bits);
+        sb_str(b, t);
+    } else if ((v->desc->fbits >> k) & 1) {
         double x;
         memcpy(&x, &bits, sizeof x);
         jenc_num(b, x);
@@ -1072,7 +1076,8 @@ static void jenc(sbuf *b, const mim_val *v, int indent, int depth) {
             return;
         }
         case MIM_F64: jenc_num(b, getf(v, 0)); return;
-        case MIM_I32: sb_i64(b, geti(v, 0)); return;
+        case MIM_I32: case MIM_I8: case MIM_I16: case MIM_U16: case MIM_U32: sb_i64(b, geti(v, 0)); return;
+        case MIM_U64: { sbuf t = {0}; fmt_elem(&t, v, 0); sb_put(b, t.p, t.n); free(t.p); return; }
         case MIM_F32: { sbuf t = {0}; fmt_elem(&t, v, 0); sb_put(b, t.p, t.n); free(t.p); return; }
         case MIM_BOOL: sb_str(b, geti(v, 0) ? "true" : "false"); return;
         case MIM_CHAR: {

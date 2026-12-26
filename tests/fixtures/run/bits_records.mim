@@ -1,0 +1,26 @@
+module main
+
+// A record as a segment of a binary: its fields, in the order they are
+// declared, at their types' widths (`u4` 4 bits, `u16` 16), big-endian.
+// Built from a record's fields, and matched into a record.
+
+type Ipv4 = { version: u4, ihl: u4, tos: u8, total: u16, id: u16, flags: u3, frag: u13, ttl: u8, proto: u8, sum: u16, src: u32, dst: u32 }
+
+fn header(d: [u8]) -> Option[Ipv4] {
+    match d {
+        ⟪h: Ipv4, _: bytes⟫ if h.version == 4 => Some(h)
+        _ => None
+    }
+}
+
+fn main() {
+    let h = Ipv4 { version: 4, ihl: 5, tos: 0, total: 40, id: 7, flags: 2, frag: 0, ttl: 64, proto: 6, sum: 0, src: 0xC0A80001, dst: 0x0A000002 }
+    let b = ⟪h: Ipv4, "payload"⟫
+    print(≢ b)
+    print(b[0 ‥ 20])
+    match header(b) {
+        Some(g) => print("{g.version} {g.ihl} {g.total} {g.flags} {g.ttl} {g.proto} {g.src} {g == h}")
+        None => print("none")
+    }
+    print(header(⟪6: 4, 0: 4, 0: 64, 0: 64, 0: 24⟫))
+}

@@ -1,0 +1,8 @@
+// expect-panic: 3 bytes given, it takes exactly 2
+module main
+
+fn main() {
+    let d: [u8] = [1 2 3]
+    let ⟪a: u16⟫ = d
+    print(a)
+}

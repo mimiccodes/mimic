@@ -140,7 +140,7 @@ fn sweep(r: &mut Region, uses: &HashMap<Val, usize>) -> bool {
 /// A number or truth value (what reuse gives again; a value on the heap
 /// has references to count).
 fn plain(t: Ty) -> bool {
-    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool)
+    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_))
 }
 
 impl Cx<'_> {
@@ -327,7 +327,7 @@ pub(crate) fn rename(op: &mut Op, m: &HashMap<Val, Val>) {
             g(b);
             g(c);
         }
-        Op::Un(_, a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::TextIs(a, _) | Op::Route(a, _) | Op::RouteSpans(a, _) | Op::Payload(a) | Op::Check(a, _) => g(a),
+        Op::Un(_, a) | Op::Convert(a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::TextIs(a, _) | Op::Route(a, _) | Op::RouteSpans(a, _) | Op::Payload(a) | Op::Check(a, _) => g(a),
         Op::RouteCap(a, b, _) => {
             g(a);
             g(b);

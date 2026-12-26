@@ -1,0 +1,7 @@
+H { version: 4, len: 65535, seq: 4000000000, big: 18446744073709551615, small: -5, name: "x", n: 7 }
+4 0 4000000001 18446744073709551615 -5
+4000000030 -15
+6
+H { version: 1, len: 2, seq: 4, big: 2, small: -2, name: "a", n: 2 }
+false
+true

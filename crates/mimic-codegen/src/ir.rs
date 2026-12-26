@@ -171,6 +171,7 @@ pub(crate) fn checker_ty(t: mimic_ir::Ty) -> Ty {
         mimic_ir::Ty::I64 => Ty::I64,
         mimic_ir::Ty::F64 => Ty::F64,
         mimic_ir::Ty::Bool => Ty::Bool,
+        mimic_ir::Ty::Int(k) => Ty::int(k),
         mimic_ir::Ty::Agg(t) | mimic_ir::Ty::List(t) | mimic_ir::Ty::Rec(t) | mimic_ir::Ty::Parts(t) => t,
     }
 }
@@ -687,6 +688,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         {
             let v = match &i.op {
+                Op::Int(n) if let mimic_ir::Ty::Int(k) = i.ty => V::N(self.int_ty(k).const_int(*n as u64, true), k),
                 Op::Int(n) => V::I(self.ctx.i64_type().const_int(*n as u64, true)),
                 Op::Float(x) => V::F(self.ctx.f64_type().const_float(*x)),
                 Op::Bool(b) => V::B(self.ctx.bool_type().const_int(*b as u64, false)),
@@ -863,6 +865,26 @@ impl<'ctx> Cg<'ctx, '_> {
                     let v = self.rotl32(x, rr)?;
                     self.as_ty(V::I(v), ty, "operator result")?
                 }
+                // a sized whole number involved: its wrapping arithmetic
+                Op::Bin(op, a, b) if matches!(i.ty, mimic_ir::Ty::Int(_)) || matches!(get(vals, *a)?, V::N(..)) || matches!(get(vals, *b)?, V::N(..)) => {
+                    let (x, y) = (get(vals, *a)?, get(vals, *b)?);
+                    let num_ty = |v: &V| match v {
+                        V::N(_, k) => Ty::int(*k),
+                        V::F(_) => Ty::F64,
+                        V::B(_) => Ty::Bool,
+                        _ => Ty::I64,
+                    };
+                    self.narrow_binary(*op, x, num_ty(&x), y, num_ty(&y), ty)?
+                }
+                Op::Un(op, a) if let mimic_ir::Ty::Int(k) = i.ty => {
+                    let x = get(vals, *a)?;
+                    if *op == mimic_syntax::ast::UnOp::Abs && !k.signed() {
+                        self.wrap_to(x, ty)?
+                    } else {
+                        let r = self.scalar_unary(*op, x)?;
+                        self.wrap_to(r, ty)?
+                    }
+                }
                 Op::Bin(op, a, b) => {
                     // `div`, `%`: a dividend not negative and a positive
                     // divisor, known by their ranges: a plain division
@@ -877,6 +899,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     let r = self.scalar_unary(*op, get(vals, *a)?)?;
                     self.as_ty(r, ty, "operator result")?
                 }
+                // (checked where narrower, as a `let` of the old path)
+                Op::Convert(a) => self.as_ty(get(vals, *a)?, ty, "value")?,
                 Op::Call { site, callee, args, moves, .. } => {
                     // an owned value at its last use, to a callee that takes
                     // it over: handed over as it is; any other lent (a callee
@@ -1110,6 +1134,14 @@ impl<'ctx> Cg<'ctx, '_> {
                             v
                         }),
                         None if self.ir_dual.contains(&i.dst.0) => self.chars_arg(e).map(|(v, _)| v),
+                        // whole numbers computed element by element, wanted
+                        // as bytes or a sized type: written so in their loop
+                        None if let Ty::Arr(el @ (El::U8 | El::Int(_)), _) = ty
+                            && crate::fuse::num_el(self.ty_of(e)) == Some(El::I64)
+                            && self.is_fae(e) =>
+                        {
+                            self.fused_as(e, el)
+                        }
                         None => self.expr(e),
                     };
                     self.dual = saved_dual;
@@ -1127,7 +1159,13 @@ impl<'ctx> Cg<'ctx, '_> {
                     if r as *const mimic_ir::Region as usize != self.ir_exit_top {
                         self.release_scope(&moved)?;
                     }
-                    self.as_ty(out, ty, "value")?
+                    // (a list of other numbers wanted as bytes, or bytes as i64s: converted)
+                    let et = self.ty_of(e);
+                    if matches!((et, ty), (Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _), Ty::Arr(El::U8, _)) | (Ty::Arr(El::U8 | El::I32 | El::Int(_), _), Ty::Arr(El::I64 | El::F64, _))) {
+                        self.convert_slot(out, et, ty, "value")?
+                    } else {
+                        self.as_ty(out, ty, "value")?
+                    }
                 }
                 // a list's length, from its header (a list passed in: never
                 // owned here, so nothing to release)
@@ -1559,7 +1597,32 @@ impl<'ctx> Cg<'ctx, '_> {
                 // header and its numbers written here, in its stack block
                 // when it stays in the function (escape.rs), else in a new
                 // list
-                Op::Join(ps) if !ps.is_empty() && ps.iter().all(|p| matches!(p, mimic_ir::Piece::Num(_))) => {
+                // bytes written out (a binary's fixed part, `let b: [u8] =
+                // [x, y]`): each number checked to be a byte and stored
+                Op::Join(ps) if !ps.is_empty() && ps.iter().all(|p| matches!(p, mimic_ir::Piece::Num(_))) && matches!(ty, Ty::Arr(El::U8, _)) => {
+                    let i64t = self.ctx.i64_type();
+                    let i8t = self.ctx.i8_type();
+                    let out = self.alloc_vec(crate::fuse::dtype_of(El::U8), i64t.const_int(ps.len() as u64, false))?;
+                    let data = self.data_of(out)?.into_pointer_value();
+                    for (k, p) in ps.iter().enumerate() {
+                        let mimic_ir::Piece::Num(x) = *p else { unreachable!() };
+                        let x = self.to_i64(get(vals, x)?)?;
+                        // (a value outside 0 … 255: stops, as bytes::from does)
+                        let bad = self.b.build_int_compare(inkwell::IntPredicate::UGT, x, i64t.const_int(255, false), "").s()?;
+                        let fun = self.cur_fn.unwrap();
+                        let (fail, ok) = (self.ctx.append_basic_block(fun, "byte_bad"), self.ctx.append_basic_block(fun, "byte_ok"));
+                        self.b.build_conditional_branch(bad, fail, ok).s()?;
+                        self.b.position_at_end(fail);
+                        self.call_rt("mim_byte_fail", &[x.into(), i64t.const_int(k as u64, false).into()])?;
+                        self.b.build_unreachable().s()?;
+                        self.b.position_at_end(ok);
+                        let at = unsafe { self.b.build_in_bounds_gep(i8t, data, &[i64t.const_int(k as u64, false)], "").s()? };
+                        let st = self.b.build_store(at, self.b.build_int_truncate(x, i8t, "").s()?).s()?;
+                        self.tbaa(st, "elem")?;
+                    }
+                    out
+                }
+                Op::Join(ps) if !ps.is_empty() && ps.iter().all(|p| matches!(p, mimic_ir::Piece::Num(_))) && !matches!(ty, Ty::Arr(El::U8, _)) => {
                     let i64t = self.ctx.i64_type();
                     let n = i64t.const_int(ps.len() as u64, false);
                     // (of f64: their kind, floats stored)
@@ -1619,7 +1682,13 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.b.build_store(at(self, 2)?, i64t.const_int(kind, false)).s()?;
                     }
                     let np = i64t.const_int(ps.len() as u64, false);
+                    // (bytes: each number checked to be one, on the heap)
+                    let bytes = matches!(ty, Ty::Arr(El::U8, _));
                     let r = match self.stack_of(f, i.dst) {
+                        _ if bytes => {
+                            let jf = self.module.get_function("mim_join_u8").unwrap_or_else(|| self.module.add_function("mim_join_u8", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+                            self.b.build_call(jf, &[table.into(), np.into()], "").s()?
+                        }
                         Some(cap) => {
                             let buf = self.block_of(f, i.dst, cap)?;
                             let jf = self.module.get_function("mim_join_i64_into").unwrap_or_else(|| self.module.add_function("mim_join_i64_into", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
@@ -1723,7 +1792,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     let b = self.boxed(get(vals, *v)?)?;
                     let ix = self.to_i64(get(vals, *k)?)?;
                     let below = self.ir_loops.below_vals.get(&k.0) == Some(&v.0) && matches!(el, El::I64 | El::F64 | El::U8 | El::Bool) && !self.ir_loops.held.contains(&v.0);
+                    // (an index below a length the path has tested: no
+                    // check of its own but the list's kind)
+                    let known = matches!(el, El::I64 | El::F64 | El::U8 | El::Bool) && self.index_below_len(f, *v, *k);
                     let bound = match self.ir_ranges0.get(&k.0) {
+                        _ if known => crate::range::Bound::Proven { kinded: false },
                         // (a loop's counter below the list's length in its
                         // step, the list made before the loop: its kind
                         // checked there)
@@ -3891,7 +3964,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.b.build_conditional_branch(a, more_bb, done).s()?;
             }
             self.b.position_at_end(more_bb);
-            let b = self.ir_region(f, more, vals)?;
+            let mark = (self.ir_len_ge.len(), self.ir_nonneg.len());
+            if !decided {
+                self.len_facts(f, cond_v, 0);
+            }
+            let b = self.ir_region(f, more, vals);
+            self.ir_len_ge.truncate(mark.0);
+            self.ir_nonneg.truncate(mark.1);
+            let b = b?;
             let b = self.truth(b)?;
             let more_end = self.b.get_insert_block().unwrap();
             self.b.build_unconditional_branch(done).s()?;
@@ -3920,7 +4000,15 @@ impl<'ctx> Cg<'ctx, '_> {
         for (bb, region) in [(then_bb, then), (else_bb, els)] {
             self.b.position_at_end(bb);
             self.reg_recs.clone_from(&before);
-            let v = self.ir_region(f, region, vals)?;
+            // (the lengths the condition tests, known in its `then`)
+            let mark = (self.ir_len_ge.len(), self.ir_nonneg.len());
+            if bb == then_bb {
+                self.len_facts(f, cond_v, 0);
+            }
+            let v = self.ir_region(f, region, vals);
+            self.ir_len_ge.truncate(mark.0);
+            self.ir_nonneg.truncate(mark.1);
+            let v = v?;
             if let Some(rr) = region.result.and_then(|x| self.reg_recs.get(&x.0)).cloned() {
                 if !self.terminated() {
                     recs.push((rr, self.b.get_insert_block().unwrap()));
@@ -4536,6 +4624,100 @@ fn reads_elem(body: &Region, v: mimic_ir::Val, depth: u32) -> bool {
         Some(Op::Bin(_, a, b)) => reads_elem(body, *a, depth + 1) || reads_elem(body, *b, depth + 1),
         Some(Op::Un(_, a)) => reads_elem(body, *a, depth + 1),
         _ => false,
+    }
+}
+
+impl<'ctx> Cg<'ctx, '_> {
+    /// The lengths a truth value `c` tests (`≢ d >= 20`, `≢ d > n`, both
+    /// sides of an `and`, an `and` made as an `if`): each a list and a
+    /// length it is known to have at least where `c` holds.
+    fn len_facts(&mut self, f: &Function, c: mimic_ir::Val, depth: u32) {
+        if depth > 8 {
+            return;
+        }
+        let Some(d) = def_in(&f.body, c) else { return };
+        match &d.op {
+            Op::Bin(op @ (mimic_syntax::ast::BinOp::Ge | mimic_syntax::ast::BinOp::Gt | mimic_syntax::ast::BinOp::Eq), a, b) => {
+                let (a, b, gt) = (*a, *b, *op == mimic_syntax::ast::BinOp::Gt);
+                let Some(Op::Len(l)) = def_in(&f.body, a).map(|i| i.op.clone()) else {
+                    // `x >= 0`: x not negative
+                    if !gt && *op == mimic_syntax::ast::BinOp::Ge && self.ir_ranges0.get(&b.0).is_some_and(|r| r.0 >= 0) {
+                        self.ir_nonneg.push(a.0);
+                    }
+                    return;
+                };
+                let more = i64::from(gt);
+                // `≢ d >= 20`: a length known when compiling
+                if let Some(&(lo, _)) = self.ir_ranges0.get(&b.0)
+                    && lo.saturating_add(more) > 0
+                {
+                    self.ir_len_ge.push((l.0, None, lo.saturating_add(more)));
+                }
+                // `≢ d >= at + 20`: past a place known only when running
+                if let Some((s, c)) = self.plus_const(f, b) {
+                    self.ir_len_ge.push((l.0, Some(s.0), c.saturating_add(more)));
+                }
+            }
+            Op::Bin(mimic_syntax::ast::BinOp::And, a, b) => {
+                let (a, b) = (*a, *b);
+                self.len_facts(f, a, depth + 1);
+                self.len_facts(f, b, depth + 1);
+            }
+            Op::If { cond, then, els } if const_bool(els) == Some(false) => {
+                let (c0, r) = (*cond, then.result);
+                self.len_facts(f, c0, depth + 1);
+                if let Some(r) = r {
+                    self.len_facts(f, r, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'ctx> Cg<'ctx, '_> {
+    /// `v` as `s + c`, `c` a number known when compiling.
+    fn plus_const(&self, f: &Function, v: mimic_ir::Val) -> Option<(mimic_ir::Val, i64)> {
+        let Op::Bin(mimic_syntax::ast::BinOp::Add, a, b) = def_in(&f.body, v)?.op else { return None };
+        let k = |x: mimic_ir::Val| self.ir_ranges0.get(&x.0).filter(|r| r.0 == r.1).map(|r| r.0);
+        match (k(a), k(b)) {
+            (_, Some(c)) => Some((a, c)),
+            (Some(c), _) => Some((b, c)),
+            _ => None,
+        }
+    }
+
+    /// Whether `v` is never negative here: by its range, a test on the
+    /// path (`n >= 0`), or as a sum of such.
+    fn nonneg(&self, f: &Function, v: mimic_ir::Val, depth: u32) -> bool {
+        if self.ir_ranges0.get(&v.0).is_some_and(|r| r.0 >= 0) || self.ir_nonneg.contains(&v.0) {
+            return true;
+        }
+        if depth > 6 {
+            return false;
+        }
+        match def_in(&f.body, v).map(|i| &i.op) {
+            Some(Op::Bin(mimic_syntax::ast::BinOp::Add, a, b)) => self.nonneg(f, *a, depth + 1) && self.nonneg(f, *b, depth + 1),
+            _ => false,
+        }
+    }
+
+    /// Whether index `k` of list `l` is below a length the path has tested
+    /// (and not negative): `d[3]` where `≢ d >= 20`, `d[at + 3]` where
+    /// `≢ d >= at + 20` and `at` is not negative.
+    fn index_below_len(&self, f: &Function, l: mimic_ir::Val, k: mimic_ir::Val) -> bool {
+        let facts: Vec<(Option<u32>, i64)> = self.ir_len_ge.iter().filter(|x| x.0 == l.0).map(|x| (x.1, x.2)).collect();
+        if facts.is_empty() {
+            return false;
+        }
+        if let Some(&(lo, hi)) = self.ir_ranges0.get(&k.0)
+            && lo >= 0
+            && facts.iter().any(|&(s, n)| s.is_none() && hi < n)
+        {
+            return true;
+        }
+        let Some((s, d)) = self.plus_const(f, k) else { return false };
+        d >= 0 && facts.iter().any(|&(fs, n)| fs == Some(s.0) && d < n) && self.nonneg(f, s, 0)
     }
 }
 

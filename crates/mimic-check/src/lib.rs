@@ -945,14 +945,25 @@ pub fn type_code(t: &Type) -> Result<i32, Diag> {
             "bool" => 3,
             "c_char" | "char" => 4,
             "str" | "cstr" => 5,
+            // `u4`, `i12`: whole numbers of any width
+            n if types::Ik::of_name(n).is_some() => 1,
             other => return Err(Diag::new(&C::UNKNOWN_TYPE, format!("unknown type `{other}`"), *s)),
         },
         Type::Array(inner, s) | Type::Sized(inner, _, s) => match &**inner {
             Type::Named(n, _) if n == "u8" => 10, // TY_BYTES
-            Type::Named(n, _) if matches!(n.as_str(), "i8" | "i16" | "i32" | "i64" | "u16" | "u32" | "u64" | "isize" | "usize" | "cptr") => 6,
+            // (lists of a sized type: TY_SIZEDVEC plus its dtype)
+            Type::Named(n, _) if matches!(n.as_str(), "i8" | "i16" | "u16" | "u32" | "u64") => 96 + types::Ik::of_name(n).map_or(0, |k| k.dtype()),
+            Type::Named(n, _) if matches!(n.as_str(), "i32" | "i64" | "isize" | "usize" | "cptr") => 6,
             Type::Named(n, _) if matches!(n.as_str(), "f32" | "f64") => 7,
             Type::Named(n, _) if n == "bool" => 8,
             Type::Named(n, _) if matches!(n.as_str(), "c64" | "c128") => 16,
+            // (`[u4]`, `[i12]`: lists of the type they are stored as)
+            Type::Named(n, _) if types::Ik::of_name(n).is_some() => match types::Ik::of_name(n).map(|k| k.storage_ty()) {
+                Some(types::Ty::Int(k)) if k == types::Ik::U8 => 10,
+                Some(types::Ty::Int(k)) => 96 + k.dtype(),
+                Some(types::Ty::I32) => 6,
+                _ => 6,
+            },
             _ => return Err(Diag::new(&C::UNSUPPORTED_TYPE, "only arrays of numbers or bools are supported in this version", *s)),
         },
         Type::Ptr(_, s) => return Err(Diag::new(&C::PTR_OUTSIDE_EXTERN, "`ptr[T]` is only allowed in `extern` declarations", *s)),

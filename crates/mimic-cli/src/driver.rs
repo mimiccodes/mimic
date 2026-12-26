@@ -242,6 +242,8 @@ pub extern \"mimic\" {
     fn __concat_axis(xs: any, ys: any, axis: i64) -> any
     // `a ≡ b` (the checker writes it): whole values equal all the way down
     fn __deep_equal(a: any, b: any) -> bool
+    // `b[lo ‥ hi]` of bytes (the checker writes it): those bytes, as bytes
+    fn __bytes_slice(xs: [u8], lo: i64, hi: i64) -> [u8]
     // `3j4` (the parser writes it): a complex number from its two parts
     fn __complex(re: f64, im: f64) -> c128
     fn sort(xs: any) -> any

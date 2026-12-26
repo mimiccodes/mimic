@@ -68,6 +68,7 @@ impl<'ctx> Cg<'ctx, '_> {
             Ty::F32 => self.ctx.f32_type().vec_type(lanes()),
             Ty::I64 => self.ctx.i64_type().vec_type(lanes()),
             Ty::I32 => self.ctx.i32_type().vec_type(lanes()),
+            Ty::Int(k) => self.int_ty(k).vec_type(lanes()),
             Ty::Bool => self.ctx.bool_type().vec_type(lanes()),
             _ => return None,
         })
@@ -131,6 +132,23 @@ impl<'ctx> Cg<'ctx, '_> {
                 b.build_float_trunc(d, self.ctx.f32_type().vec_type(lanes()), "").ok()?
             }
             (Ty::Bool, Ty::I32) => b.build_int_z_extend(x, self.ctx.i32_type().vec_type(lanes()), "").ok()?,
+            // the other sized whole numbers: through i64 (extended as their
+            // sign says; back by their low bits, wrapping)
+            (Ty::Int(k), Ty::I64) if k.bits() == 64 => x,
+            (Ty::Int(k), Ty::I64) if k.signed() => b.build_int_s_extend(x, i64v, "").ok()?,
+            (Ty::Int(_), Ty::I64) => b.build_int_z_extend(x, i64v, "").ok()?,
+            (Ty::Int(k), Ty::F64) if k.signed() => b.build_signed_int_to_float(x, f64v, "").ok()?,
+            (Ty::Int(_), Ty::F64) => b.build_unsigned_int_to_float(x, f64v, "").ok()?,
+            (Ty::I64, Ty::Int(k)) if k.bits() == 64 => x,
+            (Ty::I64, Ty::Int(k)) => b.build_int_truncate(x, self.int_ty(k).vec_type(lanes()), "").ok()?,
+            (Ty::I32 | Ty::Int(_) | Ty::Bool, Ty::Int(_) | Ty::I32) => {
+                let w = self.vconv(x, from, Ty::I64)?;
+                self.vconv(w, Ty::I64, to)?
+            }
+            (Ty::Int(_), Ty::F32) => {
+                let d = self.vconv(x, from, Ty::F64)?;
+                b.build_float_trunc(d, self.ctx.f32_type().vec_type(lanes()), "").ok()?
+            }
             _ => return None,
         })
     }
@@ -182,7 +200,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         let mut pts: Vec<BasicMetadataTypeEnum> = vec![self.vty(lpts[0])?.into()];
         for (_, t) in caps {
-            if !matches!(t, Ty::F64 | Ty::F32 | Ty::I64 | Ty::I32 | Ty::Bool) {
+            if !matches!(t, Ty::F64 | Ty::F32 | Ty::I64 | Ty::I32 | Ty::Bool | Ty::Int(_)) {
                 return None;
             }
             pts.push(self.repr(*t).into());
@@ -345,6 +363,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 Ty::F64 | Ty::F32 => self.splat(vt.get_element_type().into_float_type().const_float(*v as f64).into()).ok()?,
                 Ty::I32 if *v == *v as i32 as i64 => self.splat(self.ctx.i32_type().const_int(*v as u64, true).into()).ok()?,
                 Ty::I64 => self.splat(self.ctx.i64_type().const_int(*v as u64, true).into()).ok()?,
+                Ty::Int(k) => self.splat(self.int_ty(k).const_int(k.wrap(*v) as u64, true).into()).ok()?,
                 _ => return None,
             },
             ExprKind::Float(v) => match t {
@@ -357,6 +376,28 @@ impl<'ctx> Cg<'ctx, '_> {
             ExprKind::Unary { op, expr } => {
                 let tx = ty(expr);
                 let x = self.simd_expr(spec, vars, expr, m, depth)?;
+                // (a sized whole number: on i64, wrapped back; ∣ of an
+                // unsigned one is itself)
+                if let Ty::Int(k) = tx {
+                    if *op == UnOp::Abs && !k.signed() {
+                        return Some(x);
+                    }
+                    if !matches!(op, UnOp::Neg | UnOp::Abs | UnOp::BitNot) || t != tx {
+                        return None;
+                    }
+                    let w = self.vconv(x, tx, Ty::I64)?;
+                    let b = &self.b;
+                    let r = match op {
+                        UnOp::Neg => b.build_int_neg(w, "").ok()?,
+                        UnOp::BitNot => b.build_not(w, "").ok()?,
+                        _ => {
+                            let neg = b.build_int_neg(w, "").ok()?;
+                            let lt = b.build_int_compare(IntPredicate::SLT, w, w.get_type().const_zero(), "").ok()?;
+                            self.sel(lt, neg, w).ok()?
+                        }
+                    };
+                    return self.vconv(r, Ty::I64, tx);
+                }
                 let b = &self.b;
                 match (op, tx) {
                     (UnOp::Not, Ty::Bool) => b.build_not(x, "").ok()?,
@@ -491,7 +532,14 @@ impl<'ctx> Cg<'ctx, '_> {
         // f32 and i32: their operands made the joint type first, computed
         // wide, narrowed (as narrow_binary)
         let joint = types::num_join(ta, false, tb, false);
-        let (x, ta, y, tb) = if matches!(joint, Ty::F32 | Ty::I32) {
+        // (u64's division, order and shift right, and `>>>` of a signed
+        // sized number: the scalar code's, one by one)
+        if let Ty::Int(k) = joint
+            && ((k == types::Ik::U64 && matches!(op, Div | IntDiv | Mod | Lt | Le | Gt | Ge | Max | Min | Shr)) || (k.signed() && op == UShr))
+        {
+            return None;
+        }
+        let (x, ta, y, tb) = if matches!(joint, Ty::F32 | Ty::I32 | Ty::Int(_)) {
             (self.vconv(x, ta, joint)?, joint, self.vconv(y, tb, joint)?, joint)
         } else {
             (x, ta, y, tb)
@@ -575,6 +623,7 @@ impl<'ctx> Cg<'ctx, '_> {
         match (rt, ty) {
             _ if rt == ty => Some(r),
             (Ty::I64, Ty::I32) => b.build_int_truncate(r, self.ctx.i32_type().vec_type(lanes()), "").ok(),
+            (Ty::I64, Ty::Int(_)) => self.vconv(r, Ty::I64, ty),
             (Ty::F64, Ty::F32) => b.build_float_trunc(r, self.ctx.f32_type().vec_type(lanes()), "").ok(),
             _ => None,
         }

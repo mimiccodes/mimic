@@ -112,10 +112,19 @@ pub(crate) fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) -> bool {
         && matches!(ty(base), Ty::Arr(..))
     {
         let text = is_text(ty(base));
+        // (of bytes: bytes, copied at once, or read in place by the IR when
+        // only measured and indexed)
+        let bytes = matches!(ty(base), Ty::Arr(crate::types::El::U8, _));
         let ExprKind::Index { base, index } = std::mem::replace(&mut e.kind, ExprKind::Int(0)) else { unreachable!() };
         let ExprKind::Prim { args, .. } = index.kind else { unreachable!() };
         let [lo, hi] = take2_vec(args);
-        *e = if text { Expr { kind: call("__glyph_text_slice", vec![*base, lo, hi], span), span } } else { slice(*base, lo, hi, span) };
+        *e = if text {
+            Expr { kind: call("__glyph_text_slice", vec![*base, lo, hi], span), span }
+        } else if bytes {
+            Expr { kind: call("__bytes_slice", vec![*base, lo, hi], span), span }
+        } else {
+            slice(*base, lo, hi, span)
+        };
         return true;
     }
     let ExprKind::Prim { prim, args } = &mut e.kind else { return false };
@@ -213,7 +222,7 @@ pub(crate) fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) -> bool {
             }
         }
         // `x ∊ lo ‥ hi`, `x ∊ [a b c]`: comparisons
-        Prim::In if args.len() == 2 && small_set(&args[1]) && matches!(ty(&args[0]), Ty::I64 | Ty::I32) => {
+        Prim::In if args.len() == 2 && small_set(&args[1]) && ty(&args[0]).is_int() => {
             let [x, set] = take2(args);
             in_set(x, set, span)
         }

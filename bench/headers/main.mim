@@ -1,0 +1,65 @@
+module main
+
+// headers: 400,000 TCP/IP packets (IPv4 and TCP headers with options of
+// 0 to 12 bytes, a payload of 0 to 63 bytes; every field from splitmix64),
+// each built with bit syntax, then all of them parsed 25 times: the
+// version, header lengths, total length, flags, addresses, ports and
+// sequence number read, the payload's first byte added. Prints the number
+// of bytes made and a checksum of every field parsed. The reference is
+// bench/headers/ref.py.
+
+fn mix(v: i64) -> i64 {
+    let x1 = (v + 1) * 0x9E3779B97F4A7C15
+    let x2 = (x1 ^ x1 >>> 30) * 0xBF58476D1CE4E5B9
+    let x3 = (x2 ^ x2 >>> 27) * 0x94D049BB133111EB
+    (x3 ^ x3 >>> 31) >>> 1
+}
+
+fn packet(i: i64) -> [u8] {
+    let r = mix(i)
+    let s = mix(i + 1000000007)
+    let ihl = 5 + (r & 3)
+    let off = 5 + (r >>> 2 & 3)
+    let plen = r >>> 4 & 63
+    let opts: [u8] = ⍳ (4 * (ihl - 5)) ¨ (k => k + 1)
+    let topts: [u8] = ⍳ (4 * (off - 5)) ¨ (k => 2 * k + 1)
+    let payload: [u8] = ⍳ plen ¨ (k => (i + k) & 255)
+    ⟪4: 4, ihl: 4, 0, (4 * (ihl + off) + plen): 16, (i & 65535): 16, 2: 3, 0: 13, 64, 6, 0: 16,
+     (s & 0xFFFFFFFF): u32, (s >>> 32): u32, opts: bytes,
+     (r >>> 10 & 65535): u16, (r >>> 26 & 65535): u16, (r >>> 30 & 0xFFFFFFFF): u32, 0: u32,
+     off: 4, 0: 3, (r >>> 42 & 511): 9, 65535: 16, 0: 16, 0: 16, topts: bytes, payload: bytes⟫
+}
+
+fn parse(d: [u8]) -> i64 {
+    match d {
+        ⟪4: 4, ihl: 4, _: 8, total: 16, _: 16, _: 3, frag: 13, _: 8, 6, _: 16,
+         src: u32, dst: u32, _: bytes(4 * (ihl - 5)),
+         sport: u16, dport: u16, seq: u32, _: u32, off: 4, _: 3, flags: 9, _: 16, _: 16, _: 16,
+         _: bytes(4 * (off - 5)), payload: bytes(total - 4 * (ihl + off))⟫ if frag == 0 => {
+            // (the fields are u8 … u32, which wrap: summed as i64)
+            let a: i64 = src ^ dst
+            let sp: i64 = sport
+            let dp: i64 = dport
+            let q: i64 = seq
+            let f: i64 = flags
+            let t: i64 = total
+            a + sp * 3 + dp * 5 + q + f * 7 + t + (if ≢ payload > 0 { payload[0] } else { 0 })
+        }
+        _ => -1
+    }
+}
+
+fn main() {
+    let n = 400000
+    let pkts = ⍳ n ¨ packet
+    print(+/ (pkts ¨ (p => ≢ p)))
+    let mut total = 0
+    for round in 0 ‥ 25 {
+        let mut s = 0
+        for i in 0 ‥ n {
+            s += parse(pkts[i])
+        }
+        total = (total + s) % 1000000000000007
+    }
+    print(total)
+}

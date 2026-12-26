@@ -1,0 +1,7 @@
+// expect-error: E0401 `let x`: `300` does not fit in a u8, which holds 0 … 255
+module main
+
+fn main() {
+    let x: u8 = 300
+    print(x)
+}

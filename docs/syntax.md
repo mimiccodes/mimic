@@ -337,7 +337,7 @@ Every keyword has a glyph, and every glyph a digraph (`\U` types `⇑`). Words a
 | `●` | `true` | `\1` | `⊢` | `test` | `\H` |
 | `○` | `false` | `\0` | `∀` | `for` (loops, property tests) | `\F` |
 | `⟳` | `while` | `\O` | `↯` | `break` | `\B` |
-| `≝` | `const` | `\c` | | | |
+| `≝` | `const` | `\c` | `⟪ ⟫` | `<< >>` (a binary: [bit syntax](#bit-syntax-bytes-built-and-matched)) | `\(` `\)` |
 | `▷` | `\|>` | `\>` | `→` | `->` | |
 | `⇒` | `=>` | | `⍝` | `//` comment | |
 
@@ -520,6 +520,32 @@ fn route(path: str) -> str {
 * A capture is non-empty, never spans a `/`, and must parse as its type. `"/users/abc"` does not match `{id: i64}`.
 * Two captures need text between them.
 
+## Bit syntax: bytes built and matched
+
+A binary, `⟪…⟫` (words `<<…>>`, digraphs `\(` `\)`), is a list of bytes written as its fields, bit after bit, most significant first, as network and file formats lay them out. The same form builds bytes and takes them apart:
+
+```mimic
+let h = ⟪4: 4, 5: 4, 0, total: 16, src: u32, dst: u32, body: bytes⟫   // a [u8]
+
+match packet {
+    ⟪4: 4, ihl: 4, _: 8, total: 16, rest: bytes⟫ if ihl >= 5 => "IPv4, {total} bytes"
+    ⟪6: 4, _: bytes⟫                                       => "IPv6"
+    _                                                     => "something else"
+}
+
+let ⟪size: u32, "IHDR", w: u32, h: u32, _: bytes⟫ = chunk else { return 0 }
+```
+
+* **Segments** are `value: kind`, or `value` alone for one byte. The kind is a width in bits (`4`, `16`: unsigned), a whole-number type of any width from 1 to 64 bits (`u4`, `i12`, `u16`, `u64`), the same with `le` for little-endian (`u16le`, `i32le`: whole bytes only; big-endian is the default), `f32`/`f64` (`f32le`, `f64le`), `bytes(n)` (n bytes) or `bytes` (the rest). A text, `"IHDR"`, is its bytes.
+* **Building**: each value is any expression; it must fit its segment (`⟪300⟫` stops the program: `a u8 segment cannot hold 300`; mask to keep the low bits, `n & 0xFF`), a signed segment keeps the value's two's complement bits, and a `bytes` segment is a `[u8]` (of `n` bytes for `bytes(n)`). The result is a `[u8]`.
+* **Matching**, in a `match` arm, an `if let` or a `let`: each value is a name to bind, `_` to skip, or a number or text the bytes must hold. A name is bound as the smallest sized type holding its width (`u4` → `u8`, `13` bits → `u16`, `i12` → `i16`, `f32` → `f32`), a `bytes` segment as a `[u8]`. Arithmetic on these wraps within the type (`sport * 3` of a `u16` wraps at 65,536): widen first to compute past it, `let p: i64 = sport`. Sizes may use names bound before them in the pattern, and any expression: `size: u16, data: bytes(size)`, `ihl: 4, _: bytes(4 * (ihl - 5))`. A pattern without `bytes` at its end matches exactly that many bytes.
+* **A failed match** goes on to the next arm (a `match` on bytes needs a final `_`); `let … else { … }` runs its block, which must leave; a plain `let` stops the program with what it expected and found: `the bit pattern on line 7 does not match: 16 bytes given, it needs at least 20`.
+* **Records** whose fields are whole numbers or floats are a segment kind: `⟪h: Ipv4, rest: bytes⟫` reads or writes the fields in the order they are declared, at their types' widths (`u4`: 4 bits). The record is declared in the same file.
+* **Slices read in place**: a `bytes` segment, or `b[lo ‥ hi]` of bytes, bound to a name that is then only measured and indexed is never made; the bytes are read where they are. Passed to a function, stored or returned, it is copied there. A slice of bytes is bytes.
+* **Whole bytes**: a binary is a whole number of bytes, and a `bytes` segment starts on a byte (E0218). A segment is at most 64 bits and, unaligned, spans at most 8 bytes.
+* **Speed**: the length is checked once for all the segments at fixed places and once after each `bytes(n)`, not per field; each field is one to eight byte reads shifted and masked, which the compiler joins into word loads.
+* **`<<` and `>>`**: written as words, `<<` starts a binary only where an expression or a pattern starts (after `=`, `(`, `,`, `=>`, `{`, an operator, a keyword or at the start of a line); after a value it shifts, and `(<<)` is the shift as a function. Right inside a binary written `<<…>>`, `>>` ends it, so a shift there goes in parentheses: `<<(x >> 4): 4, x: 4>>`; nested `>>>>` ends two. Inside a list written out, elements that are binaries are separated by commas: `[a, <<b: 8>>]` (`[a <<b …]` shifts). Written `⟪…⟫` none of this applies.
+
 ## Named and default arguments
 
 ```mimic
@@ -540,9 +566,9 @@ Array literals can hold strings, records or other arrays: `["ada" "bob"]`, `[u, 
 ## Types (annotations)
 
 The annotation types are:
-* numbers: `i64`, `f64`, `i32`, `f32`, `c128`, `c64`, `bool` (and C's `i8`, `i16`, `u8 … u64`, `isize`, `usize`, which are `i64` in Mimic code);
+* numbers: `i64`, `f64`, `i32`, `f32`, `c128`, `c64`, `bool`, the sized whole numbers `i8`, `i16`, `u8`, `u16`, `u32`, `u64` (see [Sized whole numbers](#sized-whole-numbers-i8--u64)), and C's `isize`, `usize` (which are `i64` in Mimic code);
 * `str`;
-* arrays: `[i64]`, `[f64]`, `[bool]`, `[str]`, `[Point]`, `[c128]`, and the compact `[f32]`, `[i32]`, `[c64]`, `[u8]`;
+* arrays: `[i64]`, `[f64]`, `[bool]`, `[str]`, `[Point]`, `[c128]`, and the compact `[f32]`, `[i32]`, `[c64]`, `[u8]`, `[i8]`, `[i16]`, `[u16]`, `[u32]`, `[u64]` (each element at its own width);
 * sized lists: `[f64 × 3]`, `[i64 × 9]` (also `[i64 * 9]`): a list with its length in its type. A list of up to 16 numbers lives in registers; a longer one made with its length written out (`⍳ 81 ¨ f`) and kept in the function that makes it lives on that function's stack (up to 64 KB); its length is carried in its type at any size, so a list of another known length bound to one, passed for one or returned as one is refused when checking (E0401; written out, E0217), and so is a constant index outside it, on a name declared sized or bound to a call of a function declared to return one (E0217); a list of unknown length is checked where it is bound, and integers given to `[f64 × n]` become floats where it is bound, at any length;
 * arrays of rank 2 or more (made by `⥊`): `[f64 × _ × _]`, `[i64 × 3 × 3]`, `[bool × _ × 4 × _]`, each dimension a whole number or `_` (not known); numbers and truth values only (see [Arrays of rank 2 and more](#arrays-of-rank-2-and-more));
 * records and unions by name, and generic ones with type arguments: `Option[i64]`, `Pair[str, f64]`, `[Tree[str]]`;
@@ -561,7 +587,21 @@ The annotation types are:
 * **Numbers written in the program** take the 32-bit type of what they meet: `z * 0.5` on an `f32` is `f32`, `n + 1` on an `i32` is `i32` (wrapping), and `if c { 0 } else { n }` is an `i32`. (A float literal next to an `i32` is still an `f64`.)
 * **Multiply-add.** As with `f64`, `a * b + c` on `f32` may be one fused multiply-add (one rounding instead of two) unless the program is built with `--strict-math`.
 * **The GPU.** Long maps over `[f32]`, `[i32]`, `[i64]` and `[bool]` with a lot of work per element, including `xs ¨ f` with a pure numeric `f`, can run on the GPU (macOS, Metal), with the results of `--strict-math`. See [design.md](design.md#gpu-kernels).
-* **The other C widths** (`i8`, `i16`, `u16`, `u32`, `u64`, `isize`, `usize`) are still `i64` in Mimic code; they keep their meaning for C functions.
+* **The other widths** (`i8`, `i16`, `u8`, `u16`, `u32`, `u64`) follow the same rules: see the next section. (`isize` and `usize` are still `i64` in Mimic code; they keep their meaning for C functions.)
+
+### Sized whole numbers: `i8` … `u64`
+
+`i8`, `i16`, `i32`, `u8`, `u16`, `u32` and `u64` are real types, as `i32` is: a value of one is a register of its width, a list of them (`[u16]`) stores each element at its width (2 bytes for a `u16`, not 8), and a record field, a parameter or a result of one keeps it. They map to C's `int8_t` … `uint64_t`.
+
+* **Arithmetic wraps within the type**, as C's unsigned arithmetic and Rust's `wrapping_*` do: `let a: u16 = 65535` then `a + 1` is `0`; an `i8` of 127 plus 1 is -128. `+ - × div % & | ^ << >> >>> ~` and negation all wrap; `+/` of a `[u16]` wraps too.
+* **Numbers written in the program take the type** of the sized value they meet, when they fit: `a + 1` on a `u16` is a `u16`, `h * 16777619` on a `u32` a `u32`. One that does not fit keeps its own type (`a + 70000` is an `i64`).
+* **Mixing widens**, never losing a value. Between two sized types, the result is the one that holds every value of the other (`u8` and `u16`: `u16`; `i8` and `i32`: `i32`), else the smallest signed type holding both (`u16` and `i16`: `i32`; `u32` and `i32`: `i64`); `u64` with a signed type is `u64`, as in C. A sized value next to an `i64` gives an `i64` (a `u64` gives a `u64`), and a list keeps its own type against a single value (`ys + n` on a `[u16]` is a `[u16]`), as with `i32`. A `u8`, a truth value or a character joins the other type. Floats beat whole numbers.
+* **Unsigned means unsigned.** `div`, `%`, `<` and the other comparisons, `⌈ ⌊` and `>>` of `u64` numbers are unsigned, `/` gives the float of the unsigned value, and printing shows it: a `u64` of `0xFFFF_FFFF_FFFF_FFFF` prints `18446744073709551615`. (`>>` of any unsigned number fills with zeros; `>>>` of a signed one shifts the bits of its own width.)
+* **Conversions.** A value goes where a wider type is declared (a `let`, a parameter, a field, a result) as it is: `let n: i64 = a` of a `u16`, a `[u8]` given to `[i64]`. A value of a wider type given where a narrower one is declared is converted and checked: one the type cannot hold stops the program (`a u16 cannot hold 70000`), as `bytes::from` does and as `i32` always did; mask first to keep the low bits (`let lo: u16 = n & 0xFFFF`). A number written in the program that the declared type cannot hold is an error when checking (E0401: `let x: u8 = 300`, `[1 70000]` given to a `[u16]`). An `i64` and a `u64` convert into each other by their bit pattern, as in C (neither holds all of the other's values, and hashing code moves between them), so a `u64` above 2^63 is written in hexadecimal: `0xcbf29ce484222325`; `-1` written for a `u64` is an error.
+* **Bytes.** `u8` is the byte. An element of a `[u8]` (`b[i]`, what `¨` hands a function over one, `+/`) reads as an `i64` from 0 to 255, as before, so `b[i] << 24` and `+/ bytes` count past 255; a `u8` of its own (`let x: u8 = …`, a field, a parameter) wraps as the other types do. Arithmetic on a whole `[u8]` gives an `[i64]`, and that list given where `[u8]` is declared is stored as bytes again (each checked to be 0 … 255): `let lit: [u8] = pixels + 40` is computed and written as bytes in one fused loop.
+* **In fused code and SIMD.** Maps and elementwise arithmetic over lists of sized numbers run in fused loops reading and writing each element at its width (LLVM vectorises them in lanes of that width), and `xs ¨ f` with `f` on sized numbers has a vector version as for `i32`. The `u64` operations that are unsigned (above) run one element at a time.
+* **Any width.** `u1` … `u64` and `i1` … `i63` (`u4`, `u3`, `i12`) are types too, for header fields and flags: a value of one is stored in the next of 8, 16, 32 or 64 bits and computed on there (`u4 + u4` is a `u8`), and a value given to one (a `let`, a parameter, a field, a result) is checked against its own range: `a u3 cannot hold 8`, and a constant that cannot fit is E0401. A list of them (`[u4]`) is a list of the type they are stored as.
+* **In records** a field of a sized type is held as a raw number in the record, as `i64`, `f64` and `bool` fields are, not as a box of its own.
 
 ### Complex numbers: `c128` and `c64`
 

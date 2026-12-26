@@ -17,7 +17,7 @@ use super::*;
 /// Element type of a numeric vector the kernels can read and write directly.
 pub(crate) fn num_el(t: Ty) -> Option<El> {
     match t {
-        Ty::Arr(e @ (El::I64 | El::F64 | El::Bool | El::F32 | El::I32), _) => Some(e),
+        Ty::Arr(e @ (El::I64 | El::F64 | El::Bool | El::F32 | El::I32 | El::Int(_)), _) => Some(e),
         _ => None,
     }
 }
@@ -56,6 +56,7 @@ pub(crate) fn dtype_of(e: El) -> i32 {
         El::F32 => 9,
         El::U8 => 8,
         El::I32 => 10,
+        El::Int(k) => k.dtype(),
         El::Bool => 2,
         _ => 0,
     }
@@ -234,6 +235,20 @@ impl<'ctx> Cg<'ctx, '_> {
         self.lazies.iter().rev().find(|(n, _)| n == name).map(|(_, e)| unsafe { &**e })
     }
 
+    /// Whether `lhs op rhs` is one of the operations whose u64 version is
+    /// not an i64's (division, the order, `⌈ ⌊`, `>>`) on u64 numbers: left
+    /// to the runtime, which does them unsigned. (The fused kernels compute
+    /// on i64s; every narrower type is exact in one.)
+    pub(crate) fn u64_order(&self, op: BinOp, lhs: &Expr, rhs: &Expr) -> bool {
+        use BinOp::*;
+        let el_of = |t: Ty| match t {
+            Ty::Arr(el, _) => (Ty::of_el(el), true),
+            t => (t, false),
+        };
+        let ((x, xl), (y, yl)) = (el_of(self.ty_of(lhs)), el_of(self.ty_of(rhs)));
+        types::num_join(x, xl, y, yl) == Ty::Int(types::Ik::U64) && matches!(op, Div | IntDiv | Mod | Lt | Le | Gt | Ge | Max | Min | Shr)
+    }
+
     /// Is `e` an array expression this module can compute element by element?
     pub(crate) fn is_fae(&self, e: &Expr) -> bool {
         if num_el(self.ty_of(e)).is_none() {
@@ -242,7 +257,7 @@ impl<'ctx> Cg<'ctx, '_> {
         match &e.kind {
             ExprKind::Prim { prim: Prim::Iota, args } => self.ty_of(&args[0]) == Ty::I64,
             ExprKind::Prim { prim: Prim::Range, args } => self.ty_of(&args[0]) == Ty::I64 && self.ty_of(&args[1]) == Ty::I64,
-            ExprKind::Binary { lhs, rhs, .. } => self.is_operand(lhs) && self.is_operand(rhs),
+            ExprKind::Binary { op, lhs, rhs } => !self.u64_order(*op, lhs, rhs) && self.is_operand(lhs) && self.is_operand(rhs),
             ExprKind::Unary { expr, .. } => self.is_operand(expr),
             ExprKind::Path(p) => p.len() == 1 && self.lazy_expr(&p[0]).is_some(),
             ExprKind::Prim { prim: Prim::Each, args } => self.each_fusible(e, args),
@@ -365,7 +380,7 @@ impl<'ctx> Cg<'ctx, '_> {
         if !self.purity.operand_is_pure(self.p, self.cur_mod, self.cur_fid, &args[1]) {
             return false;
         }
-        let simple_num = |t: Ty| (t.is_unboxed() || matches!(t, Ty::F32 | Ty::I32)) && t != Ty::Unit;
+        let simple_num = |t: Ty| (t.is_unboxed() || matches!(t, Ty::F32 | Ty::I32 | Ty::Int(_))) && t != Ty::Unit;
         // (a string: a handle, as a record on the heap is; a row of a list
         // of lists too)
         let text = |t: Ty| t == Ty::Arr(El::Char, 0);
@@ -403,7 +418,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// An operand of a fused operation: a fusible array, any numeric vector
     /// (read directly), or an unboxed scalar.
     fn is_operand(&self, x: &Expr) -> bool {
-        self.is_fae(x) || index_el(self.ty_of(x)).is_some() || self.ty_of(x).is_unboxed()
+        self.is_fae(x) || index_el(self.ty_of(x)).is_some() || self.ty_of(x).is_unboxed() || self.ty_of(x).int_k().is_some()
     }
 
     /// Worth fusing: an operation over arrays (a lone `⍳ n` or variable is not).
@@ -503,8 +518,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 };
                 let ((x, xl), (y, yl)) = (el_of(tl), el_of(tr));
                 let joint = types::num_join(x, xl, y, yl);
-                if matches!(joint, Ty::F32 | Ty::I32) {
-                    let el = if joint == Ty::F32 { El::F32 } else { El::I32 };
+                if joint == Ty::F32 || joint.int_k().is_some() {
+                    let el = joint.el();
                     let (a, b) = (Node::Narrow(el, Box::new(a)), Node::Narrow(el, Box::new(b)));
                     let bin = Node::Bin(*op, Box::new(a), Box::new(b));
                     return Ok(if num_el(self.ty_of(e)) == Some(el) { Node::Narrow(el, Box::new(bin)) } else { bin });
@@ -513,7 +528,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             ExprKind::Unary { op, expr } => {
                 let a = Node::Un(*op, Box::new(self.operand(expr, plan)?));
-                if let Some(el @ (El::F32 | El::I32)) = num_el(self.ty_of(e)) {
+                if let Some(el @ (El::F32 | El::I32 | El::Int(_))) = num_el(self.ty_of(e)) {
                     return Ok(Node::Narrow(el, Box::new(a)));
                 }
                 Ok(a)
@@ -745,7 +760,7 @@ impl<'ctx> Cg<'ctx, '_> {
             // (wrapped), so constants too
             ExprKind::Float(v) if self.ty_of(x) == Ty::F32 => return Ok(Node::ConstF(*v as f32 as f64)),
             ExprKind::Int(v) if self.ty_of(x) == Ty::F32 => return Ok(Node::ConstF(*v as f64 as f32 as f64)),
-            ExprKind::Int(v) if self.ty_of(x) == Ty::I32 => return Ok(Node::ConstI(*v as i32 as i64)),
+            ExprKind::Int(v) if let Some(k) = self.ty_of(x).int_k() => return Ok(Node::ConstI(k.wrap(*v))),
             _ => {}
         }
         if self.obj_chain(x) {
@@ -952,12 +967,13 @@ impl<'ctx> Cg<'ctx, '_> {
                         let x = x.into_float_value();
                         V::F(self.b.build_float_ext(x, self.ctx.f64_type(), "").s()?)
                     }
-                    El::I32 => {
-                        let p = unsafe { self.b.build_in_bounds_gep(self.ctx.i32_type(), base, &[i], "").s()? };
-                        let x = self.b.build_load(self.ctx.i32_type(), p, "").s()?;
+                    El::I32 | El::Int(_) => {
+                        let k = el.int_k().unwrap();
+                        let t = self.int_ty(k);
+                        let p = unsafe { self.b.build_in_bounds_gep(t, base, &[i], "").s()? };
+                        let x = self.b.build_load(t, p, "").s()?;
                         self.tbaa(x, "elem")?;
-                        let x = x.into_int_value();
-                        V::I(self.b.build_int_s_extend(x, self.ctx.i64_type(), "").s()?)
+                        V::I(self.ext_int(x.into_int_value(), k)?)
                     }
                     El::F64 => {
                         let p = unsafe { self.b.build_in_bounds_gep(self.ctx.f64_type(), base, &[i], "").s()? };
@@ -1024,9 +1040,10 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     (_, V::F(_)) => x, // (an i32 operand of a float: not narrowed)
                     _ => {
+                        // (a whole number wrapped to its type, held as an i64)
+                        let k = el.int_k().unwrap_or(types::Ik::I32);
                         let n = self.to_i64(x)?;
-                        let t = self.b.build_int_truncate(n, self.ctx.i32_type(), "").s()?;
-                        V::I(self.b.build_int_s_extend(t, self.ctx.i64_type(), "").s()?)
+                        V::I(self.ext_int(self.trunc_int(n, k)?, k)?)
                     }
                 }
             }
@@ -1057,7 +1074,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 };
                 let x: BasicMetadataValueEnum = match pt {
                     Ty::F64 => self.to_f64(x)?.into(),
-                    Ty::F32 | Ty::I32 => {
+                    Ty::F32 | Ty::I32 | Ty::Int(_) => {
                         let n = self.narrow_to(x, *pt, "argument")?;
                         self.basic(n).into()
                     }
@@ -1258,7 +1275,7 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(match t {
             Ty::F64 => self.to_f64(x)?.into(),
             Ty::Bool => self.truth(x)?.into(),
-            Ty::F32 | Ty::I32 => {
+            Ty::F32 | Ty::I32 | Ty::Int(_) => {
                 let n = self.narrow_to(x, t, "argument")?;
                 self.basic(n)
             }
@@ -1273,6 +1290,7 @@ impl<'ctx> Cg<'ctx, '_> {
             Ty::F32 => self.ctx.f32_type().vec_type(w),
             Ty::I64 => self.ctx.i64_type().vec_type(w),
             Ty::I32 => self.ctx.i32_type().vec_type(w),
+            Ty::Int(k) => self.int_ty(k).vec_type(w),
             Ty::Bool => self.ctx.bool_type().vec_type(w),
             _ => return None,
         })
@@ -2207,12 +2225,18 @@ impl<'ctx> Cg<'ctx, '_> {
     /// `bytes::from(e)` over a fusible integer expression: one pass that
     /// writes the bytes, checking each (no list of i64 in between).
     pub(crate) fn fused_bytes(&mut self, e: &Expr) -> R<V<'ctx>> {
+        self.fused_as(e, El::U8)
+    }
+
+    /// An array expression of i64 computed as a list of `el` (bytes or a
+    /// sized whole number) in its one loop, each value checked to fit
+    /// (`let xs: [u16] = ⍳ n ¨ f`).
+    pub(crate) fn fused_as(&mut self, e: &Expr, el: El) -> R<V<'ctx>> {
         self.fused_at.set(Some(e.span));
         self.note(e.span, "fused", "the whole chain of array operations is one loop writing the bytes, with no arrays in between; it is split over the cores when large".into());
         let mut plan = Plan::default();
         let root = self.build(e, &mut plan)?;
         let n = self.plan_len(&plan)?;
-        let el = El::U8;
         let out = self.alloc_vec(dtype_of(el), n)?;
         let data = self.data_of(out)?;
         let mode = Mode::Map(el);
@@ -2333,6 +2357,7 @@ impl<'ctx> Cg<'ctx, '_> {
         match el {
             El::F32 | El::I32 => 4,
             El::Bool | El::U8 => 1,
+            El::Int(k) => k.bits() as u64 / 8,
             _ => 8,
         }
     }
@@ -2525,10 +2550,29 @@ impl<'ctx> Cg<'ctx, '_> {
                 let st = self.b.build_store(p, self.b.build_float_trunc(d, self.ctx.f32_type(), "").s()?).s()?;
                 self.tbaa(st, "elem")?;
             }
-            El::I32 => {
-                let p = unsafe { self.b.build_in_bounds_gep(self.ctx.i32_type(), base, &[i], "").s()? };
+            El::I32 | El::Int(_) => {
+                let k = el.int_k().unwrap();
+                let t = self.int_ty(k);
                 let n = self.to_i64(v)?;
-                let st = self.b.build_store(p, self.b.build_int_truncate(n, self.ctx.i32_type(), "").s()?).s()?;
+                let x = self.trunc_int(n, k)?;
+                // (a sized type other than i32 and u64: a value it cannot
+                // hold stops the program, as a conversion does; a value
+                // computed in the type is one, which LLVM sees)
+                if el != El::I32 && k != types::Ik::U64 {
+                    let back = self.ext_int(x, k)?;
+                    let bad = self.b.build_int_compare(IntPredicate::NE, back, n, "").s()?;
+                    let f = self.cur_fn.unwrap();
+                    let fail = self.ctx.append_basic_block(f, "int_range");
+                    let ok = self.ctx.append_basic_block(f, "int_ok");
+                    self.b.build_conditional_branch(bad, fail, ok).s()?;
+                    self.b.position_at_end(fail);
+                    let b = self.call_rt_ptr("mim_int", &[n.into()])?;
+                    self.call_rt("mim_scalar_as", &[self.basic(b).into(), self.i32c(k.dtype())])?;
+                    self.b.build_unreachable().s()?;
+                    self.b.position_at_end(ok);
+                }
+                let p = unsafe { self.b.build_in_bounds_gep(t, base, &[i], "").s()? };
+                let st = self.b.build_store(p, x).s()?;
                 self.tbaa(st, "elem")?;
             }
             El::Bool => {
