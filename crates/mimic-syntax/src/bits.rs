@@ -61,6 +61,9 @@ pub(crate) struct Seg {
 #[derive(Clone, Debug)]
 pub(crate) struct BitPat {
     pub segs: Vec<Seg>,
+    /// Names bound after the segments: a record segment's record, made of
+    /// its fields' segments (`h: Ipv4`)
+    pub post: Vec<(String, Expr)>,
     pub span: Span,
 }
 
@@ -365,6 +368,9 @@ fn steps(b: &str, pat: &BitPat) -> Result<Vec<Step>, Diag> {
     if !has_rest {
         out.push(Step::Exact(at.bytes(s)));
     }
+    for (n, v) in &pat.post {
+        out.push(Step::Bind(n.clone(), None, v.clone()));
+    }
     Ok(out)
 }
 
@@ -462,10 +468,11 @@ pub(crate) fn lower_build(pat: &BitPat) -> Result<Expr, Diag> {
         if run.is_empty() {
             return Ok(());
         }
-        let name = fresh("bits_run");
+        // (the bytes written out: `bytes::from([…])`, joined with the
+        // other pieces into one list where it is built)
         let elems = run.drain(..).map(|x| x.unwrap_or_else(|| int(0, span))).collect();
-        stmts.push(let_(&name, Some("[u8]"), e(ExprKind::Array(elems), span)));
-        pieces.push(path(&name, span));
+        let _ = stmts;
+        pieces.push(call("bytes::from", vec![e(ExprKind::Array(elems), span)], span));
         *bits = 0;
         Ok(())
     };
@@ -544,6 +551,15 @@ pub(crate) fn lower_build(pat: &BitPat) -> Result<Expr, Diag> {
         return Err(err(s, format!("a binary is whole bytes: this one ends {} bits into a byte", bits % 8)));
     }
     flush(&mut run, &mut bits, &mut pieces, &mut stmts, s)?;
+    // (one piece of bytes written out: a list of bytes made at once)
+    if pieces.len() == 1
+        && let ExprKind::Call { args, .. } = &pieces[0].kind
+        && let [arr @ Expr { kind: ExprKind::Array(_), .. }] = args.as_slice()
+    {
+        let out = fresh("bits_out");
+        stmts.push(let_(&out, Some("[u8]"), arr.clone()));
+        return Ok(block(stmts, path(&out, s)));
+    }
     let mut it = pieces.into_iter();
     let first = match it.next() {
         Some(p) => p,
@@ -600,7 +616,9 @@ fn put_bits(run: &mut Vec<Option<Expr>>, at: u64, w: u32, le: bool, v: &str, s: 
 /// the Mimic IR compiles that, and a `match` on a list it leaves to the old
 /// path. The arms after the first one of another kind stay a `match`
 /// (one `_` or name: its body).
-pub(crate) fn chain(scrut: Expr, arms: Vec<Arm>, bit: &[bool], span: Span) -> Expr {
+pub(crate) fn chain(scrut: Expr, arms: Vec<Arm>, info: &[Option<ArmInfo>], span: Span) -> Result<Expr, Diag> {
+    let bit: Vec<bool> = info.iter().map(Option::is_some).collect();
+    let bit = bit.as_slice();
     let first = arms.iter().zip(bit).find(|(_, b)| **b).map(|(a, _)| match &a.pat {
         Pattern::Bind(n, _) => n.clone(),
         _ => unreachable!("a bit arm is a name"),
@@ -628,7 +646,17 @@ pub(crate) fn chain(scrut: Expr, arms: Vec<Arm>, bit: &[bool], span: Span) -> Ex
             _ => e(ExprKind::Match { scrut: Box::new(path(&m, span)), arms: tail }, span),
         });
     }
-    for (a, b) in arms[..=k].iter().zip(&bit[..=k]).rev() {
+    for ((a, b), inf) in arms[..=k].iter().zip(&bit[..=k]).zip(&info[..=k]).rev() {
+        // a bit arm whose fallback is small (the last arm's `_ => -1`):
+        // its tests nested, each field read once, the fallback written at
+        // each test that fails
+        if let Some(inf) = inf {
+            let fall = rest.clone().unwrap_or_else(|| no_arm(span));
+            if small(&fall) {
+                rest = Some(lower_nested(&inf.name, &inf.pat, inf.guard.clone(), inf.body.clone(), &fall, &m)?);
+                continue;
+            }
+        }
         let guard = a.guard.clone().unwrap_or(e(ExprKind::Bool(true), span));
         let body = if *b {
             a.body.clone()
@@ -652,7 +680,80 @@ pub(crate) fn chain(scrut: Expr, arms: Vec<Arm>, bit: &[bool], span: Span) -> Ex
         };
         rest = Some(if_(guard, body, Some(rest.take().unwrap_or_else(|| no_arm(span)))));
     }
-    block(stmts, rest.expect("an arm"))
+    Ok(block(stmts, rest.expect("an arm")))
+}
+
+/// A bit arm before `lower_arm` wrote it: its name for the value, its
+/// pattern, its own guard and its body.
+#[derive(Clone, Debug)]
+pub(crate) struct ArmInfo {
+    pub name: String,
+    pub pat: BitPat,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+}
+
+/// An expression cheap to write more than once: a value, a name, or a
+/// call of such (`None`, `-1`, `Err("short")`).
+fn small(x: &Expr) -> bool {
+    match &x.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Path(_) => true,
+        ExprKind::Unary { expr, .. } => small(expr),
+        ExprKind::Call { callee, args } => small(callee) && args.len() <= 3 && args.iter().all(small),
+        ExprKind::Block(b) => b.stmts.is_empty() && b.tail.as_deref().is_some_and(small),
+        _ => false,
+    }
+}
+
+/// A bit arm as nested tests, each segment read once: a test that fails
+/// gives `fall`. `m` names the value matched (bound by the chain); the
+/// arm's own name for it is bound to it first.
+fn lower_nested(name: &str, pat: &BitPat, guard: Option<Expr>, body: Expr, fall: &Expr, m: &str) -> Result<Expr, Diag> {
+    let s = pat.span;
+    let mut inner = match guard {
+        Some(g) => if_(g, body, Some(fall.clone())),
+        None => body,
+    };
+    // (each test as early as the names it reads allow, never before the
+    // length test that covers the bytes it reads; then consecutive tests
+    // one `if` of `and`s and consecutive names one block: few levels)
+    let mut order: Vec<Step> = Vec::new();
+    for st in steps(name, pat)? {
+        if let Step::Bind(..) = st {
+            order.push(st);
+            continue;
+        }
+        let cond = test_of(&st, name, s);
+        let mut at = order.len();
+        while at > 0 && matches!(&order[at - 1], Step::Bind(n, ..) if !mentions(&cond, n)) {
+            at -= 1;
+        }
+        order.insert(at, st);
+    }
+    let mut k = order.len();
+    while k > 0 {
+        if let Step::Bind(..) = order[k - 1] {
+            let mut lets = Vec::new();
+            while k > 0 && let Step::Bind(n, t, v) = &order[k - 1] {
+                lets.push(let_(n, *t, v.clone()));
+                k -= 1;
+            }
+            lets.reverse();
+            inner = block(lets, inner);
+        } else {
+            let mut conds = Vec::new();
+            while k > 0 && !matches!(order[k - 1], Step::Bind(..)) {
+                conds.push(test_of(&order[k - 1], name, s));
+                k -= 1;
+            }
+            conds.reverse();
+            let c = conds.into_iter().reduce(|a, b| bin(BinOp::And, a, b)).expect("a test");
+            inner = if_(c, inner, Some(fall.clone()));
+        }
+    }
+    // (`name` is bound to the value by the chain, before its arms)
+    let _ = m;
+    Ok(inner)
 }
 
 /// No arm of a `match` on bytes matched.
@@ -672,4 +773,78 @@ fn mentions(e: &Expr, name: &str) -> bool {
         }
     });
     found
+}
+
+/// `type Name = { field: type, … }` in the tokens, every field's type a
+/// name (a record a binary may use as one of its segments).
+pub(crate) fn scan_records(toks: &[crate::lexer::Token]) -> Vec<(String, Vec<(String, String)>)> {
+    use crate::lexer::Tok;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 3 < toks.len() {
+        if let (Tok::Type, Tok::Ident(name), Tok::Assign, Tok::LBrace) = (&toks[i].tok, &toks[i + 1].tok, &toks[i + 2].tok, &toks[i + 3].tok) {
+            let mut j = i + 4;
+            let mut fields = Vec::new();
+            let ok = loop {
+                while matches!(toks.get(j).map(|t| &t.tok), Some(Tok::Newline | Tok::Comma)) {
+                    j += 1;
+                }
+                match (toks.get(j).map(|t| &t.tok), toks.get(j + 1).map(|t| &t.tok), toks.get(j + 2).map(|t| &t.tok)) {
+                    (Some(Tok::RBrace), ..) => break true,
+                    (Some(Tok::Ident(f)), Some(Tok::Colon), Some(Tok::Ident(t))) => {
+                        fields.push((f.clone(), t.clone()));
+                        j += 3;
+                    }
+                    _ => break false,
+                }
+            };
+            if ok && !fields.is_empty() {
+                out.push((name.clone(), fields));
+            }
+            i = j;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A record `rec` as segments: each field at its type's width, in
+/// declaration order. Matched, its fields are bound to hidden names and the
+/// record made of them after the segments (`post`); built, each field of
+/// the value is written.
+pub(crate) fn record_segs(rec: &str, fields: &[(String, String)], val: Val, span: Span, segs: &mut Vec<Seg>, post: &mut Vec<(String, Expr)>) -> Result<(), Diag> {
+    let mut made = Vec::new();
+    for (f, t) in fields {
+        let spec = match spec_of(t) {
+            Some(s @ (Spec::Int { .. } | Spec::Float { .. })) => s,
+            _ => return Err(err(span, format!("`{rec}` is a segment only when its fields are whole numbers or floats: `{f}` is a `{t}`"))),
+        };
+        let v = match &val {
+            Val::Bind(_) => {
+                let n = fresh("bits_f");
+                made.push((f.clone(), path(&n, span), span));
+                Val::Bind(n)
+            }
+            Val::Wild => Val::Wild,
+            Val::Lit(_) => return Err(err(span, format!("a `{rec}` segment holds a record, not a number"))),
+            // (the value read once per field: a name, as it usually is)
+            Val::Expr(x) => Val::Expr(e(ExprKind::Field { base: Box::new(x.clone()), name: f.clone() }, span)),
+        };
+        segs.push(Seg { val: v, spec, span });
+    }
+    if let Val::Bind(name) = val {
+        post.push((name, e(ExprKind::Record { path: vec![rec.to_string()], fields: made }, span)));
+    }
+    Ok(())
+}
+
+/// A test step as a truth value.
+fn test_of(st: &Step, b: &str, s: Span) -> Expr {
+    match st {
+        Step::Need(n) => bin(BinOp::Ge, len(b, s), n.clone()),
+        Step::Exact(n) => bin(BinOp::Eq, len(b, s), n.clone()),
+        Step::Test(v, k, _) => bin(BinOp::Eq, v.clone(), int(*k, s)),
+        Step::NonNeg(n) => bin(BinOp::Ge, path(n, s), int(0, s)),
+        Step::Bind(..) => e(ExprKind::Bool(true), s),
+    }
 }

@@ -1,0 +1,37 @@
+module main
+
+// A map joined into a list runs where it ran before, as far as anything
+// can tell: a map that prints as it goes prints in order, before what
+// follows it; a print between a map and the join comes after the map's;
+// a map that prints, joined with nothing in between, prints in order.
+
+fn loud(n: i64) -> [u8] {
+    let xs: [u8] = ⍳ n ¨ (k => {
+        print("map {k}")
+        k + 100
+    })
+    print("between")
+    let ys: [u8] = ⍳ 2 ¨ (k => k + 1)
+    ⟪xs: bytes, 9, ys: bytes⟫
+}
+
+fn alone(head: [u8], n: i64) -> [u8] {
+    let xs: [u8] = ⍳ n ¨ (k => {
+        print("alone {k}")
+        k * 2
+    })
+    concat(concat(head, xs), head)
+}
+
+fn quiet(n: i64) -> [i64] {
+    let xs = ⍳ n ¨ (k => k * 2)
+    print("made")
+    concat(concat([n], xs), [n])
+}
+
+fn main() {
+    print(bytes::hex(loud(3)))
+    let h: [u8] = [7 7]
+    print(bytes::hex(alone(h, 3)))
+    print(quiet(4))
+}
