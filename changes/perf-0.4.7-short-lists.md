@@ -4,3 +4,6 @@ Changed
 
 Fixed
 - `xs ¨ (x => x div 2)` on a list of `i32` (or another sized whole number) no longer stops a release build with an internal compiler error (invalid LLVM IR in the function's vector version).
+
+Gaps
+- add gaps | Found by reviews of compiler changes | A function that takes or gives a single `f32` stays on the old code generator: the Mimic IR has no `f32` scalar (`MIMIC_IR=why`: "parameter `x` is of type `f32`", "it returns a `f32`"; `run/sized_numbers`, `tint` in `run/swizzles`). Found making short lists of every number kind live in registers (0.4.7) | none needed: the old path compiles it | 0.4.8 (every function through the IR)
