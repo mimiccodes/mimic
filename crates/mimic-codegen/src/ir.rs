@@ -480,6 +480,14 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn ir_body_in(&mut self, f: &Function) -> R<V<'ctx>> {
+        // (the counts read: of this function's values, numbered its own way)
+        let outer = std::mem::take(&mut self.rc_once);
+        let r = self.ir_body_at(f);
+        self.rc_once = outer;
+        r
+    }
+
+    fn ir_body_at(&mut self, f: &Function) -> R<V<'ctx>> {
         let mut vals: Vec<Option<V<'ctx>>> = vec![None; f.values as usize];
         if self.body_exit.is_some() {
             // `main` runs once and the process exits after it, so its own
@@ -504,9 +512,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.ir_rows.insert(b.0, RowCh::From(*list, *index, d));
             }
         }
+        // (a count read in this region is not seen after it: the region's
+        // code need not run before what follows)
+        let saved = self.rc_once.clone();
         for i in &r.insts {
             self.ir_one(f, r, i, vals)?;
         }
+        self.rc_once.retain(|e| saved.contains(e));
         // (the region's own, all used by now)
         for (b, d) in rows {
             self.ir_rows.remove(&b.0);
@@ -525,6 +537,26 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// One instruction of region `r`, its value stored.
     pub(crate) fn ir_one(&mut self, f: &Function, r: &Region, i: &mimic_ir::Inst, vals: &mut Vec<Option<V<'ctx>>>) -> R<()> {
+        // (a value read whole, not a field read or a moved `with`'s base:
+        // its count may change, see `rc_once`)
+        let ops = match &i.op {
+            Op::Field { .. } => Vec::new(),
+            Op::With { base, moved: true, .. } => i.op.operands().into_iter().filter(|v| v != base).collect(),
+            op => op.operands(),
+        };
+        self.rc_once.retain(|(v, _)| !ops.contains(&mimic_ir::Val(*v)));
+        // (a loop's regions run again: no test from before it holds there)
+        if matches!(i.op, Op::Loop { .. }) {
+            let before = std::mem::take(&mut self.rc_once);
+            let x = self.ir_one_in(f, r, i, vals);
+            self.rc_once = before;
+            return x;
+        }
+        self.ir_one_in(f, r, i, vals)
+    }
+
+    /// [`Cg::ir_one`]'s instruction, compiled.
+    fn ir_one_in(&mut self, f: &Function, r: &Region, i: &mimic_ir::Inst, vals: &mut Vec<Option<V<'ctx>>>) -> R<()> {
         {
             self.dbg_at(i.span);
             let ty = checker_ty(i.ty);
@@ -1222,10 +1254,7 @@ impl<'ctx> Cg<'ctx, '_> {
                             // the field's last read (own.rs field_takes): taken
                             // out when the record is held once, else a
                             // reference of its own as usual
-                            let i64t = self.ctx.i64_type();
-                            let rc = self.b.build_load(i64t, p, "rc").s()?;
-                            inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
-                            let one = self.b.build_int_compare(inkwell::IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+                            let one = self.rc_is_one(b.0, p)?;
                             let fun = self.cur_fn.unwrap();
                             let take_bb = self.ctx.append_basic_block(fun, "field_take");
                             let share_bb = self.ctx.append_basic_block(fun, "field_share");
@@ -1317,7 +1346,9 @@ impl<'ctx> Cg<'ctx, '_> {
                         }
                         chs.push((*k as usize, steps));
                     }
-                    let r = self.ir_with(*tid, var.map(|v| v as usize), cur, news, chs)?;
+                    // (the base's count already read: see `rc_once`)
+                    let seen = if *moved { self.rc_once.iter().rev().find(|o| o.0 == base.0).map(|o| o.1) } else { None };
+                    let r = self.ir_with(*tid, var.map(|v| v as usize), cur, news, chs, seen)?;
                     for t in temps {
                         self.drop_tmp(t)?;
                     }
@@ -1883,7 +1914,22 @@ impl<'ctx> Cg<'ctx, '_> {
     /// `changes`: list fields changed from their old value, after the
     /// others: taken out of the record (held once by then), changed, stored
     /// back; a list still shared is seen as shared (and copied).
-    fn ir_with(&mut self, tid: usize, var: Option<usize>, cur: V<'ctx>, news: Vec<(usize, V<'ctx>)>, changes: Vec<(usize, Vec<Ch<'ctx>>)>) -> R<V<'ctx>> {
+    /// Whether the owned value `v` (at `p`) is held once: its count read,
+    /// or the test already made on this path ([`Cg::rc_once`]).
+    fn rc_is_one(&mut self, v: u32, p: PointerValue<'ctx>) -> R<inkwell::values::IntValue<'ctx>> {
+        if let Some(o) = self.rc_once.iter().rev().find(|o| o.0 == v) {
+            return Ok(o.1);
+        }
+        let i64t = self.ctx.i64_type();
+        let rc = self.b.build_load(i64t, p, "rc").s()?;
+        inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+        let one = self.b.build_int_compare(inkwell::IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+        self.rc_once.push((v, one));
+        Ok(one)
+    }
+
+    /// `seen`: whether the base is held once, tested already on this path.
+    fn ir_with(&mut self, tid: usize, var: Option<usize>, cur: V<'ctx>, news: Vec<(usize, V<'ctx>)>, changes: Vec<(usize, Vec<Ch<'ctx>>)>, seen: Option<inkwell::values::IntValue<'ctx>>) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
         let V::P(p0, _) = cur else { return Err("internal compiler error: `with` on a value not on the heap".into()) };
         if !self.in_place_ok() {
@@ -1907,9 +1953,14 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             return Ok(cur);
         }
-        let rc = self.b.build_load(i64t, p0, "rc").s()?;
-        inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
-        let one = self.b.build_int_compare(inkwell::IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+        let one = match seen {
+            Some(one) => one,
+            None => {
+                let rc = self.b.build_load(i64t, p0, "rc").s()?;
+                inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+                self.b.build_int_compare(inkwell::IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?
+            }
+        };
         let fun = self.cur_fn.ok_or("internal compiler error: `with` outside a function")?;
         let pre = self.b.get_insert_block().unwrap();
         let copy_bb = self.ctx.append_basic_block(fun, "with_copy");

@@ -11,7 +11,8 @@
 //! An instruction whose value an earlier one computes, where that one is
 //! seen (before it in its region or a region around it), is dropped and its
 //! uses read the earlier value: arithmetic, a call of a pure function, a
-//! field holding a number, and an element of a list of numbers, the list
+//! field holding a number (of a record, or of a union's variant), the
+//! variant a union's value holds, and an element of a list of numbers, the list
 //! the same or the same with elements added after it (the earlier read
 //! went through, so the index is below the shorter length). A field read
 //! through a `with` or an `if` whose branches all leave it alone is the
@@ -48,6 +49,9 @@ enum Key {
     Call(usize, Vec<N>, Ty),
     Field(Root, Ty),
     Index(Root, N, Ty),
+    Tag(N),
+    /// field `k` of a value of a union's variant: (value, variant, k)
+    VField(u32, u32, u32, Ty),
 }
 
 /// Where a field's value comes from.
@@ -280,6 +284,11 @@ impl Cx<'_> {
                 _ => return None,
             },
             Op::Index(l, i, ..) => Key::Index(self.list(*l, 0).0, self.n(*i), ty),
+            // (a union's variant and its fields: a node is not changed
+            // but by a `with`, a value of its own; guarded `match` arms
+            // test the variant and read its fields again, arm after arm)
+            Op::Field { base, k, var: Some(w), .. } => Key::VField(self.get(*base).0, *w, *k, ty),
+            Op::Tag(v) => Key::Tag(self.n(*v)),
             _ => return None,
         })
     }

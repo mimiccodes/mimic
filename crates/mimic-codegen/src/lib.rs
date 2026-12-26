@@ -433,6 +433,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         rt_caps: Vec::new(),
         defs: std::collections::HashMap::new(),
         reg_recs: std::collections::HashMap::new(),
+        rc_once: Vec::new(),
         lazy_deep: None,
         cur_kind: Kind::Plain,
         borrow_binds: false,
@@ -1129,6 +1130,12 @@ struct Cg<'ctx, 'p> {
     /// IR values of records a loop keeps as loop variables, field by field
     /// (see mimic_ir::record_in_registers)
     reg_recs: std::collections::HashMap<u32, ir::RegRec<'ctx>>,
+    /// IR values on the heap the function owns whose count was read here
+    /// (a field taken out, see ir.rs), with whether it was 1: nothing else
+    /// holds such a value, so the count stays as read until the IR hands it
+    /// on (an instruction reading it whole), and the next field taken or
+    /// `with` on it reuses the test.
+    rc_once: Vec<(u32, inkwell::values::IntValue<'ctx>)>,
     /// In a native function of plain numbers: its key (the depth is checked
     /// before each call it makes; see `scalars_only`).
     lazy_deep: Option<Key>,
