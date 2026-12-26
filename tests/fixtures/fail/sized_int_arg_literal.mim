@@ -1,0 +1,8 @@
+// expect-error: E0401 argument `x` of `f`: `-1` does not fit in a u32, which holds 0 … 4294967295
+module main
+
+fn f(x: u32) -> u32 { x }
+
+fn main() {
+    print(f(-1))
+}

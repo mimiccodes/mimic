@@ -335,6 +335,154 @@ pub enum El {
     /// complex numbers (`[c64]`, `[c128]`): two f32 (two f64) each, flat
     C64,
     C128,
+    /// the other sized integers (`[i8]`, `[i16]`, `[u16]`, `[u32]`, `[u64]`):
+    /// stored at their width; arithmetic on them wraps, as on i32
+    /// (`[i32]` is [`El::I32`] and `[u8]` is [`El::U8`]: see [`El::int`])
+    Int(Ik),
+}
+
+/// A whole-number type other than i64: i8, i16, i32, u8, u16, u32, u64.
+/// Each is stored at its width and its arithmetic wraps at it (two's
+/// complement), as C's unsigned arithmetic and Rust's `wrapping_*` do; a
+/// value of a wider type given where one is declared is converted, and one
+/// it cannot hold stops the program (a constant: an error when checking).
+/// (u8 is the byte: an element of a `[u8]` reads as an i64, 0 … 255, as
+/// before; a `u8` of its own wraps as the others do.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Ik {
+    I8,
+    I16,
+    I32,
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+impl Ik {
+    pub const ALL: [Ik; 7] = [Ik::I8, Ik::I16, Ik::I32, Ik::U8, Ik::U16, Ik::U32, Ik::U64];
+    pub fn bits(self) -> u32 {
+        match self {
+            Ik::I8 | Ik::U8 => 8,
+            Ik::I16 | Ik::U16 => 16,
+            Ik::I32 | Ik::U32 => 32,
+            Ik::U64 => 64,
+        }
+    }
+    pub fn signed(self) -> bool {
+        matches!(self, Ik::I8 | Ik::I16 | Ik::I32)
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Ik::I8 => "i8",
+            Ik::I16 => "i16",
+            Ik::I32 => "i32",
+            Ik::U8 => "u8",
+            Ik::U16 => "u16",
+            Ik::U32 => "u32",
+            Ik::U64 => "u64",
+        }
+    }
+    pub fn of_name(n: &str) -> Option<Ik> {
+        Ik::ALL.into_iter().find(|k| k.name() == n)
+    }
+    /// The runtime's dtype (`MIM_I8` … in mimic_rt.c).
+    pub fn dtype(self) -> i32 {
+        match self {
+            Ik::I8 => 13,
+            Ik::I16 => 14,
+            Ik::I32 => 10,
+            Ik::U8 => 8,
+            Ik::U16 => 15,
+            Ik::U32 => 16,
+            Ik::U64 => 17,
+        }
+    }
+    /// The C type it is (`uint16_t`, …).
+    pub fn c_name(self) -> &'static str {
+        match self {
+            Ik::I8 => "int8_t",
+            Ik::I16 => "int16_t",
+            Ik::I32 => "int32_t",
+            Ik::U8 => "uint8_t",
+            Ik::U16 => "uint16_t",
+            Ik::U32 => "uint32_t",
+            Ik::U64 => "uint64_t",
+        }
+    }
+    /// `v` wrapped into this type (as an i64; a u64 as its bit pattern).
+    pub fn wrap(self, v: i64) -> i64 {
+        match self {
+            Ik::I8 => v as i8 as i64,
+            Ik::I16 => v as i16 as i64,
+            Ik::I32 => v as i32 as i64,
+            Ik::U8 => v as u8 as i64,
+            Ik::U16 => v as u16 as i64,
+            Ik::U32 => v as u32 as i64,
+            Ik::U64 => v,
+        }
+    }
+    /// Whether the number `v` is a value of this type (a u64: any of 0 or more).
+    pub fn fits(self, v: i64) -> bool {
+        if self == Ik::U64 { v >= 0 } else { self.wrap(v) == v }
+    }
+    /// Whether every value of `o` is one of this type.
+    pub fn holds(self, o: Ik) -> bool {
+        match (self.signed(), o.signed()) {
+            (false, true) => false,
+            (true, false) => self.bits() > o.bits(),
+            _ => self.bits() >= o.bits(),
+        }
+    }
+    /// The smallest and largest values (a u64's largest: i64::MAX, the
+    /// largest an i64 shows; see [`Ik::fits`]).
+    pub fn range(self) -> (i64, i64) {
+        if self == Ik::U64 {
+            return (0, i64::MAX);
+        }
+        if self.signed() { (-(1i64 << (self.bits() - 1)), (1i64 << (self.bits() - 1)) - 1) } else { (0, (1i64 << self.bits()) - 1) }
+    }
+}
+
+/// Two different sized integer types together (neither a u8, which joins
+/// the other): the one holding the other's values, else the smallest
+/// signed type holding both (u16 and i16: i32; u32 and i32: i64), and u64
+/// with a signed type u64, as in C. (As the runtime's `join_ints`.)
+pub fn join_ints(a: Ik, b: Ik) -> Ty {
+    if a.holds(b) {
+        return Ty::int(a);
+    }
+    if b.holds(a) {
+        return Ty::int(b);
+    }
+    let u = if a.signed() { b } else { a };
+    match u.bits() {
+        8 => Ty::int(Ik::I16),
+        16 => Ty::int(Ik::I32),
+        32 => Ty::I64,
+        _ => Ty::int(Ik::U64),
+    }
+}
+
+impl El {
+    /// The element kind of a list of `k` (`[i32]` and `[u8]` have their own).
+    pub fn int(k: Ik) -> El {
+        match k {
+            Ik::I32 => El::I32,
+            Ik::U8 => El::U8,
+            k => El::Int(k),
+        }
+    }
+    /// The whole-number type a list of this kind stores (i32 and the sized
+    /// ones, bytes too); None for i64 and anything else.
+    pub fn int_k(self) -> Option<Ik> {
+        match self {
+            El::I32 => Some(Ik::I32),
+            El::U8 => Some(Ik::U8),
+            El::Int(k) => Some(k),
+            _ => None,
+        }
+    }
 }
 
 /// The longest list whose length types carry (see [`Ty::Arr`]): 16, so a
@@ -451,11 +599,30 @@ pub enum Ty {
     /// first; kept in registers as a pair of floats
     C64,
     C128,
+    /// The other sized integers: i8, i16, u8, u16, u32, u64 (see [`Ik`];
+    /// i32 is [`Ty::I32`], see [`Ty::int`]).
+    Int(Ik),
 }
 
 impl Ty {
     pub fn is_scalar(self) -> bool {
-        matches!(self, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Char | Ty::F32 | Ty::I32 | Ty::C64 | Ty::C128)
+        matches!(self, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Char | Ty::F32 | Ty::I32 | Ty::C64 | Ty::C128 | Ty::Int(_))
+    }
+    /// The type of a value of `k` (i32 has its own).
+    pub fn int(k: Ik) -> Ty {
+        if k == Ik::I32 { Ty::I32 } else { Ty::Int(k) }
+    }
+    /// The sized whole-number type this is (i32 and the others; not i64).
+    pub fn int_k(self) -> Option<Ik> {
+        match self {
+            Ty::I32 => Some(Ik::I32),
+            Ty::Int(k) => Some(k),
+            _ => None,
+        }
+    }
+    /// A whole number of any width (i64, i32, the sized ones).
+    pub fn is_int(self) -> bool {
+        self == Ty::I64 || self.int_k().is_some()
     }
     /// c64 or c128
     pub fn is_complex(self) -> bool {
@@ -469,7 +636,7 @@ impl Ty {
     pub fn is_unboxed(self) -> bool {
         matches!(self, Ty::I64 | Ty::F64 | Ty::Bool)
     }
-    fn el(self) -> El {
+    pub fn el(self) -> El {
         match self {
             Ty::I64 => El::I64,
             Ty::F64 => El::F64,
@@ -477,6 +644,7 @@ impl Ty {
             Ty::Char => El::Char,
             Ty::F32 => El::F32,
             Ty::I32 => El::I32,
+            Ty::Int(k) => El::int(k),
             Ty::C64 => El::C64,
             Ty::C128 => El::C128,
             Ty::Arr(El::Char, _) => El::Str,
@@ -504,6 +672,7 @@ impl Ty {
             El::I32 => Ty::I32,
             El::C64 => Ty::C64,
             El::C128 => Ty::C128,
+            El::Int(k) => Ty::Int(k),
         }
     }
     pub fn join(self, o: Ty) -> Ty {
@@ -557,6 +726,7 @@ impl std::fmt::Display for Ty {
             El::I32 => "i32",
             El::C64 => "c64",
             El::C128 => "c128",
+            El::Int(k) => k.name(),
         };
         match self {
             Ty::Never => write!(f, "never"),
@@ -567,6 +737,7 @@ impl std::fmt::Display for Ty {
             Ty::I32 => write!(f, "i32"),
             Ty::C64 => write!(f, "c64"),
             Ty::C128 => write!(f, "c128"),
+            Ty::Int(k) => write!(f, "{}", k.name()),
             Ty::Bool => write!(f, "bool"),
             Ty::Char => write!(f, "char"),
             Ty::Arr(El::Char, _) => write!(f, "str"),
@@ -703,7 +874,8 @@ fn ann_ty(t: &Type) -> Option<Ty> {
 "f32" => Ty::F32,
             "c64" => Ty::C64,
             "c128" => Ty::C128,
-            "i8" | "i16" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" | "cptr" => Ty::I64,
+            "i8" | "i16" | "u8" | "u16" | "u32" | "u64" => Ty::Int(Ik::of_name(n)?),
+            "i64" | "isize" | "usize" | "cptr" => Ty::I64,
             "f64" => Ty::F64,
             "bool" => Ty::Bool,
             "char" | "c_char" => Ty::Char,
@@ -721,6 +893,7 @@ fn ann_ty(t: &Type) -> Option<Ty> {
             Ty::F64 => Ty::Arr(El::F64, 0),
             Ty::F32 => Ty::Arr(El::F32, 0),
             Ty::I32 => Ty::Arr(El::I32, 0),
+            Ty::Int(k) => Ty::Arr(El::int(k), 0),
             Ty::C64 => Ty::Arr(El::C64, 0),
             Ty::C128 => Ty::Arr(El::C128, 0),
             Ty::Bool => Ty::Arr(El::Bool, 0),
@@ -969,15 +1142,16 @@ fn coerce_ty(a: Ty, got: Ty) -> Result<Ty, String> {
     let ok = matches!(
         (a, got),
         (_, Ty::Never | Ty::Dyn)
-            | (Ty::I64, Ty::I64 | Ty::Bool | Ty::I32)
-            | (Ty::F64, Ty::I64 | Ty::F64 | Ty::Bool | Ty::F32 | Ty::I32)
-            | (Ty::F32, Ty::I64 | Ty::F64 | Ty::Bool | Ty::F32 | Ty::I32)
-            | (Ty::I32, Ty::I64 | Ty::Bool | Ty::I32)
-            | (Ty::C64 | Ty::C128, Ty::I64 | Ty::F64 | Ty::Bool | Ty::F32 | Ty::I32 | Ty::C64 | Ty::C128)
-            | (Ty::Arr(El::C64 | El::C128, _), Ty::Arr(El::I64 | El::F64 | El::Bool | El::F32 | El::I32 | El::C64 | El::C128 | El::Dyn, _))
-            | (Ty::Arr(El::F32 | El::I32, _), Ty::Arr(El::I64 | El::F64 | El::Bool | El::F32 | El::I32 | El::Dyn, _))
-            | (Ty::Arr(El::F64, _), Ty::Arr(El::F32 | El::I32, _))
-            | (Ty::Arr(El::I64, _), Ty::Arr(El::I32, _))
+            | (Ty::I64, Ty::I64 | Ty::Bool | Ty::I32 | Ty::Int(_))
+            | (Ty::F64, Ty::I64 | Ty::F64 | Ty::Bool | Ty::F32 | Ty::I32 | Ty::Int(_))
+            | (Ty::F32, Ty::I64 | Ty::F64 | Ty::Bool | Ty::F32 | Ty::I32 | Ty::Int(_))
+            | (Ty::I32 | Ty::Int(_), Ty::I64 | Ty::Bool | Ty::I32 | Ty::Int(_))
+            | (Ty::C64 | Ty::C128, Ty::I64 | Ty::F64 | Ty::Bool | Ty::F32 | Ty::I32 | Ty::C64 | Ty::C128 | Ty::Int(_))
+            | (Ty::Arr(El::C64 | El::C128, _), Ty::Arr(El::I64 | El::F64 | El::Bool | El::F32 | El::I32 | El::C64 | El::C128 | El::Dyn | El::Int(_) | El::U8, _))
+            | (Ty::Arr(El::F32 | El::I32 | El::Int(_), _), Ty::Arr(El::I64 | El::F64 | El::Bool | El::F32 | El::I32 | El::Dyn | El::Int(_) | El::U8, _))
+            | (Ty::Arr(El::F64, _), Ty::Arr(El::F32 | El::I32 | El::Int(_) | El::U8, _))
+            | (Ty::Arr(El::I64, _), Ty::Arr(El::I32 | El::Int(_) | El::U8, _))
+            | (Ty::Arr(El::U8, _), Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _))
             | (Ty::Bool, Ty::Bool)
             | (Ty::Char, Ty::Char)
             | (Ty::Arr(El::Char, _), Ty::Arr(El::Char | El::Dyn, _))
@@ -991,8 +1165,11 @@ fn coerce_ty(a: Ty, got: Ty) -> Result<Ty, String> {
     }
     Ok(match (a, got) {
         // lists of f32 or i32 (and from them): converted to the annotation
-        (Ty::Arr(e @ (El::F32 | El::I32 | El::C64 | El::C128), _), g) if g != Ty::Never && g != Ty::Arr(e, 0) => Ty::Arr(e, 0),
-        (Ty::Arr(El::F64 | El::I64, _), Ty::Arr(El::F32 | El::I32, _)) => a,
+        (Ty::Arr(e @ (El::F32 | El::I32 | El::C64 | El::C128 | El::Int(_)), _), g) if g != Ty::Never && g != Ty::Arr(e, 0) => Ty::Arr(e, 0),
+        // (bytes from a list of other whole numbers: converted, a value
+        // outside 0 … 255 stopping the program, as `bytes::from`)
+        (Ty::Arr(El::U8, _), Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _)) => Ty::Arr(El::U8, 0),
+        (Ty::Arr(El::F64 | El::I64, _), Ty::Arr(El::F32 | El::I32 | El::Int(_) | El::U8, _)) => a,
         (Ty::Arr(_, _), g) if g != Ty::Dyn && g != Ty::Never => g, // arrays: a check, not a conversion
         (Ty::Arr(_, _), _) => got,
         (scalar, _) => scalar,
@@ -1007,6 +1184,9 @@ fn ctype_ty(t: Option<&Type>) -> Ty {
             "f32" | "f64" => Ty::F64,
             "bool" => Ty::Bool,
             "cstr" => Ty::Arr(El::Char, 0),
+            // (C's sized whole numbers: of their type; an `int`, i32, an
+            // i64 as before)
+            "i8" | "i16" | "u8" | "u16" | "u32" | "u64" => Ik::of_name(n).map_or(Ty::I64, Ty::Int),
             _ => Ty::I64,
         },
         Some(_) => Ty::Dyn,
@@ -1421,6 +1601,10 @@ impl Walk<'_, '_> {
                         v = nt;
                     }
                     let mut t = match coerce_in(self.inf.p, self.module, ty.as_ref(), v) {
+                        Ok(t) if ty.is_some() && let Some((m, sp)) = const_out_of_range(value, t) => {
+                            self.err(Diag::new(&C::TYPE_MISMATCH, format!("`let {name}`: {m}"), sp));
+                            t
+                        }
                         Ok(t) => t,
                         Err(m) => {
                             // (a lambda's typed parameter is such a `let`)
@@ -1661,11 +1845,19 @@ impl Walk<'_, '_> {
             if prm.ty.is_none() || !here || matches!(t, Ty::Never) {
                 continue;
             }
-            if let Err(m) = coerce_in(p, module, prm.ty.as_ref(), t) {
-                let d = Diag::new(&C::TYPE_MISMATCH, format!("argument `{}` of `{}`: {m}", prm.name, path.join("::")), a.span)
-                    .label_in(file, prm.span, "parameter declared here");
-                self.err(d);
-                argt[i] = Ty::Dyn;
+            match coerce_in(p, module, prm.ty.as_ref(), t) {
+                Err(m) => {
+                    let d = Diag::new(&C::TYPE_MISMATCH, format!("argument `{}` of `{}`: {m}", prm.name, path.join("::")), a.span)
+                        .label_in(file, prm.span, "parameter declared here");
+                    self.err(d);
+                    argt[i] = Ty::Dyn;
+                }
+                Ok(pt) => {
+                    if let Some((m, at)) = const_out_of_range(a, pt) {
+                        let d = Diag::new(&C::TYPE_MISMATCH, format!("argument `{}` of `{}`: {m}", prm.name, path.join("::")), at).label_in(file, prm.span, "parameter declared here");
+                        self.err(d);
+                    }
+                }
             }
         }
     }
@@ -1728,7 +1920,10 @@ impl Walk<'_, '_> {
                         }
                         // a number into a list of bytes: still bytes (one
                         // outside 0 … 255 stops the program where it is stored)
-                        ("put", [a @ Ty::Arr(El::U8, _), Ty::I64 | Ty::Bool, Ty::I64]) => return *a,
+                        ("put", [a @ Ty::Arr(El::U8, _), Ty::I64 | Ty::Bool, Ty::I64 | Ty::Bool | Ty::Int(Ik::U8)]) => return *a,
+                        // a whole number into a list of a sized type: that list (converted
+                        // where it is stored, one the type cannot hold stopping the program)
+                        ("put", [a @ Ty::Arr(El::I32 | El::Int(_), _), Ty::I64 | Ty::Bool | Ty::I32 | Ty::Int(_), v]) if v.is_int() || *v == Ty::Bool => return *a,
                         ("sort", [a @ Ty::Arr(El::I64 | El::F64, _)]) => return *a,
                         // a typed map: its keys, its values, itself back
                         ("keys", [Ty::Map(id)]) => return list_of(map_kv(*id).0),
@@ -1757,7 +1952,7 @@ impl Walk<'_, '_> {
                         "exp" | "sqrt" | "conj" if a.is_complex() => return a,
                         "re" | "im" | "arg" => return Ty::F64,
                         "abs" if a.is_complex() => return Ty::F64,
-                        "abs" | "conj" if matches!(a, Ty::I64 | Ty::F64 | Ty::F32 | Ty::I32) => return a,
+                        "abs" | "conj" if matches!(a, Ty::I64 | Ty::F64 | Ty::F32 | Ty::I32 | Ty::Int(_)) => return a,
                         "abs" if a == Ty::Bool => return Ty::I64,
                         "complex" => return Ty::C128,
                         _ => {}
@@ -1811,6 +2006,20 @@ impl Walk<'_, '_> {
                     };
                     self.out.converts.insert((at, i));
                 }
+                // bytes or sized whole numbers for `[i64]` or `[f64]`
+                // (widened), whole numbers for `[u8]` (each checked): the
+                // callee compiled for the declaration, the list converted
+                // by this call
+                if i < args.len()
+                    && let Some(t) = prm.ty.as_ref().and_then(|t| ann_in(self.inf.p, m, t)).map(regs_only)
+                    && matches!(
+                        (t, args[i]),
+                        (Ty::Arr(El::I64 | El::F64, 0), Ty::Arr(El::U8 | El::I32 | El::Int(_), _)) | (Ty::Arr(El::U8, 0), Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _))
+                    )
+                {
+                    args[i] = t;
+                    self.out.converts.insert((at, i));
+                }
                 // integers for a sized list of floats longer than registers
                 // hold (`b: [f64 × 81]`): made floats by this call, as a
                 // shorter one's are where it is bound
@@ -1851,16 +2060,20 @@ impl Walk<'_, '_> {
 
     /// `push(xs, x)` with the prelude's `push`, xs a list of i64 or f64 and
     /// x a number of the same kind, or xs a list of text and x text: that
-    /// list, of any length. (Not a number onto bytes: one that is not a
-    /// byte makes a list of i64.)
-    fn push_of_numbers(&self, f: FnId, argt: &[Ty]) -> Option<Ty> {
+    /// list, of any length. A byte onto bytes (a `u8`, a truth value or a
+    /// number written in the program from 0 to 255): bytes. (Not any other
+    /// number onto bytes: one that is not a byte makes a list of i64.)
+    fn push_of_numbers(&self, f: FnId, argt: &[Ty], args: &[Expr]) -> Option<Ty> {
         let p = self.inf.p;
         let m = &p.mods[p.fns[f].module];
         if p.fns[f].name != "push" || m.name != "prelude" || m.package != "std" || argt.len() != 2 {
             return None;
         }
+        let byte_lit = args.get(1).is_some_and(|x| matches!(x.kind, ExprKind::Int(v) if (0..=255).contains(&v)));
         match (argt[0], argt[1]) {
             (Ty::Arr(El::I64, _), Ty::I64) => Some(Ty::Arr(El::I64, 0)),
+            (Ty::Arr(El::U8, _), Ty::Int(Ik::U8) | Ty::Bool) => Some(Ty::Arr(El::U8, 0)),
+            (Ty::Arr(El::U8, _), Ty::I64) if byte_lit => Some(Ty::Arr(El::U8, 0)),
             (Ty::Arr(El::F64, _), Ty::F64) => Some(Ty::Arr(El::F64, 0)),
             (Ty::Arr(El::Str, 0), Ty::Arr(El::Char, 0)) => Some(Ty::Arr(El::Str, 0)),
             // a row onto a list of such rows (of any lengths): still one
@@ -2094,7 +2307,7 @@ impl Walk<'_, '_> {
                             // the prelude's `push(xs, x)`: a number onto a list of
                             // that kind of number gives such a list (the runtime
                             // keeps it typed), so a list grown in a loop stays typed
-                            let pushed = self.push_of_numbers(f, &argt);
+                            let pushed = self.push_of_numbers(f, &argt, args);
                             // the prelude's `flatten` of a list of lists: the one
                             // copy for lists of unknown type, as before lists of
                             // lists had a type. Rows of numbers go to the runtime's
@@ -2202,7 +2415,7 @@ impl Walk<'_, '_> {
                 // m[i] of an array of rank 2 or more: row i (a cell of one
                 // dimension less)
                 if let Ty::Shaped(id) = b
-                    && matches!(kt, Ty::I64 | Ty::I32 | Ty::Bool)
+                    && (kt.is_int() || kt == Ty::Bool)
                 {
                     let (el, d) = (shape_el(id), shape_dims(id));
                     self.check_dims(std::slice::from_ref(&**index), &d);
@@ -2211,7 +2424,7 @@ impl Walk<'_, '_> {
                 // a number has no elements: `px[0]` where `m ¨ (px => …)`
                 // hands each number of a matrix, not its rows, stopped the
                 // program when it ran
-                if matches!(b, Ty::I64 | Ty::F64 | Ty::Bool | Ty::I32 | Ty::F32) {
+                if matches!(b, Ty::I64 | Ty::F64 | Ty::Bool | Ty::I32 | Ty::F32 | Ty::Int(_)) {
                     let p = self.inf.p;
                     self.err(
                         Diag::new(&C::TYPE_MISMATCH, format!("cannot index a number: this is `{}`, not a list", show(p, b)), base.span)
@@ -2266,10 +2479,10 @@ impl Walk<'_, '_> {
                     (UnOp::Not, _) => Ty::Bool,
                     (UnOp::BitNot, Ty::Bool) => Ty::Bool,
                     (UnOp::BitNot, Ty::Dyn) => Ty::Dyn,
-                    (UnOp::BitNot, Ty::I32) => Ty::I32,
+                    (UnOp::BitNot, s @ (Ty::I32 | Ty::Int(_))) => s,
                     (UnOp::BitNot, _) => Ty::I64,
                     (_, Ty::F64) => Ty::F64,
-                    (_, s @ (Ty::F32 | Ty::I32)) => s,
+                    (_, s @ (Ty::F32 | Ty::I32 | Ty::Int(_))) => s,
                     (_, Ty::Dyn) => Ty::Dyn,
                     _ => Ty::I64,
                 };
@@ -2408,7 +2621,7 @@ impl Walk<'_, '_> {
                 // what it reads as (Python's `"x" * 3`)
                 if *op == BinOp::Mul {
                     let text = |t: Ty| matches!(t, Ty::Arr(El::Char, _));
-                    let whole = |t: Ty| matches!(t, Ty::I64 | Ty::I32);
+                    let whole = |t: Ty| t.is_int();
                     if (text(a) && whole(b)) || (whole(a) && text(b)) {
                         self.err(
                             Diag::new(&C::TYPE_MISMATCH, "a text multiplied by a number: this multiplies the code of each of its bytes, it does not repeat the text", e.span)
@@ -2460,11 +2673,16 @@ impl Walk<'_, '_> {
                 if let Some(m) = conflict {
                     self.err(Diag::new(&C::TYPE_MISMATCH, format!("`{}`: {m}", td.name), e.span));
                 }
-                for ((n, _, sp), vt) in fields.iter().zip(&vts) {
-                    if let Some((_, ft, _)) = decl.iter().find(|(d, _, _)| d == n)
-                        && let Err(m) = coerce_env(p, td.module, Some(ft), *vt, &env)
-                    {
-                        self.err(Diag::new(&C::TYPE_MISMATCH, format!("field `{n}` of `{}`: {m}", td.name), *sp));
+                for ((n, v, sp), vt) in fields.iter().zip(&vts) {
+                    if let Some((_, ft, _)) = decl.iter().find(|(d, _, _)| d == n) {
+                        match coerce_env(p, td.module, Some(ft), *vt, &env) {
+                            Err(m) => self.err(Diag::new(&C::TYPE_MISMATCH, format!("field `{n}` of `{}`: {m}", td.name), *sp)),
+                            Ok(ft) => {
+                                if let Some((m, at)) = const_out_of_range(v, ft) {
+                                    self.err(Diag::new(&C::TYPE_MISMATCH, format!("field `{n}` of `{}`: {m}", td.name), at));
+                                }
+                            }
+                        }
                     }
                 }
                 // a type argument taken from a value is the general type (no
@@ -3033,6 +3251,40 @@ impl Walk<'_, '_> {
     }
 }
 
+/// A number written in the program that the sized whole-number type it is
+/// given to cannot hold (`let x: u8 = 300`, `[1 70000]` given to a `[u16]`):
+/// the message and the number's place, for an error when checking. (A u64
+/// takes any number written in hexadecimal, binary or octal as its bit
+/// pattern: `0xFFFF_FFFF_FFFF_FFFF`.)
+pub fn const_out_of_range(e: &Expr, to: Ty) -> Option<(String, Span)> {
+    let k = match to {
+        Ty::Arr(el, _) => el.int_k()?,
+        t => t.int_k()?,
+    };
+    let check = |x: &Expr| -> Option<(String, Span)> {
+        let (v, neg) = match &x.kind {
+            ExprKind::Int(v) => (*v, false),
+            ExprKind::Unary { op: UnOp::Neg, expr } => match expr.kind {
+                ExprKind::Int(v) => (v.wrapping_neg(), true),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let ok = if k == Ik::U64 { !neg || v == 0 } else { k.fits(v) };
+        if ok {
+            return None;
+        }
+        let (lo, hi) = k.range();
+        let hi = if k == Ik::U64 { u64::MAX.to_string() } else { hi.to_string() };
+        Some((format!("`{v}` does not fit in a {}, which holds {lo} … {hi}", k.name()), x.span))
+    };
+    match (&e.kind, to) {
+        (ExprKind::Array(xs), Ty::Arr(..)) => xs.iter().find_map(check),
+        (_, Ty::Arr(..)) => None,
+        _ => check(e),
+    }
+}
+
 /// Result type of a binary operator.
 pub fn binary_ty(op: BinOp, a: Ty, b: Ty) -> Ty {
     use BinOp::*;
@@ -3053,7 +3305,7 @@ pub fn binary_ty(op: BinOp, a: Ty, b: Ty) -> Ty {
             Eq | Ne | Lt | Le | Gt | Ge | And | Or => Ty::Bool,
             BitAnd | BitOr | BitXor if x == Ty::Bool && y == Ty::Bool => Ty::Bool,
             BitAnd | BitOr | BitXor | Shl | Shr | UShr if x == Ty::Dyn || y == Ty::Dyn => Ty::Dyn,
-            BitAnd | BitOr | BitXor | Shl | Shr | UShr if num_join(x, xl, y, yl) == Ty::I32 => Ty::I32,
+            BitAnd | BitOr | BitXor | Shl | Shr | UShr if num_join(x, xl, y, yl).int_k().is_some() => num_join(x, xl, y, yl),
             BitAnd | BitOr | BitXor | Shl | Shr | UShr => Ty::I64,
             _ if x == Ty::Dyn || y == Ty::Dyn => Ty::Dyn,
             Div => match num_join(x, xl, y, yl) {
@@ -3090,9 +3342,9 @@ fn literal_as(e: &Expr, other: Ty) -> Option<Ty> {
     };
     match (&lit.kind, other) {
         (ExprKind::Float(_), Ty::F32) => Some(Ty::F32),
-        (ExprKind::Int(v), Ty::I32) => {
+        (ExprKind::Int(v), t) if t.int_k().is_some() => {
             let v = if neg { v.checked_neg()? } else { *v };
-            (v == v as i32 as i64).then_some(Ty::I32)
+            t.int_k()?.fits(v).then_some(t)
         }
         _ => None,
     }
@@ -3148,9 +3400,9 @@ fn literal_branch_as(e: &Expr, other: Ty) -> Option<Ty> {
     };
     match (&lit.kind, other) {
         (ExprKind::Float(_) | ExprKind::Int(_), Ty::F32) => Some(Ty::F32),
-        (ExprKind::Int(v), Ty::I32) => {
+        (ExprKind::Int(v), t) if t.int_k().is_some() => {
             let v = if neg { v.checked_neg()? } else { *v };
-            (v == v as i32 as i64).then_some(Ty::I32)
+            t.int_k()?.fits(v).then_some(t)
         }
         _ => None,
     }
@@ -3190,14 +3442,37 @@ pub fn num_join(x: Ty, xl: bool, y: Ty, yl: bool) -> Ty {
             Ty::F64
         };
     }
-    let small = |t: Ty| matches!(t, Ty::Bool | Ty::Char);
-    match (x, y) {
-        (Ty::I32, Ty::I32) => Ty::I32,
-        (Ty::I32, t) | (t, Ty::I32) if small(t) => Ty::I32,
-        (Ty::I32, Ty::I64) | (Ty::I64, Ty::I32) if xl != yl => {
-            if xl { x } else { y }
+    // whole numbers: i64 unless a sized type is involved. A truth value, a
+    // character or a u8 next to one joins it; between two, a list keeps its
+    // type against a single value, else [`join_ints`]; next to an i64, a
+    // list keeps its type against a single value, else i64 (u64: u64, as in
+    // C). (As the runtime's `arith_dtype`; a u8 next to a u8 stays one.)
+    let small = |t: Ty| matches!(t, Ty::Bool | Ty::Char | Ty::Int(Ik::U8));
+    if x == y {
+        return if x.int_k().is_some() { x } else { Ty::I64 };
+    }
+    let sized = |t: Ty| t.int_k().is_some_and(|k| k != Ik::U8);
+    match (sized(x), sized(y)) {
+        (false, false) => Ty::I64,
+        (true, true) => {
+            if xl != yl {
+                if xl { x } else { y }
+            } else {
+                join_ints(x.int_k().unwrap(), y.int_k().unwrap())
+            }
         }
-        _ => Ty::I64,
+        (zx, _) => {
+            let (z, zl, o, ol) = if zx { (x, xl, y, yl) } else { (y, yl, x, xl) };
+            if small(o) {
+                z
+            } else if zl != ol {
+                if zl { z } else { Ty::I64 }
+            } else if z == Ty::Int(Ik::U64) {
+                z
+            } else {
+                Ty::I64
+            }
+        }
     }
 }
 
@@ -3261,6 +3536,7 @@ pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
         Ty::Arr(El::F64, _) => Ty::F64,
         Ty::Arr(El::F32, _) => Ty::F32,
         Ty::Arr(El::I32, _) => Ty::I32,
+        Ty::Arr(El::Int(k), _) => Ty::Int(k),
         Ty::Arr(El::C64, _) => Ty::C64,
         Ty::Arr(El::C128, _) => Ty::C128,
         Ty::Arr(El::I64 | El::Bool | El::Char | El::U8, _) => Ty::I64,
@@ -3306,7 +3582,7 @@ pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
         Prim::Select => match (a, b) {
             (Ty::Arr(El::Char, _), _) => Ty::Dyn,
             (Ty::Arr(el, _), Ty::Arr(..)) => Ty::Arr(el, 0),
-            (Ty::Arr(el, _), Ty::I64 | Ty::I32) => Ty::of_el(el),
+            (Ty::Arr(el, _), i) if i.is_int() => Ty::of_el(el),
             _ => Ty::Dyn,
         },
         // the same elements, moved: the same list type (and length)
@@ -3315,7 +3591,7 @@ pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
             _ => Ty::Dyn,
         },
         Prim::Encode => match b {
-            Ty::I64 | Ty::I32 => Ty::Arr(El::I64, 0),
+            i if i.is_int() => Ty::Arr(El::I64, 0),
             _ => Ty::Dyn,
         },
         Prim::Decode => match b {
@@ -3367,7 +3643,7 @@ pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
 /// length is not part of its type here, and what is not known until the
 /// program runs fits anything.
 pub fn deep_comparable(a: Ty, b: Ty) -> bool {
-    let num = |t: Ty| matches!(t, Ty::I64 | Ty::F64 | Ty::I32 | Ty::F32 | Ty::C64 | Ty::C128);
+    let num = |t: Ty| matches!(t, Ty::I64 | Ty::F64 | Ty::I32 | Ty::F32 | Ty::C64 | Ty::C128 | Ty::Int(_));
     match (a, b) {
         _ if a == b => true,
         (Ty::Dyn | Ty::Never, _) | (_, Ty::Dyn | Ty::Never) => true,
@@ -3402,7 +3678,7 @@ pub fn deep_comparable(a: Ty, b: Ty) -> bool {
 
 /// Is `t` a list of whole numbers (indices: `xs[is]`, `xs ⊇ is`)?
 pub fn is_index_list(t: Ty) -> bool {
-    matches!(t, Ty::Arr(El::I64 | El::I32 | El::U8, _))
+    matches!(t, Ty::Arr(El::I64 | El::I32 | El::U8 | El::Int(_), _))
 }
 
 /// What a glyph of the array core says about arguments it cannot take
@@ -3411,12 +3687,12 @@ pub fn is_index_list(t: Ty) -> bool {
 pub fn glyph_arg_error(p: &Program, prim: Prim, a: Ty, b: Ty) -> Option<(usize, String)> {
     let info = prim.info();
     let name = format!("`{}` ({})", info.glyph, info.word);
-    let num = |t: Ty| matches!(t, Ty::I64 | Ty::F64 | Ty::I32 | Ty::F32);
-    let int = |t: Ty| matches!(t, Ty::I64 | Ty::I32);
+    let num = |t: Ty| matches!(t, Ty::I64 | Ty::F64 | Ty::I32 | Ty::F32 | Ty::Int(_));
+    let int = |t: Ty| t.is_int();
     let list = |t: Ty| matches!(t, Ty::Arr(..)) && t != Ty::Arr(El::Char, 0);
     // (an array of rank 2 or more: as before it had a type, the runtime's to check)
     let known = |t: Ty| !matches!(t, Ty::Dyn | Ty::Never | Ty::Arr(El::Dyn, _) | Ty::Shaped(..));
-    let ints = |t: Ty| matches!(t, Ty::Arr(El::I64 | El::I32 | El::U8 | El::Bool, _));
+    let ints = |t: Ty| matches!(t, Ty::Arr(El::I64 | El::I32 | El::U8 | El::Bool | El::Int(_), _));
     // `xs ⌺ (k, f, fill)`: the fill is put where a read falls past an
     // edge, so it is of the elements' type (of a list of rows, the rows')
     if prim == Prim::Stencil
@@ -3464,7 +3740,7 @@ pub fn glyph_arg_error(p: &Program, prim: Prim, a: Ty, b: Ty) -> Option<(usize, 
         Prim::Windows if known(b) && !int(b) => Some((1, format!("{name} takes a whole-number window length (`xs ↕ 3`), not {}", show(p, b)))),
         Prim::Stencil if known(a) && !list(a) => Some((0, format!("{name} takes a list or a list of rows, not {}", show(p, a)))),
         Prim::Stencil if known(b) && !matches!(b, Ty::Tup(_)) => Some((1, format!("{name} takes a size and a function: `img ⌺ (3, f)` (or `img ⌺ (3, f, fill)`), not {}", show(p, b)))),
-        Prim::Sqrt if known(a) && !num(a) && !matches!(a, Ty::Arr(El::I64 | El::F64 | El::I32 | El::F32 | El::U8, _)) => Some((0, format!("{name} takes a number or a list of numbers, not {}", show(p, a)))),
+        Prim::Sqrt if known(a) && !num(a) && !matches!(a, Ty::Arr(El::I64 | El::F64 | El::I32 | El::F32 | El::U8 | El::Int(_), _)) => Some((0, format!("{name} takes a number or a list of numbers, not {}", show(p, a)))),
         Prim::DeepEqual if !deep_comparable(a, b) => Some((1, format!("{name} compares two values of the same kind, but this compares {} with {}: it could never be true", show(p, a), show(p, b)))),
         _ => None,
     }

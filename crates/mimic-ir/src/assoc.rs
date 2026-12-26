@@ -457,7 +457,7 @@ fn pure_region(r: &Region, pure: &mut dyn FnMut(mimic_check::FnId) -> bool, made
         let ok = match &i.op {
             Op::Null => true,
             // (a number of a state of parts: a scan's)
-            Op::Part(..) => matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool),
+            Op::Part(..) => matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_)),
             Op::Pack { .. } => Some(i.dst) == made,
             Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Bin(..) | Op::Un(..) | Op::Get(..) | Op::GetAt(..) | Op::Len(_) | Op::Make(_) | Op::Check(..) | Op::Tag(_) => true,
             // (a map's key looked up, its value read: the map unchanged)
@@ -468,11 +468,11 @@ fn pure_region(r: &Region, pure: &mut dyn FnMut(mimic_check::FnId) -> bool, made
                 use mimic_check::types::El;
                 matches!(el, El::I64 | El::F64 | El::Bool | El::U8 | El::I32 | El::F32) || (*borrowed && matches!(el, El::Rows(_)))
             }
-            Op::Field { borrow: true, take: false, .. } => matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool),
-            Op::Call { callee, .. } => matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool) && pure(*callee),
+            Op::Field { borrow: true, take: false, .. } => matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_)),
+            Op::Call { callee, .. } => matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_)) && pure(*callee),
             Op::Reduce(_, t, _) => tree_plain(t),
             Op::If { .. } => true,
-            Op::Loop { extra, .. } => extra.is_empty() && matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Agg(_)),
+            Op::Loop { extra, .. } => extra.is_empty() && matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Agg(_)),
             _ => false,
         };
         ok && i.op.regions().into_iter().all(|g| pure_region(g, pure, None))

@@ -171,6 +171,7 @@ pub(crate) fn checker_ty(t: mimic_ir::Ty) -> Ty {
         mimic_ir::Ty::I64 => Ty::I64,
         mimic_ir::Ty::F64 => Ty::F64,
         mimic_ir::Ty::Bool => Ty::Bool,
+        mimic_ir::Ty::Int(k) => Ty::int(k),
         mimic_ir::Ty::Agg(t) | mimic_ir::Ty::List(t) | mimic_ir::Ty::Rec(t) | mimic_ir::Ty::Parts(t) => t,
     }
 }
@@ -655,6 +656,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         {
             let v = match &i.op {
+                Op::Int(n) if let mimic_ir::Ty::Int(k) = i.ty => V::N(self.int_ty(k).const_int(*n as u64, true), k),
                 Op::Int(n) => V::I(self.ctx.i64_type().const_int(*n as u64, true)),
                 Op::Float(x) => V::F(self.ctx.f64_type().const_float(*x)),
                 Op::Bool(b) => V::B(self.ctx.bool_type().const_int(*b as u64, false)),
@@ -830,6 +832,26 @@ impl<'ctx> Cg<'ctx, '_> {
                     let (x, rr) = (self.to_i64(get(vals, x)?)?, self.to_i64(get(vals, rr)?)?);
                     let v = self.rotl32(x, rr)?;
                     self.as_ty(V::I(v), ty, "operator result")?
+                }
+                // a sized whole number involved: its wrapping arithmetic
+                Op::Bin(op, a, b) if matches!(i.ty, mimic_ir::Ty::Int(_)) || matches!(get(vals, *a)?, V::N(..)) || matches!(get(vals, *b)?, V::N(..)) => {
+                    let (x, y) = (get(vals, *a)?, get(vals, *b)?);
+                    let num_ty = |v: &V| match v {
+                        V::N(_, k) => Ty::int(*k),
+                        V::F(_) => Ty::F64,
+                        V::B(_) => Ty::Bool,
+                        _ => Ty::I64,
+                    };
+                    self.narrow_binary(*op, x, num_ty(&x), y, num_ty(&y), ty)?
+                }
+                Op::Un(op, a) if let mimic_ir::Ty::Int(k) = i.ty => {
+                    let x = get(vals, *a)?;
+                    if *op == mimic_syntax::ast::UnOp::Abs && !k.signed() {
+                        self.wrap_to(x, ty)?
+                    } else {
+                        let r = self.scalar_unary(*op, x)?;
+                        self.wrap_to(r, ty)?
+                    }
                 }
                 Op::Bin(op, a, b) => {
                     // `div`, `%`: a dividend not negative and a positive
@@ -1078,6 +1100,14 @@ impl<'ctx> Cg<'ctx, '_> {
                             v
                         }),
                         None if self.ir_dual.contains(&i.dst.0) => self.chars_arg(e).map(|(v, _)| v),
+                        // whole numbers computed element by element, wanted
+                        // as bytes or a sized type: written so in their loop
+                        None if let Ty::Arr(el @ (El::U8 | El::Int(_)), _) = ty
+                            && crate::fuse::num_el(self.ty_of(e)) == Some(El::I64)
+                            && self.is_fae(e) =>
+                        {
+                            self.fused_as(e, el)
+                        }
                         None => self.expr(e),
                     };
                     self.dual = saved_dual;
@@ -1095,7 +1125,13 @@ impl<'ctx> Cg<'ctx, '_> {
                     if r as *const mimic_ir::Region as usize != self.ir_exit_top {
                         self.release_scope(&moved)?;
                     }
-                    self.as_ty(out, ty, "value")?
+                    // (a list of other numbers wanted as bytes, or bytes as i64s: converted)
+                    let et = self.ty_of(e);
+                    if matches!((et, ty), (Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _), Ty::Arr(El::U8, _)) | (Ty::Arr(El::U8 | El::I32 | El::Int(_), _), Ty::Arr(El::I64 | El::F64, _))) {
+                        self.convert_slot(out, et, ty, "value")?
+                    } else {
+                        self.as_ty(out, ty, "value")?
+                    }
                 }
                 // a list's length, from its header (a list passed in: never
                 // owned here, so nothing to release)

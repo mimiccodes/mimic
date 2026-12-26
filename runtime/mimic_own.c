@@ -28,7 +28,7 @@ mim_val *mim_take_push(mim_val *xs, mim_val *x) {
 /* put(xs, i, v), xs owned: a list of references held once, or a map held
  * once (as `m[k] = v` changes one), changed in place */
 mim_val *mim_take_put(mim_val *xs, mim_val *k, mim_val *v) {
-    if (own_handles(xs) && v && v != xs && k && k->rank == 0 && (k->dtype == MIM_I64 || k->dtype == MIM_I32)) {
+    if (own_handles(xs) && v && v != xs && k && k->rank == 0 && IS_INTDT(k->dtype)) {
         int64_t i = geti(k, 0);
         if (i >= 0 && i < xs->len) {
             mim_val **slot = (mim_val **)xs->data + i;

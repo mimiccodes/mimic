@@ -311,6 +311,12 @@ pub fn heavy_body(p: &mimic_check::Program, module: mimic_check::ModId, body: &m
     scan(p, module, &|g| body.walk(g), &mut Vec::new(), &mut Vec::new())
 }
 
+/// Whether a value of `v` may be put or pushed into a list of `list`: a
+/// number of its kind (onto bytes also a `u8` or a truth value).
+fn value_fits(v: Ty, list: Ty) -> bool {
+    Some(v) == num_list(list) || (list == Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)) && matches!(v, Ty::Bool | Ty::Int(mimic_check::types::Ik::U8)))
+}
+
 pub fn i64_list(t: Ty) -> bool {
     use mimic_check::types::{El, Ty as C};
     match t {
@@ -327,6 +333,10 @@ pub enum Ty {
     I64,
     F64,
     Bool,
+    /// A sized whole number (i8, i16, i32, u8, u16, u32, u64): in a
+    /// register of its width; its arithmetic wraps there (the code
+    /// generator's `narrow_binary`).
+    Int(mimic_check::types::Ik),
     /// A value kept in registers: a list of 1 … 16 numbers or truth values,
     /// or a tuple or record of numbers, truth values and such lists (at
     /// most 64 numbers). The checker's type says which.
@@ -349,6 +359,12 @@ pub enum Ty {
 }
 
 impl Ty {
+    /// A number or a truth value in a register (i64, f64, bool, a sized
+    /// whole number).
+    pub fn is_num(self) -> bool {
+        matches!(self, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_))
+    }
+
     /// The number type of an element kind (i64 or f64; anything else i64).
     pub fn of_el_ir(el: mimic_check::types::El) -> Ty {
         if el == mimic_check::types::El::F64 { Ty::F64 } else { Ty::I64 }
@@ -360,6 +376,7 @@ impl Ty {
             Ty::I64 => "i64".into(),
             Ty::F64 => "f64".into(),
             Ty::Bool => "bool".into(),
+            Ty::Int(k) => k.name().into(),
             Ty::Agg(t) => format!("regs {t}"),
             Ty::List(t) => format!("list {t}"),
             Ty::Rec(t) => format!("rec {t}"),
@@ -376,11 +393,13 @@ impl Ty {
             C::I64 => Ty::I64,
             C::F64 => Ty::F64,
             C::Bool => Ty::Bool,
+            C::I32 => Ty::Int(mimic_check::types::Ik::I32),
+            C::Int(k) => Ty::Int(k),
             _ if parts(p, t).is_some() => Ty::Agg(t),
             // (text, lists of text, of lists, of records and of tuples too:
             // the IR moves and releases them as any list; reading their
             // elements is left to the old path)
-            C::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64 | mimic_check::types::El::U8 | mimic_check::types::El::Char | mimic_check::types::El::Str | mimic_check::types::El::Rows(_) | mimic_check::types::El::Obj(_) | mimic_check::types::El::Tup(_), 0) => Ty::List(t),
+            C::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64 | mimic_check::types::El::U8 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_) | mimic_check::types::El::Char | mimic_check::types::El::Str | mimic_check::types::El::Rows(_) | mimic_check::types::El::Obj(_) | mimic_check::types::El::Tup(_), 0) => Ty::List(t),
             // (a plain record: not an instance of a generic one. A shaped
             // one, built from lists of known length, is the same record on
             // the heap: its declared type; a field read of known length is
@@ -474,7 +493,7 @@ pub fn option_or_result(p: &mimic_check::Program, t: mimic_check::types::Ty) -> 
         return false;
     }
     let args = mimic_check::types::obj_args(id);
-    args.first().is_some_and(|a| matches!(Ty::of(p, *a), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_) | mimic_check::types::Ty::Tup(_)))) && !option_or_result(p, *a))
+    args.first().is_some_and(|a| matches!(Ty::of(p, *a), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_) | mimic_check::types::Ty::Tup(_)))) && !option_or_result(p, *a))
 }
 
 /// The IR types of the parts of a tuple held on the heap: 2 to 4 numbers,
@@ -487,7 +506,7 @@ pub fn heap_tuple(p: &mimic_check::Program, t: mimic_check::types::Ty) -> Option
     }
     let es = mimic_check::types::tuple_elems(id).into_iter().map(|c| Ty::of(p, c)).collect::<Option<Vec<_>>>()?;
     let ok = (2..=4).contains(&es.len())
-        && es.iter().all(|t| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_))))
+        && es.iter().all(|t| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_))))
         && es.iter().any(|t| matches!(t, Ty::List(_) | Ty::Rec(_)));
     ok.then_some(es)
 }
@@ -1210,7 +1229,7 @@ pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &R
                         if (may_change && !*borrow) || !reads_only(whole, i.dst) {
                             return None;
                         }
-                    } else if !matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool) {
+                    } else if !matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_)) {
                         return None;
                     }
                 }
@@ -1223,7 +1242,7 @@ pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &R
                 // an expression left to the old path that reads the record
                 // and gives a number or a list of i64: the record is put
                 // together for it (and its lists checked after)
-                Op::Embed { uses, moves, .. } if uses.iter().any(|u| u.1 == cur) && (matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool) || i.ty == list) => {
+                Op::Embed { uses, moves, .. } if uses.iter().any(|u| u.1 == cur) && (matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_)) || i.ty == list) => {
                     if uses.iter().zip(moves).any(|(u, m)| u.1 == cur && *m) {
                         return None;
                     }
@@ -1722,7 +1741,7 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                     return Err(format!("{}: a map cell {} of other kinds", f.name, i.dst));
                 }
                 for (_, v, t) in uses {
-                    if ty(*v, types)? != *t || !matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::List(_)) {
+                    if ty(*v, types)? != *t || !matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::List(_)) {
                         return Err(format!("{}: a map cell {} reads {v}, not a number", f.name, i.dst));
                     }
                 }
@@ -1735,7 +1754,7 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 }
             }
             Op::Put { list, index, value, .. } => {
-                if ty(*list, types)? != i.ty || ty(*index, types)? != Ty::I64 || Some(ty(*value, types)?) != num_list(i.ty) {
+                if ty(*list, types)? != i.ty || ty(*index, types)? != Ty::I64 || !value_fits(ty(*value, types)?, i.ty) {
                     return Err(format!("{}: put {} is not of a list of i64, bytes or f64", f.name, i.dst));
                 }
             }
@@ -1746,7 +1765,7 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 }
             }
             Op::Push { list, value, .. } => {
-                if ty(*list, types)? != i.ty || Some(ty(*value, types)?) != num_list(i.ty) {
+                if ty(*list, types)? != i.ty || !value_fits(ty(*value, types)?, i.ty) {
                     return Err(format!("{}: push {} is not of a list of i64, bytes or f64", f.name, i.dst));
                 }
             }
@@ -1845,7 +1864,7 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
             }
             Op::Loop { init, var, count, index, done, step, extra, .. } => {
                 for x in extra {
-                    if !matches!(ty(*x, types)?, Ty::I64 | Ty::F64 | Ty::Bool) {
+                    if !matches!(ty(*x, types)?, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_)) {
                         return Err(format!("{}: the loop {} carries {x}, not a number", f.name, i.dst));
                     }
                 }

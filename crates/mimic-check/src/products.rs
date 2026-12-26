@@ -29,7 +29,7 @@ enum Shape {
 }
 
 fn num(e: El) -> bool {
-    matches!(e, El::I64 | El::F64 | El::I32 | El::F32 | El::U8 | El::Bool | El::C64 | El::C128)
+    matches!(e, El::I64 | El::F64 | El::I32 | El::F32 | El::U8 | El::Bool | El::C64 | El::C128 | El::Int(_))
 }
 
 fn shape(t: Ty) -> Shape {
@@ -147,7 +147,7 @@ pub fn arg_error(p: &Program, prim: Prim, args: &[Expr], tys: &[Ty]) -> Option<(
             }
         }
         Prim::Rank => {
-            if !matches!(t(1), Ty::I64 | Ty::I32 | Ty::Dyn | Ty::Never) {
+            if !(t(1).is_int() || matches!(t(1), Ty::Dyn | Ty::Never)) {
                 return Some((1, format!("{name} takes a whole number on its right (the rank of the cells: `m ⍤ 1`, its rows), not {}", show(p, t(1)))));
             }
             if !listish(t(0)) {

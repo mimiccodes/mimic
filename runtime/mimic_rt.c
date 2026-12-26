@@ -59,7 +59,7 @@ static void *memmem(const void *h, size_t hn, const void *n, size_t nn) {
 
 /* BOXED: a vector of handles (nested arrays, lists of strings/records).
  * OBJ: a record or union variant — `len` field handles plus a descriptor. */
-typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10, MIM_C128 = 11, MIM_C64 = 12 } mim_dtype;
+typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10, MIM_C128 = 11, MIM_C64 = 12, MIM_I8 = 13, MIM_I16 = 14, MIM_U16 = 15, MIM_U32 = 16, MIM_U64 = 17 } mim_dtype;
 /* complex numbers: two f64 (c128) or two f32 (c64), the real part first,
  * flat in a list as in C's `double _Complex` arrays */
 #define IS_CPLX(dt) ((dt) == MIM_C128 || (dt) == MIM_C64)
@@ -67,7 +67,38 @@ typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED =
  * to f32 after every operation: exactly f32 arithmetic for + - × ÷) */
 #define IS_FLOAT(dt) ((dt) == MIM_F64 || (dt) == MIM_F32)
 /* plain numbers (and truth values): i64, f64, bool, f32, i32, u8 */
-#define IS_NUMDT(dt) ((dt) == MIM_I64 || (dt) == MIM_F64 || (dt) == MIM_BOOL || (dt) == MIM_F32 || (dt) == MIM_I32 || (dt) == MIM_U8)
+#define IS_NUMDT(dt) ((dt) == MIM_I64 || (dt) == MIM_F64 || (dt) == MIM_BOOL || (dt) == MIM_F32 || (dt) == MIM_I32 || (dt) == MIM_U8 || IS_NEWINT(dt))
+/* the sized integers added in 0.4.7: i8, i16, u16, u32, u64 */
+#define IS_NEWINT(dt) ((dt) >= MIM_I8 && (dt) <= MIM_U64)
+/* integers whose arithmetic wraps at their own width (i32 and the sized
+ * ones; u8 is the byte, whose arithmetic is an i64's) */
+#define IS_SIZED(dt) ((dt) == MIM_I32 || IS_NEWINT(dt))
+/* any whole number stored as such */
+#define IS_INTDT(dt) ((dt) == MIM_I64 || (dt) == MIM_U8 || IS_SIZED(dt))
+static inline int dt_bits(int dt) {
+    switch (dt) {
+    case MIM_I8: case MIM_U8: case MIM_BOOL: case MIM_CHAR: return 8;
+    case MIM_I16: case MIM_U16: return 16;
+    case MIM_I32: case MIM_U32: return 32;
+    default: return 64;
+    }
+}
+static inline int dt_unsigned(int dt) { return dt == MIM_U8 || dt == MIM_U16 || dt == MIM_U32 || dt == MIM_U64; }
+/* x as a value of the integer dtype dt (two's complement, wrapping) */
+static inline int64_t wrap_dt(int dt, int64_t x) {
+    switch (dt) {
+    case MIM_I8: return (int8_t)(uint8_t)x;
+    case MIM_U8: return (uint8_t)x;
+    case MIM_I16: return (int16_t)(uint16_t)x;
+    case MIM_U16: return (uint16_t)x;
+    case MIM_I32: return (int32_t)(uint32_t)x;
+    case MIM_U32: return (uint32_t)x;
+    default: return x;
+    }
+}
+/* whether the i64 x is a value of the integer dtype dt (a u64 holds every
+ * value of 0 or more) */
+static inline int fits_dt(int dt, int64_t x) { return dt == MIM_U64 ? x >= 0 : wrap_dt(dt, x) == x; }
 
 /* Emitted by the compiler, one per record type / union variant. */
 typedef struct {
@@ -160,6 +191,8 @@ static int64_t floordiv(int64_t x, int64_t y) {
     return q;
 }
 enum { TY_INT = 1, TY_FLOAT, TY_BOOL, TY_CHAR, TY_STR, TY_INTVEC, TY_FLOATVEC, TY_BOOLVEC, TY_FN, TY_BYTES, TY_F32, TY_I32, TY_F32VEC, TY_I32VEC, TY_COMPLEX, TY_COMPLEXVEC };
+/* (the sized integers' codes: these plus their dtype; also in the compiler, type_code) */
+enum { TY_SIZED = 64, TY_SIZEDVEC = 96 };
 
 static void park_forever(void);
 static void stop_in_order(void);
@@ -848,15 +881,17 @@ void mim_fj_leave(void) {
 /* bytes an element, by dtype: one load from a table (a switch over the
  * dtypes, once complex numbers were added, became compares on every
  * allocation and every push) */
-static const uint8_t g_elsize[16] = {
+static const uint8_t g_elsize[32] = {
     [MIM_I64] = 8, [MIM_F64] = 8, [MIM_BOOL] = 1, [MIM_CHAR] = 1,
     [MIM_BOXED] = sizeof(void *), [MIM_OBJ] = sizeof(void *), [MIM_FN] = sizeof(void *),
     [MIM_MAP] = sizeof(uint64_t), /* (a map's words: 8 bytes on every target, mimic_std.c) */
     [MIM_U8] = 1, [MIM_F32] = 4, [MIM_I32] = 4, [MIM_C128] = 16, [MIM_C64] = 8,
-    [13] = 1, [14] = 1, [15] = 1,
+    [MIM_I8] = 1, [MIM_I16] = 2, [MIM_U16] = 2, [MIM_U32] = 4, [MIM_U64] = 8,
+    [18] = 1, [19] = 1, [20] = 1, [21] = 1, [22] = 1, [23] = 1, [24] = 1, [25] = 1,
+    [26] = 1, [27] = 1, [28] = 1, [29] = 1, [30] = 1, [31] = 1,
 };
 
-static inline size_t elsize(int dt) { return g_elsize[dt & 15]; }
+static inline size_t elsize(int dt) { return g_elsize[dt & 31]; }
 
 #define SMALL_BYTES 16 /* payload bytes (incl. NUL) served by the free list */
 #define MID_BYTES 64   /* a second free list: short vectors, small records, short strings */
@@ -2222,18 +2257,37 @@ static double getf(const mim_val *v, int64_t i) {
     case MIM_I64: return (double)((int64_t *)v->data)[i];
     case MIM_F32: return (double)((float *)v->data)[i];
     case MIM_I32: return (double)((int32_t *)v->data)[i];
+    case MIM_I8: return (double)((int8_t *)v->data)[i];
+    case MIM_I16: return (double)((int16_t *)v->data)[i];
+    case MIM_U16: return (double)((uint16_t *)v->data)[i];
+    case MIM_U32: return (double)((uint32_t *)v->data)[i];
+    case MIM_U64: return (double)((uint64_t *)v->data)[i];
     default: return (double)((uint8_t *)v->data)[i];
     }
 }
 
+/* (a u64 above 2^63 - 1 reads as its bit pattern, a negative i64: the
+ * operations that differ for it look at the dtype) */
 static int64_t geti(const mim_val *v, int64_t i) {
     switch (v->dtype) {
     case MIM_F64: return (int64_t)((double *)v->data)[i];
     case MIM_I64: return ((int64_t *)v->data)[i];
     case MIM_F32: return (int64_t)((float *)v->data)[i];
     case MIM_I32: return ((int32_t *)v->data)[i];
+    case MIM_I8: return ((int8_t *)v->data)[i];
+    case MIM_I16: return ((int16_t *)v->data)[i];
+    case MIM_U16: return ((uint16_t *)v->data)[i];
+    case MIM_U32: return ((uint32_t *)v->data)[i];
+    case MIM_U64: return (int64_t)((uint64_t *)v->data)[i];
     default: return (int64_t)((uint8_t *)v->data)[i];
     }
+}
+
+/* a float stored as an integer of dtype dt: truncated toward zero, wrapping
+ * (a u64 takes values up to 2^64) */
+static int64_t f2i_dt(int dt, double x) {
+    if (dt == MIM_U64 && x >= 9223372036854775808.0) return (int64_t)(uint64_t)x;
+    return (int64_t)x;
 }
 
 static void setf(mim_val *v, int64_t i, double x) {
@@ -2242,6 +2296,11 @@ static void setf(mim_val *v, int64_t i, double x) {
     case MIM_I64: ((int64_t *)v->data)[i] = (int64_t)x; break;
     case MIM_F32: ((float *)v->data)[i] = (float)x; break;
     case MIM_I32: ((int32_t *)v->data)[i] = (int32_t)(uint32_t)(int64_t)x; break;
+    case MIM_I8: ((int8_t *)v->data)[i] = (int8_t)(uint8_t)(int64_t)x; break;
+    case MIM_I16: ((int16_t *)v->data)[i] = (int16_t)(uint16_t)(int64_t)x; break;
+    case MIM_U16: ((uint16_t *)v->data)[i] = (uint16_t)(int64_t)x; break;
+    case MIM_U32: ((uint32_t *)v->data)[i] = (uint32_t)(int64_t)x; break;
+    case MIM_U64: ((uint64_t *)v->data)[i] = (uint64_t)f2i_dt(MIM_U64, x); break;
     default: ((uint8_t *)v->data)[i] = (uint8_t)x; break;
     }
 }
@@ -2253,6 +2312,11 @@ static void seti(mim_val *v, int64_t i, int64_t x) {
     case MIM_F32: ((float *)v->data)[i] = (float)x; break;
     case MIM_I32: ((int32_t *)v->data)[i] = (int32_t)(uint32_t)x; break; /* wraps, as i32 arithmetic does */
     case MIM_BOOL: ((uint8_t *)v->data)[i] = x != 0; break;
+    case MIM_I8: ((int8_t *)v->data)[i] = (int8_t)(uint8_t)x; break; /* (each wraps, as its arithmetic does) */
+    case MIM_I16: ((int16_t *)v->data)[i] = (int16_t)(uint16_t)x; break;
+    case MIM_U16: ((uint16_t *)v->data)[i] = (uint16_t)x; break;
+    case MIM_U32: ((uint32_t *)v->data)[i] = (uint32_t)x; break;
+    case MIM_U64: ((uint64_t *)v->data)[i] = (uint64_t)x; break;
     default: ((uint8_t *)v->data)[i] = (uint8_t)x; break;
     }
 }
@@ -2274,6 +2338,11 @@ static const char *dtname(const mim_val *v) {
     if (v->dtype == MIM_U8) return v->rank == 0 ? "i64" : "[u8]";
     if (v->dtype == MIM_F32) return v->rank == 0 ? "f32" : "[f32]";
     if (v->dtype == MIM_I32) return v->rank == 0 ? "i32" : "[i32]";
+    if (IS_NEWINT(v->dtype)) {
+        static const char *ns[] = {"i8", "i16", "u16", "u32", "u64"};
+        static const char *nv[] = {"[i8]", "[i16]", "[u16]", "[u32]", "[u64]"};
+        return v->rank == 0 ? ns[v->dtype - MIM_I8] : nv[v->dtype - MIM_I8];
+    }
     if (v->dtype == MIM_C128) return v->rank == 0 ? "c128" : "[c128]";
     if (v->dtype == MIM_C64) return v->rank == 0 ? "c64" : "[c64]";
     return v->rank == 0 ? s[v->dtype] : vs[v->dtype];
@@ -2315,11 +2384,40 @@ mim_val *mim_int32(int64_t x) {
     return v;
 }
 
+/* an integer of dtype dt (i64, u8, i32 or a sized one), wrapped to it */
+mim_val *mim_intk(int32_t dt, int64_t x) {
+    if (dt == MIM_I64) return mim_int(x);
+    mim_val *v = alloc(dt, 0, 1);
+    seti(v, 0, x);
+    return v;
+}
+
 /* The element type of an arithmetic result. Floats beat integers; between
  * two widths of the same kind, a list keeps its own type against a single
  * value (`[f32] * 0.5` is `[f32]`), else the wider wins. The type checker
  * (types.rs binary_ty) follows the same rules. */
 static int cplx_dtype(int a, int ra, int b, int rb);
+/* whether every value of integer dtype y is one of x */
+static int holds_dt(int x, int y) {
+    if (x == MIM_I64) return y != MIM_U64;
+    int bx = dt_bits(x), by = dt_bits(y), ux = dt_unsigned(x), uy = dt_unsigned(y);
+    if (ux) return uy && bx >= by;
+    return uy ? bx > by : bx >= by;
+}
+/* two different sized integer types together: the one holding the other's
+ * values, else the smallest signed type holding both (u16 and i16: i32; u32
+ * and i32: i64); u64 with a signed type is u64, as in C */
+static int join_ints(int a, int b) {
+    if (holds_dt(a, b)) return a;
+    if (holds_dt(b, a)) return b;
+    int u = dt_unsigned(a) ? a : b;
+    switch (dt_bits(u)) {
+    case 8: return MIM_I16;
+    case 16: return MIM_I32;
+    case 32: return MIM_I64;
+    default: return MIM_U64;
+    }
+}
 static int arith_dtype(int a, int ra, int b, int rb) {
     if (__builtin_expect(IS_CPLX(a) || IS_CPLX(b), 0)) return cplx_dtype(a, ra, b, rb);
     int fa = IS_FLOAT(a), fb = IS_FLOAT(b);
@@ -2329,14 +2427,18 @@ static int arith_dtype(int a, int ra, int b, int rb) {
         if ((ra == 0) != (rb == 0)) return ra ? a : b;
         return MIM_F64;
     }
-    int ia = a == MIM_I32 ? 32 : 64, ib = b == MIM_I32 ? 32 : 64;
-    int sa = a == MIM_BOOL || a == MIM_U8 || a == MIM_CHAR, sb = b == MIM_BOOL || b == MIM_U8 || b == MIM_CHAR;
-    if (ia == 32 && (ib == 32 || sb)) return MIM_I32;
-    if (ib == 32 && sa) return MIM_I32;
-    if (ia == 32 || ib == 32) {
-        if ((ra == 0) != (rb == 0)) return ra ? (ia == 32 ? MIM_I32 : MIM_I64) : (ib == 32 ? MIM_I32 : MIM_I64);
+    /* integers: i64 unless a sized one (i8 … i32, u16 … u64) is involved */
+    int za = IS_SIZED(a), zb = IS_SIZED(b);
+    if (!za && !zb) return MIM_I64;
+    if (za && zb) {
+        if (a == b) return a;
+        if ((ra == 0) != (rb == 0)) return ra ? a : b; /* a list keeps its type */
+        return join_ints(a, b);
     }
-    return MIM_I64;
+    int z = za ? a : b, o = za ? b : a, rz = za ? ra : rb, ro = za ? rb : ra;
+    if (o == MIM_BOOL || o == MIM_CHAR || (o == MIM_U8 && ro == 0)) return z; /* small values join it (a list of bytes is read as i64s) */
+    if ((rz == 0) != (ro == 0)) return rz ? z : MIM_I64;
+    return z == MIM_U64 ? MIM_U64 : MIM_I64; /* (i64 and u64: u64, as in C) */
 }
 
 mim_val *mim_bool(int64_t x) {
@@ -2535,7 +2637,8 @@ typedef struct {
     const mim_val *a, *b;
     mim_val *r;
     int64_t sa, sb; /* 0 = broadcast scalar, 1 = vector */
-    int f32, i32;   /* a comparison of f32 (i32) numbers: compared as such */
+    int f32;        /* a comparison of f32 numbers: compared as such */
+    int it;         /* the sized integer type (i32, u16, …) the operands make together, else 0 */
 } binop_ctx;
 
 /* Fast typed loops (vectorisable) for the common same-dtype cases. */
@@ -2580,6 +2683,29 @@ static int binop_fast(binop_ctx *c, int64_t lo, int64_t hi) {
     return 0;
 }
 
+/* the operations of two u64 that differ from an i64's (division, order,
+ * shifting right): done unsigned into r[i]; 0 for the others */
+static int sized_u64(mim_val *r, int64_t i, int op, uint64_t x, uint64_t y) {
+    switch (op) {
+    case OP_IDIV:
+        if (y == 0) mim_panic("integer division by zero");
+        seti(r, i, (int64_t)(x / y));
+        return 1;
+    case OP_MOD:
+        if (y == 0) mim_panic("integer modulo by zero");
+        seti(r, i, (int64_t)(x % y));
+        return 1;
+    case OP_LT: seti(r, i, x < y); return 1;
+    case OP_LE: seti(r, i, x <= y); return 1;
+    case OP_GT: seti(r, i, x > y); return 1;
+    case OP_GE: seti(r, i, x >= y); return 1;
+    case OP_MAX2: seti(r, i, (int64_t)(x > y ? x : y)); return 1;
+    case OP_MIN2: seti(r, i, (int64_t)(x < y ? x : y)); return 1;
+    case OP_SHR: seti(r, i, USHR64(x, y)); return 1;
+    default: return 0;
+    }
+}
+
 static void binop_range(void *vc, int64_t lo, int64_t hi) {
     binop_ctx *c = (binop_ctx *)vc;
     if (binop_fast(c, lo, hi)) return;
@@ -2614,9 +2740,11 @@ static void binop_range(void *vc, int64_t lo, int64_t hi) {
             }
         } else {
             int64_t x = geti(c->a, ia), y = geti(c->b, ib);
-            if (r->dtype == MIM_I32 || (is_cmp(op) && c->i32)) { /* i32 arithmetic: i32 operands */
-                x = (int32_t)(uint32_t)x;
-                y = (int32_t)(uint32_t)y;
+            if (c->it) { /* sized arithmetic: operands of that type (each wraps into it) */
+                x = wrap_dt(c->it, x);
+                y = wrap_dt(c->it, y);
+                if (c->it == MIM_U64 && sized_u64(r, i, op, (uint64_t)x, (uint64_t)y)) continue;
+                if (op == OP_USHR && !dt_unsigned(c->it)) x &= (int64_t)(((uint64_t)1 << dt_bits(c->it)) - 1);
             }
             switch (op) {
             case OP_ADD: seti(r, i, (int64_t)((uint64_t)x + (uint64_t)y)); break;
@@ -2717,7 +2845,8 @@ mim_val *mim_binop(int32_t op, mim_val *a, mim_val *b) {
     if (IS_BITOP(op)) {
         if (floaty || a->dtype == MIM_CHAR || b->dtype == MIM_CHAR) mim_panic("bitwise operators need integers");
         /* bool & bool stays bool (non-short-circuit logic on masks) */
-        dt = (a->dtype == MIM_BOOL && b->dtype == MIM_BOOL && op <= OP_BXOR) ? MIM_BOOL : MIM_I64;
+        int it = arith_dtype(a->dtype, a->rank, b->dtype, b->rank);
+        dt = (a->dtype == MIM_BOOL && b->dtype == MIM_BOOL && op <= OP_BXOR) ? MIM_BOOL : IS_SIZED(it) ? it : MIM_I64;
     }
     int jt = arith_dtype(a->dtype, a->rank, b->dtype, b->rank);
     if (!like && (dt == MIM_BOOL || dt == MIM_I64)) {
@@ -2732,13 +2861,13 @@ mim_val *mim_binop(int32_t op, mim_val *a, mim_val *b) {
         t->rank = 0;
         t->len = 1;
         t->desc = NULL;
-        binop_ctx c1 = {op, a, b, t, 0, 0, jt == MIM_F32, jt == MIM_I32};
+        binop_ctx c1 = {op, a, b, t, 0, 0, jt == MIM_F32, IS_SIZED(jt) ? jt : 0};
         binop_range(&c1, 0, 1);
         int64_t x = geti(t, 0);
         return dt == MIM_BOOL ? mim_bool(x) : mim_int(x);
     }
     mim_val *r = like ? alloc_like(dt, like) : alloc(dt, 0, n);
-    binop_ctx c = {op, a, b, r, a->rank == 0 ? 0 : 1, b->rank == 0 ? 0 : 1, jt == MIM_F32, jt == MIM_I32};
+    binop_ctx c = {op, a, b, r, a->rank == 0 ? 0 : 1, b->rank == 0 ? 0 : 1, jt == MIM_F32, IS_SIZED(jt) ? jt : 0};
     /* the fast loops index x[i] for vectors and x[0] for scalars */
     parallel_for(n, binop_range, &c);
     return r;
@@ -2753,7 +2882,7 @@ static void unop_range(void *vc, int64_t lo, int64_t hi) {
         else if (c->op == UOP_BNOT) seti(c->r, i, c->a->dtype == MIM_BOOL ? !geti(c->a, i) : ~geti(c->a, i));
         else if (c->op == UOP_ABS) {
             if (IS_FLOAT(c->a->dtype)) setf(c->r, i, fabs(getf(c->a, i)));
-            else { int64_t x = geti(c->a, i); seti(c->r, i, x < 0 ? -x : x); }
+            else { int64_t x = geti(c->a, i); seti(c->r, i, x < 0 && !dt_unsigned(c->a->dtype) ? -x : x); }
         }
         else if (IS_FLOAT(c->a->dtype)) setf(c->r, i, -getf(c->a, i));
         else seti(c->r, i, -geti(c->a, i));
@@ -2765,7 +2894,7 @@ mim_val *mim_unop(int32_t op, mim_val *a) {
     need(a, "operator");
     if (__builtin_expect(IS_CPLX(a->dtype), 0)) return cplx_unop(op, a);
     if (op == UOP_BNOT && (IS_FLOAT(a->dtype) || a->dtype == MIM_CHAR)) mim_panic("`~` needs an integer");
-    int keep = a->dtype == MIM_F64 || a->dtype == MIM_F32 || a->dtype == MIM_I32;
+    int keep = a->dtype == MIM_F64 || a->dtype == MIM_F32 || IS_SIZED(a->dtype);
     int dt = op == UOP_NOT || (op == UOP_BNOT && a->dtype == MIM_BOOL) ? MIM_BOOL : (keep ? a->dtype : MIM_I64);
     if (a->rank == 0 && (dt == MIM_BOOL || dt == MIM_I64)) {
         /* a scalar giving a truth value or an integer: the runtime's own
@@ -2854,7 +2983,12 @@ static void fmt_elem(sbuf *b, const mim_val *v, int64_t i) {
         if (isfinite(x) && !strpbrk(buf, ".e")) sb_str(b, ".0");
         break;
     }
-    case MIM_I32: sb_i64(b, geti(v, i)); break;
+    case MIM_I32:
+    case MIM_I8:
+    case MIM_I16:
+    case MIM_U16:
+    case MIM_U32: sb_i64(b, geti(v, i)); break;
+    case MIM_U64: sb_put(b, buf, (size_t)snprintf(buf, sizeof buf, "%llu", (unsigned long long)(uint64_t)geti(v, i))); break;
     case MIM_F32: {
         /* the shortest text that reads back as the same f32 */
         float x = ((const float *)v->data)[i];
@@ -3383,7 +3517,16 @@ static void reduce_range(void *vc, int64_t lo, int64_t hi) {
         case P_MIN: for (int64_t i = lo + 1; i < hi; i++) acc = x[i] < acc ? x[i] : acc; break;
         }
         c->pf[slot] = acc;
-    } else if (c->a->dtype == MIM_I64 || c->a->dtype == MIM_U8 || c->a->dtype == MIM_I32 || c->a->dtype == MIM_BOOL) {
+    } else if (c->a->dtype == MIM_U64 && (c->prim == P_MAX || c->prim == P_MIN)) {
+        /* (u64: ordered unsigned) */
+        const uint64_t *x = (const uint64_t *)c->a->data;
+        uint64_t m = x[lo];
+        if (c->prim == P_MAX)
+            for (int64_t i = lo + 1; i < hi; i++) m = x[i] > m ? x[i] : m;
+        else
+            for (int64_t i = lo + 1; i < hi; i++) m = x[i] < m ? x[i] : m;
+        c->pi[slot] = (int64_t)m;
+    } else if (IS_INTDT(c->a->dtype) || c->a->dtype == MIM_BOOL) {
         /* integers of one width: a tight loop per operation (vectorised),
          * not a switch on the type and the operation per element */
         int64_t acc = geti(c->a, lo);
@@ -3408,7 +3551,7 @@ static void reduce_range(void *vc, int64_t lo, int64_t hi) {
         /* bytes (and truth values, 0 or 1, one byte each): a sum in 32-bit
          * blocks of 2^24 (255 × 2^24 < 2^32), the largest and least in
          * bytes, so the vector loop takes 4 and 16 times the lanes */
-        int byte = c->a->dtype != MIM_I64 && c->a->dtype != MIM_I32;
+        int byte = c->a->dtype == MIM_U8 || c->a->dtype == MIM_BOOL;
         if (byte && c->prim == P_SUM) {
             const uint8_t *x = (const uint8_t *)c->a->data;
             uint64_t s = (uint64_t)acc;
@@ -3433,6 +3576,11 @@ static void reduce_range(void *vc, int64_t lo, int64_t hi) {
             case MIM_I64: REDUCE_INT(int64_t); break;
             case MIM_I32: REDUCE_INT(int32_t); break;
             case MIM_U8: REDUCE_INT(uint8_t); break;
+            case MIM_I8: REDUCE_INT(int8_t); break;
+            case MIM_I16: REDUCE_INT(int16_t); break;
+            case MIM_U16: REDUCE_INT(uint16_t); break;
+            case MIM_U32: REDUCE_INT(uint32_t); break;
+            case MIM_U64: REDUCE_INT(int64_t); break; /* (+ and ×: as bit patterns) */
             default: REDUCE_INT(uint8_t); break; /* bool: 0 or 1, one byte each */
             }
 #undef REDUCE_INT
@@ -3499,15 +3647,15 @@ static mim_val *reduce(int prim, mim_val *a) {
         /* +/ ×/ ⌈/ ⌊/ on a matrix reduce each row: the result drops the last axis */
         int64_t row = dim_of(a, a->rank - 1);
         if (row == 0 && (prim == P_MAX || prim == P_MIN)) mim_panic("maximum/minimum of empty rows");
-        int rdt = IS_FLOAT(a->dtype) || a->dtype == MIM_I32 ? a->dtype : MIM_I64;
+        int rdt = IS_FLOAT(a->dtype) || IS_SIZED(a->dtype) ? a->dtype : MIM_I64;
         mim_val *r = alloc_shaped(rdt, a->rank - 1, SHAPE(a));
         rows_ctx c = {prim, a, r, row};
         parallel_for(r->len, reduce_rows_range, &c);
         return r;
     }
     if (a->len == 0) {
-        if (prim == P_SUM) return mim_int(0);
-        if (prim == P_PRODUCT) return mim_int(1);
+        if (prim == P_SUM) return IS_SIZED(a->dtype) ? mim_intk(a->dtype, 0) : mim_int(0);
+        if (prim == P_PRODUCT) return IS_SIZED(a->dtype) ? mim_intk(a->dtype, 1) : mim_int(1);
         mim_panic("maximum/minimum of an empty array");
     }
     int f = IS_FLOAT(a->dtype), r32 = a->dtype == MIM_F32;
@@ -3548,11 +3696,11 @@ static mim_val *reduce(int prim, mim_val *a) {
             switch (prim) {
             case P_SUM: acc = (int64_t)((uint64_t)acc + (uint64_t)x); break;
             case P_PRODUCT: acc = (int64_t)((uint64_t)acc * (uint64_t)x); break;
-            case P_MAX: acc = x > acc ? x : acc; break;
-            case P_MIN: acc = x < acc ? x : acc; break;
+            case P_MAX: acc = (a->dtype == MIM_U64 ? (uint64_t)x > (uint64_t)acc : x > acc) ? x : acc; break;
+            case P_MIN: acc = (a->dtype == MIM_U64 ? (uint64_t)x < (uint64_t)acc : x < acc) ? x : acc; break;
             }
         }
-        r = a->dtype == MIM_I32 ? mim_int32(acc) : mim_int(acc); /* (i32: wrapping, as each step would) */
+        r = IS_SIZED(a->dtype) ? mim_intk(a->dtype, acc) : mim_int(acc); /* (sized: wrapping, as each step would) */
         if (nc > 1) free(c.pi);
     }
     return r;
@@ -4018,7 +4166,7 @@ int64_t mim_count_u8_table(const uint8_t *b, int64_t n, const uint8_t *tab) {
 
 int64_t mim_reduce_i64(int32_t prim, mim_val *a) {
     need(a, "primitive");
-    if (a->rank == 1 && !IS_HANDLES(a) && !IS_FLOAT(a->dtype) && a->dtype != MIM_I32) {
+    if (a->rank == 1 && !IS_HANDLES(a) && !IS_FLOAT(a->dtype) && !IS_SIZED(a->dtype)) {
         if (a->len == 0 && (prim == P_SUM || prim == P_PRODUCT)) return prim == P_SUM ? 0 : 1;
         if (a->len > 0 && nchunks_of(a->len) == 1) {
             int64_t acc;
@@ -4190,6 +4338,11 @@ static mim_val *scalar_at(const mim_val *xs, int64_t i) {
     case MIM_F64: return mim_float(getf(xs, i));
     case MIM_F32: return mim_float32(getf(xs, i));
     case MIM_I32: return mim_int32(geti(xs, i));
+    case MIM_I8:
+    case MIM_I16:
+    case MIM_U16:
+    case MIM_U32:
+    case MIM_U64: return mim_intk(xs->dtype, geti(xs, i));
     case MIM_C128:
     case MIM_C64: return cplx_at(xs, i);
     case MIM_BOOL: return mim_bool(geti(xs, i));
@@ -5148,28 +5301,59 @@ void mim_index_fail(mim_val *xs, int64_t i) {
  * are expected becomes floats here, once, not at every read. Returns a new
  * reference; `v` stays the caller's. Anything that cannot be converted is
  * returned as it is, for the usual error at its use. */
+static const char *dt_word(int dt) {
+    switch (dt) {
+    case MIM_I8: return "an i8";
+    case MIM_I16: return "an i16";
+    case MIM_I32: return "an i32";
+    case MIM_U8: return "a u8";
+    case MIM_U16: return "a u16";
+    case MIM_U32: return "a u32";
+    case MIM_U64: return "a u64";
+    default: return "an i64";
+    }
+}
+
+/* Element k of the list (or scalar) v as a value of the integer dtype dt
+ * (i64, u8, i32 or a sized one): the same number, or the program stops (a
+ * value the type cannot hold, a fraction): a narrowing conversion at a
+ * typed place. */
+static int64_t int_as(int dt, const mim_val *v, int64_t k) {
+    char buf[128];
+    if (IS_FLOAT(v->dtype)) {
+        double x = getf(v, k);
+        int ok = x == floor(x) && (dt == MIM_U64 ? x >= 0 && x < 18446744073709551616.0 : x >= -9223372036854775808.0 && x < 9223372036854775808.0);
+        int64_t i = ok ? f2i_dt(dt, x) : 0;
+        if (ok && (dt == MIM_U64 || fits_dt(dt, i))) return i;
+        snprintf(buf, sizeof buf, "%s cannot hold %.17g", dt_word(dt), x);
+        mim_panic(buf);
+    }
+    int64_t x = geti(v, k);
+    int big = v->dtype == MIM_U64 && x < 0; /* a u64 of 2^63 or more */
+    /* (an i64 and a u64 convert into each other by their bit pattern, as in C) */
+    if (dt == MIM_U64 || dt == MIM_I64 || (!big && fits_dt(dt, x))) return x;
+    if (big) snprintf(buf, sizeof buf, "%s cannot hold %llu", dt_word(dt), (unsigned long long)(uint64_t)x);
+    else snprintf(buf, sizeof buf, "%s cannot hold %lld", dt_word(dt), (long long)x);
+    mim_panic(buf);
+    return 0;
+}
+
 static mim_val *cplx_vec_as(mim_val *v, int32_t dtype);
 mim_val *mim_vec_as(mim_val *v, int32_t dtype) {
     if (IS_CPLX(dtype) && v && v->rank >= 1 && v->dtype != dtype) return cplx_vec_as(v, dtype);
-    /* f32 and i32 lists: from any list of numbers (rounded to f32; i32
-     * stops the program on a value it cannot hold, or a fraction) */
-    if (v && v->rank >= 1 && (dtype == MIM_F32 || dtype == MIM_I32) && v->dtype != dtype && !IS_HANDLES(v) && v->dtype != MIM_CHAR) {
+    /* f32 and sized integer lists (and bytes): from any list of numbers
+     * (rounded to f32; an integer type stops the program on a value it
+     * cannot hold, or a fraction); a list of integers as i64 (a u64 of
+     * 2^63 or more stops it) */
+    int to_int = IS_SIZED(dtype) || dtype == MIM_U8 || (dtype == MIM_I64 && v && (IS_SIZED(v->dtype) || v->dtype == MIM_U8));
+    if (v && v->rank >= 1 && (dtype == MIM_F32 || to_int) && v->dtype != dtype && !IS_HANDLES(v) && v->dtype != MIM_CHAR && !IS_CPLX(v->dtype)) {
         int64_t n = v->len;
         mim_val *r = alloc(dtype, v->rank, n);
         if (v->rank >= 2) set_shape(r, v->rank, SHAPE(v));
         for (int64_t k = 0; k < n; k++) {
-            if (dtype == MIM_F32) {
-                ((float *)r->data)[k] = (float)getf(v, k);
-            } else {
-                double x = getf(v, k);
-                if (x != (double)(int32_t)x) {
-                    mim_release(r);
-                    char buf[128];
-                    snprintf(buf, sizeof buf, "an i32 cannot hold %.17g", x);
-                    mim_panic(buf);
-                }
-                ((int32_t *)r->data)[k] = (int32_t)x;
-            }
+            if (dtype == MIM_F32) ((float *)r->data)[k] = (float)getf(v, k);
+            else if (v->dtype == MIM_BOOL || (!IS_FLOAT(v->dtype) && holds_dt(dtype, v->dtype))) seti(r, k, geti(v, k));
+            else seti(r, k, int_as(dtype, v, k)); /* (stops on a value that does not fit: r is not freed, the program ends) */
         }
         return r;
     }
@@ -5207,11 +5391,11 @@ mim_val *mim_vec_as(mim_val *v, int32_t dtype) {
         mim_retain(v);
         return v;
     }
-    if (!v || v->dtype == dtype || v->rank == 0 || (v->dtype != MIM_I64 && v->dtype != MIM_BOOL && v->dtype != MIM_I32 && v->dtype != MIM_F32)) {
+    if (!v || v->dtype == dtype || v->rank == 0 || (v->dtype != MIM_I64 && v->dtype != MIM_BOOL && !IS_SIZED(v->dtype) && v->dtype != MIM_U8 && v->dtype != MIM_F32)) {
         mim_retain(v);
         return v;
     }
-    if (dtype != MIM_F64 && !(dtype == MIM_I64 && (v->dtype == MIM_BOOL || v->dtype == MIM_I32))) {
+    if (dtype != MIM_F64 && !(dtype == MIM_I64 && v->dtype == MIM_BOOL)) {
         mim_retain(v);
         return v;
     }
@@ -5242,13 +5426,8 @@ mim_val *mim_scalar_as(mim_val *v, int32_t dtype) {
     if (IS_CPLX(dtype)) return cplx_scalar_as(v, dtype);
     if (IS_CPLX(v->dtype)) mim_panic("a complex number where a real number is expected: take its part, `math::re(z)`, or its magnitude, `math::abs(z)`");
     if (dtype == MIM_F32) return mim_float32(getf(v, 0));
-    double x = getf(v, 0);
-    if (x != (double)(int32_t)x) {
-        char buf[128];
-        snprintf(buf, sizeof buf, "an i32 cannot hold %.17g", x);
-        mim_panic(buf);
-    }
-    return mim_int32((int64_t)x);
+    if (dtype == MIM_F64) return mim_float(getf(v, 0));
+    return mim_intk(dtype, int_as(dtype, v, 0));
 }
 
 /* A vector of `n` elements stored as `dtype`, for a list the compiler keeps
@@ -5561,8 +5740,8 @@ static int type_ok(mim_val *v, int32_t ty) {
     if (v) {
         int s = v->rank == 0;
         switch (ty) {
-        case TY_INT: ok = s && (v->dtype == MIM_I64 || v->dtype == MIM_BOOL || v->dtype == MIM_I32); break;
-        case TY_FLOAT: ok = s && (v->dtype == MIM_F64 || v->dtype == MIM_I64 || v->dtype == MIM_BOOL || v->dtype == MIM_F32 || v->dtype == MIM_I32); break;
+        case TY_INT: ok = s && (v->dtype == MIM_I64 || v->dtype == MIM_BOOL || IS_INTDT(v->dtype)); break;
+        case TY_FLOAT: ok = s && (v->dtype == MIM_F64 || v->dtype == MIM_I64 || v->dtype == MIM_BOOL || v->dtype == MIM_F32 || IS_INTDT(v->dtype)); break;
         case TY_BOOL: ok = s && v->dtype == MIM_BOOL; break;
         case TY_CHAR: ok = s && v->dtype == MIM_CHAR; break;
         case TY_STR: ok = !s && v->dtype == MIM_CHAR; break;
@@ -5577,6 +5756,11 @@ static int type_ok(mim_val *v, int32_t ty) {
         case TY_I32VEC: ok = !s && v->dtype == MIM_I32; break;
         case TY_COMPLEX: ok = s && (IS_CPLX(v->dtype) || IS_NUMDT(v->dtype)); break;
         case TY_COMPLEXVEC: ok = !s && (IS_CPLX(v->dtype) || IS_NUMDT(v->dtype)); break;
+        /* the sized integers: a value or a list of that dtype (TY_SIZED + dtype, TY_SIZEDVEC + dtype) */
+        default:
+            if (ty >= TY_SIZED && ty < TY_SIZED + 32) ok = s && v->dtype == ty - TY_SIZED;
+            else if (ty >= TY_SIZEDVEC && ty < TY_SIZEDVEC + 32) ok = !s && v->dtype == ty - TY_SIZEDVEC;
+            break;
         }
     }
     return ok;
