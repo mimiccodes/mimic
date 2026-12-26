@@ -13863,16 +13863,6 @@ fn has_cycle(f: inkwell::values::FunctionValue) -> bool {
     false
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn suffixes_are_distinct() {
-        use mimic_check::types::{El, Ty};
-        assert_ne!(super::ty_suffix(&[Ty::I64]), super::ty_suffix(&[Ty::F64]));
-        assert_ne!(super::ty_suffix(&[Ty::Arr(El::I64, 0)]), super::ty_suffix(&[Ty::Arr(El::F64, 0)]));
-    }
-}
-
 /// The element kind (runtime dtype) and depth of a list of numbers a
 /// declaration asks for (`[u8]`: U8, 1; `[[f64]]`: F64, 2), when a value of
 /// type `from` bound there must be converted: its numbers of another kind
@@ -13918,5 +13908,15 @@ pub(crate) fn dynish(t: Ty) -> bool {
         Ty::Arr(El::Dyn, _) => true,
         Ty::Arr(El::Rows(r), _) => dynish(types::rows_of(r)),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn suffixes_are_distinct() {
+        use mimic_check::types::{El, Ty};
+        assert_ne!(super::ty_suffix(&[Ty::I64]), super::ty_suffix(&[Ty::F64]));
+        assert_ne!(super::ty_suffix(&[Ty::Arr(El::I64, 0)]), super::ty_suffix(&[Ty::Arr(El::F64, 0)]));
     }
 }

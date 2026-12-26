@@ -1,0 +1,2 @@
+Fixed
+- A list of lists of numbers bound where lists of lists of other numbers are declared (`let rs: [[u8]] = rows(3)` of an `[[i64]]`, an argument for a parameter declared `[[u8]]`, a record field) is converted row by row where it is bound, each number checked (a number that is not a byte stops the program there); its rows kept their old kind, and reading one stopped the program with "index: expected a list of numbers, found [i64]".
