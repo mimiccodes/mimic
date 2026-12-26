@@ -45,6 +45,7 @@ mimic run counter.mim
 How it reads:
 * **The type of a screen.** `ui::Node[Msg]` is a screen whose buttons and boxes send `Msg` values.
 * **Elements are functions.** Each takes its children as a list, and its settings (`gap`, `size`, …) as named arguments.
+* **Sizes and colors.** A size is a number of pixels (`gap: 12`), or `ui::em(1.5)`, `ui::percent(50)`, `ui::fill`; a color is a color literal, `color: #888` (a `[u8 × 4]`; one whose alpha is 0, `#0000`, leaves it to the theme).
 * **Event handlers name messages.** `on_click: Inc` means "when clicked, send `Inc`". `update` gets the message and returns the next state, then `view` runs again.
 
 ## Screens are values
@@ -109,7 +110,7 @@ fn view(s: State) -> ui::Node[Msg] {
         ]),
         ui::column(gap: 6, s.todos ¨ item),
         ui::row([
-            ui::text("{left} left", color: "#888"),
+            ui::text("{left} left", color: #888),
             ui::spacer(),
             ui::button("Clear done", on_click: ClearDone),
         ]),
@@ -120,7 +121,7 @@ fn view(s: State) -> ui::Node[Msg] {
 fn item(t: Todo) -> ui::Node[Msg] {
     ui::keyed("{t.id}", ui::row([
         ui::checkbox(t.done, on_change: on => Toggle(t.id, on)),
-        ui::text(t.text, strike: t.done, color: if t.done { "#999" } else { "" }),
+        ui::text(t.text, strike: t.done, color: if t.done { #999 } else { #0000 }),
         ui::spacer(),
         ui::button("×", on_click: Remove(t.id)),
     ]))
@@ -172,7 +173,7 @@ fn view(s: State) -> ui::Node[Msg] {
         ui::text(time::format(s.now), size: 28, weight: "bold"),
         ui::row([
             ui::button("Roll a die", on_click: Roll),
-            ui::text(if s.rolling { "rolling…" } else { "" }, color: "#888"),
+            ui::text(if s.rolling { "rolling…" } else { "" }, color: #888),
         ]),
         ui::text("rolls: {s.rolls}"),
     ])

@@ -236,7 +236,7 @@ fn main() {
 5
 ```
 
-## Durations
+## Durations and angles
 
 Time literals are integers in nanoseconds, so arithmetic on them just works:
 
@@ -253,6 +253,22 @@ fn main() {
 ```output
 90
 1250000000
+```
+
+An angle written with `deg` is a float in radians, the unit `math::sin` and its kin take:
+
+```mimic run
+module main
+
+fn main() {
+    print(math::sin(30deg) * 2.0 ▷ math::round)
+    print(180deg == math::pi())
+}
+```
+
+```output
+1.0
+true
 ```
 
 Next: [arrays and glyphs](03-arrays-and-glyphs.md).

@@ -25,6 +25,13 @@ pub module ui {
     // whenever a value comes through a channel.
     pub type Sub[M] = Every(i64, M) | Listen(super::chan::Receiver[M])
 
+    // A length on the screen: so many pixels (a plain number given for one
+    // is pixels), times the font's size (`ui::em(1.5)`), a share of the space
+    // around it (`ui::percent(50)`), or all of it (`ui::fill`).
+    // (Two numbers, kept in registers: `unit` 0 pixels, 1 em, 2 per cent,
+    // 3 all the space.)
+    pub type Size = { amount: f64, unit: i64 }
+
     // What a tab's session waits for.
     type Incoming[M] = FromBrowser(str) | FromWork(M) | Gone
 
@@ -85,21 +92,39 @@ pub module ui {
     // Each value that comes through `receiver`, as a message.
     pub fn listen[M](receiver: super::chan::Receiver[M]) -> Sub[M] { Listen(receiver) }
 
+    // ---- sizes and colors -----------------------------------------------------
+
+    // `n` pixels (a number given where a size is declared is this). No
+    // pixels, every default, is one value made once, not one per element.
+    pub fn px(n: f64) -> Size { Size { amount: n, unit: 0 } }
+
+    // `n` times the size of the font.
+    pub fn em(n: f64) -> Size { Size { amount: n, unit: 1 } }
+
+    // `n` per cent of the space around.
+    pub fn percent(n: f64) -> Size { Size { amount: n, unit: 2 } }
+
+    // All the space there is.
+    pub const fill: Size = Size { amount: 100.0, unit: 3 }
+
+    // Colors are `[u8 × 4]`, written `#rrggbb` (`#3366ff`); one whose alpha is
+    // 0 (`#0000`, the default) leaves the color to the theme.
+
     // ---- layout -------------------------------------------------------------
 
     // Children one below the other.
-    pub fn column[M](children: [Node[M]], gap: i64 = 0, padding: i64 = 0, align: str = "", background: str = "", grow: bool = false) -> Node[M] {
-        box_of(children, "column", gap, padding, align, background, grow)
+    pub fn column[M](children: [Node[M]], gap: Size = 0, padding: Size = 0, align: str = "", background: [u8 × 4] = #0000, grow: bool = false, width: Size = 0, height: Size = 0) -> Node[M] {
+        box_of(children, "column", gap, padding, align, background, grow, width, height)
     }
 
     // Children side by side, centred vertically.
-    pub fn row[M](children: [Node[M]], gap: i64 = 8, padding: i64 = 0, align: str = "center", background: str = "", grow: bool = false) -> Node[M] {
-        box_of(children, "row", gap, padding, align, background, grow)
+    pub fn row[M](children: [Node[M]], gap: Size = 8, padding: Size = 0, align: str = "center", background: [u8 × 4] = #0000, grow: bool = false, width: Size = 0, height: Size = 0) -> Node[M] {
+        box_of(children, "row", gap, padding, align, background, grow, width, height)
     }
 
     // Children in a grid of `columns` equal columns.
-    pub fn grid[M](children: [Node[M]], columns: i64 = 2, gap: i64 = 8) -> Node[M] {
-        Elem("div", [Prop("style", css([("display", "grid"), ("grid-template-columns", "repeat({columns}, minmax(0, 1fr))"), ("gap", px(gap))]))], children)
+    pub fn grid[M](children: [Node[M]], columns: i64 = 2, gap: Size = 8) -> Node[M] {
+        Elem("div", [Prop("style", css([("display", "grid"), ("grid-template-columns", "repeat({columns}, minmax(0, 1fr))"), ("gap", size_css(gap))]))], children)
     }
 
     // Empty space that pushes its neighbours apart.
@@ -117,27 +142,27 @@ pub module ui {
     // A thin line.
     pub fn divider[M]() -> Node[M] { Elem("hr", [], []) }
 
-    fn box_of[M](children: [Node[M]], direction: str, gap: i64, padding: i64, align: str, background: str, grow: bool) -> Node[M] {
+    fn box_of[M](children: [Node[M]], direction: str, gap: Size, padding: Size, align: str, background: [u8 × 4], grow: bool, width: Size, height: Size) -> Node[M] {
         let style = css([
             ("display", "flex"),
             ("flex-direction", direction),
-            ("gap", px(gap)),
-            ("padding", px(padding)),
+            ("gap", size_css(gap)),
+            ("padding", size_css(padding)),
             ("align-items", align),
-            ("background", background),
+            ("background", color_css(background)),
             ("flex", if grow { "1" } else { "" }),
-        ])
+        ]) + sized(width, height)
         Elem("div", [Prop("style", style)], children)
     }
 
     // ---- content ------------------------------------------------------------
 
     // Text. `size` in pixels (0: the default), `weight` such as "bold".
-    pub fn text[M](content: str, size: i64 = 0, weight: str = "", color: str = "", strike: bool = false) -> Node[M] {
+    pub fn text[M](content: str, size: Size = 0, weight: str = "", color: [u8 × 4] = #0000, strike: bool = false) -> Node[M] {
         let style = css([
-            ("font-size", px(size)),
+            ("font-size", size_css(size)),
             ("font-weight", weight),
-            ("color", color),
+            ("color", color_css(color)),
             ("text-decoration", if strike { "line-through" } else { "" }),
         ])
         Elem("span", props([("style", style)]), [Txt(content)])
@@ -147,8 +172,8 @@ pub module ui {
     pub fn link[M](label: str, url: str) -> Node[M] { Elem("a", [Prop("href", url)], [Txt(label)]) }
 
     // An image; width and height in pixels (0: its natural size).
-    pub fn image[M](url: str, width: i64 = 0, height: i64 = 0, alt: str = "") -> Node[M] {
-        Elem("img", props([("src", url), ("alt", alt), ("style", css([("width", px(width)), ("height", px(height))]))]), [])
+    pub fn image[M](url: str, width: Size = 0, height: Size = 0, alt: str = "") -> Node[M] {
+        Elem("img", props([("src", url), ("alt", alt), ("style", css([("width", size_css(width)), ("height", size_css(height))]))]), [])
     }
 
     // ---- input --------------------------------------------------------------
@@ -169,8 +194,8 @@ pub module ui {
 
     // A row of inputs that sends `on_submit` when Enter is pressed in one of
     // them, or when its `submit` button is clicked.
-    pub fn form[M](children: [Node[M]], on_submit: M, gap: i64 = 8) -> Node[M] {
-        Elem("form", [Prop("style", css([("display", "flex"), ("gap", px(gap)), ("align-items", "center")])), On("submit", on_submit)], children)
+    pub fn form[M](children: [Node[M]], on_submit: M, gap: Size = 8) -> Node[M] {
+        Elem("form", [Prop("style", css([("display", "flex"), ("gap", size_css(gap)), ("align-items", "center")])), On("submit", on_submit)], children)
     }
 
     // The button that submits its form.
@@ -739,7 +764,57 @@ pub module ui {
 
     fn css(pairs: [(str, str)]) -> str { join(pairs ⌿ (pairs ¨ (p => p.1 != "")) ¨ (p => "{p.0}:{p.1}"), ";") }
 
-    fn px(n: i64) -> str { if n == 0 { "" } else { "{n}px" } }
+    // a box's width and height in CSS, after its other settings ("" when
+    // neither is set, the usual case: no pairs made for them)
+    fn sized(width: Size, height: Size) -> str {
+        if width.amount == 0.0 and width.unit == 0 and height.amount == 0.0 and height.unit == 0 {
+            ""
+        } else {
+            let more = css([("width", size_css(width)), ("height", size_css(height))])
+            if more == "" { "" } else { ";" + more }
+        }
+    }
+
+    // a size in CSS ("12px", "1.5em", "50%"); 0 pixels: none
+    fn size_css(s: Size) -> str {
+        if s.unit == 0 {
+            if s.amount == 0.0 { "" } else { "{number(s.amount)}px" }
+        } else if s.unit == 1 {
+            "{number(s.amount)}em"
+        } else {
+            "{number(s.amount)}%"
+        }
+    }
+
+    // 12.0 as "12", 1.5 as "1.5"
+    fn number(n: f64) -> str { if n == super::math::floor(n) { "{super::math::to_int(n)}" } else { "{n}" } }
+
+    // a color in CSS ("#3366ff", "#3366ff80"); alpha 0: none
+    fn color_css(c: [u8 × 4]) -> str {
+        if c[3] == 0 { "" } else if c[3] == 255 { "#{c[0]:02x}{c[1]:02x}{c[2]:02x}" } else { "#{c[0]:02x}{c[1]:02x}{c[2]:02x}{c[3]:02x}" }
+    }
+
+    // A color given as text, as before 0.4.7 ("#888", "red"): the checker
+    // writes this call, with a warning (text becomes an error in 0.4.8).
+    pub fn __color_of_text(t: str) -> [u8 × 4] {
+        if starts_with(t, "#") {
+            super::color::hex(t)
+        } else {
+            match lower(trim(t)) {
+                "black" => #000,
+                "white" => #fff,
+                "red" => #f00,
+                "green" => #008000,
+                "blue" => #00f,
+                "yellow" => #ff0,
+                "orange" => #ffa500,
+                "purple" => #800080,
+                "gray" => #808080,
+                "grey" => #808080,
+                _ => #0000,
+            }
+        }
+    }
 
     pub fn escape(t: str) -> str { replace(replace(replace(replace(t, "&", "&amp;"), "<", "&lt;"), ">", "&gt;"), "\"", "&quot;") }
 
