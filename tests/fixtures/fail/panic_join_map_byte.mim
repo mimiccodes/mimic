@@ -1,0 +1,16 @@
+// expect-panic: 300 at index 5
+module main
+
+// a map given to `[u8]` and written straight into a binary still checks
+// each byte, in order, before the binary's own numbers: the first one that
+// is not a byte stops the program, named at its index in the map
+
+fn build(n: i64, x: i64) -> [u8] {
+    let xs: [u8] = ⍳ n ¨ (k => k * 60)
+    ⟪1, xs: bytes, x: 16⟫
+}
+
+fn main() {
+    print(bytes::hex(build(3, 7)))
+    print(bytes::hex(build(8, 7)))
+}

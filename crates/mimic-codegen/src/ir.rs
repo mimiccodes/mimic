@@ -1659,30 +1659,66 @@ impl<'ctx> Cg<'ctx, '_> {
                 // bytes joined (a binary built: its bytes written out and
                 // its byte lists): the whole length first, then each byte
                 // stored and each list copied in, in place
-                Op::Join(ps) if matches!(ty, Ty::Arr(El::U8, _)) && ps.iter().all(|p| matches!(p, mimic_ir::Piece::Num(_) | mimic_ir::Piece::Whole(_))) => {
+                Op::Join(ps) if matches!(ty, Ty::Arr(El::U8, _)) && ps.iter().all(|p| matches!(p, mimic_ir::Piece::Num(_) | mimic_ir::Piece::Whole(_) | mimic_ir::Piece::Map(_))) => {
                     let i64t = self.ctx.i64_type();
                     let i8t = self.ctx.i8_type();
                     let i32t = self.ctx.i32_type();
                     let vt = self.val_ty();
-                    // the lists and their lengths
+                    let vals: &Vec<Option<V<'ctx>>> = vals;
+                    // the lists and their lengths; each map's leaves and
+                    // length (in order: none fails or has effects)
                     let mut lists = Vec::new();
+                    let mut maps = Vec::new();
                     let mut total = i64t.const_int(ps.iter().filter(|p| matches!(p, mimic_ir::Piece::Num(_))).count() as u64, false);
                     for p in ps {
-                        if let mimic_ir::Piece::Whole(l) = *p {
-                            let lp = self.borrowed_list(get(vals, l)?)?;
-                            let lenp = self.b.build_struct_gep(vt, lp, 3, "").s()?;
-                            let n = self.b.build_load(i64t, lenp, "len").s()?.into_int_value();
-                            // (a list of bytes: copied as it is; else the runtime's join)
-                            lists.push((lp, n));
-                            total = self.b.build_int_add(total, n, "").s()?;
+                        match p {
+                            mimic_ir::Piece::Whole(l) => {
+                                let lp = self.borrowed_list(get(vals, *l)?)?;
+                                let lenp = self.b.build_struct_gep(vt, lp, 3, "").s()?;
+                                let n = self.b.build_load(i64t, lenp, "len").s()?.into_int_value();
+                                // (a list of bytes: copied as it is; else the runtime's join)
+                                lists.push((lp, n));
+                                total = self.b.build_int_add(total, n, "").s()?;
+                            }
+                            mimic_ir::Piece::Map(t) => {
+                                let (root, plan, n) = self.map_plan(t, &|v| get(vals, v), i.span)?;
+                                maps.push((root, plan, n));
+                                total = self.b.build_int_add(total, n, "").s()?;
+                            }
+                            _ => {}
                         }
                     }
                     let out = self.alloc_vec(crate::fuse::dtype_of(El::U8), total)?;
                     let data = self.data_of(out)?.into_pointer_value();
+                    // the maps first, each written in its place (as they
+                    // ran before the join: its numbers checked after)
                     let mut at = i64t.const_zero();
-                    let mut li = 0;
+                    let (mut li, mut mi) = (0, 0);
+                    for p in ps {
+                        match p {
+                            mimic_ir::Piece::Num(_) => at = self.b.build_int_add(at, i64t.const_int(1, false), "").s()?,
+                            mimic_ir::Piece::Whole(_) => {
+                                at = self.b.build_int_add(at, lists[li].1, "").s()?;
+                                li += 1;
+                            }
+                            mimic_ir::Piece::Map(_) => {
+                                let (root, plan, n) = &maps[mi];
+                                mi += 1;
+                                let dst = unsafe { self.b.build_in_bounds_gep(i8t, data, &[at], "").s()? };
+                                self.map_write(root, plan, El::U8, *n, dst)?;
+                                at = self.b.build_int_add(at, *n, "").s()?;
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    let mut at = i64t.const_zero();
+                    let (mut li, mut mi) = (0, 0);
                     for (k, p) in ps.iter().enumerate() {
                         match *p {
+                            mimic_ir::Piece::Map(_) => {
+                                at = self.b.build_int_add(at, maps[mi].2, "").s()?;
+                                mi += 1;
+                            }
                             mimic_ir::Piece::Num(x) => {
                                 let x = self.to_i64(get(vals, x)?)?;
                                 let bad = self.b.build_int_compare(inkwell::IntPredicate::UGT, x, i64t.const_int(255, false), "").s()?;
@@ -1733,12 +1769,25 @@ impl<'ctx> Cg<'ctx, '_> {
                     let i64t = self.ctx.i64_type();
                     let piece = self.ctx.struct_type(&[self.ptr.into(), i64t.into(), i64t.into()], false);
                     let table = self.entry_alloca_ty(piece.array_type(ps.len() as u32).into(), "pieces")?;
+                    let vals: &Vec<Option<V<'ctx>>> = vals;
+                    // (a map: its length here, a place of that many left for
+                    // it, which the runtime says where it is: kind 4)
+                    let mut maps = Vec::new();
                     for (k, p) in ps.iter().enumerate() {
-                        let (list, n, kind) = match *p {
-                            mimic_ir::Piece::Whole(l) => (Some(l), None, 0),
-                            mimic_ir::Piece::Take(l, n) => (Some(l), Some(n), 1),
-                            mimic_ir::Piece::Drop(l, n) => (Some(l), Some(n), 2),
-                            mimic_ir::Piece::Num(x) => (None, Some(x), 3),
+                        let (list, n, kind) = match p {
+                            mimic_ir::Piece::Whole(l) => (Some(*l), None, 0),
+                            mimic_ir::Piece::Take(l, n) => (Some(*l), Some(*n), 1),
+                            mimic_ir::Piece::Drop(l, n) => (Some(*l), Some(*n), 2),
+                            mimic_ir::Piece::Num(x) => (None, Some(*x), 3),
+                            mimic_ir::Piece::Map(t) => {
+                                let (root, plan, n) = self.map_plan(t, &|v| get(vals, v), i.span)?;
+                                let at = |cg: &Self, f: u32| unsafe { cg.b.build_in_bounds_gep(piece.array_type(ps.len() as u32), table, &[i64t.const_zero(), i64t.const_int(k as u64, false), cg.ctx.i32_type().const_int(f as u64, false)], "").s() };
+                                self.b.build_store(at(self, 0)?, self.ptr.const_null()).s()?;
+                                self.b.build_store(at(self, 1)?, n).s()?;
+                                self.b.build_store(at(self, 2)?, i64t.const_int(4, false)).s()?;
+                                maps.push((k, root, plan, n));
+                                continue;
+                            }
                         };
                         let xs = match list {
                             // (a list kept in registers: its length written
@@ -1778,6 +1827,13 @@ impl<'ctx> Cg<'ctx, '_> {
                             self.b.build_call(jf, &[table.into(), np.into()], "").s()?
                         }
                     };
+                    // each map written where the runtime left its place
+                    let el = if bytes { El::U8 } else { El::I64 };
+                    for (k, root, plan, n) in &maps {
+                        let slot = unsafe { self.b.build_in_bounds_gep(piece.array_type(ps.len() as u32), table, &[i64t.const_zero(), i64t.const_int(*k as u64, false), self.ctx.i32_type().const_zero()], "").s()? };
+                        let dst = self.b.build_load(self.ptr, slot, "hole").s()?.into_pointer_value();
+                        self.map_write(root, plan, el, *n, dst)?;
+                    }
                     V::P(r.try_as_basic_value().basic().unwrap().into_pointer_value(), true)
                 }
                 Op::Concat { list, value, moved } => {

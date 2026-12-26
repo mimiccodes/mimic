@@ -2901,7 +2901,13 @@ impl Lower<'_> {
             // (bytes: whole lists and bytes written out)
             return out.iter().all(|p| matches!(p, JoinPiece::Whole(_) | JoinPiece::Nums(_))).then_some(out);
         }
-        let worth = out.iter().any(|p| matches!(p, JoinPiece::Take(..) | JoinPiece::Drop(..))) || matches!(out.first(), Some(JoinPiece::Short(..)));
+        // (or a map among three pieces or more, `concat(concat(a, xs ¨ f),
+        // b)`: its elements written into their place, fuse::into_joins; of
+        // two, `concat(a, xs ¨ f)` grows `a` in place where it can)
+        let map = |e: &Expr| matches!(&e.kind, ExprKind::Prim { prim: Prim::Each, .. });
+        let worth = out.iter().any(|p| matches!(p, JoinPiece::Take(..) | JoinPiece::Drop(..)))
+            || matches!(out.first(), Some(JoinPiece::Short(..)))
+            || (out.len() > 2 && out.iter().any(|p| matches!(p, JoinPiece::Whole(x) if map(x))));
         worth.then_some(out)
     }
 

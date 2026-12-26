@@ -925,7 +925,7 @@ pub struct Function {
 }
 
 /// A piece of an [`Op::Join`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Piece {
     /// a whole list of i64 (on the heap)
     Whole(Val),
@@ -936,13 +936,23 @@ pub enum Piece {
     Drop(Val, Val),
     /// one number
     Num(Val),
+    /// a map's elements written straight into their place in the joined
+    /// list, no list of their own made (its length the length of the
+    /// lists it reads): a map read only by this join, moved into it
+    /// ([`fuse`])
+    Map(Tree),
 }
 
 impl Piece {
     pub fn vals(&self) -> Vec<Val> {
-        match *self {
-            Piece::Whole(v) | Piece::Num(v) => vec![v],
-            Piece::Take(l, n) | Piece::Drop(l, n) => vec![l, n],
+        match self {
+            Piece::Whole(v) | Piece::Num(v) => vec![*v],
+            Piece::Take(l, n) | Piece::Drop(l, n) => vec![*l, *n],
+            Piece::Map(t) => {
+                let mut out = Vec::new();
+                t.vals(&mut out);
+                out
+            }
         }
     }
 }
@@ -1505,6 +1515,7 @@ fn region(out: &mut String, r: &Region, depth: usize) {
                         Piece::Take(l, n) => format!("{l} ↑ {n}"),
                         Piece::Drop(l, n) => format!("{l} ↓ {n}"),
                         Piece::Num(x) => format!("[{x}]"),
+                        Piece::Map(t) => format!("map {}", t.show()),
                     })
                     .collect();
                 let _ = writeln!(out, "join {}: {}", a.join(", "), i.ty.name());
@@ -1817,13 +1828,18 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 let floats = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F64, 0));
                 let bytes = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0));
                 for p in ps {
-                    let ok = match *p {
+                    let ok = match p {
                         // (bytes: whole lists of bytes and numbers, each checked)
-                        Piece::Whole(l) if i.ty == bytes => ty(l, types)? == bytes,
-                        Piece::Num(x) if i.ty == bytes => ty(x, types)? == Ty::I64,
-                        Piece::Whole(l) => ty(l, types)? == list && i.ty == list,
-                        Piece::Take(l, n) | Piece::Drop(l, n) => ty(l, types)? == list && ty(n, types)? == Ty::I64 && i.ty == list,
-                        Piece::Num(x) => (ty(x, types)? == Ty::I64 && i.ty == list) || (ty(x, types)? == Ty::F64 && i.ty == floats),
+                        Piece::Whole(l) if i.ty == bytes => ty(*l, types)? == bytes,
+                        Piece::Num(x) if i.ty == bytes => ty(*x, types)? == Ty::I64,
+                        Piece::Whole(l) => ty(*l, types)? == list && i.ty == list,
+                        Piece::Take(l, n) | Piece::Drop(l, n) => ty(*l, types)? == list && ty(*n, types)? == Ty::I64 && i.ty == list,
+                        Piece::Num(x) => (ty(*x, types)? == Ty::I64 && i.ty == list) || (ty(*x, types)? == Ty::F64 && i.ty == floats),
+                        // (a map of the join's kind of numbers: i64 or bytes)
+                        Piece::Map(t) => {
+                            tree_ok(f, t, types, scope)?;
+                            i.ty == list || i.ty == bytes
+                        }
                     };
                     if !ok {
                         return Err(format!("{}: join {} is not of lists of i64 or numbers of f64", f.name, i.dst));

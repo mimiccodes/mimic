@@ -2209,6 +2209,41 @@ impl<'ctx> Cg<'ctx, '_> {
         r
     }
 
+    /// A map whose elements go into another list (a join's piece,
+    /// mimic_ir::Piece::Map): its leaves read and its length known, before
+    /// that list is made ([`Cg::map_write`] then writes them).
+    pub(crate) fn map_plan(&mut self, t: &mimic_ir::Tree, val: &dyn Fn(mimic_ir::Val) -> R<V<'ctx>>, span: mimic_syntax::Span) -> R<(Node, Plan<'ctx>, IntValue<'ctx>)> {
+        self.fused_at.set(Some(span));
+        self.note(span, "fused", "the map is one loop writing its elements straight into the list it is joined into, with no list of its own".into());
+        let stack = self.stack_out.take();
+        let mut plan = Plan::default();
+        let root = self.ir_node(t, val, &mut plan);
+        self.stack_out = stack;
+        let root = root?;
+        let n = self.plan_len(&plan)?;
+        Ok((root, plan, n))
+    }
+
+    /// The `n` elements of a map ([`Cg::map_plan`]) written as `el` from
+    /// `data` on (a place inside another list), each checked to fit.
+    pub(crate) fn map_write(&mut self, root: &Node, plan: &Plan<'ctx>, el: El, n: IntValue<'ctx>, data: PointerValue<'ctx>) -> R<()> {
+        let data: BasicValueEnum = data.into();
+        let mode = Mode::Map(el);
+        if heavy(root) {
+            let k = self.emit_kernel(root, plan, mode)?;
+            let ctx = self.pack_ctx(plan, &[data, self.ctx.i64_type().const_zero().into()])?;
+            self.timed_apply(n, k, ctx)?;
+        } else {
+            self.small_or_kernel(root, plan, n, mode, data, |cg| {
+                let k = cg.emit_kernel(root, plan, mode)?;
+                let ctx = cg.pack_ctx(plan, &[data, cg.ctx.i64_type().const_zero().into()])?;
+                cg.par_for(n, k, ctx)?;
+                Ok(None)
+            })?;
+        }
+        self.release_plan(plan)
+    }
+
     /// A fusible list of a length the program states (`⍳ 9 ¨ f`): its
     /// `len` elements written to a stack buffer, no heap list.
     pub(crate) fn fused_to_stack(&mut self, e: &Expr, el: El, len: u32) -> R<PointerValue<'ctx>> {

@@ -1274,7 +1274,9 @@ mim_val *mim_std_concat_plain(mim_val *xss) {
  * as one list at its whole length, each piece copied in (the IR's
  * Op::Join): `concat([x], concat(t ↑ r, t ↓ (r + 1)))` makes one list where
  * it made four. A piece: a list whole (kind 0), its take (1) or drop (2) of
- * `n` as `↑`/`↓` count it, or the number `n` (3). */
+ * `n` as `↑`/`↓` count it, the number `n` (3), or a place for `n` elements
+ * left for a map the caller writes there (4: the place's address written
+ * back into `xs`; the map's elements go straight into the list). */
 typedef struct {
     mim_val *xs;
     int64_t n;
@@ -1288,6 +1290,10 @@ static int64_t join_len(const mim_piece *ps, int64_t np) {
             total++;
             continue;
         }
+        if (ps[p].kind == 4) {
+            total += ps[p].n;
+            continue;
+        }
         mim_val *xs = ps[p].xs;
         if (!xs || xs->rank == 0) mim_panic(ps[p].kind ? "take/drop expects a vector on the left" : "concat expects lists");
         int64_t len = dim_of(xs, 0), n = ps[p].n, k = n < 0 ? -n : n;
@@ -1297,11 +1303,16 @@ static int64_t join_len(const mim_piece *ps, int64_t np) {
     return total;
 }
 
-static void join_fill(const mim_piece *ps, int64_t np, mim_val *r) {
+static void join_fill(mim_piece *ps, int64_t np, mim_val *r) {
     int64_t *out = (int64_t *)r->data, at = 0;
     for (int64_t p = 0; p < np; p++) {
         if (ps[p].kind == 3) {
             out[at++] = ps[p].n;
+            continue;
+        }
+        if (ps[p].kind == 4) {
+            ps[p].xs = (mim_val *)(void *)(out + at);
+            at += ps[p].n;
             continue;
         }
         mim_val *xs = ps[p].xs;
@@ -1321,7 +1332,7 @@ static void join_fill(const mim_piece *ps, int64_t np, mim_val *r) {
     }
 }
 
-mim_val *mim_join_i64(const mim_piece *ps, int64_t np) {
+mim_val *mim_join_i64(mim_piece *ps, int64_t np) {
     mim_val *r = alloc(MIM_I64, 1, join_len(ps, np));
     join_fill(ps, np, r);
     return r;
@@ -1330,7 +1341,7 @@ mim_val *mim_join_i64(const mim_piece *ps, int64_t np) {
 /* the same of bytes (a binary built, `let b: [u8] = [x, y]`): each number
  * a byte, else the program stops; each list's elements copied in */
 void mim_byte_fail(int64_t v, int64_t i) __attribute__((noreturn));
-mim_val *mim_join_u8(const mim_piece *ps, int64_t np) {
+mim_val *mim_join_u8(mim_piece *ps, int64_t np) {
     mim_val *r = alloc(MIM_U8, 1, join_len(ps, np));
     uint8_t *out = (uint8_t *)r->data;
     int64_t at = 0;
@@ -1338,6 +1349,11 @@ mim_val *mim_join_u8(const mim_piece *ps, int64_t np) {
         if (ps[p].kind == 3) {
             if (ps[p].n < 0 || ps[p].n > 255) mim_byte_fail(ps[p].n, at);
             out[at++] = (uint8_t)ps[p].n;
+            continue;
+        }
+        if (ps[p].kind == 4) {
+            ps[p].xs = (mim_val *)(void *)(out + at);
+            at += ps[p].n;
             continue;
         }
         mim_val *xs = ps[p].xs;
@@ -1368,7 +1384,7 @@ void mim_bytes_into(mim_val *xs, uint8_t *dst) {
 /* the same list made in `buf`, a stack block of `cap` numbers (escape
  * analysis: a list that stays in its function), laid out as a list on the
  * heap with its count immortal; a longer one is made on the heap */
-mim_val *mim_join_i64_into(const mim_piece *ps, int64_t np, void *buf, int64_t cap) {
+mim_val *mim_join_i64_into(mim_piece *ps, int64_t np, void *buf, int64_t cap) {
     int64_t total = join_len(ps, np);
     if (total > cap) return mim_join_i64(ps, np);
     mim_val *r = (mim_val *)buf;

@@ -200,6 +200,8 @@ fn one(r: &mut Region, k: usize, uses: &[u32], next: &mut u32) -> usize {
         return k + 1;
     }
     let mut ps = match &r.insts[j].op {
+        // (not one holding a map: it would run later, past what is between)
+        Op::Join(ps) if ps.iter().any(|p| matches!(p, Piece::Map(_))) => return k + 1,
         Op::Join(ps) => ps.clone(),
         // a list of numbers written alone (`let mut xs = [0]`, the old
         // path's): its numbers, where it is
