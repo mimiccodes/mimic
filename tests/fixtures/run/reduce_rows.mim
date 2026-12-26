@@ -1,0 +1,43 @@
+module main
+
+// Lists of rows written out (`[[1 2] [3 4]]`, `[[bool]]`) work row by row as
+// a matrix made by `⥊` does: arithmetic with a number or another such list,
+// a comparison with one number, and every fold (+/ ×/ ⌈/ ⌊/ ∧/ ∨/) of each
+// row. `∧/` of a list of lists of truth values was an error; `all(m)` on
+// one compared it whole and read one number.
+
+fn folds(x) {
+    print(x ▷ +/)
+    print(x ▷ ×/)
+    print(x ▷ ⌈/)
+    print(x ▷ ⌊/)
+    print(x ▷ ∧/)
+    print(x ▷ ∨/)
+}
+
+fn main() {
+    let m = [[true false] [true true] [false false]]
+    folds(m)
+    print(all(m))
+    print(any(m))
+    print(m == false)
+    let n = [[1 2] [3 4]]
+    folds(n)
+    print(n + 1)
+    print(n * n)
+    print(n == 1)
+    print(10 - n)
+    let f = [[1.5 -2.0] [0.25 4.0]]
+    folds(f)
+    print(f * 2.0)
+    let r3 = [[[1 2] [3 4]] [[5 6] [7 8]]]
+    print(r3 ▷ +/)
+    print(r3 + 1)
+    // rows compared whole with `==` between two lists of rows
+    print(n == [[1 2] [0 4]])
+    // a list of texts and one text: each element compared with it (the
+    // program stopped: "length mismatch in ==")
+    let ws = ["a" "b" "ab"]
+    print(ws == "a")
+    print("ab" != ws)
+}

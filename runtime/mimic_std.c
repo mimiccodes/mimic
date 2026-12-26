@@ -957,11 +957,18 @@ mim_val *mim_push_f64_own(mim_val *xs, double v) {
 /* xs (owned) as a list of i64 held once, of one dimension: as it is when
  * it already is, else a copy (released): what a loop keeping the list's
  * length in registers starts from (codegen's ir_loop) */
+/* n i64s copied by a loop the compiler vectorises, not a call of the C
+ * library's memcpy (on Windows the DLL's, slower for this than SSE loads
+ * and stores: coins copies its 24 MB list per coin) */
+__attribute__((no_builtin("memcpy"))) static void copy_i64(int64_t *restrict d, const int64_t *restrict s, int64_t n) {
+    for (int64_t k = 0; k < n; k++) d[k] = s[k];
+}
+
 mim_val *mim_own_i64(mim_val *xs) {
     if (own_plain(xs) && xs->dtype == MIM_I64) return xs;
     int64_t n = xs ? xs->len : 0;
     mim_val *r = mim_alloc_vec(MIM_I64, n);
-    if (n > 0 && xs->dtype == MIM_I64) memcpy(r->data, xs->data, sizeof(int64_t) * (size_t)n); /* (held elsewhere: one copy) */
+    if (n > 0 && xs->dtype == MIM_I64) copy_i64((int64_t *)r->data, (const int64_t *)xs->data, n); /* (held elsewhere: one copy) */
     else
         for (int64_t k = 0; k < n; k++) ((int64_t *)r->data)[k] = geti(xs, k);
     mim_release(xs);
