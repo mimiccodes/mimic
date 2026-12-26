@@ -1,0 +1,10 @@
+// expect-error: E0218 a segment of a bit pattern is a name, `_`, a number or a text
+module main
+
+fn main() {
+    let d: [u8] = [1 2 3]
+    match d {
+        ⟪(1 + 1), _: bytes⟫ => print(1)
+        _ => print(0)
+    }
+}

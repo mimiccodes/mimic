@@ -64,7 +64,7 @@ const SYNTAX: &[(&str, &str)] = &[
 const KEYWORD_GLYPHS: &[&str] = &["⇑", "⇄", "⍰", "⋄", "⏎", "⇐", "≔", "⌁", "☡", "✓", "⊡", "⊨", "⊕", "●", "○", "⊢", "∀", "⎘", "⟳", "↯"];
 
 /// The text a token is written as in the chosen form, if it changes.
-fn respell(t: &Token, glyphs: bool) -> Option<&'static str> {
+fn respell(t: &Token, glyphs: bool, keep_bits: bool) -> Option<&'static str> {
     if let Tok::Prim(p) = &t.tok {
         let info = PRIMS.iter().find(|i| i.prim == *p)?;
         let want = if glyphs { info.glyph } else { info.word };
@@ -88,6 +88,11 @@ fn respell(t: &Token, glyphs: bool) -> Option<&'static str> {
     let kw = match t.tok {
         Tok::Module => Some(("§", "module")),
         Tok::Fn => Some(("ƒ", "fn")),
+        // a binary: `⟪…⟫` / `<<…>>` (kept as written where `<<` would read
+        // as a shift: `[a ⟪b⟫]`, `≢ ⟪…⟫`, or a shift inside)
+        Tok::BitsOpen | Tok::BitsClose if keep_bits => None,
+        Tok::BitsOpen => Some(("⟪", "<<")),
+        Tok::BitsClose => Some(("⟫", ">>")),
         _ => None,
     };
     if let Some((g, w)) = kw {
@@ -155,7 +160,7 @@ pub fn forms(text: &str) -> (usize, usize) {
 /// comes back as it is when it does not lex, or would not lex to the same.
 pub fn respell_code(code: &str, glyphs: bool) -> String {
     let Ok(toks) = lex(code) else { return code.to_string() };
-    let edits: Vec<Edit> = toks.iter().filter(|t| t.tok != Tok::Eof).filter_map(|t| Some((t.span.start, t.span.end, respell(t, glyphs)?.to_string(), t.tok.clone()))).collect();
+    let edits: Vec<Edit> = toks.iter().filter(|t| t.tok != Tok::Eof).filter_map(|t| Some((t.span.start, t.span.end, respell(t, glyphs, false)?.to_string(), t.tok.clone()))).collect();
     let out = apply(code, &edits, glyphs);
     match lex(&out) {
         Ok(back) if same(&toks, &back) => out,
@@ -371,6 +376,18 @@ pub fn format(src: &str, glyphs: bool) -> Result<String, Diag> {
 /// [`format`]; `code`: a program (not a project's configuration), whose
 /// statements are respelled too.
 fn format_as(src: &str, glyphs: bool, code: bool) -> Result<String, Diag> {
+    let out = format_bits(src, glyphs, code, false)?;
+    // `⟪…⟫` written `<<…>>` must still lex to the same tokens
+    if !glyphs && src.contains('⟪') {
+        let kinds = |s: &str| lex(s).map(|t| t.into_iter().map(|t| t.tok).collect::<Vec<_>>());
+        if kinds(&out)? != kinds(src)? {
+            return format_bits(src, glyphs, code, true);
+        }
+    }
+    Ok(out)
+}
+
+fn format_bits(src: &str, glyphs: bool, code: bool, keep_bits: bool) -> Result<String, Diag> {
     let toks = lex(src)?;
     // 1. spellings: tokens, statements, comments
     let mut edits: Vec<Edit> = Vec::new();
@@ -381,7 +398,7 @@ fn format_as(src: &str, glyphs: bool, code: bool) -> Result<String, Diag> {
         if t.tok == Tok::Eof {
             break;
         }
-        if let Some(new) = respell(t, glyphs) {
+        if let Some(new) = respell(t, glyphs, keep_bits) {
             // (a reassignment's `=` is decided by `statements`)
             edits.push((t.span.start, t.span.end, new.to_string(), t.tok.clone()));
         }
@@ -414,7 +431,7 @@ fn format_as(src: &str, glyphs: bool, code: bool) -> Result<String, Diag> {
         if line_of_first != Some(t.span.line) {
             line_of_first = Some(t.span.line);
             if depth_at_line[line].is_none() {
-                let closer = matches!(t.tok, Tok::RBrace | Tok::RParen | Tok::RBracket);
+                let closer = matches!(t.tok, Tok::RBrace | Tok::RParen | Tok::RBracket | Tok::BitsClose);
                 depth_at_line[line] = Some((depth, closer));
             }
         }
@@ -424,8 +441,8 @@ fn format_as(src: &str, glyphs: bool, code: bool) -> Result<String, Diag> {
             inside_string_lines.push(t.span.line + k);
         }
         match t.tok {
-            Tok::LBrace | Tok::LParen | Tok::LBracket => depth += 1,
-            Tok::RBrace | Tok::RParen | Tok::RBracket => depth = depth.saturating_sub(1),
+            Tok::LBrace | Tok::LParen | Tok::LBracket | Tok::BitsOpen => depth += 1,
+            Tok::RBrace | Tok::RParen | Tok::RBracket | Tok::BitsClose => depth = depth.saturating_sub(1),
             _ => {}
         }
         // the depth after this line's tokens (a comment below sits there)

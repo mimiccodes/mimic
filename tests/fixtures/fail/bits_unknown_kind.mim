@@ -1,0 +1,6 @@
+// expect-error: E0218 `u16be` is not a segment type
+module main
+
+fn main() {
+    print(⟪1: u16be⟫)
+}
