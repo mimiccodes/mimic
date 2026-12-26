@@ -57,6 +57,7 @@ mod stack;
 mod chars;
 mod borrow;
 mod into;
+mod bview;
 mod same;
 mod regs;
 mod hoist;
@@ -471,6 +472,10 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         into_buf: None,
         into_fns: HashMap::new(),
         into_queue: Vec::new(),
+        byte_views: None,
+        bview_fns: HashMap::new(),
+        bview_queue: Vec::new(),
+        bview_mode: None,
         let_exprs: HashMap::new(),
         index_ranges: HashMap::new(),
         join_fns: HashMap::new(),
@@ -1220,6 +1225,14 @@ struct Cg<'ctx, 'p> {
     into_buf: Option<PointerValue<'ctx>>,
     into_fns: HashMap<Key, FunctionValue<'ctx>>,
     into_queue: Vec<Key>,
+    /// Which `[u8]` parameters of each specialisation take a view of bytes
+    /// (mimic_ir::views::param_views, found once), and the versions over
+    /// views declared (bview.rs), those still to compile, and the one being
+    /// compiled (its parameters taking views).
+    byte_views: Option<Rc<HashMap<Key, Vec<bool>>>>,
+    bview_fns: HashMap<(Key, Vec<bool>), FunctionValue<'ctx>>,
+    bview_queue: Vec<(Key, Vec<bool>)>,
+    bview_mode: Option<Vec<bool>>,
     /// What variables (not `mut`) of numbers and lists of the blocks being
     /// compiled were bound to (the program's own expressions, so their
     /// types are known), and the variables each read then (same.rs);
@@ -3677,6 +3690,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_pat_is" => self.ctx.i64_type().fn_type(&[p, p], false),
             "mim_pat_len" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_pat_at" | "mim_pat_rest" => ptr.fn_type(&[p, i64t], false),
+            "mim_bytes_part" => ptr.fn_type(&[p, i64t, i64t], false),
             "mim_each" | "mim_each_own" => ptr.fn_type(&[p, p, i32t], false),
             "mim_each_raw" => ptr.fn_type(&[p, p, i32t, i32t], false),
             "mim_each_memo" => ptr.fn_type(&[p, p, i32t, p], false),
@@ -4039,6 +4053,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.join_mode = None;
                 self.tail_ctx = false;
                 r?;
+            } else if let Some((k, mask)) = self.bview_queue.pop() {
+                let fv = self.bview_fns[&(k.clone(), mask.clone())];
+                self.bview_mode = Some(mask);
+                let r = self.define_with(fv, &k, Kind::Plain);
+                self.bview_mode = None;
+                r?;
             } else if let Some(k) = self.into_queue.pop() {
                 let fv = self.into_fns[&k];
                 self.into_buf = fv.get_last_param().map(|p| p.into_pointer_value());
@@ -4343,11 +4363,25 @@ impl<'ctx> Cg<'ctx, '_> {
         self.reduce_outlined = false;
         self.let_exprs.clear();
         self.dual = None;
-        self.dual_lets = if matches!(kind, Kind::Plain | Kind::Seq) && self.chars_mode.is_none() && self.regs_mode.is_none() && !self.parts_mode { self.dual_lets(k) } else { HashSet::new() };
+        self.dual_lets = if matches!(kind, Kind::Plain | Kind::Seq) && self.chars_mode.is_none() && self.regs_mode.is_none() && !self.parts_mode && self.bview_mode.is_none() { self.dual_lets(k) } else { HashSet::new() };
         self.fj_begin(fv, kind, decl)?;
         // parameters it consumes arrive owned (released at the end unless moved on)
-        let sites = self.consumed_sites(k);
-        let consumed = self.consumed(k);
+        let mut sites = self.consumed_sites(k);
+        let mut consumed = self.consumed(k);
+        // (a version over views: a parameter taking one is the list it
+        // reads, lent)
+        if let Some(mask) = self.bview_mode.clone() {
+            for (i, m) in mask.iter().enumerate() {
+                if *m {
+                    if let Some(c) = consumed.get_mut(i) {
+                        *c = false;
+                    }
+                    if let Some(s) = sites.get_mut(i) {
+                        s.clear();
+                    }
+                }
+            }
+        }
         self.move_at.clear();
         self.move_at.extend(sites.iter().flatten());
         self.view_pins.clear();
@@ -4386,6 +4420,19 @@ impl<'ctx> Cg<'ctx, '_> {
             self.scopes[0].push(Local { name: prm.name.clone(), slot, ty: t, owned: c, mutable: false, moves: m, range: None });
             if self.chars_mode.as_ref().is_some_and(|(_, j)| *j == i) {
                 self.chars_slot = Some(slot);
+            }
+        }
+        // a version over views: each view's offset and length, after the
+        // parameters (the IR's parameters of those names)
+        if let Some(mask) = self.bview_mode.clone() {
+            let np = decl.params.len() as u32;
+            for q in 0..mask.iter().filter(|m| **m).count() as u32 {
+                for (j, what) in ["off", "len"].iter().enumerate() {
+                    let name = format!("\u{1}{what}{q}");
+                    let slot = self.entry_alloca(Ty::I64, &name)?;
+                    self.b.build_store(slot, fv.get_nth_param(np + 2 * q + j as u32).ok_or("internal compiler error: a view without its parts")?).s()?;
+                    self.scopes[0].push(Local { name, slot, ty: Ty::I64, owned: false, mutable: false, moves: false, range: None });
+                }
             }
         }
         if self.chars_mode.is_some() {
@@ -4541,7 +4588,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let dbg_map = self.dbg.is_some() && spec.params.iter().any(|t| matches!(t, Ty::Map(_)));
         let lowered = if use_ir && !dbg_map && self.cov.is_none() && matches!(kind, Kind::Plain | Kind::Seq | Kind::Native | Kind::NativeSeq) && self.fj.quiet() && only.as_ref().is_none_or(|o| path.contains(o.as_str())) {
             let takes = self.consumed(k);
-            mimic_ir::lower::function(self.p, k.0, spec.clone(), &takes, self).filter(|f| match mimic_ir::verify(f) {
+            let lowered = match self.bview_mode.clone() {
+                Some(mask) => mimic_ir::lower::function_views(self.p, k.0, spec.clone(), &takes, &mask, self),
+                None => mimic_ir::lower::function(self.p, k.0, spec.clone(), &takes, self),
+            };
+            lowered.filter(|f| match mimic_ir::verify(f) {
                 Ok(()) => true,
                 Err(e) => {
                     eprintln!("mimic: IR check failed, compiling `{path}` without it: {e}");
@@ -4551,6 +4602,20 @@ impl<'ctx> Cg<'ctx, '_> {
         } else {
             None
         };
+        // (a version over views the IR does not cover: its views made lists
+        // for the ordinary version)
+        if lowered.is_none()
+            && let Some(mask) = self.bview_mode.clone()
+        {
+            self.bview_wrapper(fv, k, &mask)?;
+            self.tail_calls.clear();
+            self.scopes.clear();
+            self.native_frame = false;
+            self.cur_depth = None;
+            self.fj_end();
+            self.dbg_leave();
+            return Ok(());
+        }
         let v = match &lowered {
             Some(f) => {
                 if print_ir {

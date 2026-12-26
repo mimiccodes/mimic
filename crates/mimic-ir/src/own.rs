@@ -494,7 +494,7 @@ mod tests {
 
     fn call(dst: u32, ty: Ty, args: Vec<Val>, takes: Vec<bool>) -> Inst {
         let moves = vec![false; args.len()];
-        inst(dst, ty, Op::Call { site: 0, callee: 0, args, takes, moves, ctx: 0 })
+        inst(dst, ty, Op::Call { site: 0, callee: 0, args, takes, moves, ctx: 0, views: Vec::new() })
     }
 
     #[test]

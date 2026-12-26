@@ -1,0 +1,89 @@
+module main
+
+// Slices of bytes handed to functions that only read them stay views of
+// the list they come from, through any depth of calls: the same results
+// as copies. A function that also stores its bytes gets them copied; an
+// index outside a view still stops the program (fail/panic_bits_view_call).
+
+type Kept = { tag: i64, data: [u8] }
+
+// three levels of functions that only read
+fn level3(d: [u8]) -> i64 {
+    if ≢ d == 0 { 0 } else { d[0] * 100 + d[≢ d - 1] }
+}
+
+fn level2(d: [u8]) -> i64 {
+    level3(d) + ≢ d
+}
+
+fn level1(d: [u8], k: i64) -> i64 {
+    // (a slice of a view, handed on)
+    level2(d) * 10 + level3(d[k ‥ ≢ d])
+}
+
+// reads and stores: the copying version
+fn stored(d: [u8], tag: i64) -> Kept {
+    let n = ≢ d
+    Kept { tag: tag + n, data: d }
+}
+
+// a view walked by recursion, chunk by chunk: a length byte, then that
+// many bytes
+fn chunks(d: [u8], acc: i64) -> i64 {
+    if ≢ d == 0 { acc } else {
+        match d {
+            ⟪n: u8, body: bytes(n), rest: bytes⟫ => chunks(rest, acc * 31 + sum_of(body) + n)
+            _ => -1
+        }
+    }
+}
+
+// read whole: a fold, a `for`, a map, a checksum
+fn sum_of(d: [u8]) -> i64 {
+    let mut t = 0
+    for x in d {
+        t += x
+    }
+    t
+}
+
+fn whole(d: [u8]) -> i64 {
+    +/ d + hash::crc32(d) % 1000 + ≢ (d ¨ (x => x + 1))
+}
+
+// a view of a view of a view
+fn nested(d: [u8]) -> i64 {
+    let a = d[1 ‥ ≢ d]
+    let b = a[1 ‥ ≢ a]
+    let c = b[1 ‥ ≢ b]
+    level2(c) + ≢ a + ≢ b
+}
+
+fn consume(d: [u8]) -> [u8] {
+    push(d, 99)
+}
+
+fn main() {
+    let d: [u8] = [5 1 2 3 4 5 2 7 8 0 3 9 9 9]
+    print(level1(d[2 ‥ 9], 3))
+    print(level1(d, 1))
+    let s = d[1 ‥ 6]
+    print(level1(s, 2))
+    let k = stored(s, 7)
+    print("{k.tag} {k.data}")
+    print(chunks(d, 0))
+    print(chunks(d[0 ‥ 6], 0))
+    print(chunks([2 1], 0))
+    print(sum_of(d[3 ‥ 8]))
+    print(whole(d[2 ‥ 10]))
+    print(nested(d))
+    print(nested(d[4 ‥ 12]))
+    // the list moved away while a view of it is still read: the view
+    // keeps it alive (or reads a copy), and sees it unchanged
+    let e: [u8] = [10 20 30 40 50 60]
+    let v = e[2 ‥ 5]
+    let grown = consume(e)
+    print(grown)
+    print(level1(v, 1))
+    print(sum_of(v))
+}

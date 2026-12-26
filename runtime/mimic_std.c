@@ -1388,6 +1388,16 @@ void mim_bytes_into(mim_val *xs, uint8_t *dst) {
     }
 }
 
+/* `n` elements of a list given as bytes from `at` (a view's bytes in a
+ * join, the list not of bytes), each checked to be one */
+void mim_bytes_part_into(mim_val *xs, int64_t at, int64_t n, uint8_t *dst) {
+    for (int64_t j = 0; j < n; j++) {
+        int64_t x = geti(xs, at + j);
+        if (x < 0 || x > 255) mim_byte_fail(x, j);
+        dst[j] = (uint8_t)x;
+    }
+}
+
 /* the same list made in `buf`, a stack block of `cap` numbers (escape
  * analysis: a list that stays in its function), laid out as a list on the
  * heap with its count immortal; a longer one is made on the heap */
@@ -3272,6 +3282,19 @@ mim_val *mim_std___bytes_slice(mim_val *xs, mim_val *lo, mim_val *hi) {
     if (xs->dtype == MIM_U8) memcpy(r->data, xs->data + a, (size_t)n);
     else
         for (int64_t j = 0; j < n; j++) ((uint8_t *)r->data)[j] = (uint8_t)geti(xs, a + j);
+    return r;
+}
+
+/* `n` bytes of a list of bytes from `at` (a view of bytes made a list of its
+ * own where it is read whole: the compiler checked the range), as bytes */
+mim_val *mim_bytes_part(mim_val *xs, int64_t at, int64_t n) {
+    if (n < 0) n = 0;
+    if (n > 0 && (at < 0 || at + n > xs->len)) mim_index_fail(xs, at < 0 ? at : xs->len);
+    mim_val *r = alloc(MIM_U8, 1, n);
+    if (n == 0) return r;
+    if (xs->dtype == MIM_U8) memcpy(r->data, xs->data + at, (size_t)n);
+    else
+        for (int64_t j = 0; j < n; j++) ((uint8_t *)r->data)[j] = (uint8_t)geti(xs, at + j);
     return r;
 }
 

@@ -88,6 +88,10 @@ impl mimic_ir::Hints for Cg<'_, '_> {
         self.consumed(key)
     }
 
+    fn byte_views(&mut self, key: &crate::types::Key) -> Vec<bool> {
+        self.byte_views_of(key)
+    }
+
     fn reg_record(&mut self, tid: usize) -> bool {
         // (asked while lowering, before a function is being compiled:
         // in_place_ok's check of the target without one)
@@ -455,7 +459,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let saved_loops = std::mem::take(&mut self.ir_loops);
         // a list parameter kept in registers through calls of itself (regs.rs)
         let r = (|| {
-            self.regs_param = self.cur_key.clone().and_then(|k| self.regs_choose(f, &k));
+            self.regs_param = self.cur_key.clone().filter(|_| self.bview_mode.is_none()).and_then(|k| self.regs_choose(f, &k));
             if let Some(n) = self.regs_mode
                 && self.regs_param != Some(n)
             {
@@ -910,6 +914,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 // (checked where narrower, as a `let` of the old path)
                 Op::Convert(a) => self.as_ty(get(vals, *a)?, ty, "value")?,
+                // views of bytes handed on: the callee's version over views (bview.rs)
+                Op::Call { site, callee, args, moves, views, .. } if !views.is_empty() => {
+                    let a = args.iter().map(|v| get(vals, *v)).collect::<R<Vec<_>>>()?;
+                    let r = self.bview_call(*site, *callee, a, moves, views)?;
+                    self.as_ty(r, ty, "value")?
+                }
                 Op::Call { site, callee, args, moves, .. } => {
                     // an owned value at its last use, to a callee that takes
                     // it over: handed over as it is; any other lent (a callee
@@ -1659,7 +1669,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 // bytes joined (a binary built: its bytes written out and
                 // its byte lists): the whole length first, then each byte
                 // stored and each list copied in, in place
-                Op::Join(ps) if matches!(ty, Ty::Arr(El::U8, _)) && ps.iter().all(|p| matches!(p, mimic_ir::Piece::Num(_) | mimic_ir::Piece::Whole(_) | mimic_ir::Piece::Map(_))) => {
+                Op::Join(ps) if matches!(ty, Ty::Arr(El::U8, _)) && ps.iter().all(|p| matches!(p, mimic_ir::Piece::Num(_) | mimic_ir::Piece::Whole(_) | mimic_ir::Piece::Map(_) | mimic_ir::Piece::Part(..))) => {
                     let i64t = self.ctx.i64_type();
                     let i8t = self.ctx.i8_type();
                     let i32t = self.ctx.i32_type();
@@ -1677,7 +1687,14 @@ impl<'ctx> Cg<'ctx, '_> {
                                 let lenp = self.b.build_struct_gep(vt, lp, 3, "").s()?;
                                 let n = self.b.build_load(i64t, lenp, "len").s()?.into_int_value();
                                 // (a list of bytes: copied as it is; else the runtime's join)
-                                lists.push((lp, n));
+                                lists.push((lp, n, None));
+                                total = self.b.build_int_add(total, n, "").s()?;
+                            }
+                            // (a view's bytes: from its offset)
+                            mimic_ir::Piece::Part(l, o, n) => {
+                                let lp = self.borrowed_list(get(vals, *l)?)?;
+                                let (o, n) = (self.to_i64(get(vals, *o)?)?, self.to_i64(get(vals, *n)?)?);
+                                lists.push((lp, n, Some(o)));
                                 total = self.b.build_int_add(total, n, "").s()?;
                             }
                             mimic_ir::Piece::Map(t) => {
@@ -1697,7 +1714,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     for p in ps {
                         match p {
                             mimic_ir::Piece::Num(_) => at = self.b.build_int_add(at, i64t.const_int(1, false), "").s()?,
-                            mimic_ir::Piece::Whole(_) => {
+                            mimic_ir::Piece::Whole(_) | mimic_ir::Piece::Part(..) => {
                                 at = self.b.build_int_add(at, lists[li].1, "").s()?;
                                 li += 1;
                             }
@@ -1733,8 +1750,8 @@ impl<'ctx> Cg<'ctx, '_> {
                                 self.b.build_store(ptr, self.b.build_int_truncate(x, i8t, "").s()?).s()?;
                                 at = self.b.build_int_add(at, i64t.const_int(1, false), "").s()?;
                             }
-                            mimic_ir::Piece::Whole(_) => {
-                                let (lp, n) = lists[li];
+                            mimic_ir::Piece::Whole(_) | mimic_ir::Piece::Part(..) => {
+                                let (lp, n, from) = lists[li];
                                 li += 1;
                                 // (bytes: their memory; a list of another kind
                                 // given as bytes: the runtime's checked copy)
@@ -1746,13 +1763,25 @@ impl<'ctx> Cg<'ctx, '_> {
                                 self.b.build_conditional_branch(is_u8, fast, slow).s()?;
                                 self.b.position_at_end(fast);
                                 let src = unsafe { self.b.build_in_bounds_gep(vt, lp, &[i32t.const_int(1, false)], "").s()? };
+                                let src = match from {
+                                    Some(o) => unsafe { self.b.build_in_bounds_gep(i8t, src, &[o], "").s()? },
+                                    None => src,
+                                };
                                 let dst = unsafe { self.b.build_in_bounds_gep(i8t, data, &[at], "").s()? };
                                 self.b.build_memcpy(dst, 1, src, 1, n).s()?;
                                 self.b.build_unconditional_branch(done).s()?;
                                 self.b.position_at_end(slow);
                                 let dst = unsafe { self.b.build_in_bounds_gep(i8t, data, &[at], "").s()? };
-                                let cf = self.module.get_function("mim_bytes_into").unwrap_or_else(|| self.module.add_function("mim_bytes_into", self.ctx.void_type().fn_type(&[self.ptr.into(), self.ptr.into()], false), Some(inkwell::module::Linkage::External)));
-                                self.b.build_call(cf, &[lp.into(), dst.into()], "").s()?;
+                                match from {
+                                    Some(o) => {
+                                        let cf = self.module.get_function("mim_bytes_part_into").unwrap_or_else(|| self.module.add_function("mim_bytes_part_into", self.ctx.void_type().fn_type(&[self.ptr.into(), i64t.into(), i64t.into(), self.ptr.into()], false), Some(inkwell::module::Linkage::External)));
+                                        self.b.build_call(cf, &[lp.into(), o.into(), n.into(), dst.into()], "").s()?;
+                                    }
+                                    None => {
+                                        let cf = self.module.get_function("mim_bytes_into").unwrap_or_else(|| self.module.add_function("mim_bytes_into", self.ctx.void_type().fn_type(&[self.ptr.into(), self.ptr.into()], false), Some(inkwell::module::Linkage::External)));
+                                        self.b.build_call(cf, &[lp.into(), dst.into()], "").s()?;
+                                    }
+                                }
                                 self.b.build_unconditional_branch(done).s()?;
                                 self.b.position_at_end(done);
                                 at = self.b.build_int_add(at, n, "").s()?;
@@ -1779,6 +1808,7 @@ impl<'ctx> Cg<'ctx, '_> {
                             mimic_ir::Piece::Take(l, n) => (Some(*l), Some(*n), 1),
                             mimic_ir::Piece::Drop(l, n) => (Some(*l), Some(*n), 2),
                             mimic_ir::Piece::Num(x) => (None, Some(*x), 3),
+                            mimic_ir::Piece::Part(..) => return Err("internal compiler error: a view's bytes in a join not of bytes".into()),
                             mimic_ir::Piece::Map(t) => {
                                 let (root, plan, n) = self.map_plan(t, &|v| get(vals, v), i.span)?;
                                 let at = |cg: &Self, f: u32| unsafe { cg.b.build_in_bounds_gep(piece.array_type(ps.len() as u32), table, &[i64t.const_zero(), i64t.const_int(k as u64, false), cg.ctx.i32_type().const_int(f as u64, false)], "").s() };

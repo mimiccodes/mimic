@@ -365,6 +365,11 @@ pub(crate) fn rename(op: &mut Op, m: &HashMap<Val, Val>) {
                         g(a);
                         g(b);
                     }
+                    crate::Piece::Part(a, b, c) => {
+                        g(a);
+                        g(b);
+                        g(c);
+                    }
                     crate::Piece::Map(t) => tree(t, &g),
                 }
             }
