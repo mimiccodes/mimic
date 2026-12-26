@@ -1,3 +1,7 @@
 // expect-panic: shape mismatch: [2 3] vs [3 2]
 module main
-fn main() { print((⍳ 6 ⥊ [2 3]) + (⍳ 6 ⥊ [3 2])) }
+// (sizes known only when running; known ones are E0217 when checking)
+fn main() {
+    let (r, c) = (parse_int("3") else { 0 }, parse_int("2") else { 0 })
+    print((⍳ 6 ⥊ [2 3]) + (⍳ 6 ⥊ [r c]))
+}

@@ -949,6 +949,8 @@ pub fn type_code(t: &Type) -> Result<i32, Diag> {
             n if types::Ik::of_name(n).is_some() => 1,
             other => return Err(Diag::new(&C::UNKNOWN_TYPE, format!("unknown type `{other}`"), *s)),
         },
+        // (a list whose length is named, `[f64 × n]`: a list)
+        Type::Shaped(inner, d, s) if d.len() == 1 => return type_code(&Type::Array(inner.clone(), *s)),
         Type::Array(inner, s) | Type::Sized(inner, _, s) => match &**inner {
             Type::Named(n, _) if n == "u8" => 10, // TY_BYTES
             // (lists of a sized type: TY_SIZEDVEC plus its dtype)

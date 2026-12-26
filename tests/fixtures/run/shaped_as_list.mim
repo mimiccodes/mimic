@@ -1,18 +1,17 @@
 module main
 
-// A matrix made by ⥊ where a list ([f64]) is declared still compiles and
-// runs as before matrices had types, with a warning (an error in 0.4.7):
-// declare it [f64 × _ × _].
+// A matrix declared as one where a list ([f64]) was declared before 0.4.7:
+// a record field, a parameter, a `let`, a result.
 
-type Layer = { w: [f64], b: [f64] }
+type Layer = { w: [f64 × _ × _], b: [f64] }
 
-fn weights() -> [f64] { ⍳ 4 ¨ (i => 1.0 * i) ⥊ [2 2] }
+fn weights() -> [f64 × _ × _] { ⍳ 4 ¨ (i => 1.0 * i) ⥊ [2 2] }
 
-fn forward(l: Layer, x) { l.w ⊠ x }
+fn forward(l: Layer, x: [f64 × _ × _]) -> [f64 × _ × _] { l.w ⊠ x }
 
 fn main() {
     let l = Layer { w: ⍳ 4 ¨ (i => 1.0 * i) ⥊ [2 2], b: [0.0 0.0] }
     print(forward(l, ⍳ 4 ¨ (i => 2.0 * i) ⥊ [2 2]))
-    let w: [f64] = [1.0 2.0 3.0 4.0] ⥊ [2 2]
+    let w: [f64 × _ × _] = [1.0 2.0 3.0 4.0] ⥊ [2 2]
     print(w ⊠ weights())
 }

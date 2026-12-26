@@ -72,9 +72,93 @@ pub fn shape_el(id: u32) -> El {
     SHAPES.lock().unwrap()[id as usize].0
 }
 
-/// The dimensions of an array of rank 2 or more (0: not known).
+/// The dimensions of an array of rank 2 or more (0: not known), a
+/// dimension named in a function's parameters (`[f64 × n × k]`) as its
+/// name's symbol (see [`dim_sym`]).
 pub fn shape_dims(id: u32) -> Vec<u32> {
     SHAPES.lock().unwrap()[id as usize].1.clone()
+}
+
+/// The dimensions known as numbers (0: not known, or only named): what
+/// code generation may rely on.
+pub fn known_dims(id: u32) -> Vec<u32> {
+    shape_dims(id).into_iter().map(known).collect()
+}
+
+/// A dimension named in a function's parameters (`n` in `fn f(m: [f64 ×
+/// n × n])`) whose size is not known when checking: a symbol standing for
+/// it in the function's body, so the operations carry it (`⊠` of `[n × k]`
+/// and `[k × m]` is `[n × m]`) and two different names do not mix. Held in
+/// a dimension with this bit set, the rest the index of (function, name).
+const SYM: u32 = 1 << 31;
+
+static SYMS: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+
+/// The symbol of dimension name `n` of function `f`.
+pub fn dim_sym(f: usize, n: &str) -> u32 {
+    let mut t = SYMS.lock().unwrap();
+    if let Some(i) = t.iter().position(|(g, m)| *g == f && m == n) {
+        return SYM | i as u32;
+    }
+    t.push((f, n.to_string()));
+    SYM | (t.len() - 1) as u32
+}
+
+/// Whether a dimension is a name's symbol.
+pub fn is_sym(d: u32) -> bool {
+    d & SYM != 0
+}
+
+/// The function and name of a symbol.
+fn sym_of(d: u32) -> (usize, String) {
+    SYMS.lock().unwrap()[(d & !SYM) as usize].clone()
+}
+
+/// A dimension's size when known as a number, else 0.
+pub fn known(d: u32) -> u32 {
+    if is_sym(d) { 0 } else { d }
+}
+
+/// A dimension as written: `3`, `_` or its name.
+fn show_dim(d: u32) -> String {
+    match d {
+        0 => "_".into(),
+        d if is_sym(d) => sym_of(d).1,
+        d => d.to_string(),
+    }
+}
+
+/// Whether two dimensions cannot be the same: two sizes that differ, or two
+/// different names (a name and a number can: the name's size is not known).
+fn dims_clash(x: u32, y: u32) -> bool {
+    x != 0 && y != 0 && x != y && is_sym(x) == is_sym(y)
+}
+
+/// `t` with the names' symbols in its dimensions dropped (not known): the
+/// type a function is specialised for (its own names are its own).
+pub fn unnamed(t: Ty) -> Ty {
+    match t {
+        Ty::Shaped(id) if shape_dims(id).iter().any(|d| is_sym(*d)) => shaped_ty(shape_el(id), &known_dims(id)),
+        t => t,
+    }
+}
+
+/// `t` with the symbols of `f`'s names replaced by `binds` (a caller's
+/// sizes or names for them; 0 where a name is not bound).
+fn rename_dims(t: Ty, f: usize, binds: &[(String, u32)]) -> Ty {
+    let Ty::Shaped(id) = t else { return t };
+    let d = shape_dims(id);
+    if !d.iter().any(|x| is_sym(*x)) {
+        return t;
+    }
+    let e: Vec<u32> = d
+        .iter()
+        .map(|x| match is_sym(*x).then(|| sym_of(*x)) {
+            Some((g, n)) if g == f => binds.iter().find(|(m, _)| *m == n).map(|(_, v)| *v).unwrap_or(0),
+            _ => *x,
+        })
+        .collect();
+    shaped_ty(shape_el(id), &e)
 }
 
 /// The array of rank 2 or more of `el` with these dimensions.
@@ -88,7 +172,7 @@ pub fn shaped_ty(el: El, dims: &[u32]) -> Ty {
 pub fn shaped(el: El, dims: &[u32]) -> Ty {
     match dims {
         [] => Ty::of_el(el),
-        [n] => Ty::Arr(el, fixed_len(el, *n as usize)),
+        [n] => Ty::Arr(el, fixed_len(el, known(*n) as usize)),
         _ => shaped_ty(el, dims),
     }
 }
@@ -107,12 +191,12 @@ fn join_dims(a: &[u32], b: &[u32]) -> Vec<u32> {
 /// Whether two arrays' dimensions can be the same: the same rank, and no
 /// dimension known in both and different.
 fn dims_fit(a: &[u32], b: &[u32]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| *x == 0 || *y == 0 || x == y)
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| !dims_clash(*x, *y))
 }
 
 /// `[f64 × _ × 3]` (the type as written).
 fn show_shaped(el: &str, dims: &[u32]) -> String {
-    let d: String = dims.iter().map(|n| if *n == 0 { " × _".to_string() } else { format!(" × {n}") }).collect();
+    let d: String = dims.iter().map(|n| format!(" × {}", show_dim(*n))).collect();
     format!("[{el}{d}]")
 }
 
@@ -972,8 +1056,11 @@ fn ann_ty(t: &Type) -> Option<Ty> {
             Ty::Bool => Ty::Arr(El::Bool, 0),
             _ => return None,
         },
+        // (a list whose length is named, `[f64 × n]`: a list)
+        Type::Shaped(inner, dims, s) if dims.len() == 1 => ann_ty(&Type::Array(inner.clone(), *s))?,
+        // (a named dimension: not known here, see [`Walk::dim_binds`])
         Type::Shaped(inner, dims, _) => match ann_ty(inner)? {
-            t @ (Ty::I64 | Ty::F64 | Ty::Bool) => shaped(t.el(), &dims.iter().map(|d| *d as u32).collect::<Vec<_>>()),
+            t @ (Ty::I64 | Ty::F64 | Ty::Bool) => shaped(t.el(), &dims.iter().map(|d| d.size() as u32).collect::<Vec<_>>()),
             _ => return None,
         },
         Type::Ptr(..) | Type::App(..) | Type::Tuple(..) => return None,
@@ -1019,6 +1106,7 @@ pub fn ann_env(p: &Program, module: ModId, t: &Type, env: &[(String, Ty)]) -> Op
             let el = ann_env(p, module, inner, env)?.el();
             Some(Ty::Arr(el, fixed_len(el, *n as usize)))
         }
+        Type::Shaped(inner, dims, s) if dims.len() == 1 => ann_env(p, module, &Type::Array(inner.clone(), *s), env),
         Type::Shaped(..) => None,
         Type::Map(k, v, _) => Some(map_ty(ann_env(p, module, k, env).unwrap_or(Ty::Dyn), ann_env(p, module, v, env).unwrap_or(Ty::Dyn))),
         Type::Tuple(ts, _) => {
@@ -1127,8 +1215,8 @@ fn coerce_shaped(a: Ty, got: Ty) -> Result<Ty, String> {
             if da.len() != dg.len() {
                 return Err(format!("expected {} (an array of {} dimensions), found {} (of {})", a, da.len(), got, dg.len()));
             }
-            if let Some(k) = (0..da.len()).find(|&k| da[k] != 0 && dg[k] != 0 && da[k] != dg[k]) {
-                return Err(format!("expected {}, found {}: dimension {k} is {}, not {}", a, got, dg[k], da[k]));
+            if let Some(k) = (0..da.len()).find(|&k| dims_clash(da[k], dg[k])) {
+                return Err(format!("expected {}, found {}: dimension {k} is {}, not {}", a, got, show_dim(dg[k]), show_dim(da[k])));
             }
             Ok(shaped_ty(ea, &join_dims(&da, &dg)))
         }
@@ -1140,6 +1228,63 @@ fn coerce_shaped(a: Ty, got: Ty) -> Result<Ty, String> {
         )),
         g => Err(format!("expected {} (an array of {} dimensions made by `⥊`), found {}", a, da.len(), g)),
     }
+}
+
+/// The sizes a call gives `d`'s named dimensions (`[f64 × n × k]`), from
+/// arguments of types `args`: each the first known one (a number, or a
+/// caller's name), 0 where none is. And the first argument whose known
+/// size for a name differs from the one bound before, with the message.
+fn dim_binds(d: &FnDecl, args: &[Ty]) -> (Vec<(String, u32)>, Option<(usize, String)>) {
+    let mut binds: Vec<(String, u32, String)> = Vec::new();
+    let mut clash = None;
+    let place = |prm: &str, k: usize, rank: usize| if rank == 1 { format!("in `{prm}` (its length)") } else { format!("in `{prm}` (dimension {k})") };
+    for (i, prm) in d.params.iter().enumerate() {
+        let Some(Type::Shaped(_, dims, _)) = &prm.ty else { continue };
+        let got: Vec<u32> = match args.get(i) {
+            Some(Ty::Shaped(id)) if shape_dims(*id).len() == dims.len() => shape_dims(*id),
+            Some(Ty::Arr(_, n)) if dims.len() == 1 => vec![*n],
+            _ => vec![0; dims.len()],
+        };
+        for (k, dm) in dims.iter().enumerate() {
+            let Dim::Name(n) = dm else { continue };
+            let v = got[k];
+            match binds.iter_mut().find(|(m, ..)| m == n) {
+                None => binds.push((n.clone(), v, place(&prm.name, k, dims.len()))),
+                Some((_, b, at)) if *b == 0 => {
+                    *b = v;
+                    *at = place(&prm.name, k, dims.len());
+                }
+                Some((_, b, at)) => {
+                    if clash.is_none() && v != 0 && *b != v && !is_sym(v) && !is_sym(*b) {
+                        clash = Some((i, format!("the size `{n}` is {b} {at} but {v} {}", place(&prm.name, k, dims.len()))));
+                    }
+                }
+            }
+        }
+    }
+    (binds.into_iter().map(|(n, v, _)| (n, v)).collect(), clash)
+}
+
+/// A parameter's type `t` (declared `ann`) with its named dimensions not
+/// known from the argument set to the names' symbols. (Not to a size
+/// another argument gives the name: that is checked as the function
+/// starts, with the message naming both sizes.)
+fn named_dims(ann: Option<&Type>, t: Ty, binds: &[(String, u32)]) -> Ty {
+    let (Some(Type::Shaped(_, dims, _)), Ty::Shaped(id)) = (ann, t) else { return t };
+    let mut got = shape_dims(id);
+    if got.len() != dims.len() {
+        return t;
+    }
+    for (k, dm) in dims.iter().enumerate() {
+        if let Dim::Name(n) = dm
+            && got[k] == 0
+            && let Some(&(_, b)) = binds.iter().find(|(m, _)| m == n)
+            && is_sym(b)
+        {
+            got[k] = b;
+        }
+    }
+    shaped_ty(shape_el(id), &got)
 }
 
 /// `[[f64]]` for rank 2 (lists of rows of `el`, nested `rank` deep).
@@ -1311,10 +1456,10 @@ fn infer_long(p: &Program, roots: &[Key]) -> TypeInfo {
     inf.report = true;
     inf.pass();
     let mut seen = std::collections::HashSet::new();
-    let errors = inf.errors.into_iter().filter(|e| seen.insert((e.file, e.diag.span.start, e.diag.msg.clone()))).collect();
-    let mut warnings = shaped_as_list(p, &inf.specs);
+    let mut errors: Vec<FileDiag> = inf.errors.into_iter().filter(|e| seen.insert((e.file, e.diag.span.start, e.diag.msg.clone()))).collect();
+    errors.extend(shaped_as_list(p, &inf.specs));
     let mut seen = std::collections::HashSet::new();
-    warnings.extend(inf.ui_warnings.into_iter().filter(|w| seen.insert((w.file, w.diag.span.start))));
+    let warnings = inf.ui_warnings.into_iter().filter(|w| seen.insert((w.file, w.diag.span.start))).collect();
     TypeInfo { specs: inf.specs, errors, warnings, ui_args: inf.ui_args }
 }
 
@@ -1339,8 +1484,7 @@ fn list_ann(t: Option<&Type>) -> bool {
 
 /// Matrices made by `⥊` (`[f64 × _ × _]`) given where a list is declared
 /// (`[f64]`): a parameter, a `let`, a record field or a function's result.
-/// They compile and run as before (the dynamic way): a warning in 0.4.6,
-/// an error in 0.4.7.
+/// An error (a warning in 0.4.6, when they were taken the dynamic way).
 fn shaped_as_list(p: &Program, specs: &HashMap<Key, Spec>) -> Vec<FileDiag> {
     let mut out: Vec<FileDiag> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -1360,9 +1504,8 @@ fn shaped_as_list(p: &Program, specs: &HashMap<Key, Spec>) -> Vec<FileDiag> {
             {
                 let rank = shape_dims(sid).len();
                 let decl = show_shaped(&Ty::of_el(shape_el(sid)).to_string(), &vec![0; rank]);
-                let mut diag = Diag::new(&C::TYPE_MISMATCH, format!("a list has one dimension, this array {rank}: declare it `{decl}`; this becomes an error in 0.4.7"), span)
-                    .note("a matrix made by `⥊` given where a list (`[f64]`) is declared is taken the dynamic way, as before matrices had types");
-                diag.severity = mimic_syntax::Severity::Warning;
+                let diag = Diag::new(&C::TYPE_MISMATCH, format!("a list has one dimension, this array {rank}: declare it `{decl}`"), span)
+                    .note("a matrix made by `⥊` is not a list (`[f64]`): its type has a dimension for each of its own");
                 out.push(FileDiag { file: f.file, diag });
             }
         };
@@ -1548,10 +1691,13 @@ impl Infer<'_> {
                     }
                 }
             }
+            // named dimensions (`[f64 × n × k]`): the sizes the arguments
+            // give them, or each name's symbol where not known
+            let binds: Vec<(String, u32)> = dim_binds(d, &k.1).0.into_iter().map(|(n, v)| (n.clone(), if v == 0 { dim_sym(k.0, &n) } else { v })).collect();
             // parameters (annotation coercion)
             for (prm, arg) in d.params.iter().zip(&k.1) {
                 let t = match coerce_env(p, module, prm.ty.as_ref(), *arg, &env) {
-                    Ok(t) => t,
+                    Ok(t) => named_dims(prm.ty.as_ref(), t, &binds),
                     Err(m) => {
                         w.err(Diag::new(&C::TYPE_MISMATCH, format!("argument `{}` of `{path}`: {m}", prm.name), prm.span));
                         Ty::Dyn
@@ -1614,6 +1760,25 @@ impl Infer<'_> {
                 {
                     ret = Ty::Arr(el, 0);
                 }
+                // `-> [f64 × n × m]`: each named dimension the body's, when
+                // it is that name's (its size or its symbol); a different
+                // one is an error, one not known stays not known
+                if let (Type::Shaped(_, dims, _), Ty::Shaped(id)) = (rt, ret)
+                    && dims.len() == shape_dims(id).len()
+                {
+                    let mut got = shape_dims(id);
+                    for (k, dm) in dims.iter().enumerate() {
+                        let Dim::Name(n) = dm else { continue };
+                        let Some(&(_, b)) = binds.iter().find(|(m, _)| m == n) else { continue };
+                        if dims_clash(got[k], b) {
+                            w.err(Diag::new(&C::TYPE_MISMATCH, format!("return value of `{path}`: expected {rt}, found {ret}: dimension {k} is {}, not `{n}` ({})", show_dim(got[k]), show_dim(b)), d.span));
+                            got[k] = 0;
+                        } else if got[k] != b && is_sym(b) {
+                            got[k] = 0;
+                        }
+                    }
+                    ret = shaped_ty(shape_el(id), &got);
+                }
             }
             w.out.ret = ret;
             let out = std::mem::take(&mut w.out);
@@ -1662,7 +1827,7 @@ impl Walk<'_, '_> {
     fn check_dims(&mut self, ix: &[Expr], dims: &[u32]) {
         for (k, (x, d)) in ix.iter().zip(dims).enumerate() {
             if let ExprKind::Int(i) = x.kind
-                && *d > 0
+                && known(*d) > 0
                 && (i < 0 || i >= *d as i64)
             {
                 self.err(Diag::new(&C::BAD_SIZED_LIST, format!("index {i} is outside dimension {k}, which has {d}"), x.span));
@@ -1970,9 +2135,23 @@ impl Walk<'_, '_> {
                 }
             }
         }
+        // the same name for two dimensions whose sizes are known and differ
+        if let (_, Some((i, m))) = dim_binds(d, argt)
+            && let Some(a) = args.get(i)
+            && a.span.start >= call.span.start
+            && a.span.end <= call.span.end
+        {
+            self.err(Diag::new(&C::BAD_SIZED_LIST, format!("in a call of `{}`, {m}", path.join("::")), a.span).label_in(file, d.params[i].span, "parameter declared here"));
+            argt[i] = Ty::Dyn;
+        }
     }
 
     fn call_user(&mut self, at: usize, fid: FnId, args: Vec<Ty>) -> Ty {
+        // the sizes (or the caller's names) the callee's named dimensions take
+        let binds = match &self.inf.p.fns[fid].kind {
+            FnKind::User(d) => dim_binds(d, &args).0,
+            _ => Vec::new(),
+        };
         if self.inf.p.fns[fid].is_extern() {
             let FnKind::Extern { decl, .. } = &self.inf.p.fns[fid].kind else { unreachable!() };
             if decl.intrinsic {
@@ -2146,10 +2325,11 @@ impl Walk<'_, '_> {
         }
         // (a function is not specialised on a length longer than MAX_FIXED:
         // that length was checked against the parameter's at the call)
-        let k: Key = (fid, args.into_iter().map(regs_only).collect());
+        // (nor on the names of the caller's dimensions: the callee's are its own)
+        let k: Key = (fid, args.into_iter().map(regs_only).map(unnamed).collect());
         self.inf.ensure(k.clone());
         self.out.calls.insert(at, k.clone());
-        self.inf.specs[&k].ret
+        rename_dims(self.inf.specs[&k].ret, fid, &binds)
     }
 
     /// A lambda applied to arguments of types `args`. The enclosing scopes stay
@@ -2743,6 +2923,20 @@ impl Walk<'_, '_> {
                         return Ty::Dyn;
                     }
                 }
+                // two arrays element by element: their sizes must agree,
+                // where both are known or named
+                if let (Ty::Shaped(i), Ty::Shaped(j)) = (a, b)
+                    && let (di, dj) = (shape_dims(i), shape_dims(j))
+                    && di.len() == dj.len()
+                    && let Some(k) = (0..di.len()).find(|&k| dims_clash(di[k], dj[k]))
+                {
+                    self.err(Diag::new(
+                        &C::BAD_SIZED_LIST,
+                        format!("the arrays' sizes do not fit: {a} {} {b} works element by element, but dimension {k} is {} on the left and {} on the right", op.symbol(), show_dim(di[k]), show_dim(dj[k])),
+                        e.span,
+                    ));
+                    return Ty::Dyn;
+                }
                 binary_ty(*op, a, b)
             }
             ExprKind::Tuple(xs) => {
@@ -3092,11 +3286,9 @@ impl Walk<'_, '_> {
                     && let (di, dj) = (shape_dims(i), shape_dims(j))
                     && di.len() == 2
                     && dj.len() == 2
-                    && di[1] != 0
-                    && dj[0] != 0
-                    && di[1] != dj[0]
+                    && dims_clash(di[1], dj[0])
                 {
-                    self.err(Diag::new(&C::BAD_SIZED_LIST, format!("the matrices' sizes do not fit: {a} ⊠ {b} needs as many columns on the left ({}) as rows on the right ({})", di[1], dj[0]), e.span));
+                    self.err(Diag::new(&C::BAD_SIZED_LIST, format!("the matrices' sizes do not fit: {a} ⊠ {b} needs as many columns on the left ({}) as rows on the right ({})", show_dim(di[1]), show_dim(dj[0])), e.span));
                     return Ty::Dyn;
                 }
                 prim_ty(*prim, a, b)

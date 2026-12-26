@@ -1,0 +1,8 @@
+// expect-error: E0217 `m` in the result of `rows` is not the name of a parameter's dimension
+module main
+
+fn rows(a: [f64 × n × _]) -> [f64 × n × m] { a }
+
+fn main() {
+    print(rows(⍳ 6 ¨ (i => 1.0 * i) ⥊ [2 3]))
+}
