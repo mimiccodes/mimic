@@ -196,7 +196,7 @@ fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }   // a function type
 | `⍉` | `transpose` | 1 | reverse the axes: rows ↔ columns |
 | `⊠` | `matmul` | 2 | matrix product; a vector acts as a row (left) or a column (right) |
 
-`⌈` and `⌊` on their own are max and min. Followed by `/` (`⌈/`, `⌊/`), they are the reductions. Likewise `∧` and `∨` are and and or, and `∧/` and `∨/` reduce a list of booleans (the glyph spellings of `all` and `any`). Like `+/`, every reduction folds the last axis: of a matrix made by `⥊`, each row (`[true false true true] ⥊ [2 2] ▷ ∧/` is `[false true]`). Of numbers, `∧/` and `∨/` ask whether they are not 0.
+`⌈` and `⌊` on their own are max and min. Followed by `/` (`⌈/`, `⌊/`), they are the reductions. Likewise `∧` and `∨` are and and or, and `∧/` and `∨/` reduce a list of booleans (the glyph spellings of `all` and `any`). Like `+/`, every reduction folds the last axis: of a matrix made by `⥊`, or a list of rows written out, each row (`[true false true true] ⥊ [2 2] ▷ ∧/` is `[false true]`). Of numbers, `∧/` and `∨/` ask whether they are not 0.
 
 Arithmetic and comparison broadcast a scalar against a vector, and work elementwise on two vectors of equal length.
 
@@ -536,6 +536,8 @@ label(size: 9, text: "y")   // named arguments in any order
 ## Lists of anything
 
 Array literals can hold strings, records or other arrays: `["ada" "bob"]`, `[u, older]`. Indexing and `¨` work on them as usual, and their element types are tracked statically, so `users[0].age` is checked at compile time.
+
+A list of rows of numbers or truth values written out (`[[1 2] [3 4]]`, `[[true false] [true true]]`) works row by row, as a matrix made by `⥊` does: arithmetic with a number or with another such list (`n + 1`, `n * n`), a comparison with one number (`m == false`), and every fold of each row (`[[1 2] [3 4]] ▷ +/` is `[3 7]`, `[[true false] [true true]] ▷ ∧/` is `[false true]`, as `all` is). `==` and `≠` between two lists of rows compare whole rows. A list of texts compared with one text compares each element with it (`["a" "b"] == "a"` is `[true false]`).
 
 ## Types (annotations)
 

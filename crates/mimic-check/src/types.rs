@@ -3065,6 +3065,12 @@ pub fn binary_ty(op: BinOp, a: Ty, b: Ty) -> Ty {
     };
     match (a, b) {
         (x, y) if x.is_scalar() && y.is_scalar() => scalar(x, false, y, false),
+        // a list of rows of numbers and a number, or two such lists (other
+        // than `==`/`!=`, which compare whole rows): row by row, a list of
+        // rows of what each row gives (as the runtime and a matrix do)
+        (Ty::Arr(El::Rows(r), _), y) if y.is_scalar() && num_rows(rows_of(r)) => rows_ty(binary_ty(op, rows_of(r), y)),
+        (x, Ty::Arr(El::Rows(r), _)) if x.is_scalar() && num_rows(rows_of(r)) => rows_ty(binary_ty(op, x, rows_of(r))),
+        (Ty::Arr(El::Rows(r), _), Ty::Arr(El::Rows(q), _)) if !matches!(op, Eq | Ne) && num_rows(rows_of(r)) && num_rows(rows_of(q)) => rows_ty(binary_ty(op, rows_of(r), rows_of(q))),
         (Ty::Arr(x, n), y) if y.is_scalar() => Ty::Arr(scalar(Ty::of_el(x), true, y, false).el(), n),
         (x, Ty::Arr(y, n)) if x.is_scalar() => Ty::Arr(scalar(x, false, Ty::of_el(y), true).el(), n),
         (Ty::Arr(x, n), Ty::Arr(y, m)) => Ty::Arr(scalar(Ty::of_el(x), true, Ty::of_el(y), true).el(), if n == m { n } else { 0 }),
@@ -3252,12 +3258,34 @@ pub fn shaped_prim(p: Prim, a: Ty, b: Ty) -> Option<Ty> {
     })
 }
 
-/// Result type of a primitive (other than `¨`).
-pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
-    if let Some(t) = shaped_prim(p, a, b) {
-        return t;
+/// Whether `t` is a list of numbers or truth values, or of rows of them
+/// (all the way down): what the runtime works on row by row.
+pub fn num_rows(t: Ty) -> bool {
+    match t {
+        Ty::Arr(El::I64 | El::F64 | El::Bool | El::I32 | El::F32 | El::U8, _) => true,
+        Ty::Arr(El::Rows(r), _) => num_rows(rows_of(r)),
+        _ => false,
     }
-    let reduce = |a: Ty| match a {
+}
+
+/// A list whose rows are of type `row` (a list), or `Dyn` when the row
+/// is not a list.
+fn rows_ty(row: Ty) -> Ty {
+    match row {
+        Ty::Arr(..) => Ty::Arr(El::Rows(rows_id(no_lens(row))), 0),
+        _ => Ty::Dyn,
+    }
+}
+
+/// The type `+/ ×/ ⌈/ ⌊/` give of `a`: a list's elements folded; of a
+/// list of rows of numbers, each row folded (as a matrix's are).
+pub fn fold_ty(a: Ty) -> Ty {
+    match a {
+        Ty::Arr(El::Rows(r), _) if num_rows(rows_of(r)) => match fold_ty(rows_of(r)) {
+            t if t.is_scalar() => Ty::Arr(t.el(), 0),
+            t @ Ty::Arr(..) => Ty::Arr(El::Rows(rows_id(no_lens(t))), 0),
+            _ => Ty::Dyn,
+        },
         Ty::Arr(El::F64, _) => Ty::F64,
         Ty::Arr(El::F32, _) => Ty::F32,
         Ty::Arr(El::I32, _) => Ty::I32,
@@ -3266,7 +3294,15 @@ pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
         Ty::Arr(El::I64 | El::Bool | El::Char | El::U8, _) => Ty::I64,
         Ty::Arr(El::Dyn, _) | Ty::Dyn => Ty::Dyn,
         s => s, // reducing a scalar returns it
-    };
+    }
+}
+
+/// Result type of a primitive (other than `¨`).
+pub fn prim_ty(p: Prim, a: Ty, b: Ty) -> Ty {
+    if let Some(t) = shaped_prim(p, a, b) {
+        return t;
+    }
+    let reduce = fold_ty;
     match p {
         Prim::Iota | Prim::Shape | Prim::Range => Ty::Arr(El::I64, 0),
         Prim::Reverse => a,
