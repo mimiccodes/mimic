@@ -1,3 +1,0 @@
-Changed
-- `linalg`'s LU (`linalg::lu`, `det`, `inv`, `solve`, and `⌹`) works by blocks of 8 columns, as LAPACK's does: a panel is factored with partial pivoting, then the rest of the matrix takes the panel's 8 updates in one pass, so a matrix larger than the cache is read and written an eighth as often. The same numbers in the same order as before (results unchanged). On `bench/lu`, 1,000 × 1,000: 0.33 s → 0.13 s on one core (M3 Pro; C, unblocked, 0.34 s).
-- `linalg` works on less memory: its copies of a matrix are on 2 MB pages on Linux (a page fault each 2 MB, not each 4 KB), `linalg::lu` writes L and U straight into its results instead of through two more matrices, and `linalg::lu_solve` reads the factors where they are instead of copying both.
