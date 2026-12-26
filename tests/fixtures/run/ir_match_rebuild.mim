@@ -1,0 +1,108 @@
+module main
+
+// a `match` arm building again the variant it matched in a branch of its
+// body (an `if`, a `match` inside it, a block): the IR writes the build
+// into the matched node when nothing else holds it, else into a copy.
+// Trees kept and changed too, an arm building another variant, and fields
+// of lists, texts and records
+
+type T = Nil | Bin(T, i64, T)
+type Ord = Lt | Gt | Eq
+
+fn cmp(a: i64, b: i64) -> Ord { if a < b { Lt } else if a > b { Gt } else { Eq } }
+
+// in an `if`'s branches
+fn add(t: T, k: i64) -> T {
+    match t {
+        Nil => Bin(Nil, k, Nil),
+        Bin(a, v, b) => if k < v { Bin(add(a, k), v, b) } else if k > v { Bin(a, v, add(b, k)) } else { Bin(a, v, b) },
+    }
+}
+
+// in a `match` inside the arm, one branch a block
+fn put(t: T, k: i64) -> T {
+    match t {
+        Nil => Bin(Nil, k, Nil),
+        Bin(a, v, b) => match cmp(k, v) {
+            Lt => Bin(put(a, k), v, b),
+            Gt => {
+                let b2 = put(b, k)
+                Bin(a, v, b2)
+            },
+            Eq => Bin(a, v + 0, b),
+        },
+    }
+}
+
+// one branch building the variant again, one building another (a leaf
+// cut off: the node and what it held released)
+fn cut(t: T, k: i64) -> T {
+    match t {
+        Nil => Nil,
+        Bin(a, v, b) => if v == k { Nil } else if k < v { Bin(cut(a, k), v, b) } else { Bin(a, v, cut(b, k)) },
+    }
+}
+
+fn keys(t: T) -> [i64] {
+    match t {
+        Nil => [],
+        Bin(a, v, b) => concat(push(keys(a), v), keys(b)),
+    }
+}
+
+// fields of a text, a list and a record, kept or written anew
+type P = { name: str, n: i64 }
+type Bag = Empty | Item(str, [i64], P, Bag)
+
+fn tag(b: Bag, k: i64) -> Bag {
+    match b {
+        Empty => Empty,
+        Item(s, xs, p, rest) => if k % 2 == 0 { Item(s + "!", push(xs, k), p, tag(rest, k + 1)) } else if k % 3 == 0 { Item(s, xs, { p with n: p.n + k }, tag(rest, k + 1)) } else { Item(s, xs, p, tag(rest, k + 1)) },
+    }
+}
+
+fn show(b: Bag) -> str {
+    match b {
+        Empty => ".",
+        Item(s, xs, p, rest) => "{s}{xs}{p.name}{p.n} " + show(rest),
+    }
+}
+
+fn main() {
+    let mut t = Nil
+    let mut u = Nil
+    for k in [5, 3, 8, 1, 4, 7, 9, 3, 5] {
+        t = add(t, k)
+        u = put(u, k)
+    }
+    print(keys(t))
+    print(keys(u))
+    // kept and changed: the kept tree as it was
+    let before = t
+    let after = add(t, 6)
+    print(keys(before))
+    print(keys(after))
+    let before2 = u
+    let after2 = put(u, 2)
+    print(keys(before2))
+    print(keys(after2))
+    // a subtree held elsewhere too
+    let sub = match after { Bin(a, _, _) => a, Nil => Nil }
+    let after3 = add(after, 0)
+    print(keys(sub))
+    print(keys(after3))
+    print(keys(cut(after3, 3)))
+    print(keys(cut(before, 8)))
+    print(keys(before))
+    let mut many = Nil
+    for i in ⍳ 2000 {
+        many = add(many, (i * 7919) % 2003)
+    }
+    print(≢ keys(many))
+    print(+/ keys(many))
+    let b = Item("a", [1], P { name: "p", n: 1 }, Item("b", [], P { name: "q", n: 2 }, Item("c", [2, 3], P { name: "r", n: 3 }, Empty)))
+    let b1 = tag(b, 2)
+    print(show(b))
+    print(show(b1))
+    print(show(tag(b1, 3)))
+}
