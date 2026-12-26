@@ -105,8 +105,11 @@ struct Lower<'a> {
     rets: u32,
     /// The parameters the function takes over (owned, [`Op::Take`]): a
     /// `match` on one rebuilding the variant it matched writes the new
-    /// fields into the matched node ([`Lower::reuse_arm`]).
+    /// fields into the matched node ([`Lower::rebuilt`]).
     taken: Vec<Val>,
+    /// The builds of a variant that write into the node a `match` arm
+    /// matched ([`Lower::rebuilt`]), each with that node.
+    rebuild: Vec<(*const Expr, Val)>,
     /// The short lists of a length known only when running bound by a
     /// `let` ([`Lower::counted_let`]): each a value kept in registers,
     /// its length then its numbers (see [`crate::Change::Short`]).
@@ -193,7 +196,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new() };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new(), rebuild: Vec::new() };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     for (i, (name, t)) in params.iter().enumerate() {
@@ -415,51 +418,45 @@ impl Lower<'_> {
         Some(out)
     }
 
-    /// An arm's body, its pattern's names bound: [`Lower::reuse_arm`]'s
-    /// node written again in place, else the body as any expression.
+    /// An arm's body, its pattern's names bound. Where the arm takes apart
+    /// a node the function took over and builds the same variant again
+    /// ([`Lower::rebuilt`]), those builds write into the matched node.
     fn arm_body(&mut self, r: &mut Region, v: Val, vt: Ty, arm: &Arm) -> Option<Val> {
-        if let Some(x) = self.reuse_arm(r, v, vt, arm) {
-            return Some(x);
-        }
-        self.expr(r, &arm.body)
+        let sites = self.rebuilt(v, vt, arm);
+        let n = sites.len();
+        self.rebuild.extend(sites);
+        let x = self.expr(r, &arm.body);
+        self.rebuild.truncate(self.rebuild.len() - n);
+        x
     }
 
-    /// `Bin(a, v, b) [if …] => Bin(add(a, k), v, b)` on a node the function
-    /// took over (a parameter, owned): the arm takes the variant apart into
-    /// names and builds the same variant again, as many fields, so the new
-    /// fields are written into the matched node ([`Op::With`] with its
-    /// variant): in place when it is held once (no node made, none freed;
-    /// the fields written anew taken out of it first, so a child handed on
-    /// is held once too), else on a copy. The old path's `reuse_match`.
-    /// None (nothing emitted) when the arm is not of that shape.
-    fn reuse_arm(&mut self, r: &mut Region, v: Val, vt: Ty, arm: &Arm) -> Option<Val> {
+    /// `Bin(a, v, b) [if …] => … Bin(…) …` on a node the function took over
+    /// (a parameter, owned): the builds of the variant the arm matched, as
+    /// many fields, that give the arm's value in any of its branches (an
+    /// `if`'s, a `match`'s inside it, a block's last expression: see
+    /// [`crate::tail_exprs`]). Each is made an [`Op::With`] on the matched
+    /// node with its variant ([`Lower::make_variant`]): the new fields
+    /// written into it in place when it is held once (no node made, none
+    /// freed; the fields written anew taken out of it first, so a child
+    /// handed on is held once too), else on a copy. On each path through
+    /// the arm one build at most, its last use of the node. The old path's
+    /// `reuse_match`, in any branch.
+    fn rebuilt(&self, v: Val, vt: Ty, arm: &Arm) -> Vec<(*const Expr, Val)> {
         if !self.taken.contains(&v) {
-            return None;
+            return Vec::new();
         }
-        let Pattern::Variant { path, args: pats, .. } = &arm.pat else { return None };
-        if pats.is_empty() || !pats.iter().all(|a| matches!(a, Pattern::Bind(..) | Pattern::Wild(_))) {
-            return None;
+        let Pattern::Variant { path, args: pats, .. } = &arm.pat else { return Vec::new() };
+        let Some((tid, vi, _)) = self.variant_pat(vt, path) else { return Vec::new() };
+        if pats.is_empty() {
+            return Vec::new();
         }
-        let ExprKind::Call { callee, args } = &arm.body.kind else { return None };
-        let (tid, vi, inst) = self.variant_pat(vt, path)?;
-        let (t2, v2, _) = self.variant_named(callee, vt)?;
-        if (t2, v2) != (tid, vi) || args.len() != pats.len() || self.ty(&arm.body)? != vt {
-            return None;
-        }
-        // (every field's value of its field's type, as `make_variant` asks,
-        // checked before anything is emitted)
-        for (k, x) in args.iter().enumerate() {
-            let ft = self.variant_field_ty(tid, inst, vi, k)?;
-            if matches!(x.kind, ExprKind::Named { .. }) || self.ty(x)? != ft {
-                return None;
-            }
-        }
-        let mut fields = Vec::new();
-        for (k, x) in args.iter().enumerate() {
-            fields.push((k as u32, self.expr(r, x)?));
-        }
-        let moves = vec![false; fields.len()];
-        Some(self.emit(r, vt, Op::With { base: v, tid, var: Some(vi as u32), fields, moved: false, moves, changes: Vec::new() }, arm.body.span))
+        let mut tails = Vec::new();
+        crate::tail_exprs(&arm.body, &mut tails);
+        tails
+            .into_iter()
+            .filter(|x| matches!(&x.kind, ExprKind::Call { callee, args } if args.len() == pats.len() && matches!(&callee.kind, ExprKind::Path(q) if matches!(self.p.lookup(self.module, q), Some(Resolved::Variant(t, w)) if (t, w) == (tid, vi)))))
+            .map(|x| (x as *const Expr, v))
+            .collect()
     }
 
     /// Whether `v` matches `arm`: its pattern's test, then its guard (if
@@ -776,6 +773,14 @@ impl Lower<'_> {
             fields.push(self.expr(r, x)?);
         }
         let moves = vec![false; fields.len()];
+        // (a build of the variant a `match` arm matched on a node the
+        // function took over: written into that node, see `rebuilt`)
+        if let Some(&(_, base)) = self.rebuild.iter().rev().find(|s| std::ptr::eq(s.0, e))
+            && self.types[base.0 as usize] == ty
+        {
+            let fields = fields.into_iter().enumerate().map(|(k, x)| (k as u32, x)).collect();
+            return Some(self.emit(r, ty, Op::With { base, tid, var: Some(vi as u32), fields, moved: false, moves, changes: Vec::new() }, e.span));
+        }
         Some(self.emit(r, ty, Op::Record { tid, var: Some(vi as u32), fields, moves }, e.span))
     }
 

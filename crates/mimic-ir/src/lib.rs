@@ -417,6 +417,36 @@ pub fn own_union(p: &mimic_check::Program, t: mimic_check::types::Ty) -> bool {
     matches!(td.decl.kind, mimic_syntax::ast::TypeKind::Union(_)) && p.mods[td.module].package != "std" && unions()
 }
 
+/// The expressions that give `e`'s value, through the blocks, `if`
+/// branches and `match` arms that hand their value on (`if c { A } else
+/// { match x { _ => B } }`: `A` and `B`), not into a lambda. Where a
+/// `match` arm may build again the node it matched, written in place
+/// (`Node(l, v, r) => if k < v { Node(insert(l, k), v, r) } else { … }`).
+pub fn tail_exprs<'e>(e: &'e mimic_syntax::ast::Expr, out: &mut Vec<&'e mimic_syntax::ast::Expr>) {
+    use mimic_syntax::ast::ExprKind;
+    match &e.kind {
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+            if let Some(t) = b.tail.as_deref() {
+                tail_exprs(t, out);
+            }
+        }
+        ExprKind::If { then, els, .. } => {
+            if let Some(t) = then.tail.as_deref() {
+                tail_exprs(t, out);
+            }
+            if let Some(x) = els.as_deref() {
+                tail_exprs(x, out);
+            }
+        }
+        ExprKind::Match { arms, .. } => {
+            for a in arms {
+                tail_exprs(&a.body, out);
+            }
+        }
+        _ => out.push(e),
+    }
+}
+
 /// Whether the IR takes the program's own unions (`MIMIC_IR_UNIONS=0`:
 /// not, to compare).
 fn unions() -> bool {
