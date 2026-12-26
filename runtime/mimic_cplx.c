@@ -334,7 +334,8 @@ mim_val *mim_std_math_abs(mim_val *z) {
     if (IS_CPLX(z->dtype)) return mim_float(hypot(re, im));
     if (IS_FLOAT(z->dtype)) return z->dtype == MIM_F32 ? mim_float32(fabs(re)) : mim_float(fabs(re));
     int64_t x = geti(z, 0);
-    return z->dtype == MIM_I32 ? mim_int32(x < 0 ? -x : x) : mim_int(x < 0 ? -x : x);
+    if (x < 0 && !dt_unsigned(z->dtype)) x = -x;
+    return IS_SIZED(z->dtype) ? mim_intk(z->dtype, x) : mim_int(x);
 }
 
 /* eᶻ and the principal square root (the one with a real part ≥ 0) */

@@ -59,7 +59,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             return Ok(None);
         }
         let spec = self.spec(k)?;
-        if !matches!(spec.ret, Ty::I64 | Ty::F64 | Ty::Bool | Ty::I32 | Ty::F32) || spec.params.len() != d.params.len() {
+        if !matches!(spec.ret, Ty::I64 | Ty::F64 | Ty::Bool | Ty::I32 | Ty::F32 | Ty::Int(_)) || spec.params.len() != d.params.len() {
             return Ok(None);
         }
         let mut dims = Vec::new();

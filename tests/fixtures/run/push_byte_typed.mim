@@ -1,0 +1,22 @@
+module main
+
+// a byte pushed onto bytes (a u8, or a number written in the program from 0
+// to 255) gives bytes: a list grown in a loop stays a list of bytes, grown
+// in place
+
+fn grow(n: i64) -> [u8] {
+    let mut data = bytes::from([])
+    for i in 0 ‥ n {
+        let b: u8 = (i * 7) & 255
+        data = push(data, b)
+    }
+    push(data, 255)
+}
+
+fn main() {
+    let d = grow(80000)
+    print(≢ d)
+    print(d ↑ 5)
+    print(d ▷ +/)
+    print(d[≢ d - 1])
+}

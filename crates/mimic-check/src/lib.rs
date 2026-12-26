@@ -949,7 +949,9 @@ pub fn type_code(t: &Type) -> Result<i32, Diag> {
         },
         Type::Array(inner, s) | Type::Sized(inner, _, s) => match &**inner {
             Type::Named(n, _) if n == "u8" => 10, // TY_BYTES
-            Type::Named(n, _) if matches!(n.as_str(), "i8" | "i16" | "i32" | "i64" | "u16" | "u32" | "u64" | "isize" | "usize" | "cptr") => 6,
+            // (lists of a sized type: TY_SIZEDVEC plus its dtype)
+            Type::Named(n, _) if matches!(n.as_str(), "i8" | "i16" | "u16" | "u32" | "u64") => 96 + types::Ik::of_name(n).map_or(0, |k| k.dtype()),
+            Type::Named(n, _) if matches!(n.as_str(), "i32" | "i64" | "isize" | "usize" | "cptr") => 6,
             Type::Named(n, _) if matches!(n.as_str(), "f32" | "f64") => 7,
             Type::Named(n, _) if n == "bool" => 8,
             Type::Named(n, _) if matches!(n.as_str(), "c64" | "c128") => 16,

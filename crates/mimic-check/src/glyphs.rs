@@ -214,7 +214,7 @@ fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) {
         Prim::IndexOf if one(b) => "__glyph_index_of_one",
         Prim::IndexOf => "__glyph_index_of",
         // one index: an element, as `xs[i]`
-        Prim::Select if matches!(b, Ty::I64 | Ty::I32) => {
+        Prim::Select if b.is_int() => {
             let i = args.pop().unwrap();
             let xs = args.pop().unwrap();
             e.kind = ExprKind::Index { base: Box::new(xs), index: Box::new(i) };
@@ -247,7 +247,7 @@ fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) {
         Prim::Rotate => "__glyph_rotate",
         Prim::Encode if matches!(b, Ty::Arr(..)) => "__glyph_encode_each",
         Prim::Encode => "__glyph_encode",
-        Prim::Decode if matches!(a, Ty::I64 | Ty::I32) => "__glyph_decode_base",
+        Prim::Decode if a.is_int() => "__glyph_decode_base",
         Prim::Decode => "__glyph_decode_mixed",
         Prim::Sqrt => "__glyph_sqrt",
         // the runtime's structural equality, NaN equal to nothing

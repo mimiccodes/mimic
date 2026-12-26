@@ -543,7 +543,7 @@ mim_val *mim_std_string(mim_val *v) {
     }
     /* a whole number: its digits straight into the text (no buffer of the
      * heap's grown and freed for each one) */
-    if (v && v->rank == 0 && (v->dtype == MIM_I64 || v->dtype == MIM_I32 || v->dtype == MIM_U8)) {
+    if (v && v->rank == 0 && IS_INTDT(v->dtype) && v->dtype != MIM_U64) {
         char buf[24];
         return mim_str(buf, (int64_t)fmt_i64(buf, geti(v, 0)));
     }
@@ -820,7 +820,7 @@ mim_val *mim_std_push_own(mim_val *xs, mim_val *x) {
         return xs;
     }
     /* an integer that is a byte onto bytes: stays bytes, in place */
-    if (own_plain(xs) && xs->dtype == MIM_U8 && x && x->rank == 0 && (x->dtype == MIM_I64 || x->dtype == MIM_I32) && geti(x, 0) >= 0 && geti(x, 0) <= 255) {
+    if (own_plain(xs) && xs->dtype == MIM_U8 && x && x->rank == 0 && IS_INTDT(x->dtype) && geti(x, 0) >= 0 && geti(x, 0) <= 255) {
         int64_t n = xs->len, b = geti(x, 0);
         xs = grow_owned(xs, n + 1);
         ((uint8_t *)xs->data)[n] = (uint8_t)b;
@@ -957,11 +957,20 @@ mim_val *mim_push_f64_own(mim_val *xs, double v) {
 /* xs (owned) as a list of i64 held once, of one dimension: as it is when
  * it already is, else a copy (released): what a loop keeping the list's
  * length in registers starts from (codegen's ir_loop) */
+/* n i64s copied by a loop the compiler vectorises, not a call of the C
+ * library's memcpy (on Windows the DLL's, slower for this than SSE loads
+ * and stores: coins copies its 24 MB list per coin) */
+__attribute__((no_builtin("memcpy"))) static void copy_i64(int64_t *restrict d, const int64_t *restrict s, int64_t n) {
+    for (int64_t k = 0; k < n; k++) d[k] = s[k];
+}
+
 mim_val *mim_own_i64(mim_val *xs) {
     if (own_plain(xs) && xs->dtype == MIM_I64) return xs;
     int64_t n = xs ? xs->len : 0;
     mim_val *r = mim_alloc_vec(MIM_I64, n);
-    for (int64_t k = 0; k < n; k++) ((int64_t *)r->data)[k] = geti(xs, k);
+    if (n > 0 && xs->dtype == MIM_I64) copy_i64((int64_t *)r->data, (const int64_t *)xs->data, n); /* (held elsewhere: one copy) */
+    else
+        for (int64_t k = 0; k < n; k++) ((int64_t *)r->data)[k] = geti(xs, k);
     mim_release(xs);
     return r;
 }
@@ -1168,7 +1177,7 @@ mim_val *mim_loop_list(mim_val *xs, int32_t dt, int64_t *len) {
 }
 
 mim_val *mim_std_put_own(mim_val *xs, mim_val *k, mim_val *v) {
-    if (own_plain(xs) && v != xs && k && k->rank == 0 && (k->dtype == MIM_I64 || k->dtype == MIM_I32) && v && v->rank == 0 && v->dtype == xs->dtype) {
+    if (own_plain(xs) && v != xs && k && k->rank == 0 && IS_INTDT(k->dtype) && v && v->rank == 0 && v->dtype == xs->dtype) {
         int64_t i = geti(k, 0);
         if (i >= 0 && i < xs->len) {
             memcpy((char *)xs->data + (size_t)i * elsize(xs->dtype), v->data, elsize(xs->dtype));
@@ -1650,6 +1659,17 @@ static mim_val *sort_numbers(mim_val *xs) {
         }
         return r;
     }
+    if (IS_SIZED(xs->dtype)) { /* i8 … u64: as keys that keep their order, radix sorted */
+        const uint64_t top = (uint64_t)1 << 63;
+        uint64_t flip = dt_unsigned(xs->dtype) ? 0 : top;
+        uint64_t *k = (uint64_t *)malloc(sizeof(uint64_t) * (size_t)(n ? n : 1));
+        for (int64_t i = 0; i < n; i++) k[i] = (uint64_t)geti(xs, i) ^ flip;
+        radix_sort_keys(k, n);
+        mim_val *r = alloc(xs->dtype, 1, n);
+        for (int64_t i = 0; i < n; i++) seti(r, i, (int64_t)(k[i] ^ flip));
+        free(k);
+        return r;
+    }
     if (xs->dtype == MIM_U8 || xs->dtype == MIM_BOOL) { /* counting */
         int64_t count[256] = {0};
         const uint8_t *s = (const uint8_t *)xs->data;
@@ -1895,7 +1915,7 @@ static inline uint64_t hash_str(const char *p, int64_t n) {
 static uint64_t hash_val(const mim_val *v) {
     if (!v) mim_panic("map key: missing value");
     if (is_str(v)) return hash_str((const char *)v->data, v->len);
-    if (v->rank == 0 && (v->dtype == MIM_I64 || v->dtype == MIM_BOOL || v->dtype == MIM_CHAR || v->dtype == MIM_I32))
+    if (v->rank == 0 && (v->dtype == MIM_I64 || v->dtype == MIM_BOOL || v->dtype == MIM_CHAR || IS_INTDT(v->dtype)))
         return hash_i64(v->dtype == MIM_I64 ? *(const int64_t *)v->data : geti(v, 0)); /* (an i32 key equals the i64 of its value) */
     if (v->rank == 0 && IS_FLOAT(v->dtype)) return hash_f64(getf(v, 0)); /* (an f32 key hashes as its value) */
     char buf[128];
@@ -3533,7 +3553,7 @@ static mim_val *sort_index_dir(mim_val *keys, int desc, const char *what) {
         mim_panic(buf);
     }
     int64_t n = keys->len;
-    int ints = keys->dtype == MIM_I64 || keys->dtype == MIM_U8 || keys->dtype == MIM_I32 || keys->dtype == MIM_BOOL;
+    int ints = (IS_INTDT(keys->dtype) && keys->dtype != MIM_U64) || keys->dtype == MIM_BOOL;
     int floats = keys->dtype == MIM_F64 || keys->dtype == MIM_F32;
     /* floats sort as integers that keep their order (negatives: every bit
      * but the sign flipped; -0 as 0, equal as compared), unless one is NaN,
