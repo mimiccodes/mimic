@@ -13,7 +13,7 @@
 //! (anything may call it), one exported to C, a mutable variable, a
 //! pattern's binding, a record type a decoder makes (`json::decode[T]`).
 
-use mimic_check::types::{El, Key, Spec, Ty, id, obj_tid};
+use mimic_check::types::{El, Key, Spec, Ty, id, obj_tid, tuple_elems};
 use mimic_check::{FnId, FnKind, Program, Resolved};
 use mimic_syntax::ast::{BinOp, Block, Expr, ExprKind, InterpPart, Stmt, Type, UnOp};
 use mimic_syntax::glyphs::Prim;
@@ -57,6 +57,8 @@ pub(crate) enum FKey {
     Num(FnId, usize),
     Field(u32, usize),
     Ret(FnId),
+    /// a list part of a function's tuple result (`-> ([i64], i64)`)
+    RetPart(FnId, usize),
     /// a `let` of a list (by statement), as the code generator binds it
     Let(usize),
 }
@@ -138,6 +140,90 @@ impl Walk<'_> {
         names.contains(&func.name.as_str()) && self.p.mods[func.module].package != self.p.root_package
     }
 
+    /// The numbers a condition leaves its variables when it holds
+    /// (`holds`) or does not: `dr > ¯3 and dr < 2` leaves `dr` −2 … 1 in
+    /// the branch it guards. Comparisons of a variable known to be a number
+    /// with a number of known range, joined by `and` (when it holds) or
+    /// `or` (when it does not); anything else narrows nothing. A branch no
+    /// value can reach leaves its variable no numbers (it adds nothing).
+    fn narrowed(&self, cond: &Expr, env: &[(String, Bind)], holds: bool, depth: u32) -> Vec<(String, Bind)> {
+        let ExprKind::Binary { op, lhs, rhs } = &cond.kind else { return Vec::new() };
+        match (op, holds) {
+            (BinOp::And, true) | (BinOp::Or, false) => {
+                let mut out = self.narrowed(lhs, env, holds, depth);
+                let mut inner = env.to_vec();
+                inner.extend(out.iter().cloned());
+                out.extend(self.narrowed(rhs, &inner, holds, depth));
+                return out;
+            }
+            (BinOp::And | BinOp::Or, _) => return Vec::new(),
+            _ => {}
+        }
+        // (`x op c`, or `c op x` turned around)
+        let flip = |o: BinOp| match o {
+            BinOp::Lt => BinOp::Gt,
+            BinOp::Le => BinOp::Ge,
+            BinOp::Gt => BinOp::Lt,
+            BinOp::Ge => BinOp::Le,
+            o => o,
+        };
+        let var = |x: &Expr| match &x.kind {
+            ExprKind::Path(p) if p.len() == 1 => match Self::lookup(env, &p[0]) {
+                Some(Bind::Num(r)) => Some((p[0].clone(), *r)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (name, cur, op, other) = match (var(lhs), var(rhs)) {
+            (Some((n, r)), _) => (n, r, *op, rhs),
+            (None, Some((n, r))) => (n, r, flip(*op), lhs),
+            _ => return Vec::new(),
+        };
+        let E::R(cl, ch) = self.num(other, env, depth) else { return Vec::new() };
+        let (lo, hi) = match cur {
+            E::R(a, b) => (a, b),
+            E::Top => (i64::MIN, i64::MAX),
+            E::Bot => return Vec::new(),
+        };
+        // the comparison as it is when the branch is taken
+        let op = if holds {
+            op
+        } else {
+            match op {
+                BinOp::Lt => BinOp::Ge,
+                BinOp::Le => BinOp::Gt,
+                BinOp::Gt => BinOp::Le,
+                BinOp::Ge => BinOp::Lt,
+                BinOp::Ne => BinOp::Eq,
+                _ => return Vec::new(),
+            }
+        };
+        let (lo, hi) = match op {
+            BinOp::Lt => (lo, hi.min(ch.saturating_sub(1))),
+            BinOp::Le => (lo, hi.min(ch)),
+            BinOp::Gt => (lo.max(cl.saturating_add(1)), hi),
+            BinOp::Ge => (lo.max(cl), hi),
+            BinOp::Eq => (lo.max(cl), hi.min(ch)),
+            _ => return Vec::new(),
+        };
+        let r = if lo > hi {
+            E::Bot
+        } else if lo == i64::MIN && hi == i64::MAX {
+            E::Top
+        } else {
+            E::R(lo, hi)
+        };
+        vec![(name, Bind::Num(r))]
+    }
+
+    /// `env` with what `cond` leaves its variables in the branch taken
+    /// when it holds (or does not).
+    fn branch_env(&self, cond: &Expr, env: &[(String, Bind)], holds: bool, depth: u32) -> Vec<(String, Bind)> {
+        let mut out = env.to_vec();
+        out.extend(self.narrowed(cond, env, holds, depth));
+        out
+    }
+
     /// The range of a number.
     fn num(&self, e: &Expr, env: &[(String, Bind)], depth: u32) -> E {
         match &e.kind {
@@ -168,7 +254,7 @@ impl Walk<'_> {
             ExprKind::Index { base, .. } => self.list(base, env, depth),
             ExprKind::Prim { prim: Prim::Len, .. } => E::R(0, i64::MAX),
             ExprKind::Block(b) => self.block_num(b, env, depth),
-            ExprKind::If { then, els: Some(els), .. } => self.block_num(then, env, depth).join(self.num(els, env, depth)),
+            ExprKind::If { cond, then, els: Some(els) } => self.block_num(then, &self.branch_env(cond, env, true, depth), depth).join(self.num(els, &self.branch_env(cond, env, false, depth), depth)),
             // a function of numbers: its body, its parameters the arguments'
             // ranges (`fn p() -> i64 { 1000000007 }`, `rotl(x, 7)` ending in
             // `& 0xFFFFFFFF`)
@@ -268,7 +354,15 @@ impl Walk<'_> {
                             _ => Bind::Other,
                         })
                         .collect(),
-                    _ => vec![Bind::Other; names.len()],
+                    // a tuple a call or an `if` gives: its list parts
+                    _ => match self.ty(value) {
+                        Ty::Tup(t) => tuple_elems(t)
+                            .iter()
+                            .enumerate()
+                            .map(|(k, pt)| if int_list(*pt) { Bind::List(self.part(value, k, env, depth)) } else { Bind::Other })
+                            .collect(),
+                        _ => vec![Bind::Other; names.len()],
+                    },
                 };
                 for (n, b) in names.iter().zip(parts) {
                     env.push((n.clone(), b));
@@ -277,6 +371,43 @@ impl Walk<'_> {
             }
             Stmt::Expr(_) => true,
             _ => false,
+        }
+    }
+
+    /// The range of the numbers of part `k` (a list) of a tuple `e`.
+    fn part(&self, e: &Expr, k: usize, env: &[(String, Bind)], depth: u32) -> E {
+        match &e.kind {
+            ExprKind::Tuple(xs) => xs.get(k).map_or(E::Top, |x| if int_list(self.ty(x)) { self.list(x, env, depth) } else { E::Top }),
+            ExprKind::Block(b) => {
+                let mut env = env.to_vec();
+                for s in &b.stmts {
+                    if !self.bind(s, &mut env, depth) {
+                        return E::Top;
+                    }
+                }
+                b.tail.as_ref().map_or(E::Top, |t| self.part(t, k, &env, depth))
+            }
+            ExprKind::If { cond, then, els: Some(els) } => {
+                let t = self.branch_env(cond, env, true, depth);
+                let f = self.branch_env(cond, env, false, depth);
+                let a = {
+                    let mut env = t;
+                    let mut ok = true;
+                    for s in &then.stmts {
+                        if !self.bind(s, &mut env, depth) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok { then.tail.as_ref().map_or(E::Top, |x| self.part(x, k, &env, depth)) } else { E::Top }
+                };
+                a.join(self.part(els, k, &f, depth))
+            }
+            ExprKind::Call { callee, .. } => match self.callee(callee, env) {
+                Some(f) if matches!(self.p.fns[f].kind, FnKind::User(_)) && self.p.mods[self.p.fns[f].module].package != "std" => self.fact(FKey::RetPart(f, k)),
+                _ => E::Top,
+            },
+            _ => E::Top,
         }
     }
 
@@ -309,7 +440,7 @@ impl Walk<'_> {
                 _ => E::Top,
             },
             ExprKind::Block(b) => self.block_list(b, env, depth),
-            ExprKind::If { then, els: Some(els), .. } => self.block_list(then, env, depth).join(self.list(els, env, depth)),
+            ExprKind::If { cond, then, els: Some(els) } => self.block_list(then, &self.branch_env(cond, env, true, depth), depth).join(self.list(els, &self.branch_env(cond, env, false, depth), depth)),
             ExprKind::Call { callee, args } => {
                 // `put`, `push`, `concat`: the prelude's (unless the program
                 // has its own of that name)
@@ -404,6 +535,15 @@ impl Walk<'_> {
     fn result(&mut self, e: &Expr, env: &[(String, Bind)]) {
         let r = if int_list(self.spec.ret) { self.list(e, env, DEPTH) } else { E::Top };
         self.add(FKey::Ret(self.fid), r);
+        // (a tuple's list parts, each)
+        if let Ty::Tup(t) = self.spec.ret {
+            for (k, pt) in tuple_elems(t).iter().enumerate() {
+                if int_list(*pt) {
+                    let r = self.part(e, k, env, DEPTH);
+                    self.add(FKey::RetPart(self.fid, k), r);
+                }
+            }
+        }
     }
 
     fn visit(&mut self, e: &Expr, env: &mut Vec<(String, Bind)>) {
@@ -497,9 +637,12 @@ impl Walk<'_> {
             ExprKind::Block(b) | ExprKind::Unsafe(b) => self.visit_block(b, env),
             ExprKind::If { cond, then, els } => {
                 self.visit(cond, env);
-                self.visit_block(then, env);
+                // (each branch with what the condition leaves its variables)
+                let mut t = self.branch_env(cond, env, true, DEPTH);
+                self.visit_block(then, &mut t);
                 if let Some(x) = els {
-                    self.visit(x, env);
+                    let mut f = self.branch_env(cond, env, false, DEPTH);
+                    self.visit(x, &mut f);
                 }
             }
             ExprKind::Match { scrut, arms } => {
@@ -793,6 +936,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
                 FKey::Num(f, i) => format!("number {} #{i}: {v:?}", name(*f)),
                 FKey::Field(t, k) => format!("field {}.{k}: {v:?}", p.types.get(*t as usize).map_or("?", |d| d.name.as_str())),
                 FKey::Ret(f) => format!("result {}: {v:?}", name(*f)),
+                FKey::RetPart(f, k) => format!("result {} part {k}: {v:?}", name(*f)),
                 FKey::Let(_) => String::new(),
             })
             .filter(|l| !l.is_empty() && !l.contains("std::"))
