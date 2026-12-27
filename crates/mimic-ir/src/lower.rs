@@ -30,6 +30,11 @@ struct Lazy {
     expr: *const Expr,
     uses: Vec<(String, Val, Ty)>,
     deps: Vec<usize>,
+    /// Computed only where it is read, on the right of an `and` / `or`
+    /// ([`Lower::sink_lazy`]): not one the old path fuses into what reads
+    /// it, so never expanded into the IR's own maps; what reads it is left
+    /// to the old path with it.
+    sunk: bool,
 }
 
 struct Lower<'a> {
@@ -2470,7 +2475,7 @@ impl Lower<'_> {
             return false;
         }
         let k = self.lazies.len() as u32;
-        self.lazies.push(Lazy { name: name.to_string(), ty: t, expr: value as *const Expr, uses, deps });
+        self.lazies.push(Lazy { name: name.to_string(), ty: t, expr: value as *const Expr, uses, deps, sunk: true });
         self.env.push((name.to_string(), Val(LAZY + k), t));
         true
     }
@@ -2516,7 +2521,7 @@ impl Lower<'_> {
         }
         let k = self.lazies.len() as u32;
         let t = self.ty(value).unwrap_or(Ty::Unit);
-        self.lazies.push(Lazy { name: name.to_string(), ty: t, expr: value as *const Expr, uses, deps });
+        self.lazies.push(Lazy { name: name.to_string(), ty: t, expr: value as *const Expr, uses, deps, sunk: false });
         self.env.push((name.to_string(), Val(LAZY + k), t));
         true
     }
@@ -3025,6 +3030,9 @@ impl Lower<'_> {
             ExprKind::Path(p) if p.len() == 1 && self.env.iter().rev().find(|(n, ..)| *n == p[0]).is_some_and(|(_, v, _)| v.0 >= LAZY) => {
                 let k = self.env.iter().rev().find(|(n, ..)| *n == p[0]).map(|(_, v, _)| (v.0 - LAZY) as usize)?;
                 let z = &self.lazies[k];
+                if z.sunk {
+                    return None;
+                }
                 let (expr, uses, deps) = (z.expr, z.uses.clone(), z.deps.clone());
                 let mark = self.env.len();
                 self.env.extend(uses);

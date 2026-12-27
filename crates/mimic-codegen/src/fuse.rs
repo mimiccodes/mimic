@@ -2167,7 +2167,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 self.scopes.push(locals);
                 let mark = self.lazies.len();
-                self.lazies.extend(lazies.iter().cloned());
+                let sunk_mark = self.sunk.len();
+                self.install_lazies(lazies);
                 // (in a body inlined in the IR: with that function's types)
                 let saved = match *ctx {
                     0 => None,
@@ -2185,6 +2186,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     (self.cur_spec, self.cur_mod, self.cur_fid) = (spec, m, f);
                 }
                 self.lazies.truncate(mark);
+                self.sunk.truncate(sunk_mark);
                 self.scopes.pop();
                 node?
             }
