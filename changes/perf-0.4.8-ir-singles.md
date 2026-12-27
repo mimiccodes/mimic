@@ -1,0 +1,3 @@
+Changed
+- A `let` the old path computes only where it is read, once, on the right of an `and` / `or` (`gridcheck`'s `let cols = …` before `rows_ok(g) and all(cols ¨ once_each)`) no longer sends its function to the old code generator: the Mimic IR keeps it as a lazy let, computed where it is read, only when that side runs.
+- A call inside a lambda handed a list its callee takes over (`[1 10 50] ¨ (p => select(xs, p))`) no longer counts as an expression taking over the IR's variable: each call of the lambda is handed a reference of its own (`select`'s `main`). `tests/fixtures/run/ir_sink_lambda_takes.mim`.
