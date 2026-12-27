@@ -1023,6 +1023,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.loop_open(*var, *index, *count, done.as_ref(), step)?;
                     self.ir_index = *index;
                     let mimic_ir::Ty::Rec(Ty::Obj(t)) = i.ty else { return Err("internal compiler error: a loop carrying numbers not over a record".into()) };
+                    let t = mimic_check::types::obj_tid(t) as u32;
                     let kinds = self.reg_fields(t as usize).ok_or("internal compiler error: a record loop's fields not kept in registers")?;
                     let from = self.reg_recs[&init.0].clone();
                     let ex = extra.iter().map(|x| get(vals, *x)).collect::<R<Vec<_>>>()?;
@@ -3272,12 +3273,12 @@ impl<'ctx> Cg<'ctx, '_> {
             x => x,
         };
         let rec = match i.ty {
-            mimic_ir::Ty::Rec(Ty::Obj(t)) if self.in_place_ok() && mimic_ir::reg_loops().1 && mimic_ir::record_in_registers(*var, i.ty, done.as_ref(), step) => self.reg_fields(t as usize),
+            mimic_ir::Ty::Rec(Ty::Obj(t)) if self.in_place_ok() && mimic_ir::reg_loops().1 && mimic_ir::record_in_registers(*var, i.ty, done.as_ref(), step) => self.reg_fields(mimic_check::types::obj_tid(t)),
             _ => None,
         };
         let v = if let Some(kinds) = rec {
             let mimic_ir::Ty::Rec(Ty::Obj(t)) = i.ty else { unreachable!() };
-            self.ir_loop_rec(f, t as usize, kinds, init, None, &ex, *var, count, done.as_ref(), step, vals)?.0
+            self.ir_loop_rec(f, mimic_check::types::obj_tid(t), kinds, init, None, &ex, *var, count, done.as_ref(), step, vals)?.0
         } else if !extra.is_empty() {
             return Err("internal compiler error: a loop carrying numbers not kept in registers".into());
         } else if self.in_place_ok() && mimic_ir::reg_loops().0 && mimic_ir::list_in_registers(*var, i.ty, done.as_ref(), step) {

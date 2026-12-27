@@ -442,6 +442,11 @@ impl Ty {
             // the heap: its declared type; a field read of known length is
             // left to the old path, its type not the declared one)
             C::Obj(id) if mimic_check::types::obj_args(id).is_empty() && matches!(p.types[mimic_check::types::obj_tid(id)].decl.kind, mimic_syntax::ast::TypeKind::Record(_)) => Ty::Rec(C::Obj(mimic_check::types::obj_tid(id) as u32)),
+            // (an instance of a generic record, `LU[[f64 × _ × _]]`, every
+            // argument known: the same record on the heap, its fields of
+            // the parameters' types held as the old path holds them (see
+            // [`rec_field`]). Its shape, if any, dropped as for a plain one)
+            C::Obj(id) if generic_record(p, id) => Ty::Rec(mimic_check::types::obj(mimic_check::types::obj_tid(id), &mimic_check::types::obj_args(id))),
             // (a tuple holding a list or a record: a tuple on the heap, as
             // the old path makes one, its parts read as a record's fields)
             C::Tup(_) if heap_tuple(p, t).is_some() => Ty::Rec(t),
@@ -465,12 +470,44 @@ impl Ty {
     }
 }
 
+/// Whether `id` is an instance of a generic record whose every type
+/// argument is known (not dynamic) and of a type the IR has.
+fn generic_record(p: &mimic_check::Program, id: u32) -> bool {
+    let args = mimic_check::types::obj_args(id);
+    !args.is_empty()
+        && matches!(p.types[mimic_check::types::obj_tid(id)].decl.kind, mimic_syntax::ast::TypeKind::Record(_))
+        && args.iter().all(|a| !matches!(a, mimic_check::types::Ty::Dyn | mimic_check::types::Ty::Never) && Ty::of(p, *a).is_some())
+}
+
+/// The declared record type behind a record on the heap (`Ty::Rec`), an
+/// instance of a generic one or not, and the checker's type of its field
+/// `k` (a type parameter's argument for a field of that parameter).
+pub fn rec_field(p: &mimic_check::Program, id: u32, k: usize) -> Option<(usize, mimic_check::types::Ty)> {
+    let tid = mimic_check::types::obj_tid(id);
+    let td = &p.types[tid];
+    let mimic_syntax::ast::TypeKind::Record(fs) = &td.decl.kind else { return None };
+    let ft = &fs.get(k)?.1;
+    let t = if mimic_check::types::obj_args(id).is_empty() { mimic_check::types::ann_in(p, td.module, ft)? } else { mimic_check::types::field_type(p, tid, mimic_check::types::Ty::Obj(id), ft) };
+    (!matches!(t, mimic_check::types::Ty::Dyn | mimic_check::types::Ty::Never)).then_some((tid, t))
+}
+
 /// Whether `t` is a union of the program's own (not the standard
 /// library's): `type Op = Push(i64) | Add | Table([i64])`, `Tree[i64]`.
 pub fn own_union(p: &mimic_check::Program, t: mimic_check::types::Ty) -> bool {
     let mimic_check::types::Ty::Obj(id) = t else { return false };
     let td = &p.types[mimic_check::types::obj_tid(id)];
-    matches!(td.decl.kind, mimic_syntax::ast::TypeKind::Union(_)) && p.mods[td.module].package != "std" && unions()
+    // (the standard library's too, `ui::Node[Msg]`, but for `Option` and
+    // `Result`, which [`option_or_result`] takes; every type argument known)
+    matches!(td.decl.kind, mimic_syntax::ast::TypeKind::Union(_))
+        && (p.mods[td.module].package != "std" || (std_unions() && !matches!(td.decl.name.as_str(), "Option" | "Result") && mimic_check::types::obj_args(id).iter().all(|a| !matches!(a, mimic_check::types::Ty::Dyn | mimic_check::types::Ty::Never))))
+        && unions()
+}
+
+/// Whether the IR takes the standard library's unions as the program's own
+/// (`MIMIC_IR_STD_UNIONS=0`: not, to compare).
+pub fn std_unions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_STD_UNIONS").as_deref() != Ok("0"))
 }
 
 /// The expressions that give `e`'s value, through the blocks, `if`
