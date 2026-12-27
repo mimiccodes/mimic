@@ -33,6 +33,24 @@ fn takes(r: &Region, n: u32) -> bool {
     r.insts.iter().any(|i| matches!(i.op, Op::Take(m) if m == n) || i.op.regions().into_iter().any(|g| takes(g, n)))
 }
 
+impl<'ctx> Cg<'ctx, '_> {
+    /// The lazy lets an embedded expression reads, as the old path holds
+    /// them: one it fuses where it is read (an array expression) a lazy
+    /// let; any other (a `let` computed only on the right of an `and` /
+    /// `or`, the IR's `sink_lazy`) computed where it is read, as the old
+    /// path's own such lets (`sunk`).
+    pub(crate) fn install_lazies(&mut self, lazies: &[(String, *const mimic_syntax::ast::Expr)]) {
+        for (name, e) in lazies {
+            // SAFETY: the syntax tree outlives the compile
+            if self.is_fae(unsafe { &**e }) {
+                self.lazies.push((name.clone(), *e));
+            } else {
+                self.sunk.push((name.clone(), *e));
+            }
+        }
+    }
+}
+
 /// The regions whose result is the function's: its body, and the branches
 /// of an `if` that is the result of one of these (each branch of a `match`
 /// lowered as `if`s). In the version giving a tuple as parts, a tuple made
@@ -1166,7 +1184,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.scopes.push(locals);
                     // the lazy lets it reads: fused where it reads them
                     let lazy_mark = self.lazies.len();
-                    self.lazies.extend(lazies.iter().cloned());
+                    let sunk_mark = self.sunk.len();
+                    self.install_lazies(lazies);
                     // (`chars(s)` handed to a function reading it as a view:
                     // the text itself where it is ASCII, see chars.rs)
                     let chars_j = if self.prelude_call(e, "chars").is_some() && !self.ir_dual.contains(&i.dst.0) { self.ir_chars_use(&f.body, r, i) } else { None };
@@ -1195,6 +1214,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     };
                     self.dual = saved_dual;
                     self.lazies.truncate(lazy_mark);
+                    self.sunk.truncate(sunk_mark);
                     self.scopes.pop();
                     // (`[:]` given a typed map's type: made typed)
                     let out = self.typed_map_lit(out?, e, ty)?;
