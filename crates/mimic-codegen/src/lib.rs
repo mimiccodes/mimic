@@ -2512,6 +2512,19 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(b.build_select(inline, c, i64t.const_int(INLINE_CLASSES, false), "class").s()?.into_int_value())
     }
 
+    /// The payload bytes of the pool block a text of `bytes` payload bytes
+    /// takes: 16, 64 or 256 up to 256 bytes (texts keep these classes, as
+    /// the runtime's class_of gives them), then as [`Self::pool_room`].
+    pub(crate) fn text_pool_room(&self, bytes: IntValue<'ctx>) -> R<IntValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let b = &self.b;
+        let wide = self.pool_room(bytes)?;
+        let le = |n: u64| b.build_int_compare(IntPredicate::ULE, bytes, i64t.const_int(n, false), "");
+        let r = b.build_select(le(256).s()?, i64t.const_int(256, false), wide, "").s()?.into_int_value();
+        let r = b.build_select(le(64).s()?, i64t.const_int(64, false), r, "").s()?.into_int_value();
+        Ok(b.build_select(le(16).s()?, i64t.const_int(16, false), r, "text_room").s()?.into_int_value())
+    }
+
     /// The payload bytes of the runtime's pool block that a value of
     /// `bytes` payload bytes takes (16-byte steps to 256, then 64-byte steps
     /// to 512 and 128-byte steps to 1 KB, as its class_bytes); 0 past them
@@ -2564,6 +2577,13 @@ impl<'ctx> Cg<'ctx, '_> {
             let extra = b.build_int_z_extend(one, i64t, "").s()?;
             let bytes = b.build_int_add(b.build_int_mul(n, es, "").s()?, extra, "bytes").s()?;
             let c = self.size_class_of(&b, bytes)?;
+            // (a text: the classes of 16, 64 and 256 bytes, 0, 3 and 15, as
+            // the runtime's class_of gives them)
+            let is_text = small(3).s()?;
+            let le = |n: u64| b.build_int_compare(IntPredicate::ULE, bytes, i64t.const_int(n, false), "");
+            let coarse = b.build_select(le(64).s()?, i64t.const_int(3, false), b.build_select(le(256).s()?, i64t.const_int(15, false), c, "").s()?.into_int_value(), "").s()?.into_int_value();
+            let coarse = b.build_select(le(16).s()?, i64t.const_zero(), coarse, "").s()?.into_int_value();
+            let c = b.build_select(is_text, coarse, c, "class").s()?.into_int_value();
             let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(INLINE_CLASSES, false), "").s()?;
             // (a profiling build counts every allocation: the runtime's path)
             let fits = if self.profiling { self.ctx.bool_type().const_zero() } else { fits };
@@ -7151,11 +7171,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let room_p = room.into_pointer_value();
         let room = self.b.build_ptr_to_int(room_p, i64t, "").s()?;
         // (none recorded: a text in a pool block, whose size its length
-        // gives, as the runtime's text_room reads it: pool_room, the NUL
-        // counted. pieces' `body + frags[k]` called the runtime for every
-        // piece)
+        // gives, as the runtime's text_room reads it: text_pool_room, the
+        // NUL counted. pieces' `body + frags[k]` called the runtime for
+        // every piece)
         let used = self.b.build_int_add(la, i64t.const_int(1, false), "used").s()?;
-        let pool = self.pool_room(used)?;
+        let pool = self.text_pool_room(used)?;
         let none = self.b.build_is_null(room_p, "").s()?;
         let room = self.b.build_select(none, pool, room, "room").s()?.into_int_value();
         // a text: dtype MIM_CHAR (3), rank 1

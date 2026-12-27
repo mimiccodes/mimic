@@ -159,7 +159,7 @@ typedef struct mim_val {
 #define MIM_FREED_RC ((int64_t)-0x5EED0DEAD)
 #define MIM_FREED_DT 0x7EED
 static void memcheck_hit(const mim_val *v, const char *what);
-static mim_val *memcheck_hold(mim_val *v, size_t bytes, size_t *out_bytes);
+static mim_val *memcheck_hold(mim_val *v, size_t bytes, size_t *out_bytes, int *out_dt);
 #define MEMCHECK(v, what) do { if ((v) && (v)->rc == MIM_FREED_RC) memcheck_hit((v), (what)); } while (0)
 #else
 #define MEMCHECK(v, what) ((void)0)
@@ -1332,12 +1332,21 @@ static void prof_unregister(void) {}
 static void prof_start(const char *path) { (void)path; }
 #endif
 
-/* The size class of a payload, or SIZE_CLASSES when it is bigger. */
-static inline int size_class(size_t bytes) {
-    if (bytes <= 256) return bytes <= 16 ? 0 : (int)((bytes - 1) >> 4);
-    if (bytes <= 512) return 16 + (int)((bytes - 257) >> 6);
-    if (bytes <= POOL_MAX) return 20 + (int)((bytes - 513) >> 7);
-    return SIZE_CLASSES;
+/* The class of each payload size up to 1 KB (SIZE_CLASSES past it), by its 16-byte step
+ * (`(bytes + 15) >> 4`): one load (with the three ranges worked out inline,
+ * clang stopped inlining alloc into mim_str and the like, and url, http_parse
+ * and csv ran 4-8% more instructions). Texts keep the classes of 16, 64 and
+ * 256 bytes up to 256: a text is built by appending to it, in place while
+ * its block has room, and a request line of 90 bytes followed by its headers
+ * took a 96-byte block and was copied at the first append (http_parse made
+ * 34 MB more). The compiler's inline allocator and its in-place appends do
+ * the same (size_class_of, alloc_vec_fn, text_pool_room). */
+static const uint8_t g_class_of[65] = {0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23};
+static const uint8_t g_text_class_of[65] = {0, 0, 3, 3, 3, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23};
+static inline int size_class(size_t bytes) { return bytes <= POOL_MAX ? g_class_of[(bytes + 15) >> 4] : SIZE_CLASSES; }
+static inline int class_of(int dt, size_t bytes) {
+    if (bytes > POOL_MAX) return SIZE_CLASSES;
+    return (dt == MIM_CHAR ? g_text_class_of : g_class_of)[(bytes + 15) >> 4];
 }
 
 /* Payload bytes: vectors of 1-byte elements (text, bytes, truth values) get
@@ -1744,7 +1753,7 @@ static inline mim_val *alloc_init(heap_state *h, mim_val *v, int dtype, int rank
 static __attribute__((noinline)) mim_val *alloc_slow(int dtype, int rank, int64_t len) {
     size_t bytes = payload_bytes(dtype, len);
     heap_state *h = &t_heap;
-    int c = size_class(bytes);
+    int c = class_of(dtype, bytes);
     mim_val *v = NULL;
     if (c >= SIZE_CLASSES) {
         if (t_loop_depth > 0) {
@@ -1772,10 +1781,13 @@ static __attribute__((noinline)) mim_val *alloc_slow(int dtype, int rank, int64_
     return alloc_init(h, v, dtype, rank, len, bytes);
 }
 
-static mim_val *alloc(int dtype, int rank, int64_t len) {
+/* (always inlined: its usual way is a few instructions, and with 24 size
+ * classes clang stopped inlining it into mim_str and the like, a call for
+ * every value made: url, http_parse and csv 4-8% more instructions) */
+static inline __attribute__((always_inline)) mim_val *alloc(int dtype, int rank, int64_t len) {
 #ifndef MIM_COUNT_RC
     size_t bytes = payload_bytes(dtype, len);
-    int c = size_class(bytes);
+    int c = class_of(dtype, bytes);
     if (__builtin_expect(c < SIZE_CLASSES, 1)) {
         heap_state *h = &t_heap;
         mim_val *v = h->free[c];
@@ -1859,10 +1871,10 @@ static __attribute__((noinline)) void free_block_slow(heap_state *h, mim_val *v)
     __atomic_store_n(&lc->n, lc->n - 1, __ATOMIC_RELAXED);
 #ifdef MIM_MEMCHECK
     /* kept, marked, a while; what comes back is an older one to free now */
-    v = memcheck_hold(v, bytes, &bytes);
+    v = memcheck_hold(v, bytes, &bytes, &dt);
     if (!v) return;
 #endif
-    int c = size_class(bytes);
+    int c = class_of(dt, bytes);
     if (c < SIZE_CLASSES) {
         if (h->free_len[c] >= FREE_LIST_CAP) pool_give(h, c);
         *(mim_val **)v = h->free[c];
@@ -1882,7 +1894,7 @@ static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
     int dt = v->dtype;
     /* (a record's or closure's desc is its shape, not a room: those too) */
     if (__builtin_expect(v->rank < 2 && dt != MIM_MAP && (v->desc == NULL || dt == MIM_OBJ || dt == MIM_FN), 1)) {
-        int c = size_class(payload_bytes(dt, v->len));
+        int c = class_of(dt, payload_bytes(dt, v->len));
         if (__builtin_expect(c < SIZE_CLASSES && h->free_len[c] < FREE_LIST_CAP, 1)) {
             padded_count *lc = live_of(h);
             __atomic_store_n(&lc->n, lc->n - 1, __ATOMIC_RELAXED);

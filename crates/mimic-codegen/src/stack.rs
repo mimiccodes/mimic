@@ -177,8 +177,8 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// `acc + char_of(c)`, acc an owned text: the character stored in
     /// place when acc is held once, has room for one more byte (its
-    /// recorded room, or its pool block's (pool_room), the NUL counted, as
-    /// the runtime's text_room reads it) and c is ASCII;
+    /// recorded room, or its pool block's (text_pool_room), the NUL
+    /// counted, as the runtime's text_room reads it) and c is ASCII;
     /// else `mim_text_add_char_own` (a longer character, a text still
     /// shared, a full block). Gives the text, owned. (A word built letter
     /// by letter called the runtime for every letter, and a text of
@@ -202,7 +202,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let ascii = self.b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(0x80, false), "").s()?;
         // the room: recorded, else the pool block's for len + 1 bytes
         let used = self.b.build_int_add(len, i64t.const_int(1, false), "used").s()?;
-        let pool = self.pool_room(used)?;
+        let pool = self.text_pool_room(used)?;
         let pooled = self.b.build_is_null(desc, "").s()?;
         let recorded = self.b.build_ptr_to_int(desc, i64t, "").s()?;
         let room = self.b.build_select(pooled, pool, recorded, "room").s()?.into_int_value();
