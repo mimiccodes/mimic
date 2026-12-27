@@ -349,6 +349,63 @@ pub fn refine(a: Ty, got: Ty) -> Ty {
     }
 }
 
+/// Whether `t` holds a list of numbers anywhere: itself, rows of them, a
+/// tuple's part or a generic record's (`Option[[u8]]`).
+fn holds_num_list(t: Ty) -> bool {
+    match t {
+        Ty::Arr(El::I64 | El::F64 | El::Bool | El::U8 | El::I32 | El::F32 | El::Int(_), _) => true,
+        Ty::Arr(El::Rows(r), _) => holds_num_list(rows_of(r)),
+        Ty::Tup(id) => tuple_elems(id).into_iter().any(holds_num_list),
+        Ty::Obj(id) => obj_args(id).into_iter().any(holds_num_list),
+        _ => false,
+    }
+}
+
+/// A function's result type: its declared type `d` where the body gives
+/// that (`g`), and the body's own type at each list of numbers inside it
+/// (rows, a tuple's part, an `Option`'s value) that the body does not give
+/// as such. The code generator converts a whole list returned (`-> [u8]`
+/// of other whole numbers, `-> [i64]` of a list of unknown type), not one
+/// inside another value, so a declaration taken there unconverted made a
+/// list of one kind typed as another: `-> ([u8], i64)` returning
+/// `(concat(be(n), bs), 2)`, whose `[i64]` part was then read as bytes and
+/// stopped the program. A list of numbers is always of the kind its type
+/// says, which typed reads rely on.
+pub fn ret_kinds(d: Ty, g: Ty) -> Ty {
+    match d {
+        // (a whole list of numbers: as before, converted where returned)
+        Ty::Arr(El::I64 | El::F64 | El::Bool | El::U8 | El::I32 | El::F32 | El::Int(_), _) => d,
+        _ => inner_kinds(d, g),
+    }
+}
+
+fn inner_kinds(d: Ty, g: Ty) -> Ty {
+    if d == g || g == Ty::Never || !holds_num_list(d) {
+        return d;
+    }
+    match (d, g) {
+        (Ty::Tup(a), Ty::Tup(b)) => {
+            let (x, y) = (tuple_elems(a), tuple_elems(b));
+            if x.len() != y.len() {
+                return g;
+            }
+            let r: Vec<Ty> = x.iter().zip(&y).map(|(p, q)| inner_kinds(*p, *q)).collect();
+            Ty::Tup(tuple_id(&r))
+        }
+        (Ty::Obj(a), Ty::Obj(b)) if obj_tid(a) == obj_tid(b) => {
+            let (x, y) = (obj_args(a), obj_args(b));
+            if x.len() != y.len() {
+                return d;
+            }
+            let r: Vec<Ty> = x.iter().zip(&y).map(|(p, q)| inner_kinds(*p, *q)).collect();
+            obj_shaped(obj_tid(a), &r, &obj_lens(a))
+        }
+        (Ty::Arr(El::Rows(r1), _), Ty::Arr(El::Rows(r2), _)) if inner_kinds(rows_of(r1), rows_of(r2)) == rows_of(r1) => d,
+        (Ty::Arr(e1, _), Ty::Arr(e2, _)) if e1 == e2 => d,
+        _ => g,
+    }
+}
+
 /// Bind type parameters by matching annotation `t` against an actual type.
 /// A parameter seen with two different concrete types reports a conflict.
 pub fn unify(p: &Program, module: ModId, t: &Type, got: Ty, params: &[String], env: &mut Vec<(String, Ty)>, conflict: &mut Option<String>) {
@@ -1807,6 +1864,7 @@ impl Infer<'_> {
             }
             let body = w.block(&d.body);
             let mut ret = body.join(w.ret);
+            let gave = ret;
             // a function named where the declared result is a value: `run`
             // where `now` was meant, in `-> R { if k == 0 { run } else { now } }`.
             // A function value is not typed yet (it is dynamic), so the check
@@ -1883,6 +1941,9 @@ impl Infer<'_> {
                     }
                     ret = shaped_ty(shape_el(id), &got);
                 }
+            }
+            if d.ret.is_some() {
+                ret = ret_kinds(ret, gave);
             }
             w.out.ret = ret;
             let out = std::mem::take(&mut w.out);
