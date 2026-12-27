@@ -2484,6 +2484,18 @@ impl Lower<'_> {
         if path.len() == 1 && self.env.iter().any(|(n, ..)| *n == path[0]) {
             return None;
         }
+        // the prelude's `all` / `any` of truth values worked out there
+        // (`all(⍳ n ¨ (i => a[i] == b[i]))`): the old path counts them as they
+        // are computed, stopping at the first that decides, no list made
+        if args.len() == 1
+            && !matches!(args[0].kind, ExprKind::Path(_))
+            && let Some(Resolved::Fn(g)) = self.p.lookup(self.module, path)
+            && matches!(self.p.fns[g].name.as_str(), "all" | "any")
+            && self.p.mods[self.p.fns[g].module].name == "prelude"
+            && self.p.mods[self.p.fns[g].module].package == "std"
+        {
+            return self.embed(r, e);
+        }
         // in a loop's step, a call handed a record: its body in place; in
         // a function's body made a loop, the call of itself: the next state
         let self_tail = self.tail_self.last().is_some_and(|t| matches!(self.p.lookup(self.module, path), Some(Resolved::Fn(g)) if g == t.0));
