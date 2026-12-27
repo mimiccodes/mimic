@@ -334,12 +334,13 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     for f in &c_exports {
         roots.push((*f, vec![Ty::Dyn; p.fns[*f].arity()]));
     }
+    // (a net definition's native fallback calls the versions typed code
+    // made, `dispatch_thunk`: every parameter declared, the declared one,
+    // its arguments converted; else the one whose kinds the arguments have.
+    // A dynamic version only where dynamic code calls the function)
     for f in plan.def_index.keys() {
-        // (every parameter declared: the fallback converts its arguments to
-        // the declared types and calls that version, `declared_key`)
-        match declared_key(p, *f) {
-            Some(k) => roots.push(k),
-            None => roots.push((*f, vec![Ty::Dyn; p.fns[*f].arity()])),
+        if let Some(k) = declared_key(p, *f) {
+            roots.push(k);
         }
     }
     let tinfo = types::infer(p, &roots);
@@ -5049,6 +5050,95 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(f)
     }
 
+    /// The native-table entry of a net definition without a dynamic version:
+    /// each typed version (but the last) whose parameters' kinds a test can
+    /// tell (numbers, truth values, text, lists of numbers, truth values or
+    /// bytes) is called when the arguments are of those kinds; the last is
+    /// called with its arguments converted ([`Self::declared_thunk`]), which
+    /// stops the program naming the argument if one cannot be.
+    fn typed_dispatch(&mut self, fid: usize, kind: Kind) -> R<FunctionValue<'ctx>> {
+        let n = self.p.fns[fid].arity();
+        let mut typed: Vec<Key> = self.specs.keys().filter(|k| k.0 == fid && !k.1.contains(&Ty::Dyn)).cloned().collect();
+        typed.sort_by_key(|k| ty_suffix(&k.1));
+        let last = typed.pop().ok_or("internal compiler error: a net definition no typed code calls")?;
+        // (a number or truth value: the runtime's test, as `dispatch_thunk`'s;
+        // a list: its element kind and rank 1 exactly, as `convert_arg` reads
+        // them, negative codes here)
+        let code = |t: &Ty| match t {
+            Ty::Arr(El::I64, 0) => Some(-1),
+            Ty::Arr(El::F64, 0) => Some(-2),
+            Ty::Arr(El::Bool, 0) => Some(-3),
+            Ty::Arr(El::U8, 0) => Some(-9),
+            Ty::I64 | Ty::F64 | Ty::Bool => Some(type_code(*t)),
+            _ => None,
+        };
+        let tested: Vec<(Key, Vec<i32>)> = typed.into_iter().filter_map(|k| Some((k.clone(), k.1.iter().map(code).collect::<Option<Vec<i32>>>()?))).collect();
+        let fallback = self.declared_thunk(&last, kind)?;
+        if tested.is_empty() {
+            return Ok(fallback);
+        }
+        let mut thunks = Vec::new();
+        for (k, _) in &tested {
+            thunks.push(self.thunk(k, kind)?);
+        }
+        let name = format!("{}$typed", self.p.fns[fid].symbol);
+        let ps: Vec<BasicMetadataTypeEnum> = (0..n).map(|_| self.ptr.into()).collect();
+        let f = self.module.add_function(&name, self.ptr.fn_type(&ps, false), Some(Linkage::Internal));
+        self.in_new_fn(f, |cg| {
+            let args: Vec<BasicMetadataValueEnum> = (0..n).map(|i| f.get_nth_param(i as u32).unwrap().into()).collect();
+            for ((_, codes), t) in tested.iter().zip(&thunks) {
+                let mut ok = cg.ctx.bool_type().const_int(1, false);
+                for (i, c) in codes.iter().enumerate() {
+                    let p = f.get_nth_param(i as u32).unwrap();
+                    let b = if *c > 0 {
+                        let r = cg.call_rt("mim_is_type", &[p.into(), cg.i32c(*c)])?.unwrap().into_int_value();
+                        cg.b.build_int_compare(IntPredicate::NE, r, cg.ctx.i32_type().const_zero(), "").s()?
+                    } else {
+                        cg.list_kind_is(p.into_pointer_value(), (-c - 1) as u64, f)?
+                    };
+                    ok = cg.b.build_and(ok, b, "").s()?;
+                }
+                let yes = cg.ctx.append_basic_block(f, "typed");
+                let no = cg.ctx.append_basic_block(f, "next");
+                cg.b.build_conditional_branch(ok, yes, no).s()?;
+                cg.b.position_at_end(yes);
+                let r = cg.b.build_call(*t, &args, "").s()?.try_as_basic_value().basic().unwrap();
+                cg.b.build_return(Some(&r)).s()?;
+                cg.b.position_at_end(no);
+            }
+            let r = cg.b.build_call(fallback, &args, "").s()?.try_as_basic_value().basic().unwrap();
+            cg.b.build_return(Some(&r)).s()?;
+            Ok(())
+        })?;
+        Ok(f)
+    }
+
+    /// Whether `p` (a value of any type, not null-checked by the caller) is
+    /// a list of rank 1 whose elements are of kind `dt`: its kind and rank
+    /// read as one word, as [`Self::convert_arg`] reads them.
+    fn list_kind_is(&mut self, p: PointerValue<'ctx>, dt: u64, f: FunctionValue<'ctx>) -> R<IntValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let i32t = self.ctx.i32_type();
+        let pre = self.b.get_insert_block().unwrap();
+        let check = self.ctx.append_basic_block(f, "kind_check");
+        let done = self.ctx.append_basic_block(f, "kind_done");
+        let null = self.b.build_is_null(p, "").s()?;
+        self.b.build_conditional_branch(null, done, check).s()?;
+        self.b.position_at_end(check);
+        let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+        let kind_p = self.b.build_struct_gep(hdr, p, 1, "").s()?;
+        let kind = self.b.build_load(i64t, kind_p, "kind").s()?.into_int_value();
+        let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+        let want = if little { (1u64 << 32) | dt } else { (dt << 32) | 1 };
+        let ok = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
+        let check_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let phi = self.b.build_phi(self.ctx.bool_type(), "is_list").s()?;
+        phi.add_incoming(&[(&self.ctx.bool_type().const_zero(), pre), (&ok, check_end)]);
+        Ok(phi.as_basic_value().into_int_value())
+    }
+
     /// The native-table entry for a net definition: dispatch to the typed
     /// specialisation when the run-time arguments fit it, else the dynamic one.
     fn dispatch_thunk(&mut self, fid: usize) -> R<FunctionValue<'ctx>> {
@@ -5061,6 +5151,12 @@ impl<'ctx> Cg<'ctx, '_> {
             && self.specs.contains_key(&dk)
         {
             return self.declared_thunk(&dk, kind);
+        }
+        // no dynamic version (no dynamic code calls it): the versions typed
+        // code made, the first whose kinds the arguments have, else the
+        // last with its arguments converted
+        if !self.specs.contains_key(&dyn_key) {
+            return self.typed_dispatch(fid, kind);
         }
         // the preferred typed specialisation: all-unboxed parameters, deterministic choice
         let mut typed: Vec<&Key> = self.specs.keys().filter(|k| k.0 == fid && !k.1.is_empty() && k.1.iter().all(|t| t.is_unboxed())).collect();
