@@ -126,6 +126,11 @@ struct Lower<'a> {
     /// The views not to make (their keys): the bytes made a list once where
     /// they are named, as without views.
     deny: std::collections::HashSet<usize>,
+    /// The scrutinees of `match (a, b) { … }` written as a tuple of values
+    /// on the heap and others (`(method, path)` of texts): each a marker
+    /// value never made, standing for its parts, which tuple patterns test
+    /// and bind one by one. No tuple is made ([`Lower::match_parts`]).
+    tuples: Vec<(Val, Vec<(Val, Ty)>)>,
 }
 
 /// `let v = b[lo ‥ hi]` of bytes whose every read is `≢ v` or `v[i]`: the
@@ -321,7 +326,7 @@ fn function_with(
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new(), rebuild: Vec::new(), views: Vec::new(), made: Vec::new(), deny: deny.clone() };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new(), rebuild: Vec::new(), views: Vec::new(), made: Vec::new(), deny: deny.clone(), tuples: Vec::new() };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     let mut pvals = Vec::new();
@@ -710,6 +715,21 @@ impl Lower<'_> {
                 }
                 acc
             }
+            Pattern::Tuple(ps, _) if let Some(parts) = self.tuple_parts(v) => {
+                if parts.len() != ps.len() {
+                    return None;
+                }
+                let mut acc: Option<Val> = None;
+                for ((x, pt), sub) in parts.into_iter().zip(ps) {
+                    if let Some(t) = self.test(r, x, pt, sub)? {
+                        acc = Some(match acc {
+                            None => t,
+                            Some(c) => self.emit(r, Ty::Bool, Op::Bin(BinOp::And, c, t), span),
+                        });
+                    }
+                }
+                acc
+            }
             Pattern::Tuple(ps, _) => {
                 let Ty::Agg(t @ mimic_check::types::Ty::Tup(_)) = vt else { return None };
                 let parts = crate::parts(self.p, t)?;
@@ -797,14 +817,22 @@ impl Lower<'_> {
         match pat {
             Pattern::Wild(_) | Pattern::Lit(_) | Pattern::Range { .. } | Pattern::Or(..) => {}
             Pattern::Bind(name, _) => {
-                if self.spec.binds.get(&id(pat)).and_then(|t| Ty::of(self.p, *t)) != Some(vt) {
+                if self.tuple_parts(v).is_some() || self.spec.binds.get(&id(pat)).and_then(|t| Ty::of(self.p, *t)) != Some(vt) {
                     return None;
                 }
                 self.env.push((name.clone(), v, vt));
             }
             Pattern::As(inner, name, _) => {
+                if self.tuple_parts(v).is_some() {
+                    return None;
+                }
                 self.bind(r, v, vt, inner)?;
                 self.env.push((name.clone(), v, vt));
+            }
+            Pattern::Tuple(ps, _) if let Some(parts) = self.tuple_parts(v) => {
+                for ((x, pt), sub) in parts.into_iter().zip(ps) {
+                    self.bind(r, x, pt, sub)?;
+                }
             }
             Pattern::Tuple(ps, _) => {
                 let Ty::Agg(t) = vt else { return None };
@@ -2124,6 +2152,35 @@ impl Lower<'_> {
         v
     }
 
+    /// `match (a, b) { (p, q) => …, _ => … }` where the tuple is written
+    /// out: each part computed once, in order, then the arms tested on the
+    /// parts (a marker value in [`Lower::tuples`] stands for the tuple; a
+    /// pattern naming it whole is not taken).
+    fn match_parts(&mut self, r: &mut Region, e: &Expr, scrut: &Expr, arms: &[Arm], ty: Ty) -> Option<Val> {
+        let ExprKind::Tuple(xs) = &scrut.kind else { return None };
+        if arms.is_empty() || !arms.iter().all(|a| matches!(&a.pat, Pattern::Wild(_)) || matches!(&a.pat, Pattern::Tuple(ps, _) if ps.len() == xs.len())) {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for x in xs {
+            let t = self.ty(x)?;
+            parts.push((self.expr(r, x)?, t));
+        }
+        // (the marker: a value never made, of no type the IR reads)
+        let v = Val(self.next);
+        self.next += 1;
+        self.types.push(Ty::Unit);
+        self.tuples.push((v, parts));
+        let out = self.arms(r, v, Ty::Unit, arms, ty, e);
+        self.tuples.pop();
+        out
+    }
+
+    /// The parts a marker of [`Lower::tuples`] stands for.
+    fn tuple_parts(&self, v: Val) -> Option<Vec<(Val, Ty)>> {
+        self.tuples.iter().rev().find(|(m, _)| *m == v).map(|(_, ps)| ps.clone())
+    }
+
     /// `match v { Some(x) => a, None => b }` (or `Ok(x)`, and `Err(_)`
     /// or `_`) of an `Option` or `Result` on the heap: an `if` on whether
     /// it is `Some`/`Ok`, `x` its value in that arm.
@@ -2979,7 +3036,7 @@ impl Lower<'_> {
     fn record_on_heap(&mut self, r: &mut Region, e: &Expr, ty: Ty) -> Option<Val> {
         let ExprKind::Record { fields, .. } = &e.kind else { return None };
         let Ty::Rec(mimic_check::types::Ty::Obj(id)) = ty else { return None };
-        let tid = id as usize;
+        let tid = mimic_check::types::obj_tid(id);
         let td = &self.p.types[tid];
         let mimic_syntax::ast::TypeKind::Record(fs) = &td.decl.kind else { return None };
         let mut vals: Vec<Option<Val>> = vec![None; fs.len()];
@@ -2988,7 +3045,7 @@ impl Lower<'_> {
             if vals[i].is_some() {
                 return None;
             }
-            let want = Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, &fs[i].1)?)?;
+            let want = Ty::of(self.p, crate::rec_field(self.p, id, i)?.1)?;
             let xt = self.ty(x)?;
             let v = if xt == want {
                 self.expr(r, x)?
@@ -3650,13 +3707,13 @@ impl Lower<'_> {
             // field declares, in declaration order
             ExprKind::Record { fields, .. } if matches!(ty, Ty::Rec(_)) => {
                 let Ty::Rec(mimic_check::types::Ty::Obj(id)) = ty else { return None };
-                let tid = id as usize;
+                let tid = mimic_check::types::obj_tid(id);
                 let td = &self.p.types[tid];
                 let mimic_syntax::ast::TypeKind::Record(fs) = &td.decl.kind else { return None };
                 let mut vals: Vec<Option<Val>> = vec![None; fs.len()];
                 for (n, x, _) in fields {
                     let i = fs.iter().position(|(m, _, _)| m == n)?;
-                    let want = Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, &fs[i].1)?)?;
+                    let want = Ty::of(self.p, crate::rec_field(self.p, id, i)?.1)?;
                     let v = self.expr(r, x)?;
                     if self.types[v.0 as usize] != want {
                         return None;
@@ -3705,14 +3762,15 @@ impl Lower<'_> {
             // a field of a record on the heap, of the type it declares
             ExprKind::Field { base, name } if matches!(self.ty(base)?, Ty::Rec(_)) => {
                 let Ty::Rec(mimic_check::types::Ty::Obj(id)) = self.ty(base)? else { return None };
-                let td = &self.p.types[id as usize];
+                let tid = mimic_check::types::obj_tid(id);
+                let td = &self.p.types[tid];
                 let mimic_syntax::ast::TypeKind::Record(fs) = &td.decl.kind else { return None };
                 let k = fs.iter().position(|(m, _, _)| m == name)?;
-                if Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, &fs[k].1)?)? != ty {
+                if Ty::of(self.p, crate::rec_field(self.p, id, k)?.1)? != ty {
                     return None;
                 }
                 let b = self.expr(r, base)?;
-                Some(self.emit(r, ty, Op::Field { base: b, tid: id as usize, var: None, k: k as u32, borrow: false, take: false }, e.span))
+                Some(self.emit(r, ty, Op::Field { base: b, tid, var: None, k: k as u32, borrow: false, take: false }, e.span))
             }
             // `{ r with f: x, … }` of a record on the heap, each new value of
             // the type its field declares. A list of i64 changed from its own
@@ -3721,7 +3779,7 @@ impl Lower<'_> {
             // field value changing a field of the base: the old path's.
             ExprKind::With { base, fields } if matches!(ty, Ty::Rec(_)) && self.ty(base)? == ty => {
                 let Ty::Rec(mimic_check::types::Ty::Obj(id)) = ty else { return None };
-                let tid = id as usize;
+                let tid = mimic_check::types::obj_tid(id);
                 let td = &self.p.types[tid];
                 let mimic_syntax::ast::TypeKind::Record(fs) = &td.decl.kind else { return None };
                 let bp = match &base.kind {
@@ -3738,7 +3796,7 @@ impl Lower<'_> {
                     let k = fs.iter().position(|(m, _, _)| m == n)?;
                     // (a change of a field the record holds as a list of
                     // i64 or of bytes: a short list's changes are its)
-                    let int_field = Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, &fs[k].1)?).is_some_and(crate::int_list);
+                    let int_field = Ty::of(self.p, crate::rec_field(self.p, id, k)?.1).is_some_and(crate::int_list);
                     // `next: if d == 0 { push(k.next, w) } else { k.next }`:
                     // two updates, one changing the field in place and one
                     // keeping it, chosen by the condition (each branch's own
@@ -3785,7 +3843,7 @@ impl Lower<'_> {
                             return None;
                         }
                     }
-                    let want = Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, &fs[k].1)?)?;
+                    let want = Ty::of(self.p, crate::rec_field(self.p, id, k)?.1)?;
                     // `next: []`: an empty list of the field's type (the
                     // literal alone says nothing of its elements)
                     if matches!(&x.kind, ExprKind::Array(xs) if xs.is_empty()) && matches!(want, Ty::List(_)) && self.ty(x).is_none_or(|t| t == want) {
@@ -3997,6 +4055,9 @@ impl Lower<'_> {
             }
             ExprKind::Call { callee, args } if let Some(var) = self.variant_named(callee, ty) => self.make_variant(r, e, var, args, ty),
             ExprKind::Call { .. } => self.call(r, e, ty),
+            // `match (a, b) { (p, q) => … }` of a tuple written out, not kept
+            // in registers (texts): its parts tested one by one, no tuple made
+            ExprKind::Match { scrut, arms } if matches!(&scrut.kind, ExprKind::Tuple(xs) if xs.len() >= 2) && !matches!(self.ty(scrut), Some(Ty::Agg(_))) => self.match_parts(r, e, scrut, arms, ty),
             // (on a number, a truth value or a value in registers: below)
             ExprKind::Match { scrut, arms } if !matches!(self.ty(scrut), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Agg(_))) && !self.ty(scrut).is_some_and(|t| self.own_union_ty(t) || is_text(t)) => self.match_ok(r, e, scrut, arms, ty),
             // `if has(m, k) { m[k] } else { d }` on a map: kept whole for the

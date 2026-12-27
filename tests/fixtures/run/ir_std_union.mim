@@ -1,0 +1,28 @@
+// A union of the standard library (`ui::Node[M]`, every type argument
+// known) taken by the Mimic IR as the program's own unions are: built,
+// matched by variant, its fields read.
+module main
+
+type Msg = Click(i64) | Quit
+
+fn size(n: ui::Node[Msg]) -> i64 {
+    match n {
+        ui::Elem(tag, attrs, kids) => ≢ tag + ≢ attrs + (kids ¨ size ▷ +/),
+        ui::Txt(t) => ≢ t,
+    }
+}
+
+fn texts(n: ui::Node[Msg]) -> str {
+    match n {
+        ui::Txt(t) => t,
+        ui::Elem(_, _, kids) => join(kids ¨ texts, "/"),
+    }
+}
+
+fn leaf(s: str) -> ui::Node[Msg] { ui::Txt(s) }
+
+fn main() {
+    let page = ui::Elem("div", [], [leaf("hello"), ui::Elem("p", [], [leaf("a"), leaf("bc")]), ui::button("go", on_click: Click(1))])
+    print(size(page))
+    print(texts(page))
+}

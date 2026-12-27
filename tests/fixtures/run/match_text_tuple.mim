@@ -1,0 +1,36 @@
+// A `match` on a tuple of texts written out, `(method, path)`, with text
+// patterns, captures and guards: its parts tested one by one, no tuple made
+// (through the Mimic IR).
+module main
+
+fn route(m: str, p: str) -> str {
+    match (m, p) {
+        ("GET", "/") => "home",
+        ("GET", "/items/{id: i64}") => "item {id + 1}",
+        ("POST", "/items") | ("PUT", "/items") => "made",
+        (x, "/echo/{w}") if x != "GET" => "{x} echo {w}",
+        (_, "/n/{a: i64}/{b: i64}") => "sum {a + b}",
+        _ => "none",
+    }
+}
+
+fn kind(a: str, n: i64) -> i64 {
+    match (a, n) {
+        ("x", 0) => 1,
+        ("x", _) => 2,
+        (_, 0) => 3,
+        _ => 4,
+    }
+}
+
+fn main() {
+    print(route("GET", "/"))
+    print(route("GET", "/items/41"))
+    print(route("POST", "/items"))
+    print(route("PUT", "/items"))
+    print(route("PUT", "/echo/hey"))
+    print(route("GET", "/echo/hey"))
+    print(route("DELETE", "/n/3/4"))
+    print(route("GET", "/nope"))
+    print("{kind("x", 0)} {kind("x", 5)} {kind("y", 0)} {kind("y", 1)}")
+}

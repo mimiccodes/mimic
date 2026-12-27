@@ -1,0 +1,24 @@
+// Instances of generic records (`Box[T]`, the standard `linalg::LU[M]`)
+// taken by the Mimic IR: made, read field by field and changed with `with`.
+module main
+
+type Box[T] = { v: T, n: i64, tag: [i64] }
+
+fn make(xs: [f64]) -> Box[[f64]] { Box { v: xs, n: ≢ xs, tag: [1, 2] } }
+
+fn total(b: Box[[f64]]) -> f64 { +/ b.v + 1.0 * b.n + 1.0 * (+/ b.tag) }
+
+fn grow(b: Box[[f64]], x: f64) -> Box[[f64]] { { b with v: push(b.v, x), n: b.n + 1 } }
+
+fn scalar(b: Box[i64]) -> i64 { b.v * 10 + b.n }
+
+fn main() {
+    let b = make([1.5, 2.5])
+    let c = grow(grow(b, 3.0), 4.0)
+    print("{total(b)} {total(c)} {c.n} {≢ c.v}")
+    print(scalar(Box { v: 7, n: 3, tag: [] }))
+    let a = [[4.0, 3.0], [6.0, 3.0]]
+    let f = linalg::lu(a)
+    let x = linalg::lu_solve(f, [10.0, 12.0])
+    print("{x ¨ (v => math::to_int(math::round(v)))} {f.p}")
+}
