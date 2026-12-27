@@ -1539,6 +1539,12 @@ fn coerce_ty(a: Ty, got: Ty) -> Result<Ty, String> {
         // outside 0 … 255 stopping the program, as `bytes::from`)
         (Ty::Arr(El::U8, _), Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _)) => Ty::Arr(El::U8, 0),
         (Ty::Arr(El::F64 | El::I64, _), Ty::Arr(El::F32 | El::I32 | El::Int(_) | El::U8, _)) => a,
+        // a list of a kind not known bound where a list of numbers is
+        // declared (`let v: [u8] = push(bs, 300)`): the declared list, made
+        // and checked where it is bound (mim_list_as), as one of another
+        // known kind is; it kept the value's unknown type, and its
+        // declaration went unchecked
+        (Ty::Arr(El::I64 | El::F64 | El::Bool | El::U8, _), Ty::Dyn | Ty::Arr(El::Dyn, _)) => a,
         (Ty::Arr(_, _), g) if g != Ty::Dyn && g != Ty::Never => g, // arrays: a check, not a conversion
         (Ty::Arr(_, _), _) => got,
         (scalar, _) => scalar,
