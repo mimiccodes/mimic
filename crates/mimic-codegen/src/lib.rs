@@ -2514,13 +2514,13 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// The payload bytes of the pool block a text of `bytes` payload bytes
     /// takes: 16, 64 or 256 up to 256 bytes (texts keep these classes, as
-    /// the runtime's class_of gives them), then as [`Self::pool_room`].
+    /// the runtime's class_of gives them); past 256, 0 (not known here: the
+    /// runtime's append reads it, as before the finer classes).
     pub(crate) fn text_pool_room(&self, bytes: IntValue<'ctx>) -> R<IntValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         let b = &self.b;
-        let wide = self.pool_room(bytes)?;
         let le = |n: u64| b.build_int_compare(IntPredicate::ULE, bytes, i64t.const_int(n, false), "");
-        let r = b.build_select(le(256).s()?, i64t.const_int(256, false), wide, "").s()?.into_int_value();
+        let r = b.build_select(le(256).s()?, i64t.const_int(256, false), i64t.const_zero(), "").s()?.into_int_value();
         let r = b.build_select(le(64).s()?, i64t.const_int(64, false), r, "").s()?.into_int_value();
         Ok(b.build_select(le(16).s()?, i64t.const_int(16, false), r, "text_room").s()?.into_int_value())
     }
