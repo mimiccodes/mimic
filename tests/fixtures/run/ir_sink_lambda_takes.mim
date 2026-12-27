@@ -1,0 +1,23 @@
+// A `let` read once on the right of an `and` (computed only when that
+// side runs) and a call inside a lambda handed a list the callee takes
+// over: neither sends its function to the old code generator any more.
+module main
+
+fn ok(xs: [i64]) -> bool { +/ xs > 10 }
+
+fn check(g: [[i64]]) -> bool {
+    let cols = ⍳ 3 ¨ (c => g ¨ (row => row[c]))
+    ≢ g == 3 and all(cols ¨ ok)
+}
+
+fn grow(xs: [i64], k: i64) -> i64 {
+    let ys = push(xs, k)
+    +/ ys
+}
+
+fn main() {
+    print(check([[1 2 3] [4 5 6] [7 8 9]]))
+    print(check([[1 2] [3 4]]))
+    let xs = ⍳ 100 ¨ (k => k % 9)
+    print(join([1 10 50] ¨ (p => string(grow(xs, p))), " "))
+}
