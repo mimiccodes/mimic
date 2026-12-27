@@ -1,0 +1,20 @@
+// A matrix chosen by an `if` in a function the Mimic IR takes (the
+// parameter itself in one branch, a product or a call's result in the
+// other) is owned by the `if`, released once: a debug build's leak check
+// found it held once too often.
+module main
+
+fn pick(m, n: i64) { if n == 1 { m } else { m } }
+
+fn power(m, n: i64) {
+    if n == 1 { m }
+    else if n % 2 == 0 { let h = power(m, n div 2); h ⊠ h }
+    else { m ⊠ power(m, n - 1) }
+}
+
+fn main() {
+    let q = [1 1 1 0] ⥊ [2 2]
+    print(pick(q, 1)[0, 0])
+    print(power(q, 10))
+    print(power(q, 31)[0, 1])
+}

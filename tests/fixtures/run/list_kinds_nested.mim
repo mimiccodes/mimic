@@ -1,0 +1,35 @@
+module main
+
+// A list of numbers inside a function's result (rows, a tuple's part, an
+// `Option`'s value) that the body gives as a list of another kind, or of a
+// kind not known: read as it is, not as the declaration's kind (a list of
+// i64 read as bytes stopped the program: "expected a list of numbers").
+
+fn be(n: i64) -> [i64] { [n >> 8 & 255, n & 255] }
+fn bs() -> [u8] { bytes::from([5 6]) }
+
+fn rows() -> [[u8]] { [concat(be(1), bs())] }
+fn opt(n: i64) -> Option[[u8]] { Some(concat(be(n), bs())) }
+fn pair(n: i64) -> ([u8], i64) { (concat(be(n), bs()), 2) }
+fn early(n: i64) -> ([u8], i64) { if n > 0 { return (concat(be(n), bs()), 1) } else { (bs(), 0) } }
+fn made() -> [[u8]] { ⍳ 2 ¨ (i => concat(be(i), bs())) }
+// (the body gives the declared kinds: as before)
+fn same(n: i64) -> ([u8], i64) { (bs(), n) }
+
+fn main() {
+    print(rows()[0][1])
+    match opt(3) {
+        Some(d) => print("{d[1]} {≢ d}"),
+        None => print("none"),
+    }
+    let (p, k) = pair(300)
+    print("{p[0]} {p[1]} {k} {p ▷ +/}")
+    let (e, j) = early(7)
+    print("{e[1]} {j}")
+    let (f, _) = early(0)
+    print(f[1])
+    print(made()[1][1])
+    print(made() ¨ (r => r ▷ +/))
+    let (s, m) = same(4)
+    print("{s[0] + s[1]} {m}")
+}

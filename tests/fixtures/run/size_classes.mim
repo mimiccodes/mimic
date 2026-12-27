@@ -1,0 +1,71 @@
+module main
+
+// Values of every size from 0 to past 1 KB, across the allocator's size
+// classes (16 bytes apart to 256, then 320 … 1024): lists of numbers, of
+// floats, of bytes and of texts grown by push one element at a time and
+// popped back, texts grown a letter at a time, lists made at each length,
+// a stack pushed and popped over each class edge, and lists still shared
+// while another grows from them (they keep their length and elements).
+
+fn ints(n: i64, acc: [i64]) -> [i64] {
+    if n == 0 { acc } else { ints(n - 1, push(acc, n)) }
+}
+
+fn floats(n: i64, acc: [f64]) -> [f64] {
+    if n == 0 { acc } else { floats(n - 1, push(acc, n * 0.5)) }
+}
+
+fn texts(n: i64, acc: [str]) -> [str] {
+    if n == 0 { acc } else { texts(n - 1, push(acc, "t{n}")) }
+}
+
+fn word(n: i64, acc: str) -> str {
+    if n == 0 { acc } else { word(n - 1, acc + char_of(97 + n % 10)) }
+}
+
+fn pop_all(xs: [i64], acc: i64) -> i64 {
+    if ≢ xs == 0 { acc } else { pop_all(xs ↓ ¯1, acc + xs[≢ xs - 1]) }
+}
+
+fn pop_texts(xs: [str], n: i64) -> i64 {
+    if ≢ xs == 0 { n } else { pop_texts(xs ↓ ¯1, n + ≢ xs[≢ xs - 1]) }
+}
+
+// a stack that goes up to `top` and back down, `rounds` times
+fn seesaw(rounds: i64, top: i64, xs: [i64], up: bool, total: i64) -> i64 {
+    if rounds == 0 {
+        total + ≢ xs
+    } else if up {
+        if ≢ xs == top { seesaw(rounds, top, xs, false, total + (xs ▷ +/)) } else { seesaw(rounds, top, push(xs, ≢ xs), true, total) }
+    } else {
+        if ≢ xs == 0 { seesaw(rounds - 1, top, xs, true, total) } else { seesaw(rounds, top, xs ↓ ¯1, false, total) }
+    }
+}
+
+fn main() {
+    // every length up to 300 elements (2,400 bytes): built, summed, popped
+    let sizes = ⍳ 301
+    print(sizes ¨ (n => ints(n, []) ▷ +/) ▷ +/)
+    print(sizes ¨ (n => pop_all(ints(n, []), 0)) ▷ +/)
+    print(sizes ¨ (n => floats(n, []) ▷ +/) ▷ +/)
+    print(sizes ¨ (n => ≢ texts(n, [])) ▷ +/)
+    print(sizes ¨ (n => pop_texts(texts(n, []), 0)) ▷ +/)
+    // bytes and texts of every length to 1,100 (one byte each, the NUL
+    // counted)
+    let lens = ⍳ 1101
+    print(lens ¨ (n => bytes::from(⍳ n ¨ (i => i % 256)) ▷ +/) ▷ +/)
+    print(lens ¨ (n => ≢ word(n, "")) ▷ +/)
+    let w = word(1100, "")
+    print(slice(w, 0, 20))
+    print(slice(w, 1080, 1100))
+    // a stack over each edge: 2, 4, 32, 64, 128 and 129 elements
+    print([2 3 4 5 31 32 33 64 65 128 129 130] ¨ (t => seesaw(3, t, [], true, 0)))
+    // shared: the first list keeps its length while the second grows
+    let a = ints(30, [])
+    let b = push(a, 99)
+    let c = push(b, 100)
+    print("{≢ a} {≢ b} {≢ c} {a[29]} {c[31]}")
+    let t = word(40, "")
+    let u = t + "z"
+    print("{≢ t} {≢ u} {slice(u, 38, 41)}")
+}

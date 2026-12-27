@@ -188,7 +188,13 @@ pub trait Hints {
 /// registers (unless its body passes lists from one embedded expression to
 /// another). Otherwise its embeds only lend
 /// their variables (the old path would move them at their last use: `head +
-/// "\r\n"` appends in place there) and copy what they read in registers.
+/// "\r\n"` appends in place there; [`own`] moves lists, records and such
+/// text into them at their last use) and copy what they read in registers.
+/// Since 0.4.8 ([`embed_all`]) a function only of embedded expressions is
+/// the IR's too, unless one of them hands a list to another: the old path,
+/// compiling the body whole, fuses across them (`nbody`'s `step`) and hands
+/// a text or a list of lists on at its last use (`csv`'s `main`, 8% more
+/// instructions through the IR, measured).
 pub fn worth(f: &Function) -> bool {
     /// `lists`: the embedded expressions' results that are lists
     fn scan(r: &Region, embeds: &mut bool, work: &mut bool, lists: &mut Vec<Val>, chained: &mut bool) {
@@ -236,7 +242,14 @@ pub fn worth(f: &Function) -> bool {
     // Not where the body hands lists from one embedded expression to the
     // next either: `nbody`'s step, its 25 pulls on the stack but split into
     // embeddings, was 16% slower on an Intel Xeon, 5-14% faster elsewhere)
-    !embeds || work || ((regs || !f.stack.is_empty()) && !chained)
+    !embeds || work || ((regs || !f.stack.is_empty()) && !chained) || (embed_all() && !chained)
+}
+
+/// Whether a function whose expressions are all left to the old path is
+/// the IR's anyway (`MIMIC_IR_EMBED_ALL=0`: not, to compare).
+pub fn embed_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_EMBED_ALL").as_deref() != Ok("0"))
 }
 
 pub mod append;
@@ -427,10 +440,10 @@ impl Ty {
             C::I32 => Ty::Int(mimic_check::types::Ik::I32),
             C::Int(k) => Ty::Int(k),
             _ if parts(p, t).is_some() => Ty::Agg(t),
-            // (text, lists of text, of lists, of records and of tuples too:
-            // the IR moves and releases them as any list; reading their
-            // elements is left to the old path)
-            C::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64 | mimic_check::types::El::F32 | mimic_check::types::El::U8 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_) | mimic_check::types::El::Char | mimic_check::types::El::Str | mimic_check::types::El::Rows(_) | mimic_check::types::El::Obj(_) | mimic_check::types::El::Tup(_), 0) => Ty::List(t),
+            // (text, lists of text, of lists, of records, of tuples and of
+            // complex numbers too: the IR moves and releases them as any
+            // list; reading their elements is left to the old path)
+            C::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64 | mimic_check::types::El::F32 | mimic_check::types::El::U8 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_) | mimic_check::types::El::Char | mimic_check::types::El::Str | mimic_check::types::El::Rows(_) | mimic_check::types::El::Obj(_) | mimic_check::types::El::Tup(_) | mimic_check::types::El::C64 | mimic_check::types::El::C128, 0) => Ty::List(t),
             // (a plain record: not an instance of a generic one. A shaped
             // one, built from lists of known length, is the same record on
             // the heap: its declared type; a field read of known length is
