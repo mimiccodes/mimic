@@ -5461,6 +5461,21 @@ mim_val *mim_vec_as(mim_val *v, int32_t dtype) {
         int64_t n = v->len;
         mim_val *r = alloc(dtype, v->rank, n);
         if (v->rank >= 2) set_shape(r, v->rank, SHAPE(v));
+        /* i64s to bytes (the compiler's lists proven bytes, a declared
+         * `[u8]`): every value checked at once (their bits or'd: none
+         * above 255, none negative), then narrowed, both loops vectorised;
+         * a value that does not fit goes the element-by-element way below,
+         * which stops the program naming it */
+        if (dtype == MIM_U8 && v->dtype == MIM_I64) {
+            const int64_t *x = (const int64_t *)v->data;
+            uint64_t all = 0;
+            for (int64_t k = 0; k < n; k++) all |= (uint64_t)x[k];
+            if (all <= 255) {
+                uint8_t *o = (uint8_t *)r->data;
+                for (int64_t k = 0; k < n; k++) o[k] = (uint8_t)x[k];
+                return r;
+            }
+        }
         for (int64_t k = 0; k < n; k++) {
             if (dtype == MIM_F32) ((float *)r->data)[k] = (float)getf(v, k);
             else if (v->dtype == MIM_BOOL || (!IS_FLOAT(v->dtype) && holds_dt(dtype, v->dtype))) seti(r, k, geti(v, k));

@@ -76,6 +76,50 @@ impl Elems {
     pub(crate) fn get(&self, k: FKey) -> Option<Range> {
         self.facts.get(&k).copied().unwrap_or(E::Bot).known()
     }
+
+    /// The lists of whole numbers proven to hold bytes only (every value
+    /// made or handed there 0 … 255): `let`s, parameters, results and the
+    /// list parts of tuple results, of the types `specs` gives them.
+    pub(crate) fn byte_slots(&self, specs: &HashMap<Key, Rc<Spec>>) -> mimic_check::types::ByteSlots {
+        let mut out = mimic_check::types::ByteSlots::default();
+        let byte = |k: FKey| matches!(self.facts.get(&k), Some(E::R(lo, hi)) if *lo >= 0 && *hi <= 255);
+        // (a slot every specialisation of its function types as a list of
+        // whole numbers)
+        let all_ints = |f: FnId, pick: &dyn Fn(&Spec) -> Option<Ty>| {
+            let mut any = false;
+            for (k, s) in specs {
+                if k.0 == f {
+                    any = true;
+                    if !matches!(pick(s), Some(t) if int_list(t)) {
+                        return false;
+                    }
+                }
+            }
+            any
+        };
+        for k in self.facts.keys() {
+            if !byte(*k) {
+                continue;
+            }
+            match *k {
+                FKey::Let(s) => {
+                    if specs.values().any(|sp| sp.lets.get(&s).is_some_and(|t| int_list(*t))) {
+                        out.lets.insert(s);
+                    }
+                }
+                FKey::Param(f, i) if all_ints(f, &|s| s.params.get(i).copied()) => {
+                    out.params.insert((f, i));
+                }
+                FKey::Ret(f) if all_ints(f, &|s| Some(s.ret)) => {
+                    out.rets.insert(f);
+                }
+                // (a list part of a tuple result: not yet, nothing converts a
+                // part where it is returned)
+                _ => {}
+            }
+        }
+        out
+    }
 }
 
 /// A list of integers (the element kinds a range applies to).
@@ -414,6 +458,21 @@ impl Walk<'_> {
         }
     }
 
+    /// The numbers of the lists a list of lists holds: `xs ¨ (x => …)`
+    /// whose function gives a list of integers (anything else unknown).
+    fn inner_lists(&self, e: &Expr, env: &[(String, Bind)], depth: u32) -> E {
+        let ExprKind::Prim { prim: Prim::Each, args } = &e.kind else { return E::Top };
+        let (Some(xs), Some(f)) = (args.first(), args.get(1)) else { return E::Top };
+        let ExprKind::Lambda { params, body } = &f.kind else { return E::Top };
+        if params.len() != 1 || !int_list(self.ty(body)) {
+            return E::Top;
+        }
+        let Some(pr) = self.each_param(xs, env, depth) else { return E::Top };
+        let mut env = env.to_vec();
+        env.push((params[0].clone(), Bind::Num(pr)));
+        self.list(body, &env, depth)
+    }
+
     /// The range of the numbers in a list.
     fn list(&self, e: &Expr, env: &[(String, Bind)], depth: u32) -> E {
         match &e.kind {
@@ -423,6 +482,26 @@ impl Walk<'_> {
             },
             ExprKind::Array(xs) => xs.iter().fold(E::Bot, |a, x| a.join(self.num(x, env, depth))),
             ExprKind::Prim { prim: Prim::Iota, args } => self.iota(args, env, depth),
+            // a part or a selection of a list: its numbers (`xs ⌿ counts`,
+            // `xs ↑ n`, `xs ↓ n`)
+            ExprKind::Prim { prim: Prim::Keep | Prim::Take | Prim::Drop, args } if args.len() == 2 && int_list(self.ty(&args[0])) => self.list(&args[0], env, depth),
+            // `xs ¨ f` of a function of one number: its body, its parameter
+            // the numbers of `xs` (as a call of it is followed)
+            ExprKind::Prim { prim: Prim::Each, args } if args.len() == 2 && matches!(args[1].kind, ExprKind::Path(_)) && depth > 0 => {
+                let Some(f) = self.callee(&args[1], env) else { return E::Top };
+                let FnKind::User(d) = &self.p.fns[f].kind else { return E::Top };
+                if d.params.len() != 1 || self.p.mods[self.p.fns[f].module].package == "std" {
+                    return E::Top;
+                }
+                let Some(pr) = self.each_param(&args[0], env, depth) else { return E::Top };
+                let Some(k) = self.specs.keys().find(|k| k.0 == f && k.1.len() == 1 && k.1[0] == Ty::I64) else { return E::Top };
+                let Some(spec) = self.specs.get(k) else { return E::Top };
+                if spec.ret != Ty::I64 {
+                    return E::Top;
+                }
+                let w = Walk { module: self.p.fns[f].module, fid: f, spec, ..self.shallow() };
+                w.block_num(&d.body, &[(d.params[0].name.clone(), Bind::Num(pr))], depth - 1)
+            }
             ExprKind::Prim { prim: Prim::Each, args } if args.len() == 2 => {
                 let ExprKind::Lambda { params, body } = &args[1].kind else { return E::Top };
                 if params.len() != 1 {
@@ -456,6 +535,9 @@ impl Walk<'_> {
                 {
                     match (path[0].as_str(), args.len()) {
                         ("put", 3) => return self.list(&args[0], env, depth).join(self.num(&args[2], env, depth)),
+                        // the numbers of the lists `xs ¨ (x => …)` makes
+                        ("flatten", 1) => return self.inner_lists(&args[0], env, depth),
+                        ("reverse" | "sort", 1) if int_list(self.ty(&args[0])) => return self.list(&args[0], env, depth),
                         ("push", 2) => return self.list(&args[0], env, depth).join(self.num(&args[1], env, depth)),
                         ("concat", 2) => {
                             let b = if int_list(self.ty(&args[1])) { self.list(&args[1], env, depth) } else { self.num(&args[1], env, depth) };
@@ -503,6 +585,9 @@ impl Walk<'_> {
                 self.visit(value, env);
                 if let Stmt::Let { mutable, value, .. } = s {
                     let e = if !*mutable && int_list(self.ty(value)) { self.list(value, env, DEPTH) } else { E::Top };
+                    if std::env::var("MIMIC_ELEMS").is_ok_and(|v| v == "3") && int_list(self.ty(value)) && let Stmt::Let { name, .. } = s {
+                        eprintln!("mimic: elems: let {name} in {}: {e:?}", self.p.fn_path(self.fid).join("::"));
+                    }
                     self.add(FKey::Let(id(s)), e);
                 }
                 if !self.bind(s, env, DEPTH) {
@@ -997,4 +1082,68 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
         }
     }
     Elems { facts }
+}
+
+/// Where a list crosses into a slot: a call's argument into a parameter, a
+/// function's value (its body's last expression, a `return`) out as its
+/// result, a `let`'s value into its variable.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Cross {
+    Param(FnId, usize),
+    Ret(FnId),
+    /// a `let`'s value (keyed by the statement, as the checker's lets)
+    Let(usize),
+}
+
+/// Every crossing of `specs`, with the specialisation it is in and the
+/// expression crossing. (A `return` in a lambda is counted as its
+/// function's: a slot is only ever dropped for it.)
+pub(crate) fn crossings(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Vec<(Cross, Key, usize)> {
+    let mut out = Vec::new();
+    for (k, s) in specs {
+        let FnKind::User(d) = &p.fns[k.0].kind else { continue };
+        let mut rets: Vec<usize> = Vec::new();
+        let mut lets: Vec<(usize, usize)> = Vec::new();
+        let scan = |b: &Block, rets: &mut Vec<usize>, lets: &mut Vec<(usize, usize)>| {
+            let mut one = |st: &Stmt| match st {
+                Stmt::Return(Some(e), _) => rets.push(id(e)),
+                // (a value built where it is bound, a map, a range, a
+                // literal, is built as the slot's bytes; one handed on, a
+                // call's result, a variable, a choice of lists, is converted)
+                Stmt::Let { value, .. } if !matches!(value.kind, ExprKind::Prim { .. } | ExprKind::Array(_)) => lets.push((id(st), id(value))),
+                _ => {}
+            };
+            for st in &b.stmts {
+                one(st);
+                if let Stmt::While { body, .. } | Stmt::LetElse { els: body, .. } = st {
+                    body.stmts.iter().for_each(&mut one);
+                }
+            }
+        };
+        scan(&d.body, &mut rets, &mut lets);
+        if let Some(t) = &d.body.tail {
+            rets.push(id(t));
+        }
+        d.body.walk(&mut |e| {
+            match &e.kind {
+                ExprKind::Call { args, .. } => {
+                    if let Some(ck) = s.calls.get(&id(e)) {
+                        for (i, a) in args.iter().enumerate() {
+                            out.push((Cross::Param(ck.0, i), k.clone(), id(a)));
+                        }
+                    }
+                }
+                ExprKind::If { then, .. } => scan(then, &mut rets, &mut lets),
+                ExprKind::Block(b) | ExprKind::Unsafe(b) => scan(b, &mut rets, &mut lets),
+                _ => {}
+            }
+        });
+        for r in rets {
+            out.push((Cross::Ret(k.0), k.clone(), r));
+        }
+        for (st, v) in lets {
+            out.push((Cross::Let(st), k.clone(), v));
+        }
+    }
+    out
 }
