@@ -4477,6 +4477,14 @@ impl<'ctx> Cg<'ctx, '_> {
         if matches!((tail, spec.ret), (Some(Ty::Arr(El::U8 | El::I32 | El::Int(_), _)), Ty::Arr(El::I64 | El::F64, _)) | (Some(Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _)), Ty::Arr(El::U8, _))) {
             self.ret_floats = true;
         }
+        // (`-> [u8]` giving a list of a kind not known: made and checked as
+        // it is returned, as a `let` makes it)
+        if let Some(t) = tail
+            && dynish(t)
+            && list_conv(t, spec.ret).is_some()
+        {
+            self.ret_floats = true;
+        }
         self.native_frame = false;
         self.lazy_deep = None;
         self.cur_kind = kind;
@@ -6036,6 +6044,13 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             Stmt::Return(e, _) => {
                 let v = match e {
+                    // (a list of a kind not known returned where a list of
+                    // numbers is declared: made and checked here)
+                    Some(e) if dynish(self.ty_of(e)) && list_conv(self.ty_of(e), self.cur_ret).is_some() => {
+                        let v = self.expr(e)?;
+                        let (t, w) = (self.cur_ret, self.ret_what.clone());
+                        self.convert_slot(v, Ty::Dyn, t, &w)?
+                    }
                     Some(e) => self.expr(e)?,
                     None => self.null(),
                 };
