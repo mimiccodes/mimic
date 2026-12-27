@@ -27,6 +27,7 @@ pub const RUNTIME_WEPOLL_C: &str = include_str!("../../../runtime/third_party/we
 pub const RUNTIME_JSON_C: &str = include_str!("../../../runtime/mimic_json.c");
 pub const RUNTIME_OWN_C: &str = include_str!("../../../runtime/mimic_own.c");
 pub const RUNTIME_CPLX_C: &str = include_str!("../../../runtime/mimic_cplx.c");
+pub const RUNTIME_DEFLATE_C: &str = include_str!("../../../runtime/mimic_deflate.c");
 
 /// What to compile: a whole project, or a single standalone `.mim` file.
 pub enum Input {
@@ -241,6 +242,8 @@ pub extern \"mimic\" {
     fn __concat_axis(xs: any, ys: any, axis: i64) -> any
     // `a ≡ b` (the checker writes it): whole values equal all the way down
     fn __deep_equal(a: any, b: any) -> bool
+    // `b[lo ‥ hi]` of bytes (the checker writes it): those bytes, as bytes
+    fn __bytes_slice(xs: [u8], lo: i64, hi: i64) -> [u8]
     // `3j4` (the parser writes it): a complex number from its two parts
     fn __complex(re: f64, im: f64) -> c128
     fn sort(xs: any) -> any
@@ -1095,7 +1098,7 @@ pub module http {
     }
 }
 
-", include_str!("../../../runtime/math.mim"), include_str!("../../../runtime/linalg.mim"), include_str!("../../../runtime/stats.mim"), include_str!("../../../runtime/hash.mim"), include_str!("../../../runtime/text.mim"), include_str!("../../../runtime/graph.mim"), include_str!("../../../runtime/order.mim"), include_str!("../../../runtime/parse.mim"), include_str!("../../../runtime/compress.mim"), include_str!("../../../runtime/ui.mim"));
+", include_str!("../../../runtime/math.mim"), include_str!("../../../runtime/linalg.mim"), include_str!("../../../runtime/stats.mim"), include_str!("../../../runtime/hash.mim"), include_str!("../../../runtime/text.mim"), include_str!("../../../runtime/graph.mim"), include_str!("../../../runtime/order.mim"), include_str!("../../../runtime/parse.mim"), include_str!("../../../runtime/compress.mim"), include_str!("../../../runtime/color.mim"), include_str!("../../../runtime/ui.mim"));
 
 pub fn prelude_file() -> SourceFile {
     let key = PathBuf::from("<prelude>");
@@ -1556,7 +1559,7 @@ pub fn runtime_object(tc: &Toolchain, target: &Target, release: bool, cpu: Optio
     }
     let base = toolchain::cc(tc, target);
     let base_args: Vec<String> = base.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-    let key = mimic_syntax::fnv1a(format!("{RUNTIME_C}{RUNTIME_H}{RUNTIME_NET_C}{RUNTIME_STD_C}{RUNTIME_SCHED_C}{RUNTIME_IO_C}{RUNTIME_UI_C}{RUNTIME_SOCKET_C}{RUNTIME_JSON_C}{RUNTIME_WINDOW_C}{RUNTIME_GPU_C}{RUNTIME_OWN_C}{RUNTIME_CPLX_C}{RUNTIME_WEPOLL_C}{}{base_args:?}{flags:?}", target.name()).as_bytes());
+    let key = mimic_syntax::fnv1a(format!("{RUNTIME_C}{RUNTIME_H}{RUNTIME_NET_C}{RUNTIME_STD_C}{RUNTIME_SCHED_C}{RUNTIME_IO_C}{RUNTIME_UI_C}{RUNTIME_SOCKET_C}{RUNTIME_JSON_C}{RUNTIME_WINDOW_C}{RUNTIME_GPU_C}{RUNTIME_OWN_C}{RUNTIME_CPLX_C}{RUNTIME_DEFLATE_C}{RUNTIME_WEPOLL_C}{}{base_args:?}{flags:?}", target.name()).as_bytes());
     let dir = packages::cache_dir().join("runtime");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let obj = dir.join(format!("mimic_rt-{}-{key:016x}.o", target.name()));
@@ -1604,6 +1607,7 @@ fn runtime_sources(dir: &Path, key: u64) -> Result<PathBuf, String> {
         ("mimic_gpu.c", RUNTIME_GPU_C),
         ("mimic_own.c", RUNTIME_OWN_C),
         ("mimic_cplx.c", RUNTIME_CPLX_C),
+        ("mimic_deflate.c", RUNTIME_DEFLATE_C),
         ("wepoll.c", RUNTIME_WEPOLL_C),
         ("mimic_rt.h", RUNTIME_H),
     ] {
@@ -2328,7 +2332,7 @@ fn build_key(input: &Input, p: &Program, profile: &Profile, target: &Target, cpu
         text.push_str(&format!("{:?}{:?}", pr.manifest.ffi_link, pr.manifest.ffi_search));
     }
     // switches that change the code made (the IR, parts turned off for tests)
-    for v in ["MIMIC_IR", "MIMIC_IR_ONLY", "MIMIC_DEBUG_DISABLE", "MIMIC_COUNT_RC", "MIMIC_INLINE"] {
+    for v in ["MIMIC_IR", "MIMIC_IR_ONLY", "MIMIC_DEBUG_DISABLE", "MIMIC_COUNT_RC", "MIMIC_INLINE", "MIMIC_LLVM_KEEP"] {
         text.push_str(&format!("|{v}={}", std::env::var(v).unwrap_or_default()));
     }
     let exe = std::env::current_exe().ok().and_then(|e| fs::metadata(e).ok());

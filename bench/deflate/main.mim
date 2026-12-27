@@ -1,0 +1,33 @@
+module main
+
+// deflate: about 3 MB of text-like words (from splitmix64) through
+// compress::zlib at level 6 and compress::gzip at level 1, and both read
+// back (compress::unzlib, compress::gunzip). Prints the input's length, the
+// two compressed lengths, the length read back and the CRC-32 of each read.
+// main.c and main.rs hold the same DEFLATE code; bench/deflate/ref.py does
+// the same with Python's zlib.
+
+fn mix(v: i64) -> i64 {
+    let x1 = (v + 1) * 0x9E3779B97F4A7C15
+    let x2 = (x1 ^ x1 >>> 30) * 0xBF58476D1CE4E5B9
+    let x3 = (x2 ^ x2 >>> 27) * 0x94D049BB133111EB
+    (x3 ^ x3 >>> 31) >>> 1
+}
+
+// word j: w (w0² / 1000 for w0 from 0 … 999, so the short ones come more
+// often) is 2 + w mod 7 letters, then a space or, one time in ten, a newline
+fn word(j: i64) -> [i64] {
+    let w0 = mix(j) % 1000
+    let w = w0 * w0 div 1000
+    let letters = ⍳ (2 + w % 7) ¨ (k => 97 + (w * 31 + k * 17 + w div 7) % 26)
+    push(letters, if mix(j + 7777777) % 10 == 0 { 10 } else { 32 })
+}
+
+fn main() {
+    let data = bytes::from(flatten(⍳ 500000 ¨ word))
+    let z = compress::zlib(data)
+    let g = compress::gzip(data, level: 1)
+    let back = compress::unzlib(z) else { return print("unzlib: an error") }
+    let back2 = compress::gunzip(g) else { return print("gunzip: an error") }
+    print("{≢ data} {≢ z} {≢ g} {≢ back} {hash::crc32(back)} {hash::crc32(back2)}")
+}

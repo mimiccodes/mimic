@@ -1,0 +1,10 @@
+// expect-panic: the bit pattern on line 8 does not match: 2 bytes given, it needs at least 3
+module main
+
+// a plain `let` whose bytes do not match stops the program, saying why
+
+fn main() {
+    let d: [u8] = [1 2]
+    let ⟪a: 8, b: 16⟫ = d
+    print(a + b)
+}

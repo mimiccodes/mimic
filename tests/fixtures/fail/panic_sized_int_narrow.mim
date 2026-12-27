@@ -1,0 +1,12 @@
+// expect-panic: a u16 cannot hold 70000
+module main
+
+// a wider value given where a narrower type is declared is checked: one
+// that does not fit stops the program
+
+fn half(x: u16) -> u16 { x div 2 }
+
+fn main() {
+    let n = 70000
+    print(half(n))
+}

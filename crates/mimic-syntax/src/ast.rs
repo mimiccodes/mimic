@@ -150,6 +150,33 @@ impl Pattern {
     }
 }
 
+/// A dimension of an array's type: `3`, `_` (not known) or a name (`n`),
+/// which says that dimensions of the same name agree and stands for the
+/// size in the function's body.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Dim {
+    Size(u64),
+    Any,
+    Name(String),
+}
+
+impl Dim {
+    /// The size written (0: not known, or a name).
+    pub fn size(&self) -> u64 {
+        if let Dim::Size(n) = self { *n } else { 0 }
+    }
+}
+
+impl std::fmt::Display for Dim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Dim::Size(n) => write!(f, "{n}"),
+            Dim::Any => write!(f, "_"),
+            Dim::Name(n) => write!(f, "{n}"),
+        }
+    }
+}
+
 /// Type annotation: `i64`, `f64`, `str`, `[f64]`, `ptr[u8]`, `cstr`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Type {
@@ -160,8 +187,10 @@ pub enum Type {
     /// `[i64 × 9]`: a list with its length in its type
     Sized(Box<Type>, u64, Span),
     /// `[f64 × _ × _]`, `[i64 × 3 × 3]`: an array of rank 2 or more (made by
-    /// `⥊`), each dimension known (≥ 1) or not (0, written `_`)
-    Shaped(Box<Type>, Vec<u64>, Span),
+    /// `⥊`), each dimension known, not (`_`) or named (`[f64 × n × k]`, in
+    /// a function's parameters and result); of rank 1 only with a name
+    /// (`[f64 × n]`, a list)
+    Shaped(Box<Type>, Vec<Dim>, Span),
     /// `[str: i64]`: a map from keys to values
     Map(Box<Type>, Box<Type>, Span),
     /// `(i64, str)`: a tuple
@@ -192,7 +221,7 @@ impl std::fmt::Display for Type {
             Type::Shaped(t, dims, _) => {
                 write!(f, "[{t}")?;
                 for d in dims {
-                    if *d == 0 { write!(f, " × _")? } else { write!(f, " × {d}")? }
+                    write!(f, " × {d}")?
                 }
                 write!(f, "]")
             }
@@ -669,27 +698,19 @@ impl Block {
     /// Every name this block binds anywhere inside it (lets, lambda and arms
     /// parameters, pattern bindings).
     pub fn bound_names(&self, out: &mut Vec<String>) {
-        for s in &self.stmts {
-            match s {
-                Stmt::Let { name, .. } | Stmt::LetElse { name, .. } => out.push(name.clone()),
-                Stmt::LetTuple { names, .. } => out.extend(names.iter().cloned()),
-                _ => {}
-            }
-            if let Stmt::LetElse { els, .. } = s {
-                els.bound_names(out);
-            }
-            if let Stmt::While { body, .. } = s {
-                body.bound_names(out);
-            }
-        }
+        // (the block's own statements, then every expression inside it
+        // once: a nested block's statements where the walk meets it. A
+        // nested block walked again for each block around it made this
+        // exponential in how deeply blocks nest)
+        self.stmt_names(out);
         self.walk(&mut |e| match &e.kind {
             ExprKind::Lambda { params, .. } => out.extend(params.iter().cloned()),
             ExprKind::Arms { params, body } => {
                 out.extend(params.iter().map(|(n, _)| n.clone()));
-                body.bound_names(out);
+                body.stmt_names(out);
             }
-            ExprKind::Block(b) | ExprKind::Unsafe(b) => b.bound_names(out),
-            ExprKind::If { then, .. } => then.bound_names(out),
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => b.stmt_names(out),
+            ExprKind::If { then, .. } => then.stmt_names(out),
             ExprKind::Match { arms, .. } => {
                 for a in arms {
                     a.pat.bound_names(out);
@@ -697,6 +718,25 @@ impl Block {
             }
             _ => {}
         });
+    }
+
+    /// The names this block's own statements bind, and those of the blocks
+    /// inside its statements (a `let … else`'s, a loop's body), not of the
+    /// blocks inside its expressions.
+    fn stmt_names(&self, out: &mut Vec<String>) {
+        for s in &self.stmts {
+            match s {
+                Stmt::Let { name, .. } | Stmt::LetElse { name, .. } => out.push(name.clone()),
+                Stmt::LetTuple { names, .. } => out.extend(names.iter().cloned()),
+                _ => {}
+            }
+            if let Stmt::LetElse { els, .. } = s {
+                els.stmt_names(out);
+            }
+            if let Stmt::While { body, .. } = s {
+                body.stmt_names(out);
+            }
+        }
     }
 }
 
@@ -728,4 +768,65 @@ impl Pattern {
             _ => {}
         }
     }
+}
+
+/// A color literal, `#ff8800`: `{ let __color: [u8 × 4] = [255 136 0 255]; __color }`,
+/// a list every pass already types and compiles. Given where `[f32 × 4]` or
+/// `[f64 × 4]` is declared it is [`color_floats`] instead.
+pub fn color_expr(c: [u8; 4], span: Span) -> Expr {
+    let xs = c.iter().map(|&b| Expr { kind: ExprKind::Int(b as i64), span }).collect();
+    typed_list("__color", "u8", xs, span)
+}
+
+/// The color literal `e` is (see [`color_expr`]), if it is one.
+pub fn color_of(e: &Expr) -> Option<[u8; 4]> {
+    let ExprKind::Block(b) = &e.kind else { return None };
+    let ([Stmt::Let { name, ty: Some(Type::Sized(el, 4, _)), value, .. }], Some(tail)) = (b.stmts.as_slice(), &b.tail) else { return None };
+    if !name.starts_with("__color") || !matches!(&**el, Type::Named(n, _) if n == "u8") || !matches!(&tail.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == *name) {
+        return None;
+    }
+    let ExprKind::Array(xs) = &value.kind else { return None };
+    let mut out = [0u8; 4];
+    for (o, x) in out.iter_mut().zip(xs) {
+        let ExprKind::Int(v) = x.kind else { return None };
+        *o = v as u8;
+    }
+    (xs.len() == 4).then_some(out)
+}
+
+/// The color `c` as four floats from 0 to 1 (each byte ÷ 255), of the
+/// element type `el` (`f32` or `f64`).
+pub fn color_floats(c: [u8; 4], el: &str, span: Span) -> Expr {
+    let xs = c.iter().map(|&b| Expr { kind: ExprKind::Float(b as f64 / 255.0), span }).collect();
+    typed_list("__colorf", el, xs, span)
+}
+
+/// Whether `t` declares four floats (`[f32 × 4]`, `[f64 × 4]`): its
+/// element type's name.
+pub fn float4(t: &Type) -> Option<&str> {
+    match t {
+        Type::Sized(el, 4, _) => match &**el {
+            Type::Named(n, _) if n == "f32" || n == "f64" => Some(n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn typed_list(prefix: &str, el: &str, xs: Vec<Expr>, span: Span) -> Expr {
+    let tmp = format!("{prefix}{}", span.start);
+    let ty = Type::Sized(Box::new(Type::Named(el.into(), span)), 4, span);
+    let bind = Stmt::Let { name: tmp.clone(), mutable: false, ty: Some(ty), value: Expr { kind: ExprKind::Array(xs), span }, span };
+    let tail = Expr { kind: ExprKind::Path(vec![tmp]), span };
+    Expr { kind: ExprKind::Block(Block { stmts: vec![bind], tail: Some(Box::new(tail)), span }), span }
+}
+
+/// A swizzle's indices: `xzy` is `[0, 2, 1]`, `rgb` is `[0, 1, 2]`. One to
+/// four letters, all of `xyzw` or all of `rgba` (repeats allowed).
+pub fn swizzle(name: &str) -> Option<Vec<usize>> {
+    let n = name.chars().count();
+    if !(1..=4).contains(&n) {
+        return None;
+    }
+    ["xyzw", "rgba"].iter().find_map(|set| name.chars().map(|c| set.find(c)).collect::<Option<Vec<usize>>>())
 }

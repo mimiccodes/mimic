@@ -74,6 +74,21 @@ fn wanted(p: &Program) -> HashSet<usize> {
 /// found (every specialisation of a function: where they disagree, the
 /// generic form, which works for any).
 pub fn lower(p: &mut Program, info: &TypeInfo) {
+    // color literals where four floats are declared: floats ÷ 255
+    if !info.colors.is_empty() {
+        for f in &mut p.fns {
+            let FnKind::User(d) = &mut f.kind else { continue };
+            d.body.walk_mut(&mut |e| {
+                if let Some(&wide) = info.colors.get(&id(e))
+                    && let Some(c) = color_of(e)
+                {
+                    *e = color_floats(c, if wide { "f64" } else { "f32" }, e.span);
+                }
+            });
+        }
+    }
+    // first, as they move only expressions no later rewrite asks for
+    small_vectors(p, info);
     let want = wanted(p);
     if want.is_empty() {
         return;
@@ -214,7 +229,7 @@ fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) {
         Prim::IndexOf if one(b) => "__glyph_index_of_one",
         Prim::IndexOf => "__glyph_index_of",
         // one index: an element, as `xs[i]`
-        Prim::Select if matches!(b, Ty::I64 | Ty::I32) => {
+        Prim::Select if b.is_int() => {
             let i = args.pop().unwrap();
             let xs = args.pop().unwrap();
             e.kind = ExprKind::Index { base: Box::new(xs), index: Box::new(i) };
@@ -247,7 +262,7 @@ fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) {
         Prim::Rotate => "__glyph_rotate",
         Prim::Encode if matches!(b, Ty::Arr(..)) => "__glyph_encode_each",
         Prim::Encode => "__glyph_encode",
-        Prim::Decode if matches!(a, Ty::I64 | Ty::I32) => "__glyph_decode_base",
+        Prim::Decode if a.is_int() => "__glyph_decode_base",
         Prim::Decode => "__glyph_decode_mixed",
         Prim::Sqrt => "__glyph_sqrt",
         // the runtime's structural equality, NaN equal to nothing
@@ -285,4 +300,166 @@ fn concat_columns(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) -> bool {
     args.pop();
     callee.kind = ExprKind::Path(vec!["__concat_columns".into()]);
     true
+}
+
+/// Swizzles (`v.zyx`, `v.xy = w`) as indices, and the arguments of `ui::`
+/// functions given as before 0.4.7 (a color as text, a size as a number)
+/// converted (see [`crate::types::UiArg`]).
+fn small_vectors(p: &mut Program, info: &TypeInfo) {
+    let mut want = HashSet::new();
+    for f in &p.fns {
+        let FnKind::User(d) = &f.kind else { continue };
+        d.body.walk(&mut |e| match &e.kind {
+            ExprKind::Field { base, name } if swizzle(name).is_some() => {
+                want.insert(id(&**base));
+            }
+            ExprKind::With { base, fields } if fields.iter().all(|(f, _, _)| swizzle(f).is_some()) => {
+                want.insert(id(&**base));
+            }
+            _ => {}
+        });
+    }
+    // what a swizzle reads: a list of numbers in every specialisation, its
+    // elements' type when they agree
+    let mut lists: HashMap<usize, Option<El>> = HashMap::new();
+    let mut not_list: HashSet<usize> = HashSet::new();
+    for s in info.specs.values() {
+        for (&k, &t) in &s.exprs {
+            if !want.contains(&k) {
+                continue;
+            }
+            match t {
+                Ty::Arr(el, _) if crate::types::numeric_el(el) => {
+                    lists.entry(k).and_modify(|u| if *u != Some(el) { *u = None }).or_insert(Some(el));
+                }
+                Ty::Never => {}
+                _ => {
+                    not_list.insert(k);
+                }
+            }
+        }
+    }
+    lists.retain(|k, _| !not_list.contains(k));
+    let mut fresh = 0usize;
+    for f in &mut p.fns {
+        let FnKind::User(d) = &mut f.kind else { continue };
+        d.body.walk_mut(&mut |e| swizzles(e, &lists, &mut fresh));
+    }
+    if !info.ui_args.is_empty() {
+        for fid in 0..p.fns.len() {
+            let m = &p.mods[p.fns[fid].module];
+            let inside = m.name == "ui" && m.package == "std";
+            let FnKind::User(d) = &mut p.fns[fid].kind else { continue };
+            let path = |n: &str, span: Span| Expr { kind: ExprKind::Path(if inside { vec![n.into()] } else { vec!["ui".into(), n.into()] }), span };
+            let mut fresh = 0usize;
+            d.body.walk_mut(&mut |e| {
+                // a size as a number: so many pixels
+                if info.ui_args.get(&id(e)) == Some(&crate::types::UiArg::Pixels) {
+                    let span = e.span;
+                    let arg = std::mem::replace(e, Expr { kind: ExprKind::Int(0), span });
+                    e.kind = ExprKind::Call { callee: Box::new(path("px", span)), args: vec![arg] };
+                    return;
+                }
+                // a call given colors as text: each read by `__color_of_text`,
+                // and the node made given, by `__css_text`, the text that is
+                // no color it reads, for the page's CSS (as before 0.4.7)
+                let span = e.span;
+                let ExprKind::Call { args, .. } = &mut e.kind else { return };
+                let mut lets = Vec::new();
+                let mut texts = Vec::new();
+                for a in args.iter_mut() {
+                    let Some(crate::types::UiArg::TextColor(prop)) = info.ui_args.get(&id(&*a)).copied() else { continue };
+                    let sp = a.span;
+                    let t = if matches!(&a.kind, ExprKind::Str(_)) || matches!(&a.kind, ExprKind::Path(p) if p.len() == 1) {
+                        a.clone()
+                    } else {
+                        fresh += 1;
+                        let n = format!("__uicolor{}_{fresh}", sp.start);
+                        let v = std::mem::replace(a, Expr { kind: ExprKind::Int(0), span: sp });
+                        lets.push(Stmt::Let { name: n.clone(), mutable: false, ty: None, value: v, span: sp });
+                        Expr { kind: ExprKind::Path(vec![n]), span: sp }
+                    };
+                    *a = Expr { kind: ExprKind::Call { callee: Box::new(path("__color_of_text", sp)), args: vec![t.clone()] }, span: sp };
+                    texts.push((prop, t));
+                }
+                if texts.is_empty() {
+                    return;
+                }
+                let mut node = std::mem::replace(e, Expr { kind: ExprKind::Int(0), span });
+                for (prop, t) in texts {
+                    let prop = Expr { kind: ExprKind::Str(prop.into()), span };
+                    node = Expr { kind: ExprKind::Call { callee: Box::new(path("__css_text", span)), args: vec![node, prop, t] }, span };
+                }
+                *e = if lets.is_empty() { node } else { Expr { kind: ExprKind::Block(Block { stmts: lets, tail: Some(Box::new(node)), span }), span } };
+            });
+        }
+    }
+}
+
+/// `v.zyx` as `[v[2] v[1] v[0]]` and `{ v with xy: w }` as
+/// `put(put(v, 0, w[0]), 1, w[1])`, on a list of numbers (`lists`: what a
+/// swizzle reads, its elements' type when known). Indices written as
+/// numbers: on a short list in registers, the elements themselves.
+fn swizzles(e: &mut Expr, lists: &HashMap<usize, Option<El>>, fresh: &mut usize) {
+    let span = e.span;
+    let path = |n: &str| Expr { kind: ExprKind::Path(vec![n.to_string()]), span };
+    let int = |i: usize| Expr { kind: ExprKind::Int(i as i64), span };
+    let at = |b: &Expr, i: usize| Expr { kind: ExprKind::Index { base: Box::new(b.clone()), index: Box::new(int(i)) }, span };
+    // a name for `x` (itself when it is one), the `let` that binds it
+    fn name(x: Expr, what: &str, lets: &mut Vec<Stmt>, fresh: &mut usize) -> Expr {
+        if matches!(&x.kind, ExprKind::Path(p) if p.len() == 1) {
+            return x;
+        }
+        let span = x.span;
+        *fresh += 1;
+        let n = format!("__sw{what}{}_{}", span.start, *fresh);
+        lets.push(Stmt::Let { name: n.clone(), mutable: false, ty: None, value: x, span });
+        Expr { kind: ExprKind::Path(vec![n]), span }
+    }
+    match &mut e.kind {
+        ExprKind::Field { base, name: field } => {
+            let (Some(el), Some(ix)) = (lists.get(&id(&**base)), swizzle(field)) else { return };
+            let el = *el;
+            let base = std::mem::replace(&mut **base, int(0));
+            if ix.len() == 1 {
+                e.kind = ExprKind::Index { base: Box::new(base), index: Box::new(int(ix[0])) };
+                return;
+            }
+            let mut lets = Vec::new();
+            let b = name(base, "b", &mut lets, fresh);
+            let list = Expr { kind: ExprKind::Array(ix.iter().map(|&i| at(&b, i)).collect()), span };
+            // (of the list's own element type: `c.rgb` of a `[u8 × 4]` is a `[u8 × 3]`)
+            let tail = match el {
+                Some(el) if !matches!(el, El::I64 | El::F64 | El::Bool) => {
+                    *fresh += 1;
+                    let n = format!("__swr{}_{}", span.start, *fresh);
+                    let t = Ty::Arr(el, 0).to_string();
+                    let elt = Type::Named(t.trim_start_matches('[').trim_end_matches(']').to_string(), span);
+                    lets.push(Stmt::Let { name: n.clone(), mutable: false, ty: Some(Type::Sized(Box::new(elt), ix.len() as u64, span)), value: list, span });
+                    path(&n)
+                }
+                _ => list,
+            };
+            e.kind = if lets.is_empty() { tail.kind } else { ExprKind::Block(Block { stmts: lets, tail: Some(Box::new(tail)), span }) };
+        }
+        ExprKind::With { base, fields } => {
+            if !lists.contains_key(&id(&**base)) || !fields.iter().all(|(f, _, _)| swizzle(f).is_some()) {
+                return;
+            }
+            let base = std::mem::replace(&mut **base, int(0));
+            let mut lets = Vec::new();
+            let mut out = name(base, "b", &mut lets, fresh);
+            for (f, v, _) in std::mem::take(fields) {
+                let ix = swizzle(&f).unwrap_or_default();
+                let v = if ix.len() == 1 { v } else { name(v, "v", &mut lets, fresh) };
+                for (k, &i) in ix.iter().enumerate() {
+                    let x = if ix.len() == 1 { v.clone() } else { at(&v, k) };
+                    let put = path("put");
+                    out = Expr { kind: ExprKind::Call { callee: Box::new(put), args: vec![out, int(i), x] }, span };
+                }
+            }
+            e.kind = if lets.is_empty() { out.kind } else { ExprKind::Block(Block { stmts: lets, tail: Some(Box::new(out)), span }) };
+        }
+        _ => {}
+    }
 }

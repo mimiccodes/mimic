@@ -17,7 +17,7 @@
 
 /* BOXED: vector of handles (nested arrays, lists of strings/records).
  * OBJ: record or union variant — `len` field handles plus a descriptor. */
-typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10, MIM_C128 = 11, MIM_C64 = 12 } mim_dtype;
+typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10, MIM_C128 = 11, MIM_C64 = 12, MIM_I8 = 13, MIM_I16 = 14, MIM_U16 = 15, MIM_U32 = 16, MIM_U64 = 17 } mim_dtype;
 
 typedef struct {
     const char *type_name;
@@ -25,8 +25,13 @@ typedef struct {
     int32_t tag;              /* variant index */
     int32_t nfields;
     const char *const *fields; /* record field names */
-    uint64_t raw, fbits, bbits; /* fields stored as raw numbers (bit i: field i): i64, f64, bool */
+    uint64_t raw, fbits, bbits; /* fields stored as raw numbers (bit i: field i): i64, f64, bool;
+                                 * both fbits and bbits: a u64 (the other sized whole numbers
+                                 * are raw i64s) */
 } mim_desc;
+#ifndef MIM_SLOT_U64
+#define MIM_SLOT_U64(d, i) (((((d)->fbits & (d)->bbits) >> (i)) & 1) != 0)
+#endif
 
 /* FN: a function value. `len` captured handles (its environment) plus a
  * descriptor; `code(env, args)` borrows both and returns an owned value. */
@@ -91,6 +96,7 @@ mim_val *mim_index(mim_val *xs, mim_val *i);
 void mim_index_fail(mim_val *xs, int64_t i) __attribute__((noreturn));
 void mim_bounds_fail(int64_t i, int64_t len) __attribute__((noreturn));
 void mim_byte_fail(int64_t v, int64_t i) __attribute__((noreturn));
+void mim_width_fail(int64_t v, const char *type) __attribute__((noreturn));
 void mim_sort_i64_small(int64_t *a, int64_t n);
 void mim_sort_f64_small(double *a, int64_t n);
 void mim_set_index(mim_val **slot, mim_val *i, mim_val *v);

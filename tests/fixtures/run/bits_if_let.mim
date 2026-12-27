@@ -1,0 +1,36 @@
+module main
+
+// `if let` with a bit pattern: the then-block runs with the fields bound when
+// the bytes fit the pattern, the else-block when they do not. Both spellings
+// of the pattern, ⟪…⟫ and <<…>>.
+
+fn version(d: [u8]) -> str {
+    if let ⟪v: 4, ihl: 4, rest: bytes⟫ = d {
+        "version {v}, header words {ihl}, {≢ rest} more bytes"
+    } else {
+        "empty"
+    }
+}
+
+fn port(d: [u8]) -> str {
+    if let <<sport: u16, dport: u16>> = d {
+        "{sport} -> {dport}"
+    } else {
+        "not 4 bytes ({≢ d})"
+    }
+}
+
+fn magic(d: [u8]) -> i64 {
+    if let ⟪0x89, 0x50, n: u16⟫ = d { n } else { -1 }
+}
+
+fn main() {
+    print(version([0x45, 0, 0, 20, 1]))
+    print(version([]))
+    print(port([0x1F, 0x90, 0x00, 0x50]))
+    print(port([1, 2, 3]))
+    print(port([1, 2, 3, 4, 5]))
+    print(magic([0x89, 0x50, 1, 2]))
+    print(magic([0x89, 0x51, 1, 2]))
+    print(magic([0x89, 0x50, 1]))
+}

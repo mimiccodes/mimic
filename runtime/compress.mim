@@ -1,9 +1,40 @@
 // Compression and compact encodings of bytes and numbers:
-// compress::rle / unrle, compress::lzw / unlzw, compress::varints /
-// unvarints. The same algorithms the benchmark corpus measures (bench/rle,
-// bench/lzw, bench/varint). Each decoder checks its input and returns
-// `Err` for one it did not make. (Appended to the prelude.)
+// compress::deflate / inflate (DEFLATE, RFC 1951), compress::zlib / unzlib
+// (RFC 1950, as PNG holds its pixels) and compress::gzip / gunzip (RFC
+// 1952, the .gz files), compress::rle / unrle, compress::lzw / unlzw,
+// compress::varints / unvarints. The same algorithms the benchmark corpus
+// measures (bench/inflate, bench/rle, bench/lzw, bench/varint). Each
+// decoder checks its input and returns `Err` for one it did not make.
+// (Appended to the prelude.)
 pub module compress {
+    // DEFLATE, the compression of zlib, gzip, zip and PNG: the bytes as
+    // raw DEFLATE data. `level` 1 (fastest) … 9 (smallest), 6 by default as
+    // zlib's; 0 stores them as they are. The work is the runtime's
+    // (runtime/mimic_deflate.c, no library).
+    pub fn deflate(data: [u8], level: i64 = 6) -> [u8] { zip_out(data, level, 0) }
+
+    // The bytes raw DEFLATE data stands for (any of its three kinds of
+    // block): Err for data that is not DEFLATE, ends early, or has bytes
+    // after its end.
+    pub fn inflate(data: [u8]) -> Result[[u8], str] { zip_in(data, 0) }
+
+    // DEFLATE in a zlib stream: a 2-byte header, then an Adler-32 of the
+    // bytes after the data.
+    pub fn zlib(data: [u8], level: i64 = 6) -> [u8] { zip_out(data, level, 1) }
+
+    // The bytes of a zlib stream: Err also when its header or its Adler-32
+    // does not match (a preset dictionary is not supported).
+    pub fn unzlib(data: [u8]) -> Result[[u8], str] { zip_in(data, 1) }
+
+    // DEFLATE in the gzip format (as `gzip` writes a file): a 10-byte
+    // header, then the CRC-32 and the length of the bytes.
+    pub fn gzip(data: [u8], level: i64 = 6) -> [u8] { zip_out(data, level, 2) }
+
+    // The bytes of gzip data, every member one after another (as `gzip -d`
+    // reads them): Err also when a header, a CRC-32 or a length does not
+    // match.
+    pub fn gunzip(data: [u8]) -> Result[[u8], str] { zip_in(data, 2) }
+
     // Run-length encoding: each run of one byte as two bytes, its length
     // (1 … 255; a longer run takes several pairs) and the byte.
     pub fn rle(data: [u8]) -> [u8] {
@@ -62,6 +93,13 @@ pub module compress {
     }
 
     // ---- the parts ----
+
+    // DEFLATE in the runtime (mim_std_compress_zip_out and _in): wrap 0
+    // raw, 1 zlib, 2 gzip
+    extern "mimic" pure {
+        fn zip_out(data: [u8], level: i64, wrap: i64) -> [u8]
+        fn zip_in(data: [u8], wrap: i64) -> Result[[u8], str]
+    }
 
     // run-length: the next byte, the current run's length, the pairs so far
     type Run = { i: i64, count: i64, out: [u8] }

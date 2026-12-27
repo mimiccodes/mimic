@@ -1,0 +1,43 @@
+module main
+
+// A color literal is four floats ÷ 255 wherever its value meets a declared
+// [f32 × 4] or [f64 × 4]: a result (through `if`, `match`, `return`), an
+// assignment, a `with`, a named argument, a constant. Kept first where no
+// type is declared, it is its bytes.
+
+type Paint = { fill: [f32 × 4], edge: [f64 × 4] }
+
+fn bg(dark: bool) -> [f32 × 4] { if dark { #000 } else { #fff } }
+
+fn pick(k: i64) -> [f64 × 4] {
+    if k < 0 {
+        return #f00
+    }
+    match k { 0 => #000, _ => #0f0 }
+}
+
+fn shade(c: [f32 × 4], scale: f32 = 1.0) -> [f32 × 4] { c * scale }
+
+fn bytes(dark: bool) -> [u8 × 4] { if dark { #000 } else { #fff } }
+
+const sky: [f32 × 4] = #08f
+
+fn main() {
+    print(bg(false))
+    print(bg(true))
+    let mut t: [f32 × 4] = #000
+    t = #fff
+    print(t)
+    print(pick(-1))
+    print(pick(0))
+    print(pick(3))
+    let p = Paint { fill: #f00, edge: #00f }
+    let q = { p with fill: #fff8 }
+    print(q.fill)
+    print(q.edge)
+    print(shade(scale: 0.5, c: #fff))
+    print(sky)
+    print(bytes(false))
+    let kept = #fff
+    print(kept)
+}

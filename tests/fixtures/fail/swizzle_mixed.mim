@@ -1,0 +1,7 @@
+// expect-error: E0403 `.xg`: a [f64] has no fields
+module main
+
+fn main() {
+    let v: [f64 × 4] = [1 2 3 4]
+    print(v.xg)
+}

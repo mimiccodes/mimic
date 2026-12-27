@@ -1,0 +1,18 @@
+// expect-panic: a u8 cannot hold 300
+module main
+
+// a list of lists of numbers bound where `[[u8]]` is declared is converted
+// row by row where it is bound: a number that is not a byte stops the
+// program there, before any row is read
+
+fn rows(n) {
+    ⍳ n ¨ (i => [i, 100 * i])
+}
+
+fn main() {
+    let ok: [[u8]] = rows(3)
+    print(ok[2][1])
+    let rs: [[u8]] = rows(4)
+    print("not reached")
+    print(rs[0][0])
+}

@@ -21,6 +21,9 @@ pub enum Tok {
     Float(f64),
     /// a complex number, `3j4` (real part 3, imaginary part 4)
     Complex(f64, f64),
+    /// a color, `#ff8800` (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`): its red,
+    /// green, blue and alpha bytes, alpha `ff` when not written
+    Color([u8; 4]),
     Str(String),
     Prim(Prim),
     // keywords
@@ -92,6 +95,10 @@ pub enum Tok {
     Shl,
     Shr,
     UShr,
+    /// `⟪` (word `<<`, digraph `\(`): a binary of bit segments starts
+    BitsOpen,
+    /// `⟫` (word `>>`, digraph `\)`): it ends
+    BitsClose,
     Eof,
 }
 
@@ -102,6 +109,7 @@ impl Tok {
             Tok::Int(i) => format!("integer `{i}`"),
             Tok::Float(f) => format!("number `{f}`"),
             Tok::Complex(r, i) => format!("complex number `{r}j{i}`"),
+            Tok::Color([r, g, b, a]) => format!("color `#{r:02x}{g:02x}{b:02x}{a:02x}`"),
             Tok::Str(_) => "string".into(),
             Tok::Prim(p) => format!("primitive `{}` ({})", p.info().glyph, p.info().word),
             Tok::Newline => "end of line".into(),
@@ -175,6 +183,8 @@ fn tok_text(t: &Tok) -> &'static str {
         Tok::Shl => "<<",
         Tok::Shr => ">>",
         Tok::UShr => ">>>",
+        Tok::BitsOpen => "⟪",
+        Tok::BitsClose => "⟫",
         _ => "?",
     }
 }
@@ -190,7 +200,7 @@ pub struct Token {
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
-    Lexer { src, pos: 0, line: 1, col: 1, out: Vec::new(), delims: Vec::new() }.run()
+    Lexer { src, pos: 0, line: 1, col: 1, out: Vec::new(), delims: Vec::new(), braces: Vec::new(), bits: Vec::new() }.run()
 }
 
 struct Lexer<'a> {
@@ -202,6 +212,12 @@ struct Lexer<'a> {
     /// The brackets open here, innermost last: true for a list written out
     /// (`[1 -1]`), false for an index, parentheses and braces
     delims: Vec<bool>,
+    /// For each of `delims`: whether it is a brace (`{`), where a line
+    /// ends a statement; in the others it does not
+    braces: Vec<bool>,
+    /// The binaries open here, innermost last: the depth of `delims` just
+    /// inside each, and whether it was written `<<` (closed by `>>`)
+    bits: Vec<(usize, bool)>,
 }
 
 pub(crate) fn keyword(w: &str) -> Option<Tok> {
@@ -245,6 +261,40 @@ impl<'a> Lexer<'a> {
     fn assign_follows(&self) -> bool {
         let rest = &self.src[self.pos..];
         (rest.starts_with('=') && !rest.starts_with("==")) || rest.starts_with('↩') || rest.starts_with("\\=")
+    }
+
+    /// At a `<<`: does a binary start here? Where an expression or a
+    /// pattern starts: not after a value (a name, a literal, a closing
+    /// bracket, a primitive), where it shifts, and not in `(<<)`, the shift
+    /// as a value.
+    fn bits_start(&self) -> bool {
+        if self.src[self.pos..].trim_start_matches([' ', '\t']).starts_with(')') {
+            return false;
+        }
+        // (inside parentheses or brackets a line does not end the
+        // expression: `(a⏎ << 4)` shifts)
+        let in_line = self.braces.last() == Some(&false);
+        !self.out.iter().rev().find(|t| !(in_line && t.tok == Tok::Newline)).is_some_and(|t| {
+            matches!(
+                t.tok,
+                Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::Complex(..) | Tok::Str(_) | Tok::Interp(_) | Tok::True | Tok::False
+                    | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::BitsClose | Tok::Prim(_)
+            )
+        })
+    }
+
+    fn open_bits(&mut self, ascii: bool) -> Tok {
+        self.delims.push(false);
+        self.braces.push(false);
+        self.bits.push((self.delims.len(), ascii));
+        Tok::BitsOpen
+    }
+
+    fn close_bits(&mut self) -> Tok {
+        self.bits.pop();
+        self.delims.pop();
+        self.braces.pop();
+        Tok::BitsClose
     }
 
     fn eat_assign(&mut self) {
@@ -327,10 +377,12 @@ impl<'a> Lexer<'a> {
             '\n' => Tok::Newline,
             '(' => {
                 self.delims.push(false);
+                self.braces.push(false);
                 Tok::LParen
             }
             '{' => {
                 self.delims.push(false);
+                self.braces.push(true);
                 Tok::LBrace
             }
             // a `[` right after a name, `)`, `]` or `}` indexes; any other
@@ -338,10 +390,15 @@ impl<'a> Lexer<'a> {
             '[' => {
                 let index = self.out.last().is_some_and(|t| t.span.end == start.start && matches!(t.tok, Tok::Ident(_) | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::Str(_)));
                 self.delims.push(!index);
+                self.braces.push(false);
                 Tok::LBracket
             }
             ')' | ']' | '}' => {
                 self.delims.pop();
+                self.braces.pop();
+                while self.bits.last().is_some_and(|b| b.0 > self.delims.len()) {
+                    self.bits.pop();
+                }
                 match c {
                     ')' => Tok::RParen,
                     ']' => Tok::RBracket,
@@ -414,7 +471,24 @@ impl<'a> Lexer<'a> {
             }
             '<' if next == Some('<') => {
                 self.bump();
-                Tok::Shl
+                if self.bits_start() {
+                    self.open_bits(true)
+                } else {
+                    Tok::Shl
+                }
+            }
+            // `>>` (or the start of `>>>`) right inside a binary written
+            // `<<`: its end (a shift there goes in parentheses)
+            '>' if next == Some('>') && self.bits.last() == Some(&(self.delims.len(), true)) => {
+                self.bump();
+                self.close_bits()
+            }
+            '⟪' => self.open_bits(false),
+            '⟫' => {
+                if self.bits.last() != Some(&(self.delims.len(), false)) {
+                    return Err(Diag::new(&C::UNEXPECTED_TOKEN, "`⟫` without its `⟪`", start));
+                }
+                self.close_bits()
             }
             '>' if next == Some('>') => {
                 self.bump();
@@ -498,6 +572,31 @@ impl<'a> Lexer<'a> {
                     Tok::Prim(if c == '⌈' { Prim::Max } else { Prim::Min })
                 }
             }
+            // `#ff8800`: a color, its four bytes (`#` before anything but a
+            // hex digit stays free)
+            '#' if next.is_some_and(|d| d.is_ascii_hexdigit()) => {
+                let rest = &self.src[self.pos..];
+                let n = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').count();
+                let digits = &rest[..n];
+                for _ in 0..n {
+                    self.bump();
+                }
+                let mut span = start;
+                span.end = self.pos;
+                let bad = || Diag::new(&C::BAD_NUMBER, format!("`#{digits}` is not a color: a color is `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, in hex digits"), span);
+                if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(bad());
+                }
+                let h = |i: usize, w: usize| u8::from_str_radix(&digits[i..i + w], 16).unwrap_or(0) * if w == 1 { 17 } else { 1 };
+                let c = match n {
+                    3 => [h(0, 1), h(1, 1), h(2, 1), 255],
+                    4 => [h(0, 1), h(1, 1), h(2, 1), h(3, 1)],
+                    6 => [h(0, 2), h(2, 2), h(4, 2), 255],
+                    8 => [h(0, 2), h(2, 2), h(4, 2), h(6, 2)],
+                    _ => return Err(bad()),
+                };
+                Tok::Color(c)
+            }
             // `a`: a character's code, a number (97): text code compares and
             // computes with it without making a one-letter string
             '`' => {
@@ -559,6 +658,9 @@ impl<'a> Lexer<'a> {
                     .ok_or_else(|| Diag::new(&C::UNKNOWN_DIGRAPH, format!("unknown digraph `{key}` (run `mimic glyphs`)"), start))?;
                 // Re-lex the glyph it stands for. ⌈/ and ⌊/ digraphs already include the slash.
                 return Ok(match g {
+                    "⟪" => self.open_bits(false),
+                    "⟫" if self.bits.last() == Some(&(self.delims.len(), false)) => self.close_bits(),
+                    "⟫" => return Err(Diag::new(&C::UNEXPECTED_TOKEN, "`\\)` (`⟫`) without its `⟪`", start)),
                     "⌈/" => Tok::Prim(Prim::Maximum),
                     "⌊/" => Tok::Prim(Prim::Minimum),
                     _ => {
@@ -686,6 +788,17 @@ impl<'a> Lexer<'a> {
             "h" => Some(3600e9),
             _ => None,
         };
+        // an angle: `90deg`, the f64 in radians
+        if unit == "deg" {
+            for _ in 0..unit_len {
+                self.bump();
+            }
+            let mut span = start;
+            span.end = self.pos;
+            let v: f64 = text.parse().map_err(|_| Diag::new(&C::BAD_NUMBER, "invalid angle", span))?;
+            let r = v.to_radians();
+            return Ok(Tok::Float(if negative { -r } else { r }));
+        }
         if let Some(sc) = scale {
             for _ in 0..unit_len {
                 self.bump();
@@ -874,6 +987,33 @@ mod tests {
     }
 
     #[test]
+    fn bits_open_where_a_value_starts() {
+        use Tok::*;
+        // where an expression or a pattern starts, `<<` opens a binary and
+        // `>>` at its own depth closes it
+        assert_eq!(toks("<<a: 4>>"), toks("⟪a: 4⟫"));
+        assert_eq!(toks("\\(a: 4\\)"), toks("⟪a: 4⟫"));
+        assert_eq!(toks("x = <<a: 8>>")[2], BitsOpen);
+        assert_eq!(toks("f(<<1, 2>>)")[2], BitsOpen);
+        assert_eq!(toks("match d { <<a: 8>> => a }")[3], BitsOpen);
+        // after a value it shifts, and `(<<)` is the shift as a value
+        assert!(toks("a << b >> c").contains(&Shl) && toks("a << b >> c").contains(&Shr));
+        assert!(toks("xs[i] << 2").contains(&Shl));
+        assert_eq!(toks("(<<)")[1], Shl);
+        assert_eq!(toks("[a <<b]")[2], Shl);
+        // a shift inside goes in parentheses; `>>>>` closes two
+        let t = toks("<<(x >> 4): 4, b: <<c: 8>>>>");
+        assert!(t.contains(&Shr));
+        assert_eq!(t.iter().filter(|t| **t == BitsClose).count(), 2);
+        // after the binary, `>>` shifts again
+        let t = toks("<<a: 8>> >> 1");
+        assert_eq!(t[t.len() - 3], Shr);
+        // inside `⟪ ⟫`, `>>` is a shift
+        assert!(toks("⟪x >> 4: 4⟫").contains(&Shr));
+        assert!(lex("a ⟫").is_err());
+    }
+
+    #[test]
     fn string_escapes() {
         assert_eq!(toks(r#""\x1b[0m""#), vec![Tok::Str("\u{1b}[0m".into()), Tok::Eof]);
         assert_eq!(toks(r#""\u{48}\u{1F600}\x41\0""#), vec![Tok::Str("H\u{1F600}A\0".into()), Tok::Eof]);
@@ -912,6 +1052,10 @@ mod tests {
     #[test]
     fn complex_numbers() {
         assert_eq!(toks("3j4 ¯2j0.5 0j¯1 1.5e2j1"), vec![Tok::Complex(3.0, 4.0), Tok::Complex(-2.0, 0.5), Tok::Complex(0.0, -1.0), Tok::Complex(150.0, 1.0), Tok::Eof]);
+        // colors (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`) and angles
+        assert_eq!(toks("#ff8800 #F80 #f808 #ff880080"), vec![Tok::Color([255, 136, 0, 255]), Tok::Color([255, 136, 0, 255]), Tok::Color([255, 136, 0, 136]), Tok::Color([255, 136, 0, 128]), Tok::Eof]);
+        assert!(lex("#ff88").is_ok() && lex("#ff888").is_err() && lex("#ff880g").is_err() && lex("#12345678a").is_err());
+        assert_eq!(toks("180deg"), vec![Tok::Float(std::f64::consts::PI), Tok::Eof]);
         // `j` not followed by a number is a name after a number, as before
         assert_eq!(toks("3 j"), vec![Tok::Int(3), Tok::Ident("j".into()), Tok::Eof]);
         assert!(lex("3j4s").is_err());

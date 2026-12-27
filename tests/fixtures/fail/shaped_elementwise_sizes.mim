@@ -1,0 +1,3 @@
+// expect-error: E0217 the arrays' sizes do not fit
+module main
+fn main() { print((⍳ 6 ⥊ [2 3]) + (⍳ 6 ⥊ [3 2])) }

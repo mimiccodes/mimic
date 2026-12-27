@@ -1,0 +1,39 @@
+module main
+
+// Lists of sized whole numbers: each element at its width, arithmetic and
+// maps over them wrapping within the type; widening to [i64] and bytes
+// computed and stored as bytes.
+
+type Header = { version: u8, length: u16, id: u32, flags: i16 }
+
+fn total(xs: [i64]) -> i64 { xs ▷ +/ }
+
+fn main() {
+    let xs: [u16] = [1 2 65535]
+    print(xs)
+    print(xs + 1)
+    print(xs ▷ +/)
+    print(xs ¨ (x => x * 2))
+    let ys: [u32] = ⍳ 5 * 1000000000
+    print(ys)
+    let zs: [u64] = [1 2 0xFFFF_FFFF_FFFF_FFFF]
+    print(zs)
+    print(zs ▷ ⌈/)
+    print(sort(zs))
+    let ss: [i8] = [100 ¯100 5]
+    print(ss + ss)
+    print(sort(ss))
+    // a list of bytes where [i64] is wanted: widened
+    let bs = bytes::from([1 2 3])
+    print(total(bs))
+    let wide: [i64] = bs
+    print(wide * 1000)
+    // arithmetic on bytes given as bytes: written as bytes
+    let lit: [u8] = bs + 250
+    print(lit)
+    print(json::encode(xs))
+    let h = Header { version: 4, length: 1500, id: 7, flags: ¯2 }
+    print(h)
+    print(h.length * 2)
+    print(h.version + 255)
+}

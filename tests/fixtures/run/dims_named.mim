@@ -1,0 +1,43 @@
+module main
+
+// Dimensions named in a function's types (0.4.7): the same name says two
+// sizes agree, checked once as the function starts, and the name is the
+// size in the body.
+
+fn mul(a: [f64 × n × k], b: [f64 × k × m]) -> [f64 × n × m] { a ⊠ b }
+
+fn trace(m: [f64 × n × n]) -> f64 { +/ (⍳ n ¨ (i => m[i, i])) }
+
+fn dot(a: [f64 × n], b: [f64 × n]) -> f64 { +/ (a × b) }
+
+// the names as values
+fn size(m: [i64 × r × c]) -> str { "{r} rows of {c}" }
+
+fn last(v: [i64 × n]) -> i64 { v[n - 1] }
+
+// names flowing through ⍉ and ⊠: the gram matrix of m is c × c
+fn gram(m: [f64 × r × c]) -> [f64 × c × c] { ⍉ m ⊠ m }
+
+fn sum_both(a: [f64 × n × k], b: [f64 × n × k]) -> [f64 × n × k] { a + b }
+
+// a name in a parameter only: the sizes agree, nothing more
+fn same(a: [i64 × n × _], b: [i64 × n × _]) -> i64 { ≢ a + ≢ b }
+
+fn main() {
+    let a = [1.0 2.0 3.0 4.0 5.0 6.0] ⥊ [2 3]
+    let b = [1.0 0.0 0.0 1.0 1.0 1.0] ⥊ [3 2]
+    print(mul(a, b))
+    print(⍴ mul(a, b))
+    print(trace(mul(a, b)))
+    print(dot([1.0 2.0 3.0], [4.0 5.0 6.0]))
+    print(size(⍳ 6 ⥊ [2 3]))
+    print(last([3 1 4 1 5]))
+    print(gram(a))
+    print(⍴ gram(a))
+    print(sum_both(a, a))
+    print(same(⍳ 6 ⥊ [2 3], ⍳ 8 ⥊ [2 4]))
+    // sizes known only when running: checked at the call
+    let n = parse_int("3") else { 0 }
+    let id = ⍳ (n * n) ¨ (i => if i % (n + 1) == 0 { 1.0 } else { 0.0 }) ⥊ [n n]
+    print(trace(mul(id, id)))
+}

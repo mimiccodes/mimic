@@ -1,0 +1,7 @@
+// expect-error: E0401 `let xs`: `70000` does not fit in a u16, which holds 0 … 65535
+module main
+
+fn main() {
+    let xs: [u16] = [1 70000 3]
+    print(xs)
+}

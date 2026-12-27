@@ -187,7 +187,7 @@ fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>
             }
             // a list a call makes and gives, into a block of this function
             // when it stays here (the callee's own, Function::ret_block)
-            Op::Call { site, ctx, .. } if matches!(i.ty, Ty::List(C::Arr(El::I64 | El::F64, 0))) => {
+            Op::Call { site, ctx, views, .. } if views.is_empty() && matches!(i.ty, Ty::List(C::Arr(El::I64 | El::F64, 0))) => {
                 if let Some(n) = fx.ret_block(*ctx, *site) {
                     out.push((i.dst, n));
                 }
@@ -197,7 +197,7 @@ fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>
                 let len = ps.iter().try_fold(0u64, |n, p| match p {
                     Piece::Num(_) => Some(n + 1),
                     Piece::Whole(v) => known.get(v).map(|k| n + k),
-                    Piece::Take(..) | Piece::Drop(..) => None,
+                    Piece::Take(..) | Piece::Drop(..) | Piece::Map(_) | Piece::Part(..) => None,
                 });
                 out.push((i.dst, len.unwrap_or(SHORT)));
             }
@@ -242,7 +242,7 @@ pub fn expr_len(e: &Expr) -> Option<u64> {
 /// A value nothing can keep: a number, a truth value, nothing, or numbers
 /// in registers.
 fn plain(t: Ty) -> bool {
-    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit | Ty::Agg(_))
+    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Unit | Ty::Agg(_))
 }
 
 /// Whether every use of `v` in `r` (its regions included) only reads it;
@@ -433,9 +433,9 @@ mod tests {
                 i == 0
             }
         }
-        let call = |takes: bool| Op::Call { site: 0, callee: 0, args: vec![Val(1), Val(1)], takes: vec![takes, false], moves: vec![false, false], ctx: 0 };
+        let call = |takes: bool| Op::Call { site: 0, callee: 0, args: vec![Val(1), Val(1)], takes: vec![takes, false], moves: vec![false, false], ctx: 0, views: Vec::new() };
         // (lent as its first argument alone, which the callee borrows)
-        let one = Op::Call { site: 0, callee: 0, args: vec![Val(1)], takes: vec![false], moves: vec![false], ctx: 0 };
+        let one = Op::Call { site: 0, callee: 0, args: vec![Val(1)], takes: vec![false], moves: vec![false], ctx: 0, views: Vec::new() };
         let mut f = func(vec![inst(2, list(), one)], 2, list());
         function(&mut f, 64 << 10, &mut Lends);
         assert_eq!(f.stack, vec![(Val(1), 25)]);
@@ -443,7 +443,7 @@ mod tests {
         let mut f = func(vec![inst(2, list(), call(false))], 2, list());
         function(&mut f, 64 << 10, &mut Lends);
         assert!(f.stack.is_empty());
-        let one = Op::Call { site: 0, callee: 0, args: vec![Val(1)], takes: vec![true], moves: vec![true], ctx: 0 };
+        let one = Op::Call { site: 0, callee: 0, args: vec![Val(1)], takes: vec![true], moves: vec![true], ctx: 0, views: Vec::new() };
         let mut f = func(vec![inst(2, list(), one)], 2, list());
         function(&mut f, 64 << 10, &mut Lends);
         assert!(f.stack.is_empty());
@@ -475,7 +475,7 @@ mod tests {
                 Some(64)
             }
         }
-        let call = Op::Call { site: 0, callee: 0, args: vec![], takes: vec![], moves: vec![], ctx: 0 };
+        let call = Op::Call { site: 0, callee: 0, args: vec![], takes: vec![], moves: vec![], ctx: 0, views: Vec::new() };
         let mut f = func(vec![inst(2, list(), call.clone()), inst(3, Ty::I64, Op::Len(Val(2)))], 3, Ty::I64);
         function(&mut f, 64 << 10, &mut Gives);
         assert!(f.stack.contains(&(Val(2), 64)));
@@ -506,7 +506,7 @@ mod tests {
                 false
             }
         }
-        let call = Op::Call { site: 0, callee: 0, args: vec![Val(1)], takes: vec![false], moves: vec![false], ctx: 0 };
+        let call = Op::Call { site: 0, callee: 0, args: vec![Val(1)], takes: vec![false], moves: vec![false], ctx: 0, views: Vec::new() };
         let mut f = func(vec![inst(2, Ty::I64, call.clone())], 2, Ty::I64);
         function(&mut f, 64 << 10, &mut Impure);
         assert!(f.stack.is_empty());

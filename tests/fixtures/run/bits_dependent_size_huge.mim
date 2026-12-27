@@ -1,0 +1,16 @@
+module main
+
+// A `bytes(n)` length read from the data so large that the place past it
+// would pass the largest number: the pattern does not match.
+fn first(d: [u8]) -> str {
+    match d {
+        ⟪n: u64, _: bytes(n), _: 8, x: u32, _: bytes⟫ => "{x}"
+        _ => "short"
+    }
+}
+
+fn main() {
+    print(first([0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 1, 2, 3, 4]))
+    print(first([0, 0, 0, 0, 0, 0, 0, 2, 9, 9, 0, 0, 0, 1, 7]))
+    print(first([0, 0, 0, 0, 0, 0, 0, 2, 9, 9, 0, 0, 0, 1]))
+}

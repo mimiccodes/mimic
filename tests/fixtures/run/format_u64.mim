@@ -1,0 +1,14 @@
+module main
+
+// Formats show a u64 unsigned.
+
+fn main() {
+    let h: u64 = 0xcbf29ce484222325
+    print("{h:x}")
+    print("{h:,}")
+    print("{h:+}")
+    print("{h:.1e}")
+    print("{h}")
+    let n: i64 = -5
+    print("{n:x} {n:,}")
+}

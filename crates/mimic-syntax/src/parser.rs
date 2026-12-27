@@ -24,6 +24,11 @@ use crate::codes as C;
 use crate::lexer::{StrPart, Tok, Token, keyword, lex};
 use crate::{Diag, Span};
 
+#[path = "bits.rs"]
+mod bits;
+#[path = "dims.rs"]
+mod dims;
+
 /// The element types an array of rank 2 or more (`[f64 × _ × _]`) holds.
 const SHAPED_ELEMS: &[&str] = &["i64", "f64", "bool", "i8", "i16", "u8", "u16", "u32", "u64", "isize", "usize"];
 
@@ -192,7 +197,8 @@ fn prim_expr(prim: Prim, mut args: Vec<Expr>, span: Span) -> Expr {
 
 pub fn parse_file(src: &str) -> Result<File, Diag> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false };
+    let records = bits::scan_records(&toks);
+    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), records, dims_ok: false };
     p.file()
 }
 
@@ -360,7 +366,7 @@ fn place(target: Expr, value: Expr, span: Span) -> PResult<Stmt> {
 
 pub fn parse_expr(src: &str) -> Result<Expr, Diag> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false };
+    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), records: Vec::new(), dims_ok: false };
     p.skip_newlines();
     let e = p.expr()?;
     p.skip_newlines();
@@ -383,6 +389,16 @@ pub(crate) struct Parser {
     pub(crate) nl_ignore: usize,
     /// In a match guard: `x => …` ends the guard instead of starting a lambda.
     pub(crate) no_lambda: bool,
+    /// Bit patterns met in arms, by the name standing for them until the
+    /// arm is written as a guard and a body (`bits`)
+    bit_pats: Vec<(String, bits::BitPat)>,
+    /// Statements a statement adds after itself (`let ⟪…⟫ = data`)
+    extra: Vec<Stmt>,
+    /// The file's records whose fields are all named types (`type Ipv4 =
+    /// { version: u4, … }`): a record type as a segment of a binary
+    records: Vec<(String, Vec<(String, String)>)>,
+    /// The type being read may name its dimensions (`[f64 × n × k]`)
+    dims_ok: bool,
 }
 
 type PResult<T> = Result<T, Diag>;
@@ -880,7 +896,7 @@ impl Parser {
                 return Err(Diag::new(&C::PARAM_RULES, "parameters are immutable; bind a `let mut` copy inside the body", s));
             }
             let (pn, ps) = self.decl_ident()?;
-            let ty = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
+            let ty = if self.eat(&Tok::Colon) { Some(self.dims_ty()?) } else { None };
             let default = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
             if default.is_none() && params.iter().any(|p: &Param| p.default.is_some()) {
                 self.nl_ignore -= 1;
@@ -893,7 +909,7 @@ impl Parser {
         }
         self.nl_ignore -= 1;
         self.expect(&Tok::RParen)?;
-        let ret = if self.eat(&Tok::Arrow) { Some(self.ty()?) } else { None };
+        let ret = if self.eat(&Tok::Arrow) { Some(self.dims_ty()?) } else { None };
         // contracts: `requires cond` and `ensures cond` lines before the body
         let (mut requires, mut ensures) = (Vec::new(), Vec::new());
         loop {
@@ -914,7 +930,9 @@ impl Parser {
                 }
             }
         }
-        let body = self.block()?;
+        let mut body = self.block()?;
+        // named dimensions: bound and checked as the function starts
+        dims::prologue(&name, &params, ret.as_ref(), &mut body)?;
         Ok(FnDecl { name, type_params, is_pub, params, ret, body, export_c: false, requires, ensures, is_const: false, span: start })
     }
 
@@ -942,8 +960,20 @@ impl Parser {
         Ok(out)
     }
 
+    /// A type where a dimension may be named (`[f64 × n × k]`): a
+    /// function's parameter or result.
+    fn dims_ty(&mut self) -> PResult<Type> {
+        self.dims_ok = true;
+        let t = self.ty();
+        self.dims_ok = false;
+        t
+    }
+
     fn ty(&mut self) -> PResult<Type> {
         let s = self.span();
+        // (names for dimensions only at the top of a parameter's or the
+        // result's type, not inside another type)
+        let dims_ok = std::mem::replace(&mut self.dims_ok, false);
         if self.eat(&Tok::LBracket) {
             let inner = self.ty()?;
             if self.eat(&Tok::Colon) {
@@ -954,23 +984,37 @@ impl Parser {
             // `[i64 × 9]` (`[i64 * 9]`): the length in the type
             // `[f64 × _ × _]`, `[f64 × 3 × 3]`: an array of rank 2 or more
             // (made by `⥊`), each dimension a whole number or `_` (not known)
+            // `[f64 × n × k]`, `[f64 × n]`: dimensions named (in a function's
+            // parameters and result), the same name for sizes that agree
             if self.at(&Tok::Star) {
-                let mut dims: Vec<u64> = Vec::new();
+                let mut dims: Vec<Dim> = Vec::new();
                 while self.eat(&Tok::Star) {
                     let at = self.span();
                     match self.peek_tok().tok.clone() {
-                        Tok::Int(n) if n >= 1 => dims.push(n as u64),
+                        Tok::Int(n) if n >= 1 => dims.push(Dim::Size(n as u64)),
                         Tok::Int(_) => return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list holds at least one element", at)),
-                        Tok::Ident(u) if u == "_" => dims.push(0),
-                        _ => return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list's length is a whole number: `[i64 × 9]` (an array's dimension also `_`: `[f64 × _ × _]`)", at)),
+                        Tok::Ident(u) if u == "_" => dims.push(Dim::Any),
+                        Tok::Ident(n) if n.starts_with(|c: char| c.is_ascii_lowercase()) && !n.contains("::") => {
+                            if !dims_ok {
+                                return Err(Diag::new(
+                                    &C::BAD_SIZED_LIST,
+                                    format!("a dimension is named (`{n}`) only in a function's parameters and result: `fn f(m: [f64 × {n} × {n}]) -> [f64 × {n}]`; write a number or `_` here"),
+                                    at,
+                                ));
+                            }
+                            dims.push(Dim::Name(n))
+                        }
+                        _ => return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list's length is a whole number: `[i64 × 9]` (an array's dimension also `_` or a name: `[f64 × _ × _]`, `[f64 × n × k]`)", at)),
                     }
                     self.next();
                 }
                 self.expect(&Tok::RBracket)?;
                 let sp = s.to(self.prev_span());
-                return Ok(match dims[..] {
-                    [0] => Type::Array(Box::new(inner), sp),
-                    [n] => Type::Sized(Box::new(inner), n, sp),
+                return Ok(match &dims[..] {
+                    [Dim::Any] => Type::Array(Box::new(inner), sp),
+                    [Dim::Size(n)] => Type::Sized(Box::new(inner), *n, sp),
+                    // (a list whose length is named: any elements)
+                    [Dim::Name(_)] => Type::Shaped(Box::new(inner), dims, sp),
                     _ => {
                         if !matches!(&inner, Type::Named(n, _) if SHAPED_ELEMS.contains(&n.as_str())) {
                             return Err(Diag::new(&C::BAD_SIZED_LIST, format!("an array of {} dimensions holds numbers or truth values (`i64`, `f64`, `bool`), not `{inner}`", dims.len()), inner.span()));
@@ -1126,6 +1170,7 @@ impl Parser {
                     break;
                 }
             stmts.push(stmt);
+            stmts.append(&mut self.extra);
         }
         let end = self.expect(&Tok::RBrace)?;
         Ok(Block { stmts, tail, span: start.to(end) })
@@ -1136,6 +1181,20 @@ impl Parser {
         match self.peek().clone() {
             Tok::Let => {
                 self.next();
+                // `let ⟪a: 4, b: 4⟫ = data`, `… else { … }`
+                if self.at(&Tok::BitsOpen) {
+                    let open = self.next().span;
+                    let pat = self.bits_body(true, open)?;
+                    if !self.eat(&Tok::Assign) && !self.eat(&Tok::Bind) {
+                        let s = self.span();
+                        return Err(Diag::new(&C::BAD_LET, "expected `=` in let binding", s));
+                    }
+                    let value = self.expr_no_else()?;
+                    let els = if self.eat(&Tok::Else) { Some(self.block()?) } else { None };
+                    let b = bits::fresh("bits");
+                    self.extra = bits::lower_let(&b, &pat, els)?;
+                    return Ok(Stmt::Let { name: b, mutable: false, ty: Some(bits::ty_of("[u8]", start)), value, span: start });
+                }
                 // `let (a, b) = value`
                 if self.at(&Tok::LParen) {
                     self.next();
@@ -1627,7 +1686,7 @@ impl Parser {
     /// Does the next token start an operand (the right argument of a glyph)?
     fn operand_ahead(&self) -> bool {
         match self.toks.get(self.pos).map(|t| &t.tok) {
-            Some(Tok::Int(_) | Tok::Float(_) | Tok::Complex(..) | Tok::Str(_) | Tok::Interp(_) | Tok::Ident(_) | Tok::LParen | Tok::LBracket | Tok::True | Tok::False | Tok::Minus | Tok::Not | Tok::Tilde) => true,
+            Some(Tok::Int(_) | Tok::Float(_) | Tok::Complex(..) | Tok::Color(_) | Tok::Str(_) | Tok::Interp(_) | Tok::Ident(_) | Tok::LParen | Tok::LBracket | Tok::True | Tok::False | Tok::Minus | Tok::Not | Tok::Tilde) => true,
             Some(Tok::Prim(p)) => p.arity() == 1,
             _ => false,
         }
@@ -1884,7 +1943,14 @@ impl Parser {
                 let callee = Expr { kind: ExprKind::Path(vec!["__complex".into()]), span };
                 ExprKind::Call { callee: Box::new(callee), args: vec![part(re), part(im)] }
             }
+            // `#ff8800`: a `[u8 × 4]` (mimic_syntax::ast::color_expr)
+            Tok::Color(c) => return Ok(crate::ast::color_expr(c, span)),
             Tok::Str(s) => ExprKind::Str(s),
+            // `⟪a: 4, b: 4, rest: bytes⟫`: a list of bytes made
+            Tok::BitsOpen => {
+                let pat = self.bits_body(false, span)?;
+                return bits::lower_build(&pat);
+            }
             Tok::True => ExprKind::Bool(true),
             Tok::False => ExprKind::Bool(false),
             // `⍬`: an empty list of i64; `⍬[f64]`, `⍬[str]`, `⍬[Point]`: of
@@ -2257,10 +2323,15 @@ impl Parser {
             Ok(arms)
         })();
         self.nl_ignore = saved;
-        let arms = r?;
+        let mut arms = r?;
+        let bit = self.lower_bit_arms(&mut arms)?;
         let end = self.expect(&Tok::RBrace)?;
         if arms.is_empty() {
             return Err(Diag::new(&C::EMPTY_MATCH, "`match` needs at least one arm", start));
+        }
+        // arms of bit patterns: a chain of `if`s, as the Mimic IR compiles
+        if bit.iter().any(Option::is_some) {
+            return bits::chain(scrut, arms, &bit, start.to(end));
         }
         Ok(Expr { kind: ExprKind::Match { scrut: Box::new(scrut), arms }, span: start.to(end) })
     }
@@ -2318,6 +2389,15 @@ impl Parser {
     fn pattern_atom(&mut self) -> PResult<Pattern> {
         let t = self.peek_tok().clone();
         match t.tok {
+            // a bit pattern: a name for the value until its arm is written
+            // as a guard and a body (`lower_bit_arms`)
+            Tok::BitsOpen => {
+                self.next();
+                let pat = self.bits_body(true, t.span)?;
+                let name = bits::fresh("bits");
+                self.bit_pats.push((name.clone(), pat));
+                Ok(Pattern::Bind(name, t.span))
+            }
             Tok::Ident(n) if n == "_" => {
                 self.next();
                 Ok(Pattern::Wild(t.span))
@@ -2453,6 +2533,132 @@ impl Parser {
         }
     }
 
+    /// Arms whose pattern is a bit pattern: the name standing for it, a
+    /// guard checking it, and a body reading its segments first.
+    fn lower_bit_arms(&mut self, arms: &mut [Arm]) -> PResult<Vec<Option<bits::ArmInfo>>> {
+        let mut bit = vec![None; arms.len()];
+        for (j, arm) in arms.iter_mut().enumerate() {
+            let Pattern::Bind(name, _) = &arm.pat else { continue };
+            let Some(i) = self.bit_pats.iter().position(|(n, _)| n == name) else { continue };
+            let (name, pat) = self.bit_pats.remove(i);
+            bit[j] = Some(bits::ArmInfo { name: name.clone(), pat: pat.clone(), guard: arm.guard.clone(), body: arm.body.clone() });
+            let (guard, binds) = bits::lower_arm(&name, &pat, arm.guard.take())?;
+            arm.guard = Some(guard);
+            let body = std::mem::replace(&mut arm.body, Expr { kind: ExprKind::Bool(false), span: arm.span });
+            let span = body.span;
+            arm.body = Expr { kind: ExprKind::Block(Block { stmts: binds, tail: Some(Box::new(body)), span }), span };
+        }
+        if let Some((_, pat)) = self.bit_pats.first() {
+            let span = pat.span;
+            self.bit_pats.clear();
+            return Err(Diag::new(&C::BAD_BITS, "a bit pattern is the whole pattern of a `match` arm, an `if let` or a `let`", span));
+        }
+        Ok(bit)
+    }
+
+    /// After `⟪` (or `<<`): the segments up to `⟫`. In a pattern each value
+    /// is a name, `_`, a whole number or a text; in a build, any expression.
+    fn bits_body(&mut self, pattern: bool, open: Span) -> PResult<bits::BitPat> {
+        use bits::{Spec, Val};
+        self.nl_ignore += 1;
+        let mut post = Vec::new();
+        let mut pre = Vec::new();
+        let r = (|| {
+            let mut segs = Vec::new();
+            loop {
+                if self.at(&Tok::BitsClose) {
+                    break;
+                }
+                let start = self.span();
+                let mut text = None;
+                let val = if pattern {
+                    let t = self.next();
+                    match t.tok {
+                        Tok::Ident(n) if n == "_" => Val::Wild,
+                        Tok::Ident(n) if !is_upper(&n) => Val::Bind(n),
+                        Tok::Int(i) => Val::Lit(i),
+                        Tok::Minus => match self.next().tok {
+                            Tok::Int(i) => Val::Lit(-i),
+                            other => return Err(Diag::new(&C::BAD_BITS, format!("expected a number after `-`, found {}", other.describe()), t.span)),
+                        },
+                        Tok::Str(s) => {
+                            text = Some(s.into_bytes());
+                            Val::Wild
+                        }
+                        other => {
+                            return Err(Diag::new(&C::BAD_BITS, format!("a segment of a bit pattern is a name, `_`, a number or a text, not {}", other.describe()), t.span));
+                        }
+                    }
+                } else if let Tok::Str(s) = self.peek().clone()
+                    && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Comma | Tok::BitsClose))
+                {
+                    self.next();
+                    text = Some(s.into_bytes());
+                    Val::Wild
+                } else {
+                    Val::Expr(self.expr()?)
+                };
+                let mut record = None;
+                let spec = if let Some(t) = text {
+                    Spec::Text(t)
+                } else if self.eat(&Tok::Colon) {
+                    let t = self.next();
+                    match t.tok {
+                        // a record of the file: its fields in order
+                        Tok::Ident(n) if is_upper(&n) => {
+                            record = Some((n, t.span));
+                            Spec::Rest
+                        }
+                        Tok::Int(w) => Spec::Int { w: u32::try_from(w).unwrap_or(0), signed: false, le: false },
+                        Tok::Ident(n) if n == "bytes" => {
+                            if self.at(&Tok::LParen) && self.adjacent() {
+                                self.next();
+                                let n = self.expr()?;
+                                self.expect(&Tok::RParen)?;
+                                Spec::Bytes(n)
+                            } else {
+                                Spec::Rest
+                            }
+                        }
+                        Tok::Ident(n) => match bits::spec_of(&n) {
+                            Some(s) => s,
+                            None => {
+                                return Err(Diag::new(&C::BAD_BITS, format!("`{n}` is not a segment type: a width in bits (`4`), `u16`, `i12`, `u32le`, `f32`, `f64`, `bytes(n)` or `bytes`"), t.span));
+                            }
+                        },
+                        other => {
+                            return Err(Diag::new(&C::BAD_BITS, format!("expected a segment type after `:`, found {}", other.describe()), t.span));
+                        }
+                    }
+                } else {
+                    Spec::Int { w: 8, signed: false, le: false }
+                };
+                if let Spec::Int { w, .. } = &spec
+                    && (*w == 0 || *w > 64)
+                {
+                    return Err(Diag::new(&C::BAD_BITS, format!("a segment is 1 to 64 bits wide, not {w}"), start));
+                }
+                let span = start.to(self.prev_span());
+                if let Some((rn, rs)) = record {
+                    let Some((_, fields)) = self.records.iter().find(|(n, _)| *n == rn).cloned() else {
+                        return Err(Diag::new(&C::BAD_BITS, format!("`{rn}` is not a segment type: a record used as one is declared in this file, its fields whole numbers (`u4`, `u16`, `i12`) or floats"), rs));
+                    };
+                    bits::record_segs(&rn, &fields, val, span, &mut segs, &mut post, &mut pre)?;
+                } else {
+                    segs.push(bits::Seg { val, spec, span });
+                }
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            Ok(segs)
+        })();
+        self.nl_ignore -= 1;
+        let segs = r?;
+        let end = self.expect(&Tok::BitsClose)?;
+        Ok(bits::BitPat { segs, post, pre, span: open.to(end) })
+    }
+
     fn if_rest(&mut self, start: Span) -> PResult<Expr> {
         // `if let pat = value { … } else { … }` is a two-arm `match`
         if self.eat(&Tok::Let) {
@@ -2485,10 +2691,14 @@ impl Parser {
             };
             let span = start.to(self.prev_span());
             let pat_span = pat.span();
-            let arms = vec![
+            let mut arms = vec![
                 Arm { pat, guard: None, body: Expr { kind: ExprKind::Block(then), span: then_span }, span: pat_span.to(then_span) },
                 Arm { pat: Pattern::Wild(els.span), guard: None, span: els.span, body: els },
             ];
+            let bit = self.lower_bit_arms(&mut arms)?;
+            if bit.iter().any(Option::is_some) {
+                return bits::chain(scrut, arms, &bit, span);
+            }
             return Ok(Expr { kind: ExprKind::Match { scrut: Box::new(scrut), arms }, span });
         }
         // the condition must not swallow the `{`, so parse it with newlines significant

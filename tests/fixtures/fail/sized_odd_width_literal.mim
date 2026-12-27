@@ -1,0 +1,7 @@
+// expect-error: E0401 `16` does not fit in a u4, which holds 0 … 15
+module main
+
+fn main() {
+    let x: u4 = 16
+    print(x)
+}

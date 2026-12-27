@@ -1086,10 +1086,29 @@ pub(crate) fn reuse_arm(p: &Program, module: ModId, arm: &Arm) -> Option<(TypeId
     (t == t2 && v == v2 && made.len() == args.len()).then_some((t, v))
 }
 
+/// Whether `arm` takes a variant apart (`Ctor(…)`, with fields) and builds
+/// the same variant again, as many fields, as its value in some branch
+/// (`Ctor(a, b) => if c { Ctor(f(a), b) } else { … }`; see
+/// `mimic_ir::tail_exprs`): the IR writes that build into the matched node.
+fn rebuilds(p: &Program, module: ModId, arm: &Arm) -> bool {
+    if reuse_arm(p, module, arm).is_some() {
+        return true;
+    }
+    let Pattern::Variant { path, args, .. } = &arm.pat else { return false };
+    let Ok(Resolved::Variant(t, v)) = p.resolve(module, path) else { return false };
+    let mut tails = Vec::new();
+    mimic_ir::tail_exprs(&arm.body, &mut tails);
+    !args.is_empty()
+        && tails.iter().any(|x| {
+            matches!(&x.kind, ExprKind::Call { callee, args: made } if made.len() == args.len()
+                && matches!(&callee.kind, ExprKind::Path(q) if p.resolve(module, q).is_ok_and(|r| matches!(r, Resolved::Variant(t2, v2) if (t2, v2) == (t, v)))))
+        })
+}
+
 /// A function whose result is `match name { … }`, `name` a variant it
 /// can take over: an arm takes the variant apart into names and builds the
 /// same variant again (`Node(l, v, r) if key < v => Node(insert(l, key),
-/// v, r)`), so the node, held once, takes the new fields in place (no node
+/// v, r)`, or in a branch of the arm, see `rebuilds`), so the node, held once, takes the new fields in place (no node
 /// made, none freed, no field counted up and down). `name` is used nowhere
 /// else but as a whole arm's value (`_ => t`), and no arm binds that name
 /// again. The scrutinee's id: where it moves.
@@ -1097,7 +1116,7 @@ pub(crate) fn reuse_match(p: &Program, module: ModId, name: &str, body: &Block) 
     let tail = body.tail.as_deref()?;
     let ExprKind::Match { scrut, arms } = &tail.kind else { return None };
     let is_name = |x: &Expr| matches!(&x.kind, ExprKind::Path(q) if q.len() == 1 && q[0] == name);
-    if !is_name(scrut) || !arms.iter().any(|a| reuse_arm(p, module, a).is_some()) {
+    if !is_name(scrut) || !arms.iter().any(|a| rebuilds(p, module, a)) {
         return None;
     }
     if arms.iter().any(|a| {

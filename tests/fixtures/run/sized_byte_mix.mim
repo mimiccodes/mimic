@@ -1,0 +1,15 @@
+module main
+
+// A u8 next to an i8 is an i16, the smallest type holding both: no value
+// of either changes. A list of i8s keeps its type against a single u8.
+
+fn main() {
+    let a: u8 = 200
+    let b: i8 = 1
+    print(a > b)
+    print(a + b)
+    print(b - a)
+    let d: [i8] = [127 1]
+    let u: u8 = 200
+    print(d + u)
+}

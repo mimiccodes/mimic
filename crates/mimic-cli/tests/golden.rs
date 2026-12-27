@@ -95,6 +95,58 @@ fn run_fixtures() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// tests/fixtures/llvm: programs whose optimised LLVM code is checked, a
+/// release build's `--emit-ir`. Each `// llvm-moves: f` line names a
+/// function (kept whole by MIMIC_LLVM_KEEP, every specialisation of it)
+/// whose code must be moves between registers only: no call, load, store,
+/// stack slot or branch, so no check either (swizzles, 0.4.7). The
+/// program's output is its `.out`, as for run/.
+#[test]
+fn llvm_fixtures() {
+    let mut failures = Vec::new();
+    for f in shard(fixtures("llvm")) {
+        let src = std::fs::read_to_string(&f).unwrap();
+        let names: Vec<&str> = src.lines().filter_map(|l| l.strip_prefix("// llvm-moves: ")).map(str::trim).collect();
+        assert!(!names.is_empty(), "{}: no `// llvm-moves: f` line", f.display());
+        let out = mimic().args(["build", "--release", "--emit-ir"]).arg(&f).env("MIMIC_LLVM_KEEP", names.join(",")).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        let Some(exe) = text.lines().find_map(|l| l.split_once("Finished executable → ").map(|(_, p)| PathBuf::from(p.trim()))) else {
+            failures.push(format!("{}: no executable\n{text}", f.display()));
+            continue;
+        };
+        let ll = std::fs::read_to_string(exe.with_extension("ll")).unwrap_or_default();
+        for name in &names {
+            // `define … @<symbol>$<types>(…) … {` … `}`, the symbol ending in the name
+            let mut found = 0;
+            let mut lines = ll.lines();
+            while let Some(l) = lines.next() {
+                let Some(at) = l.strip_prefix("define ").and_then(|d| d.split_once('@')).map(|(_, r)| r.trim_start_matches('"')) else { continue };
+                let sym = at.split('$').next().unwrap_or("");
+                if !(sym == *name || sym.ends_with(&format!(".{name}")) || sym.ends_with(&format!("_{name}"))) || !at.contains('$') {
+                    continue;
+                }
+                found += 1;
+                for body in lines.by_ref().take_while(|b| *b != "}") {
+                    let op = body.trim_start().split_once(" = ").map_or(body.trim_start(), |(_, r)| r);
+                    let word = op.split_whitespace().find(|w| !matches!(*w, "tail" | "musttail" | "notail" | "fast" | "nnan" | "ninf" | "nsz" | "arcp" | "contract" | "afn" | "reassoc")).unwrap_or("");
+                    if matches!(word, "call" | "invoke" | "load" | "store" | "alloca" | "br" | "switch" | "unreachable") {
+                        failures.push(format!("{}: `{name}` is not register moves only: {}", f.display(), body.trim()));
+                    }
+                }
+            }
+            if found == 0 {
+                failures.push(format!("{}: no function `{name}` in the LLVM code ({})", f.display(), exe.with_extension("ll").display()));
+            }
+        }
+        let run = std::process::Command::new(&exe).output().unwrap();
+        let want = std::fs::read_to_string(f.with_extension("out")).unwrap();
+        if String::from_utf8_lossy(&run.stdout) != want {
+            failures.push(format!("{}: output\n--- want\n{want}--- got\n{}", f.display(), String::from_utf8_lossy(&run.stdout)));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn fail_fixtures() {
     let mut failures = Vec::new();
@@ -1019,14 +1071,18 @@ fn where_code_runs() {
     // a matrix product, of record fields too: how it runs ("nothing to
     // decide" before, reported by a user)
     let m = dir.join("m.mim");
-    std::fs::write(&m, "module main\n\ntype L = { w: [f64], b: [f64] }\n\nfn forward(l: L, x) {\n    l.w ⊠ x\n}\n\nfn main() {\n    let l = L { w: ⍳ 4 ¨ (i => 1.0 * i) ⥊ [2 2], b: [0.0 0.0] }\n    print(forward(l, ⍳ 4 ¨ (i => 2.0 * i) ⥊ [2 2]))\n}\n").unwrap();
+    // (the field declared a matrix: `[f64]` was a warning in 0.4.6, an
+    // error since 0.4.7)
+    std::fs::write(&m, "module main\n\ntype L = { w: [f64 × _ × _], b: [f64] }\n\nfn forward(l: L, x) {\n    l.w ⊠ x\n}\n\nfn main() {\n    let l = L { w: ⍳ 4 ¨ (i => 1.0 * i) ⥊ [2 2], b: [0.0 0.0] }\n    print(forward(l, ⍳ 4 ¨ (i => 2.0 * i) ⥊ [2 2]))\n}\n").unwrap();
     let out = mimic().args(["why", "forward", "--in"]).arg(&m).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("l.w ⊠ x") && text.contains("matrix product") && text.contains("BLAS"), "{text}");
-    // (a matrix in a field declared `[f64]`: compiles as before, with a
-    // warning, 0.4.6; an error in 0.4.7)
+    // a matrix in a field declared `[f64]`: an error (a warning in 0.4.6)
+    let ml = dir.join("ml.mim");
+    std::fs::write(&ml, "module main\n\ntype L = { w: [f64], b: [f64] }\n\nfn main() {\n    let l = L { w: ⍳ 4 ¨ (i => 1.0 * i) ⥊ [2 2], b: [0.0 0.0] }\n    print(l.b)\n}\n").unwrap();
+    let out = mimic().arg("check").arg(&ml).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("warning[E0401]") && err.contains("declare it `[f64 × _ × _]`; this becomes an error in 0.4.7"), "{err}");
+    assert!(!out.status.success() && err.contains("error[E0401]") && err.contains("declare it `[f64 × _ × _]`"), "{err}");
     // a transposed operand, written in place or through a `let` used once
     // by the product: read in place, the transposed copy never made
     let t = dir.join("t.mim");

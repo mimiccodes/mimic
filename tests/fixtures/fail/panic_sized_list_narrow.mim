@@ -1,0 +1,10 @@
+// expect-panic: a u8 cannot hold 256
+module main
+
+// whole numbers given as bytes are checked, each one
+
+fn main() {
+    let xs = ⍳ 300
+    let bs: [u8] = xs
+    print(≢ bs)
+}

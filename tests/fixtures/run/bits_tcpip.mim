@@ -1,0 +1,49 @@
+module main
+
+// A TCP/IP header parser in bit syntax: IPv4 and TCP headers built, then
+// read back field by field (options skipped by the lengths in the headers,
+// the payload a byte list), and packets that are not IPv4 carrying TCP
+// told apart.
+
+type Seg = { src: u32, dst: u32, sport: u16, dport: u16, seq: u32, flags: u16, payload: [u8] }
+
+fn parse(d: [u8]) -> Option[Seg] {
+    match d {
+        ⟪4: 4, ihl: 4, _: 8, total: 16, _: 16, _: 3, frag: 13, _: 8, 6: 8, _: 16,
+         src: u32, dst: u32, _: bytes(4 * (ihl - 5)),
+         sport: u16, dport: u16, seq: u32, _: u32, off: 4, _: 3, flags: 9, _: 16, _: 16, _: 16,
+         _: bytes(4 * (off - 5)), payload: bytes(total - 4 * (ihl + off))⟫ if frag == 0 and ihl >= 5 => Some(Seg { src: src, dst: dst, sport: sport, dport: dport, seq: seq, flags: flags, payload: payload })
+        _ => None
+    }
+}
+
+// an IPv4 packet carrying `tcp`, with `opts` after its 20 bytes
+fn ipv4(src: u32, dst: u32, opts: [u8], tcp: [u8]) -> [u8] {
+    let ihl = 5 + (≢ opts) div 4
+    <<4: 4, ihl: 4, 0, (4 * ihl + ≢ tcp): 16, 1: 16, 0b010: 3, 0: 13, 64, 6, 0: 16, src: u32, dst: u32, opts: bytes, tcp: bytes>>
+}
+
+fn tcp(sport: u16, dport: u16, seq: u32, flags: u16, opts: [u8], payload: [u8]) -> [u8] {
+    let off = 5 + (≢ opts) div 4
+    ⟪sport: u16, dport: u16, seq: u32, 0: u32, off: 4, 0: 3, flags: 9, 65535: 16, 0: 16, 0: 16, opts: bytes, payload: bytes⟫
+}
+
+fn show(d: [u8]) {
+    match parse(d) {
+        Some(s) => print("{s.src >> 24}.{s.src >> 16 & 255}.{s.src >> 8 & 255}.{s.src & 255}:{s.sport} → {s.dst >> 24}.{s.dst >> 16 & 255}.{s.dst >> 8 & 255}.{s.dst & 255}:{s.dport} seq {s.seq} flags {s.flags} payload {s.payload}")
+        None => print("not TCP over IPv4 ({≢ d} bytes)")
+    }
+}
+
+fn main() {
+    let a: u32 = 0xC0A80001
+    let b: u32 = 0x0A000002
+    let hello: [u8] = [104 101 108 108 111]
+    let syn = ipv4(a, b, [], tcp(51000, 443, 4000000000, 0x002, [], []))
+    print(syn)
+    show(syn)
+    show(ipv4(b, a, [1 1 1 0], tcp(443, 51000, 7, 0x018, [1 1 8 10 0 0 0 1 0 0 0 2], hello)))
+    show(syn[0 ‥ 30])
+    let udp: [u8] = ⟪0x45, 0, 28: 16, 0: 32, 64, 17, 0: 16, a: u32, b: u32, 0: 64⟫
+    show(udp)
+}

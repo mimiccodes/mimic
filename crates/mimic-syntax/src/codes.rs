@@ -200,7 +200,30 @@ written as a step.";
 integers, `[f64 × 3]` three floats. The length is a whole number of at least
 one. A list written out with another count, or an index the compiler can see
 is outside it (`p[3]` on `[f64 × 3]`), is refused when checking; a list whose
-length is known only when running is checked when it is bound.";
+length is known only when running is checked when it is bound.
+
+Arrays of rank 2 or more too: `⊠` of matrices whose sizes do not fit, an
+elementwise operation on arrays of different sizes. A function may name a
+dimension, `fn mul(a: [f64 × n × k], b: [f64 × k × m]) -> [f64 × n × m]`:
+the same name says the sizes agree, so a call giving sizes known to differ is
+refused, and so is a name in the result that no parameter names, or two
+different names where an operation needs one (`a ⊠ b` of two `[f64 × n × k]`).
+Sizes known only when running are checked once as the function starts.";
+
+    BAD_BITS = "E0218" "bit-syntax" "a binary `⟪…⟫` (`<<…>>`) with a segment that does not fit the rules"
+"Bit syntax builds and matches bytes: `⟪version: 4, length: u16, rest: bytes⟫`
+(the word spelling `<<…>>`, the digraphs `\\(` `\\)`). Each segment is a value
+and what it holds: a width in bits (`4`, `u4`, `i12`, `u16le`), `f32`/`f64`,
+`bytes(n)`, or `bytes`, the rest.
+
+    ⟪a: 4, b: 3⟫          // error: 7 bits is not whole bytes
+    ⟪a: 4, rest: bytes⟫   // error: `bytes` starts on a byte
+    ⟪a: u12le, b: 4⟫      // error: little-endian segments are whole bytes
+
+A binary is whole bytes and a `bytes` segment starts on a byte; widths are 1
+to 64 bits, written in the program (a length known only when running is
+`bytes(n)`); `bytes` without a length is the last segment of a pattern; a bit
+pattern is the whole pattern of a `match` arm, an `if let` or a `let`.";
 
     // ---- E03xx names and modules ---------------------------------------------
     DUPLICATE_DEFINITION = "E0301" "duplicate-definition" "two items with the same name in one module"

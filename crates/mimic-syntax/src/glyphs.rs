@@ -194,6 +194,8 @@ pub const SYNTAX_GLYPHS: &[SyntaxGlyph] = &[
     SyntaxGlyph { glyph: "≝", word: "const", digraph: Some("\\c"), doc: "≝ width: f64 = 80.0  (a module-level constant)" },
     SyntaxGlyph { glyph: "⟳", word: "while", digraph: Some("\\O"), doc: "a loop while a condition holds (⟳ i < n { … })" },
     SyntaxGlyph { glyph: "↯", word: "break", digraph: Some("\\B"), doc: "leave the innermost loop" },
+    SyntaxGlyph { glyph: "⟪", word: "<<", digraph: Some("\\("), doc: "a binary's start: ⟪version: 4, length: u16, rest: bytes⟫ builds or matches bytes (`<<…>>`)" },
+    SyntaxGlyph { glyph: "⟫", word: ">>", digraph: Some("\\)"), doc: "a binary's end (`>>` closes one written `<<`)" },
     SyntaxGlyph { glyph: "⎘", word: "include", digraph: Some("\\C"), doc: "a C header in an extern block (⎘ \"math.h\")" },
 ];
 

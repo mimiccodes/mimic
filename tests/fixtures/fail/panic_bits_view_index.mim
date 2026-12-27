@@ -1,0 +1,14 @@
+// expect-panic: out of bounds for
+module main
+
+// a slice read in place still checks its own bounds, not its list's
+
+fn third(d: [u8]) -> i64 {
+    let s = d[0 ‥ 2]
+    s[2]
+}
+
+fn main() {
+    let d: [u8] = [1 2 3 4]
+    print(third(d))
+}

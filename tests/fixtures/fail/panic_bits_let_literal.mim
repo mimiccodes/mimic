@@ -1,0 +1,8 @@
+// expect-panic: does not match: byte 0 of "PNG": expected 80, found 81
+module main
+
+fn main() {
+    let d: [u8] = [137 81 78 71]
+    let ⟪137, "PNG"⟫ = d
+    print(d)
+}

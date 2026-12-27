@@ -196,7 +196,7 @@ fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }   // a function type
 | `⍉` | `transpose` | 1 | reverse the axes: rows ↔ columns |
 | `⊠` | `matmul` | 2 | matrix product; a vector acts as a row (left) or a column (right) |
 
-`⌈` and `⌊` on their own are max and min. Followed by `/` (`⌈/`, `⌊/`), they are the reductions. Likewise `∧` and `∨` are and and or, and `∧/` and `∨/` reduce a list of booleans (the glyph spellings of `all` and `any`). Like `+/`, every reduction folds the last axis: of a matrix made by `⥊`, each row (`[true false true true] ⥊ [2 2] ▷ ∧/` is `[false true]`). Of numbers, `∧/` and `∨/` ask whether they are not 0.
+`⌈` and `⌊` on their own are max and min. Followed by `/` (`⌈/`, `⌊/`), they are the reductions. Likewise `∧` and `∨` are and and or, and `∧/` and `∨/` reduce a list of booleans (the glyph spellings of `all` and `any`). Like `+/`, every reduction folds the last axis: of a matrix made by `⥊`, or a list of rows written out, each row (`[true false true true] ⥊ [2 2] ▷ ∧/` is `[false true]`). Of numbers, `∧/` and `∨/` ask whether they are not 0.
 
 Arithmetic and comparison broadcast a scalar against a vector, and work elementwise on two vectors of equal length.
 
@@ -301,12 +301,13 @@ g[0] = [7 8 9]             // fewer: a whole row (a number fills it)
 
 How matrices behave:
 * **Storage.** Elements are stored flat in row-major order, so elementwise operations are the same fused, parallel loops as for vectors.
-* **Shapes must match.** Operands of an elementwise operation must have the same shape, or one of them must be a scalar. A mismatch stops the program with `shape mismatch: [2 3] vs [3 2]`.
+* **Shapes must match.** Operands of an elementwise operation must have the same shape, or one of them must be a scalar. Where both sizes are known when checking, a mismatch is an error (E0217); otherwise it stops the program with `shape mismatch: [2 3] vs [3 2]`.
 * **Primitives bind tightly.** Like every dyadic primitive, `⥊` binds tighter than arithmetic: `(⍳ 6) * 2 ⥊ [2 3]` reshapes `2`. Use parentheses, or the pipe, which binds loosest: `(⍳ 6) * 2 ▷ reshape([2 3])`.
 * **Matrix product speed.** `⊠` on floats uses the platform BLAS where one exists (Apple's Accelerate, which uses the matrix units, or OpenBLAS on Linux). Otherwise it uses Mimic's own packed, register-blocked kernel on all cores. A transposed operand (`⍉ a ⊠ b`, `a ⊠ ⍉ b`, or a `let` of `⍉ a` used once, by the product) is read in place, never copied.
 * **List functions refuse matrices.** `push`, `sort`, `gather` and `trail` work on lists and stop on a matrix. Reshape it first.
 * **Joining matrices.** `concat(a, b)` puts `b`'s rows under `a`'s (a list one rank less is one more row), and `concat(a, b, axis: 1)` puts them side by side; the other axes must agree, else the program stops naming both shapes. `axis: 1` joins lists of rows too, row by row.
-* **Typing.** An array of rank 2 or more has a type: `[f64 × _ × _]` is a matrix of floats of any size, `[i64 × 2 × 3]` one of 2 rows of 3 integers, `[bool × _ × _ × _]` an array of three dimensions; each dimension is a whole number or `_`, not known. What `⥊` makes with its dimensions written out (`xs ⥊ [r c]`) or of known count (`0 ⥊ ⍴ m`) has one, and so do `⍉`, `⊠`, `⌹`, `linalg::`, `¨`, elementwise operations and reductions of it, and `m[i, j]` (an element) and `m[i]` (a row, a list). A function declares one like any other type (`fn trace(m: [f64 × _ × _]) -> f64`) and is compiled for it, its elements read in place. A value of another rank, of other elements or with a known dimension that differs is refused when checking (E0401), and so are a vector and a list of rows (`[[f64]]`: held differently, so `⥊` one, or declare `[[f64]]`); `⊠` of sizes that do not fit and an index written as a number outside a known dimension are E0217. Integers given to `[f64 × …]` become floats where they are bound, and a value whose type is known only when running is checked there. The other way round, a matrix given where a list (`[f64]`) is declared still compiles and runs as before, with a warning: declare it `[f64 × _ × _]`; this becomes an error in 0.4.7.
+* **Typing.** An array of rank 2 or more has a type: `[f64 × _ × _]` is a matrix of floats of any size, `[i64 × 2 × 3]` one of 2 rows of 3 integers, `[bool × _ × _ × _]` an array of three dimensions; each dimension is a whole number or `_`, not known. What `⥊` makes with its dimensions written out (`xs ⥊ [r c]`) or of known count (`0 ⥊ ⍴ m`) has one, and so do `⍉`, `⊠`, `⌹`, `linalg::`, `¨`, elementwise operations and reductions of it, and `m[i, j]` (an element) and `m[i]` (a row, a list). A function declares one like any other type (`fn trace(m: [f64 × _ × _]) -> f64`) and is compiled for it, its elements read in place. A value of another rank, of other elements or with a known dimension that differs is refused when checking (E0401), and so are a vector and a list of rows (`[[f64]]`: held differently, so `⥊` one, or declare `[[f64]]`); `⊠` of sizes that do not fit and an index written as a number outside a known dimension are E0217. Integers given to `[f64 × …]` become floats where they are bound, and a value whose type is known only when running is checked there. The other way round, a matrix given where a list (`[f64]`) is declared is refused too (E0401; a warning in 0.4.6): declare it `[f64 × _ × _]`.
+* **Named dimensions.** In a function's parameters and result a dimension may be a name instead of a number or `_`: `fn mul(a: [f64 × n × k], b: [f64 × k × m]) -> [f64 × n × m] { a ⊠ b }`. The same name says the sizes agree: a call whose sizes are known when checking and differ is refused (E0217), and otherwise they are checked once as the function starts, one check per place a name appears again, a mismatch stopping the program with both sizes (`in a call of `mul`, the size `k` is 3 in `a` (dimension 1) but 4 in `b` (dimension 0)`). The name is the size, an `i64`, in the body: `fn trace(m: [f64 × n × n]) -> f64 { +/ (⍳ n ¨ (i => m[i, i])) }`. A list's length is named the same way, `fn dot(a: [f64 × n], b: [f64 × n]) -> f64`. A name in the result must be one a parameter names (E0217), and the result's sizes are the arguments': `mul` of a `[f64 × 2 × 3]` and a `[f64 × 3 × 4]` is a `[f64 × 2 × 4]`. The operations typed for arrays carry the names (`⊠` of `[n × k]` and `[k × m]` is `[n × m]`, `⍉` of `[r × c]` is `[c × r]`), and two different names where an operation needs the same size, `a ⊠ b` of two `[f64 × n × k]` or `a + b` of a `[n × k]` and a `[k × n]`, are E0217 (a number and a name are not: the name's size may be that number). Names are only for a function's parameters and result, not a `let` or a record's field.
 
 **Parallelism is automatic.** Nothing needs to be declared:
 * Primitives over large arrays run on all cores.
@@ -337,7 +338,7 @@ Every keyword has a glyph, and every glyph a digraph (`\U` types `⇑`). Words a
 | `●` | `true` | `\1` | `⊢` | `test` | `\H` |
 | `○` | `false` | `\0` | `∀` | `for` (loops, property tests) | `\F` |
 | `⟳` | `while` | `\O` | `↯` | `break` | `\B` |
-| `≝` | `const` | `\c` | | | |
+| `≝` | `const` | `\c` | `⟪ ⟫` | `<< >>` (a binary: [bit syntax](#bit-syntax-bytes-built-and-matched)) | `\(` `\)` |
 | `▷` | `\|>` | `\>` | `→` | `->` | |
 | `⇒` | `=>` | | `⍝` | `//` comment | |
 
@@ -497,9 +498,27 @@ let pages = urls ¨ fetch_page   // all at once
 
 **The program behaves as if it ran in order.** Because synchronizing effects wait for everything started before them, a write can never overtake an earlier read of the same file, and output never interleaves, because futures never print. The only things that may reorder are overlapping effects among themselves, and their results are the same in any order. On platforms without threads (WebAssembly), futures simply run where they are written.
 
-## Durations
+## Durations and angles
 
 `2s`, `500ms`, `1.5min`, `10us`, `3h` are `i64` nanoseconds, so `250ms + 1s` and `timeout div 1s` just work.
+
+`90deg` is an angle: the `f64` in radians (`1.5707963267948966`), so `math::sin(30deg)` is `0.5`. (Sizes on the screen have no suffix: they are numbers of pixels, or `ui::em(1.5)` and `ui::percent(50)`; see [ui.md](ui.md).)
+
+## Colors
+
+`#ff8800` is a color: a `[u8 × 4]` of red, green, blue and alpha, here `[255 136 0 255]`. It is written in hex digits as in CSS: `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, in either case, alpha `ff` when it is not written (`#f80` is `#ff8800`). Any other number of digits, or a letter after them, is an error (E0103). A `#` before anything but a hex digit means nothing yet.
+
+```mimic
+let orange = #ff8800                 // [255 136 0 255]: [u8 × 4]
+let glass = #ffffff40                // alpha 64
+let tint: [f32 × 4] = #ff8800        // [1.0 0.533 0.0 1.0]
+print((orange.rgb, orange.a))        // ([255 136 0], 255)
+```
+
+* **Floats where floats are declared.** Wherever a color literal's value meets a declared `[f32 × 4]` or `[f64 × 4]`, it is its bytes divided by 255, made when compiling: the form shaders and graphics code use. That is any place a value takes a declared type (a `let`, an assignment to a variable declared so, a constant, a parameter, named or not, a record's field, `{ s with f: … }`, a function's result or `return`), the literal written there or giving the value of a block, `if` or `match` there. A color kept first in a variable of no declared type is its bytes (`[u8 × 4]`), and given later where floats are declared its bytes become floats unchanged (255.0). (They are the bytes as written: turning sRGB into linear light is the graphics code's own business.)
+* **Made when running:** `color::hex("ff8800")` (with or without `#`; other text stops the program) and `color::rgba(255, 136, 0)` (alpha 255 when left out; a number outside 0 … 255 stops the program).
+* **Swizzles** read and write a color's parts: `c.rgb`, `c.a`, `c.bgra` (see [Swizzles](#swizzles-vxyz)).
+* `ui::`'s colors are `[u8 × 4]` (`ui::text("Total", color: #888)`); one whose alpha is 0 leaves the color to the theme.
 
 ## Route patterns
 
@@ -520,6 +539,32 @@ fn route(path: str) -> str {
 * A capture is non-empty, never spans a `/`, and must parse as its type. `"/users/abc"` does not match `{id: i64}`.
 * Two captures need text between them.
 
+## Bit syntax: bytes built and matched
+
+A binary, `⟪…⟫` (words `<<…>>`, digraphs `\(` `\)`), is a list of bytes written as its fields, bit after bit, most significant first, as network and file formats lay them out. The same form builds bytes and takes them apart:
+
+```mimic
+let h = ⟪4: 4, 5: 4, 0, total: 16, src: u32, dst: u32, body: bytes⟫   // a [u8]
+
+match packet {
+    ⟪4: 4, ihl: 4, _: 8, total: 16, rest: bytes⟫ if ihl >= 5 => "IPv4, {total} bytes"
+    ⟪6: 4, _: bytes⟫                                       => "IPv6"
+    _                                                     => "something else"
+}
+
+let ⟪size: u32, "IHDR", w: u32, h: u32, _: bytes⟫ = chunk else { return 0 }
+```
+
+* **Segments** are `value: kind`, or `value` alone for one byte. The kind is a width in bits (`4`, `16`: unsigned), a whole-number type of any width from 1 to 64 bits (`u4`, `i12`, `u16`, `u64`), the same with `le` for little-endian (`u16le`, `i32le`: whole bytes only; big-endian is the default), `f32`/`f64` (`f32le`, `f64le`), `bytes(n)` (n bytes) or `bytes` (the rest). A text, `"IHDR"`, is its bytes.
+* **Building**: each value is any expression; it must fit its segment (`⟪300⟫` stops the program: `a u8 segment cannot hold 300`; mask to keep the low bits, `n & 0xFF`), a signed segment keeps the value's two's complement bits, and a `bytes` segment is a `[u8]` (of `n` bytes for `bytes(n)`). The result is a `[u8]`.
+* **Matching**, in a `match` arm, an `if let` or a `let`: each value is a name to bind, `_` to skip, or a number or text the bytes must hold. A name is bound as the smallest sized type holding its width (`u4` → `u8`, `13` bits → `u16`, `i12` → `i16`, `f32` → `f32`), a `bytes` segment as a `[u8]`. Arithmetic on these wraps within the type (`sport * 3` of a `u16` wraps at 65,536): widen first to compute past it, `let p: i64 = sport`. Sizes may use names bound before them in the pattern, and any expression: `size: u16, data: bytes(size)`, `ihl: 4, _: bytes(4 * (ihl - 5))`. A pattern without `bytes` at its end matches exactly that many bytes.
+* **A failed match** goes on to the next arm (a `match` on bytes needs a final `_`); `let … else { … }` runs its block, which must leave; a plain `let` stops the program with what it expected and found: `the bit pattern on line 7 does not match: 16 bytes given, it needs at least 20`.
+* **Records** whose fields are whole numbers or floats are a segment kind: `⟪h: Ipv4, rest: bytes⟫` reads or writes the fields in the order they are declared, at their types' widths (`u4`: 4 bits). The record is declared in the same file.
+* **Slices read in place**: a `bytes` segment, or `b[lo ‥ hi]` of bytes, bound to a name is never made while it is only read: measured, indexed, sliced again, matched by a bit pattern, walked by `for`, or passed to a function that only reads its `[u8]` parameter (such a function gets a version taking a view: the list, an offset and a length; it hands the view on the same way, to any depth, itself included). Read whole (a fold, a map, `hash::crc32`, a function that keeps its bytes), it is copied there, once; stored in a record or a list, returned, or written to, it is copied. A slice of bytes is bytes.
+* **Whole bytes**: a binary is a whole number of bytes, and a `bytes` segment starts on a byte (E0218). A segment is at most 64 bits and, unaligned, spans at most 8 bytes.
+* **Speed**: the length is checked once for all the segments at fixed places and once after each `bytes(n)`, not per field; each field is one to eight byte reads shifted and masked, which the compiler joins into word loads.
+* **`<<` and `>>`**: written as words, `<<` starts a binary only where an expression or a pattern starts (after `=`, `(`, `,`, `=>`, `{`, an operator, a keyword or at the start of a line); after a value it shifts, and `(<<)` is the shift as a function. Right inside a binary written `<<…>>`, `>>` ends it, so a shift there goes in parentheses: `<<(x >> 4): 4, x: 4>>`; nested `>>>>` ends two. Inside a list written out, elements that are binaries are separated by commas: `[a, <<b: 8>>]` (`[a <<b …]` shifts). Written `⟪…⟫` none of this applies.
+
 ## Named and default arguments
 
 ```mimic
@@ -537,12 +582,14 @@ label(size: 9, text: "y")   // named arguments in any order
 
 Array literals can hold strings, records or other arrays: `["ada" "bob"]`, `[u, older]`. Indexing and `¨` work on them as usual, and their element types are tracked statically, so `users[0].age` is checked at compile time.
 
+A list of rows of numbers or truth values written out (`[[1 2] [3 4]]`, `[[true false] [true true]]`) works row by row, as a matrix made by `⥊` does: arithmetic with a number or with another such list (`n + 1`, `n * n`), a comparison with one number (`m == false`), and every fold of each row (`[[1 2] [3 4]] ▷ +/` is `[3 7]`, `[[true false] [true true]] ▷ ∧/` is `[false true]`, as `all` is). `==` and `≠` between two lists of rows compare whole rows. A list of texts compared with one text compares each element with it (`["a" "b"] == "a"` is `[true false]`).
+
 ## Types (annotations)
 
 The annotation types are:
-* numbers: `i64`, `f64`, `i32`, `f32`, `c128`, `c64`, `bool` (and C's `i8`, `i16`, `u8 … u64`, `isize`, `usize`, which are `i64` in Mimic code);
+* numbers: `i64`, `f64`, `i32`, `f32`, `c128`, `c64`, `bool`, the sized whole numbers `i8`, `i16`, `u8`, `u16`, `u32`, `u64` (see [Sized whole numbers](#sized-whole-numbers-i8--u64)), and C's `isize`, `usize` (which are `i64` in Mimic code);
 * `str`;
-* arrays: `[i64]`, `[f64]`, `[bool]`, `[str]`, `[Point]`, `[c128]`, and the compact `[f32]`, `[i32]`, `[c64]`, `[u8]`;
+* arrays: `[i64]`, `[f64]`, `[bool]`, `[str]`, `[Point]`, `[c128]`, and the compact `[f32]`, `[i32]`, `[c64]`, `[u8]`, `[i8]`, `[i16]`, `[u16]`, `[u32]`, `[u64]` (each element at its own width);
 * sized lists: `[f64 × 3]`, `[i64 × 9]` (also `[i64 * 9]`): a list with its length in its type. A list of up to 16 numbers lives in registers; a longer one made with its length written out (`⍳ 81 ¨ f`) and kept in the function that makes it lives on that function's stack (up to 64 KB); its length is carried in its type at any size, so a list of another known length bound to one, passed for one or returned as one is refused when checking (E0401; written out, E0217), and so is a constant index outside it, on a name declared sized or bound to a call of a function declared to return one (E0217); a list of unknown length is checked where it is bound, and integers given to `[f64 × n]` become floats where it is bound, at any length;
 * arrays of rank 2 or more (made by `⥊`): `[f64 × _ × _]`, `[i64 × 3 × 3]`, `[bool × _ × 4 × _]`, each dimension a whole number or `_` (not known); numbers and truth values only (see [Arrays of rank 2 and more](#arrays-of-rank-2-and-more));
 * records and unions by name, and generic ones with type arguments: `Option[i64]`, `Pair[str, f64]`, `[Tree[str]]`;
@@ -550,6 +597,23 @@ The annotation types are:
 * maps: `[str: i64]`, a map's key and value types, also worked out from a literal (`["ada": 1815]` is `[str: i64]`). A lookup has the value's type, `keys`/`values` give typed lists, and a key or value of another type is refused when checking (E0401); an integer value next to floats is promoted, as in a list;
 * types from other modules by path: `http::Response`, `time::DateTime`;
 * function types: `fn(i64) -> i64`.
+
+### Swizzles: `v.xyz`
+
+A list of numbers picks its elements by letters, as shaders do: `x y z w`, or `r g b a` for colors, the elements 0 to 3. One to four letters of one set make a swizzle: `v.x` is `v[0]`, `v.zyx` is `[v[2] v[1] v[0]]` (a `[T × 3]` of the list's own element type), and letters may repeat when reading (`v.xxyy`, `c.rrr`).
+
+```mimic
+let mut p: [f64 × 4] = [1 2 3 1]
+let flat = p.xz                      // [1.0 3.0]
+p.xy = p.yx                          // [2.0 1.0 3.0 1.0]
+p.xyz += [0.5 0.5 0.5]
+let c = #ff8800
+print((c.bgr, p.www))                // ([0 136 255], [1.0 1.0 1.0])
+```
+
+* **Writing.** On a `let mut` list (or a list inside one, `s.pos.xz = q`), `v.xy = w` writes `w`'s elements into those places, and `v.zw += d`, `-=`, `×=`, `÷=` work too; each letter may be named once (`v.xx = …` is an error, E0401). One letter takes a number, more take a list of as many.
+* **Where.** On lists of numbers (and truth values) only. A record's field always wins: `p.xy` on a record with a field `xy` reads the field, and records never swizzle. Tuples keep `t.0`. Mixing the sets (`v.xg`), and a letter past a length the compiler knows (`.z` of a `[f64 × 2]`), are errors when checking (E0217); on a list whose length is known only when running, a letter past its end stops the program as `v[i]` does.
+* **Register moves.** A swizzle is the indices written as numbers: on a short list of `i64`, `f64` or truth values, which lives in registers, it is the elements themselves, renamed, with no instruction and no check (the fixture `tests/fixtures/llvm/swizzle_moves.mim` checks the optimised code), and LLVM's vectoriser makes a shuffle of it where the elements sit in one vector register.
 
 ### 32-bit numbers: `f32` and `i32`
 
@@ -561,7 +625,21 @@ The annotation types are:
 * **Numbers written in the program** take the 32-bit type of what they meet: `z * 0.5` on an `f32` is `f32`, `n + 1` on an `i32` is `i32` (wrapping), and `if c { 0 } else { n }` is an `i32`. (A float literal next to an `i32` is still an `f64`.)
 * **Multiply-add.** As with `f64`, `a * b + c` on `f32` may be one fused multiply-add (one rounding instead of two) unless the program is built with `--strict-math`.
 * **The GPU.** Long maps over `[f32]`, `[i32]`, `[i64]` and `[bool]` with a lot of work per element, including `xs ¨ f` with a pure numeric `f`, can run on the GPU (macOS, Metal), with the results of `--strict-math`. See [design.md](design.md#gpu-kernels).
-* **The other C widths** (`i8`, `i16`, `u16`, `u32`, `u64`, `isize`, `usize`) are still `i64` in Mimic code; they keep their meaning for C functions.
+* **The other widths** (`i8`, `i16`, `u8`, `u16`, `u32`, `u64`) follow the same rules: see the next section. (`isize` and `usize` are still `i64` in Mimic code; they keep their meaning for C functions.)
+
+### Sized whole numbers: `i8` … `u64`
+
+`i8`, `i16`, `i32`, `u8`, `u16`, `u32` and `u64` are real types, as `i32` is: a value of one is a register of its width, a list of them (`[u16]`) stores each element at its width (2 bytes for a `u16`, not 8), and a record field, a parameter or a result of one keeps it. They map to C's `int8_t` … `uint64_t`.
+
+* **Arithmetic wraps within the type**, as C's unsigned arithmetic and Rust's `wrapping_*` do: `let a: u16 = 65535` then `a + 1` is `0`; an `i8` of 127 plus 1 is -128. `+ - × div % & | ^ << >> >>> ~` and negation all wrap; `+/` of a `[u16]` wraps too.
+* **Numbers written in the program take the type** of the sized value they meet, when they fit: `a + 1` on a `u16` is a `u16`, `h * 16777619` on a `u32` a `u32`. One that does not fit keeps its own type (`a + 70000` is an `i64`).
+* **Mixing widens**, never losing a value. Between two sized types, the result is the one that holds every value of the other (`u8` and `u16`: `u16`; `i8` and `i32`: `i32`), else the smallest signed type holding both (`u16` and `i16`: `i32`; `u32` and `i32`: `i64`); `u64` with a signed type is `u64`, as in C. A sized value next to an `i64` gives an `i64` (a `u64` gives a `u64`), and a list keeps its own type against a single value (`ys + n` on a `[u16]` is a `[u16]`), as with `i32`. A `u8`, a truth value or a character joins the other type. Floats beat whole numbers.
+* **Unsigned means unsigned.** `div`, `%`, `<` and the other comparisons, `⌈ ⌊` and `>>` of `u64` numbers are unsigned, `/` gives the float of the unsigned value, and printing shows it: a `u64` of `0xFFFF_FFFF_FFFF_FFFF` prints `18446744073709551615`. (`>>` of any unsigned number fills with zeros; `>>>` of a signed one shifts the bits of its own width.)
+* **Conversions.** A value goes where a wider type is declared (a `let`, a parameter, a field, a result) as it is: `let n: i64 = a` of a `u16`, a `[u8]` given to `[i64]`. A value of a wider type given where a narrower one is declared is converted and checked: one the type cannot hold stops the program (`a u16 cannot hold 70000`), as `bytes::from` does and as `i32` always did; mask first to keep the low bits (`let lo: u16 = n & 0xFFFF`). A number written in the program that the declared type cannot hold is an error when checking (E0401: `let x: u8 = 300`, `[1 70000]` given to a `[u16]`). An `i64` and a `u64` convert into each other by their bit pattern, as in C (neither holds all of the other's values, and hashing code moves between them), so a `u64` above 2^63 is written in hexadecimal: `0xcbf29ce484222325`; `-1` written for a `u64` is an error.
+* **Bytes.** `u8` is the byte. An element of a `[u8]` (`b[i]`, what `¨` hands a function over one, `+/`) reads as an `i64` from 0 to 255, as before, so `b[i] << 24` and `+/ bytes` count past 255; a `u8` of its own (`let x: u8 = …`, a field, a parameter) wraps as the other types do. Arithmetic on a whole `[u8]` gives an `[i64]`, and that list given where `[u8]` is declared is stored as bytes again (each checked to be 0 … 255): `let lit: [u8] = pixels + 40` is computed and written as bytes in one fused loop.
+* **In fused code and SIMD.** Maps and elementwise arithmetic over lists of sized numbers run in fused loops reading and writing each element at its width (LLVM vectorises them in lanes of that width), and `xs ¨ f` with `f` on sized numbers has a vector version as for `i32`. The `u64` operations that are unsigned (above) run one element at a time.
+* **Any width.** `u1` … `u64` and `i1` … `i63` (`u4`, `u3`, `i12`) are types too, for header fields and flags: a value of one is stored in the next of 8, 16, 32 or 64 bits and computed on there (`u4 + u4` is a `u8`), and a value given to one (a `let`, a parameter, a field, a result) is checked against its own range: `a u3 cannot hold 8`, and a constant that cannot fit is E0401. A list of them (`[u4]`) is a list of the type they are stored as.
+* **In records** a field of a sized type is held as a raw number in the record, as `i64`, `f64` and `bool` fields are, not as a box of its own.
 
 ### Complex numbers: `c128` and `c64`
 

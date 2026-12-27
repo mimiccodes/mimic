@@ -1,0 +1,6 @@
+// expect-error: E0218 little-endian segments are whole bytes
+module main
+
+fn main() {
+    print(⟪5: u12le, 0: 4⟫)
+}

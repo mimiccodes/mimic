@@ -17,7 +17,7 @@ use super::*;
 /// Element type of a numeric vector the kernels can read and write directly.
 pub(crate) fn num_el(t: Ty) -> Option<El> {
     match t {
-        Ty::Arr(e @ (El::I64 | El::F64 | El::Bool | El::F32 | El::I32), _) => Some(e),
+        Ty::Arr(e @ (El::I64 | El::F64 | El::Bool | El::F32 | El::I32 | El::Int(_)), _) => Some(e),
         _ => None,
     }
 }
@@ -56,8 +56,18 @@ pub(crate) fn dtype_of(e: El) -> i32 {
         El::F32 => 9,
         El::U8 => 8,
         El::I32 => 10,
+        El::Int(k) => k.dtype(),
         El::Bool => 2,
         _ => 0,
+    }
+}
+
+/// `v`, the value of `n`, as a `u64` when `n` gives one (a `[u64]`'s
+/// element, a value wrapped to `u64`), which kernels hold as an `i64`.
+fn unsigned_mark<'ctx>(n: &Node, v: V<'ctx>) -> V<'ctx> {
+    match (n, v) {
+        (Node::Leaf(_, El::Int(types::Ik::U64)) | Node::Narrow(El::Int(types::Ik::U64), _), V::I(x)) => V::N(x, types::Ik::U64),
+        _ => v,
     }
 }
 
@@ -147,6 +157,13 @@ fn node_range(n: &Node) -> Option<crate::range::Range> {
     }
 }
 
+/// Whether a map writing bytes computes only values proven 0 … 255
+/// (`node_range`: a function's result range.rs knows, `xs ¨ (b => b & 15)`
+/// over bytes, `(i + k) & 255`), so each is stored with no check.
+fn bytes_proven(root: &Node, mode: Mode) -> bool {
+    matches!(mode, Mode::Map(El::U8)) && (matches!(root, Node::Apply { bytes: true, .. }) || node_range(root).is_some_and(|(lo, hi)| lo >= 0 && hi <= 255))
+}
+
 /// Does the computation call a function that can reach recursion?
 /// Does `e` loop over arrays (a map, a range, a scan, a loop word, a
 /// matrix product)?
@@ -234,6 +251,20 @@ impl<'ctx> Cg<'ctx, '_> {
         self.lazies.iter().rev().find(|(n, _)| n == name).map(|(_, e)| unsafe { &**e })
     }
 
+    /// Whether `lhs op rhs` is one of the operations whose u64 version is
+    /// not an i64's (division, the order, `⌈ ⌊`, `>>`) on u64 numbers: left
+    /// to the runtime, which does them unsigned. (The fused kernels compute
+    /// on i64s; every narrower type is exact in one.)
+    pub(crate) fn u64_order(&self, op: BinOp, lhs: &Expr, rhs: &Expr) -> bool {
+        use BinOp::*;
+        let el_of = |t: Ty| match t {
+            Ty::Arr(el, _) => (Ty::of_el(el), true),
+            t => (t, false),
+        };
+        let ((x, xl), (y, yl)) = (el_of(self.ty_of(lhs)), el_of(self.ty_of(rhs)));
+        types::num_join(x, xl, y, yl) == Ty::Int(types::Ik::U64) && matches!(op, Div | IntDiv | Mod | Lt | Le | Gt | Ge | Max | Min | Shr)
+    }
+
     /// Is `e` an array expression this module can compute element by element?
     pub(crate) fn is_fae(&self, e: &Expr) -> bool {
         if num_el(self.ty_of(e)).is_none() {
@@ -242,7 +273,7 @@ impl<'ctx> Cg<'ctx, '_> {
         match &e.kind {
             ExprKind::Prim { prim: Prim::Iota, args } => self.ty_of(&args[0]) == Ty::I64,
             ExprKind::Prim { prim: Prim::Range, args } => self.ty_of(&args[0]) == Ty::I64 && self.ty_of(&args[1]) == Ty::I64,
-            ExprKind::Binary { lhs, rhs, .. } => self.is_operand(lhs) && self.is_operand(rhs),
+            ExprKind::Binary { op, lhs, rhs } => !self.u64_order(*op, lhs, rhs) && self.is_operand(lhs) && self.is_operand(rhs),
             ExprKind::Unary { expr, .. } => self.is_operand(expr),
             ExprKind::Path(p) => p.len() == 1 && self.lazy_expr(&p[0]).is_some(),
             ExprKind::Prim { prim: Prim::Each, args } => self.each_fusible(e, args),
@@ -365,7 +396,7 @@ impl<'ctx> Cg<'ctx, '_> {
         if !self.purity.operand_is_pure(self.p, self.cur_mod, self.cur_fid, &args[1]) {
             return false;
         }
-        let simple_num = |t: Ty| (t.is_unboxed() || matches!(t, Ty::F32 | Ty::I32)) && t != Ty::Unit;
+        let simple_num = |t: Ty| (t.is_unboxed() || matches!(t, Ty::F32 | Ty::I32 | Ty::Int(_))) && t != Ty::Unit;
         // (a string: a handle, as a record on the heap is; a row of a list
         // of lists too)
         let text = |t: Ty| t == Ty::Arr(El::Char, 0);
@@ -403,7 +434,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// An operand of a fused operation: a fusible array, any numeric vector
     /// (read directly), or an unboxed scalar.
     fn is_operand(&self, x: &Expr) -> bool {
-        self.is_fae(x) || index_el(self.ty_of(x)).is_some() || self.ty_of(x).is_unboxed()
+        self.is_fae(x) || index_el(self.ty_of(x)).is_some() || self.ty_of(x).is_unboxed() || self.ty_of(x).int_k().is_some()
     }
 
     /// Worth fusing: an operation over arrays (a lone `⍳ n` or variable is not).
@@ -503,8 +534,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 };
                 let ((x, xl), (y, yl)) = (el_of(tl), el_of(tr));
                 let joint = types::num_join(x, xl, y, yl);
-                if matches!(joint, Ty::F32 | Ty::I32) {
-                    let el = if joint == Ty::F32 { El::F32 } else { El::I32 };
+                if joint == Ty::F32 || joint.int_k().is_some() {
+                    let el = joint.el();
                     let (a, b) = (Node::Narrow(el, Box::new(a)), Node::Narrow(el, Box::new(b)));
                     let bin = Node::Bin(*op, Box::new(a), Box::new(b));
                     return Ok(if num_el(self.ty_of(e)) == Some(el) { Node::Narrow(el, Box::new(bin)) } else { bin });
@@ -513,7 +544,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             ExprKind::Unary { op, expr } => {
                 let a = Node::Un(*op, Box::new(self.operand(expr, plan)?));
-                if let Some(el @ (El::F32 | El::I32)) = num_el(self.ty_of(e)) {
+                if let Some(el @ (El::F32 | El::I32 | El::Int(_))) = num_el(self.ty_of(e)) {
                     return Ok(Node::Narrow(el, Box::new(a)));
                 }
                 Ok(a)
@@ -745,7 +776,7 @@ impl<'ctx> Cg<'ctx, '_> {
             // (wrapped), so constants too
             ExprKind::Float(v) if self.ty_of(x) == Ty::F32 => return Ok(Node::ConstF(*v as f32 as f64)),
             ExprKind::Int(v) if self.ty_of(x) == Ty::F32 => return Ok(Node::ConstF(*v as f64 as f32 as f64)),
-            ExprKind::Int(v) if self.ty_of(x) == Ty::I32 => return Ok(Node::ConstI(*v as i32 as i64)),
+            ExprKind::Int(v) if let Some(k) = self.ty_of(x).int_k() => return Ok(Node::ConstI(k.wrap(*v))),
             _ => {}
         }
         if self.obj_chain(x) {
@@ -952,12 +983,13 @@ impl<'ctx> Cg<'ctx, '_> {
                         let x = x.into_float_value();
                         V::F(self.b.build_float_ext(x, self.ctx.f64_type(), "").s()?)
                     }
-                    El::I32 => {
-                        let p = unsafe { self.b.build_in_bounds_gep(self.ctx.i32_type(), base, &[i], "").s()? };
-                        let x = self.b.build_load(self.ctx.i32_type(), p, "").s()?;
+                    El::I32 | El::Int(_) => {
+                        let k = el.int_k().unwrap();
+                        let t = self.int_ty(k);
+                        let p = unsafe { self.b.build_in_bounds_gep(t, base, &[i], "").s()? };
+                        let x = self.b.build_load(t, p, "").s()?;
                         self.tbaa(x, "elem")?;
-                        let x = x.into_int_value();
-                        V::I(self.b.build_int_s_extend(x, self.ctx.i64_type(), "").s()?)
+                        V::I(self.ext_int(x.into_int_value(), k)?)
                     }
                     El::F64 => {
                         let p = unsafe { self.b.build_in_bounds_gep(self.ctx.f64_type(), base, &[i], "").s()? };
@@ -1003,6 +1035,9 @@ impl<'ctx> Cg<'ctx, '_> {
             Node::Bin(op, a, b) => {
                 let x = self.eval_node(a, i, slots)?;
                 let y = self.eval_node(b, i, slots)?;
+                // (a u64 is read as an i64 of the same bits: marked as
+                // one, so meeting a float it is its unsigned value)
+                let (x, y) = (unsigned_mark(a, x), unsigned_mark(b, y));
                 self.scalar_binary(*op, x, y)?
             }
             Node::Un(op, a) => {
@@ -1024,9 +1059,10 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     (_, V::F(_)) => x, // (an i32 operand of a float: not narrowed)
                     _ => {
+                        // (a whole number wrapped to its type, held as an i64)
+                        let k = el.int_k().unwrap_or(types::Ik::I32);
                         let n = self.to_i64(x)?;
-                        let t = self.b.build_int_truncate(n, self.ctx.i32_type(), "").s()?;
-                        V::I(self.b.build_int_s_extend(t, self.ctx.i64_type(), "").s()?)
+                        V::I(self.ext_int(self.trunc_int(n, k)?, k)?)
                     }
                 }
             }
@@ -1057,7 +1093,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 };
                 let x: BasicMetadataValueEnum = match pt {
                     Ty::F64 => self.to_f64(x)?.into(),
-                    Ty::F32 | Ty::I32 => {
+                    Ty::F32 | Ty::I32 | Ty::Int(_) => {
                         let n = self.narrow_to(x, *pt, "argument")?;
                         self.basic(n).into()
                     }
@@ -1258,7 +1294,7 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(match t {
             Ty::F64 => self.to_f64(x)?.into(),
             Ty::Bool => self.truth(x)?.into(),
-            Ty::F32 | Ty::I32 => {
+            Ty::F32 | Ty::I32 | Ty::Int(_) => {
                 let n = self.narrow_to(x, t, "argument")?;
                 self.basic(n)
             }
@@ -1273,6 +1309,7 @@ impl<'ctx> Cg<'ctx, '_> {
             Ty::F32 => self.ctx.f32_type().vec_type(w),
             Ty::I64 => self.ctx.i64_type().vec_type(w),
             Ty::I32 => self.ctx.i32_type().vec_type(w),
+            Ty::Int(k) => self.int_ty(k).vec_type(w),
             Ty::Bool => self.ctx.bool_type().vec_type(w),
             _ => return None,
         })
@@ -1284,7 +1321,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // which LLVM runs in vectors of 16- or 32-bit lanes (narrow.rs)
         let saved = std::mem::replace(&mut self.narrow_bytes, matches!(mode, Mode::Map(El::U8)));
         // (and one whose function's result is proven a byte: stored as it is)
-        let known = std::mem::replace(&mut self.bytes_known, matches!(mode, Mode::Map(El::U8)) && matches!(root, Node::Apply { bytes: true, .. }));
+        let known = std::mem::replace(&mut self.bytes_known, bytes_proven(root, mode));
         let k = self.emit_kernel_(root, plan, mode);
         // its index in 32 bits where its end allows (a second copy, chosen
         // when the kernel starts)
@@ -2191,6 +2228,41 @@ impl<'ctx> Cg<'ctx, '_> {
         r
     }
 
+    /// A map whose elements go into another list (a join's piece,
+    /// mimic_ir::Piece::Map): its leaves read and its length known, before
+    /// that list is made ([`Cg::map_write`] then writes them).
+    pub(crate) fn map_plan(&mut self, t: &mimic_ir::Tree, val: &dyn Fn(mimic_ir::Val) -> R<V<'ctx>>, span: mimic_syntax::Span) -> R<(Node, Plan<'ctx>, IntValue<'ctx>)> {
+        self.fused_at.set(Some(span));
+        self.note(span, "fused", "the map is one loop writing its elements straight into the list it is joined into, with no list of its own".into());
+        let stack = self.stack_out.take();
+        let mut plan = Plan::default();
+        let root = self.ir_node(t, val, &mut plan);
+        self.stack_out = stack;
+        let root = root?;
+        let n = self.plan_len(&plan)?;
+        Ok((root, plan, n))
+    }
+
+    /// The `n` elements of a map ([`Cg::map_plan`]) written as `el` from
+    /// `data` on (a place inside another list), each checked to fit.
+    pub(crate) fn map_write(&mut self, root: &Node, plan: &Plan<'ctx>, el: El, n: IntValue<'ctx>, data: PointerValue<'ctx>) -> R<()> {
+        let data: BasicValueEnum = data.into();
+        let mode = Mode::Map(el);
+        if heavy(root) {
+            let k = self.emit_kernel(root, plan, mode)?;
+            let ctx = self.pack_ctx(plan, &[data, self.ctx.i64_type().const_zero().into()])?;
+            self.timed_apply(n, k, ctx)?;
+        } else {
+            self.small_or_kernel(root, plan, n, mode, data, |cg| {
+                let k = cg.emit_kernel(root, plan, mode)?;
+                let ctx = cg.pack_ctx(plan, &[data, cg.ctx.i64_type().const_zero().into()])?;
+                cg.par_for(n, k, ctx)?;
+                Ok(None)
+            })?;
+        }
+        self.release_plan(plan)
+    }
+
     /// A fusible list of a length the program states (`⍳ 9 ¨ f`): its
     /// `len` elements written to a stack buffer, no heap list.
     pub(crate) fn fused_to_stack(&mut self, e: &Expr, el: El, len: u32) -> R<PointerValue<'ctx>> {
@@ -2207,12 +2279,18 @@ impl<'ctx> Cg<'ctx, '_> {
     /// `bytes::from(e)` over a fusible integer expression: one pass that
     /// writes the bytes, checking each (no list of i64 in between).
     pub(crate) fn fused_bytes(&mut self, e: &Expr) -> R<V<'ctx>> {
+        self.fused_as(e, El::U8)
+    }
+
+    /// An array expression of i64 computed as a list of `el` (bytes or a
+    /// sized whole number) in its one loop, each value checked to fit
+    /// (`let xs: [u16] = ⍳ n ¨ f`).
+    pub(crate) fn fused_as(&mut self, e: &Expr, el: El) -> R<V<'ctx>> {
         self.fused_at.set(Some(e.span));
         self.note(e.span, "fused", "the whole chain of array operations is one loop writing the bytes, with no arrays in between; it is split over the cores when large".into());
         let mut plan = Plan::default();
         let root = self.build(e, &mut plan)?;
         let n = self.plan_len(&plan)?;
-        let el = El::U8;
         let out = self.alloc_vec(dtype_of(el), n)?;
         let data = self.data_of(out)?;
         let mode = Mode::Map(el);
@@ -2333,6 +2411,7 @@ impl<'ctx> Cg<'ctx, '_> {
         match el {
             El::F32 | El::I32 => 4,
             El::Bool | El::U8 => 1,
+            El::Int(k) => k.bits() as u64 / 8,
             _ => 8,
         }
     }
@@ -2525,10 +2604,29 @@ impl<'ctx> Cg<'ctx, '_> {
                 let st = self.b.build_store(p, self.b.build_float_trunc(d, self.ctx.f32_type(), "").s()?).s()?;
                 self.tbaa(st, "elem")?;
             }
-            El::I32 => {
-                let p = unsafe { self.b.build_in_bounds_gep(self.ctx.i32_type(), base, &[i], "").s()? };
+            El::I32 | El::Int(_) => {
+                let k = el.int_k().unwrap();
+                let t = self.int_ty(k);
                 let n = self.to_i64(v)?;
-                let st = self.b.build_store(p, self.b.build_int_truncate(n, self.ctx.i32_type(), "").s()?).s()?;
+                let x = self.trunc_int(n, k)?;
+                // (a sized type other than i32 and u64: a value it cannot
+                // hold stops the program, as a conversion does; a value
+                // computed in the type is one, which LLVM sees)
+                if el != El::I32 && k != types::Ik::U64 {
+                    let back = self.ext_int(x, k)?;
+                    let bad = self.b.build_int_compare(IntPredicate::NE, back, n, "").s()?;
+                    let f = self.cur_fn.unwrap();
+                    let fail = self.ctx.append_basic_block(f, "int_range");
+                    let ok = self.ctx.append_basic_block(f, "int_ok");
+                    self.b.build_conditional_branch(bad, fail, ok).s()?;
+                    self.b.position_at_end(fail);
+                    let b = self.call_rt_ptr("mim_int", &[n.into()])?;
+                    self.call_rt("mim_scalar_as", &[self.basic(b).into(), self.i32c(k.dtype())])?;
+                    self.b.build_unreachable().s()?;
+                    self.b.position_at_end(ok);
+                }
+                let p = unsafe { self.b.build_in_bounds_gep(t, base, &[i], "").s()? };
+                let st = self.b.build_store(p, x).s()?;
                 self.tbaa(st, "elem")?;
             }
             El::Bool => {
@@ -2637,7 +2735,12 @@ impl<'ctx> Cg<'ctx, '_> {
         let acc = aphi.as_basic_value();
         let next: BasicValueEnum = match mode {
             Mode::Map(el) => {
-                self.store_elem(out, el, i, v)?;
+                // (each value proven a byte: stored as it is, as a kernel's)
+                let proven = self.bytes_known || bytes_proven(root, mode);
+                let known = std::mem::replace(&mut self.bytes_known, proven);
+                let r = self.store_elem(out, el, i, v);
+                self.bytes_known = known;
+                r?;
                 acc
             }
             Mode::Reduce(red, _) => self.combine(red, float, acc, v)?,
@@ -3117,6 +3220,15 @@ impl<'ctx> Cg<'ctx, '_> {
             let phi = self.b.build_phi(i64t, "count").s()?;
             phi.add_incoming(&[(&c, table_end), (&r, loop_end)]);
             return Ok(V::I(phi.as_basic_value().into_int_value()));
+        }
+        // `⌈/` and `⌊/` of u64s: the order of their bits with the top one
+        // flipped is the signed order the loop compares in
+        if matches!(prim, Prim::Maximum | Prim::Minimum) && !float && matches!(root, Node::Leaf(_, El::Int(types::Ik::U64)) | Node::Narrow(El::Int(types::Ik::U64), _)) {
+            let top = Node::ConstI(i64::MIN);
+            let r = self.fused_reduce_loop(Red::Prim(prim), Node::Bin(BinOp::BitXor, Box::new(root), Box::new(top)), plan, float)?;
+            let r = self.to_i64(r)?;
+            let r = self.b.build_xor(r, self.ctx.i64_type().const_int(1 << 63, false), "").s()?;
+            return Ok(V::N(r, types::Ik::U64));
         }
         self.fused_reduce_loop(Red::Prim(prim), root, plan, float)
     }

@@ -1,0 +1,14 @@
+// expect-panic: index 9223372036854775807 out of bounds for length 3
+module main
+
+// `≢ d >= at + 2` passes when `at + 2` passes the largest number and wraps
+// negative: it says nothing of `d[at + 1]`, whose check stays.
+fn get(d: [u8], at: i64) -> i64 {
+    if at >= 0 and ≢ d >= at + 2 { d[at + 1] } else { -1 }
+}
+
+fn main() {
+    let d: [u8] = [1, 2, 3]
+    print(get(d, 1))
+    print(get(d, 9223372036854775806))
+}

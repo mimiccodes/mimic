@@ -250,9 +250,21 @@ How channels behave:
 
 | Function | Result |
 |---|---|
+| `compress::deflate(b, level: 6)`, `compress::inflate(b)` | Raw DEFLATE (RFC 1951), the compression of zlib, gzip, zip and PNG: LZ77 with hash chains and Huffman codes, each block stored, fixed or dynamic, whichever is smallest. `level` 1 (fastest) … 9 (smallest), 6 by default; 0 stores the bytes as they are. `inflate` reads every kind of block and returns a `Result`: `Err` for data that is not DEFLATE, ends early, or has bytes after its end; corrupt data is an error, never a crash. In the runtime, no library: as fast as zlib |
+| `compress::zlib(b, level: 6)`, `compress::unzlib(b)` | DEFLATE in a zlib stream (RFC 1950, as PNG holds its pixels): a 2-byte header and an Adler-32 (`hash::adler32`) of the bytes. `unzlib`: `Err` also for a header or Adler-32 that does not match, and for a preset dictionary |
+| `compress::gzip(b, level: 6)`, `compress::gunzip(b)` | DEFLATE in the gzip format (RFC 1952, `.gz` files): a 10-byte header, the CRC-32 (`hash::crc32`) and the length of the bytes. `gunzip` reads every member one after another, as `gzip -d` does, and skips a header's name, comment and extra field; `Err` also for a CRC-32 or length that does not match |
 | `compress::rle(b)`, `compress::unrle(b)` | Run-length encoding: each run as two bytes, its length (1 … 255; longer runs take several pairs) and the byte. `unrle` returns a `Result`: `Err` for an odd length or a zero length |
 | `compress::lzw(b)`, `compress::unlzw(codes)` | LZW with 12-bit codes (0 … 255 the bytes, new strings 256 … 4,095, then the dictionary stays): the codes as `[i64]`. `unlzw` returns a `Result`: `Err` for a code it could not have made |
 | `compress::varints(xs)`, `compress::unvarints(b)` | Numbers as zigzag LEB128: each the difference from the one before, zigzag-mapped, 7 bits a byte, so small steps take one byte. `unvarints` returns a `Result`: `Err` when the bytes end inside a number or one runs past 10 bytes |
+
+### `color`: colors (pure)
+
+A color is a `[u8 × 4]` of red, green, blue and alpha, written `#ff8800` in a program (see [color literals](syntax.md#colors)); its parts read and write as `c.r`, `c.rgb`, `c.a` (swizzles).
+
+| Function | Result |
+|---|---|
+| `color::hex(text)` | The color written in hex digits, with or without `#`: `"#f80"`, `"#f808"`, `"#ff8800"`, `"#ff880080"` (alpha ff when not written); other text stops the program |
+| `color::rgba(r, g, b, a: 255)` | The color of these bytes; a number outside 0 … 255 stops the program |
 
 ### `graph`: graph algorithms (pure)
 
@@ -646,7 +658,7 @@ ui::run(State { count: 0 }, view, update)               // http://localhost:8080
 
 | Element | Settings (named, all optional) |
 |---|---|
-| `ui::column(children)`, `ui::row(children)` | `gap`, `padding`, `align`, `background`, `grow` |
+| `ui::column(children)`, `ui::row(children)` | `gap`, `padding`, `align`, `background`, `grow`, `width`, `height` |
 | `ui::grid(children)` | `columns`, `gap` |
 | `ui::text(content)` | `size`, `weight`, `color`, `strike` |
 | `ui::button(label, on_click: message)` | |
@@ -656,6 +668,8 @@ ui::run(State { count: 0 }, view, update)               // http://localhost:8080
 | `ui::link(label, url)`, `ui::image(url)` | `width`, `height`, `alt` (image) |
 | `ui::spacer()`, `ui::divider()` | |
 | `ui::keyed(key, node)` | `node`, known by `key` among its siblings (see below) |
+
+Sizes (`gap`, `padding`, `size`, `width`, `height`) are a `ui::Size`: a number is so many pixels, and `ui::em(1.5)` (times the font's size), `ui::percent(50)` (of the space around) and `ui::fill` (all of it) are the others; 0 pixels leaves it to the theme. Colors (`color`, `background`) are `[u8 × 4]`, written `#3366ff` (see [color literals](syntax.md#colors)); alpha 0 (`#0000`, the default) leaves it to the theme. A color given as text (`"#888"`, `"red"`) still works in 0.4.7, with a warning, and is an error from 0.4.8.
 
 | Function | Result |
 |---|---|

@@ -1,0 +1,18 @@
+module main
+
+// C's sized whole numbers as Mimic's: a C function giving a uint64_t gives
+// a u64 (unsigned, all 64 bits)
+
+extern "C" {
+    fn strtoull(s: cstr, end: cptr, base: i32) -> u64
+}
+
+fn main() {
+    let big = unsafe { c::strtoull("18446744073709551615", 0, 10) }
+    print(big)
+    print(big div 1000)
+    print(big + 1)
+    let small = unsafe { c::strtoull("ff", 0, 16) }
+    let b: u8 = small
+    print(b + 1)
+}

@@ -1,0 +1,10 @@
+// expect-error: E0218 a `bytes` segment starts on a byte
+module main
+
+fn main() {
+    let d: [u8] = [1 2 3]
+    match d {
+        ⟪v: 4, rest: bytes⟫ => print(v)
+        _ => print(0)
+    }
+}

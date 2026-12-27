@@ -1,0 +1,6 @@
+// expect-error: E0201 `⟫` without its `⟪`
+module main
+
+fn main() {
+    print(1 ⟫)
+}

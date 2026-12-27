@@ -1,0 +1,8 @@
+// expect-error: E0401 argument `data` of `compress::inflate`: expected [u8], found str
+module main
+
+// inflate takes bytes, not text
+
+fn main() {
+    print(compress::inflate("hello"))
+}

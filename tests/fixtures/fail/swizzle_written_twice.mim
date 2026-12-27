@@ -1,0 +1,8 @@
+// expect-error: E0401 `.xx` is written to: each element may be named once
+module main
+
+fn main() {
+    let mut v: [f64 × 4] = [1 2 3 4]
+    v.xx = [5 6]
+    print(v)
+}

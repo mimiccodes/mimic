@@ -1473,6 +1473,14 @@ void mim_byte_fail(int64_t v, int64_t i) {
     mim_panic(buf);
 }
 
+/* a value given to a whole-number type of a width other than 8, 16, 32 or
+ * 64 bits (`u4`, `i12`) that it cannot hold */
+void mim_width_fail(int64_t v, const char *type) {
+    char buf[128];
+    snprintf(buf, sizeof buf, "a %s cannot hold %lld", type, (long long)v);
+    mim_panic(buf);
+}
+
 /* the UTF-8 bytes of a string */
 mim_val *mim_std_bytes_of_text(mim_val *s) {
     if (!s || s->dtype != MIM_CHAR || s->rank != 1) mim_panic("bytes::of_text: expected text (str)");

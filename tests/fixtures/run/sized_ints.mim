@@ -1,0 +1,51 @@
+module main
+
+// The sized whole numbers: i8, i16, u8, u16, u32, u64 (and i32). Each wraps
+// within its type; numbers written in the program take the type they meet;
+// mixing widens; u64 is unsigned in division, order, shifts and printing.
+
+fn add16(a: u16, b: u16) -> u16 { a + b }
+
+// FNV-1a on 32 bits: the multiply wraps at 2^32 with no mask (a u8 joins
+// the u32; an i64 would make the result an i64)
+fn fnv(h: u32, b: u8) -> u32 { (h ^ b) * 16777619 }
+
+fn main() {
+    let a: u16 = 65535
+    print(a + 1)
+    print(add16(60000, 10000))
+    let b: i8 = 127
+    print(b + 1)
+    print(-b - 2)
+    let c: i16 = -32768
+    print(c - 1)
+    let x: u8 = 250
+    print(x + 10)
+    let u: u32 = 4000000000
+    print(u * 2)
+    print(u / 3)
+    print(u div 3)
+    let big: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    print(big)
+    print(big div 2)
+    print(big % 10)
+    print(big > 1)
+    print(big >> 60)
+    print(big / 2)
+    print(big + 1)
+    // the type a number written in the program takes
+    print(a + 70000)
+    // mixing: the type that holds both
+    let s: i16 = -5
+    let w: u16 = 7
+    print(s * w)
+    let n: i64 = a
+    print(n + 1)
+    // FNV-1a of "abc"
+    print(fnv(fnv(fnv(2166136261, 97), 98), 99))
+    // bitwise operations and shifts stay in the type
+    print(a & 0xFF)
+    print(w << 14)
+    print(c >>> 1)
+    print(~w)
+}

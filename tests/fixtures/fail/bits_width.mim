@@ -1,0 +1,6 @@
+// expect-error: E0218 a segment is 1 to 64 bits wide, not 65
+module main
+
+fn main() {
+    print(⟪1: 65, 0: 7⟫)
+}

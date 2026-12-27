@@ -1,0 +1,41 @@
+module main
+
+// `concat`s of three pieces or more with a map among them make one list at
+// its whole length, the map's elements written into their place: lists of
+// numbers, of bytes and of floats (whose maps are made and copied in), the
+// map anywhere among the pieces, of any length, and a piece read again.
+
+fn nums(a: [i64], n: i64) -> [i64] {
+    concat(concat(a, ⍳ n ¨ (k => k * k)), [n, -n])
+}
+
+fn mid(a: [i64], b: [i64]) -> [i64] {
+    concat(concat(a, b ¨ (x => x * 10 + 1)), concat(a, b))
+}
+
+fn first(xs: [i64], c: i64) -> [i64] {
+    concat(concat(xs ¨ (x => x - c), xs ↑ 2), [c])
+}
+
+fn byts(a: [u8], n: i64) -> [u8] {
+    let m: [u8] = ⍳ n ¨ (k => 255 - k)
+    concat(concat(a, m), a)
+}
+
+fn floats(a: [f64], n: i64) -> [f64] {
+    concat(concat(a, ⍳ n ¨ (k => k * 0.5)), a)
+}
+
+fn main() {
+    print(nums([7, 8], 5))
+    print(nums([], 0))
+    print(mid([1, 2], [3, 4, 5]))
+    print(first([10, 20, 30], 4))
+    let big = nums(⍳ 3, 200)
+    print(≢ big)
+    print(+/ big)
+    let b: [u8] = [1 2]
+    print(bytes::hex(byts(b, 4)))
+    print(≢ byts(b, 100))
+    print(floats([1.5], 3))
+}
