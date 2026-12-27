@@ -136,6 +136,10 @@ struct Lower<'a> {
     /// value never made, standing for its parts, which tuple patterns test
     /// and bind one by one. No tuple is made ([`Lower::match_parts`]).
     tuples: Vec<(Val, Vec<(Val, Ty)>)>,
+    /// The body's last expression when it is of a type known only when
+    /// running and the function returns another: embedded whole as that
+    /// type, the old path converting it as it does a return.
+    tail_as: Option<(*const Expr, Ty)>,
 }
 
 /// `let v = b[lo ‥ hi]` of bytes whose every read is `≢ v` or `v[i]`: the
@@ -332,7 +336,7 @@ fn function_with(
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new(), rebuild: Vec::new(), views: Vec::new(), made: Vec::new(), deny: deny.clone(), tuples: Vec::new() };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new(), rebuild: Vec::new(), views: Vec::new(), made: Vec::new(), deny: deny.clone(), tuples: Vec::new(), tail_as: None };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     let mut pvals = Vec::new();
@@ -422,6 +426,15 @@ fn function_with(
         return Err(());
     }
     l.top = true;
+    // (`flatten`'s `[?]` in a function returning `[T]`, `Node[_]` where
+    // `Node[Msg]` is returned: converted where it is given back, as the
+    // old path does)
+    if let Some(t) = decl.body.tail.as_deref()
+        && ret != Ty::Unit
+        && l.ty(t).is_some_and(|tt| looser(tt, ret))
+    {
+        l.tail_as = Some((t as *const Expr, ret));
+    }
     let Some(r) = l.block(&mut body, &decl.body) else {
         let at = l.miss.take().unwrap_or_else(|| "a statement it does not cover".into());
         return Ok(miss(&at));
@@ -488,6 +501,25 @@ fn function_with(
     }
     *made = std::mem::take(&mut l.made);
     Ok(Some(f))
+}
+
+/// Whether a value of IR type `a` is one of `b` less known: of a type
+/// known only when running, or an instance of the same generic union
+/// with type arguments not known where `b` knows them (`Node[_]` for
+/// `Node[Msg]`, a list of them for a list of the other). The old path
+/// converts it where it is given as `b`.
+fn looser(a: Ty, b: Ty) -> bool {
+    use mimic_check::types::{El, Ty as C};
+    fn same_union(x: u32, y: u32) -> bool {
+        let (ax, ay) = (mimic_check::types::obj_args(x), mimic_check::types::obj_args(y));
+        x != y && mimic_check::types::obj_tid(x) == mimic_check::types::obj_tid(y) && ax.len() == ay.len() && ax.iter().zip(&ay).all(|(p, q)| p == q || matches!(p, C::Dyn | C::Never))
+    }
+    match (a, b) {
+        _ if a == b => false,
+        (Ty::Rec(C::Dyn | C::Arr(El::Dyn, 0)), _) => true,
+        (Ty::Rec(C::Obj(x)), Ty::Rec(C::Obj(y))) | (Ty::List(C::Arr(El::Obj(x), 0)), Ty::List(C::Arr(El::Obj(y), 0))) => same_union(x, y),
+        _ => false,
+    }
 }
 
 /// The lists of `f` (function `fid`) that live on its stack
@@ -2319,6 +2351,11 @@ impl Lower<'_> {
     /// by the old path where it stands. What a failed lowering emitted is
     /// taken back first, so nothing runs twice.
     fn expr(&mut self, r: &mut Region, e: &Expr) -> Option<Val> {
+        if let Some((t, ty)) = self.tail_as
+            && std::ptr::eq(t, e)
+        {
+            return self.embed_as(r, e, ty);
+        }
         let (mark, env_mark) = (r.insts.len(), self.env.len());
         if let Some(v) = self.lower(r, e) {
             return Some(v);

@@ -1,0 +1,55 @@
+// Values of a type known only when running in the Mimic IR: a parameter
+// declared `any`, a value an extern gives as `any`, a list of unknown type
+// (`flatten` of lists of lists, `[?]`) given back where a typed list is
+// returned, and a generic union whose type argument is not known where it
+// is built (`Txt(s)`, `Node[_]`) given where `Node[Msg]` is wanted.
+module main
+
+type User = { id: i64, name: str }
+type Node[M] = Elem(str, [M], [Node[M]]) | Txt(str)
+type Msg = Toggle(i64) | Quit
+
+fn wrap(value: any) -> str { "<{json::encode(value)}>" }
+
+fn pick(value: any, k: i64) -> any { if k == 0 { value } else { [value, value] } }
+
+fn joined[T](xss: [[T]]) -> [T] { flatten(xss) }
+
+fn word(j: i64) -> [i64] { push(⍳ (1 + j % 4) ¨ (k => 97 + k), 32) }
+
+fn txt[M](s: str) -> Node[M] { Txt(s) }
+
+fn button[M](label: str, m: M) -> Node[M] { Elem("button", [m], [Txt(label)]) }
+
+fn col[M](kids: [Node[M]]) -> Node[M] { Elem("div", [], kids) }
+
+fn count[M](n: Node[M]) -> i64 {
+    match n {
+        Txt(_) => 1,
+        Elem(_, ms, ks) => 1 + ≢ ms + +/ (ks ¨ count),
+    }
+}
+
+fn view(k: i64) -> Node[Msg] { col([txt("hi {k}"), button("x", Toggle(k)), col([txt("a"), txt("b")])]) }
+
+fn ui_view(n: i64) -> ui::Node[Msg] {
+    ui::column(gap: 4, [ui::text("todo", size: 24), ui::row(⍳ n ¨ (i => ui::button("b{i}", on_click: Toggle(i))))])
+}
+
+fn main() {
+    print(wrap(User { id: 1, name: "a" }))
+    print(wrap([1 2 3]))
+    print(json::encode(pick("x", 0)))
+    print(json::encode(pick(7, 1)))
+    let data = flatten(⍳ 6 ¨ word)
+    print("{≢ data} {+/ data}")
+    let rows = joined([[1 2] [3] [4 5 6]])
+    print("{≢ rows} {+/ rows}")
+    print(count(view(3)))
+    let a = ui_view(3)
+    let b = ui_view(4)
+    let patches = ui::diff(a, b, "0")
+    print(≢ patches)
+    let f = linalg::lu([[4.0 3.0] [6.0 3.0]])
+    print("{f.p} {f.u[0][0]}")
+}
