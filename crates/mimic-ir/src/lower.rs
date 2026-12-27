@@ -136,6 +136,10 @@ struct Lower<'a> {
     /// value never made, standing for its parts, which tuple patterns test
     /// and bind one by one. No tuple is made ([`Lower::match_parts`]).
     tuples: Vec<(Val, Vec<(Val, Ty)>)>,
+    /// The calls of a run of independent `let`s the old path runs in
+    /// parallel ([`crate::Hints::fork_run`]): each `let` embedded, the
+    /// first one's embedding starting them all.
+    forking: Vec<*const Expr>,
 }
 
 /// `let v = b[lo ‥ hi]` of bytes whose every read is `≢ v` or `v[i]`: the
@@ -327,12 +331,14 @@ fn function_with(
         (None, Some(_)) => Ty::Rec(spec.ret),
         (None, None) => return Ok(miss(&format!("it returns a `{}`", mimic_check::types::show(p, spec.ret)))),
     };
-    if runs_apart(hints, &decl.body) {
-        return Ok(miss("the old path runs some of its calls apart (in parallel, or as a task)"));
+    // (a run of independent calls the old path runs in parallel: started
+    // by the IR's first embedding of them, see `forking`)
+    if starts_task(hints, &decl.body) {
+        return Ok(miss("the old path starts some of its calls as tasks"));
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new(), rebuild: Vec::new(), views: Vec::new(), made: Vec::new(), deny: deny.clone(), tuples: Vec::new() };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new(), rebuild: Vec::new(), views: Vec::new(), made: Vec::new(), deny: deny.clone(), tuples: Vec::new(), forking: Vec::new() };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     let mut pvals = Vec::new();
@@ -527,6 +533,16 @@ fn escape(f: &mut Function, fid: FnId, spec: std::rc::Rc<Spec>, hints: &mut dyn 
 /// Whether the old path runs some statements of a block of `body` apart
 /// (see [`crate::Hints::runs_apart`]).
 fn runs_apart(hints: &mut dyn crate::Hints, body: &Block) -> bool {
+    apart_by(body, &mut |stmts| hints.runs_apart(stmts))
+}
+
+/// Whether a block of `body`'s (see [`runs_apart`]) starts a call as a task.
+fn starts_task(hints: &mut dyn crate::Hints, body: &Block) -> bool {
+    apart_by(body, &mut |stmts| hints.starts_task(stmts))
+}
+
+/// Whether `test` holds for the statements of a block of `body`'s.
+fn apart_by(body: &Block, test: &mut dyn FnMut(&[Stmt]) -> bool) -> bool {
     // every block: the body, those of expressions, and the `else` blocks
     // of `let … else` (statements, not expressions), at any depth
     let mut todo: Vec<&Block> = vec![body];
@@ -534,7 +550,7 @@ fn runs_apart(hints: &mut dyn crate::Hints, body: &Block) -> bool {
     while seen < todo.len() {
         let b = todo[seen];
         seen += 1;
-        if hints.runs_apart(&b.stmts) {
+        if test(&b.stmts) {
             return true;
         }
         for st in &b.stmts {
@@ -1619,7 +1635,38 @@ impl Lower<'_> {
         let top = std::mem::replace(&mut self.top, false);
         let mark = self.env.len();
         for (i, s) in stmts.iter().enumerate() {
+            // a run of independent calls the old path runs in parallel
+            // (`let a = count(…)` `let b = count(…)`): each `let` embedded,
+            // the first starting them all, the others taking their results
+            let mut fork = Vec::new();
+            if let Stmt::Let { mutable: false, value, .. } = s
+                && self.inline_depth == 0
+                && self.ctx == 0
+                && self.views.is_empty()
+                && !self.forking.contains(&(value as *const Expr))
+            {
+                let run = self.hints.fork_run(&stmts[i..]);
+                if run.len() >= 2 && std::ptr::eq(run[0], value) {
+                    self.forking.extend(run.iter().copied());
+                    fork = run;
+                }
+            }
             match s {
+                Stmt::Let { name, value, .. } if self.forking.contains(&(value as *const Expr)) => {
+                    let lt = match self.spec.lets.get(&id(s)) {
+                        Some(t) => Ty::of(self.p, *t),
+                        None => self.ty(value),
+                    };
+                    let Some(lt) = lt else {
+                        self.env.truncate(mark);
+                        return None;
+                    };
+                    let Some(v) = self.embed_with(r, value, lt, &fork) else {
+                        self.env.truncate(mark);
+                        return None;
+                    };
+                    self.env.push((name.clone(), v, lt));
+                }
                 // a loop: the IR's, its state the variables it changes
                 Stmt::While { cond, body, span: ws } => match self.while_loop(r, cond, body, *ws, floor) {
                     None => {
@@ -3135,6 +3182,12 @@ impl Lower<'_> {
     /// `e` kept whole for the old path, its value converted to `ty` (a
     /// short list in registers put on the heap).
     fn embed_as(&mut self, r: &mut Region, e: &Expr, ty: Ty) -> Option<Val> {
+        self.embed_with(r, e, ty, &[])
+    }
+
+    /// [`Self::embed_as`], starting the calls `fork` (`e` the first) in
+    /// parallel there, as the old path does ([`Op::Embed`]'s `fork`).
+    fn embed_with(&mut self, r: &mut Region, e: &Expr, ty: Ty, fork: &[*const Expr]) -> Option<Val> {
         // (a lambda on its own is a function value: not an IR type anyway)
         if matches!(e.kind, ExprKind::Lambda { .. }) {
             return None;
@@ -3177,10 +3230,30 @@ impl Lower<'_> {
         }
         let read = self.reads(e);
         self.env.truncate(env_mark);
-        let (uses, lazies) = read?;
+        let (mut uses, mut lazies) = read?;
+        // (the other calls started here: what they read too)
+        for &c in fork.iter().filter(|c| !std::ptr::eq(**c, e)) {
+            // SAFETY: the syntax tree outlives the lowering
+            let c = unsafe { &*c };
+            if self.takes_var(c) {
+                self.bail = true;
+                return None;
+            }
+            let (us, ls) = self.reads(c)?;
+            for u in us {
+                if !uses.iter().any(|x| x.0 == u.0) {
+                    uses.push(u);
+                }
+            }
+            for l in ls {
+                if !lazies.iter().any(|x| x.0 == l.0) {
+                    lazies.push(l);
+                }
+            }
+        }
         let moves = vec![false; uses.len()];
         let ctx = self.ctx;
-        Some(self.emit(r, ty, Op::Embed { expr: e as *const Expr, uses, lazies, moves, ctx }, e.span))
+        Some(self.emit(r, ty, Op::Embed { expr: e as *const Expr, uses, lazies, moves, ctx, fork: fork.to_vec() }, e.span))
     }
 
     /// `put(xs, i, x)` or `push(xs, x)` (the prelude's) of a list of i64
