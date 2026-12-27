@@ -159,7 +159,7 @@ typedef struct mim_val {
 #define MIM_FREED_RC ((int64_t)-0x5EED0DEAD)
 #define MIM_FREED_DT 0x7EED
 static void memcheck_hit(const mim_val *v, const char *what);
-static mim_val *memcheck_hold(mim_val *v, size_t bytes, size_t *out_bytes);
+static mim_val *memcheck_hold(mim_val *v, size_t bytes, size_t *out_bytes, int *out_dt);
 #define MEMCHECK(v, what) do { if ((v) && (v)->rc == MIM_FREED_RC) memcheck_hit((v), (what)); } while (0)
 #else
 #define MEMCHECK(v, what) ((void)0)
@@ -896,8 +896,6 @@ static const uint8_t g_elsize[32] = {
 
 static inline size_t elsize(int dt) { return g_elsize[dt & 31]; }
 
-#define SMALL_BYTES 16 /* payload bytes (incl. NUL) served by the free list */
-#define MID_BYTES 64   /* a second free list: short vectors, small records, short strings */
 #define FREE_LIST_CAP (1 << 18) /* blocks per size class and thread; also in the compiler (release_fn) */
 #define MAX_SLOTS 257
 
@@ -907,9 +905,17 @@ static padded_count g_live_slots[MAX_SLOTS];
 static int g_next_slot = 0;
 /* Everything the allocator keeps per thread, in one place: one thread-local
  * lookup per allocation (each lookup is a call on some systems). Blocks are
- * kept in free lists by size class: payloads up to 16, 64 and 256 bytes. */
-#define SIZE_CLASSES 3
-static const size_t class_bytes[SIZE_CLASSES] = {SMALL_BYTES, MID_BYTES, 256};
+ * kept in free lists by size class: payloads of 16, 32, 48, … 256 bytes (16
+ * classes, 16 bytes apart), then 320, 384, 448, 512, 640, 768, 896 and 1024
+ * (a quarter apart). With classes of 16, 64 and 256 only, a value of 65
+ * bytes took a 256-byte block: headers' 400,000 packets of 40 to 127 bytes
+ * filled 113 MB, where their bytes are 34 MB, and each pass over them read
+ * three times the memory (2.5 times C's wall time for 1.22 times its
+ * instructions). The compiler's inline allocator serves the first 16. */
+#define SIZE_CLASSES 24
+#define INLINE_CLASSES 16 /* classes up to 256 bytes: also in the compiler (size_class_of) */
+#define POOL_MAX 1024     /* the largest class's payload */
+static const size_t class_bytes[SIZE_CLASSES] = {16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 320, 384, 448, 512, 640, 768, 896, 1024};
 
 typedef struct {
     mim_val *free[SIZE_CLASSES];
@@ -935,8 +941,8 @@ static padded_count *live_slot(void) { return live_of(&t_heap); }
  * release_fn mirror alloc and dealloc below for that case). A coroutine
  * never moves between threads, so the pointer stays right for the whole
  * call. The layout is shared with the compiler: keep them in step. */
-_Static_assert(SIZE_CLASSES == 3, "the compiler's inline allocator knows three size classes");
-_Static_assert(offsetof(heap_state, free_len) == 3 * sizeof(void *), "heap_state layout is shared with the compiler");
+_Static_assert(SIZE_CLASSES == 24 && INLINE_CLASSES == 16, "the compiler's inline allocator knows 24 size classes, the first 16 16 bytes apart");
+_Static_assert(offsetof(heap_state, free_len) == SIZE_CLASSES * sizeof(void *), "heap_state layout is shared with the compiler");
 _Static_assert(offsetof(padded_count, n) == 0, "padded_count layout is shared with the compiler");
 heap_state *mim_heap(void) {
     heap_state *h = &t_heap;
@@ -1326,9 +1332,21 @@ static void prof_unregister(void) {}
 static void prof_start(const char *path) { (void)path; }
 #endif
 
-/* The size class of a payload, or SIZE_CLASSES when it is bigger. */
-static inline int size_class(size_t bytes) {
-    return bytes <= SMALL_BYTES ? 0 : bytes <= MID_BYTES ? 1 : bytes <= 256 ? 2 : SIZE_CLASSES;
+/* The class of each payload size up to 1 KB (SIZE_CLASSES past it), by its 16-byte step
+ * (`(bytes + 15) >> 4`): one load (with the three ranges worked out inline,
+ * clang stopped inlining alloc into mim_str and the like, and url, http_parse
+ * and csv ran 4-8% more instructions). Texts keep the classes of 16, 64 and
+ * 256 bytes up to 256: a text is built by appending to it, in place while
+ * its block has room, and a request line of 90 bytes followed by its headers
+ * took a 96-byte block and was copied at the first append (http_parse made
+ * 34 MB more). The compiler's inline allocator and its in-place appends do
+ * the same (size_class_of, alloc_vec_fn, text_pool_room). */
+static const uint8_t g_class_of[65] = {0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23};
+static const uint8_t g_text_class_of[65] = {0, 0, 3, 3, 3, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23};
+static inline int size_class(size_t bytes) { return bytes <= POOL_MAX ? g_class_of[(bytes + 15) >> 4] : SIZE_CLASSES; }
+static inline int class_of(int dt, size_t bytes) {
+    if (bytes > POOL_MAX) return SIZE_CLASSES;
+    return (dt == MIM_CHAR ? g_text_class_of : g_class_of)[(bytes + 15) >> 4];
 }
 
 /* Payload bytes: vectors of 1-byte elements (text, bytes, truth values) get
@@ -1349,6 +1367,8 @@ static inline size_t payload_bytes(int dtype, int64_t len) {
 #define HUGE_AFTER 4                 /* chunks of 256 KB first */
 static __thread int t_chunks[SIZE_CLASSES];
 #endif
+/* the part of this thread's last chunk of each class not yet handed out */
+static __thread char *t_carve[SIZE_CLASSES], *t_carve_end[SIZE_CLASSES];
 #define POOL_BATCH 4096
 typedef struct {
     int32_t lock;
@@ -1380,8 +1400,10 @@ static void pool_give(heap_state *h, int c) {
     h->free_len[c] = 0;
 }
 
-/* Fill this thread's empty list of class c: a batch from the pool, or a
- * new chunk. */
+static void carve(heap_state *h, int c);
+
+/* Fill this thread's empty list of class c: a batch from the pool, or
+ * blocks of its chunk. */
 static void refill(heap_state *h, int c) {
     block_pool *p = &g_pool[c];
     if (__atomic_load_n(&p->n, __ATOMIC_RELAXED) > 0) {
@@ -1403,26 +1425,44 @@ static void refill(heap_state *h, int c) {
         pool_unlock(p);
         if (k) return;
     }
+    carve(h, c);
+}
+
+/* Blocks of class c onto this thread's empty list, from its last chunk (a
+ * new one when that is used up). */
+static void carve(heap_state *h, int c) {
     size_t block = sizeof(mim_val) + class_bytes[c];
-    size_t nb = CHUNK_BYTES / block;
-    char *chunk = NULL;
+    if (!t_carve[c] || t_carve[c] + block > t_carve_end[c]) {
+        size_t nb = CHUNK_BYTES / block;
+        char *chunk = NULL;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    /* a thread past a megabyte of one size's blocks: chunks of 4 MB on 2 MB
-     * pages, as big blocks have (mim_big_pages). Each 4 KB of a chunk
-     * faulted on its first touch, the kernel zeroing it: brackets' 57 MB of
-     * texts and tuples, 8% of its time on Linux */
-    if (++t_chunks[c] > HUGE_AFTER) {
-        chunk = (char *)aligned_alloc(HUGE_CHUNK, HUGE_CHUNK * 2);
-        if (chunk) {
-            madvise(chunk, HUGE_CHUNK * 2, MADV_HUGEPAGE);
-            nb = HUGE_CHUNK * 2 / block;
+        /* a thread past a megabyte of one size's blocks: chunks of 4 MB on 2 MB
+         * pages, as big blocks have (mim_big_pages). Each 4 KB of a chunk
+         * faulted on its first touch, the kernel zeroing it: brackets' 57 MB of
+         * texts and tuples, 8% of its time on Linux */
+        if (++t_chunks[c] > HUGE_AFTER) {
+            chunk = (char *)aligned_alloc(HUGE_CHUNK, HUGE_CHUNK * 2);
+            if (chunk) {
+                madvise(chunk, HUGE_CHUNK * 2, MADV_HUGEPAGE);
+                nb = HUGE_CHUNK * 2 / block;
+            }
         }
-    }
 #endif
-    if (!chunk) chunk = (char *)malloc(nb * block);
-    if (!chunk) mim_panic("out of memory");
+        if (!chunk) chunk = (char *)malloc(nb * block);
+        if (!chunk) mim_panic("out of memory");
+        t_carve[c] = chunk;
+        t_carve_end[c] = chunk + nb * block;
+    }
+    /* a part of the chunk at a time (16 KB of blocks): a chunk linked whole
+     * touched all its pages, 256 KB for each size used once, which with 24
+     * classes was a millisecond of page faults for a small program */
+    size_t nb = (size_t)(t_carve_end[c] - t_carve[c]) / block, most = 16384 / block;
+    if (most < 8) most = 8;
+    if (nb > most) nb = most;
+    char *from = t_carve[c];
+    t_carve[c] = from + nb * block;
     for (size_t i = nb; i-- > 0;) {
-        mim_val *b = (mim_val *)(chunk + i * block);
+        mim_val *b = (mim_val *)(from + i * block);
         *(mim_val **)b = h->free[c];
         h->free[c] = b;
     }
@@ -1713,7 +1753,7 @@ static inline mim_val *alloc_init(heap_state *h, mim_val *v, int dtype, int rank
 static __attribute__((noinline)) mim_val *alloc_slow(int dtype, int rank, int64_t len) {
     size_t bytes = payload_bytes(dtype, len);
     heap_state *h = &t_heap;
-    int c = size_class(bytes);
+    int c = class_of(dtype, bytes);
     mim_val *v = NULL;
     if (c >= SIZE_CLASSES) {
         if (t_loop_depth > 0) {
@@ -1741,10 +1781,13 @@ static __attribute__((noinline)) mim_val *alloc_slow(int dtype, int rank, int64_
     return alloc_init(h, v, dtype, rank, len, bytes);
 }
 
-static mim_val *alloc(int dtype, int rank, int64_t len) {
+/* (always inlined: its usual way is a few instructions, and with 24 size
+ * classes clang stopped inlining it into mim_str and the like, a call for
+ * every value made: url, http_parse and csv 4-8% more instructions) */
+static inline __attribute__((always_inline)) mim_val *alloc(int dtype, int rank, int64_t len) {
 #ifndef MIM_COUNT_RC
     size_t bytes = payload_bytes(dtype, len);
-    int c = size_class(bytes);
+    int c = class_of(dtype, bytes);
     if (__builtin_expect(c < SIZE_CLASSES, 1)) {
         heap_state *h = &t_heap;
         mim_val *v = h->free[c];
@@ -1828,10 +1871,10 @@ static __attribute__((noinline)) void free_block_slow(heap_state *h, mim_val *v)
     __atomic_store_n(&lc->n, lc->n - 1, __ATOMIC_RELAXED);
 #ifdef MIM_MEMCHECK
     /* kept, marked, a while; what comes back is an older one to free now */
-    v = memcheck_hold(v, bytes, &bytes);
+    v = memcheck_hold(v, bytes, &bytes, &dt);
     if (!v) return;
 #endif
-    int c = size_class(bytes);
+    int c = class_of(dt, bytes);
     if (c < SIZE_CLASSES) {
         if (h->free_len[c] >= FREE_LIST_CAP) pool_give(h, c);
         *(mim_val **)v = h->free[c];
@@ -1851,7 +1894,7 @@ static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
     int dt = v->dtype;
     /* (a record's or closure's desc is its shape, not a room: those too) */
     if (__builtin_expect(v->rank < 2 && dt != MIM_MAP && (v->desc == NULL || dt == MIM_OBJ || dt == MIM_FN), 1)) {
-        int c = size_class(payload_bytes(dt, v->len));
+        int c = class_of(dt, payload_bytes(dt, v->len));
         if (__builtin_expect(c < SIZE_CLASSES && h->free_len[c] < FREE_LIST_CAP, 1)) {
             padded_count *lc = live_of(h);
             __atomic_store_n(&lc->n, lc->n - 1, __ATOMIC_RELAXED);
@@ -1960,7 +2003,11 @@ static void dealloc(mim_val *v) { dealloc_in(&t_heap, v); }
 /* Give this thread's cached blocks to the shared pool (the thread ends). */
 static void free_list_drain(void) {
     heap_state *h = &t_heap;
-    for (int c = 0; c < SIZE_CLASSES; c++) pool_give(h, c);
+    for (int c = 0; c < SIZE_CLASSES; c++) {
+        /* (the rest of its chunks too, so they are not lost with it) */
+        while (t_carve[c] && t_carve[c] + sizeof(mim_val) + class_bytes[c] <= t_carve_end[c]) carve(h, c);
+        pool_give(h, c);
+    }
 }
 
 /* `let xs: [i64 × 81] = …`, a sized list longer than registers hold: its

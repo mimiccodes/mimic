@@ -324,7 +324,7 @@ mim_val *mim_shrink_own(mim_val *xs, int64_t k, int32_t drop) {
         /* the first element kept */
         int64_t from = (!drop && k < 0) || (drop && k >= 0) ? len - keep : 0;
         int dt = xs->dtype;
-        int c_old = size_class(payload_bytes(dt, len)), c_new = size_class(payload_bytes(dt, keep));
+        int c_old = class_of(dt, payload_bytes(dt, len)), c_new = class_of(dt, payload_bytes(dt, keep));
         /* (a pooled block into a smaller pool: the block is bigger than
          * that pool's, which is no harm there; a stack popped back and
          * forth over a pool's edge was copied at each pop) */
@@ -556,8 +556,11 @@ static void memcheck_hit(const mim_val *v, const char *what) {
     mim_memcheck_failed(buf);
 }
 
-static mim_val *memcheck_hold(mim_val *v, size_t bytes, size_t *out_bytes) {
+static mim_val *memcheck_hold(mim_val *v, size_t bytes, size_t *out_bytes, int *out_dt) {
     mc_entry e = {v, bytes, v->dtype, v->rank, v->len, v->desc};
+    /* (the block that goes back is freed by its own size and type: texts
+     * keep classes of their own, class_of) */
+    *out_dt = v->dtype;
     size_t size = sizeof(mim_val) + bytes;
     memset(v->data, 0xDB, bytes < MC_BIG ? bytes : MC_BIG);
     v->rc = MIM_FREED_RC;
@@ -588,6 +591,7 @@ static mim_val *memcheck_hold(mim_val *v, size_t bytes, size_t *out_bytes) {
     g_mc_bytes += size;
     mc_unlock();
     *out_bytes = out.bytes;
+    *out_dt = out.dtype;
     return out.v;
 }
 #endif

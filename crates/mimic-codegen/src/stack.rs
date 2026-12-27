@@ -61,14 +61,13 @@ impl<'ctx> Cg<'ctx, '_> {
         let n1 = self.b.build_int_add(len, i64t.const_int(1, false), "").s()?;
         let is_list = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(self.list_kind(4), false), "").s()?;
         // room: a pooled block (no room recorded) whose pool holds one more
-        // (16, 64 and 256 bytes: 2, 8 and 32 references), or a block grown
-        // earlier with its room recorded
+        // (pool_room: 16 bytes, 2 references, apart up to 256), or a block
+        // grown earlier with its room recorded
         let pooled = {
-            let le32 = self.b.build_int_compare(IntPredicate::ULE, n1, i64t.const_int(32, false), "").s()?;
-            let ne3 = self.b.build_int_compare(IntPredicate::NE, n1, i64t.const_int(3, false), "").s()?;
-            let ne9 = self.b.build_int_compare(IntPredicate::NE, n1, i64t.const_int(9, false), "").s()?;
-            let a = self.b.build_and(le32, ne3, "").s()?;
-            self.b.build_and(a, ne9, "").s()?
+            let have = self.b.build_int_mul(len, i64t.const_int(8, false), "").s()?;
+            let cap = self.pool_room(have)?;
+            let need1 = self.b.build_int_mul(n1, i64t.const_int(8, false), "").s()?;
+            self.b.build_int_compare(IntPredicate::ULE, need1, cap, "").s()?
         };
         let room = self.b.build_ptr_to_int(desc, i64t, "room").s()?;
         let no_room = self.b.build_int_compare(IntPredicate::EQ, room, i64t.const_zero(), "").s()?;
@@ -141,11 +140,10 @@ impl<'ctx> Cg<'ctx, '_> {
         let n1 = self.b.build_int_add(len, i64t.const_int(1, false), "").s()?;
         let is_list = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(self.list_kind(1), false), "").s()?;
         let pooled = {
-            let le32 = self.b.build_int_compare(IntPredicate::ULE, n1, i64t.const_int(32, false), "").s()?;
-            let ne3 = self.b.build_int_compare(IntPredicate::NE, n1, i64t.const_int(3, false), "").s()?;
-            let ne9 = self.b.build_int_compare(IntPredicate::NE, n1, i64t.const_int(9, false), "").s()?;
-            let a = self.b.build_and(le32, ne3, "").s()?;
-            self.b.build_and(a, ne9, "").s()?
+            let have = self.b.build_int_mul(len, i64t.const_int(8, false), "").s()?;
+            let cap = self.pool_room(have)?;
+            let need1 = self.b.build_int_mul(n1, i64t.const_int(8, false), "").s()?;
+            self.b.build_int_compare(IntPredicate::ULE, need1, cap, "").s()?
         };
         let room = self.b.build_ptr_to_int(desc, i64t, "room").s()?;
         let no_room = self.b.build_int_compare(IntPredicate::EQ, room, i64t.const_zero(), "").s()?;
@@ -179,8 +177,8 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// `acc + char_of(c)`, acc an owned text: the character stored in
     /// place when acc is held once, has room for one more byte (its
-    /// recorded room, or its pool block's: 16, 64 or 256 payload bytes, the
-    /// NUL counted, as the runtime's text_room reads it) and c is ASCII;
+    /// recorded room, or its pool block's (text_pool_room), the NUL
+    /// counted, as the runtime's text_room reads it) and c is ASCII;
     /// else `mim_text_add_char_own` (a longer character, a text still
     /// shared, a full block). Gives the text, owned. (A word built letter
     /// by letter called the runtime for every letter, and a text of
@@ -204,11 +202,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let ascii = self.b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(0x80, false), "").s()?;
         // the room: recorded, else the pool block's for len + 1 bytes
         let used = self.b.build_int_add(len, i64t.const_int(1, false), "used").s()?;
-        let mut pool = i64t.const_zero();
-        for cap in [256u64, 64, 16] {
-            let le = self.b.build_int_compare(IntPredicate::ULE, used, i64t.const_int(cap, false), "").s()?;
-            pool = self.b.build_select(le, i64t.const_int(cap, false), pool, "").s()?.into_int_value();
-        }
+        let pool = self.text_pool_room(used)?;
         let pooled = self.b.build_is_null(desc, "").s()?;
         let recorded = self.b.build_ptr_to_int(desc, i64t, "").s()?;
         let room = self.b.build_select(pooled, pool, recorded, "room").s()?.into_int_value();
@@ -271,23 +265,22 @@ impl<'ctx> Cg<'ctx, '_> {
         let ints = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(self.list_kind(0), false), "").s()?;
         let floats = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(self.list_kind(1), false), "").s()?;
         let eight = self.b.build_or(self.b.build_or(handles, ints, "").s()?, floats, "").s()?;
-        // (not empty; and in the same pool, or past the pools still: not 33
-        // elements becoming 32, the runtime's own condition)
+        // (not empty; and in the same pool, or past the pools still: not
+        // 129 elements becoming 128, 1,032 bytes into the 1 KB pool, the
+        // runtime's own condition)
         let nonempty = self.b.build_int_compare(IntPredicate::SGE, last, i64t.const_zero(), "").s()?;
-        let not33 = self.b.build_int_compare(IntPredicate::NE, len, i64t.const_int(33, false), "").s()?;
-        // (a list of references into a smaller pool, 3 elements becoming 2
-        // or 9 becoming 8, once: the runtime records its pool's room, so the
-        // block goes back to that pool when freed, not to the smaller one)
+        let kept_side = self.b.build_int_compare(IntPredicate::NE, len, i64t.const_int(129, false), "").s()?;
+        // (a list of references into a smaller pool (pool_room), once: the
+        // runtime records its pool's room, so the block goes back to that
+        // pool when freed, not to the smaller one)
         let desc = self.header(xs, 4, self.ptr.into(), "room")?.into_pointer_value();
         let known = self.b.build_is_not_null(desc, "").s()?;
-        let edge = self.b.build_or(
-            self.b.build_int_compare(IntPredicate::EQ, len, i64t.const_int(3, false), "").s()?,
-            self.b.build_int_compare(IntPredicate::EQ, len, i64t.const_int(9, false), "").s()?,
-            "",
-        ).s()?;
+        let had = self.pool_room(self.b.build_int_mul(len, i64t.const_int(8, false), "").s()?)?;
+        let has = self.pool_room(self.b.build_int_mul(last, i64t.const_int(8, false), "").s()?)?;
+        let edge = self.b.build_int_compare(IntPredicate::NE, had, has, "").s()?;
         let edge = self.b.build_and(self.b.build_and(edge, handles, "").s()?, self.b.build_not(known, "").s()?, "").s()?;
-        let not33 = self.b.build_and(not33, self.b.build_not(edge, "").s()?, "").s()?;
-        let go = self.b.build_and(self.b.build_and(one_off, eight, "").s()?, self.b.build_and(nonempty, not33, "").s()?, "").s()?;
+        let kept_side = self.b.build_and(kept_side, self.b.build_not(edge, "").s()?, "").s()?;
+        let go = self.b.build_and(self.b.build_and(one_off, eight, "").s()?, self.b.build_and(nonempty, kept_side, "").s()?, "").s()?;
         self.b.build_conditional_branch(go, fast, slow).s()?;
         self.b.position_at_end(fast);
         let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), xs, &[i32t.const_int(1, false)], "data").s()? };
