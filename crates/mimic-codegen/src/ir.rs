@@ -2996,18 +2996,12 @@ impl<'ctx> Cg<'ctx, '_> {
     fn room_of(&mut self, desc: IntValue<'ctx>, len: IntValue<'ctx>) -> R<IntValue<'ctx>> {
         let i64t = self.ctx.i64_type();
         // (desc 0: a list in one of the runtime's pools, whose block holds
-        // the bytes of its length's class: 16, 64 or 256 (size_class in
+        // the bytes of its length's class (pool_room, size_class in
         // mimic_rt.c); past them, not known, and the runtime asks the
         // allocator. A row grown by `push` to 45 numbers called the runtime
         // for its first 32: levenshtein)
         let old = self.b.build_int_mul(len, i64t.const_int(8, false), "").s()?;
-        let class = |cg: &Self, limit: u64, then: IntValue<'ctx>| -> R<IntValue<'ctx>> {
-            let within = cg.b.build_int_compare(inkwell::IntPredicate::ULE, old, i64t.const_int(limit, false), "").s()?;
-            Ok(cg.b.build_select(within, i64t.const_int(limit, false), then, "").s()?.into_int_value())
-        };
-        let pooled = class(self, 256, i64t.const_zero())?;
-        let pooled = class(self, 64, pooled)?;
-        let pooled = class(self, 16, pooled)?;
+        let pooled = self.pool_room(old)?;
         let known = self.b.build_int_compare(inkwell::IntPredicate::NE, desc, i64t.const_zero(), "").s()?;
         Ok(self.b.build_select(known, desc, pooled, "room").s()?.into_int_value())
     }

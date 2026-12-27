@@ -184,7 +184,7 @@ mim_val *mim_char_at_byte(mim_val *s, int64_t i, int64_t *next) {
 static inline size_t text_room(const mim_val *v) {
     if (v->desc) return (size_t)(uintptr_t)v->desc;
     size_t used = payload_bytes(MIM_CHAR, v->len);
-    int c = size_class(used);
+    int c = class_of(MIM_CHAR, used);
     return c < SIZE_CLASSES ? class_bytes[c] : 0;
 }
 
@@ -731,23 +731,30 @@ static mim_val *spare_with_room(size_t need, size_t *room_out) {
     return NULL;
 }
 
+/* A list grown in place stays in the pools up to this many bytes; past it
+ * it takes a block of its own with room to spare (at least 4 KB), which a
+ * loop's next row reuses (spares): a row grown by push to 45 numbers
+ * (levenshtein) went through the 320 … 1024-byte classes at every row,
+ * 31% more instructions. */
+#define GROWN_POOLED 256
+
 static mim_val *grow_owned(mim_val *xs, int64_t n) {
     int dt = xs->dtype;
     size_t es = elsize(dt);
     size_t old = payload_bytes(dt, xs->len), need = payload_bytes(dt, n);
     /* (a pooled block with its pool's room in desc: shrunk past the pool's
      * edge, mim_shrink_own; it stays a pooled block, of that pool) */
-    int pooled = 1, c_old = size_class(old);
+    int pooled = 1, c_old = class_of(dt, old);
     if (__builtin_expect(xs->desc != NULL, 0)) {
         pooled = ROOM_OF(xs) <= class_bytes[SIZE_CLASSES - 1];
-        if (pooled) c_old = size_class(ROOM_OF(xs));
+        if (pooled) c_old = class_of(dt, ROOM_OF(xs));
     }
-    if (c_old < SIZE_CLASSES && size_class(need) <= c_old && pooled) {
+    if (c_old < SIZE_CLASSES && class_of(dt, need) <= c_old && pooled) {
         /* the same pooled block has room */
     } else if ((c_old >= SIZE_CLASSES || xs->desc) && (xs->desc ? ROOM_OF(xs) : block_usable(xs) - sizeof(mim_val)) >= need) {
         /* the malloc'd block has room (a short list grown here earlier has
          * one too: its room is in desc, though its length is a pool size) */
-    } else if (c_old < SIZE_CLASSES && pooled && size_class(need) < SIZE_CLASSES) {
+    } else if (c_old < SIZE_CLASSES && pooled && need <= GROWN_POOLED) {
         /* a pooled list growing into the next pool: a block of that pool.
          * (Given a 4 KB block of its own instead, a list of a few elements
          * kept a pool length, and went back to a pool's free list when
@@ -768,7 +775,20 @@ static mim_val *grow_owned(mim_val *xs, int64_t n) {
             xs = r;
             xs->desc = (const mim_desc *)(uintptr_t)room;
         } else {
-            r = alloc(dt, xs->rank, n);
+            /* four times the bytes it had, when more than it needs (16, 64,
+             * 256): a list grown an element at a time crosses a class every
+             * 16 bytes, and was copied at each (its room recorded, so it is
+             * freed to that class and grown in place up to it) */
+            size_t want = 4 * old > need ? 4 * old : need;
+            if (want > GROWN_POOLED) want = GROWN_POOLED;
+            int c_want = class_of(dt, want) < SIZE_CLASSES ? class_of(dt, want) : SIZE_CLASSES - 1;
+            size_t grown = class_bytes[c_want];
+            if (c_want > class_of(dt, need)) {
+                r = alloc(dt, xs->rank, (int64_t)((grown - (es == 1)) / es));
+                r->desc = (const mim_desc *)(uintptr_t)grown;
+            } else {
+                r = alloc(dt, xs->rank, n);
+            }
             memcpy(r->data, xs->data, old);
             r->rc = xs->rc;
             free_block(&t_heap, xs);
@@ -842,7 +862,7 @@ mim_val *mim_reserve_own(mim_val *xs, int64_t extra) {
     size_t need = payload_bytes(xs->dtype, n + extra);
     /* (within the pools: as it is; a pooled block is freed by its length,
      * so room reserved there would be lost) */
-    if (size_class(need) < SIZE_CLASSES) return xs;
+    if (need <= GROWN_POOLED) return xs;
     if (xs->desc && ROOM_OF(xs) >= need) return xs;
     xs = grow_owned(xs, n + extra);
     xs->len = n;
