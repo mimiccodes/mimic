@@ -33,6 +33,36 @@ fn takes(r: &Region, n: u32) -> bool {
     r.insts.iter().any(|i| matches!(i.op, Op::Take(m) if m == n) || i.op.regions().into_iter().any(|g| takes(g, n)))
 }
 
+impl Cg<'_, '_> {
+    /// How a conversion of the embedded expression `e` names it when it
+    /// fails: `` `let q` `` where `e` is the value of a `let` with a declared
+    /// type (as the old path's `let` names it), else "value".
+    fn let_named(&self, e: &mimic_syntax::ast::Expr) -> String {
+        use mimic_syntax::ast::{Block, ExprKind, Stmt};
+        fn scan(b: &Block, e: &mimic_syntax::ast::Expr, out: &mut Option<String>) {
+            for st in &b.stmts {
+                if let Stmt::Let { name, ty: Some(_), value, .. } = st
+                    && std::ptr::eq(value, e)
+                {
+                    *out = Some(name.clone());
+                }
+            }
+        }
+        let mut out = None;
+        if let Some(k) = self.cur_fid
+            && let mimic_check::FnKind::User(d) = &self.p.fns[k].kind
+        {
+            scan(&d.body, e, &mut out);
+            d.body.walk(&mut |x| {
+                if let ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::If { then: b, .. } = &x.kind {
+                    scan(b, e, &mut out);
+                }
+            });
+        }
+        out.map(|n| format!("`let {n}`")).unwrap_or_else(|| "value".into())
+    }
+}
+
 impl<'ctx> Cg<'ctx, '_> {
     /// The lazy lets an embedded expression reads, as the old path holds
     /// them: one it fuses where it is read (an array expression) a lazy
@@ -93,6 +123,14 @@ impl mimic_ir::Hints for Cg<'_, '_> {
         self.lazies.truncate(mark);
         self.scopes.pop();
         lazy
+    }
+
+    fn text_views(&mut self, body: &mimic_syntax::ast::Block) -> bool {
+        let saved = std::mem::take(&mut self.view_let_ids);
+        self.view_lets(body);
+        let any = !self.view_let_ids.is_empty();
+        self.view_let_ids.extend(saved);
+        any
     }
 
     fn sink(&mut self, name: &str, value: &mimic_syntax::ast::Expr, rest: &[mimic_syntax::ast::Stmt], tail: Option<&mimic_syntax::ast::Expr>, scope: &[(String, mimic_ir::Ty)]) -> bool {
@@ -535,11 +573,23 @@ impl<'ctx> Cg<'ctx, '_> {
             // path keeps a `let` until the end of its scope too, so this
             // holds no more memory than it would. Drops inside loops and
             // branches stay.
+            // (the branches of an `if` that ends the body too, `let x = f()
+            // else { return }`'s rest: what follows runs once, then the exit)
+            fn strip(r: &mut Region, out: &mut Vec<usize>) {
+                r.insts.retain(|i| !matches!(i.op, Op::Drop(_)));
+                out.push(r as *const Region as usize);
+                let Some(v) = r.result else { return };
+                if let Some(Op::If { then, els, .. }) = r.insts.iter_mut().find(|i| i.dst == v).map(|i| &mut i.op) {
+                    strip(then, out);
+                    strip(els, out);
+                }
+            }
             let mut body = f.body.clone();
-            body.insts.retain(|i| !matches!(i.op, Op::Drop(_)));
-            self.ir_exit_top = &body as *const mimic_ir::Region as usize;
+            let mut tops = Vec::new();
+            strip(&mut body, &mut tops);
+            self.ir_exit_top = tops;
             let r = self.ir_region(f, &body, &mut vals);
-            self.ir_exit_top = 0;
+            self.ir_exit_top = Vec::new();
             return r;
         }
         self.ir_region(f, &f.body, &mut vals)
@@ -1136,8 +1186,18 @@ impl<'ctx> Cg<'ctx, '_> {
                         // a number keeps its range (range.rs)
                         let rng = if ct == crate::Ty::I64 { self.ir_ranges0.get(&v.0).copied() } else { None };
                         // its last use: owned by the expression's slot, moved
-                        // on where the old path can, released after it if not
-                        if *m {
+                        // on where the old path can, released after it if not.
+                        // (Not in `main`'s own body for a list of values on
+                        // the heap or a record read by an expression giving
+                        // a number or nothing: the process exits next and
+                        // nothing there is freed; moved, the expression gave
+                        // back each of its values, `csv`'s 2 million fields.
+                        // One giving a list or a record takes it on, in place:
+                        // `ps ¨ step` changes each record where it is)
+                        let exit_keep = self.ir_exit_top.contains(&(r as *const mimic_ir::Region as usize))
+                            && matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit | Ty::Int(_) | Ty::I32 | Ty::F32)
+                            && matches!(ct, crate::Ty::Obj(_) | crate::Ty::Tup(_) | crate::Ty::Map(_) | crate::Ty::Arr(El::Str | El::Rows(_) | El::Obj(_) | El::Tup(_), _));
+                        if *m && !exit_keep {
                             // (a value the IR counts as owned may be lent here: a
                             // field read off a borrowed record, `a = f.opt` of a
                             // parameter, has no reference of its own; the
@@ -1225,7 +1285,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     // (in main's body: the process exits next, as for main's
                     // own values; `ls`, 1.6 million strings in http_parse,
                     // was freed one by one just before the exit)
-                    if r as *const mimic_ir::Region as usize != self.ir_exit_top {
+                    if !self.ir_exit_top.contains(&(r as *const mimic_ir::Region as usize)) {
                         self.release_scope(&moved)?;
                     }
                     // (a list of other numbers wanted as bytes, or bytes as i64s: converted)
@@ -1233,9 +1293,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     if matches!((et, ty), (Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _), Ty::Arr(El::U8, _)) | (Ty::Arr(El::U8 | El::I32 | El::Int(_), _), Ty::Arr(El::I64 | El::F64, _)))
                         || crate::list_conv(et, ty).is_some_and(|(_, d)| d >= 2 || crate::dynish(et))
                     {
-                        self.convert_slot(out, et, ty, "value")?
+                        let what = self.let_named(e);
+                        self.convert_slot(out, et, ty, &what)?
                     } else {
-                        self.as_ty(out, ty, "value")?
+                        let what = self.let_named(e);
+                        self.as_ty(out, ty, &what)?
                     }
                 }
                 // a list's length, from its header (a list passed in: never

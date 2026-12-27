@@ -1,0 +1,26 @@
+// `main` handing lists from one expression left to the old path to the
+// next (texts, rows, records) goes through the Mimic IR; what it holds when
+// it ends is not freed value by value before the exit (in a build with the
+// leak check, everything is), and lists made in its loops are freed each
+// step as before.
+module main
+
+type Item = { id: i64, name: str }
+
+fn item(i: i64) -> Item { Item { id: i, name: "n{i % 7}" } }
+
+fn main() {
+    let text = join(⍳ 2000 ¨ (i => "{i},x{i % 5},{i * 3 % 11}"), "\n")
+    let rows = lines(text) ¨ (l => split(l, ","))
+    let a = +/ (rows ¨ (r => ≢ r[1]))
+    let b = +/ (rows ¨ (r => ≢ r[2]))
+    let mut total = 0
+    for k in 0 ‥ 50 {
+        let words = ⍳ 100 ¨ (i => "w{i + k}")
+        total += +/ (words ¨ (w => ≢ w))
+    }
+    let items = ⍳ 500 ¨ item
+    let names = items ¨ (it => it.name)
+    let found = parse_int("{≢ names}") else { return print("none") }
+    print("{a} {b} {total} {≢ names} {found}")
+}

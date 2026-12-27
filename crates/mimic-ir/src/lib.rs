@@ -100,6 +100,13 @@ pub trait Hints {
     /// holding one stays on the old path, so it is computed the same way.
     fn sink(&mut self, name: &str, value: &mimic_syntax::ast::Expr, rest: &[mimic_syntax::ast::Stmt], tail: Option<&mimic_syntax::ast::Expr>, scope: &[(String, Ty)]) -> bool;
 
+    /// Whether the old path keeps a text `let` of `body`'s own statements as
+    /// a view into another text (`let rest = after(u, "://")` only looked
+    /// into: no text made, `view.rs`), which the IR does not do yet.
+    fn text_views(&mut self, _body: &mimic_syntax::ast::Block) -> bool {
+        false
+    }
+
     /// Whether the old path computes `e` (a list) element by element, as
     /// part of a fused loop (`xs ¨ f` with a pure `f` on numbers).
     fn fusible(&mut self, e: &mimic_syntax::ast::Expr, scope: &[(String, Ty)], lazies: &[(String, *const mimic_syntax::ast::Expr)]) -> bool;
@@ -191,11 +198,18 @@ pub trait Hints {
 /// "\r\n"` appends in place there; [`own`] moves lists, records and such
 /// text into them at their last use) and copy what they read in registers.
 /// Since 0.4.8 ([`embed_all`]) a function only of embedded expressions is
-/// the IR's too, unless one of them hands a list to another: the old path,
-/// compiling the body whole, fuses across them (`nbody`'s `step`) and hands
-/// a text or a list of lists on at its last use (`csv`'s `main`, 8% more
-/// instructions through the IR, measured).
+/// the IR's too, one handing lists from one to another as well: what made
+/// `csv`'s and `json`'s `main` slower that way (8% and 5% more
+/// instructions) was their lists of texts and records moved into the last
+/// expression reading them and freed value by value just before the exit,
+/// which `main` no longer does (the code generator's `ir_exit_top`).
 pub fn worth(f: &Function) -> bool {
+    worth_as(f, embed_all())
+}
+
+/// [`worth`], with [`embed_all`] as `all` says: `false` gives what it was
+/// before 0.4.8 (whether the function does anything the old path cannot).
+pub fn worth_as(f: &Function, all: bool) -> bool {
     /// `lists`: the embedded expressions' results that are lists
     fn scan(r: &Region, embeds: &mut bool, work: &mut bool, lists: &mut Vec<Val>, chained: &mut bool) {
         for i in &r.insts {
@@ -242,7 +256,7 @@ pub fn worth(f: &Function) -> bool {
     // Not where the body hands lists from one embedded expression to the
     // next either: `nbody`'s step, its 25 pulls on the stack but split into
     // embeddings, was 16% slower on an Intel Xeon, 5-14% faster elsewhere)
-    !embeds || work || ((regs || !f.stack.is_empty()) && !chained) || (embed_all() && !chained)
+    !embeds || work || ((regs || !f.stack.is_empty()) && !chained) || all
 }
 
 /// Whether a function whose expressions are all left to the old path is
