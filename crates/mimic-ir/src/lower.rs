@@ -119,6 +119,13 @@ struct Lower<'a> {
     /// Slices of byte lists read in place ([`Lower::view_let`]): never
     /// made, each read through its list, offset and length.
     views: Vec<View>,
+    /// Views made lists where they are read whole, each with its view's
+    /// key: one made in a loop its view is not ([`loop_copies`]) makes the
+    /// function lowered again without that view.
+    made: Vec<(Val, usize)>,
+    /// The views not to make (their keys): the bytes made a list once where
+    /// they are named, as without views.
+    deny: std::collections::HashSet<usize>,
 }
 
 /// `let v = b[lo ‥ hi]` of bytes whose every read is `≢ v` or `v[i]`: the
@@ -131,6 +138,9 @@ struct View {
     len: Val,
     el: mimic_check::types::El,
     marker: usize,
+    /// what names it to [`Lower::deny`]: a parameter's number, or the
+    /// address of the `let`'s value
+    key: usize,
 }
 
 /// The environment's marker entry of a view (no program name has it).
@@ -167,10 +177,81 @@ pub fn function(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool],
     // a loop made of a function calling itself, inlined in a step, is
     // kept only where its record stays in registers; else lowered again
     // without (the call left as it was)
-    match function_with(p, fid, spec.clone(), takes, hints, true, &[]) {
-        Err(()) => function_with(p, fid, spec, takes, hints, false, &[]).ok().flatten(),
+    let none = std::collections::HashSet::new();
+    let mut made = Vec::new();
+    let f = match function_with(p, fid, spec.clone(), takes, hints, true, &[], &none, &mut made) {
+        Err(()) => function_with(p, fid, spec.clone(), takes, hints, false, &[], &none, &mut made).ok().flatten(),
         Ok(f) => f,
+    };
+    again(f, made, &mut |deny, made| function_with(p, fid, spec.clone(), takes, hints, false, &[], deny, made).ok().flatten())
+}
+
+/// A function lowered again, with fewer views, while a view is made a list
+/// inside a loop it is not in (every pass would copy it: the copy is made
+/// once where the view is named instead, as without views).
+fn again(mut f: Option<Function>, mut made: Vec<(Val, usize)>, lower: &mut dyn FnMut(&std::collections::HashSet<usize>, &mut Vec<(Val, usize)>) -> Option<Function>) -> Option<Function> {
+    let mut deny = std::collections::HashSet::new();
+    for _ in 0..8 {
+        let Some(g) = &f else { return None };
+        let bad = loop_copies(g, &made);
+        if bad.is_empty() || bad.iter().all(|k| deny.contains(k)) {
+            return f;
+        }
+        deny.extend(bad);
+        made.clear();
+        f = lower(&deny, &mut made);
     }
+    None
+}
+
+/// The keys of the views made lists (`made`) inside a loop that reads the
+/// same view on every pass (the list, offset and length all from outside
+/// it).
+fn loop_copies(f: &Function, made: &[(Val, usize)]) -> Vec<usize> {
+    fn defs(r: &Region, out: &mut std::collections::HashSet<Val>) {
+        for i in &r.insts {
+            out.insert(i.dst);
+            if let Op::Loop { var, index, .. } = &i.op {
+                out.insert(*var);
+                out.extend(*index);
+            }
+            for g in i.op.regions() {
+                defs(g, out);
+            }
+        }
+    }
+    fn walk(r: &Region, loops: &mut Vec<std::collections::HashSet<Val>>, made: &[(Val, usize)], out: &mut Vec<usize>) {
+        for i in &r.insts {
+            if let Op::Join(ps) = &i.op
+                && let [crate::Piece::Part(b, o, n)] = ps.as_slice()
+                && let Some((_, k)) = made.iter().find(|(v, _)| *v == i.dst)
+                && loops.iter().any(|l| !l.contains(b) && !l.contains(o) && !l.contains(n))
+                && !out.contains(k)
+            {
+                out.push(*k);
+            }
+            if let Op::Loop { .. } = &i.op {
+                let mut inside = std::collections::HashSet::new();
+                defs(&Region { insts: vec![i.clone()], result: None }, &mut inside);
+                inside.remove(&i.dst);
+                loops.push(inside);
+                for g in i.op.regions() {
+                    walk(g, loops, made, out);
+                }
+                loops.pop();
+            } else {
+                for g in i.op.regions() {
+                    walk(g, loops, made, out);
+                }
+            }
+        }
+    }
+    if made.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    walk(&f.body, &mut Vec::new(), made, &mut out);
+    out
 }
 
 /// The IR of `fid`'s version over views of bytes ([`crate::views`]): each
@@ -179,13 +260,25 @@ pub fn function(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool],
 /// as a loop of its own calls.
 pub fn function_views(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool], views: &[bool], hints: &mut dyn crate::Hints) -> Option<Function> {
     let takes: Vec<bool> = takes.iter().enumerate().map(|(i, t)| *t && !views.get(i).copied().unwrap_or(false)).collect();
-    function_with(p, fid, spec, &takes, hints, false, views).ok().flatten()
+    let mut made = Vec::new();
+    let f = function_with(p, fid, spec.clone(), &takes, hints, false, views, &std::collections::HashSet::new(), &mut made).ok().flatten();
+    again(f, made, &mut |deny, made| function_with(p, fid, spec.clone(), &takes, hints, false, views, deny, made).ok().flatten())
 }
 
 /// `Err`: lowered with a loop made of a function calling itself that would
 /// not stay in registers (try again without).
 #[allow(clippy::too_many_arguments)]
-fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool], hints: &mut dyn crate::Hints, tail_loops: bool, views: &[bool]) -> Result<Option<Function>, ()> {
+fn function_with(
+    p: &Program,
+    fid: FnId,
+    spec: std::rc::Rc<Spec>,
+    takes: &[bool],
+    hints: &mut dyn crate::Hints,
+    tail_loops: bool,
+    views: &[bool],
+    deny: &std::collections::HashSet<usize>,
+    made: &mut Vec<(Val, usize)>,
+) -> Result<Option<Function>, ()> {
     let FnKind::User(decl) = &p.fns[fid].kind else { return Ok(None) };
     let miss = |why: &str| {
         if crate::why() {
@@ -228,7 +321,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new(), rebuild: Vec::new(), views: Vec::new() };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new(), rebuild: Vec::new(), views: Vec::new(), made: Vec::new(), deny: deny.clone() };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     let mut pvals = Vec::new();
@@ -264,11 +357,17 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
         let Some(&base) = pvals.get(i) else { return Ok(None) };
         let off = l.emit(&mut body, Ty::I64, Op::Param(n + 2 * q), decl.span);
         let len = l.emit(&mut body, Ty::I64, Op::Param(n + 2 * q + 1), decl.span);
-        let k = l.views.len();
         let bt = l.types[base.0 as usize];
-        l.env.push((view_marker(k), base, bt));
-        l.views.push(View { name: params[i].0.clone(), base, off, len, el: mimic_check::types::El::U8, marker: l.env.len() - 1 });
         q += 1;
+        if deny.contains(&i) {
+            // (read whole in a loop: made a list once, here)
+            let c = l.emit(&mut body, bt, Op::Join(vec![crate::Piece::Part(base, off, len)]), decl.span);
+            l.env.push((params[i].0.clone(), c, bt));
+            continue;
+        }
+        let k = l.views.len();
+        l.env.push((view_marker(k), base, bt));
+        l.views.push(View { name: params[i].0.clone(), base, off, len, el: mimic_check::types::El::U8, marker: l.env.len() - 1, key: i });
     }
     for k in 0..q {
         params.push((format!("\u{1}off{k}"), Ty::I64));
@@ -306,6 +405,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
             if crate::copies::on() {
                 crate::copies::scan(p, fid, &f);
             }
+            *made = std::mem::take(&mut l.made);
             return Ok(Some(f));
         }
         return Err(());
@@ -369,6 +469,7 @@ fn function_with(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool]
     if crate::copies::on() {
         crate::copies::scan(p, fid, &f);
     }
+    *made = std::mem::take(&mut l.made);
     Ok(Some(f))
 }
 
@@ -1086,6 +1187,10 @@ impl Lower<'_> {
         if args.iter().any(|a| self.ty(a).is_none()) {
             return None;
         }
+        // (a view of bytes handed to a parameter taking one: the body
+        // reads it as a view too, nothing made)
+        let views = if self.in_step == 0 { self.call_views(e, ret) } else { Vec::new() };
+        let mut inner_views: Vec<View> = Vec::new();
         for (k, (prm, a)) in d.params.iter().zip(args).enumerate() {
             let t = self.ty(a)?;
             // the callee specialised on exactly these types
@@ -1100,12 +1205,24 @@ impl Lower<'_> {
                 virts.push(Virt { name: prm.name.clone(), mark: 0, var: o.var, tt: o.tt, tys: o.tys.clone(), parts: o.parts.clone() });
                 continue;
             }
+            if views.get(k).copied().unwrap_or(false) && !self.deny.contains(&(a as *const Expr as usize)) {
+                let Some((b, off, len)) = self.view_parts(r, a) else {
+                    undo(self, r);
+                    return None;
+                };
+                let bt = self.types[b.0 as usize];
+                let n = self.views.len() + inner_views.len();
+                binds.push((view_marker(n), b, bt));
+                inner_views.push(View { name: prm.name.clone(), base: b, off, len, el: mimic_check::types::El::U8, marker: binds.len() - 1, key: a as *const Expr as usize });
+                continue;
+            }
             let Some(x) = self.expr(r, a) else {
                 undo(self, r);
                 return None;
             };
             binds.push((prm.name.clone(), x, t));
         }
+        self.views.extend(inner_views);
         // a function calling itself last (a heap's sift), its record first
         // and given back: lowered as a loop over the record, the other
         // parameters carried as numbers (Op::Loop's `extra`)
@@ -2153,11 +2270,15 @@ impl Lower<'_> {
         if self.view_of(value).is_none() && crate::views::slice_parts(value).is_none() {
             return None;
         }
+        let key = value as *const Expr as usize;
+        if self.deny.contains(&key) {
+            return None;
+        }
         let (b, off, len) = self.view_parts(r, value)?;
         let k = self.views.len();
         let bt = self.types[b.0 as usize];
         self.env.push((view_marker(k), b, bt));
-        self.views.push(View { name: name.to_string(), base: b, off, len, el: mimic_check::types::El::U8, marker: self.env.len() - 1 });
+        self.views.push(View { name: name.to_string(), base: b, off, len, el: mimic_check::types::El::U8, marker: self.env.len() - 1, key });
         Some(())
     }
 
@@ -2219,7 +2340,9 @@ impl Lower<'_> {
     fn view_made(&mut self, r: &mut Region, k: usize, span: mimic_syntax::Span) -> Val {
         let (b, off, len) = (self.views[k].base, self.views[k].off, self.views[k].len);
         let t = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0));
-        self.emit(r, t, Op::Join(vec![crate::Piece::Part(b, off, len)]), span)
+        let v = self.emit(r, t, Op::Join(vec![crate::Piece::Part(b, off, len)]), span);
+        self.made.push((v, self.views[k].key));
+        v
     }
 
     /// Whether `let name = …` (a slice of bytes, or a name for a view) may
@@ -2319,9 +2442,7 @@ impl Lower<'_> {
         let (mark, n_inl) = (r.insts.len(), self.inlined.len());
         // (a view handed to a parameter taking one: the call over views,
         // nothing made)
-        let views = self.call_views(e, ty);
         if self.inline_depth == 0
-            && !views.iter().any(|v| *v)
             && self.tail_self.is_empty()
             && !matches!(ty, Ty::Parts(_))
             && crate::inline_calls()
