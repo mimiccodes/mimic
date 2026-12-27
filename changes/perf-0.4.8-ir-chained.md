@@ -1,0 +1,6 @@
+Changed
+- A function whose expressions are all left to the old code generator and hand lists from one to the next (`let rows = lines(text) ¨ fields` read by three sums, `sort(xs)` then `print`, a matrix product of two `⥊`) now goes through the Mimic IR too: the 45 such functions of the corpus (24 `main`s, `nbody`'s `step`, text builders such as `piece`, `parts`, `fields`) leave the old path.
+- `main` no longer frees, value by value, a list of texts, of lists or of records it hands to the last expression reading it, nor what it holds in the `if` that ends it (`let x = f() else { return }`), when the process exits right after: `csv`'s 2 million fields and `json`'s 300,000 records were freed one by one just before the exit through the IR (csv 1.84 G → 1.69 G instructions, json 2.39 G → 2.27 G, M3 Pro; the old path 1.70 G and 2.34 G). Lists made in `main`'s loops are freed each step as before, and a build with the leak check frees everything (`tests/fixtures/run/ir_main_chained.mim`).
+
+Gaps
+- set gaps | Matrix operations inside a function (`m[i, j]`, `⊠`, `⍉`, elementwise operations on `[f64 × _ × _]`) | 0.4.8 (with `MIMIC_IR=why` empty on the corpus); ✅ functions holding them go through the IR, the matrix operations themselves compiled by the old path where they stand (`matmul`'s and `backprop`'s `main`). Left: the operations as IR operations of their own
