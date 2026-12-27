@@ -5460,7 +5460,9 @@ static int64_t int_as(int dt, const mim_val *v, int64_t k) {
  * are kept, each holding its source: a list held twice is never changed in
  * place, so the same source is the same numbers, and the copy is handed out
  * again. Cleared when a worker finishes its part of a job and at exit, so
- * nothing outlives the work that made it. */
+ * nothing outlives the work that made it; a list held only by its caller
+ * and an entry is let go when it is about to change in place (own_plain),
+ * so `b = push(b, x)` after handing `b` still grows it in place. */
 #define CONV_MEMO 4
 #define CONV_MEMO_MIN 32 /* (shorter lists: converting is as cheap) */
 typedef struct { mim_val *src, *conv; int32_t dtype; } conv_memo_t;
@@ -5476,6 +5478,21 @@ static void conv_memo_clear(void) {
             mim_release(a);
         }
     }
+}
+
+/* xs held by an entry: the entry let go (its copy released), 1; else 0 */
+static int conv_memo_drop(const mim_val *xs) {
+    if (xs->len < CONV_MEMO_MIN) return 0;
+    for (int k = 0; k < CONV_MEMO; k++) {
+        if (t_conv_memo[k].src == xs) {
+            mim_val *a = t_conv_memo[k].src, *b = t_conv_memo[k].conv;
+            t_conv_memo[k].src = t_conv_memo[k].conv = NULL;
+            mim_release(b);
+            mim_release(a);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 mim_val *mim_vec_as(mim_val *v, int32_t dtype);

@@ -28,4 +28,15 @@ fn main() {
     // a different list of the same length each time
     let sums = ⍳ 40 ¨ (j => (⍳ 64 ¨ (i => (i + j) % 256)) ▷ (l => at(l, 63)))
     print(sums ▷ +/)
+    // handed, then grown in place by `push` (the kept conversion lets
+    // go of it): each call sees the list as it is then
+    let mut b = ⍳ 64 ¨ (i => i % 200)
+    let mut t = 0
+    let mut m = 0
+    while m < 2000 {
+        t = t + at(b, m % 64 + (≢ b) - 64)
+        b = push(b, m % 200)
+        m = m + 1
+    }
+    print("{t} {≢ b} {b ▷ +/}")
 }
