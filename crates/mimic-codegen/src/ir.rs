@@ -51,6 +51,24 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 }
 
+/// The regions whose result is the function's: its body, and the branches
+/// of an `if` that is the result of one of these (each branch of a `match`
+/// lowered as `if`s). In the version giving a tuple as parts, a tuple made
+/// there is given as its parts.
+fn tail_regions(f: &Function) -> Vec<*const Region> {
+    fn walk(r: &Region, out: &mut Vec<*const Region>) {
+        out.push(r as *const Region);
+        let Some(v) = r.result else { return };
+        if let Some(Op::If { then, els, .. }) = r.insts.iter().find(|i| i.dst == v).map(|i| &i.op) {
+            walk(then, out);
+            walk(els, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&f.body, &mut out);
+    out
+}
+
 /// A region that only yields a truth value written in the program.
 fn const_bool(r: &Region) -> Option<bool> {
     match (r.insts.as_slice(), r.result) {
@@ -969,7 +987,18 @@ impl<'ctx> Cg<'ctx, '_> {
                         chars_alt = Some(crate::chars::CharsAlt::Branch(j, text));
                         dual_call = true;
                     }
-                    if let mimic_ir::Ty::Parts(tt) = i.ty {
+                    // (in the version giving parts, a call whose tuple is the
+                    // function's result in a branch: its parts asked of it
+                    // as such, so a function calling itself last stays a
+                    // loop, no tuple made at each level)
+                    let tail_parts = match i.ty {
+                        mimic_ir::Ty::Rec(t @ Ty::Tup(_)) if self.parts_mode && r.result == Some(i.dst) && t == self.cur_ret && tail_regions(f).contains(&(r as *const Region)) => Some(t),
+                        _ => None,
+                    };
+                    if let Some(tt) = match i.ty {
+                        mimic_ir::Ty::Parts(tt) => Some(tt),
+                        _ => tail_parts,
+                    } {
                         let Ty::Tup(tid) = tt else { return Err("internal compiler error: IR parts of a value not a tuple".into()) };
                         self.want_parts_site = Some(*site);
                         self.chars_alt = chars_alt;
@@ -1238,7 +1267,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 // lent (the record takes a reference of its own)
                 // a tuple the function returns, in its version giving its
                 // parts: the parts themselves, each owned (no tuple made)
-                Op::Record { tid: usize::MAX, fields, moves, .. } if self.parts_mode && std::ptr::eq(r, &f.body) && f.body.result == Some(i.dst) => {
+                Op::Record { tid: usize::MAX, fields, moves, .. } if self.parts_mode && r.result == Some(i.dst) && tail_regions(f).contains(&(r as *const Region)) => {
                     let Ty::Tup(tt) = ty else { return Err("internal compiler error: a tuple of another type".into()) };
                     let es = mimic_check::types::tuple_elems(tt);
                     let mut out = self.parts_struct(&es).get_undef();
@@ -4256,6 +4285,18 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             if !self.terminated() {
                 if ty != Ty::Unit {
+                    // (a branch of what the function returns in its version
+                    // giving parts: a tuple on the heap a call gave taken
+                    // apart, as the other branches give theirs)
+                    let v = if self.parts_mode && matches!(ty, Ty::Tup(_)) && matches!(v, V::P(..)) && tail_regions(f).contains(&(region as *const Region)) {
+                        let es = mimic_check::types::tuple_elems(match ty {
+                            Ty::Tup(t) => t,
+                            _ => unreachable!(),
+                        });
+                        V::R(self.unpack_parts(v, &es)?, ty)
+                    } else {
+                        v
+                    };
                     // (parts, a loop's state or a branch's changes: as they are)
                     let v = if matches!(v, V::R(_, t) if t == ty) { v } else { self.as_ty(v, ty, "branch value")? };
                     // a list: owned from either branch (one passed in is
@@ -4321,6 +4362,13 @@ impl<'ctx> Cg<'ctx, '_> {
         let phi = self.b.build_phi(incoming[0].0.get_type(), "if").s()?;
         for (v, b) in &incoming {
             phi.add_incoming(&[(v, *b)]);
+        }
+        // (parts a call gives, merged whole: a struct of their own)
+        if let BasicValueEnum::StructValue(sv) = phi.as_basic_value()
+            && self.flat(ty).is_none()
+            && crate::fixed(ty).is_none()
+        {
+            return Ok(V::R(sv, ty));
         }
         // (a list, a record, a tuple or a map on the heap: owned from either
         // branch)

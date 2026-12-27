@@ -22,6 +22,13 @@ pub fn why() -> bool {
     *WHY.get_or_init(|| std::env::var("MIMIC_IR").as_deref() == Ok("why"))
 }
 
+/// Whether a function returning a tuple on the heap from its branches is
+/// the IR's (`MIMIC_IR_BRANCH_PARTS=0`: not, to compare).
+pub fn branch_parts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_BRANCH_PARTS").as_deref() != Ok("0"))
+}
+
 /// Whether a loop over a tuple on the heap keeps it as its parts
 /// (`MIMIC_PARTS_STATES=0`: not, to compare).
 pub fn parts_states() -> bool {
@@ -433,10 +440,10 @@ impl Ty {
             C::I32 => Ty::Int(mimic_check::types::Ik::I32),
             C::Int(k) => Ty::Int(k),
             _ if parts(p, t).is_some() => Ty::Agg(t),
-            // (text, lists of text, of lists, of records, of tuples and of
-            // complex numbers too: the IR moves and releases them as any
+            // (truth values, text, lists of text, of lists, of records, of
+            // tuples and of complex numbers too: the IR moves and releases them as any
             // list; reading their elements is left to the old path)
-            C::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64 | mimic_check::types::El::F32 | mimic_check::types::El::U8 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_) | mimic_check::types::El::Char | mimic_check::types::El::Str | mimic_check::types::El::Rows(_) | mimic_check::types::El::Obj(_) | mimic_check::types::El::Tup(_) | mimic_check::types::El::C64 | mimic_check::types::El::C128, 0) => Ty::List(t),
+            C::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64 | mimic_check::types::El::Bool | mimic_check::types::El::F32 | mimic_check::types::El::U8 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_) | mimic_check::types::El::Char | mimic_check::types::El::Str | mimic_check::types::El::Rows(_) | mimic_check::types::El::Obj(_) | mimic_check::types::El::Tup(_) | mimic_check::types::El::C64 | mimic_check::types::El::C128, 0) => Ty::List(t),
             // (a plain record: not an instance of a generic one. A shaped
             // one, built from lists of known length, is the same record on
             // the heap: its declared type; a field read of known length is
