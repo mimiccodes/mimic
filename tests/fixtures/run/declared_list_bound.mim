@@ -1,0 +1,31 @@
+module main
+
+// A list of a kind not known (`push` or `concat` of whole numbers onto
+// bytes) bound where a list of numbers is declared is made that list where
+// it is bound: a `let`, an argument, a record field, a function's result
+// (its last value or a `return`). See fail/declared_list_not_bytes for a
+// number that does not fit.
+
+fn be(n: i64) -> [i64] { [n >> 8 & 255, n & 255] }
+fn bs() -> [u8] { bytes::from([5 6]) }
+fn ends(x: [u8]) -> i64 { x[0] + x[≢ x - 1] }
+fn give(n: i64) -> [u8] { concat(be(n), bs()) }
+fn early(n: i64) -> [u8] { if n > 9 { return concat(be(n), bs()) } else { bs() } }
+fn wide(n: i64) -> [i64] { push(bs(), n) }
+type B = { d: [u8] }
+
+fn main() {
+    let v: [u8] = push(bs(), 7)
+    print("{v} {v[2]} {≢ v}")
+    print(ends(push(bs(), 9)))
+    let g = give(300)
+    print("{g} {g[0]} {g ▷ +/}")
+    print("{early(12)[1]} {early(2)[1]}")
+    let b = B { d: push(bs(), 1) }
+    print(b.d[2])
+    let c: [u8] = concat(bs(), [255])
+    print(c)
+    // (a declared list of i64: any whole number)
+    let w = wide(1000)
+    print("{w} {w[2] + 1}")
+}

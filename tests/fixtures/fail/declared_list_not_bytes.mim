@@ -1,0 +1,16 @@
+// expect-panic: a u8 cannot hold 300
+module main
+
+// a list of a kind not known (a whole number pushed onto bytes) bound
+// where `[u8]` is declared is made bytes where it is bound: a number that
+// is not a byte stops the program there
+
+fn bs() -> [u8] { bytes::from([5 6]) }
+
+fn main() {
+    let ok: [u8] = push(bs(), 7)
+    print(ok[2])
+    let v: [u8] = push(bs(), 300)
+    print("not reached")
+    print(v[2])
+}
