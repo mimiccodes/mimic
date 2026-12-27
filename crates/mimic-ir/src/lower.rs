@@ -315,10 +315,11 @@ fn function_with(
         _ => None,
     };
     // (one written in the branches of an `if` or `match`, `find`'s `(parent,
-    // i)` and `(compressed, root)`: the old path returns its parts from each
-    // branch, where the IR would make the tuple on the heap and take it apart,
-    // a union-find's `find` 9× the instructions)
-    if tail_tuple.is_none() && crate::heap_tuple(p, spec.ret).is_some() {
+    // i)` and `(compressed, root)`: in the version giving parts the code
+    // generator gives each branch's tuple as its parts, as the old path does,
+    // not made on the heap and taken apart (a union-find's `find` was 9× the
+    // instructions so); `MIMIC_IR_BRANCH_PARTS=0` leaves it to the old path)
+    if tail_tuple.is_none() && crate::heap_tuple(p, spec.ret).is_some() && !crate::branch_parts() {
         return Ok(miss("it returns a tuple holding values on the heap from its branches"));
     }
     let ret = match (Ty::of(p, spec.ret), tail_tuple) {
@@ -2539,6 +2540,18 @@ impl Lower<'_> {
         // a variable holding a function: not covered yet
         if path.len() == 1 && self.env.iter().any(|(n, ..)| *n == path[0]) {
             return None;
+        }
+        // the prelude's `all` / `any` of truth values worked out there
+        // (`all(⍳ n ¨ (i => a[i] == b[i]))`): the old path counts them as they
+        // are computed, stopping at the first that decides, no list made
+        if args.len() == 1
+            && !matches!(args[0].kind, ExprKind::Path(_))
+            && let Some(Resolved::Fn(g)) = self.p.lookup(self.module, path)
+            && matches!(self.p.fns[g].name.as_str(), "all" | "any")
+            && self.p.mods[self.p.fns[g].module].name == "prelude"
+            && self.p.mods[self.p.fns[g].module].package == "std"
+        {
+            return self.embed(r, e);
         }
         // in a loop's step, a call handed a record: its body in place; in
         // a function's body made a loop, the call of itself: the next state

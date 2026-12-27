@@ -1,0 +1,27 @@
+// A function returning a tuple of a text and a number from its branches,
+// one of them a call of itself last: in its version giving parts that
+// call's parts are given on as they are, so it stays a loop (a million
+// levels deep here) and no tuple is made at each level.
+module main
+
+fn next(x: i64) -> i64 { (x * 1103515245 + 12345) % 2147483648 }
+
+fn word(n: i64, x: i64, letters: [str]) -> (str, i64) {
+    if n == 0 {
+        (join(letters, ""), x)
+    } else {
+        let y = next(x)
+        word(n - 1, y, push(letters, char_of(97 + y % 26)))
+    }
+}
+
+fn deep(n: i64, acc: i64) -> (str, i64) {
+    if n == 0 { ("done", acc) } else { deep(n - 1, acc + n % 7) }
+}
+
+fn main() {
+    let (w, x) = word(12, 7, [])
+    print("{w} {x}")
+    let (t, s) = deep(1000000, 0)
+    print("{t} {s}")
+}
