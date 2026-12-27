@@ -1,0 +1,17 @@
+// A function holding lists of complex numbers (`math::fft`'s result, their
+// product, a map over them) goes through the Mimic IR, which moves and
+// releases them as any list; their elements are read by the old path.
+module main
+
+fn conv(n: i64) -> [i64] {
+    let a = math::fft(⍳ n ¨ (i => if i < n div 2 { i * 1.0 } else { 0.0 }))
+    let b = math::fft(⍳ n ¨ (i => if i < n div 2 { 2.0 } else { 0.0 }))
+    let c = math::ifft(a * b)
+    c ¨ (z => math::to_int(math::round(math::re(z))))
+}
+
+fn main() {
+    let c = conv(16)
+    print(c)
+    print("{+/ c} {≢ c}")
+}
