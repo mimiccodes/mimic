@@ -1635,7 +1635,13 @@ impl Lower<'_> {
 
     /// The IR type of an expression, from the checker.
     fn ty(&self, e: &Expr) -> Option<Ty> {
-        Ty::of(self.p, *self.spec.exprs.get(&id(e))?)
+        let t = Ty::of(self.p, *self.spec.exprs.get(&id(e))?)?;
+        // (`[]` alone says nothing of its elements: no type of its own, the
+        // list wanted where it stands made, `next: []` in a `with`)
+        if matches!(&e.kind, ExprKind::Array(xs) if xs.is_empty()) && t == Ty::Rec(mimic_check::types::Ty::Arr(mimic_check::types::El::Dyn, 0)) {
+            return None;
+        }
+        Some(t)
     }
 
     /// Whether `name` is read in an `unsafe` block or given to a C
