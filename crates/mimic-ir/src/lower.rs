@@ -1669,6 +1669,11 @@ impl Lower<'_> {
                 // a `let` the old path computes only where it is read (on
                 // the right of an `and` / `or`): left to it
                 Stmt::Let { name, mutable: false, ty: None, value, .. } if self.sink(name, value, &stmts[i + 1..], tail) => {
+                    // (read once, where it is read: a lazy let, computed
+                    // there as the old path does, only when that side runs)
+                    if self.sink_lazy(name, value) {
+                        continue;
+                    }
                     if self.miss.is_none() && self.inline_depth == 0 {
                         self.miss = Some(format!("`let {name}` is computed only where it is read, on the right of an `and` / `or`"));
                     }
@@ -2428,6 +2433,46 @@ impl Lower<'_> {
         let m = self.views[k].marker;
         let live = self.env.get(m).is_some_and(|(n, ..)| *n == view_marker(k));
         (live && !self.env[m..].iter().any(|(n, ..)| *n == p[0])).then_some(k)
+    }
+
+    /// A `let` the old path computes only where it is read, once, on the
+    /// right of an `and` / `or` ([`crate::Hints::sink`]): a lazy let, computed
+    /// where it is read. Its lambdas' own parameters are its own.
+    fn sink_lazy(&mut self, name: &str, value: &Expr) -> bool {
+        let mut inside = Vec::new();
+        Block { stmts: vec![], tail: Some(Box::new(value.clone())), span: value.span }.bound_names(&mut inside);
+        let mut uses: Vec<(String, Val, Ty)> = Vec::new();
+        let mut deps = Vec::new();
+        let mut ok = true;
+        value.walk(&mut |x| {
+            if let ExprKind::Path(p) = &x.kind
+                && p.len() == 1
+                && !inside.contains(&p[0])
+            {
+                if self.virt_named(&p[0]).is_some() {
+                    ok = false;
+                }
+                match self.env.iter().rev().find(|(n, ..)| *n == p[0]) {
+                    Some((_, v, _)) if v.0 >= LAZY => deps.push((v.0 - LAZY) as usize),
+                    Some((_, v, _)) if self.counted.contains(v) => ok = false,
+                    Some((n, v, t)) => {
+                        if !uses.iter().any(|(u, ..)| u == n) {
+                            uses.push((n.clone(), *v, *t));
+                        }
+                    }
+                    None if self.local_names.contains(&p[0]) => ok = false,
+                    None => {}
+                }
+            }
+        });
+        let Some(t) = self.ty(value) else { return false };
+        if !ok {
+            return false;
+        }
+        let k = self.lazies.len() as u32;
+        self.lazies.push(Lazy { name: name.to_string(), ty: t, expr: value as *const Expr, uses, deps });
+        self.env.push((name.to_string(), Val(LAZY + k), t));
+        true
     }
 
     fn lazy(&mut self, name: &str, value: &Expr, rest: &[Stmt], tail: Option<&Expr>) -> bool {
@@ -3498,11 +3543,23 @@ impl Lower<'_> {
     fn takes_var(&mut self, e: &Expr) -> bool {
         let heap_var = |l: &Self, x: &Expr| matches!(&x.kind, ExprKind::Path(q) if q.len() == 1 && l.env.iter().rev().find(|(n, ..)| *n == q[0]).is_some_and(|(_, _, t)| matches!(t, Ty::List(_) | Ty::Rec(_))));
         let mut found = false;
+        // (the calls inside a lambda: each call of it is handed a reference
+        // of its own, the variable captured, never the IR's)
+        let mut in_lambda: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        e.walk(&mut |x| {
+            if let ExprKind::Lambda { body, .. } = &x.kind {
+                body.walk(&mut |y| {
+                    if matches!(y.kind, ExprKind::Call { .. }) {
+                        in_lambda.insert(id(y));
+                    }
+                });
+            }
+        });
         // (each call passing one: its node, its callee, which arguments are such variables)
         let mut calls: Vec<(usize, Vec<String>, Vec<bool>)> = Vec::new();
         e.walk(&mut |x| match &x.kind {
             ExprKind::With { base, .. } if heap_var(self, base) => found = true,
-            ExprKind::Call { callee, args } if args.iter().any(|a| heap_var(self, a)) => {
+            ExprKind::Call { callee, args } if !in_lambda.contains(&id(x)) && args.iter().any(|a| heap_var(self, a)) => {
                 if let ExprKind::Path(path) = &callee.kind {
                     calls.push((id(x), path.clone(), args.iter().map(|a| heap_var(self, a)).collect()));
                 }
