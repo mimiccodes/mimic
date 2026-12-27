@@ -1,0 +1,2 @@
+Fixed
+- A build's cache key now holds every variable the compiler reads that changes the code it makes (`MIMIC_IR_UNIONS`, `MIMIC_IR_RECSHAPE`, `MIMIC_INLINE_STEPS`, `MIMIC_PARTS_STATES`, `MIMIC_REG_LOOPS`, `MIMIC_MEMO`, `MIMIC_ASSOC`, … besides `MIMIC_IR`): a build with one of them set came back from the cache of one without it, the switch having no effect. A test checks that every `MIMIC_…` variable the compiler's crates read is in the key.
