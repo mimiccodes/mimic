@@ -510,14 +510,35 @@ fn function_with(
 /// converts it where it is given as `b`.
 fn looser(a: Ty, b: Ty) -> bool {
     use mimic_check::types::{El, Ty as C};
-    fn same_union(x: u32, y: u32) -> bool {
-        let (ax, ay) = (mimic_check::types::obj_args(x), mimic_check::types::obj_args(y));
-        x != y && mimic_check::types::obj_tid(x) == mimic_check::types::obj_tid(y) && ax.len() == ay.len() && ax.iter().zip(&ay).all(|(p, q)| p == q || matches!(p, C::Dyn | C::Never))
-    }
     match (a, b) {
         _ if a == b => false,
         (Ty::Rec(C::Dyn | C::Arr(El::Dyn, 0)), _) => true,
-        (Ty::Rec(C::Obj(x)), Ty::Rec(C::Obj(y))) | (Ty::List(C::Arr(El::Obj(x), 0)), Ty::List(C::Arr(El::Obj(y), 0))) => same_union(x, y),
+        _ => union_args(a, b, false),
+    }
+}
+
+/// Whether `a` and `b` are instances of the same generic union (or lists
+/// of them) whose type arguments differ only where one side's is not
+/// known (`Node[_]` and `Node[Msg]`, either way): laid out the same, the
+/// fields of a type parameter boxed.
+fn unions_alike(a: Ty, b: Ty) -> bool {
+    union_args(a, b, true)
+}
+
+/// [`unions_alike`]; `either`: the argument not known may be on either
+/// side (else only on `a`'s).
+fn union_args(a: Ty, b: Ty, either: bool) -> bool {
+    use mimic_check::types::{El, Ty as C};
+    let unknown = |t: &C| matches!(t, C::Dyn | C::Never);
+    let same = |x: u32, y: u32| {
+        let (ax, ay) = (mimic_check::types::obj_args(x), mimic_check::types::obj_args(y));
+        x != y
+            && mimic_check::types::obj_tid(x) == mimic_check::types::obj_tid(y)
+            && ax.len() == ay.len()
+            && ax.iter().zip(&ay).all(|(p, q)| p == q || unknown(p) || (either && unknown(q)))
+    };
+    match (a, b) {
+        (Ty::Rec(C::Obj(x)), Ty::Rec(C::Obj(y))) | (Ty::List(C::Arr(El::Obj(x), 0)), Ty::List(C::Arr(El::Obj(y), 0))) => same(x, y),
         _ => false,
     }
 }
@@ -1014,10 +1035,23 @@ impl Lower<'_> {
         let mut fields = Vec::new();
         for (k, x) in args.iter().enumerate() {
             let ft = self.variant_field_ty(tid, inst, vi, k)?;
-            if matches!(x.kind, ExprKind::Named { .. }) || self.ty(x)? != ft {
+            // (`[Attr[_]]` for `[Attr[M]]`, or the other way: an instance
+            // of the same union, its type arguments not all known on one
+            // side, laid out the same, its fields of them boxed)
+            // (one of a type known only when running, `push(attrs,
+            // Prop(…))` onto a `[Attr[_]]`: left to the old path, which
+            // converts it to the field's type)
+            let xt = self.ty(x)?;
+            if matches!(x.kind, ExprKind::Named { .. }) {
                 return None;
             }
-            fields.push(self.expr(r, x)?);
+            fields.push(if xt == ft || unions_alike(xt, ft) {
+                self.expr(r, x)?
+            } else if looser(xt, ft) {
+                self.embed_as(r, x, ft)?
+            } else {
+                return None;
+            });
         }
         let moves = vec![false; fields.len()];
         // (a build of the variant a `match` arm matched on a node the
