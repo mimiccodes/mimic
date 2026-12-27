@@ -33,6 +33,36 @@ fn takes(r: &Region, n: u32) -> bool {
     r.insts.iter().any(|i| matches!(i.op, Op::Take(m) if m == n) || i.op.regions().into_iter().any(|g| takes(g, n)))
 }
 
+impl Cg<'_, '_> {
+    /// How a conversion of the embedded expression `e` names it when it
+    /// fails: `` `let q` `` where `e` is the value of a `let` with a declared
+    /// type (as the old path's `let` names it), else "value".
+    fn let_named(&self, e: &mimic_syntax::ast::Expr) -> String {
+        use mimic_syntax::ast::{Block, ExprKind, Stmt};
+        fn scan(b: &Block, e: &mimic_syntax::ast::Expr, out: &mut Option<String>) {
+            for st in &b.stmts {
+                if let Stmt::Let { name, ty: Some(_), value, .. } = st
+                    && std::ptr::eq(value, e)
+                {
+                    *out = Some(name.clone());
+                }
+            }
+        }
+        let mut out = None;
+        if let Some(k) = self.cur_fid
+            && let mimic_check::FnKind::User(d) = &self.p.fns[k].kind
+        {
+            scan(&d.body, e, &mut out);
+            d.body.walk(&mut |x| {
+                if let ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::If { then: b, .. } = &x.kind {
+                    scan(b, e, &mut out);
+                }
+            });
+        }
+        out.map(|n| format!("`let {n}`")).unwrap_or_else(|| "value".into())
+    }
+}
+
 /// A region that only yields a truth value written in the program.
 fn const_bool(r: &Region) -> Option<bool> {
     match (r.insts.as_slice(), r.result) {
@@ -1214,9 +1244,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     if matches!((et, ty), (Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _), Ty::Arr(El::U8, _)) | (Ty::Arr(El::U8 | El::I32 | El::Int(_), _), Ty::Arr(El::I64 | El::F64, _)))
                         || crate::list_conv(et, ty).is_some_and(|(_, d)| d >= 2 || crate::dynish(et))
                     {
-                        self.convert_slot(out, et, ty, "value")?
+                        let what = self.let_named(e);
+                        self.convert_slot(out, et, ty, &what)?
                     } else {
-                        self.as_ty(out, ty, "value")?
+                        let what = self.let_named(e);
+                        self.as_ty(out, ty, &what)?
                     }
                 }
                 // a list's length, from its header (a list passed in: never
