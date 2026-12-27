@@ -22,6 +22,13 @@ pub fn why() -> bool {
     *WHY.get_or_init(|| std::env::var("MIMIC_IR").as_deref() == Ok("why"))
 }
 
+/// Whether a function returning a tuple on the heap from its branches is
+/// the IR's (`MIMIC_IR_BRANCH_PARTS=0`: not, to compare).
+pub fn branch_parts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_BRANCH_PARTS").as_deref() != Ok("0"))
+}
+
 /// Whether a loop over a tuple on the heap keeps it as its parts
 /// (`MIMIC_PARTS_STATES=0`: not, to compare).
 pub fn parts_states() -> bool {
