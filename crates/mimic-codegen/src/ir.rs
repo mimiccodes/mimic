@@ -4310,7 +4310,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         // (a list, a record, a tuple or a map on the heap: owned from either
         // branch)
-        let owned = matches!(ty, Ty::Arr(..) | Ty::Obj(_) | Ty::Tup(_) | Ty::Map(_)) && matches!(self.val_of(phi.as_basic_value(), ty, false), V::P(..));
+        let owned = matches!(ty, Ty::Arr(..) | Ty::Shaped(_) | Ty::Obj(_) | Ty::Tup(_) | Ty::Map(_)) && matches!(self.val_of(phi.as_basic_value(), ty, false), V::P(..));
         Ok(self.val_of(phi.as_basic_value(), ty, owned))
     }
 
