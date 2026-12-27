@@ -1471,6 +1471,7 @@ pub fn plan(input: &Input, program: &Program) -> Result<Vec<mimic_codegen::Decis
             coverage: false,
             tests: false,
             split: None,
+            loop_align: None,
         },
     )
 }
@@ -2228,6 +2229,7 @@ fn codegen_and_link(
             tests: profile.tests,
             // machine code in parts at once (native builds: linked here)
             split: if target.name.is_none() { Some(mimic_toolchain::split_codegen) } else { None },
+            loop_align: Some(mimic_toolchain::set_loop_alignment),
         },
         &obj,
         emit_ir.then_some(ir.as_path()),

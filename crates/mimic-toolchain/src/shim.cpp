@@ -213,6 +213,12 @@ extern "C" int mimic_cpu_valid(const char *triple, const char *cpu) {
 // per part, in `paths`): the module is split (llvm::SplitModule), each part
 // written as bitcode, then read into a context of its own and compiled on a
 // thread of its own with a copy of the target machine. 0 on success.
+/* A target machine's loop alignment in bytes (TargetOptions::LoopAlignment,
+ * which LLVM's C interface does not reach); 0: the target's own. */
+extern "C" void mimic_set_loop_alignment(LLVMTargetMachineRef tmref, unsigned bytes) {
+    reinterpret_cast<llvm::TargetMachine *>(tmref)->Options.LoopAlignment = bytes;
+}
+
 extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref, int n, const char **paths, char *err, size_t errlen) {
     llvm::Module &M = *llvm::unwrap(mod);
     llvm::TargetMachine *TM = reinterpret_cast<llvm::TargetMachine *>(tmref);

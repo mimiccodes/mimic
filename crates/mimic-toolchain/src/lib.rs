@@ -16,6 +16,7 @@ use std::ffi::{CString, c_char, c_int};
 
 unsafe extern "C" {
     fn mimic_split_codegen(module: *mut std::ffi::c_void, tm: *mut std::ffi::c_void, n: c_int, paths: *const *const c_char, err: *mut c_char, errlen: usize) -> c_int;
+    fn mimic_set_loop_alignment(tm: *mut std::ffi::c_void, bytes: std::ffi::c_uint);
     fn mimic_lld_main(argc: c_int, argv: *const *const c_char) -> c_int;
     fn mimic_lld_link(argc: c_int, argv: *const *const c_char, msg: *mut *mut c_char) -> c_int;
     fn free(p: *mut std::ffi::c_void);
@@ -207,6 +208,15 @@ pub fn cpu_valid(triple: &str, cpu: &str) -> Option<bool> {
 /// file per path (see mimic_split_codegen in shim.cpp). Returns how many of
 /// the paths were written (a module may split into fewer parts).
 ///
+/// Sets a target machine's loop alignment in bytes (LLVM's
+/// TargetOptions::LoopAlignment; see mimic_set_loop_alignment in shim.cpp).
+///
+/// # Safety
+/// `tm` must be a live LLVMTargetMachineRef.
+pub unsafe fn set_loop_alignment(tm: *mut std::ffi::c_void, bytes: u32) {
+    unsafe { mimic_set_loop_alignment(tm, bytes as std::ffi::c_uint) }
+}
+
 /// # Safety
 /// `module` must be a live LLVMModuleRef and `tm` a live
 /// LLVMTargetMachineRef, neither used elsewhere during the call.

@@ -112,6 +112,10 @@ pub struct Settings {
     /// Machine code for a large module in parts at once, one object per
     /// part (the toolchain's split_codegen); `None`: one object.
     pub split: Option<SplitFn>,
+    /// Sets the target machine's loop alignment in bytes (the toolchain's
+    /// set_loop_alignment: LLVM's TargetOptions::LoopAlignment, which its C
+    /// interface does not reach); `None`: LLVM's own.
+    pub loop_align: Option<LoopAlignFn>,
     /// A test build: a `main` that lists and runs the program's tests
     /// (`test "…" { }`; see mim_test_main) instead of `main::main`.
     pub tests: bool,
@@ -151,6 +155,8 @@ impl Kind {
 
 /// Write machine code for an optimised module (as `LLVMModuleRef`, with an
 /// `LLVMTargetMachineRef`) in parts, one object per path; how many it wrote.
+/// Sets a target machine's loop alignment (see Settings::loop_align).
+pub type LoopAlignFn = unsafe fn(*mut std::ffi::c_void, u32);
 pub type SplitFn = unsafe fn(*mut std::ffi::c_void, *mut std::ffi::c_void, &[std::path::PathBuf]) -> Result<usize, String>;
 
 /// Compile the checked program to a native object file (and optionally
@@ -285,6 +291,18 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     let tm = target
         .create_target_machine_from_options(&triple, opts)
         .ok_or_else(|| format!("LLVM cannot create a target machine for `{}`", triple.as_str().to_string_lossy()))?;
+    // x86: every loop's start at a 32-byte boundary (LLVM's is 16). Where
+    // a hot loop began decided its speed on AMD Zen, so a change elsewhere
+    // that moved it cost 12-40%: brainf after the allocator's size classes
+    // (its loop allocating nothing), headers' parse loop with one compare
+    // fewer. (`-align-loops` on LLVM's command line is lost: the runtime's
+    // C compile, in the same process, resets the options set)
+    if let Some(set) = settings.loop_align
+        && matches!(triple.as_str().to_string_lossy().split('-').next(), Some("x86_64" | "i386" | "i586" | "i686"))
+    {
+        // SAFETY: tm is a live target machine this function owns
+        unsafe { set(tm.as_mut_ptr() as *mut std::ffi::c_void, 32) };
+    }
 
     let ctx = Context::create();
     let module = ctx.create_module(&p.root_package);
