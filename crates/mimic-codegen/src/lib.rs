@@ -423,8 +423,6 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         rt_skip: false,
         narrow_bytes: false,
         bytes_known: false,
-        kinds_typed: false,
-        ir_kinds_typed: false,
         pending_split: None,
         split: None,
         split_ij: None,
@@ -1113,14 +1111,6 @@ struct Cg<'ctx, 'p> {
     /// in a kernel writing bytes, its function's result proven 0 … 255
     /// (range.rs): stored without a check
     bytes_known: bool,
-    /// in an IR function whose lists of numbers all come from typed code
-    /// (their kinds made right where they were bound, `mim_list_as`): its
-    /// reads of them check no kind (none is from C, nor is the function
-    /// called from C)
-    kinds_typed: bool,
-    /// the IR function being compiled reads only lists from typed code
-    /// (Cg::lists_typed)
-    ir_kinds_typed: bool,
     /// `⍳ m ¨ (p => … p div w … p % w …)`, `w` a capture: `w`, for the
     /// lambda compiled next, which then takes `p div w` and `p % w` as two
     /// more arguments (its kernel runs rows and columns as two loops)
@@ -9721,8 +9711,7 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         let want = self.kind_want(el);
         let b = &self.b;
-        let ok_k = if self.kinds_typed { self.ctx.bool_type().const_all_ones() } else { b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()? };
-        let b = &self.b;
+        let ok_k = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
         // one unsigned compare checks 0 <= i < len
         let ok_i = b.build_int_compare(IntPredicate::ULT, i, len, "").s()?;
         let go = b.build_and(ok_k, ok_i, "").s()?;
