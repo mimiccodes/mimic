@@ -432,6 +432,7 @@ static void stop_in_order(void) {
     if (__atomic_load_n(&g_stop_chunk, __ATOMIC_ACQUIRE) != c) park_forever();
 }
 
+static void conv_memo_clear(void);
 #ifdef _WIN32
 static DWORD WINAPI worker(LPVOID arg)
 #else
@@ -456,6 +457,7 @@ static void *worker(void *arg)
         j->active++;
         mutex_unlock(&g_mu);
         run_chunks(j, slot);
+        conv_memo_clear(); /* (before the job is done: nothing of it kept) */
         mutex_lock(&g_mu);
         if (--j->active == 0) cond_broadcast(&g_done);
     }
@@ -2283,6 +2285,7 @@ static void memo_release_all(void);
 int32_t mim_rt_shutdown(int32_t leak_check) {
     fflush(stdout);
     memo_release_all(); /* rows kept for the next frame (mim_each_memo) */
+    conv_memo_clear();
     if (__atomic_load_n(&g_detached_running, __ATOMIC_ACQUIRE) > 0) leak_check = 0;
     int64_t live = 0;
     for (int i = 0; i < MAX_SLOTS; i++) live += __atomic_load_n(&g_live_slots[i].n, __ATOMIC_ACQUIRE);
@@ -5447,6 +5450,59 @@ static int64_t int_as(int dt, const mim_val *v, int64_t k) {
     else snprintf(buf, sizeof buf, "%s cannot hold %lld", dt_word(dt), (long long)x);
     mim_panic(buf);
     return 0;
+}
+
+/* A list handed to a parameter declared another kind (`[i64]` to `b:
+ * [u8]`) is converted at the call. Called again and again with the same
+ * list (a step function of a `settle` given the document), that was a copy
+ * of the whole list each call: quadratic (`utf8` with a `[u8]` parameter
+ * 0.55 G instructions to 170 G). The last few conversions of each thread
+ * are kept, each holding its source: a list held twice is never changed in
+ * place, so the same source is the same numbers, and the copy is handed out
+ * again. Cleared when a worker finishes its part of a job and at exit, so
+ * nothing outlives the work that made it. */
+#define CONV_MEMO 4
+#define CONV_MEMO_MIN 32 /* (shorter lists: converting is as cheap) */
+typedef struct { mim_val *src, *conv; int32_t dtype; } conv_memo_t;
+static __thread conv_memo_t t_conv_memo[CONV_MEMO];
+static __thread int t_conv_next;
+
+static void conv_memo_clear(void) {
+    for (int k = 0; k < CONV_MEMO; k++) {
+        if (t_conv_memo[k].src) {
+            mim_val *a = t_conv_memo[k].src, *b = t_conv_memo[k].conv;
+            t_conv_memo[k].src = t_conv_memo[k].conv = NULL;
+            mim_release(b);
+            mim_release(a);
+        }
+    }
+}
+
+mim_val *mim_vec_as(mim_val *v, int32_t dtype);
+mim_val *mim_vec_as_memo(mim_val *v, int32_t dtype) {
+    if (!v || v->rank < 1 || v->len < CONV_MEMO_MIN) return mim_vec_as(v, dtype);
+    for (int k = 0; k < CONV_MEMO; k++) {
+        if (t_conv_memo[k].src == v && t_conv_memo[k].dtype == dtype) {
+            mim_retain(t_conv_memo[k].conv);
+            return t_conv_memo[k].conv;
+        }
+    }
+    mim_val *r = mim_vec_as(v, dtype); /* (stops the program on a number that does not fit, as before) */
+    if (r == v || !r) return r;
+    conv_memo_t *e = &t_conv_memo[t_conv_next];
+    t_conv_next = (t_conv_next + 1) % CONV_MEMO;
+    if (e->src) {
+        mim_val *a = e->src, *b = e->conv;
+        e->src = e->conv = NULL;
+        mim_release(b);
+        mim_release(a);
+    }
+    mim_retain(v);
+    mim_retain(r);
+    e->src = v;
+    e->conv = r;
+    e->dtype = dtype;
+    return r;
 }
 
 static mim_val *cplx_vec_as(mim_val *v, int32_t dtype);
