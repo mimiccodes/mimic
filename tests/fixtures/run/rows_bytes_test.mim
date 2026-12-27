@@ -1,0 +1,24 @@
+module main
+
+// Rows of bytes made one at a time for a test of each (`all`, `any`), in
+// registers and written for the test: stored as bytes.
+
+fn bright(c: [u8]) -> bool { c[0] > 100 }
+fn bright4(c: [u8 × 4]) -> bool { c[0] > 100 }
+fn mk(k: i64) -> [u8] { let c: [u8] = [k * 50, 0, 0, 255]; c }
+fn mk4(k: i64) -> [u8 × 4] { color::rgba(k * 50, 0, 0) }
+fn mk16(k: i64) -> [i16 × 4] { let c: [i16 × 4] = [k * 50, -1, 2, 3]; c }
+fn big16(c: [i16 × 4]) -> bool { c[0] > 100 and c[1] < 0 }
+
+fn t1(n: i64) -> bool { all((⍳ n ¨ (k => mk(k))) ¨ bright) }
+fn t2(n: i64) -> bool { all((⍳ n ¨ (k => mk4(k))) ¨ bright4) }
+fn t3(n: i64) -> bool { any((⍳ n ¨ (k => mk4(k))) ¨ (c => c[0] > 100)) }
+fn t4(n: i64) -> bool { any((⍳ n ¨ (k => mk16(k))) ¨ big16) }
+
+fn main() {
+    print(t1(5))
+    print(t2(5))
+    print(t3(5))
+    print(t4(5))
+    print(t2(1))
+}

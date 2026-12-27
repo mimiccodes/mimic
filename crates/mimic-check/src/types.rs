@@ -929,6 +929,93 @@ fn results(e: &Expr, out: &mut Vec<(usize, Span)>) {
     }
 }
 
+/// Color literals (`#ff8800`, see [`color_of`]) among the values `e` gives
+/// (itself, the result of a block, `if` or `match`) where `ann` is declared:
+/// where it declares four floats (`[f32 × 4]`, `[f64 × 4]`), each is noted
+/// in `out` (true: f64), to be four floats ÷ 255 there.
+fn colors_meeting(e: &Expr, ann: &Type, out: &mut HashMap<usize, bool>) {
+    if let Some(el) = float4(ann) {
+        color_results(e, el == "f64", out);
+    }
+}
+
+/// The expressions giving `e`'s value: itself, or the results of a block,
+/// an `if` or a `match` (a color literal, itself a block, is one).
+fn result_exprs<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    if color_of(e).is_some() {
+        return out.push(e);
+    }
+    match &e.kind {
+        ExprKind::If { then, els, .. } => {
+            if let Some(t) = &then.tail {
+                result_exprs(t, out);
+            }
+            if let Some(x) = els {
+                result_exprs(x, out);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+            if let Some(t) = &b.tail {
+                result_exprs(t, out);
+            }
+        }
+        ExprKind::Match { arms, .. } => arms.iter().for_each(|a| result_exprs(&a.body, out)),
+        _ => out.push(e),
+    }
+}
+
+fn color_results(e: &Expr, wide: bool, out: &mut HashMap<usize, bool>) {
+    let mut rs = Vec::new();
+    result_exprs(e, &mut rs);
+    for r in rs {
+        if color_of(r).is_some() {
+            out.insert(id(r), wide);
+        }
+    }
+}
+
+/// [`colors_meeting`] for a function's result declared `ann`: its body's
+/// value and every `return`'s (not a lambda's).
+fn colors_returned(body: &Block, ann: &Type, out: &mut HashMap<usize, bool>) {
+    if float4(ann).is_none() {
+        return;
+    }
+    if let Some(t) = &body.tail {
+        colors_meeting(t, ann, out);
+    }
+    let mut inside = std::collections::HashSet::new();
+    body.walk(&mut |e| match &e.kind {
+        ExprKind::Lambda { body, .. } => body.walk(&mut |x| {
+            inside.insert(id(x));
+        }),
+        ExprKind::Arms { body, .. } => body.walk(&mut |x| {
+            inside.insert(id(x));
+        }),
+        _ => {}
+    });
+    fn scan(b: &Block, ann: &Type, out: &mut HashMap<usize, bool>) {
+        for st in &b.stmts {
+            match st {
+                Stmt::Return(Some(e), _) => colors_meeting(e, ann, out),
+                Stmt::While { body, .. } => scan(body, ann, out),
+                Stmt::LetElse { els, .. } => scan(els, ann, out),
+                _ => {}
+            }
+        }
+    }
+    scan(body, ann, out);
+    body.walk(&mut |e| {
+        if inside.contains(&id(e)) {
+            return;
+        }
+        match &e.kind {
+            ExprKind::If { then, .. } => scan(then, ann, out),
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => scan(b, ann, out),
+            _ => {}
+        }
+    });
+}
+
 /// The values of `return` statements anywhere in a function's body (in a
 /// loop, a branch taken as a statement), not in its lambdas: a lambda's
 /// `return` is the lambda's
@@ -1001,14 +1088,21 @@ pub struct TypeInfo {
     /// (see [`UiArg`]), by expression: `mimic_check::glyphs::lower`
     /// writes the conversion.
     pub ui_args: HashMap<usize, UiArg>,
+    /// Color literals (`#ff8800`) whose value meets four floats declared
+    /// (`[f32 × 4]`, `[f64 × 4]`), by expression (true: f64):
+    /// `mimic_check::glyphs::lower` writes them as floats ÷ 255.
+    pub colors: HashMap<usize, bool>,
 }
 
 /// An argument of a `ui::` function given as the parameter did before 0.4.7.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiArg {
     /// a color as text (`"#888"`, `"red"`) where `[u8 × 4]` is declared: a
-    /// warning in 0.4.7, an error in 0.4.8
-    TextColor,
+    /// warning in 0.4.7, an error in 0.4.8. Text that is no color
+    /// `ui::__color_of_text` reads (`"crimson"`, `"var(--accent)"`) goes to
+    /// the page's CSS as it is, as before, under this property (the
+    /// parameter's name: `color`, `background`)
+    TextColor(&'static str),
     /// a number where a `ui::Size` is declared: so many pixels
     Pixels,
 }
@@ -1443,7 +1537,7 @@ fn regs_only_spec(s: &mut Spec) {
 }
 
 fn infer_long(p: &Program, roots: &[Key]) -> TypeInfo {
-    let mut inf = Infer { p, specs: HashMap::new(), order: Vec::new(), errors: Vec::new(), report: false, ui_args: HashMap::new(), ui_warnings: Vec::new() };
+    let mut inf = Infer { p, specs: HashMap::new(), order: Vec::new(), errors: Vec::new(), report: false, ui_args: HashMap::new(), ui_warnings: Vec::new(), colors: HashMap::new(), float4_lets: HashMap::new() };
     for r in roots {
         inf.ensure(r.clone());
     }
@@ -1460,18 +1554,18 @@ fn infer_long(p: &Program, roots: &[Key]) -> TypeInfo {
     errors.extend(shaped_as_list(p, &inf.specs));
     let mut seen = std::collections::HashSet::new();
     let warnings = inf.ui_warnings.into_iter().filter(|w| seen.insert((w.file, w.diag.span.start))).collect();
-    TypeInfo { specs: inf.specs, errors, warnings, ui_args: inf.ui_args }
+    TypeInfo { specs: inf.specs, errors, warnings, ui_args: inf.ui_args, colors: inf.colors }
 }
 
 /// How an argument of type `t` is taken by a parameter of a `ui::` function
 /// declared `ann` (a color as text, a size as a number), if it is.
-fn ui_arg(p: &Program, f: FnId, ann: Option<&Type>, t: Ty) -> Option<UiArg> {
+fn ui_arg(p: &Program, f: FnId, name: &str, ann: Option<&Type>, t: Ty) -> Option<UiArg> {
     let m = &p.mods[p.fns[f].module];
     if m.name != "ui" || m.package != "std" {
         return None;
     }
     match ann? {
-        Type::Sized(el, 4, _) if matches!(&**el, Type::Named(n, _) if n == "u8") && t == Ty::Arr(El::Char, 0) => Some(UiArg::TextColor),
+        Type::Sized(el, 4, _) if matches!(&**el, Type::Named(n, _) if n == "u8") && t == Ty::Arr(El::Char, 0) => Some(UiArg::TextColor(if name == "background" { "background" } else { "color" })),
         Type::Named(n, _) if n == "Size" && (t.is_int() || matches!(t, Ty::F64 | Ty::F32)) => Some(UiArg::Pixels),
         _ => None,
     }
@@ -1620,6 +1714,11 @@ struct Infer<'p> {
     report: bool,
     ui_args: HashMap<usize, UiArg>,
     ui_warnings: Vec<FileDiag>,
+    /// see [`TypeInfo::colors`]
+    colors: HashMap<usize, bool>,
+    /// `let`s declared as four floats (by statement: true for f64), for a
+    /// color assigned to one later
+    float4_lets: HashMap<usize, bool>,
 }
 
 impl Infer<'_> {
@@ -1729,6 +1828,11 @@ impl Infer<'_> {
                     }
                 }
             }
+            if let Some(rt) = &d.ret
+                && w.inf.report
+            {
+                colors_returned(&d.body, rt, &mut w.inf.colors);
+            }
             if let Some(rt) = &d.ret {
                 match coerce_env(p, module, Some(rt), ret, &env) {
                     Ok(t) => ret = t,
@@ -1835,6 +1939,15 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// Color literals `e` gives where `ann` is declared: see [`colors_meeting`].
+    fn colors_at(&mut self, e: &Expr, ann: Option<&Type>) {
+        if self.inf.report
+            && let Some(a) = ann
+        {
+            colors_meeting(e, a, &mut self.inf.colors);
+        }
+    }
+
     fn lookup(&self, name: &str) -> Option<(usize, Ty)> {
         self.scopes.iter().rev().find_map(|s| s.get(name).copied())
     }
@@ -1846,6 +1959,10 @@ impl Walk<'_, '_> {
             match s {
                 Stmt::Let { name, ty, value, span, mutable, .. } => {
                     let mut v = self.expr(value);
+                    self.colors_at(value, ty.as_ref());
+                    if let Some(el) = ty.as_ref().and_then(float4) {
+                        self.inf.float4_lets.insert(id(s), el == "f64");
+                    }
                     // `let z: [i64] = []` (what `⍬` and `⍬[f64]` are): the
                     // empty list takes the declared list of numbers (no list
                     // to check: it has no elements), so `z` is typed
@@ -1885,6 +2002,14 @@ impl Walk<'_, '_> {
                 }
                 Stmt::Assign { name, index, value, span } => {
                     let v = self.expr(value);
+                    // a color given to a variable declared as four floats
+                    if index.is_none()
+                        && self.inf.report
+                        && let Some((key, _)) = self.lookup(name)
+                        && let Some(&wide) = self.inf.float4_lets.get(&key)
+                    {
+                        color_results(value, wide, &mut self.inf.colors);
+                    }
                     let it = index.as_ref().map(|i| self.expr(i));
                     if let Some((key, cur)) = self.lookup(name) {
                         let nt = match index {
@@ -2085,6 +2210,7 @@ impl Walk<'_, '_> {
                     argt[i] = Ty::Dyn;
                     continue;
                 }
+                self.colors_at(a, Some(pt));
                 if let Err(m) = coerce_in(p, module, Some(pt), t) {
                     self.err(Diag::new(&C::TYPE_MISMATCH, format!("argument `{pname}` of `{}`: {m}", path.join("::")), a.span));
                     argt[i] = Ty::Dyn;
@@ -2096,16 +2222,17 @@ impl Walk<'_, '_> {
         let (module, file) = (p.fns[f].module, p.fns[f].file);
         for (i, prm) in d.params.iter().enumerate() {
             let (Some(a), Some(t)) = (args.get(i), argt.get(i).copied()) else { break };
+            self.colors_at(a, prm.ty.as_ref());
             // defaults filled in by `normalize` live in the callee's file
             let here = a.span.start >= call.span.start && a.span.end <= call.span.end;
             if prm.ty.is_none() || !here || matches!(t, Ty::Never) {
                 continue;
             }
             // `ui::`'s colors given as text, its sizes as numbers
-            if let Some(how) = ui_arg(p, f, prm.ty.as_ref(), t) {
+            if let Some(how) = ui_arg(p, f, &prm.name, prm.ty.as_ref(), t) {
                 if self.inf.report {
                     self.inf.ui_args.insert(id(a), how);
-                    if how == UiArg::TextColor && p.mods[self.module].package != "std" {
+                    if matches!(how, UiArg::TextColor(_)) && p.mods[self.module].package != "std" {
                         let mut d = Diag::new(&C::TYPE_MISMATCH, format!("argument `{}` of `{}`: a color is `[u8 × 4]` since 0.4.7, written `#rrggbb` (or `color::hex(text)`); text becomes an error in 0.4.8", prm.name, path.join("::")), a.span)
                             .note("the text is read as a color when the program runs, as before");
                         if let ExprKind::Str(t) = &a.kind
@@ -2542,6 +2669,7 @@ impl Walk<'_, '_> {
                                 let vals: Vec<(&Expr, Ty)> =
                                     args.iter().zip(argt.iter().copied()).filter(|(a, _)| !matches!(a.kind, ExprKind::TypeArg(_))).collect();
                                 for ((pname, pt), (a, at)) in decl.params.iter().zip(vals) {
+                                    self.colors_at(a, Some(pt));
                                     if let Err(msg) = coerce_env(p, m, Some(pt), at, &env) {
                                         self.err(Diag::new(&C::TYPE_MISMATCH, format!("argument `{pname}` of `{}`: {msg}", path.join("::")), a.span));
                                     }
@@ -2670,6 +2798,7 @@ impl Walk<'_, '_> {
                                 self.err(Diag::new(&C::TYPE_MISMATCH, format!("`{vname}`: {m}"), e.span));
                             }
                             for (i, (ft, at)) in fields.iter().zip(&argt).enumerate() {
+                                self.colors_at(&args[i], Some(ft));
                                 if let Err(m) = coerce_env(p, tm, Some(ft), *at, &env) {
                                     self.err(Diag::new(&C::TYPE_MISMATCH, format!("field {} of `{vname}`: {m}", i + 1), args[i].span));
                                 }
@@ -2981,6 +3110,7 @@ impl Walk<'_, '_> {
                 }
                 for ((n, v, sp), vt) in fields.iter().zip(&vts) {
                     if let Some((_, ft, _)) = decl.iter().find(|(d, _, _)| d == n) {
+                        self.colors_at(v, Some(ft));
                         match coerce_env(p, td.module, Some(ft), *vt, &env) {
                             Err(m) => self.err(Diag::new(&C::TYPE_MISMATCH, format!("field `{n}` of `{}`: {m}", td.name), *sp)),
                             Ok(ft) => {
@@ -3025,6 +3155,7 @@ impl Walk<'_, '_> {
                         match &td.decl.kind {
                             TypeKind::Record(decl) => match decl.iter().find(|(d, _, _)| d == n) {
                                 Some((_, ft, _)) => {
+                                    self.colors_at(v, Some(ft));
                                     if let Err(m) = coerce_to(p, field_type(p, tid, b, ft), vt) {
                                         self.err(Diag::new(&C::TYPE_MISMATCH, format!("field `{n}` of `{}`: {m}", td.name), *sp));
                                     }
@@ -3803,11 +3934,13 @@ pub fn num_join(x: Ty, xl: bool, y: Ty, yl: bool) -> Ty {
         };
     }
     // whole numbers: i64 unless a sized type is involved. A truth value, a
-    // character or a u8 next to one joins it; between two, a list keeps its
-    // type against a single value, else [`join_ints`]; next to an i64, a
-    // list keeps its type against a single value, else i64 (u64: u64, as in
-    // C). (As the runtime's `arith_dtype`; a u8 next to a u8 stays one.)
-    let small = |t: Ty| matches!(t, Ty::Bool | Ty::Char | Ty::Int(Ik::U8));
+    // character or a single u8 next to one joins it (a u8 next to an i8:
+    // i16, which holds both, unless the i8s are a list); between two, a
+    // list keeps its type against a single value, else [`join_ints`]; next
+    // to an i64 or a list of bytes (read as i64s), a list keeps its type
+    // against a single value, else i64 (u64: u64, as in C). (As the
+    // runtime's `arith_dtype`; a u8 next to a u8 stays one.)
+    let small = |t: Ty, l: bool| matches!(t, Ty::Bool | Ty::Char) || (t == Ty::Int(Ik::U8) && !l);
     if x == y {
         return if x.int_k().is_some() { x } else { Ty::I64 };
     }
@@ -3823,8 +3956,8 @@ pub fn num_join(x: Ty, xl: bool, y: Ty, yl: bool) -> Ty {
         }
         (zx, _) => {
             let (z, zl, o, ol) = if zx { (x, xl, y, yl) } else { (y, yl, x, xl) };
-            if small(o) {
-                z
+            if small(o, ol) {
+                if o == Ty::Int(Ik::U8) && z == Ty::Int(Ik::I8) && !zl { Ty::Int(Ik::I16) } else { z }
             } else if zl != ol {
                 if zl { z } else { Ty::I64 }
             } else if z == Ty::Int(Ik::U64) {

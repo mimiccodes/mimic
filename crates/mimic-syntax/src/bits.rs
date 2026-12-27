@@ -64,6 +64,9 @@ pub(crate) struct BitPat {
     /// Names bound after the segments: a record segment's record, made of
     /// its fields' segments (`h: Ipv4`)
     pub post: Vec<(String, Expr)>,
+    /// Names bound before a segment (its index) of a binary built: a
+    /// record segment's value, computed once for all its fields
+    pub pre: Vec<(usize, String, Expr)>,
     pub span: Span,
 }
 
@@ -202,11 +205,16 @@ fn check_width(w: u32, span: Span) -> Result<(), Diag> {
     Ok(())
 }
 
-fn check_le(spec: &Spec, span: Span) -> Result<(), Diag> {
+/// Check a little-endian segment: whole bytes, starting on a byte (`at`:
+/// the bits before it).
+fn check_le(spec: &Spec, at: u64, span: Span) -> Result<(), Diag> {
     if let Spec::Int { w, le: true, .. } = spec
         && !w.is_multiple_of(8)
     {
         return Err(err(span, format!("little-endian segments are whole bytes: `{w}` bits is not")));
+    }
+    if matches!(spec, Spec::Int { le: true, .. } | Spec::Float { le: true, .. }) && !at.is_multiple_of(8) {
+        return Err(err(span, format!("a little-endian segment starts on a byte: this one starts {} bits into one", at % 8)));
     }
     Ok(())
 }
@@ -255,6 +263,9 @@ enum Step {
     Test(Expr, i64, String),
     /// a length read from the data is not negative
     NonNeg(String),
+    /// `≢ b - at >= n`: the `n` bytes from `at` are there (no sum that
+    /// could pass the largest number)
+    Room(Expr, String),
 }
 
 /// The steps that match `pat` against the list named `b`.
@@ -294,7 +305,7 @@ fn steps(b: &str, pat: &BitPat) -> Result<Vec<Step>, Diag> {
         match &seg.spec {
             Spec::Int { w, signed, le } => {
                 check_width(*w, seg.span)?;
-                check_le(&seg.spec, seg.span)?;
+                check_le(&seg.spec, at.bits, seg.span)?;
                 let v = read_int(b, &at, *w, *signed, *le, seg.span)?;
                 match &seg.val {
                     Val::Bind(name) => out.push(Step::Bind(name.clone(), Some(int_ty(*w, *signed)), v)),
@@ -305,6 +316,7 @@ fn steps(b: &str, pat: &BitPat) -> Result<Vec<Step>, Diag> {
                 at.bits += *w as u64;
             }
             Spec::Float { w, le } => {
+                check_le(&seg.spec, at.bits, seg.span)?;
                 let v = read_int(b, &at, *w, false, *le, seg.span)?;
                 if let Val::Bind(name) = &seg.val {
                     let f = if *w == 32 { "math::from_bits32" } else { "math::from_bits" };
@@ -330,6 +342,7 @@ fn steps(b: &str, pat: &BitPat) -> Result<Vec<Step>, Diag> {
                 out.push(Step::Bind(sz.clone(), Some("i64"), size.clone()));
                 out.push(Step::NonNeg(sz.clone()));
                 let start = at.bytes(seg.span);
+                out.push(Step::Room(start.clone(), sz.clone()));
                 let end = bin(BinOp::Add, start.clone(), path(&sz, seg.span));
                 // the bytes are there, and what follows up to the next length
                 let after = fixed_len(i + 1);
@@ -338,7 +351,10 @@ fn steps(b: &str, pat: &BitPat) -> Result<Vec<Step>, Diag> {
                 }
                 let next_base = fresh("bits_at");
                 out.push(Step::Bind(next_base.clone(), Some("i64"), end));
-                out.push(Step::Need(add(path(&next_base, seg.span), after.div_ceil(8) as i64)));
+                // (the bytes themselves: `Room`)
+                if after > 0 {
+                    out.push(Step::Need(add(path(&next_base, seg.span), after.div_ceil(8) as i64)));
+                }
                 if let Val::Bind(name) = &seg.val {
                     let r = e(ExprKind::Prim { prim: Prim::Range, args: vec![start, path(&next_base, seg.span)] }, seg.span);
                     out.push(Step::Bind(name.clone(), None, e(ExprKind::Index { base: Box::new(path(b, seg.span)), index: Box::new(r) }, seg.span)));
@@ -402,6 +418,7 @@ pub(crate) fn lower_arm(b: &str, pat: &BitPat, guard: Option<Expr>) -> Result<(E
             Step::Exact(n) => bin(BinOp::And, bin(BinOp::Eq, len(b, s), n), g),
             Step::Test(v, k, _) => bin(BinOp::And, bin(BinOp::Eq, v, int(k, s)), g),
             Step::NonNeg(n) => bin(BinOp::And, bin(BinOp::Ge, path(&n, s), int(0, s)), g),
+            Step::Room(at, n) => bin(BinOp::And, room(b, &at, &n, s), g),
             // (only what is read after it: a length, a test, the arm's
             // guard; the body binds the names again)
             Step::Bind(n, t, v) if mentions(&g, &n) => block(vec![let_(&n, t, v)], g),
@@ -415,6 +432,14 @@ pub(crate) fn lower_arm(b: &str, pat: &BitPat, guard: Option<Expr>) -> Result<(E
 /// `let b = data`, each check stopping the program (or running `els`).
 pub(crate) fn lower_let(b: &str, pat: &BitPat, els: Option<Block>) -> Result<Vec<Stmt>, Diag> {
     let s = pat.span;
+    // (the names are not bound when the `else` runs: it must leave, as
+    // `let … else` on an option)
+    if let Some(bl) = &els
+        && !leaves(bl)
+    {
+        return Err(Diag::new(&C::ELSE_MUST_RETURN, "the `else` block of a bit `let … else` must leave: end it with `return`, `break` or `panic(…)`", bl.span)
+            .note("it runs when the bytes do not match, so the pattern's names have no value after it"));
+    }
     let line = s.line;
     let fail = |msg: Vec<InterpPart>| -> Expr {
         match &els {
@@ -446,10 +471,26 @@ pub(crate) fn lower_let(b: &str, pat: &BitPat, els: Option<Block>) -> Result<Vec
                 let msg = vec![InterpPart::Text("a `bytes(n)` length is negative: ".into()), InterpPart::Expr(path(&n, s))];
                 out.push(Stmt::Expr(if_(bin(BinOp::Lt, path(&n, s), int(0, s)), fail(msg), None)));
             }
+            Step::Room(at, n) => {
+                let msg = vec![n_given(), InterpPart::Text(" bytes given, a `bytes(n)` segment from byte ".into()), InterpPart::Expr(at.clone()), InterpPart::Text(" takes ".into()), InterpPart::Expr(path(&n, s))];
+                out.push(Stmt::Expr(if_(bin(BinOp::Lt, bin(BinOp::Sub, len(b, s), at.clone()), path(&n, s)), fail(msg), None)));
+            }
             Step::Bind(n, t, v) => out.push(let_(&n, t, v)),
         }
     }
     Ok(out)
+}
+
+/// Whether a block always leaves where it ends: `return`, `break` or a
+/// call of `panic` last.
+fn leaves(bl: &Block) -> bool {
+    let panics = |x: &Expr| matches!(&x.kind, ExprKind::Call { callee, .. } if matches!(&callee.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == "panic"));
+    match (&bl.tail, bl.stmts.last()) {
+        (Some(t), _) => panics(t),
+        (None, Some(Stmt::Return(..) | Stmt::Break(_))) => true,
+        (None, Some(Stmt::Expr(x))) => panics(x),
+        _ => false,
+    }
 }
 
 /// `⟪…⟫` as a value: a new `[u8]`.
@@ -476,7 +517,10 @@ pub(crate) fn lower_build(pat: &BitPat) -> Result<Expr, Diag> {
         *bits = 0;
         Ok(())
     };
-    for seg in &pat.segs {
+    for (k, seg) in pat.segs.iter().enumerate() {
+        for (_, n, x) in pat.pre.iter().filter(|p| p.0 == k) {
+            stmts.push(let_(n, None, x.clone()));
+        }
         let value = match &seg.val {
             Val::Expr(x) => x.clone(),
             Val::Lit(k) => int(*k, seg.span),
@@ -487,14 +531,19 @@ pub(crate) fn lower_build(pat: &BitPat) -> Result<Expr, Diag> {
         match &seg.spec {
             Spec::Int { w, signed, le } => {
                 check_width(*w, seg.span)?;
-                check_le(&seg.spec, seg.span)?;
+                check_le(&seg.spec, bits, seg.span)?;
                 // the value, checked to fit
                 let v = fresh("bits_v");
                 let sp = seg.span;
                 stmts.push(let_(&v, Some("i64"), value));
                 if *w < 64 {
-                    let (lo, hi) = if *signed { (-(1i64 << (w - 1)), 1i64 << (w - 1)) } else { (0, 1i64 << w) };
-                    let bad = bin(BinOp::Or, bin(BinOp::Lt, path(&v, sp), int(lo, sp)), bin(BinOp::Ge, path(&v, sp), int(hi, sp)));
+                    // (a `u63` holds every number not negative: no top)
+                    let (lo, hi) = if *signed { (-(1i64 << (w - 1)), Some(1i64 << (w - 1))) } else { (0, (*w < 63).then(|| 1i64 << w)) };
+                    let below = bin(BinOp::Lt, path(&v, sp), int(lo, sp));
+                    let bad = match hi {
+                        Some(hi) => bin(BinOp::Or, below, bin(BinOp::Ge, path(&v, sp), int(hi, sp))),
+                        None => below,
+                    };
                     let msg = vec![InterpPart::Text(format!("{} {} segment cannot hold ", if *signed { "an" } else { "a" }, seg_name(&seg.spec))), InterpPart::Expr(path(&v, sp))];
                     stmts.push(Stmt::Expr(if_(bad, call("panic", vec![interp(msg, sp)], sp), None)));
                 }
@@ -510,6 +559,7 @@ pub(crate) fn lower_build(pat: &BitPat) -> Result<Expr, Diag> {
                 bits += *w as u64;
             }
             Spec::Float { w, le } => {
+                check_le(&seg.spec, bits, seg.span)?;
                 let v = fresh("bits_v");
                 let f = if *w == 32 { "math::to_bits32" } else { "math::to_bits" };
                 stmts.push(let_(&v, Some("i64"), call(f, vec![value], seg.span)));
@@ -652,7 +702,10 @@ pub(crate) fn chain(scrut: Expr, arms: Vec<Arm>, info: &[Option<ArmInfo>], span:
         // each test that fails
         if let Some(inf) = inf {
             let fall = rest.clone().unwrap_or_else(|| no_arm(span));
-            if small(&fall) {
+            // (written inside the pattern's names: only when it reads none
+            // of them, `_ => seven()` after `⟪seven: 8⟫` meaning the function)
+            let names: Vec<String> = steps(&inf.name, &inf.pat)?.into_iter().filter_map(|st| if let Step::Bind(n, ..) = st { Some(n) } else { None }).collect();
+            if small(&fall) && !names.iter().any(|n| mentions(&fall, n)) {
                 rest = Some(lower_nested(&inf.name, &inf.pat, inf.guard.clone(), inf.body.clone(), &fall, &m)?);
                 continue;
             }
@@ -812,8 +865,17 @@ pub(crate) fn scan_records(toks: &[crate::lexer::Token]) -> Vec<(String, Vec<(St
 /// declaration order. Matched, its fields are bound to hidden names and the
 /// record made of them after the segments (`post`); built, each field of
 /// the value is written.
-pub(crate) fn record_segs(rec: &str, fields: &[(String, String)], val: Val, span: Span, segs: &mut Vec<Seg>, post: &mut Vec<(String, Expr)>) -> Result<(), Diag> {
+pub(crate) fn record_segs(rec: &str, fields: &[(String, String)], val: Val, span: Span, segs: &mut Vec<Seg>, post: &mut Vec<(String, Expr)>, pre: &mut Vec<(usize, String, Expr)>) -> Result<(), Diag> {
     let mut made = Vec::new();
+    // (a record computed, `mk(): P`: once, before its first field)
+    let val = match val {
+        Val::Expr(x) if !matches!(x.kind, ExprKind::Path(_)) => {
+            let n = fresh("bits_r");
+            pre.push((segs.len(), n.clone(), x));
+            Val::Expr(path(&n, span))
+        }
+        v => v,
+    };
     for (f, t) in fields {
         let spec = match spec_of(t) {
             Some(s @ (Spec::Int { .. } | Spec::Float { .. })) => s,
@@ -827,7 +889,7 @@ pub(crate) fn record_segs(rec: &str, fields: &[(String, String)], val: Val, span
             }
             Val::Wild => Val::Wild,
             Val::Lit(_) => return Err(err(span, format!("a `{rec}` segment holds a record, not a number"))),
-            // (the value read once per field: a name, as it usually is)
+            // (a name: computed ones are bound to one above)
             Val::Expr(x) => Val::Expr(e(ExprKind::Field { base: Box::new(x.clone()), name: f.clone() }, span)),
         };
         segs.push(Seg { val: v, spec, span });
@@ -845,6 +907,12 @@ fn test_of(st: &Step, b: &str, s: Span) -> Expr {
         Step::Exact(n) => bin(BinOp::Eq, len(b, s), n.clone()),
         Step::Test(v, k, _) => bin(BinOp::Eq, v.clone(), int(*k, s)),
         Step::NonNeg(n) => bin(BinOp::Ge, path(n, s), int(0, s)),
+        Step::Room(at, n) => room(b, at, n, s),
         Step::Bind(..) => e(ExprKind::Bool(true), s),
     }
+}
+
+/// `≢ b - at >= n`: room for `n` bytes from `at`.
+fn room(b: &str, at: &Expr, n: &str, s: Span) -> Expr {
+    bin(BinOp::Ge, bin(BinOp::Sub, len(b, s), at.clone()), path(n, s))
 }

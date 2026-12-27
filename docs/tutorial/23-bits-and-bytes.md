@@ -33,7 +33,7 @@ Segments are packed bit after bit, most significant first, which is how the Inte
 
 ## Building
 
-Built, each value is any expression, and it must fit its segment: `⟪300⟫` stops the program (`a u8 segment cannot hold 300`). Mask to keep the low bits (`n & 0xFF`). A signed segment, `i4` or `i16`, keeps the value's two's complement bits. `u16le`, `u32le` and the others are little-endian, and `f32`, `f64` store a float's bits.
+Built, each value is any expression, and it must fit its segment: `⟪300⟫` stops the program (`a u8 segment cannot hold 300`). Mask to keep the low bits (`n & 0xFF`). A signed segment, `i4` or `i16`, keeps the value's two's complement bits. `u16le`, `u32le` and the others are little-endian, whole bytes that start on a byte, and `f32`, `f64` store a float's bits.
 
 ```mimic run
 module main
@@ -90,7 +90,7 @@ A name keeps the type it is bound as, and arithmetic on a sized type wraps withi
 }
 ```
 
-A pattern without `bytes` at its end matches exactly that many bytes. When the bytes do not match, a `match` goes on to its next arm, so a `match` on bytes ends with `_`. A `let` can take bytes apart too. With `else`, its block runs when they do not match, and it must leave. Without `else`, the program stops and says what it expected and what it found:
+A pattern without `bytes` at its end matches exactly that many bytes. When the bytes do not match, a `match` goes on to its next arm, so a `match` on bytes ends with `_`. A `let` can take bytes apart too. With `else`, its block runs when they do not match, and it must leave: it ends with `return`, `break` or `panic(…)`. Without `else`, the program stops and says what it expected and what it found:
 
 ```mimic
 let ⟪magic: u32, version: u16, _: bytes⟫ = header else { return Err("too short") }

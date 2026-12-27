@@ -1,0 +1,14 @@
+module main
+
+// A u64 meeting a float is its unsigned value, alone or as each element of
+// a list.
+
+fn main() {
+    let a: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    print(a * 0.5)
+    print(a > 1.0)
+    print(a / 2)
+    let xs: [u64] = [0xFFFF_FFFF_FFFF_FFFF 2]
+    print(xs * 0.5)
+    print((xs + 0) * 0.5)
+}

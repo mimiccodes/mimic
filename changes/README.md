@@ -10,6 +10,11 @@ Changed
 - `put` on a list of numbers reads the list's kind and length before its count, …
 ```
 
+A fragment that belongs in several sections names each on a line of its own,
+bare, with its entries under it (`Added`, entries, a blank line, `Fixed`,
+entries). A section word anywhere else on a line (`Changed:`) is refused by
+`--check`, so a block is never gathered under the wrong heading.
+
 Changes merged one after another never touch the same lines this way.
 `tools/changelog.py` gathers the fragments into CHANGELOG.md (before each
 release, and in the release workflow); `tools/changelog.py --check` checks them.

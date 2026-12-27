@@ -1,0 +1,7 @@
+number    : <div data-p="0" style="display:flex;flex-direction:column;gap:12px;padding:4px"><span data-p="0.0" style="font-size:24px">a</span></div>
+px        : <div data-p="0" style="display:flex;flex-direction:column;gap:12px;padding:4px"><span data-p="0.0" style="font-size:24px">a</span></div>
+em        : <div data-p="0" style="display:flex;flex-direction:column;gap:1.5em;padding:0.5em"><span data-p="0.0" style="font-size:2em">a</span></div>
+percent   : <div data-p="0" style="display:flex;flex-direction:row;gap:8px;align-items:center;width:50%;height:25%"><span data-p="0.0">a</span></div>
+fill      : <div data-p="0" style="display:flex;flex-direction:row;gap:8px;align-items:center;width:100%;height:100%"><span data-p="0.0">a</span></div>
+mixed     : <div data-p="0" style="display:flex;flex-direction:column;gap:1em;width:320px;height:100%"><span data-p="0.0" style="font-size:16.5px">a</span></div>
+default   : <div data-p="0" style="display:flex;flex-direction:column"><span data-p="0.0">a</span></div>

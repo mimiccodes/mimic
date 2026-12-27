@@ -1,0 +1,21 @@
+module main
+
+// Sizes on the screen: a plain number is pixels, and ui::px, ui::em,
+// ui::percent and ui::fill say what a length is relative to. Printed as the
+// HTML the layout gets, no window needed.
+
+type Msg = Nothing
+
+fn show(label: str, node: ui::Node[Msg]) {
+    print("{label}: {ui::html(node)}")
+}
+
+fn main() {
+    show("number    ", ui::column(gap: 12, padding: 4, [ui::text("a", size: 24)]))
+    show("px        ", ui::column(gap: ui::px(12), padding: ui::px(4), [ui::text("a", size: ui::px(24))]))
+    show("em        ", ui::column(gap: ui::em(1.5), padding: ui::em(0.5), [ui::text("a", size: ui::em(2))]))
+    show("percent   ", ui::row(width: ui::percent(50), height: ui::percent(25), [ui::text("a")]))
+    show("fill      ", ui::row(width: ui::fill, height: ui::fill, [ui::text("a")]))
+    show("mixed     ", ui::column(width: 320, height: ui::fill, gap: ui::em(1), [ui::text("a", size: 16.5)]))
+    show("default   ", ui::column([ui::text("a")]))
+}

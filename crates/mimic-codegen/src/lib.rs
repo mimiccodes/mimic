@@ -408,6 +408,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         ir_ranges0: std::collections::HashMap::new(),
         ir_len_ge: Vec::new(),
         ir_nonneg: Vec::new(),
+        ir_small: Vec::new(),
         ir_kinded: Vec::new(),
         ir_loops: Default::default(),
         ir_tuples: std::collections::HashMap::new(),
@@ -1071,6 +1072,9 @@ struct Cg<'ctx, 'p> {
     ir_len_ge: Vec<(u32, Option<u32>, i64)>,
     /// values known not to be negative on that path (`if n >= 0 { … }`)
     ir_nonneg: Vec<u32>,
+    /// values known to be at most a list's length on that path (`if ≢ d -
+    /// at >= n { … }`, `at` not negative): no sum of a few of them wraps
+    ir_small: Vec<u32>,
     /// lists whose kind an element read has checked earlier on the path:
     /// the reads after it check only the index (so bytes read one after
     /// another stay in one block, and LLVM joins them into one load)
@@ -2453,15 +2457,23 @@ impl<'ctx> Cg<'ctx, '_> {
                 if w == 1 {
                     self.b.build_store(ep, self.b.build_extract_value(a, k, "").s()?).s()?;
                 } else {
+                    // (a vector of the elements' own type: i8 for bytes,
+                    // f32, …; aligned as its offset in the list allows)
                     let mut vec = match et {
                         BasicTypeEnum::FloatType(t) => t.vec_type(w).get_undef(),
-                        _ => i64t.vec_type(w).get_undef(),
+                        _ => et.into_int_type().vec_type(w).get_undef(),
                     };
                     for j in 0..w {
                         let x = self.b.build_extract_value(a, k + j, "").s()?;
                         vec = self.b.build_insert_element(vec, x, i64t.const_int(j as u64, false), "").s()?;
                     }
-                    self.b.build_store(ep, vec).s()?.set_alignment(8).map_err(|e| e.to_string())?;
+                    let size = match et {
+                        BasicTypeEnum::FloatType(t) if t == self.ctx.f32_type() => 4,
+                        BasicTypeEnum::IntType(t) => t.get_bit_width().div_ceil(8),
+                        _ => 8,
+                    };
+                    let align = if k == 0 { 8 } else { 1 << (k * size).trailing_zeros().min(3) };
+                    self.b.build_store(ep, vec).s()?.set_alignment(align).map_err(|e| e.to_string())?;
                 }
                 k += w;
             }
@@ -8123,6 +8135,9 @@ impl<'ctx> Cg<'ctx, '_> {
     /// of a loop (made once, before it, instead of a test at each step).
     pub(crate) fn scalar_binary_known(&self, op: BinOp, a: V<'ctx>, b: V<'ctx>, known: Option<IntValue<'ctx>>) -> R<V<'ctx>> {
         use BinOp::*;
+        // (a u64 meeting a float is its unsigned value: kept for to_f64,
+        // which widening to an i64 would lose)
+        let (a0, b0) = (a, b);
         let (a, b) = (self.widen(a)?, self.widen(b)?);
         let bld = &self.b;
         if matches!(op, And | Or) {
@@ -8135,8 +8150,8 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         let float = matches!(a, V::F(_)) || matches!(b, V::F(_)) || op == Div;
         if float {
-            let x = self.to_f64(a)?;
-            let y = self.to_f64(b)?;
+            let x = self.to_f64(a0)?;
+            let y = self.to_f64(b0)?;
             let cmp = |p: FloatPredicate| -> R<V<'ctx>> { Ok(V::B(bld.build_float_compare(p, x, y, "").s()?)) };
             return match op {
                 Add => Ok(V::F(self.contracted(bld.build_float_add(x, y, "").s()?))),
@@ -8974,6 +8989,13 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// An arithmetic result as an f32 (rounded) or a sized whole number
     /// (wrapped).
+    /// A reduction's result `r` as its type `ty`: `+/` and `×/` of sized
+    /// whole numbers wrap within it, as their arithmetic does (computed on
+    /// 64 bits, the low bits are the type's own)
+    pub(crate) fn reduced_as(&self, prim: Prim, r: V<'ctx>, ty: Ty) -> R<V<'ctx>> {
+        if matches!(prim, Prim::Sum | Prim::Product) && ty.int_k().is_some() { self.wrap_to(r, ty) } else { self.as_ty(r, ty, "reduction") }
+    }
+
     fn wrap_to(&self, v: V<'ctx>, ty: Ty) -> R<V<'ctx>> {
         match (ty.int_k(), v) {
             (Some(k), V::I(x)) => Ok(V::N(self.trunc_int(x, k)?, k)),
@@ -10083,13 +10105,13 @@ impl<'ctx> Cg<'ctx, '_> {
             // `+/ (xs ⌿ mask)`: filtered and summed in one pass
             ExprKind::Prim { prim: p @ (Prim::Sum | Prim::Product | Prim::Len), args } if self.keep_fusible(*p, &args[0]) => {
                 let r = self.fused_reduce_keep(*p, &args[0])?;
-                return self.as_ty(r, ty, "reduction");
+                return self.reduced_as(*p, r, ty);
             }
             ExprKind::Prim { prim: p @ (Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum | Prim::Len), args }
                 if self.is_fae(&args[0]) && (*p == Prim::Len || !matches!(fuse::num_el(self.ty_of(&args[0])), Some(El::F32 | El::I32))) =>
             {
                 let r = self.fused_reduce(*p, &args[0])?;
-                return self.as_ty(r, ty, "reduction");
+                return self.reduced_as(*p, r, ty);
             }
             // `xs ▷ gather((a, b) => a | b)` over a fusible expression of
             // integers: combined as computed, no list made
