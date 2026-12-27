@@ -1,0 +1,20 @@
+// Pure functions with undeclared parameters compiled to nets (the
+// prelude's `all`, `any`, `clamp`, and the program's own) used by typed
+// code only: their native fallback is the versions typed code made,
+// chosen by the arguments' kinds, with no dynamic version compiled.
+module main
+
+fn depth(xs, i, d) { if i >= ≢ xs { d } else { depth(xs, i + 1, d + xs[i]) } }
+
+fn fib(n) { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+
+fn main() {
+    let xs = ⍳ 1000 ¨ (i => i % 7)
+    print(all(xs ¨ (x => x < 7)))
+    print(any(xs ¨ (x => x > 6)))
+    print("{clamp(-3, 0, 5)} {clamp(9, 0, 5)} {clamp(2.5, 0.0, 1.0)}")
+    print(clamp([1 5 9], 2, 6))
+    print(depth(xs, 0, 0))
+    print(depth([1.5 2.5], 0, 0.0))
+    print(fib(25))
+}
