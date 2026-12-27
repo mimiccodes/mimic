@@ -1,0 +1,2 @@
+Changed
+- On Linux (glibc), a program keeps the memory it frees for blocks under 32 MB rather than handing it back to the system, so lists of megabytes made and let go over and over (a step's rows, a round's output) no longer have the kernel give and zero fresh pages each time: `qoi`'s page faults 11,500 → 4,900 and its time −20% on one core (speed probe, Linux). `MIMIC_MALLOC_KEEP=0` keeps glibc's own settings; glibc's `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_` and `MALLOC_TOP_PAD_`, when set, win.

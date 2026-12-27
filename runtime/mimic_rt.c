@@ -50,6 +50,9 @@ static void *memmem(const void *h, size_t hn, const void *n, size_t nn) {
  * Accelerate everywhere on Apple systems, OpenBLAS when installed on Linux. */
 #if !defined(_WIN32) && !defined(__wasi__)
 #include <sys/mman.h>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h> /* mallopt */
+#endif
 #endif
 
 #if (defined(__APPLE__) || defined(__linux__)) && !defined(__wasi__)
@@ -2143,8 +2146,28 @@ static void raise_open_files(void) {
 static void mim_crash_handlers(void); /* (mimic_own.c) */
 static void mim_grow_stack(void);     /* (mimic_own.c) */
 
+/* glibc: blocks under 32 MB from its heap, and the heap kept (up to 1 GB
+ * free at its top, grown 64 MB at a time) rather than handed back to the
+ * system. By default glibc maps a big block on its own and unmaps it when
+ * freed (or trims its heap), so a program that makes and lets go of lists
+ * of megabytes over and over had the kernel give it fresh zeroed pages
+ * every time: qoi's five rounds, 11,500 page faults and 40% of its time in
+ * the kernel; 4,900 with this (speed probe run 52109047921). A variable
+ * the program's user sets (MALLOC_MMAP_THRESHOLD_ …) is kept; with
+ * MIMIC_MALLOC_KEEP=0, glibc's own settings. */
+static void malloc_keep(void) {
+#if defined(__linux__) && defined(__GLIBC__)
+    const char *k = getenv("MIMIC_MALLOC_KEEP");
+    if (k && strcmp(k, "0") == 0) return;
+    if (!getenv("MALLOC_MMAP_THRESHOLD_")) mallopt(M_MMAP_THRESHOLD, 32 << 20);
+    if (!getenv("MALLOC_TRIM_THRESHOLD_")) mallopt(M_TRIM_THRESHOLD, 1 << 30);
+    if (!getenv("MALLOC_TOP_PAD_")) mallopt(M_TOP_PAD, 64 << 20);
+#endif
+}
+
 void mim_rt_init(int32_t argc, char **argv) {
     __atomic_store_n(&g_rt_state, 2, __ATOMIC_RELEASE);
+    malloc_keep();
     mim_crash_handlers();
     mim_grow_stack();
 #ifdef MIM_COUNT_RC

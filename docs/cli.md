@@ -80,6 +80,7 @@ LLVM generates the code for that triple. If `mimic` has a C library for the targ
 | `MIMIC_HOME` | Overrides `~/.mimic`, which holds the libraries, the runtime cache and the build directories for single-file runs. |
 | `MIMIC_THREADS` | **Runtime:** the number of worker threads (default: all CPUs; `1` runs sequentially). |
 | `MIMIC_PAR_GRAIN` | **Runtime:** the number of elements per parallel chunk (default 16384). |
+| `MIMIC_MALLOC_KEEP` | **Runtime, Linux (glibc):** `0` leaves glibc's allocator as it is. By default a program keeps the memory it frees for blocks under 32 MB (glibc's `M_MMAP_THRESHOLD` 32 MB, `M_TRIM_THRESHOLD` 1 GB, `M_TOP_PAD` 64 MB), so lists made and let go over and over do not fault in fresh pages each time; glibc's own `MALLOC_*_` variables, when set, are kept. |
 | `MIMIC_GPU` | **Runtime:** `0` (or `off`) never uses the GPU; `1` (or `on`) runs every map of 65,536 elements or more that the GPU can compute there; `always` every such map whatever its size (for testing); unset or `auto`: only maps with a lot of work (macOS). Any other value stops the program with a message. `MIMIC_GPU_DEBUG=1` reports each GPU kernel, `2` also prints its Metal source. |
 | `MIMIC_NET_NODES` | **Runtime:** the interaction-net capacity in nodes (default 16M). |
 
