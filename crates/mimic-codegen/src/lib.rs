@@ -335,7 +335,12 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         roots.push((*f, vec![Ty::Dyn; p.fns[*f].arity()]));
     }
     for f in plan.def_index.keys() {
-        roots.push((*f, vec![Ty::Dyn; p.fns[*f].arity()]));
+        // (every parameter declared: the fallback converts its arguments to
+        // the declared types and calls that version, `declared_key`)
+        match declared_key(p, *f) {
+            Some(k) => roots.push(k),
+            None => roots.push((*f, vec![Ty::Dyn; p.fns[*f].arity()])),
+        }
     }
     let tinfo = types::infer(p, &roots);
     if let Some(e) = tinfo.errors.first() {
@@ -1602,6 +1607,20 @@ fn fixed(t: Ty) -> Option<(El, u32)> {
         Ty::Arr(el, n) if types::reg_el(el) && n > 0 && n as usize <= types::MAX_FIXED => Some((el, n)),
         _ => None,
     }
+}
+
+/// The version of `fid` for its declared parameter types, when every
+/// parameter is declared with a type known when compiling (no type
+/// parameter, nothing dynamic): numbers, truth values, text and lists of
+/// numbers, truth values or bytes.
+fn declared_key(p: &mimic_check::Program, fid: usize) -> Option<Key> {
+    let FnKind::User(d) = &p.fns[fid].kind else { return None };
+    if d.params.is_empty() {
+        return None;
+    }
+    let m = p.fns[fid].module;
+    let tys = d.params.iter().map(|prm| prm.ty.as_ref().and_then(|t| types::ann_in(p, m, t))).collect::<Option<Vec<Ty>>>()?;
+    tys.iter().all(|t| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Arr(El::I64 | El::F64 | El::Bool | El::U8 | El::Char, 0))).then_some((fid, tys))
 }
 
 fn ty_suffix(tys: &[Ty]) -> String {
@@ -4970,12 +4989,79 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(f)
     }
 
+    /// A boxed entry for the version `k` of a function whose parameters
+    /// are all declared (`declared_key`): each argument, of any kind,
+    /// converted to its declared type as a call from dynamic code does
+    /// (a list of another kind copied and released after the call, a
+    /// wrong value an error naming the argument), then the call.
+    fn declared_thunk(&mut self, k: &Key, kind: Kind) -> R<FunctionValue<'ctx>> {
+        if let Some(f) = self.thunks.get(&(k.clone(), kind)) {
+            return Ok(*f);
+        }
+        let target = self.request(k, kind)?;
+        let spec = self.spec(k)?;
+        let n = spec.params.len();
+        let name = format!("{}$decl", target.get_name().to_str().unwrap());
+        let ps: Vec<BasicMetadataTypeEnum> = (0..n).map(|_| self.ptr.into()).collect();
+        let f = self.module.add_function(&name, self.ptr.fn_type(&ps, false), Some(Linkage::Internal));
+        self.thunks.insert((k.clone(), kind), f);
+        let consumed = self.consumed(k);
+        let path = self.p.fn_path(k.0).join("::");
+        let pnames: Vec<String> = match &self.p.fns[k.0].kind {
+            FnKind::User(d) => d.params.iter().map(|p| p.name.clone()).collect(),
+            _ => vec![],
+        };
+        self.in_new_fn(f, |cg| {
+            let mut args = Vec::new();
+            let mut copies = Vec::new();
+            for (i, pname) in pnames.iter().enumerate().take(n) {
+                let p = f.get_nth_param(i as u32).unwrap().into_pointer_value();
+                let what = format!("argument `{pname}` of `{path}`");
+                let v = if consumed.get(i).copied().unwrap_or(false) {
+                    let v = cg.convert_slot(V::P(p, false), Ty::Dyn, spec.params[i], &what)?;
+                    cg.hand_over(v)?
+                } else {
+                    let (v, copy) = cg.convert_arg(V::P(p, false), spec.params[i], &what)?;
+                    copies.extend(copy);
+                    v
+                };
+                args.push(cg.basic(v).into());
+            }
+            if kind.has_depth() {
+                args.push(cg.ctx.i32_type().const_zero().into()); // a fresh native stack
+            }
+            let r = cg.b.build_call(target, &args, "").s()?.try_as_basic_value().basic().unwrap();
+            for (p, copied) in copies {
+                let free = cg.ctx.append_basic_block(f, "conv_free");
+                let after = cg.ctx.append_basic_block(f, "conv_after");
+                cg.b.build_conditional_branch(copied, free, after).s()?;
+                cg.b.position_at_end(free);
+                cg.release(p)?;
+                cg.b.build_unconditional_branch(after).s()?;
+                cg.b.position_at_end(after);
+            }
+            let v = cg.val_of(r, spec.ret, true);
+            let b = cg.boxed(v)?;
+            let bv = cg.basic(b);
+            cg.b.build_return(Some(&bv)).s()?;
+            Ok(())
+        })?;
+        Ok(f)
+    }
+
     /// The native-table entry for a net definition: dispatch to the typed
     /// specialisation when the run-time arguments fit it, else the dynamic one.
     fn dispatch_thunk(&mut self, fid: usize) -> R<FunctionValue<'ctx>> {
         let n = self.p.fns[fid].arity();
         let dyn_key: Key = (fid, vec![Ty::Dyn; n]);
         let kind = if self.plan.entered.contains(&fid) { Kind::Native } else { Kind::Plain };
+        // every parameter declared: no dynamic version, the declared one
+        // called with the arguments converted (as a call of unknown types)
+        if let Some(dk) = declared_key(self.p, fid)
+            && self.specs.contains_key(&dk)
+        {
+            return self.declared_thunk(&dk, kind);
+        }
         // the preferred typed specialisation: all-unboxed parameters, deterministic choice
         let mut typed: Vec<&Key> = self.specs.keys().filter(|k| k.0 == fid && !k.1.is_empty() && k.1.iter().all(|t| t.is_unboxed())).collect();
         typed.sort_by_key(|k| ty_suffix(&k.1));
@@ -5102,7 +5188,10 @@ impl<'ctx> Cg<'ctx, '_> {
         defs.sort();
         for (fid, def) in defs {
             let n = self.p.fns[fid].arity();
-            if n <= 6 {
+            // (none for a function no typed code calls: only the dynamic
+            // way would reach it, and the net then reduces it itself)
+            let typed_use = self.specs.keys().any(|k| k.0 == fid && !k.1.contains(&Ty::Dyn));
+            if n <= 6 && typed_use {
                 let f = self.dispatch_thunk(fid)?;
                 fptrs[def as usize] = self.fn_addr(f);
                 arity[def as usize] = n as u64;

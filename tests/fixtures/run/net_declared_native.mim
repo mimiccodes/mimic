@@ -1,0 +1,22 @@
+// Pure recursive functions with every parameter declared (a list of bytes,
+// of numbers, text) are compiled to nets; their native fallback is the
+// declared version with its arguments converted, not a dynamic one.
+module main
+
+fn crc(d: [u8], t: [i64], i: i64, c: i64) -> i64 { if i == ≢ d { c } else { crc(d, t, i + 1, t[(c ^ d[i]) & 255] ^ c >>> 8) } }
+
+fn find(parent: [i64], x: i64) -> i64 { if parent[x] == x { x } else { find(parent, parent[x]) } }
+
+fn count(s: str, i: i64, n: i64) -> i64 { if i == ≢ s { n } else { count(s, i + 1, n + 1) } }
+
+fn tri(n: i64) -> i64 { if n == 0 { 0 } else { n + tri(n - 1) } }
+
+fn main() {
+    let t = ⍳ 256 ¨ (k => k * 2654435761 & 0xFFFFFFFF)
+    let d = bytes::from(⍳ 1000 ¨ (k => k % 251))
+    print(crc(d, t, 0, 7))
+    print(find([0 0 1 2 3 4], 5))
+    print(count("hello world", 0, 0))
+    print(tri(100000))
+    print("{order::lower_bound([1 3 5 7], 5)} {order::upper_bound([1 3 5 7], 5)}")
+}

@@ -1,0 +1,43 @@
+module main
+
+// ui::diff of keyed rows of the same length: rows kept from the last screen
+// (the very same rows) are skipped without reading their keys; a row made
+// again with its key is compared in place; a key that changed, rows swapped
+// or a row replaced by another key take the keyed diff. Each diff is the
+// same as between screens whose rows were all made anew (nothing kept).
+
+type Item = { id: i64, label: str }
+type Msg = Pick(i64)
+
+fn row(t: Item) -> ui::Node[Msg] { ui::keyed("k{t.id}", ui::button(t.label, on_click: Pick(t.id))) }
+
+// rows kept from the last screen when their item is the same
+fn view(items: [Item]) -> ui::Node[Msg] { ui::column(items ¨ row) }
+
+// every row made anew
+fn fresh(items: [Item]) -> ui::Node[Msg] { ui::column(⍳ ≢ items ¨ (i => row(items[i]))) }
+
+fn text(ps: [ui::Patch]) -> [str] { ps ¨ (p => "{p.op} {p.p} {p.at} {p.html}") }
+
+fn show(a: [Item], b: [Item]) {
+    let kept = text(ui::diff(view(a), view(b), "0"))
+    let anew = text(ui::diff(fresh(a), fresh(b), "0"))
+    print(json::encode(kept))
+    print(kept ≡ anew)
+}
+
+fn main() {
+    let a = ⍳ 6 ¨ (i => Item { id: i, label: "item {i}" })
+    // nothing changed
+    show(a, a)
+    // one row's label changed, same key
+    show(a, a ¨ (t => if t.id == 3 { { t with label: "changed" } } else { t }))
+    // one row's key changed
+    show(a, a ¨ (t => if t.id == 4 { { t with id: 40 } } else { t }))
+    // two rows swapped
+    show(a, ⍳ 6 ¨ (i => if i == 1 { a[2] } else if i == 2 { a[1] } else { a[i] }))
+    // the last row replaced by another
+    show(a, push(a ↓ ¯1, Item { id: 7, label: "seven" }))
+    // the first row made again, equal to the old one
+    show(a, concat([Item { id: 0, label: "item 0" }], a ↓ 1))
+}
