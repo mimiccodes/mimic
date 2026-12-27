@@ -1,6 +1,7 @@
-// A function holding lists of complex numbers (`math::fft`'s result, their
-// product, a map over them) goes through the Mimic IR, which moves and
-// releases them as any list; their elements are read by the old path.
+// Lists of complex numbers (`math::fft`'s result, their product, a map
+// over them) are a type the Mimic IR holds, moving and releasing them as
+// any list; their elements are read by the old path. The same results
+// either way.
 module main
 
 fn conv(n: i64) -> [i64] {

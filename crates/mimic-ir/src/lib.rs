@@ -184,10 +184,10 @@ pub trait Hints {
 /// "\r\n"` appends in place there; [`own`] moves lists, records and such
 /// text into them at their last use) and copy what they read in registers.
 /// Since 0.4.8 ([`embed_all`]) a function only of embedded expressions is
-/// the IR's too, unless one of them hands a list of numbers to another: the
-/// old path, compiling the body whole, fuses across them (`nbody`'s
-/// `step`). A list of texts, of lists or of records handed on is read as it
-/// is, so it does not count.
+/// the IR's too, unless one of them hands a list to another: the old path,
+/// compiling the body whole, fuses across them (`nbody`'s `step`) and hands
+/// a text or a list of lists on at its last use (`csv`'s `main`, 8% more
+/// instructions through the IR, measured).
 pub fn worth(f: &Function) -> bool {
     /// `lists`: the embedded expressions' results that are lists
     fn scan(r: &Region, embeds: &mut bool, work: &mut bool, lists: &mut Vec<Val>, chained: &mut bool) {
@@ -199,9 +199,7 @@ pub fn worth(f: &Function) -> bool {
                     if uses.iter().any(|u| lists.contains(&u.1)) {
                         *chained = true;
                     }
-                    // (only lists of numbers, which the old path fuses: a
-                    // list of texts or of lists handed on is read as it is)
-                    if matches!(i.ty, Ty::Agg(_) | Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64 | mimic_check::types::El::F32 | mimic_check::types::El::Bool | mimic_check::types::El::U8 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_), _) | mimic_check::types::Ty::Shaped(..))) {
+                    if matches!(i.ty, Ty::List(_) | Ty::Agg(_)) {
                         lists.push(i.dst);
                     }
                 }
