@@ -499,11 +499,23 @@ impl<'ctx> Cg<'ctx, '_> {
             // path keeps a `let` until the end of its scope too, so this
             // holds no more memory than it would. Drops inside loops and
             // branches stay.
+            // (the branches of an `if` that ends the body too, `let x = f()
+            // else { return }`'s rest: what follows runs once, then the exit)
+            fn strip(r: &mut Region, out: &mut Vec<usize>) {
+                r.insts.retain(|i| !matches!(i.op, Op::Drop(_)));
+                out.push(r as *const Region as usize);
+                let Some(v) = r.result else { return };
+                if let Some(Op::If { then, els, .. }) = r.insts.iter_mut().find(|i| i.dst == v).map(|i| &mut i.op) {
+                    strip(then, out);
+                    strip(els, out);
+                }
+            }
             let mut body = f.body.clone();
-            body.insts.retain(|i| !matches!(i.op, Op::Drop(_)));
-            self.ir_exit_top = &body as *const mimic_ir::Region as usize;
+            let mut tops = Vec::new();
+            strip(&mut body, &mut tops);
+            self.ir_exit_top = tops;
             let r = self.ir_region(f, &body, &mut vals);
-            self.ir_exit_top = 0;
+            self.ir_exit_top = Vec::new();
             return r;
         }
         self.ir_region(f, &f.body, &mut vals)
@@ -1089,8 +1101,14 @@ impl<'ctx> Cg<'ctx, '_> {
                         // a number keeps its range (range.rs)
                         let rng = if ct == crate::Ty::I64 { self.ir_ranges0.get(&v.0).copied() } else { None };
                         // its last use: owned by the expression's slot, moved
-                        // on where the old path can, released after it if not
-                        if *m {
+                        // on where the old path can, released after it if not.
+                        // (Not in `main`'s own body for a list of values on
+                        // the heap or a record: the process exits next and
+                        // nothing there is freed; moved, the expression gave
+                        // back each of its values, `csv`'s 2 million fields)
+                        let exit_keep = self.ir_exit_top.contains(&(r as *const mimic_ir::Region as usize))
+                            && matches!(ct, crate::Ty::Obj(_) | crate::Ty::Tup(_) | crate::Ty::Map(_) | crate::Ty::Arr(El::Str | El::Rows(_) | El::Obj(_) | El::Tup(_), _));
+                        if *m && !exit_keep {
                             // (a value the IR counts as owned may be lent here: a
                             // field read off a borrowed record, `a = f.opt` of a
                             // parameter, has no reference of its own; the
@@ -1176,7 +1194,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     // (in main's body: the process exits next, as for main's
                     // own values; `ls`, 1.6 million strings in http_parse,
                     // was freed one by one just before the exit)
-                    if r as *const mimic_ir::Region as usize != self.ir_exit_top {
+                    if !self.ir_exit_top.contains(&(r as *const mimic_ir::Region as usize)) {
                         self.release_scope(&moved)?;
                     }
                     // (a list of other numbers wanted as bytes, or bytes as i64s: converted)

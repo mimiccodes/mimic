@@ -405,7 +405,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         tail_calls: HashMap::new(),
         tail_fns: std::collections::HashSet::new(),
         kernels: Vec::new(),
-        ir_exit_top: 0,
+        ir_exit_top: Vec::new(),
         reg_lists: std::collections::HashMap::new(),
         in_assoc: false,
         ir_index: None,
@@ -1055,7 +1055,7 @@ struct Cg<'ctx, 'p> {
     /// The IR region of `main`'s body while it is compiled (its address):
     /// what an expression there is handed is not released after it either,
     /// as main's own values are not (the process exits next)
-    ir_exit_top: usize,
+    ir_exit_top: Vec<usize>,
     /// IR values of lists of i64 a loop keeps held once with their length
     /// and room in registers (see mimic_ir::list_in_registers): the list,
     /// its length (the header's is behind until the loop ends or the
