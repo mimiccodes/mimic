@@ -33,6 +33,24 @@ fn takes(r: &Region, n: u32) -> bool {
     r.insts.iter().any(|i| matches!(i.op, Op::Take(m) if m == n) || i.op.regions().into_iter().any(|g| takes(g, n)))
 }
 
+/// The regions whose result is the function's: its body, and the branches
+/// of an `if` that is the result of one of these (each branch of a `match`
+/// lowered as `if`s). In the version giving a tuple as parts, a tuple made
+/// there is given as its parts.
+fn tail_regions(f: &Function) -> Vec<*const Region> {
+    fn walk(r: &Region, out: &mut Vec<*const Region>) {
+        out.push(r as *const Region);
+        let Some(v) = r.result else { return };
+        if let Some(Op::If { then, els, .. }) = r.insts.iter().find(|i| i.dst == v).map(|i| &i.op) {
+            walk(then, out);
+            walk(els, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&f.body, &mut out);
+    out
+}
+
 /// A region that only yields a truth value written in the program.
 fn const_bool(r: &Region) -> Option<bool> {
     match (r.insts.as_slice(), r.result) {
@@ -1217,7 +1235,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 // lent (the record takes a reference of its own)
                 // a tuple the function returns, in its version giving its
                 // parts: the parts themselves, each owned (no tuple made)
-                Op::Record { tid: usize::MAX, fields, moves, .. } if self.parts_mode && std::ptr::eq(r, &f.body) && f.body.result == Some(i.dst) => {
+                Op::Record { tid: usize::MAX, fields, moves, .. } if self.parts_mode && r.result == Some(i.dst) && tail_regions(f).contains(&(r as *const Region)) => {
                     let Ty::Tup(tt) = ty else { return Err("internal compiler error: a tuple of another type".into()) };
                     let es = mimic_check::types::tuple_elems(tt);
                     let mut out = self.parts_struct(&es).get_undef();
@@ -4241,6 +4259,18 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             if !self.terminated() {
                 if ty != Ty::Unit {
+                    // (a branch of what the function returns in its version
+                    // giving parts: a tuple on the heap a call gave taken
+                    // apart, as the other branches give theirs)
+                    let v = if self.parts_mode && matches!(ty, Ty::Tup(_)) && matches!(v, V::P(..)) && tail_regions(f).contains(&(region as *const Region)) {
+                        let es = mimic_check::types::tuple_elems(match ty {
+                            Ty::Tup(t) => t,
+                            _ => unreachable!(),
+                        });
+                        V::R(self.unpack_parts(v, &es)?, ty)
+                    } else {
+                        v
+                    };
                     // (parts, a loop's state or a branch's changes: as they are)
                     let v = if matches!(v, V::R(_, t) if t == ty) { v } else { self.as_ty(v, ty, "branch value")? };
                     // a list: owned from either branch (one passed in is
