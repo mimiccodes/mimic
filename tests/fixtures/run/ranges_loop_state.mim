@@ -1,0 +1,19 @@
+module main
+
+// The numbers of a list a `settle` or `evolve` carries: the start's joined
+// with every step's, so a state kept as bytes by its step (`& 255`) is known
+// to be bytes after the loop, and one that grows is not.
+
+fn mixed(xs: [i64]) -> [i64] { xs ¨ (x => (x * 31 + 7) & 255) }
+
+fn main() {
+    let start = ⍳ 64 ¨ (i => i * 3)
+    let a = start ▷ evolve(10, s => s ¨ (x => (x * 5 + 1) % 256))
+    print("{a ▷ +/} {a ▷ ⌈/} {bytes::from(a) ▷ +/}")
+    let b = start ▷ evolve(7, mixed)
+    print("{b ▷ +/} {bytes::from(b)[5]}")
+    let c = start ▷ settle(s => s ¨ (x => x + 100), s => s[0] > 1000)
+    print("{c[0]} {c ▷ ⌈/} {c ▷ +/}")
+    let d = start ▷ settle(s => s ¨ (x => x div 2), s => s ▷ ⌈/ < 4)
+    print("{bytes::from(d)} ")
+}

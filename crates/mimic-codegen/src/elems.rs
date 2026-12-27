@@ -59,6 +59,9 @@ pub(crate) enum FKey {
     Ret(FnId),
     /// a list part of a function's tuple result (`-> ([i64], i64)`)
     RetPart(FnId, usize),
+    /// the state of a `settle` or `evolve` over a list (by expression):
+    /// its start, joined with every step's
+    Step(usize),
     /// a `let` of a list (by statement), as the code generator binds it
     Let(usize),
 }
@@ -440,6 +443,7 @@ impl Walk<'_> {
                 _ => E::Top,
             },
             ExprKind::Block(b) => self.block_list(b, env, depth),
+            ExprKind::Prim { prim: Prim::Settle | Prim::Evolve, args } if args.len() == 3 => self.fact(FKey::Step(id(e))).join(self.list(&args[0], env, depth)),
             ExprKind::If { cond, then, els: Some(els) } => self.block_list(then, &self.branch_env(cond, env, true, depth), depth).join(self.list(els, &self.branch_env(cond, env, false, depth), depth)),
             ExprKind::Call { callee, args } => {
                 // `put`, `push`, `concat`: the prelude's (unless the program
@@ -661,6 +665,52 @@ impl Walk<'_> {
                     self.visit(&a.body, env);
                     env.truncate(n);
                 }
+            }
+            // `xs ▷ settle(s => …, done)`, `xs ▷ evolve(n, s => …)` over a
+            // list of integers: the state's numbers are the start's joined
+            // with every step's (a fixpoint over the rounds, as the other
+            // facts), so the step sees them, not unknown ones
+            ExprKind::Prim { prim: prim @ (Prim::Settle | Prim::Evolve), args } if args.len() == 3 && int_list(self.ty(&args[0])) => {
+                for a in args {
+                    if !matches!(a.kind, ExprKind::Lambda { .. }) {
+                        self.visit(a, env);
+                    }
+                }
+                let key = FKey::Step(id(e));
+                let start = self.list(&args[0], env, DEPTH);
+                let state = self.fact(key).join(start);
+                let step = if *prim == Prim::Settle { &args[1] } else { &args[2] };
+                let mut r = E::Top;
+                match &step.kind {
+                    ExprKind::Lambda { params, body } if params.len() == 1 => {
+                        let n = env.len();
+                        env.push((params[0].clone(), Bind::List(state)));
+                        self.visit(body, env);
+                        r = self.list(body, env, DEPTH);
+                        env.truncate(n);
+                    }
+                    // a function named: its parameter takes the state
+                    ExprKind::Path(_) => {
+                        if let Some(f) = self.callee(step, env) {
+                            self.add(FKey::Param(f, 0), state);
+                            r = self.fact(FKey::Ret(f));
+                        }
+                    }
+                    _ => self.visit(step, env),
+                }
+                // (`settle`'s `done`: it sees the state too)
+                if *prim == Prim::Settle {
+                    match &args[2].kind {
+                        ExprKind::Lambda { params, body } if params.len() == 1 => {
+                            let n = env.len();
+                            env.push((params[0].clone(), Bind::List(state)));
+                            self.visit(body, env);
+                            env.truncate(n);
+                        }
+                        _ => self.visit(&args[2], env),
+                    }
+                }
+                self.add(key, start.join(r));
             }
             ExprKind::Arms { params, body } => {
                 for (_, x) in params {
@@ -937,7 +987,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
                 FKey::Field(t, k) => format!("field {}.{k}: {v:?}", p.types.get(*t as usize).map_or("?", |d| d.name.as_str())),
                 FKey::Ret(f) => format!("result {}: {v:?}", name(*f)),
                 FKey::RetPart(f, k) => format!("result {} part {k}: {v:?}", name(*f)),
-                FKey::Let(_) => String::new(),
+                FKey::Let(_) | FKey::Step(_) => String::new(),
             })
             .filter(|l| !l.is_empty() && !l.contains("std::"))
             .collect();

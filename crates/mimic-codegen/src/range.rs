@@ -111,6 +111,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 binary(*op, a, b)
             }
             ExprKind::Block(b) => self.block_range(b, env, depth),
+            // each branch with what the condition leaves its variables
+            // (`if d > ¯3 and d < 2 { (d + 2) << 4 } else { … }`)
+            ExprKind::If { cond, then, els: Some(els) } => {
+                let t = self.block_range(then, &self.branch_env(cond, env, true, depth), depth)?;
+                let f = self.range_in(els, &self.branch_env(cond, env, false, depth), depth)?;
+                Some((t.0.min(f.0), t.1.max(f.1)))
+            }
             // a byte of a list of bytes (of this function's own
             // expressions: a function followed into has no types here, but
             // its parameters of type `[u8]` are marked in `env`)
@@ -209,6 +216,83 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             _ => None,
         }
+    }
+
+    /// `env` with what `cond` leaves its variables when it holds (or does
+    /// not): comparisons of a variable with a number of known range,
+    /// joined by `and` (when it holds) or `or` (when it does not). A
+    /// branch no value reaches leaves nothing known (never a wrong range).
+    fn branch_env(&self, cond: &Expr, env: &[(String, Option<Range>)], holds: bool, depth: u32) -> Vec<(String, Option<Range>)> {
+        let mut out = env.to_vec();
+        self.narrow_by(cond, &mut out, holds, depth);
+        out
+    }
+
+    fn narrow_by(&self, cond: &Expr, env: &mut Vec<(String, Option<Range>)>, holds: bool, depth: u32) {
+        let ExprKind::Binary { op, lhs, rhs } = &cond.kind else { return };
+        match (op, holds) {
+            (BinOp::And, true) | (BinOp::Or, false) => {
+                self.narrow_by(lhs, env, holds, depth);
+                self.narrow_by(rhs, env, holds, depth);
+                return;
+            }
+            (BinOp::And | BinOp::Or, _) => return,
+            _ => {}
+        }
+        let flip = |o: BinOp| match o {
+            BinOp::Lt => BinOp::Gt,
+            BinOp::Le => BinOp::Ge,
+            BinOp::Gt => BinOp::Lt,
+            BinOp::Ge => BinOp::Le,
+            o => o,
+        };
+        let name = |x: &Expr| match &x.kind {
+            ExprKind::Path(p) if p.len() == 1 && (!followed(env) || last_entry(env, &p[0]).is_some()) => Some(p[0].clone()),
+            _ => None,
+        };
+        let (var, op, other) = match (name(lhs), name(rhs)) {
+            (Some(n), _) if self.range_in(rhs, env, depth).is_some() => (n, *op, rhs),
+            (_, Some(n)) => (n, flip(*op), lhs),
+            _ => return,
+        };
+        // (an immutable number variable only, or a name `env` binds: one
+        // assigned in the branch would not keep the range; a comparison of
+        // lists is elementwise)
+        let var_e = if name(lhs).as_deref() == Some(var.as_str()) { lhs } else { rhs };
+        if last_entry(env, &var).is_none() {
+            if followed(env) {
+                return;
+            }
+            match self.lookup(&var) {
+                Some(l) if !l.mutable && self.ty_of(var_e) == crate::Ty::I64 => {}
+                _ => return,
+            }
+        }
+        let Some((cl, ch)) = self.range_in(other, env, depth) else { return };
+        let path = Expr { kind: ExprKind::Path(vec![var.clone()]), span: cond.span };
+        let (lo, hi) = self.range_in(&path, env, depth).unwrap_or((i64::MIN, i64::MAX));
+        let op = if holds {
+            op
+        } else {
+            match op {
+                BinOp::Lt => BinOp::Ge,
+                BinOp::Le => BinOp::Gt,
+                BinOp::Gt => BinOp::Le,
+                BinOp::Ge => BinOp::Lt,
+                BinOp::Ne => BinOp::Eq,
+                _ => return,
+            }
+        };
+        let (lo, hi) = match op {
+            BinOp::Lt => (lo, hi.min(ch.saturating_sub(1))),
+            BinOp::Le => (lo, hi.min(ch)),
+            BinOp::Gt => (lo.max(cl.saturating_add(1)), hi),
+            BinOp::Ge => (lo.max(cl), hi),
+            BinOp::Eq => (lo.max(cl), hi.min(ch)),
+            _ => return,
+        };
+        let r = if lo > hi || (lo == i64::MIN && hi == i64::MAX) { None } else { Some((lo, hi)) };
+        env.push((var, r));
     }
 
     /// What is known of `index` against the length of `base` (a list read
