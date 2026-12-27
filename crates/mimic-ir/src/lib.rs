@@ -181,7 +181,13 @@ pub trait Hints {
 /// registers (unless its body passes lists from one embedded expression to
 /// another). Otherwise its embeds only lend
 /// their variables (the old path would move them at their last use: `head +
-/// "\r\n"` appends in place there) and copy what they read in registers.
+/// "\r\n"` appends in place there; [`own`] moves lists, records and such
+/// text into them at their last use) and copy what they read in registers.
+/// Since 0.4.8 ([`embed_all`]) a function only of embedded expressions is
+/// the IR's too, unless one of them hands a list of numbers to another: the
+/// old path, compiling the body whole, fuses across them (`nbody`'s
+/// `step`). A list of texts, of lists or of records handed on is read as it
+/// is, so it does not count.
 pub fn worth(f: &Function) -> bool {
     /// `lists`: the embedded expressions' results that are lists
     fn scan(r: &Region, embeds: &mut bool, work: &mut bool, lists: &mut Vec<Val>, chained: &mut bool) {
@@ -193,7 +199,9 @@ pub fn worth(f: &Function) -> bool {
                     if uses.iter().any(|u| lists.contains(&u.1)) {
                         *chained = true;
                     }
-                    if matches!(i.ty, Ty::List(_) | Ty::Agg(_)) {
+                    // (only lists of numbers, which the old path fuses: a
+                    // list of texts or of lists handed on is read as it is)
+                    if matches!(i.ty, Ty::Agg(_) | Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64 | mimic_check::types::El::F32 | mimic_check::types::El::Bool | mimic_check::types::El::U8 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_), _) | mimic_check::types::Ty::Shaped(..))) {
                         lists.push(i.dst);
                     }
                 }
@@ -229,7 +237,14 @@ pub fn worth(f: &Function) -> bool {
     // Not where the body hands lists from one embedded expression to the
     // next either: `nbody`'s step, its 25 pulls on the stack but split into
     // embeddings, was 16% slower on an Intel Xeon, 5-14% faster elsewhere)
-    !embeds || work || ((regs || !f.stack.is_empty()) && !chained)
+    !embeds || work || ((regs || !f.stack.is_empty()) && !chained) || (embed_all() && !chained)
+}
+
+/// Whether a function whose expressions are all left to the old path is
+/// the IR's anyway (`MIMIC_IR_EMBED_ALL=0`: not, to compare).
+pub fn embed_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_EMBED_ALL").as_deref() != Ok("0"))
 }
 
 pub mod append;
