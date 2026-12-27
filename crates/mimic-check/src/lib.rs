@@ -2027,68 +2027,11 @@ pub fn normalize(p: &mut Program) -> Vec<FileDiag> {
         let inline_count = !bound.iter().any(|n| n == "count");
         let mut n = Norm { p, module, file, info: &info, diags: &mut diags, inline_count };
         n.block(&mut body);
-        colors(p, module, &mut body);
         if let FnKind::User(d) = &mut p.fns[fid].kind {
-            // a function (or constant) declared to give four floats, giving
-            // a color literal
-            if let (Some(el), Some(t)) = (d.ret.as_ref().and_then(float4), body.tail.as_deref_mut())
-                && let Some(c) = color_of(t)
-            {
-                *t = color_floats(c, el, t.span);
-            }
             d.body = body;
         }
     }
     diags
-}
-
-/// Color literals (`#ff8800`, a `[u8 × 4]`) given where four floats are
-/// declared (`[f32 × 4]`, `[f64 × 4]`): a `let`, a parameter or a record's
-/// field. There they are floats from 0 to 1, each byte ÷ 255.
-fn colors(p: &Program, module: ModId, body: &mut Block) {
-    fn lets(b: &mut Block) {
-        for s in &mut b.stmts {
-            match s {
-                Stmt::Let { ty: Some(t), value, .. } => {
-                    if let (Some(el), Some(c)) = (float4(t), color_of(value)) {
-                        *value = color_floats(c, el, value.span);
-                    }
-                }
-                Stmt::While { body, .. } => lets(body),
-                Stmt::LetElse { els, .. } => lets(els),
-                _ => {}
-            }
-        }
-    }
-    lets(body);
-    let fix = |x: &mut Expr, t: Option<&Type>| {
-        if let (Some(el), Some(c)) = (t.and_then(float4), color_of(x)) {
-            *x = color_floats(c, el, x.span);
-        }
-    };
-    body.walk_mut(&mut |e| match &mut e.kind {
-        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Arms { body: b, .. } | ExprKind::If { then: b, .. } => lets(b),
-        ExprKind::Call { callee, args } => {
-            if let ExprKind::Path(path) = &callee.kind
-                && let Some(Resolved::Fn(f)) = p.lookup(module, path)
-                && let FnKind::User(d) = &p.fns[f].kind
-            {
-                for (a, prm) in args.iter_mut().zip(&d.params) {
-                    fix(a, prm.ty.as_ref());
-                }
-            }
-        }
-        ExprKind::Record { path, fields } => {
-            if let Some(Resolved::Type(t)) = p.lookup(module, path)
-                && let TypeKind::Record(decl) = &p.types[t].decl.kind
-            {
-                for (n, x, _) in fields.iter_mut() {
-                    fix(x, decl.iter().find(|(d, _, _)| d == n).map(|(_, t, _)| t));
-                }
-            }
-        }
-        _ => {}
-    });
 }
 
 struct Norm<'a> {

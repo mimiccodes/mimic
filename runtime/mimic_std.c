@@ -3391,7 +3391,8 @@ mim_val *mim_std_format(mim_val *v, mim_val *specv) {
     int numeric = v && v->rank == 0 && IS_NUMDT(v->dtype) && v->dtype != MIM_BOOL;
     if (numeric && !IS_FLOAT(v->dtype) && !strchr("eEf%", f.type ? f.type : 'd')) {
         int64_t x = geti(v, 0);
-        uint64_t u = x < 0 ? (uint64_t)0 - (uint64_t)x : (uint64_t)x;
+        int neg = x < 0 && v->dtype != MIM_U64; /* (a u64 is never negative) */
+        uint64_t u = neg ? (uint64_t)0 - (uint64_t)x : (uint64_t)x;
         int base = f.type == 'x' || f.type == 'X' ? 16 : f.type == 'o' ? 8 : f.type == 'b' ? 2 : 10;
         char d[72];
         int k = 0;
@@ -3404,13 +3405,13 @@ mim_val *mim_std_format(mim_val *v, mim_val *specv) {
         if (f.group) group_digits(&body, d, k, f.group, base == 10 ? 3 : 4);
         else sb_put(&body, d, k);
         int p = 0;
-        if (x < 0) prebuf[p++] = '-';
+        if (neg) prebuf[p++] = '-';
         else if (f.sign == '+' || f.sign == ' ') prebuf[p++] = f.sign;
         if (f.alt && base != 10) { prebuf[p++] = '0'; prebuf[p++] = f.type == 'X' ? 'X' : (char)f.type; }
         prebuf[p] = 0;
         pre = prebuf;
     } else if (numeric) {
-        double x = IS_FLOAT(v->dtype) ? getf(v, 0) : (double)geti(v, 0);
+        double x = IS_FLOAT(v->dtype) ? getf(v, 0) : v->dtype == MIM_U64 ? (double)(uint64_t)geti(v, 0) : (double)geti(v, 0);
         char t = f.type;
         if (t == '%') x *= 100;
         int neg = signbit(x) && !isnan(x);

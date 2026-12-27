@@ -796,9 +796,11 @@ pub module ui {
 
     // A color given as text, as before 0.4.7 ("#888", "red"): the checker
     // writes this call, with a warning (text becomes an error in 0.4.8).
+    // Text that is no color read here ("crimson", "var(--accent)") is no
+    // color (#0000), and goes to the page's CSS as it is (`__css_text`).
     pub fn __color_of_text(t: str) -> [u8 × 4] {
-        if starts_with(t, "#") {
-            super::color::hex(t)
+        if hex_text(t) {
+            super::color::hex(trim(t))
         } else {
             match lower(trim(t)) {
                 "black" => #000,
@@ -814,6 +816,40 @@ pub module ui {
                 _ => #0000,
             }
         }
+    }
+
+    // `node` with the text `t`, a color given as text that `__color_of_text`
+    // does not read, as its CSS property `prop` (as before 0.4.7: the
+    // browser reads "crimson", "transparent", "rgb(…)", "var(--accent)").
+    pub fn __css_text[M](node: Node[M], prop: str, t: str) -> Node[M] {
+        if hex_text(t) or __color_of_text(t)[3] != 0 or trim(t) == "" {
+            node
+        } else {
+            match node {
+                Elem(tag, attrs, kids) => {
+                    let more = "{prop}:{trim(t)}"
+                    let styled = any(attrs ¨ (a => match a { Prop(k, _) => k == "style", _ => false }))
+                    let attrs2 = if styled {
+                        attrs ¨ (a => match a { Prop(k, s) => if k == "style" { Prop(k, if s == "" { more } else { s + ";" + more }) } else { a }, _ => a })
+                    } else {
+                        push(attrs, Prop("style", more))
+                    }
+                    Elem(tag, attrs2, kids)
+                }
+                Txt(_) => node,
+            }
+        }
+    }
+
+    // "#rgb", "#rgba", "#rrggbb" or "#rrggbbaa"
+    fn hex_text(t: str) -> bool {
+        let s = trim(t)
+        let n = ≢ s
+        starts_with(s, "#") and (n == 4 or n == 5 or n == 7 or n == 9) and all(chars(slice(s, 1, n)) ¨ (c => hex_digit(char_code(c))))
+    }
+
+    fn hex_digit(k: i64) -> bool {
+        (k >= 48 and k <= 57) or (k >= 97 and k <= 102) or (k >= 65 and k <= 70)
     }
 
     pub fn escape(t: str) -> str { replace(replace(replace(replace(t, "&", "&amp;"), "<", "&lt;"), ">", "&gt;"), "\"", "&quot;") }

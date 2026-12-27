@@ -515,7 +515,7 @@ let tint: [f32 × 4] = #ff8800        // [1.0 0.533 0.0 1.0]
 print((orange.rgb, orange.a))        // ([255 136 0], 255)
 ```
 
-* **Floats where floats are declared.** Given where `[f32 × 4]` or `[f64 × 4]` is declared (a `let`, a constant, a parameter, a record's field, a function's result), a color is its bytes divided by 255, made when compiling: the form shaders and graphics code use. (They are the bytes as written: turning sRGB into linear light is the graphics code's own business.)
+* **Floats where floats are declared.** Wherever a color literal's value meets a declared `[f32 × 4]` or `[f64 × 4]`, it is its bytes divided by 255, made when compiling: the form shaders and graphics code use. That is any place a value takes a declared type (a `let`, an assignment to a variable declared so, a constant, a parameter, named or not, a record's field, `{ s with f: … }`, a function's result or `return`), the literal written there or giving the value of a block, `if` or `match` there. A color kept first in a variable of no declared type is its bytes (`[u8 × 4]`), and given later where floats are declared its bytes become floats unchanged (255.0). (They are the bytes as written: turning sRGB into linear light is the graphics code's own business.)
 * **Made when running:** `color::hex("ff8800")` (with or without `#`; other text stops the program) and `color::rgba(255, 136, 0)` (alpha 255 when left out; a number outside 0 … 255 stops the program).
 * **Swizzles** read and write a color's parts: `c.rgb`, `c.a`, `c.bgra` (see [Swizzles](#swizzles-vxyz)).
 * `ui::`'s colors are `[u8 × 4]` (`ui::text("Total", color: #888)`); one whose alpha is 0 leaves the color to the theme.
