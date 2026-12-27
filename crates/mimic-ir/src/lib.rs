@@ -483,7 +483,18 @@ pub fn rec_field(p: &mimic_check::Program, id: u32, k: usize) -> Option<(usize, 
 pub fn own_union(p: &mimic_check::Program, t: mimic_check::types::Ty) -> bool {
     let mimic_check::types::Ty::Obj(id) = t else { return false };
     let td = &p.types[mimic_check::types::obj_tid(id)];
-    matches!(td.decl.kind, mimic_syntax::ast::TypeKind::Union(_)) && p.mods[td.module].package != "std" && unions()
+    // (the standard library's too, `ui::Node[Msg]`, but for `Option` and
+    // `Result`, which [`option_or_result`] takes; every type argument known)
+    matches!(td.decl.kind, mimic_syntax::ast::TypeKind::Union(_))
+        && (p.mods[td.module].package != "std" || (std_unions() && !matches!(td.decl.name.as_str(), "Option" | "Result") && mimic_check::types::obj_args(id).iter().all(|a| !matches!(a, mimic_check::types::Ty::Dyn | mimic_check::types::Ty::Never))))
+        && unions()
+}
+
+/// Whether the IR takes the standard library's unions as the program's own
+/// (`MIMIC_IR_STD_UNIONS=0`: not, to compare).
+pub fn std_unions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_STD_UNIONS").as_deref() != Ok("0"))
 }
 
 /// The expressions that give `e`'s value, through the blocks, `if`
