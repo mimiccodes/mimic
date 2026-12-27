@@ -610,6 +610,10 @@ impl<'ctx> Cg<'ctx, '_> {
             return None;
         }
         match &base.kind {
+            // (an IR list a map's body reads, while its range is worked out:
+            // that name is the IR's value there, whatever the old path's
+            // scopes hold)
+            ExprKind::Path(p) if p.len() == 1 && let Some(r) = self.ast_elems.borrow().iter().rev().find(|(n, _)| *n == p[0]).map(|(_, r)| *r) => Some(r),
             ExprKind::Path(p) if p.len() == 1 => self.lookup(&p[0]).filter(|l| !l.mutable).and_then(|l| self.elem_slots.get(&l.slot).copied()),
             ExprKind::Field { base: b, name } => match self.ty_of(b) {
                 crate::Ty::Obj(t) => {
@@ -1160,6 +1164,13 @@ pub(crate) fn binary(op: BinOp, a: Option<Range>, b: Option<Range>) -> Option<Ra
         }
         _ => None,
     }
+}
+
+/// A dividend in 0 … 2^32 - 1 and a divisor in 1 … 2^32 - 1: floored
+/// division is then a 32-bit unsigned one (lib.rs: so emitted).
+pub(crate) fn fits32(x: Range, y: Range) -> bool {
+    const TOP: i64 = 1 << 32;
+    x.0 >= 0 && x.1 < TOP && y.0 > 0 && y.1 < TOP
 }
 
 #[cfg(test)]

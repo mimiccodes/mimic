@@ -386,6 +386,8 @@ impl<'ctx> Cg<'ctx, '_> {
         use crate::elems::FKey;
         match op {
             Op::Param(n) | Op::Take(n) => self.elems.get(FKey::Param(self.cur_fid?, *n as usize)),
+            // a part of a tuple made here
+            Op::Get(v, k) => self.ir_tuple_elems.get(&v.0)?.get(*k as usize).copied().flatten(),
             // (a tuple's part: nothing known)
             Op::Field { tid, var, .. } if *tid == usize::MAX || var.is_some() => None,
             Op::Field { tid, k, .. } => self.elems.get(FKey::Field(mimic_check::types::obj_tid(*tid as u32) as u32, *k as usize)),
@@ -403,7 +405,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// numbers, indices (`⍳ n`), elements of lists whose numbers' range is
     /// known, and operators on them; a map the old path builds, `⍳ n ¨ (i
     /// => …)`, by its function's body, `i` in 0 … n - 1.
-    fn tree_range(&self, t: &mimic_ir::Tree) -> Option<crate::range::Range> {
+    pub(crate) fn tree_range(&self, t: &mimic_ir::Tree) -> Option<crate::range::Range> {
         use mimic_ir::Tree;
         use mimic_syntax::ast::ExprKind;
         let r0 = |v: &mimic_ir::Val| self.ir_ranges0.get(&v.0).copied();
@@ -435,7 +437,40 @@ impl<'ctx> Cg<'ctx, '_> {
                     _ => None,
                 };
                 let at = count.filter(|r| r.1 >= 1).map(|(_, hi)| (0, hi - 1));
-                self.range_in(body, &[(params[0].clone(), at)], crate::range::DEPTH)
+                // the IR's numbers and lists it reads, with what is known of
+                // them, where the body binds none of their names again
+                let names: Vec<&str> = uses.iter().map(|(n, ..)| n.as_str()).filter(|n| *n != params[0]).collect();
+                let keeps = match &body.kind {
+                    ExprKind::Block(b) => crate::block_keeps(b, &names),
+                    _ => {
+                        let mut plain = true;
+                        body.walk(&mut |x| plain &= !matches!(x.kind, ExprKind::Lambda { .. } | ExprKind::Block(_) | ExprKind::Match { .. }));
+                        plain
+                    }
+                };
+                let mut env = vec![(params[0].clone(), at)];
+                let mut lists = Vec::new();
+                if keeps {
+                    for (n, v, t) in uses {
+                        if *n == params[0] {
+                            continue;
+                        }
+                        match t {
+                            mimic_ir::Ty::I64 => env.insert(0, (n.clone(), r0(v))),
+                            mimic_ir::Ty::List(Ty::Arr(El::I64, _)) => {
+                                if let Some(r) = self.ir_elems.get(&v.0) {
+                                    lists.push((n.clone(), *r));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mark = self.ast_elems.borrow().len();
+                self.ast_elems.borrow_mut().extend(lists);
+                let r = self.range_in(body, &env, crate::range::DEPTH);
+                self.ast_elems.borrow_mut().truncate(mark);
+                r
             }
             _ => None,
         }
@@ -487,6 +522,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // them is the function's own)
         let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems), std::mem::take(&mut self.ir_ranges0), std::mem::take(&mut self.ir_chars));
         let saved_consts = std::mem::take(&mut self.ir_consts);
+        let saved_tuple_elems = std::mem::take(&mut self.ir_tuple_elems);
         let saved_rows = std::mem::take(&mut self.ir_rows);
         let saved_dual = (std::mem::take(&mut self.ir_dual), self.dual.take());
         self.ir_dual = self.ir_dual_vals(f);
@@ -513,6 +549,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.ir_inlined = saved_inl;
         self.ir_loops = saved_loops;
         (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0, self.ir_chars) = saved;
+        self.ir_tuple_elems = saved_tuple_elems;
         self.ir_rows = saved_rows;
         self.ir_consts = saved_consts;
         (self.ir_dual, self.dual) = saved_dual;
@@ -650,6 +687,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.ir_tuples.insert(i.dst.0, rs);
                 let rs = xs.iter().map(|x| self.ir_ranges0.get(&x.0).copied()).collect();
                 self.ir_loops.tuples0.insert(i.dst.0, rs);
+                // (and its lists' numbers: `let (pos, v) = (r.pos, r.v)`)
+                let es: Vec<Option<crate::range::Range>> = xs.iter().map(|x| self.ir_elems.get(&x.0).copied()).collect();
+                if es.iter().any(Option::is_some) {
+                    self.ir_tuple_elems.insert(i.dst.0, es);
+                }
             }
             if i.ty == mimic_ir::Ty::I64 {
                 if let Some(rg) = self.ir_range(&i.op, true) {
@@ -659,10 +701,22 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.ir_ranges0.insert(i.dst.0, rg);
                 }
             }
-            if matches!(i.ty, mimic_ir::Ty::List(mimic_check::types::Ty::Arr(El::I64, _)))
-                && let Some(rg) = self.ir_elems_of(&i.op)
-            {
-                self.ir_elems.insert(i.dst.0, rg);
+            if matches!(i.ty, mimic_ir::Ty::List(mimic_check::types::Ty::Arr(El::I64, _))) {
+                // (a map of a body inlined in the IR: read with that
+                // function's types, as fuse.rs builds it)
+                let inl = match &i.op {
+                    Op::Map(mimic_ir::Tree::Ast { ctx, .. }) if *ctx != 0 => self.ir_inlined.get(*ctx as usize - 1).cloned(),
+                    _ => None,
+                };
+                let saved = inl.map(|(fid, spec)| (self.cur_spec.replace(spec), self.cur_fid.replace(fid)));
+                let rg = self.ir_elems_of(&i.op);
+                if let Some((spec, fid)) = saved {
+                    self.cur_spec = spec;
+                    self.cur_fid = fid;
+                }
+                if let Some(rg) = rg {
+                    self.ir_elems.insert(i.dst.0, rg);
+                }
             }
             // (a short list of numbers known when compiling, kept in
             // registers: its numbers, range.rs)

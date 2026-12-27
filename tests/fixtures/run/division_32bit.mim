@@ -1,0 +1,32 @@
+module main
+
+// A division or remainder whose operands' ranges fit in 32 bits (the
+// dividend 0 … 2^32 - 1, the divisor 1 … 2^32 - 1) is a 32-bit unsigned
+// one; any other stays 64-bit and floored. The ranges come through a tuple
+// `let` of record fields and from a map's body (traffic's shape). Every
+// line is the same in a debug build, an optimised one and MIMIC_IR=0.
+
+type R = { a: [i64], b: [i64] }
+
+fn step(r: R) -> R {
+    let (a, b, n) = (r.a, r.b, ≢ r.a)
+    let c = ⍳ n ¨ (i => {
+        let g = (a[(i + 1) % n] - a[i] + 1000) % 1000
+        if g % 3 == 0 { (b[i] + 1) ⌊ 7 } else { (b[i] - 1) ⌈ 0 }
+    })
+    { r with a: ⍳ n ¨ (i => (a[i] + c[i]) % 1000), b: c }
+}
+
+fn main() {
+    let r = R { a: ⍳ 5000 ¨ (i => (i * 37) % 1000), b: ⍳ 5000 ¨ (_ => 0) } ▷ evolve(50, step)
+    print("{r.a ▷ +/} {r.b ▷ +/} {r.a[4999]}")
+    // past 32 bits: 64-bit
+    let big = ⍳ 100 ¨ (i => i * 100000000)
+    print("{(big ¨ (x => x % 1000003)) ▷ +/} {(big ¨ (x => x div 7)) ▷ +/}")
+    // at the edge of 32 bits
+    let edge = [4294967295 4294967294 0 1]
+    print("{edge ¨ (x => x % 4294967295)} {edge ¨ (x => x div 65536)} {edge ¨ (x => x % 7)}")
+    // negative: floored
+    let neg = ⍳ 10 ¨ (i => i - 5)
+    print("{neg ¨ (x => x % 4)} {neg ¨ (x => x div 4)}")
+}
