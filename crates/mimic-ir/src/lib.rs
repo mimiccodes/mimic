@@ -45,6 +45,22 @@ pub fn inline_calls() -> bool {
     *ON.get_or_init(|| std::env::var("MIMIC_INLINE").as_deref() != Ok("0"))
 }
 
+/// Whether an `if` (a `match`) one branch of which only stops the program
+/// is lowered as a test, then the other branch (`MIMIC_STOP_BRANCHES=0`:
+/// not, the function left to the old path, to compare).
+pub fn stop_branches() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_STOP_BRANCHES").as_deref() != Ok("0"))
+}
+
+/// Whether views of bytes go across calls and are read whole where they
+/// stand ([`views`]; `MIMIC_BYTE_VIEWS=0`: not, slices only measured and
+/// indexed read in place, to compare).
+pub fn byte_views_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_BYTE_VIEWS").as_deref() != Ok("0"))
+}
+
 /// Whether loops may keep a record's fields or a list's length in
 /// registers (`MIMIC_REG_LOOPS=0`: not, to compare; `rec=0`: lists only).
 pub fn reg_loops() -> (bool, bool) {
@@ -87,6 +103,13 @@ pub trait Hints {
     /// Which parameters of a user function's specialisation it takes over
     /// (its callers hand over a reference).
     fn takes(&mut self, key: &mimic_check::types::Key) -> Vec<bool>;
+
+    /// Which parameters of a user function's specialisation take a view of
+    /// bytes in its version over views ([`views::param_views`]): empty, or
+    /// one truth value a parameter. None by default.
+    fn byte_views(&mut self, _key: &mimic_check::types::Key) -> Vec<bool> {
+        Vec::new()
+    }
 
     /// Whether a loop over a record of type `tid` can keep its fields in
     /// registers on this target (each a number or a list of i64).
@@ -219,6 +242,7 @@ pub mod join;
 pub mod own;
 pub mod reuse;
 pub mod sink;
+pub mod views;
 
 use mimic_syntax::ast::{BinOp, RoutePart, UnOp};
 use std::fmt::{self, Write as _};
@@ -617,7 +641,11 @@ pub enum Op {
     /// `ctx`: 0 for a call in the function's own body, else 1 + the
     /// [`Function::inlined`] entry of the inlined body it is in (whose
     /// types the site is looked up in).
-    Call { site: usize, callee: mimic_check::FnId, args: Vec<Val>, takes: Vec<bool>, moves: Vec<bool>, ctx: u32 },
+    /// `views`: empty, or for each of the callee's parameters whether it is
+    /// handed a view of bytes ([`views`]): its version taking views is
+    /// called, the parameter's argument the list the view reads, and after
+    /// the arguments, for each view in order, its offset and its length.
+    Call { site: usize, callee: mimic_check::FnId, args: Vec<Val>, takes: Vec<bool>, moves: Vec<bool>, ctx: u32, views: Vec<bool> },
     /// `if cond { then } else { els }`: the value the branch taken yields.
     If { cond: Val, then: Region, els: Region },
     /// A value kept in registers made of its parts (a tuple's elements, a
@@ -941,6 +969,9 @@ pub enum Piece {
     /// lists it reads): a map read only by this join, moved into it
     /// ([`fuse`])
     Map(Tree),
+    /// `n` bytes of a list of bytes from `at` (in it: checked before), a
+    /// view of bytes made a list of its own ([`views`])
+    Part(Val, Val, Val),
 }
 
 impl Piece {
@@ -948,6 +979,7 @@ impl Piece {
         match self {
             Piece::Whole(v) | Piece::Num(v) => vec![*v],
             Piece::Take(l, n) | Piece::Drop(l, n) => vec![*l, *n],
+            Piece::Part(l, at, n) => vec![*l, *at, *n],
             Piece::Map(t) => {
                 let mut out = Vec::new();
                 t.vals(&mut out);
@@ -1455,9 +1487,9 @@ fn region(out: &mut String, r: &Region, depth: usize) {
             Op::Convert(a) => {
                 let _ = writeln!(out, "convert {a}: {}", i.ty.name());
             }
-            Op::Call { callee, args, takes, moves, .. } => {
+            Op::Call { callee, args, takes, moves, views, .. } => {
                 let a: Vec<String> = args.iter().enumerate().map(|(k, v)| if moves[k] { format!("move {v}") } else if takes[k] { format!("lend {v}") } else { v.to_string() }).collect();
-                let _ = writeln!(out, "call fn#{callee}({}): {}", a.join(", "), i.ty.name());
+                let _ = writeln!(out, "call fn#{callee}{}({}): {}", if views.is_empty() { "" } else { ".view" }, a.join(", "), i.ty.name());
             }
             Op::Make(xs) => {
                 let a: Vec<String> = xs.iter().map(|v| v.to_string()).collect();
@@ -1516,6 +1548,7 @@ fn region(out: &mut String, r: &Region, depth: usize) {
                         Piece::Drop(l, n) => format!("{l} ↓ {n}"),
                         Piece::Num(x) => format!("[{x}]"),
                         Piece::Map(t) => format!("map {}", t.show()),
+                        Piece::Part(l, at, n) => format!("{l}[{at} +{n}]"),
                     })
                     .collect();
                 let _ = writeln!(out, "join {}: {}", a.join(", "), i.ty.name());
@@ -1718,12 +1751,23 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                     ty(*a, types)?;
                 }
             }
-            Op::Call { args, takes, moves, .. } => {
+            Op::Call { args, takes, moves, views, .. } => {
                 for a in args {
                     ty(*a, types)?;
                 }
                 if takes.len() != args.len() || moves.len() != args.len() || moves.iter().zip(takes).any(|(m, t)| *m && !t) {
                     return Err(format!("{}: a call {} moves an argument its callee does not take", f.name, i.dst));
+                }
+                // (a view: the list it reads, not taken over; its offset
+                // and length numbers after the arguments)
+                let n = views.len();
+                let extra = 2 * views.iter().filter(|v| **v).count();
+                if !views.is_empty()
+                    && (args.len() != n + extra
+                        || views.iter().enumerate().any(|(k, v)| *v && (takes[k] || ty(args[k], types).ok() != Some(Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)))))
+                        || args[n..].iter().any(|a| ty(*a, types).ok() != Some(Ty::I64)))
+                {
+                    return Err(format!("{}: a call {} hands views of bytes it does not describe", f.name, i.dst));
                 }
             }
             Op::Embed { uses, .. } => {
@@ -1832,6 +1876,7 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                         // (bytes: whole lists of bytes and numbers, each checked)
                         Piece::Whole(l) if i.ty == bytes => ty(*l, types)? == bytes,
                         Piece::Num(x) if i.ty == bytes => ty(*x, types)? == Ty::I64,
+                        Piece::Part(l, at, n) => i.ty == bytes && ty(*l, types)? == bytes && ty(*at, types)? == Ty::I64 && ty(*n, types)? == Ty::I64,
                         Piece::Whole(l) => ty(*l, types)? == list && i.ty == list,
                         Piece::Take(l, n) | Piece::Drop(l, n) => ty(*l, types)? == list && ty(*n, types)? == Ty::I64 && i.ty == list,
                         Piece::Num(x) => (ty(*x, types)? == Ty::I64 && i.ty == list) || (ty(*x, types)? == Ty::F64 && i.ty == floats),

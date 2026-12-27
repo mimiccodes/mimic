@@ -593,7 +593,7 @@ mod tests {
 
     #[test]
     fn calls_must_be_pure() {
-        let call = |dst| inst(dst, Ty::I64, Op::Call { site: 0, callee: 0, args: vec![Val(4)], takes: vec![false], moves: vec![false], ctx: 0 });
+        let call = |dst| inst(dst, Ty::I64, Op::Call { site: 0, callee: 0, args: vec![Val(4)], takes: vec![false], moves: vec![false], ctx: 0, views: Vec::new() });
         let l = lp(Ty::I64, vec![call(5), inst(6, Ty::I64, Op::Bin(BinOp::Max, Val(3), Val(5)))], 6);
         assert!(of(&l, &mut yes, true).is_some());
         assert_eq!(of(&l, &mut |_| false, true), None);
@@ -610,7 +610,7 @@ mod tests {
         use mimic_check::types::Ty as T;
         let t = T::Tup(mimic_check::types::tuple_id(&[T::Arr(El::I64, 0), T::I64]));
         let lt = Ty::List(T::Arr(El::I64, 0));
-        let call = Op::Call { site: 0, callee: 0, args: vec![Val(4)], takes: vec![false], moves: vec![false], ctx: 0 };
+        let call = Op::Call { site: 0, callee: 0, args: vec![Val(4)], takes: vec![false], moves: vec![false], ctx: 0, views: Vec::new() };
         let mut insts = vec![inst(5, lt, Op::Part(Val(3), 0)), inst(6, Ty::I64, Op::Part(Val(3), 1)), inst(7, Ty::I64, call), inst(8, Ty::I64, Op::Bin(BinOp::Add, Val(6), Val(7)))];
         insts.extend(extra);
         insts.extend(write);

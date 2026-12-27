@@ -403,7 +403,7 @@ mod tests {
             vec![
                 inst(0, Ty::I64, Op::Param(0)),
                 inst(1, list(), Op::Map(Tree::Iota(Val(0)))),
-                inst(2, Ty::I64, Op::Call { site: 0, callee: 0, args: vec![], takes: vec![], moves: vec![], ctx: 0 }),
+                inst(2, Ty::I64, Op::Call { site: 0, callee: 0, args: vec![], takes: vec![], moves: vec![], ctx: 0, views: Vec::new() }),
                 inst(3, list(), Op::Join(vec![crate::Piece::Num(Val(2)), crate::Piece::Whole(Val(1))])),
             ],
             3,

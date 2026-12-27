@@ -159,7 +159,10 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             let (push, call) = (&b.insts[k - 2], &b.insts[k - 1]);
             let Op::Push { list, value, moved: true } = push.op else { return None };
-            let Op::Call { ctx: 0, ref args, .. } = call.op else { return None };
+            let Op::Call { ctx: 0, ref args, ref views, .. } = call.op else { return None };
+            if !views.is_empty() {
+                return None;
+            }
             if !self.regs_vals.contains(&list.0) || b.result != Some(call.dst) || args.get(n) != Some(&push.dst) {
                 return None;
             }
@@ -226,7 +229,7 @@ impl<'ctx> Cg<'ctx, '_> {
         for j in 0..ta.len() {
             args.push(if j == n || ta[j] == ea[j] { ta[j] } else { choose(self, vals, ta[j], ea[j])? });
         }
-        let c2 = mimic_ir::Inst { dst: call.dst, ty: call.ty, op: Op::Call { site: *site, callee: *callee, args, takes: takes.clone(), moves: moves.clone(), ctx: 0 }, span: call.span };
+        let c2 = mimic_ir::Inst { dst: call.dst, ty: call.ty, op: Op::Call { site: *site, callee: *callee, args, takes: takes.clone(), moves: moves.clone(), ctx: 0, views: Vec::new() }, span: call.span };
         self.ir_one(f, then, &c2, vals)?;
         get(vals, call.dst)
     }

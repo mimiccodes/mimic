@@ -99,7 +99,7 @@ let ⟪137, "PNG", 13, 10, 26, 10, body: bytes⟫ = file   // stops on anything 
 
 The length is checked once for every segment at a fixed place, and once more after each `bytes(n)`, never field by field. Each field is a few byte reads shifted and masked, which the compiler joins into word loads.
 
-A `bytes` segment, and a slice `b[lo ‥ hi]` of bytes, bound to a name that is then only measured and indexed (`≢ body`, `body[i]`) is never copied: the compiler reads the bytes where they are, each index checked against the slice's own length. Passed on to a function, kept in a record or returned, it is copied there, once.
+A `bytes` segment, and a slice `b[lo ‥ hi]` of bytes, bound to a name is never copied while it is only read: measured and indexed (`≢ body`, `body[i]`), sliced again, matched by another bit pattern, walked by `for`, or passed to a function that only reads its bytes. The compiler reads the bytes where they are, each index checked against the slice's own length; a function that only reads its `[u8]` parameter gets a second version taking the list, an offset and a length, so a function walking chunks that calls itself with `rest` never copies `rest`, however deep it goes. Read whole (`+/ body`, `hash::crc32(body)`, a function that keeps the bytes), it is copied there, once; kept in a record or a list, or returned, it is copied.
 
 A record whose fields are whole numbers or floats is a segment kind too: its fields in the order they are declared, at their types' widths.
 
