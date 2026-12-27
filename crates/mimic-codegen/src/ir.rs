@@ -969,7 +969,18 @@ impl<'ctx> Cg<'ctx, '_> {
                         chars_alt = Some(crate::chars::CharsAlt::Branch(j, text));
                         dual_call = true;
                     }
-                    if let mimic_ir::Ty::Parts(tt) = i.ty {
+                    // (in the version giving parts, a call whose tuple is the
+                    // function's result in a branch: its parts asked of it
+                    // as such, so a function calling itself last stays a
+                    // loop, no tuple made at each level)
+                    let tail_parts = match i.ty {
+                        mimic_ir::Ty::Rec(t @ Ty::Tup(_)) if self.parts_mode && r.result == Some(i.dst) && t == self.cur_ret && tail_regions(f).contains(&(r as *const Region)) => Some(t),
+                        _ => None,
+                    };
+                    if let Some(tt) = match i.ty {
+                        mimic_ir::Ty::Parts(tt) => Some(tt),
+                        _ => tail_parts,
+                    } {
                         let Ty::Tup(tid) = tt else { return Err("internal compiler error: IR parts of a value not a tuple".into()) };
                         self.want_parts_site = Some(*site);
                         self.chars_alt = chars_alt;
@@ -4337,6 +4348,13 @@ impl<'ctx> Cg<'ctx, '_> {
         let phi = self.b.build_phi(incoming[0].0.get_type(), "if").s()?;
         for (v, b) in &incoming {
             phi.add_incoming(&[(v, *b)]);
+        }
+        // (parts a call gives, merged whole: a struct of their own)
+        if let BasicValueEnum::StructValue(sv) = phi.as_basic_value()
+            && self.flat(ty).is_none()
+            && crate::fixed(ty).is_none()
+        {
+            return Ok(V::R(sv, ty));
         }
         // (a list, a record, a tuple or a map on the heap: owned from either
         // branch)
