@@ -1,0 +1,18 @@
+// expect-panic: bytes::from: 430 at index 2 is not a byte (0 … 255)
+module main
+
+// a branch whose value is not proven a byte (here 300 and more) is still
+// checked where it is stored as a byte, though the other branches are
+// proven by their conditions
+
+fn wrap(d: i64) -> i64 { (d + 384) % 256 - 128 }
+
+fn code(a: i64, b: i64) -> i64 {
+    let d = wrap(a - b)
+    if d > ¯3 and d < 2 { 64 | (d + 2) << 4 } else { d + 428 }
+}
+
+fn main() {
+    print(bytes::from(⍳ 3 ¨ (i => code(i, i))))
+    print(bytes::from(⍳ 9 ¨ (i => code(i * 2, i))))
+}
