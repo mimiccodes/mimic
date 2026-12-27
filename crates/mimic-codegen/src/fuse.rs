@@ -157,6 +157,13 @@ fn node_range(n: &Node) -> Option<crate::range::Range> {
     }
 }
 
+/// Whether a map writing bytes computes only values proven 0 … 255
+/// (`node_range`: a function's result range.rs knows, `xs ¨ (b => b & 15)`
+/// over bytes, `(i + k) & 255`), so each is stored with no check.
+fn bytes_proven(root: &Node, mode: Mode) -> bool {
+    matches!(mode, Mode::Map(El::U8)) && (matches!(root, Node::Apply { bytes: true, .. }) || node_range(root).is_some_and(|(lo, hi)| lo >= 0 && hi <= 255))
+}
+
 /// Does the computation call a function that can reach recursion?
 /// Does `e` loop over arrays (a map, a range, a scan, a loop word, a
 /// matrix product)?
@@ -1314,7 +1321,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // which LLVM runs in vectors of 16- or 32-bit lanes (narrow.rs)
         let saved = std::mem::replace(&mut self.narrow_bytes, matches!(mode, Mode::Map(El::U8)));
         // (and one whose function's result is proven a byte: stored as it is)
-        let known = std::mem::replace(&mut self.bytes_known, matches!(mode, Mode::Map(El::U8)) && matches!(root, Node::Apply { bytes: true, .. }));
+        let known = std::mem::replace(&mut self.bytes_known, bytes_proven(root, mode));
         let k = self.emit_kernel_(root, plan, mode);
         // its index in 32 bits where its end allows (a second copy, chosen
         // when the kernel starts)
@@ -2728,7 +2735,12 @@ impl<'ctx> Cg<'ctx, '_> {
         let acc = aphi.as_basic_value();
         let next: BasicValueEnum = match mode {
             Mode::Map(el) => {
-                self.store_elem(out, el, i, v)?;
+                // (each value proven a byte: stored as it is, as a kernel's)
+                let proven = self.bytes_known || bytes_proven(root, mode);
+                let known = std::mem::replace(&mut self.bytes_known, proven);
+                let r = self.store_elem(out, el, i, v);
+                self.bytes_known = known;
+                r?;
                 acc
             }
             Mode::Reduce(red, _) => self.combine(red, float, acc, v)?,

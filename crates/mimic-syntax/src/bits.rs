@@ -264,8 +264,12 @@ enum Step {
     /// a length read from the data is not negative
     NonNeg(String),
     /// `≢ b - at >= n`: the `n` bytes from `at` are there (no sum that
-    /// could pass the largest number)
-    Room(Expr, String),
+    /// could pass the largest number); with the fixed bytes after them,
+    /// `≢ b - at - after >= n`, one test for both
+    Room(Expr, String, i64),
+    /// `≢ b >= n` after a `Room` that tested it already: a check of its
+    /// own only where each test says what failed (`let ⟪…⟫ = data`)
+    NeedAfter(Expr),
 }
 
 /// The steps that match `pat` against the list named `b`.
@@ -342,18 +346,18 @@ fn steps(b: &str, pat: &BitPat) -> Result<Vec<Step>, Diag> {
                 out.push(Step::Bind(sz.clone(), Some("i64"), size.clone()));
                 out.push(Step::NonNeg(sz.clone()));
                 let start = at.bytes(seg.span);
-                out.push(Step::Room(start.clone(), sz.clone()));
+                let after = fixed_len(i + 1);
+                out.push(Step::Room(start.clone(), sz.clone(), after.div_ceil(8) as i64));
                 let end = bin(BinOp::Add, start.clone(), path(&sz, seg.span));
                 // the bytes are there, and what follows up to the next length
-                let after = fixed_len(i + 1);
                 if !after.is_multiple_of(8) && pat.segs[i + 1..].iter().any(|g| matches!(g.spec, Spec::Bytes(_) | Spec::Rest)) {
                     return Err(err(seg.span, "a `bytes` segment starts on a byte: the segments before it are not whole bytes"));
                 }
                 let next_base = fresh("bits_at");
                 out.push(Step::Bind(next_base.clone(), Some("i64"), end));
-                // (the bytes themselves: `Room`)
+                // (the bytes themselves and what follows: `Room`)
                 if after > 0 {
-                    out.push(Step::Need(add(path(&next_base, seg.span), after.div_ceil(8) as i64)));
+                    out.push(Step::NeedAfter(add(path(&next_base, seg.span), after.div_ceil(8) as i64)));
                 }
                 if let Val::Bind(name) = &seg.val {
                     let r = e(ExprKind::Prim { prim: Prim::Range, args: vec![start, path(&next_base, seg.span)] }, seg.span);
@@ -418,7 +422,8 @@ pub(crate) fn lower_arm(b: &str, pat: &BitPat, guard: Option<Expr>) -> Result<(E
             Step::Exact(n) => bin(BinOp::And, bin(BinOp::Eq, len(b, s), n), g),
             Step::Test(v, k, _) => bin(BinOp::And, bin(BinOp::Eq, v, int(k, s)), g),
             Step::NonNeg(n) => bin(BinOp::And, bin(BinOp::Ge, path(&n, s), int(0, s)), g),
-            Step::Room(at, n) => bin(BinOp::And, room(b, &at, &n, s), g),
+            Step::Room(at, n, after) => bin(BinOp::And, room(b, &at, &n, after, s), g),
+            Step::NeedAfter(_) => g,
             // (only what is read after it: a length, a test, the arm's
             // guard; the body binds the names again)
             Step::Bind(n, t, v) if mentions(&g, &n) => block(vec![let_(&n, t, v)], g),
@@ -471,9 +476,13 @@ pub(crate) fn lower_let(b: &str, pat: &BitPat, els: Option<Block>) -> Result<Vec
                 let msg = vec![InterpPart::Text("a `bytes(n)` length is negative: ".into()), InterpPart::Expr(path(&n, s))];
                 out.push(Stmt::Expr(if_(bin(BinOp::Lt, path(&n, s), int(0, s)), fail(msg), None)));
             }
-            Step::Room(at, n) => {
+            Step::Room(at, n, _) => {
                 let msg = vec![n_given(), InterpPart::Text(" bytes given, a `bytes(n)` segment from byte ".into()), InterpPart::Expr(at.clone()), InterpPart::Text(" takes ".into()), InterpPart::Expr(path(&n, s))];
                 out.push(Stmt::Expr(if_(bin(BinOp::Lt, bin(BinOp::Sub, len(b, s), at.clone()), path(&n, s)), fail(msg), None)));
+            }
+            Step::NeedAfter(n) => {
+                let msg = vec![n_given(), InterpPart::Text(" bytes given, it needs at least ".into()), InterpPart::Expr(n.clone())];
+                out.push(Stmt::Expr(if_(bin(BinOp::Lt, len(b, s), n), fail(msg), None)));
             }
             Step::Bind(n, t, v) => out.push(let_(&n, t, v)),
         }
@@ -907,12 +916,17 @@ fn test_of(st: &Step, b: &str, s: Span) -> Expr {
         Step::Exact(n) => bin(BinOp::Eq, len(b, s), n.clone()),
         Step::Test(v, k, _) => bin(BinOp::Eq, v.clone(), int(*k, s)),
         Step::NonNeg(n) => bin(BinOp::Ge, path(n, s), int(0, s)),
-        Step::Room(at, n) => room(b, at, n, s),
+        Step::Room(at, n, after) => room(b, at, n, *after, s),
+        Step::NeedAfter(_) => e(ExprKind::Bool(true), s),
         Step::Bind(..) => e(ExprKind::Bool(true), s),
     }
 }
 
-/// `≢ b - at >= n`: room for `n` bytes from `at`.
-fn room(b: &str, at: &Expr, n: &str, s: Span) -> Expr {
-    bin(BinOp::Ge, bin(BinOp::Sub, len(b, s), at.clone()), path(n, s))
+/// `≢ b - at >= n`: room for `n` bytes from `at`; and `after` bytes
+/// more, `≢ b - at - after >= n` (the left side only small numbers apart
+/// from the length, never wrapping; `n` is any number not negative).
+fn room(b: &str, at: &Expr, n: &str, after: i64, s: Span) -> Expr {
+    let left = bin(BinOp::Sub, len(b, s), at.clone());
+    let left = if after == 0 { left } else { bin(BinOp::Sub, left, int(after, s)) };
+    bin(BinOp::Ge, left, path(n, s))
 }

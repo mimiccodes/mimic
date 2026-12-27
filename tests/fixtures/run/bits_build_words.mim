@@ -1,0 +1,32 @@
+module main
+
+// A binary built of fixed-width fields is stored a word at a time (2, 4 or
+// 8 bytes, each word its bytes shifted into place): fields of 4, 13, 16 and
+// 32 bits, little-endian ones, fields across a word's edge, runs of 1, 3,
+// 11 and 18 bytes between `bytes` segments of 0 to 11 bytes; the bytes are
+// the same as written one at a time.
+
+fn hdr(i: i64) -> [u8] {
+    let a = i & 15
+    let f = i * 977 & 8191
+    let w = i * 40503 & 65535
+    let d = i * 2654435761 & 0xFFFFFFFF
+    ⟪a: 4, 3: 3, f: 13, 0: 4, w: 16, d: u32, w: u16le, d: u32le, a: 4, f: 13, 1: 7⟫
+}
+
+fn runs(i: i64) -> [u8] {
+    let xs: [u8] = ⍳ (i % 4) ¨ (k => k * 3 + 1)
+    ⟪(i & 255): 8, xs: bytes, (i * 31 & 65535): 16, (i & 1): 1, (i * 7 & 127): 7, xs: bytes,
+     (i * 11 & 0xFFFFFF): 24, (i * 13): 64, xs: bytes, (i & 0xFFFF): 16, (i * 5 & 0xFFFFFFFFFF): 40, 9: 8⟫
+}
+
+fn main() {
+    for i in [0, 1, 6, 255, 4097, 123456789] {
+        print(bytes::hex(hdr(i)))
+        print(bytes::hex(runs(i)))
+    }
+    for n in 1 ‥ 12 {
+        let b: [u8] = ⍳ n ¨ (k => (k * 37 + n) & 255)
+        print(bytes::hex(⟪b: bytes, n: 8⟫))
+    }
+}

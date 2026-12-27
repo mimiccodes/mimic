@@ -1,0 +1,31 @@
+module main
+
+// Lists of lists of numbers bound where lists of lists of other numbers
+// are declared: each row converted where it is bound (it was not: `let rs:
+// [[u8]] = rows(3)` of an `[[i64]]` kept rows of i64, and reading one as
+// bytes stopped the program), at a `let`, an argument and a record field.
+
+type Img = { rows: [[u8]], w: i64 }
+
+fn rows(n) {
+    ⍳ n ¨ (i => [i, i + 1, 2 * i])
+}
+
+fn first(b: [u8]) -> i64 {
+    b[0] + b[1] + b[2]
+}
+
+fn total(rs: [[u8]]) -> i64 {
+    +/ (rs ¨ first)
+}
+
+fn main() {
+    let rs: [[u8]] = rows(3)
+    print(first(rs[2]))
+    print(total(rs))
+    print(total(rows(5)))
+    let img = Img { rows: rows(2), w: 3 }
+    print(first(img.rows[1]))
+    let none: [[u8]] = rows(0)
+    print(≢ none)
+}

@@ -5473,6 +5473,65 @@ mim_val *mim_vec_as(mim_val *v, int32_t dtype) {
     return r;
 }
 
+/* A list bound where a list of numbers of `dtype` is declared, `depth`
+ * lists deep (`[u8]`: 1, `[[u8]]`: 2), from a value of another or unknown
+ * kind (`let rs: [[u8]] = rows(3)` of an `[[i64]]`, an untyped function's
+ * result): each list converted as mim_vec_as converts it, row by row, and
+ * checked to be such a list, or the program stops here, at the binding. A
+ * value that passes is what the reads of a typed list rely on. Returns a
+ * new reference; `v` stays the caller's. */
+static mim_val *matrix_rows(const mim_val *m);
+mim_val *mim_list_as(mim_val *v, int32_t dtype, int32_t depth, const char *what) {
+    if (depth <= 1) {
+        mim_val *r = mim_vec_as(v, dtype);
+        if (!r || r->rank != 1 || r->dtype != dtype) {
+            char buf[256];
+            const char *want = dtype == MIM_U8 ? "[u8]" : dtype == MIM_F64 ? "[f64]" : dtype == MIM_BOOL ? "[bool]" : dtype == MIM_I64 ? "[i64]" : "a list of numbers";
+            snprintf(buf, sizeof buf, "%s: expected %s, found %s", what ? what : "value", want, r ? dtname(r) : "()");
+            mim_panic(buf);
+        }
+        return r;
+    }
+    mim_val *src = v;
+    int own = 0;
+    /* (a matrix of numbers: as a list of its rows) */
+    if (v && v->rank == 2 && IS_NUMDT(v->dtype)) {
+        src = matrix_rows(v);
+        own = 1;
+    }
+    /* (an empty list of numbers, `[]`: no rows) */
+    if (src && src->rank == 1 && src->len == 0 && IS_NUMDT(src->dtype)) {
+        if (!own) mim_retain(src);
+        return src;
+    }
+    if (!src || src->rank != 1 || src->dtype != MIM_BOXED) {
+        char buf[256];
+        snprintf(buf, sizeof buf, "%s: expected a list of lists, found %s", what ? what : "value", src ? dtname(src) : "()");
+        mim_panic(buf);
+    }
+    int64_t n = src->len;
+    mim_val **rows = (mim_val **)src->data;
+    mim_val *out = NULL;
+    for (int64_t k = 0; k < n; k++) {
+        mim_val *r = mim_list_as(rows[k], dtype, depth - 1, what);
+        if (r != rows[k] && !out) {
+            out = alloc(MIM_BOXED, 1, n);
+            for (int64_t j = 0; j < k; j++) {
+                mim_retain(rows[j]);
+                ((mim_val **)out->data)[j] = rows[j];
+            }
+        }
+        if (out) ((mim_val **)out->data)[k] = r;
+        else mim_release(r);
+    }
+    if (!out) {
+        if (!own) mim_retain(src);
+        return src;
+    }
+    if (own) mim_release(src);
+    return out;
+}
+
 /* A scalar as f32 or i32 (a `let x: f32 = …` or an f32 field): rounded to
  * f32; i32 stops the program on a value it cannot hold. */
 static mim_val *cplx_scalar_as(mim_val *v, int32_t dtype);

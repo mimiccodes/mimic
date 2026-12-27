@@ -1180,7 +1180,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     // (a list of other numbers wanted as bytes, or bytes as i64s: converted)
                     let et = self.ty_of(e);
-                    if matches!((et, ty), (Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _), Ty::Arr(El::U8, _)) | (Ty::Arr(El::U8 | El::I32 | El::Int(_), _), Ty::Arr(El::I64 | El::F64, _))) {
+                    if matches!((et, ty), (Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _), Ty::Arr(El::U8, _)) | (Ty::Arr(El::U8 | El::I32 | El::Int(_), _), Ty::Arr(El::I64 | El::F64, _)))
+                        || crate::list_conv(et, ty).is_some_and(|(_, d)| d >= 2 || crate::dynish(et))
+                    {
                         self.convert_slot(out, et, ty, "value")?
                     } else {
                         self.as_ty(out, ty, "value")?
@@ -1620,9 +1622,10 @@ impl<'ctx> Cg<'ctx, '_> {
                 // [x, y]`): each number checked to be a byte and stored
                 Op::Join(ps) if !ps.is_empty() && ps.iter().all(|p| matches!(p, mimic_ir::Piece::Num(_))) && matches!(ty, Ty::Arr(El::U8, _)) => {
                     let i64t = self.ctx.i64_type();
-                    let i8t = self.ctx.i8_type();
                     let out = self.alloc_vec(crate::fuse::dtype_of(El::U8), i64t.const_int(ps.len() as u64, false))?;
                     let data = self.data_of(out)?.into_pointer_value();
+                    // (each checked in order, then stored a word at a time)
+                    let mut xs = Vec::new();
                     for (k, p) in ps.iter().enumerate() {
                         let mimic_ir::Piece::Num(x) = *p else { unreachable!() };
                         let x = self.to_i64(get(vals, x)?)?;
@@ -1635,10 +1638,9 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.call_rt("mim_byte_fail", &[x.into(), i64t.const_int(k as u64, false).into()])?;
                         self.b.build_unreachable().s()?;
                         self.b.position_at_end(ok);
-                        let at = unsafe { self.b.build_in_bounds_gep(i8t, data, &[i64t.const_int(k as u64, false)], "").s()? };
-                        let st = self.b.build_store(at, self.b.build_int_truncate(x, i8t, "").s()?).s()?;
-                        self.tbaa(st, "elem")?;
+                        xs.push(x);
                     }
+                    self.store_bytes(data, i64t.const_zero(), &xs)?;
                     out
                 }
                 Op::Join(ps) if !ps.is_empty() && ps.iter().all(|p| matches!(p, mimic_ir::Piece::Num(_))) && !matches!(ty, Ty::Arr(El::U8, _)) => {
@@ -1730,7 +1732,14 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     let mut at = i64t.const_zero();
                     let (mut li, mut mi) = (0, 0);
+                    // (a run of numbers: each checked in order, then stored
+                    // a word at a time when the run ends)
+                    let mut run: Vec<IntValue<'ctx>> = Vec::new();
                     for (k, p) in ps.iter().enumerate() {
+                        if !matches!(p, mimic_ir::Piece::Num(_)) && !run.is_empty() {
+                            at = self.store_bytes(data, at, &run)?;
+                            run.clear();
+                        }
                         match *p {
                             mimic_ir::Piece::Map(_) => {
                                 at = self.b.build_int_add(at, maps[mi].2, "").s()?;
@@ -1746,9 +1755,7 @@ impl<'ctx> Cg<'ctx, '_> {
                                 self.call_rt("mim_byte_fail", &[x.into(), i64t.const_int(k as u64, false).into()])?;
                                 self.b.build_unreachable().s()?;
                                 self.b.position_at_end(ok);
-                                let ptr = unsafe { self.b.build_in_bounds_gep(i8t, data, &[at], "").s()? };
-                                self.b.build_store(ptr, self.b.build_int_truncate(x, i8t, "").s()?).s()?;
-                                at = self.b.build_int_add(at, i64t.const_int(1, false), "").s()?;
+                                run.push(x);
                             }
                             mimic_ir::Piece::Whole(_) | mimic_ir::Piece::Part(..) => {
                                 let (lp, n, from) = lists[li];
@@ -1788,6 +1795,9 @@ impl<'ctx> Cg<'ctx, '_> {
                             }
                             _ => unreachable!(),
                         }
+                    }
+                    if !run.is_empty() {
+                        self.store_bytes(data, at, &run)?;
                     }
                     out
                 }
@@ -2281,6 +2291,48 @@ impl<'ctx> Cg<'ctx, '_> {
     /// Element `i` of a list of records, texts or lists (lent): its
     /// index checked against the length (out of range stops the program,
     /// as any index does).
+    /// Bytes `xs` (each already checked to be one) stored from `data[at]`
+    /// on, eight, four or two at a time where they fill a word: each word
+    /// the bytes shifted into their places and or-ed, stored once (a
+    /// binary's fields, `⟪len: 16, id: 32⟫`, written as C's `put16` and
+    /// `put32` write them; LLVM sees a field's bytes as its byte swap).
+    fn store_bytes(&mut self, data: PointerValue<'ctx>, at: IntValue<'ctx>, xs: &[IntValue<'ctx>]) -> R<IntValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let i8t = self.ctx.i8_type();
+        let big = self.module.get_data_layout().as_str().to_bytes().first() == Some(&b'E');
+        let mut at = at;
+        let mut k = 0;
+        while k < xs.len() {
+            let w = [8usize, 4, 2, 1].into_iter().find(|w| *w <= xs.len() - k).unwrap_or(1);
+            let ptr = unsafe { self.b.build_in_bounds_gep(i8t, data, &[at], "").s()? };
+            let st = if w == 1 {
+                self.b.build_store(ptr, self.b.build_int_truncate(xs[k], i8t, "").s()?).s()?
+            } else {
+                let wt = match w {
+                    2 => self.ctx.i16_type(),
+                    4 => self.ctx.i32_type(),
+                    _ => self.ctx.i64_type(),
+                };
+                let mut word = wt.const_zero();
+                for j in 0..w {
+                    let byte = self.b.build_int_truncate(xs[k + j], i8t, "").s()?;
+                    let byte = self.b.build_int_z_extend(byte, wt, "").s()?;
+                    // (the byte at the lowest address: the word's low byte on
+                    // a little-endian machine, its high byte on a big-endian one)
+                    let place = if big { w - 1 - j } else { j };
+                    let byte = if place == 0 { byte } else { self.b.build_left_shift(byte, wt.const_int(8 * place as u64, false), "").s()? };
+                    word = self.b.build_or(word, byte, "").s()?;
+                }
+                self.b.build_store(ptr, word).s()?
+            };
+            st.set_alignment(1).map_err(|e| e.to_string())?;
+            self.tbaa(st, "elem")?;
+            at = self.b.build_int_add(at, i64t.const_int(w as u64, false), "").s()?;
+            k += w;
+        }
+        Ok(at)
+    }
+
     fn handle_at(&mut self, l: V<'ctx>, i: IntValue<'ctx>) -> R<V<'ctx>> {
         let i64t = self.ctx.i64_type();
         let p = self.basic(l).into_pointer_value();

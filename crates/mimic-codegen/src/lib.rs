@@ -3791,6 +3791,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_sized_len" => void.fn_type(&[self.ptr.into(), i64t, self.ptr.into()], false),
             "mim_sort_i64_small" | "mim_sort_f64_small" => void.fn_type(&[p, i64t], false),
             "mim_vec_as" => ptr.fn_type(&[p, i32t], false),
+            "mim_list_as" => ptr.fn_type(&[p, i32t, i32t, p], false),
             "mim_call" => ptr.fn_type(&[p, i32t, p], false),
             "mim_spawn" => ptr.fn_type(&[p, i32t, p], false),
             "mim_await" => ptr.fn_type(&[p], false),
@@ -5608,6 +5609,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     _ if !bytes_fused && matches!((self.ty_of(value), t), (Ty::Arr(El::U8 | El::I32 | El::Int(_), _), Ty::Arr(El::I64 | El::F64, _)) | (Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _), Ty::Arr(El::U8, _))) => {
                         self.convert_slot(v, self.ty_of(value), t, &what)?
                     }
+                    // (lists of lists of other numbers, `let rs: [[u8]] =
+                    // rows(3)`; a value of unknown type for a list of numbers)
+                    _ if !bytes_fused && list_conv(self.ty_of(value), t).is_some_and(|(_, d)| d >= 2 || dynish(self.ty_of(value))) => self.convert_slot(v, self.ty_of(value), t, &what)?,
                     _ => v,
                 };
                 let v = self.as_ty(v, t, &what)?;
@@ -8503,6 +8507,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 c
             } else if converts[i] {
                 self.convert_slot(v, Ty::Dyn, spec.params[i], &what)?
+            } else if let Some(&at) = k.1.get(i)
+                && list_conv(at, spec.params[i]).is_some_and(|(_, d)| d >= 2 || dynish(at))
+            {
+                // (lists of lists of other numbers for a parameter declared
+                // `[[u8]]`, a value of unknown type for a list of numbers)
+                self.convert_slot(v, at, spec.params[i], &what)?
             } else {
                 self.as_ty(v, spec.params[i], &what)?
             };
@@ -9073,6 +9083,19 @@ impl<'ctx> Cg<'ctx, '_> {
         // a list in registers made another in registers: element by element
         if let (Some((el, n)), V::A(..)) = (fixed(to), v) {
             return self.as_fixed(v, el, n, what);
+        }
+        // a list of lists of numbers from lists of other numbers, or a list
+        // of numbers from a value of unknown type: converted row by row and
+        // checked here, at the binding (mim_list_as), so a typed list's
+        // reads can rely on its kind
+        if let Some((dt, depth)) = list_conv(from, to)
+            && (depth >= 2 || dynish(from))
+        {
+            let b = self.boxed(v)?;
+            let w = self.cstring(what)?;
+            let r = self.call_rt_ptr("mim_list_as", &[self.basic(b).into(), self.i32c(dt), self.i32c(depth as i32), w.into()])?;
+            self.drop_tmp(b)?;
+            return self.as_ty(r, to, what);
         }
         // (an array of rank 2 or more: as a list of its elements)
         let (from, to_el) = match (from, to) {
@@ -12156,7 +12179,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         continue;
                     }
                     let (_, ft) = self.record_field(tid, n);
-                    let v = if matches!(ft, Ty::Arr(El::F64 | El::I64 | El::U8, _)) { self.convert_slot(v, self.ty_of(x), ft, &format!("field `{n}`"))? } else { v };
+                    let v = if matches!(ft, Ty::Arr(El::F64 | El::I64 | El::U8, _)) || list_conv(self.ty_of(x), ft).is_some() { self.convert_slot(v, self.ty_of(x), ft, &format!("field `{n}`"))? } else { v };
                     let v = self.own(self.boxed(v)?)?;
                     let old = self.b.build_load(self.ptr, fp, "old").s()?.into_pointer_value();
                     self.b.build_store(fp, self.basic(v)).s()?;
@@ -12301,7 +12324,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         _ => Ty::Dyn,
                     };
                     let v = if path_base { early[j] } else { self.expr(x)? };
-                    let v = if matches!(ft, Ty::Arr(El::F64 | El::I64 | El::U8, _)) { self.convert_slot(v, self.ty_of(x), ft, &format!("field `{n}`"))? } else { v };
+                    let v = if matches!(ft, Ty::Arr(El::F64 | El::I64 | El::U8, _)) || list_conv(self.ty_of(x), ft).is_some() { self.convert_slot(v, self.ty_of(x), ft, &format!("field `{n}`"))? } else { v };
                     let v = self.boxed(v)?;
                     cur = self.call_rt_ptr("mim_obj_with", &[self.basic(cur).into(), i64t.const_int(i as u64, false).into(), self.basic(v).into()])?;
                     self.drop_tmp(v)?;
@@ -13914,6 +13937,54 @@ fn has_cycle(f: inkwell::values::FunctionValue) -> bool {
         }
     }
     false
+}
+
+/// The element kind (runtime dtype) and depth of a list of numbers a
+/// declaration asks for (`[u8]`: U8, 1; `[[f64]]`: F64, 2), when a value of
+/// type `from` bound there must be converted: its numbers of another kind
+/// at the same depth, or of a type not known (`Dyn` anywhere in it).
+pub(crate) fn list_conv(from: Ty, to: Ty) -> Option<(i32, u32)> {
+    fn leaf(t: Ty) -> Option<(El, u32)> {
+        match t {
+            Ty::Arr(e @ (El::I64 | El::F64 | El::Bool | El::U8), _) => Some((e, 1)),
+            Ty::Arr(El::Rows(r), _) => leaf(types::rows_of(r)).map(|(e, d)| (e, d + 1)),
+            _ => None,
+        }
+    }
+    fn shape(t: Ty) -> Option<(El, u32)> {
+        match t {
+            Ty::Arr(El::Rows(r), _) => shape(types::rows_of(r)).map(|(e, d)| (e, d + 1)),
+            Ty::Arr(e, _) => Some((e, 1)),
+            _ => None,
+        }
+    }
+    if from == to {
+        return None;
+    }
+    let (el, depth) = leaf(to)?;
+    let dt = match el {
+        El::I64 => 0,
+        El::F64 => 1,
+        El::Bool => 2,
+        _ => 8,
+    };
+    if dynish(from) {
+        return Some((dt, depth));
+    }
+    match shape(from) {
+        Some((fe, fd)) if fd == depth && fe != el && matches!(fe, El::I64 | El::F64 | El::Bool | El::U8 | El::I32 | El::Int(_) | El::F32) => Some((dt, depth)),
+        _ => None,
+    }
+}
+
+/// A type whose lists' kinds are not known: `Dyn`, or a list holding it.
+pub(crate) fn dynish(t: Ty) -> bool {
+    match t {
+        Ty::Dyn => true,
+        Ty::Arr(El::Dyn, _) => true,
+        Ty::Arr(El::Rows(r), _) => dynish(types::rows_of(r)),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

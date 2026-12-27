@@ -1,0 +1,44 @@
+module main
+
+// Maps given to `[u8]` whose every value is proven a byte (a `& 255`
+// mask, a `% 256`, an index below a known count plus one, `i % 251` with
+// `i ≥ 0`, `(i × 7) & 0xff`) are stored with no check, short (written in
+// the function) or long (a kernel), alone or joined into a binary; the
+// bytes are the same as checked ones.
+
+fn packet(i: i64) -> [u8] {
+    let ihl = 5 + (i & 3)
+    let plen = i * 13 & 63
+    let opts: [u8] = ⍳ (4 * (ihl - 5)) ¨ (k => k + 1)
+    let payload: [u8] = ⍳ plen ¨ (k => (i + k) & 255)
+    ⟪4: 4, ihl: 4, plen: 8, opts: bytes, payload: bytes⟫
+}
+
+fn digest(b: [u8]) -> i64 {
+    let mut s = 0
+    for k in 0 ‥ ≢ b {
+        s = s * 31 + b[k] & 0xFFFFFF
+    }
+    s
+}
+
+fn main() {
+    // short: written in the function
+    print(bytes::hex(packet(1)))
+    print(bytes::hex(packet(6)))
+    // long: a kernel
+    let n = 5000
+    let a: [u8] = ⍳ n ¨ (i => i % 251)
+    let b: [u8] = ⍳ n ¨ (i => (i * 7) & 0xff)
+    let c: [u8] = ⍳ n ¨ (i => (i * 3 + 1000) % 256)
+    print(digest(a))
+    print(digest(b))
+    print(digest(c))
+    print(bytes::hex(a ↑ 6))
+    print(bytes::hex(⌽ (c ↑ 6)))
+    let mut t = 0
+    for i in 0 ‥ 1000 {
+        t += digest(packet(i))
+    }
+    print(t)
+}
