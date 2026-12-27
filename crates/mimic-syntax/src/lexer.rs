@@ -200,7 +200,7 @@ pub struct Token {
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
-    Lexer { src, pos: 0, line: 1, col: 1, out: Vec::new(), delims: Vec::new(), bits: Vec::new() }.run()
+    Lexer { src, pos: 0, line: 1, col: 1, out: Vec::new(), delims: Vec::new(), braces: Vec::new(), bits: Vec::new() }.run()
 }
 
 struct Lexer<'a> {
@@ -212,6 +212,9 @@ struct Lexer<'a> {
     /// The brackets open here, innermost last: true for a list written out
     /// (`[1 -1]`), false for an index, parentheses and braces
     delims: Vec<bool>,
+    /// For each of `delims`: whether it is a brace (`{`), where a line
+    /// ends a statement; in the others it does not
+    braces: Vec<bool>,
     /// The binaries open here, innermost last: the depth of `delims` just
     /// inside each, and whether it was written `<<` (closed by `>>`)
     bits: Vec<(usize, bool)>,
@@ -268,7 +271,10 @@ impl<'a> Lexer<'a> {
         if self.src[self.pos..].trim_start_matches([' ', '\t']).starts_with(')') {
             return false;
         }
-        !self.out.last().is_some_and(|t| {
+        // (inside parentheses or brackets a line does not end the
+        // expression: `(a⏎ << 4)` shifts)
+        let in_line = self.braces.last() == Some(&false);
+        !self.out.iter().rev().find(|t| !(in_line && t.tok == Tok::Newline)).is_some_and(|t| {
             matches!(
                 t.tok,
                 Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::Complex(..) | Tok::Str(_) | Tok::Interp(_) | Tok::True | Tok::False
@@ -279,6 +285,7 @@ impl<'a> Lexer<'a> {
 
     fn open_bits(&mut self, ascii: bool) -> Tok {
         self.delims.push(false);
+        self.braces.push(false);
         self.bits.push((self.delims.len(), ascii));
         Tok::BitsOpen
     }
@@ -286,6 +293,7 @@ impl<'a> Lexer<'a> {
     fn close_bits(&mut self) -> Tok {
         self.bits.pop();
         self.delims.pop();
+        self.braces.pop();
         Tok::BitsClose
     }
 
@@ -369,10 +377,12 @@ impl<'a> Lexer<'a> {
             '\n' => Tok::Newline,
             '(' => {
                 self.delims.push(false);
+                self.braces.push(false);
                 Tok::LParen
             }
             '{' => {
                 self.delims.push(false);
+                self.braces.push(true);
                 Tok::LBrace
             }
             // a `[` right after a name, `)`, `]` or `}` indexes; any other
@@ -380,10 +390,12 @@ impl<'a> Lexer<'a> {
             '[' => {
                 let index = self.out.last().is_some_and(|t| t.span.end == start.start && matches!(t.tok, Tok::Ident(_) | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::Str(_)));
                 self.delims.push(!index);
+                self.braces.push(false);
                 Tok::LBracket
             }
             ')' | ']' | '}' => {
                 self.delims.pop();
+                self.braces.pop();
                 while self.bits.last().is_some_and(|b| b.0 > self.delims.len()) {
                     self.bits.pop();
                 }

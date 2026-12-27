@@ -1,0 +1,11 @@
+// expect-panic: a u8 cannot hold 300
+module main
+
+// A number made narrower is checked where the `let` stands, even when only
+// a later branch reads it.
+fn go(x: i64) -> i64 {
+    let b: u8 = x
+    if x > 1000 { let c: i64 = b; c + 1 } else { 0 }
+}
+
+fn main() { print(go(300)) }
