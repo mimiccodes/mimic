@@ -880,9 +880,10 @@ pub module ui {
         // a list is keyed when its rows are (its first row tells)
         let keyed = if ≢ k1 == 0 or ≢ k2 == 0 { false } else { key_of(k1[0]) != "" and key_of(k2[0]) != "" }
         if keyed {
-            let keys1 = k1 ¨ key_of
-            let keys2 = k2 ¨ key_of
-            if same(keys1, keys2) { pairwise(k1, k2, path, ≢ k1) } else { keyed_diff(k1, k2, keys1, keys2, path) }
+            // rows kept from the last screen are the same rows, so the same
+            // keys: only the others' keys are read (a list of 10,000 rows with
+            // one changed read 20,000 keys at every frame)
+            if same_keys(k1, k2) { pairwise(k1, k2, path, ≢ k1) } else { keyed_diff(k1, k2, k1 ¨ key_of, k2 ¨ key_of, path) }
         } else if ≢ k1 == ≢ k2 {
             if any_text_differs(k1, k2) { whole_list(k2, path) } else { pairwise(k1, k2, path, ≢ k1) }
         } else if all_elems(k1) and all_elems(k2) {
@@ -956,8 +957,10 @@ pub module ui {
     }
 
     // two lists of text, equal as a whole (`==` on lists is elementwise)
-    fn same(a: [str], b: [str]) -> bool {
-        if ≢ a != ≢ b { false } else { ((⍳ ≢ a ¨ (i => if a[i] == b[i] { 0 } else { 1 })) ▷ +/) == 0 }
+    // the rows in the same order with the same keys: each row the very row
+    // of the last screen, or one with its key
+    fn same_keys[M](k1: [Node[M]], k2: [Node[M]]) -> bool {
+        if ≢ k1 != ≢ k2 { false } else { ((⍳ ≢ k1 ¨ (i => if identical(k1[i], k2[i]) { 0 } else if key_of(k1[i]) == key_of(k2[i]) { 0 } else { 1 })) ▷ +/) == 0 }
     }
 
     fn text_differs[M](a: Node[M], b: Node[M]) -> bool {
