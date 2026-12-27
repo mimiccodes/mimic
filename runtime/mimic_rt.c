@@ -896,8 +896,6 @@ static const uint8_t g_elsize[32] = {
 
 static inline size_t elsize(int dt) { return g_elsize[dt & 31]; }
 
-#define SMALL_BYTES 16 /* payload bytes (incl. NUL) served by the free list */
-#define MID_BYTES 64   /* a second free list: short vectors, small records, short strings */
 #define FREE_LIST_CAP (1 << 18) /* blocks per size class and thread; also in the compiler (release_fn) */
 #define MAX_SLOTS 257
 
@@ -907,9 +905,17 @@ static padded_count g_live_slots[MAX_SLOTS];
 static int g_next_slot = 0;
 /* Everything the allocator keeps per thread, in one place: one thread-local
  * lookup per allocation (each lookup is a call on some systems). Blocks are
- * kept in free lists by size class: payloads up to 16, 64 and 256 bytes. */
-#define SIZE_CLASSES 3
-static const size_t class_bytes[SIZE_CLASSES] = {SMALL_BYTES, MID_BYTES, 256};
+ * kept in free lists by size class: payloads of 16, 32, 48, … 256 bytes (16
+ * classes, 16 bytes apart), then 320, 384, 448, 512, 640, 768, 896 and 1024
+ * (a quarter apart). With classes of 16, 64 and 256 only, a value of 65
+ * bytes took a 256-byte block: headers' 400,000 packets of 40 to 127 bytes
+ * filled 113 MB, where their bytes are 34 MB, and each pass over them read
+ * three times the memory (2.5 times C's wall time for 1.22 times its
+ * instructions). The compiler's inline allocator serves the first 16. */
+#define SIZE_CLASSES 24
+#define INLINE_CLASSES 16 /* classes up to 256 bytes: also in the compiler (size_class_of) */
+#define POOL_MAX 1024     /* the largest class's payload */
+static const size_t class_bytes[SIZE_CLASSES] = {16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 320, 384, 448, 512, 640, 768, 896, 1024};
 
 typedef struct {
     mim_val *free[SIZE_CLASSES];
@@ -935,8 +941,8 @@ static padded_count *live_slot(void) { return live_of(&t_heap); }
  * release_fn mirror alloc and dealloc below for that case). A coroutine
  * never moves between threads, so the pointer stays right for the whole
  * call. The layout is shared with the compiler: keep them in step. */
-_Static_assert(SIZE_CLASSES == 3, "the compiler's inline allocator knows three size classes");
-_Static_assert(offsetof(heap_state, free_len) == 3 * sizeof(void *), "heap_state layout is shared with the compiler");
+_Static_assert(SIZE_CLASSES == 24 && INLINE_CLASSES == 16, "the compiler's inline allocator knows 24 size classes, the first 16 16 bytes apart");
+_Static_assert(offsetof(heap_state, free_len) == SIZE_CLASSES * sizeof(void *), "heap_state layout is shared with the compiler");
 _Static_assert(offsetof(padded_count, n) == 0, "padded_count layout is shared with the compiler");
 heap_state *mim_heap(void) {
     heap_state *h = &t_heap;
@@ -1328,7 +1334,10 @@ static void prof_start(const char *path) { (void)path; }
 
 /* The size class of a payload, or SIZE_CLASSES when it is bigger. */
 static inline int size_class(size_t bytes) {
-    return bytes <= SMALL_BYTES ? 0 : bytes <= MID_BYTES ? 1 : bytes <= 256 ? 2 : SIZE_CLASSES;
+    if (bytes <= 256) return bytes <= 16 ? 0 : (int)((bytes - 1) >> 4);
+    if (bytes <= 512) return 16 + (int)((bytes - 257) >> 6);
+    if (bytes <= POOL_MAX) return 20 + (int)((bytes - 513) >> 7);
+    return SIZE_CLASSES;
 }
 
 /* Payload bytes: vectors of 1-byte elements (text, bytes, truth values) get

@@ -768,7 +768,19 @@ static mim_val *grow_owned(mim_val *xs, int64_t n) {
             xs = r;
             xs->desc = (const mim_desc *)(uintptr_t)room;
         } else {
-            r = alloc(dt, xs->rank, n);
+            /* twice the bytes it had, when more than it needs: a list grown
+             * an element at a time crosses a class every 16 bytes, and was
+             * copied at each (its room recorded, so it is freed to that
+             * class and grown in place up to it) */
+            size_t want = 2 * old > need ? 2 * old : need;
+            int c_want = size_class(want) < SIZE_CLASSES ? size_class(want) : SIZE_CLASSES - 1;
+            size_t grown = class_bytes[c_want];
+            if (c_want > size_class(need)) {
+                r = alloc(dt, xs->rank, (int64_t)((grown - (es == 1)) / es));
+                r->desc = (const mim_desc *)(uintptr_t)grown;
+            } else {
+                r = alloc(dt, xs->rank, n);
+            }
             memcpy(r->data, xs->data, old);
             r->rc = xs->rc;
             free_block(&t_heap, xs);

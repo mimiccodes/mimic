@@ -1582,6 +1582,12 @@ fn tuple_takes(name: &str, body: &Expr) -> Vec<usize> {
     out
 }
 
+/// The runtime allocator's size classes (`SIZE_CLASSES` in mimic_rt.c,
+/// the length of `heap_state`'s two arrays), and how many of them, 16
+/// bytes apart up to 256, the inline allocator serves (`INLINE_CLASSES`).
+const SIZE_CLASSES: u32 = 24;
+const INLINE_CLASSES: u64 = 16;
+
 /// A list in registers this long or longer, read at an index known only
 /// when running, is read through a stack slot (a store of the list, one
 /// load) rather than a select per element: vm's 16-slot stack 0.18 s to
@@ -2490,17 +2496,40 @@ impl<'ctx> Cg<'ctx, '_> {
 
     fn heap_ty(&self) -> inkwell::types::StructType<'ctx> {
         let i32t = self.ctx.i32_type();
-        self.ctx.struct_type(&[self.ptr.array_type(3).into(), i32t.array_type(3).into(), self.ptr.into()], false)
+        self.ctx.struct_type(&[self.ptr.array_type(SIZE_CLASSES).into(), i32t.array_type(SIZE_CLASSES).into(), self.ptr.into()], false)
     }
 
-    /// The size class of a payload of `bytes` (0, 1, 2; 3: too big), as in
-    /// the runtime's size_class.
+    /// The size class of a payload of `bytes` served inline (0 … 15:
+    /// payloads of 16, 32, … 256 bytes, as the runtime's size_class gives
+    /// them), or [`INLINE_CLASSES`] past 256 bytes (the runtime's classes
+    /// up to 1 KB, and blocks of their own): `(max(bytes, 1) - 1) >> 4`.
     fn size_class_of(&self, b: &Builder<'ctx>, bytes: IntValue<'ctx>) -> R<IntValue<'ctx>> {
         let i64t = self.ctx.i64_type();
-        let le = |n: u64| b.build_int_compare(IntPredicate::ULE, bytes, i64t.const_int(n, false), "");
-        let c2 = b.build_select(le(256).s()?, i64t.const_int(2, false), i64t.const_int(3, false), "").s()?.into_int_value();
-        let c1 = b.build_select(le(64).s()?, i64t.const_int(1, false), c2, "").s()?.into_int_value();
-        Ok(b.build_select(le(16).s()?, i64t.const_zero(), c1, "").s()?.into_int_value())
+        let one = i64t.const_int(1, false);
+        let at_least = b.build_select(b.build_int_compare(IntPredicate::EQ, bytes, i64t.const_zero(), "").s()?, one, bytes, "").s()?.into_int_value();
+        let c = b.build_right_shift(b.build_int_sub(at_least, one, "").s()?, i64t.const_int(4, false), false, "").s()?;
+        let inline = b.build_int_compare(IntPredicate::ULE, bytes, i64t.const_int(256, false), "").s()?;
+        Ok(b.build_select(inline, c, i64t.const_int(INLINE_CLASSES, false), "class").s()?.into_int_value())
+    }
+
+    /// The payload bytes of the runtime's pool block that a value of
+    /// `bytes` payload bytes takes (16-byte steps to 256, then 64-byte steps
+    /// to 512 and 128-byte steps to 1 KB, as its class_bytes); 0 past them
+    /// (a block of its own, whose room the runtime records or asks for).
+    pub(crate) fn pool_room(&self, bytes: IntValue<'ctx>) -> R<IntValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let b = &self.b;
+        let one = i64t.const_int(1, false);
+        let at_least = b.build_select(b.build_int_compare(IntPredicate::EQ, bytes, i64t.const_zero(), "").s()?, one, bytes, "").s()?.into_int_value();
+        // rounded up to a multiple of `step` (a power of two)
+        let up = |step: u64| -> R<IntValue<'ctx>> {
+            let plus = b.build_int_add(at_least, i64t.const_int(step - 1, false), "").s()?;
+            b.build_and(plus, i64t.const_int(!(step - 1), false), "").s()
+        };
+        let le = |n: u64| b.build_int_compare(IntPredicate::ULE, at_least, i64t.const_int(n, false), "");
+        let r = b.build_select(le(1024).s()?, up(128)?, i64t.const_zero(), "").s()?.into_int_value();
+        let r = b.build_select(le(512).s()?, up(64)?, r, "").s()?.into_int_value();
+        Ok(b.build_select(le(256).s()?, up(16)?, r, "pool_room").s()?.into_int_value())
     }
 
     /// `_mimic_alloc_vec(heap, dtype, n)`: alloc (mimic_rt.c) for a vector,
@@ -2535,7 +2564,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let extra = b.build_int_z_extend(one, i64t, "").s()?;
             let bytes = b.build_int_add(b.build_int_mul(n, es, "").s()?, extra, "bytes").s()?;
             let c = self.size_class_of(&b, bytes)?;
-            let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(3, false), "").s()?;
+            let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(INLINE_CLASSES, false), "").s()?;
             // (a profiling build counts every allocation: the runtime's path)
             let fits = if self.profiling { self.ctx.bool_type().const_zero() } else { fits };
             b.build_conditional_branch(fits, pop, slow).s()?;
@@ -2637,7 +2666,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let len = b.build_load(i64t, b.build_struct_gep(vt, v, 3, "").s()?, "").s()?.into_int_value();
             let bytes = b.build_int_mul(len, i64t.const_int(8, false), "").s()?;
             let c = self.size_class_of(&b, bytes)?;
-            let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(3, false), "").s()?;
+            let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(INLINE_CLASSES, false), "").s()?;
             let zero = i32t.const_zero();
             let numfit = b.build_and(num, fits, "").s()?;
             let heap_bb = self.ctx.append_basic_block(f, "heap");
@@ -2648,7 +2677,7 @@ impl<'ctx> Cg<'ctx, '_> {
             } else {
                 b.build_call(self.rt("mim_heap"), &[], "heap").s()?.try_as_basic_value().basic().unwrap().into_pointer_value()
             };
-            // c < 3 is checked before the free-list length is read
+            // c < INLINE_CLASSES is checked before the free-list length is read
             let c_safe = b.build_select(fits, c, i64t.const_zero(), "").s()?.into_int_value();
             let lenp = unsafe { b.build_in_bounds_gep(ht, h, &[zero, i32t.const_int(1, false), c_safe], "").s()? };
             let fl = b.build_load(i32t, lenp, "").s()?.into_int_value();
@@ -2735,7 +2764,7 @@ impl<'ctx> Cg<'ctx, '_> {
             // its neighbour)
             let bytes = b.build_int_mul(len, i64t.const_int(self.size.get_bit_width() as u64 / 8, false), "").s()?;
             let c = self.size_class_of(&b, bytes)?;
-            let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(3, false), "").s()?;
+            let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(INLINE_CLASSES, false), "").s()?;
             let go = b.build_and(is_rows, fits, "").s()?;
             b.build_conditional_branch(go, rows_bb, slow).s()?;
             b.position_at_end(rows_bb);
@@ -7122,15 +7151,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let room_p = room.into_pointer_value();
         let room = self.b.build_ptr_to_int(room_p, i64t, "").s()?;
         // (none recorded: a text in a pool block, whose size its length
-        // gives, as the runtime's text_room reads it: pools of 16, 64 and
-        // 256 payload bytes, the NUL counted. pieces' `body + frags[k]`
-        // called the runtime for every piece)
+        // gives, as the runtime's text_room reads it: pool_room, the NUL
+        // counted. pieces' `body + frags[k]` called the runtime for every
+        // piece)
         let used = self.b.build_int_add(la, i64t.const_int(1, false), "used").s()?;
-        let mut pool = i64t.const_zero();
-        for cap in [256u64, 64, 16] {
-            let fits = self.b.build_int_compare(IntPredicate::ULE, used, i64t.const_int(cap, false), "").s()?;
-            pool = self.b.build_select(fits, i64t.const_int(cap, false), pool, "").s()?.into_int_value();
-        }
+        let pool = self.pool_room(used)?;
         let none = self.b.build_is_null(room_p, "").s()?;
         let room = self.b.build_select(none, pool, room, "room").s()?.into_int_value();
         // a text: dtype MIM_CHAR (3), rank 1
