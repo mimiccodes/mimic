@@ -59,6 +59,14 @@ impl mimic_ir::Hints for Cg<'_, '_> {
         lazy
     }
 
+    fn text_views(&mut self, body: &mimic_syntax::ast::Block) -> bool {
+        let saved = std::mem::take(&mut self.view_let_ids);
+        self.view_lets(body);
+        let any = !self.view_let_ids.is_empty();
+        self.view_let_ids.extend(saved);
+        any
+    }
+
     fn sink(&mut self, name: &str, value: &mimic_syntax::ast::Expr, rest: &[mimic_syntax::ast::Stmt], tail: Option<&mimic_syntax::ast::Expr>, scope: &[(String, mimic_ir::Ty)]) -> bool {
         let null = self.ptr.const_null();
         let locals = scope.iter().map(|(n, t)| crate::Local { name: n.clone(), slot: null, ty: checker_ty(*t), owned: false, mutable: false, moves: false, range: None }).collect();
@@ -1103,10 +1111,14 @@ impl<'ctx> Cg<'ctx, '_> {
                         // its last use: owned by the expression's slot, moved
                         // on where the old path can, released after it if not.
                         // (Not in `main`'s own body for a list of values on
-                        // the heap or a record: the process exits next and
+                        // the heap or a record read by an expression giving
+                        // a number or nothing: the process exits next and
                         // nothing there is freed; moved, the expression gave
-                        // back each of its values, `csv`'s 2 million fields)
+                        // back each of its values, `csv`'s 2 million fields.
+                        // One giving a list or a record takes it on, in place:
+                        // `ps ¨ step` changes each record where it is)
                         let exit_keep = self.ir_exit_top.contains(&(r as *const mimic_ir::Region as usize))
+                            && matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit | Ty::Int(_) | Ty::I32 | Ty::F32)
                             && matches!(ct, crate::Ty::Obj(_) | crate::Ty::Tup(_) | crate::Ty::Map(_) | crate::Ty::Arr(El::Str | El::Rows(_) | El::Obj(_) | El::Tup(_), _));
                         if *m && !exit_keep {
                             // (a value the IR counts as owned may be lent here: a

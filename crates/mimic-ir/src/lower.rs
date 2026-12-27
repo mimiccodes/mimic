@@ -450,6 +450,12 @@ fn function_with(
     if tail_loops && !crate::tail_loops_ok(&f, &mut |tid| l.hints.reg_record(tid)) {
         return Err(());
     }
+    // (only of expressions left to the old path, where the old path keeps
+    // texts as views, `url`'s `parts`: through the IR each text was made,
+    // 15% more instructions; left to it until the IR has text views)
+    if !crate::worth_as(&f, false) && l.hints.text_views(&decl.body) {
+        return Ok(miss("it only leaves expressions to the old path, which keeps its texts as views (not in the IR yet)"));
+    }
     // (a loop gathering its state with an associative operator: the IR
     // runs it over the cores, assoc.rs, which the old path does not)
     if !crate::worth(&f) && !crate::assoc::worth(&f, &mut |g| l.hints.pure_fn(g)) {
