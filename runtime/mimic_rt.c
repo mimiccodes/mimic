@@ -1358,6 +1358,8 @@ static inline size_t payload_bytes(int dtype, int64_t len) {
 #define HUGE_AFTER 4                 /* chunks of 256 KB first */
 static __thread int t_chunks[SIZE_CLASSES];
 #endif
+/* the part of this thread's last chunk of each class not yet handed out */
+static __thread char *t_carve[SIZE_CLASSES], *t_carve_end[SIZE_CLASSES];
 #define POOL_BATCH 4096
 typedef struct {
     int32_t lock;
@@ -1389,8 +1391,10 @@ static void pool_give(heap_state *h, int c) {
     h->free_len[c] = 0;
 }
 
-/* Fill this thread's empty list of class c: a batch from the pool, or a
- * new chunk. */
+static void carve(heap_state *h, int c);
+
+/* Fill this thread's empty list of class c: a batch from the pool, or
+ * blocks of its chunk. */
 static void refill(heap_state *h, int c) {
     block_pool *p = &g_pool[c];
     if (__atomic_load_n(&p->n, __ATOMIC_RELAXED) > 0) {
@@ -1412,26 +1416,44 @@ static void refill(heap_state *h, int c) {
         pool_unlock(p);
         if (k) return;
     }
+    carve(h, c);
+}
+
+/* Blocks of class c onto this thread's empty list, from its last chunk (a
+ * new one when that is used up). */
+static void carve(heap_state *h, int c) {
     size_t block = sizeof(mim_val) + class_bytes[c];
-    size_t nb = CHUNK_BYTES / block;
-    char *chunk = NULL;
+    if (!t_carve[c] || t_carve[c] + block > t_carve_end[c]) {
+        size_t nb = CHUNK_BYTES / block;
+        char *chunk = NULL;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    /* a thread past a megabyte of one size's blocks: chunks of 4 MB on 2 MB
-     * pages, as big blocks have (mim_big_pages). Each 4 KB of a chunk
-     * faulted on its first touch, the kernel zeroing it: brackets' 57 MB of
-     * texts and tuples, 8% of its time on Linux */
-    if (++t_chunks[c] > HUGE_AFTER) {
-        chunk = (char *)aligned_alloc(HUGE_CHUNK, HUGE_CHUNK * 2);
-        if (chunk) {
-            madvise(chunk, HUGE_CHUNK * 2, MADV_HUGEPAGE);
-            nb = HUGE_CHUNK * 2 / block;
+        /* a thread past a megabyte of one size's blocks: chunks of 4 MB on 2 MB
+         * pages, as big blocks have (mim_big_pages). Each 4 KB of a chunk
+         * faulted on its first touch, the kernel zeroing it: brackets' 57 MB of
+         * texts and tuples, 8% of its time on Linux */
+        if (++t_chunks[c] > HUGE_AFTER) {
+            chunk = (char *)aligned_alloc(HUGE_CHUNK, HUGE_CHUNK * 2);
+            if (chunk) {
+                madvise(chunk, HUGE_CHUNK * 2, MADV_HUGEPAGE);
+                nb = HUGE_CHUNK * 2 / block;
+            }
         }
-    }
 #endif
-    if (!chunk) chunk = (char *)malloc(nb * block);
-    if (!chunk) mim_panic("out of memory");
+        if (!chunk) chunk = (char *)malloc(nb * block);
+        if (!chunk) mim_panic("out of memory");
+        t_carve[c] = chunk;
+        t_carve_end[c] = chunk + nb * block;
+    }
+    /* a part of the chunk at a time (16 KB of blocks): a chunk linked whole
+     * touched all its pages, 256 KB for each size used once, which with 24
+     * classes was a millisecond of page faults for a small program */
+    size_t nb = (size_t)(t_carve_end[c] - t_carve[c]) / block, most = 16384 / block;
+    if (most < 8) most = 8;
+    if (nb > most) nb = most;
+    char *from = t_carve[c];
+    t_carve[c] = from + nb * block;
     for (size_t i = nb; i-- > 0;) {
-        mim_val *b = (mim_val *)(chunk + i * block);
+        mim_val *b = (mim_val *)(from + i * block);
         *(mim_val **)b = h->free[c];
         h->free[c] = b;
     }
@@ -1969,7 +1991,11 @@ static void dealloc(mim_val *v) { dealloc_in(&t_heap, v); }
 /* Give this thread's cached blocks to the shared pool (the thread ends). */
 static void free_list_drain(void) {
     heap_state *h = &t_heap;
-    for (int c = 0; c < SIZE_CLASSES; c++) pool_give(h, c);
+    for (int c = 0; c < SIZE_CLASSES; c++) {
+        /* (the rest of its chunks too, so they are not lost with it) */
+        while (t_carve[c] && t_carve[c] + sizeof(mim_val) + class_bytes[c] <= t_carve_end[c]) carve(h, c);
+        pool_give(h, c);
+    }
 }
 
 /* `let xs: [i64 × 81] = …`, a sized list longer than registers hold: its
