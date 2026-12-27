@@ -1,0 +1,27 @@
+module main
+
+// A `bytes(n)` segment followed by fixed segments is tested once, room for
+// its `n` bytes and the fixed ones after them together (`≢ b - at - after
+// >= n`): a binary one byte short does not match, nor does one whose `n`
+// is so large a sum would wrap past the largest number.
+
+fn split(d: [u8], k: i64) -> i64 {
+    match d {
+        ⟪tag: 8, body: bytes(k), a: 16, b: 8⟫ => tag + ≢ body * 1000 + a + b
+        ⟪_: 8, _: bytes⟫ => -1
+        _ => -1000
+    }
+}
+
+fn main() {
+    let d = bytes::from([7, 1, 2, 3, 0, 9, 5])
+    print(split(d, 3))
+    print(split(d, 4))
+    print(split(d, 2))
+    print(split(d, 0))
+    print(split(d, 9223372036854775807))
+    print(split(d, 9223372036854775806))
+    print(split(d, 9223372036854775805))
+    print(split(d, -1))
+    print(split(bytes::from([]), 0))
+}
