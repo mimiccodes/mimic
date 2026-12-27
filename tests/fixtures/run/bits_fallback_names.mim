@@ -1,0 +1,17 @@
+module main
+
+// The arm after a bit pattern does not see the pattern's names: `seven()`
+// is the function, not the field.
+fn seven() -> i64 { 7 }
+
+fn pick(d: [u8]) -> i64 {
+    match d {
+        ⟪seven: i64⟫ if seven > 10 => 100
+        _ => seven()
+    }
+}
+
+fn main() {
+    print(pick([0, 0, 0, 0, 0, 0, 0, 5]))
+    print(pick([0, 0, 0, 0, 0, 0, 0, 50]))
+}

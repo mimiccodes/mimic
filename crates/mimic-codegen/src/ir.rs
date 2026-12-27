@@ -4183,13 +4183,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.b.build_conditional_branch(a, more_bb, done).s()?;
             }
             self.b.position_at_end(more_bb);
-            let mark = (self.ir_len_ge.len(), self.ir_nonneg.len());
+            let mark = (self.ir_len_ge.len(), self.ir_nonneg.len(), self.ir_small.len());
             if !decided {
                 self.len_facts(f, cond_v, 0);
             }
             let b = self.ir_region(f, more, vals);
             self.ir_len_ge.truncate(mark.0);
             self.ir_nonneg.truncate(mark.1);
+            self.ir_small.truncate(mark.2);
             let b = b?;
             let b = self.truth(b)?;
             let more_end = self.b.get_insert_block().unwrap();
@@ -4220,13 +4221,14 @@ impl<'ctx> Cg<'ctx, '_> {
             self.b.position_at_end(bb);
             self.reg_recs.clone_from(&before);
             // (the lengths the condition tests, known in its `then`)
-            let mark = (self.ir_len_ge.len(), self.ir_nonneg.len());
+            let mark = (self.ir_len_ge.len(), self.ir_nonneg.len(), self.ir_small.len());
             if bb == then_bb {
                 self.len_facts(f, cond_v, 0);
             }
             let v = self.ir_region(f, region, vals);
             self.ir_len_ge.truncate(mark.0);
             self.ir_nonneg.truncate(mark.1);
+            self.ir_small.truncate(mark.2);
             let v = v?;
             if let Some(rr) = region.result.and_then(|x| self.reg_recs.get(&x.0)).cloned() {
                 if !self.terminated() {
@@ -4863,6 +4865,14 @@ impl<'ctx> Cg<'ctx, '_> {
                     if !gt && *op == mimic_syntax::ast::BinOp::Ge && self.ir_ranges0.get(&b.0).is_some_and(|r| r.0 >= 0) {
                         self.ir_nonneg.push(a.0);
                     }
+                    // `≢ d - at >= n` (`at` not negative): n at most a length
+                    if *op != mimic_syntax::ast::BinOp::Eq
+                        && let Some(Op::Bin(mimic_syntax::ast::BinOp::Sub, l, at)) = def_in(&f.body, a).map(|i| &i.op)
+                        && matches!(def_in(&f.body, *l).map(|i| &i.op), Some(Op::Len(_)))
+                        && self.nonneg(f, *at, 0)
+                    {
+                        self.ir_small.push(b.0);
+                    }
                     return;
                 };
                 let more = i64::from(gt);
@@ -4990,7 +5000,7 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// Whether `v` is never negative here: by its range, a test on the
-    /// path (`n >= 0`), or as a sum of such.
+    /// path (`n >= 0`), or as a sum of such that cannot wrap.
     fn nonneg(&self, f: &Function, v: mimic_ir::Val, depth: u32) -> bool {
         if self.ir_ranges0.get(&v.0).is_some_and(|r| r.0 >= 0) || self.ir_nonneg.contains(&v.0) {
             return true;
@@ -4999,14 +5009,44 @@ impl<'ctx> Cg<'ctx, '_> {
             return false;
         }
         match def_in(&f.body, v).map(|i| &i.op) {
-            Some(Op::Bin(mimic_syntax::ast::BinOp::Add, a, b)) => self.nonneg(f, *a, depth + 1) && self.nonneg(f, *b, depth + 1),
+            Some(Op::Bin(mimic_syntax::ast::BinOp::Add, a, b)) => {
+                self.nonneg(f, *a, depth + 1) && self.nonneg(f, *b, depth + 1) && self.upper(f, *a, depth + 1).zip(self.upper(f, *b, depth + 1)).is_some_and(|(x, y)| x.checked_add(y).is_some())
+            }
             _ => false,
+        }
+    }
+
+    /// The most `v` can be here, when known: by its range, its type (a
+    /// `u16`), as a length or at most one (`≢ d - at >= n`), or as a sum of
+    /// such. (A list holds fewer than 2^48 elements: no machine addresses
+    /// more.)
+    fn upper(&self, f: &Function, v: mimic_ir::Val, depth: u32) -> Option<i64> {
+        const LEN_MAX: i64 = 1 << 48;
+        if let Some(&(_, hi)) = self.ir_ranges0.get(&v.0) {
+            return Some(hi);
+        }
+        if self.ir_small.contains(&v.0) {
+            return Some(LEN_MAX);
+        }
+        if depth > 6 {
+            return None;
+        }
+        let i = def_in(&f.body, v)?;
+        match &i.op {
+            Op::Len(_) => Some(LEN_MAX),
+            Op::Bin(mimic_syntax::ast::BinOp::Add, a, b) => self.upper(f, *a, depth + 1)?.checked_add(self.upper(f, *b, depth + 1)?),
+            _ => match i.ty {
+                mimic_ir::Ty::Int(k) if k.signed() => Some((1i64 << (k.width() - 1)) - 1),
+                mimic_ir::Ty::Int(k) if k.width() < 64 => Some((1i64 << k.width()) - 1),
+                _ => None,
+            },
         }
     }
 
     /// Whether index `k` of list `l` is below a length the path has tested
     /// (and not negative): `d[3]` where `≢ d >= 20`, `d[at + 3]` where
-    /// `≢ d >= at + 20` and `at` is not negative.
+    /// `≢ d >= at + 20` and `at` is not negative nor so large `at + 20`
+    /// wraps.
     fn index_below_len(&self, f: &Function, l: mimic_ir::Val, k: mimic_ir::Val) -> bool {
         let facts: Vec<(Option<u32>, i64)> = self.ir_len_ge.iter().filter(|x| x.0 == l.0).map(|x| (x.1, x.2)).collect();
         if facts.is_empty() {
@@ -5019,7 +5059,9 @@ impl<'ctx> Cg<'ctx, '_> {
             return true;
         }
         let Some((s, d)) = self.plus_const(f, k) else { return false };
-        d >= 0 && facts.iter().any(|&(fs, n)| fs == Some(s.0) && d < n) && self.nonneg(f, s, 0)
+        // (and `at + 20` cannot wrap past the largest number, which would
+        // make the test pass whatever the length)
+        d >= 0 && self.nonneg(f, s, 0) && self.upper(f, s, 0).is_some_and(|hi| facts.iter().any(|&(fs, n)| fs == Some(s.0) && d < n && hi.checked_add(n).is_some()))
     }
 }
 

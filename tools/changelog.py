@@ -9,7 +9,18 @@ another never touch the same lines:
     - What a user sees, as it would read in CHANGELOG.md.
 
 The first line names the section of **Unreleased** (Added, Changed or
-Fixed); the rest goes in as written, one or more `- ` entries.
+Fixed); the rest goes in as written, one or more `- ` entries. A fragment
+that belongs in several sections says each on a line of its own, bare, and
+its entries go under the last one named:
+
+    Added
+    - A new thing.
+
+    Fixed
+    - An old thing that no longer breaks.
+
+A section word that is not alone on its line (`Changed:`, `Fixed -`) is
+refused, as is an entry before the first header or text that is not an entry.
 
 A change that also moves a row of a table in docs/gaps.md or docs/versions.md
 says so after its entries, under a line `Gaps` (or `Audit`), so the tables
@@ -91,16 +102,44 @@ def apply_edit(texts, edit):
     return None
 
 
+def split_sections(body):
+    """([(section, entries text)], errors) of a fragment's text before its `Gaps`.
+
+    A line that is a section word alone starts a block; lines before the first
+    header or text outside an entry are errors, as is a section word that
+    is not alone on its line."""
+    blocks, errs, cur = [], [], None
+    for l in body.splitlines():
+        t = l.strip()
+        if not t:
+            if cur is not None:
+                cur[1].append("")
+            continue
+        if l.rstrip() in SECTIONS:
+            cur = (l.rstrip(), [])
+            blocks.append(cur)
+        elif re.match(r"^(%s)\b" % "|".join(SECTIONS), t) and not t.startswith("- "):
+            errs.append(f"{t!r}: a section word starts a line only alone (`Added`, `Changed` or `Fixed`); inside entries write it after `- `")
+        elif cur is None:
+            errs.append(f"{t!r}: before the first section line ({', '.join(SECTIONS)})")
+        elif t.startswith("- ") or l[0] in " \t":
+            cur[1].append(l)
+        else:
+            errs.append(f"{t!r}: an entry must start with `- `")
+    return [(s, "\n".join(ls).strip()) for s, ls in blocks], errs
+
+
 def fragments():
-    """(path, section, body, table edits) for each fragment, in file-name order."""
+    """(path, [(section, entries)], table edits) for each fragment, in file-name order."""
     out, bad = [], []
     for p in sorted(CHANGES.glob("*.md")):
         if p.name == "README.md":
             continue
         rel = p.relative_to(ROOT)
-        lines = p.read_text(encoding="utf-8").strip().splitlines()
-        section = lines[0].strip() if lines else ""
-        body, table = split_tables("\n".join(lines[1:]).strip())
+        text = p.read_text(encoding="utf-8").strip()
+        body, table = split_tables(text)
+        blocks, errs = split_sections(body)
+        bad += [f"{rel}: {e}" for e in errs]
         edits = []
         for l in table:
             e = parse_edit(l)
@@ -108,14 +147,16 @@ def fragments():
                 bad.append(f"{rel}: {e}")
             else:
                 edits.append(e)
-        if section not in SECTIONS:
-            bad.append(f"{rel}: the first line must be one of {', '.join(SECTIONS)} (is {section!r})")
-        elif body and not body.startswith("- "):
+        if errs:
+            continue
+        if not blocks:
+            bad.append(f"{rel}: the first line must be one of {', '.join(SECTIONS)}")
+        elif any(b and not b.startswith("- ") for _, b in blocks):
             bad.append(f"{rel}: the entry must start with `- `")
-        elif not body and not table:
+        elif not any(b for _, b in blocks) and not table:
             bad.append(f"{rel}: the entry must start with `- `")
         else:
-            out.append((p, section, body, edits))
+            out.append((p, blocks, edits))
     return out, bad
 
 
@@ -123,7 +164,7 @@ def tables(frags):
     """The tables' texts with every fragment's edits applied, and the errors."""
     texts = {f: (ROOT / "docs" / f"{f}.md").read_text(encoding="utf-8") for f in TABLE_FILES}
     bad = []
-    for p, _, _, edits in frags:
+    for p, _, edits in frags:
         for e in edits:
             err = apply_edit(texts, e)
             if err:
@@ -142,7 +183,7 @@ def gather(text, frags):
     end = start + nxt.start() if nxt else len(text)
     part = text[start:end]
     for section in reversed(SECTIONS):
-        bodies = [b for _, s, b, _ in frags if s == section and b]
+        bodies = [b for _, bl, _ in frags for s, b in bl if s == section and b]
         if not bodies:
             continue
         add = "\n".join(bodies) + "\n"
@@ -178,7 +219,7 @@ def main():
     CHANGELOG.write_text(gather(text, frags), encoding="utf-8")
     for f, t in texts.items():
         (ROOT / "docs" / f"{f}.md").write_text(t, encoding="utf-8")
-    for p, _, _, _ in frags:
+    for p, _, _ in frags:
         p.unlink()
     print(f"gathered {len(frags)} changelog fragment(s) into CHANGELOG.md")
 

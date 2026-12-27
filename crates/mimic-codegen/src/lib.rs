@@ -407,6 +407,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         ir_ranges0: std::collections::HashMap::new(),
         ir_len_ge: Vec::new(),
         ir_nonneg: Vec::new(),
+        ir_small: Vec::new(),
         ir_kinded: Vec::new(),
         ir_loops: Default::default(),
         ir_tuples: std::collections::HashMap::new(),
@@ -1068,6 +1069,9 @@ struct Cg<'ctx, 'p> {
     ir_len_ge: Vec<(u32, Option<u32>, i64)>,
     /// values known not to be negative on that path (`if n >= 0 { … }`)
     ir_nonneg: Vec<u32>,
+    /// values known to be at most a list's length on that path (`if ≢ d -
+    /// at >= n { … }`, `at` not negative): no sum of a few of them wraps
+    ir_small: Vec<u32>,
     /// lists whose kind an element read has checked earlier on the path:
     /// the reads after it check only the index (so bytes read one after
     /// another stay in one block, and LLVM joins them into one load)

@@ -1,0 +1,11 @@
+module main
+
+// Inside parentheses a line does not end the expression: `<<` on the next
+// line shifts, as before binaries were written `<<…>>`.
+fn main() {
+    let a = 1
+    let v = (a
+        << 4)
+    print(v)
+    print(<<v: 8>>)
+}

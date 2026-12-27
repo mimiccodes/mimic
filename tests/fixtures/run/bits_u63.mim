@@ -1,0 +1,7 @@
+module main
+
+// A `u63` segment holds every number that is not negative.
+fn main() {
+    print(⟪5: u63, 1: 1⟫)
+    print(⟪9223372036854775807: u63, 0: 1⟫)
+}
