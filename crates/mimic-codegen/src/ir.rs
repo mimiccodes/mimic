@@ -282,6 +282,7 @@ pub(crate) fn checker_ty(t: mimic_ir::Ty) -> Ty {
         mimic_ir::Ty::Bool => Ty::Bool,
         mimic_ir::Ty::Int(k) => Ty::int(k),
         mimic_ir::Ty::F32 => Ty::F32,
+        mimic_ir::Ty::Cplx(c64) => if c64 { Ty::C64 } else { Ty::C128 },
         mimic_ir::Ty::Agg(t) | mimic_ir::Ty::List(t) | mimic_ir::Ty::Rec(t) | mimic_ir::Ty::Parts(t) => t,
         // (a text view: its bytes and length, read as a text)
         mimic_ir::Ty::View => Ty::Arr(El::Char, 0),
@@ -1074,6 +1075,9 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.wrap_to(r, ty)?
                     }
                 }
+                // a complex number on either side: in registers, as the old
+                // path does (+ - × ÷ give one, == ≠ a truth value)
+                Op::Bin(op, a, b) if matches!(i.ty, mimic_ir::Ty::Cplx(_)) || matches!(get(vals, *a)?, V::C(..)) || matches!(get(vals, *b)?, V::C(..)) => self.cplx_binary(*op, get(vals, *a)?, get(vals, *b)?, ty)?,
                 Op::Bin(op, a, b) => {
                     // `div`, `%`: a dividend not negative and a positive
                     // divisor, known by their ranges: a plain division
