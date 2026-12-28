@@ -1,0 +1,60 @@
+// Texts only looked into, kept as views in the Mimic IR as the old path
+// keeps them: `let rest = after(u, "://")` is the bytes and length of a
+// part of `u`, never made; read by `≢`, `slice` and calls of functions
+// over views. What a view points into lives on until its last read: a
+// parameter, a text the function made (`line`, made here and read only
+// through its views after), a constant.
+module main
+
+fn before(s: str, sep: str) -> str {
+    let at = find(s, sep) else { return s }
+    slice(s, 0, at)
+}
+
+fn after(s: str, sep: str) -> str {
+    let at = find(s, sep) else { return "" }
+    slice(s, at + ≢ sep, ≢ s)
+}
+
+fn num(s: str) -> i64 {
+    let n = parse_int(s) else { return 0 }
+    n
+}
+
+// [port, host length, path length, id]
+fn parts(u: str) -> [i64] {
+    let rest = after(u, "://")
+    let authority = before(rest, "/")
+    let host = before(authority, ":")
+    let port = num(after(authority, ":"))
+    let path = slice(rest, ≢ authority, ≢ rest)
+    let id = num(after(path, "id="))
+    [port (≢ host) (≢ path) id]
+}
+
+// a text made here, then only read through its views
+fn made(i: i64) -> i64 {
+    let line = "key{i}=value{i * 7}"
+    let k = before(line, "=")
+    let v = after(line, "=")
+    ≢ k * 1000 + num(after(v, "value"))
+}
+
+// views of a constant, and in a loop's body
+fn total(n: i64) -> i64 {
+    let mut s = 0
+    for i in 0 ‥ n {
+        let w = after("alpha:beta:gamma", ":")
+        let x = before(w, ":")
+        s += ≢ x + i
+    }
+    s
+}
+
+fn main() {
+    print(parts("https://host.example.com:8080/items/7?id=42"))
+    print(parts("http://h/p"))
+    print(parts("nothing"))
+    print(⍳ 4 ¨ made)
+    print(total(5))
+}

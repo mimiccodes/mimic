@@ -1,0 +1,65 @@
+module main
+
+// Lists of whole numbers the compiler proves to hold bytes only are stored
+// as bytes in an optimised build: `let`s, parameters and results. They are
+// the same numbers: element arithmetic is an i64's, whole-list arithmetic
+// gives i64s, printing and `≡` are the same, and lists of bytes and of
+// i64 mix in `concat`, `push`, maps, slices, sorts and loops. Every line is
+// the same in a debug build (which keeps i64s), an optimised one and
+// with MIMIC_IR=0.
+
+fn twice(xs: [i64]) -> [i64] { xs ¨ (x => (x * 2) % 256) }
+fn total(xs: [i64]) -> i64 { xs ▷ +/ }
+fn shout(xs: [i64]) -> [i64] { xs ¨ (x => x * 1000) }
+fn early(xs: [i64], k: i64) -> [i64] {
+    if k > 3 { return xs ¨ (x => x & 15) }
+    xs ↑ 3
+}
+
+// a result made of literal lists and a parameter handed lists that are not
+// stored as bytes: kept as i64s (converted at every call otherwise)
+fn pieces(c: i64) -> [i64] {
+    if c < 128 { [c] } else { [192 | c >> 6, 128 | c & 63] }
+}
+fn count_high(s: (i64, i64), b: [i64]) -> (i64, i64) {
+    let (i, n) = s
+    (i + 1, n + (if b[i] >= 128 { 1 } else { 0 }))
+}
+
+// a list of bytes stored in a record's field of i64s at every step: kept
+// as i64s (converted at every store otherwise)
+type Cars = { t: i64, v: [i64] }
+fn drive(c: Cars) -> Cars {
+    let speeds = ⍳ (≢ c.v) ¨ (i => (c.v[i] + i + c.t) % 6)
+    { c with t: c.t + 1, v: speeds }
+}
+
+fn main() {
+    let n = 1000
+    let a = ⍳ n ¨ (i => i % 251)
+    let b = twice(a)
+    print("{total(a)} {total(b)} {a[300]} {b[300]} {a[250] * 1000} {a[0] - 300}")
+    print("{(a + 300) ▷ ⌈/} {(a * a) ▷ +/} {shout(b)[7]}")
+    print("{a ↑ 5} {b ↓ 995} {a[10 ‥ 14]}")
+    print("{a ≡ (⍳ n ¨ (i => i % 251))} {(a ↑ 3) ≡ [0 1 2]}")
+    let c = concat(a ↑ 3, [1000 2000])
+    let d = push(b ↑ 2, 999)
+    print("{c} {d} {≢ concat(a, b)}")
+    print("{sort(b ↑ 8)} {reverse(a ↑ 4)} {early(a ↑ 6, 5)} {early(a ↑ 6, 1)}")
+    let e = a ▷ evolve(3, s => s ¨ (x => (x * 3 + 1) % 200))
+    print("{e ↑ 4} {total(e)}")
+    let f = flatten(⍳ 4 ¨ (i => [i, i * 2]))
+    print("{f} {f ▷ +/}")
+    let w = ⍳ 6 ¨ (i => i * 100)
+    print("{w} {total(w)}")
+    let bs = flatten(⍳ 300 ¨ (i => pieces((i * 7) % 250)))
+    let cut = if (≢ bs) % 2 == 0 { bs ↓ ¯1 } else { bs }
+    let (_, high) = (0, 0) ▷ settle(s => count_high(s, cut), s => s.0 == ≢ cut)
+    print("{≢ bs} {≢ cut} {high} {bs ▷ +/}")
+    let cars = Cars { t: 0, v: ⍳ 8 ¨ (_ => 0) } ▷ evolve(5, drive)
+    print("{cars.v} {cars.v ▷ +/}")
+    // a list of bytes, used once inside another list's arithmetic
+    let xs = ⍳ 10
+    let ds = xs ↓ 2
+    print(ds × ds ▷ +/)
+}
