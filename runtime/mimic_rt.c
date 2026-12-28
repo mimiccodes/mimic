@@ -1928,6 +1928,21 @@ static void release_task(void *c) {
     release_all(j->items, j->n);
 }
 
+/* The handles among the fields of records stored flat (MIM_RECS) released
+ * (each through its own release: a list of records nested in a record of
+ * such a list is a level of the data, not of a chain). */
+static __attribute__((noinline)) void recs_drop(mim_val *v) {
+    const mim_desc *d = v->desc;
+    int64_t nf = d ? d->nfields : 0;
+    if (nf <= 0) return;
+    uint64_t raw = d->raw;
+    mim_val **hs = (mim_val **)v->data;
+    for (int64_t i = 0, f = 0; i < v->len; i++, f = f + 1 == nf ? 0 : f + 1) {
+        if (f < 64 && (raw >> f) & 1) continue; /* a number, not a handle */
+        if (hs[i]) mim_release(hs[i]);
+    }
+}
+
 /* Free values whose last reference is gone, and everything only they held:
  * depth-first with a stack of its own (any depth of nesting). A big release
  * (a large tree) shares its pending subtrees out to the fork-join pool. */
@@ -1953,12 +1968,17 @@ static void release_all(mim_val **items, int64_t n) {
     while (top > 0) {
         mim_val *v = st[--top];
         mim_val **hs = (mim_val **)v->data;
-        uint64_t raw = (v->dtype == MIM_OBJ || v->dtype == MIM_RECS) && v->desc ? v->desc->raw : 0;
-        /* (records stored flat: the field of each slot) */
-        int64_t per = v->dtype == MIM_RECS && v->desc && v->desc->nfields > 0 ? v->desc->nfields : 0;
-        for (int64_t i = 0; i < v->len; i++) {
-            int64_t f = per ? i % per : i;
-            if (f < 64 && (raw >> f) & 1) continue; /* a number, not a handle */
+        uint64_t raw = v->dtype == MIM_OBJ && v->desc ? v->desc->raw : 0;
+        int64_t len = v->len;
+        /* (records stored flat: their handles let go by recs_drop, none
+         * walked here; the walk of every other value stays as it was, a
+         * field counter in it cost `tree` 11% more instructions) */
+        if (__builtin_expect(v->dtype == MIM_RECS, 0)) {
+            recs_drop(v);
+            len = 0;
+        }
+        for (int64_t i = 0; i < len; i++) {
+            if (i < 64 && (raw >> i) & 1) continue; /* a number, not a handle */
             mim_val *c = hs[i];
             if (!drop_ref(c)) continue;
             if (!holds_values(c->dtype)) {
