@@ -113,7 +113,7 @@ fn main() {
 [-1 7 -1 -1 9 -1]
 ```
 
-`xs[a ‥ b]` is not copied before it is used: read by what follows it (`+/ xs[a ‥ b]`, `xs[a ‥ b] ¨ f`), it is a loop over `xs` itself. Write the bounds in parentheses when they are sums, `xs[i ‥ (i + 3)]`: a glyph takes the operand right after it, so `i ‥ i + 3` is `(i ‥ i) + 3`.
+`xs[a ‥ b]` is not copied before it is used: read by what follows it (`+/ xs[a ‥ b]`, `xs[a ‥ b] ¨ f`), it is a loop over `xs` itself. Bound to a name, or passed to a function that only reads it (`search(xs[0 ‥ m], x)`, through any depth of calls, recursion included), it is not copied either: the compiler reads the elements where they are, each index checked against the slice's own length. A slice kept in a record or a list, returned, or changed (`let mut ys = xs[a ‥ b]`) is copied, but only its own elements. Write the bounds in parentheses when they are sums, `xs[i ‥ (i + 3)]`: a glyph takes the operand right after it, so `i ‥ i + 3` is `(i ‥ i) + 3`.
 
 ## Shifting and rotating
 

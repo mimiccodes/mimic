@@ -175,6 +175,19 @@ fn view_marker(k: usize) -> String {
     format!("\u{1}view{k}")
 }
 
+/// The kind of element a view of the list `t` reads.
+fn view_el(t: Ty) -> mimic_check::types::El {
+    match t {
+        Ty::List(mimic_check::types::Ty::Arr(el, _)) => el,
+        _ => mimic_check::types::El::U8,
+    }
+}
+
+/// What stops the program when a view of the list `b` is read outside it.
+fn view_bounds(b: Val, types: &[Ty]) -> &'static str {
+    if view_el(types[b.0 as usize]) == mimic_check::types::El::U8 { "index out of bounds for the length of the bytes read" } else { "index out of bounds for the length of the slice read" }
+}
+
 /// What follows a statement holding a `return` (see [`Lower::cont`]): its
 /// statements and tail (null for none), where they are written, and the
 /// `floor` of the statements they belong to.
@@ -420,7 +433,7 @@ fn function_with(
         }
         let k = l.views.len();
         l.env.push((view_marker(k), base, bt));
-        l.views.push(View { name: params[i].0.clone(), base, off, len, el: mimic_check::types::El::U8, marker: l.env.len() - 1, key: i });
+        l.views.push(View { name: params[i].0.clone(), base, off, len, el: view_el(bt), marker: l.env.len() - 1, key: i });
     }
     for k in 0..q {
         params.push((format!("\u{1}off{k}"), Ty::I64));
@@ -1425,7 +1438,7 @@ impl Lower<'_> {
                 let bt = self.types[b.0 as usize];
                 let n = self.views.len() + inner_views.len();
                 binds.push((view_marker(n), b, bt));
-                inner_views.push(View { name: prm.name.clone(), base: b, off, len, el: mimic_check::types::El::U8, marker: binds.len() - 1, key: a as *const Expr as usize });
+                inner_views.push(View { name: prm.name.clone(), base: b, off, len, el: view_el(bt), marker: binds.len() - 1, key: a as *const Expr as usize });
                 continue;
             }
             let Some(x) = self.expr(r, a) else {
@@ -2607,7 +2620,7 @@ impl Lower<'_> {
         let k = self.views.len();
         let bt = self.types[b.0 as usize];
         self.env.push((view_marker(k), b, bt));
-        self.views.push(View { name: name.to_string(), base: b, off, len, el: mimic_check::types::El::U8, marker: self.env.len() - 1, key });
+        self.views.push(View { name: name.to_string(), base: b, off, len, el: view_el(bt), marker: self.env.len() - 1, key });
         Some(())
     }
 
@@ -2621,7 +2634,7 @@ impl Lower<'_> {
         }
         // (`b[lo ‥ hi]` of bytes, as the checker writes it)
         let (base, lo_e, hi_e) = crate::views::slice_parts(e)?;
-        if !matches!(self.ty(base)?, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, _))) {
+        if !matches!(self.ty(base)?, Ty::List(t) if crate::views::viewable(t)) {
             return None;
         }
         let (mark, env_mark) = (r.insts.len(), self.env.len());
@@ -2656,7 +2669,7 @@ impl Lower<'_> {
         let past = self.emit(r, Ty::Bool, Op::Bin(BinOp::Gt, hi, n), s);
         let out = self.emit(r, Ty::Bool, Op::Bin(BinOp::Or, neg, past), s);
         let bad = self.emit(r, Ty::Bool, Op::Bin(BinOp::And, some, out), s);
-        self.emit(r, Ty::Unit, Op::Check(bad, "index out of bounds for the length of the bytes read"), s);
+        self.emit(r, Ty::Unit, Op::Check(bad, view_bounds(b, &self.types)), s);
         let off = match inner {
             Some((_, o, _)) => self.emit(r, Ty::I64, Op::Bin(BinOp::Add, o, lo), s),
             None => lo,
@@ -2668,7 +2681,7 @@ impl Lower<'_> {
     /// they are read whole.
     fn view_made(&mut self, r: &mut Region, k: usize, span: mimic_syntax::Span) -> Val {
         let (b, off, len) = (self.views[k].base, self.views[k].off, self.views[k].len);
-        let t = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0));
+        let t = self.types[b.0 as usize];
         let v = self.emit(r, t, Op::Join(vec![crate::Piece::Part(b, off, len)]), span);
         self.made.push((v, self.views[k].key));
         v
@@ -2690,16 +2703,36 @@ impl Lower<'_> {
         crate::views::uses(name, rest, tail, false, &mut ok).is_some_and(|n| n <= 1)
     }
 
+    /// What `xs[i]` of a list of `el` gives in the IR.
+    fn el_read(&self, el: mimic_check::types::El) -> Option<Ty> {
+        use mimic_check::types::El;
+        Some(match el {
+            El::F64 => Ty::F64,
+            // a record or a row: a reference of its own (released at its
+            // last use, as a field's is). Not a text: a function whose
+            // last missing piece was `ts[i]` entered the IR with its text
+            // work (`split`, `before`, a list of interpolated texts indexed
+            // once), which the old path does better: url 20% and semver
+            // 18-25% slower
+            El::Obj(_) | El::Rows(_) => Ty::of(self.p, mimic_check::types::Ty::of_el(el))?,
+            El::Str => return None,
+            // (a sized whole number: of its type, read at its width)
+            El::I32 | El::Int(_) => Ty::of(self.p, mimic_check::types::Ty::of_el(el))?,
+            _ => Ty::I64,
+        })
+    }
+
     /// The slice read in place that `e` names, if it is one in scope.
     fn view_of(&self, e: &Expr) -> Option<usize> {
         let ExprKind::Path(p) = &e.kind else { return None };
         if p.len() != 1 {
             return None;
         }
-        let k = self.views.iter().rposition(|v| v.name == p[0])?;
+        // (the innermost one still in scope: a function inlined may have
+        // bound a view of the same name, out of scope once it returned)
+        let k = (0..self.views.len()).rev().find(|&k| self.views[k].name == p[0] && self.env.get(self.views[k].marker).is_some_and(|(n, ..)| *n == view_marker(k)))?;
         let m = self.views[k].marker;
-        let live = self.env.get(m).is_some_and(|(n, ..)| *n == view_marker(k));
-        (live && !self.env[m..].iter().any(|(n, ..)| *n == p[0])).then_some(k)
+        (!self.env[m..].iter().any(|(n, ..)| *n == p[0])).then_some(k)
     }
 
     /// A `let` the old path computes only where it is read, once, on the
@@ -2903,7 +2936,19 @@ impl Lower<'_> {
         let out: Vec<bool> = args
             .iter()
             .enumerate()
-            .map(|(j, a)| vs[j] && !self.spec.converts.contains(&(id(e), j)) && (self.view_of(a).is_some() || crate::views::slice_parts(a).is_some_and(|(x, ..)| matches!(self.ty(x), Some(Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, _)))))))
+            .map(|(j, a)| {
+                // (of a list of the parameter's own kind: bytes handed
+                // where `[i64]` is declared are converted, not viewed)
+                let want = key.1.get(j).map(|t| Ty::List(*t));
+                let of = match self.view_of(a) {
+                    Some(k) => Some(self.types[self.views[k].base.0 as usize]),
+                    None => crate::views::slice_parts(a).and_then(|(x, ..)| match self.view_of(x) {
+                        Some(k) => Some(self.types[self.views[k].base.0 as usize]),
+                        None => self.ty(x),
+                    }),
+                };
+                vs[j] && !self.spec.converts.contains(&(id(e), j)) && of.is_some_and(|t| matches!(t, Ty::List(c) if crate::views::viewable(c)) && Some(t) == want)
+            })
             .collect();
         if out.iter().any(|v| *v) { out } else { Vec::new() }
     }
@@ -4125,9 +4170,9 @@ impl Lower<'_> {
                 (self.types[v.0 as usize] == ty).then_some(v)
             }
             // a slice of a view read whole: those bytes made a list
-            ExprKind::Call { .. } if crate::views::slice_parts(e).is_some_and(|(x, ..)| self.view_of(x).is_some()) => {
+            _ if crate::views::slice_parts(e).is_some_and(|(x, ..)| self.view_of(x).is_some()) => {
                 let (b, off, len) = self.view_parts(r, e)?;
-                let t = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0));
+                let t = self.types[b.0 as usize];
                 (t == ty).then(|| self.emit(r, t, Op::Join(vec![crate::Piece::Part(b, off, len)]), e.span))
             }
             ExprKind::Path(path) if path.len() == 1 => {
@@ -4385,7 +4430,7 @@ impl Lower<'_> {
             ExprKind::Index { base, index } if self.view_of(base).is_some() && !is_range(index) => {
                 let k = self.view_of(base)?;
                 let (b, off, len, el) = (self.views[k].base, self.views[k].off, self.views[k].len, self.views[k].el);
-                if self.ty(index)? != Ty::I64 || ty != Ty::I64 {
+                if self.ty(index)? != Ty::I64 || Some(ty) != self.el_read(el) {
                     return None;
                 }
                 let i = self.expr(r, index)?;
@@ -4393,7 +4438,7 @@ impl Lower<'_> {
                 let below = self.emit(r, Ty::Bool, Op::Bin(BinOp::Lt, i, zero), e.span);
                 let above = self.emit(r, Ty::Bool, Op::Bin(BinOp::Ge, i, len), e.span);
                 let bad = self.emit(r, Ty::Bool, Op::Bin(BinOp::Or, below, above), e.span);
-                self.emit(r, Ty::Unit, Op::Check(bad, "index out of bounds for the length of the bytes read"), e.span);
+                self.emit(r, Ty::Unit, Op::Check(bad, view_bounds(b, &self.types)), e.span);
                 let at = self.emit(r, Ty::I64, Op::Bin(BinOp::Add, off, i), e.span);
                 Some(self.emit(r, ty, Op::Index(b, at, el, false), e.span))
             }
@@ -4442,20 +4487,7 @@ impl Lower<'_> {
             // xs[i] of a list: a number of its kind
             ExprKind::Index { base, index } if matches!(self.ty(base)?, Ty::List(_)) => {
                 let Ty::List(mimic_check::types::Ty::Arr(el, _)) = self.ty(base)? else { return None };
-                let want = match el {
-                    mimic_check::types::El::F64 => Ty::F64,
-                    // a record or a row: a reference of its own (released
-                    // at its last use, as a field's is). Not a text: a
-                    // function whose last missing piece was `ts[i]` entered
-                    // the IR with its text work (`split`, `before`, a list
-                    // of interpolated texts indexed once), which the old
-                    // path does better: url 20% and semver 18-25% slower
-                    mimic_check::types::El::Obj(_) | mimic_check::types::El::Rows(_) => Ty::of(self.p, mimic_check::types::Ty::of_el(el))?,
-                    mimic_check::types::El::Str => return None,
-                    // (a sized whole number: of its type, read at its width)
-                    mimic_check::types::El::I32 | mimic_check::types::El::Int(_) => Ty::of(self.p, mimic_check::types::Ty::of_el(el))?,
-                    _ => Ty::I64,
-                };
+                let want = self.el_read(el)?;
                 // (a record kept in registers, read out of its list: only
                 // a plain record)
                 if matches!(want, Ty::Agg(_)) && !matches!(el, mimic_check::types::El::Obj(_)) {

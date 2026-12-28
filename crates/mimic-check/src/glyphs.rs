@@ -70,6 +70,38 @@ fn wanted(p: &Program) -> HashSet<usize> {
     want
 }
 
+/// The ids of what is indexed (`xs` of `xs[i]`), and of every index
+/// (`i`, and an assignment's).
+fn index_parts(p: &Program) -> (HashSet<usize>, HashSet<usize>) {
+    fn assigns(b: &Block, out: &mut (HashSet<usize>, HashSet<usize>)) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Assign { index: Some(i), .. } => {
+                    out.1.insert(id(i));
+                }
+                Stmt::While { body, .. } => assigns(body, out),
+                Stmt::LetElse { els, .. } => assigns(els, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = (HashSet::new(), HashSet::new());
+    for f in &p.fns {
+        let FnKind::User(d) = &f.kind else { continue };
+        assigns(&d.body, &mut out);
+        d.body.walk(&mut |e: &Expr| match &e.kind {
+            ExprKind::Index { base, index } => {
+                out.0.insert(id(&**base));
+                out.1.insert(id(&**index));
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Arms { body: b, .. } => assigns(b, &mut out),
+            ExprKind::If { then, .. } => assigns(then, &mut out),
+            _ => {}
+        });
+    }
+    out
+}
+
 /// Rewrite the glyphs of the array core into calls, using the types `info`
 /// found (every specialisation of a function: where they disagree, the
 /// generic form, which works for any).
@@ -93,6 +125,11 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
     if want.is_empty() {
         return;
     }
+    // (an index and what it indexes, where specialisations disagree on the
+    // list: of one kind, a list of it (`[i64]` declared, `[1 2 3]` of a
+    // known length handed); of indices in each, a list of indices; else a
+    // list still, so that `xs[a ‥ b]` and `xs[is]` take their generic form)
+    let indexed = index_parts(p);
     let mut tys: HashMap<usize, Ty> = HashMap::new();
     for s in info.specs.values() {
         for (&k, &t) in &s.exprs {
@@ -100,7 +137,14 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
                 tys.entry(k)
                     .and_modify(|u| {
                         if *u != t {
-                            *u = Ty::Dyn
+                            *u = match (*u, t) {
+                                _ if !indexed.0.contains(&k) && !indexed.1.contains(&k) => Ty::Dyn,
+                                // (lists of one kind, of lengths known or not)
+                                (Ty::Arr(a, _), Ty::Arr(b, _)) if a == b && a != El::Dyn => Ty::Arr(a, 0),
+                                (a, b) if indexed.1.contains(&k) && is_index_list(a) && is_index_list(b) => Ty::Arr(El::I64, 0),
+                                (Ty::Arr(a, _), Ty::Arr(b, _)) if indexed.0.contains(&k) && a != El::Char && b != El::Char && a != El::Dyn && b != El::Dyn => Ty::Arr(El::Dyn, 0),
+                                _ => Ty::Dyn,
+                            }
                         }
                     })
                     .or_insert(t);

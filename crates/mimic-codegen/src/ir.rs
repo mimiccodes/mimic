@@ -2144,6 +2144,14 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     out
                 }
+                // a view of a list of numbers other than bytes read whole:
+                // its elements made a list of their own
+                Op::Join(ps) if let [mimic_ir::Piece::Part(l, o, n)] = ps.as_slice() => {
+                    let vals: &Vec<Option<V<'ctx>>> = vals;
+                    let lp = self.borrowed_list(get(vals, *l)?)?;
+                    let (o, n) = (self.to_i64(get(vals, *o)?)?, self.to_i64(get(vals, *n)?)?);
+                    self.call_rt_ptr("mim_list_part", &[lp.into(), o.into(), n.into()])?
+                }
                 // concats of lists, takes, drops and numbers: one list,
                 // made by the runtime from a table of the pieces (in its
                 // stack block when it stays in the function and fits)

@@ -1,0 +1,55 @@
+module main
+
+// A function taking a view that writes into its slice only sometimes: the
+// parameter cannot be written, so the write goes to a copy (`let mut ys =
+// xs`), made where the copy stands, on the path that writes, of the
+// slice's own elements; the other paths read the view and copy nothing.
+// The list the slice comes from never changes.
+
+fn total(xs: [i64]) -> i64 {
+    let mut s = 0
+    for x in xs {
+        s += x
+    }
+    s
+}
+
+fn bumped(xs: [i64], k: i64) -> i64 {
+    if k % 3 == 0 {
+        let mut ys = xs
+        ys[0] = ys[0] + 1000
+        ys[≢ ys - 1] = k
+        total(ys) * 10 + ≢ ys
+    } else {
+        xs[0] + xs[≢ xs - 1]
+    }
+}
+
+fn sorted_head(fs: [f64], k: i64) -> f64 {
+    if k == 0 {
+        let mut gs = fs
+        gs[0] = 99.5
+        gs[0] + gs[1]
+    } else {
+        fs[0]
+    }
+}
+
+fn walk(xs: [i64]) -> i64 {
+    let mut t = 0
+    for k in 0 ‥ 9 {
+        t = t + bumped(xs[k ‥ (k + 5)], k)
+    }
+    t
+}
+
+fn main() {
+    let xs = ⍳ 400 ¨ (i => i * 7)
+    print(walk(xs))
+    print(walk(xs[100 ‥ 300]))
+    print(xs[0 ‥ 6])
+    let fs = ⍳ 300 ¨ (i => i / 2.0)
+    print(sorted_head(fs[3 ‥ 9], 0))
+    print(sorted_head(fs[3 ‥ 9], 1))
+    print(fs[3 ‥ 5])
+}

@@ -89,6 +89,14 @@ pub fn byte_views_on() -> bool {
     *ON.get_or_init(|| std::env::var("MIMIC_BYTE_VIEWS").as_deref() != Ok("0"))
 }
 
+/// Whether slices of lists of numbers other than bytes are views too, as
+/// slices of bytes are ([`views`]; `MIMIC_LIST_VIEWS=0`: bytes only, to
+/// compare). Off with the byte views.
+pub fn list_views_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| byte_views_on() && std::env::var("MIMIC_LIST_VIEWS").as_deref() != Ok("0"))
+}
+
 /// Whether loops may keep a record's fields or a list's length in
 /// registers (`MIMIC_REG_LOOPS=0`: not, to compare; `rec=0`: lists only).
 pub fn reg_loops() -> (bool, bool) {
@@ -1947,10 +1955,10 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 let extra = 2 * views.iter().filter(|v| **v).count();
                 if !views.is_empty()
                     && (args.len() != n + extra
-                        || views.iter().enumerate().any(|(k, v)| *v && (takes[k] || ty(args[k], types).ok() != Some(Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)))))
+                        || views.iter().enumerate().any(|(k, v)| *v && (takes[k] || !matches!(ty(args[k], types).ok(), Some(Ty::List(t)) if views::viewable(t))))
                         || args[n..].iter().any(|a| ty(*a, types).ok() != Some(Ty::I64)))
                 {
-                    return Err(format!("{}: a call {} hands views of bytes it does not describe", f.name, i.dst));
+                    return Err(format!("{}: a call {} hands views it does not describe", f.name, i.dst));
                 }
             }
             Op::Embed { uses, .. } => {
@@ -2059,7 +2067,8 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                         // (bytes: whole lists of bytes and numbers, each checked)
                         Piece::Whole(l) if i.ty == bytes => ty(*l, types)? == bytes,
                         Piece::Num(x) if i.ty == bytes => ty(*x, types)? == Ty::I64,
-                        Piece::Part(l, at, n) => i.ty == bytes && ty(*l, types)? == bytes && ty(*at, types)? == Ty::I64 && ty(*n, types)? == Ty::I64,
+                        // (a view's elements: alone, of its list's kind, or bytes among bytes)
+                        Piece::Part(l, at, n) => matches!(i.ty, Ty::List(t) if views::viewable(t)) && ty(*l, types)? == i.ty && (i.ty == bytes || ps.len() == 1) && ty(*at, types)? == Ty::I64 && ty(*n, types)? == Ty::I64,
                         Piece::Whole(l) => ty(*l, types)? == list && i.ty == list,
                         Piece::Take(l, n) | Piece::Drop(l, n) => ty(*l, types)? == list && ty(*n, types)? == Ty::I64 && i.ty == list,
                         Piece::Num(x) => (ty(*x, types)? == Ty::I64 && i.ty == list) || (ty(*x, types)? == Ty::F64 && i.ty == floats),

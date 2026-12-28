@@ -31,13 +31,70 @@ fn is(e: &Expr, name: &str) -> bool {
 }
 
 /// `__bytes_slice(x, lo, hi)` (`x[lo ‥ hi]` of bytes, as the checker writes
-/// it): `x`, `lo` and `hi`.
+/// it), or `x[lo ‥ hi]` of a list of other numbers (see [`list_slice`]):
+/// `x`, `lo` and `hi`.
 pub fn slice_parts(e: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
-    let ExprKind::Call { callee, args } = &e.kind else { return None };
+    let ExprKind::Call { callee, args } = &e.kind else { return list_slice(e) };
     if !matches!(&callee.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == "__bytes_slice") || args.len() != 3 {
         return None;
     }
     Some((&args[0], &args[1], &args[2]))
+}
+
+/// `x[lo ‥ hi]` of a list other than bytes, as the checker writes it: `{
+/// let __sN = x; let __loN = lo; let __hiN = hi; ⍳ (__hiN - __loN + …) ¨
+/// (__jN => __sN[__loN + __jN]) }`, each `let` left out where its value is
+/// a name or a number written in its place. `x`, `lo` and `hi`, in the
+/// order they are computed. (`MIMIC_LIST_VIEWS=0`: none.)
+fn list_slice(e: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
+    use mimic_syntax::ast::BinOp;
+    if !crate::list_views_on() {
+        return None;
+    }
+    let (stmts, tail): (&[Stmt], &Expr) = match &e.kind {
+        ExprKind::Block(b) => (&b.stmts, b.tail.as_deref()?),
+        _ => (&[], e),
+    };
+    let ExprKind::Prim { prim: Prim::Each, args } = &tail.kind else { return None };
+    let [count, f] = args.as_slice() else { return None };
+    let ExprKind::Prim { prim: Prim::Iota, args: n } = &count.kind else { return None };
+    let ExprKind::Lambda { params, body } = &f.kind else { return None };
+    let [j] = params.as_slice() else { return None };
+    let k = j.strip_prefix("__j")?;
+    let ExprKind::Index { base, index } = &body.kind else { return None };
+    let ExprKind::Binary { op: BinOp::Add, lhs: lo, rhs: jj } = &index.kind else { return None };
+    if !is(jj, j) {
+        return None;
+    }
+    let [n] = n.as_slice() else { return None };
+    let ExprKind::Binary { op: BinOp::Add, lhs: d, .. } = &n.kind else { return None };
+    let ExprKind::Binary { op: BinOp::Sub, lhs: hi, .. } = &d.kind else { return None };
+    // (each a name the block binds, or written in its place)
+    let names = [format!("__s{k}"), format!("__lo{k}"), format!("__hi{k}")];
+    for s in stmts {
+        let Stmt::Let { name, mutable: false, ty: None, .. } = s else { return None };
+        if !names.contains(name) {
+            return None;
+        }
+    }
+    fn of<'a>(x: &'a Expr, stmts: &'a [Stmt], name: &str) -> &'a Expr {
+        if is(x, name) {
+            for s in stmts {
+                if let Stmt::Let { name: n, value, .. } = s
+                    && n == name
+                {
+                    return value;
+                }
+            }
+        }
+        x
+    }
+    let base = of(base, stmts, &names[0]);
+    // (`x` itself: a name of the program, not one the block binds)
+    if matches!(&base.kind, ExprKind::Path(p) if p.len() == 1 && p[0].starts_with("__")) {
+        return None;
+    }
+    Some((base, of(lo, stmts, &names[1]), of(hi, stmts, &names[2])))
 }
 
 fn binds(p: &Pattern, name: &str) -> bool {
@@ -226,6 +283,12 @@ pub fn bytes(t: C) -> bool {
     t == C::Arr(El::U8, 0)
 }
 
+/// Whether a list of this type can be read through a view: bytes, or a
+/// flat list of numbers or truth values (`MIMIC_LIST_VIEWS=0`: bytes only).
+pub fn viewable(t: C) -> bool {
+    bytes(t) || (crate::list_views_on() && matches!(t, C::Arr(El::I64 | El::F64 | El::Bool | El::I32 | El::Int(_), 0)))
+}
+
 /// Which `[u8]` parameters of each specialisation take a view: those whose
 /// bytes the function makes a list of at most once (see [`uses`]), where
 /// handing one on counts as free only to a parameter taking a view too. The
@@ -239,7 +302,7 @@ pub fn param_views(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> HashMap<Key, 
             continue;
         }
         for (i, t) in s.params.iter().enumerate() {
-            if bytes(*t) {
+            if viewable(*t) {
                 set.insert((k.clone(), i));
             }
         }
