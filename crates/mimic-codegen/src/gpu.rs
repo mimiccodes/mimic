@@ -227,7 +227,7 @@ impl Tr {
                     _ => return None,
                 }
             }
-            Node::Apply { .. } | Node::LeafObj(_) => return None,
+            Node::Apply { .. } | Node::LeafObj(_) | Node::LeafRecs(..) => return None,
         })
     }
 
@@ -321,7 +321,7 @@ pub(crate) fn why_not(root: &Node, out: El) -> String {
             Node::Leaf(_, el) if !matches!(el, El::F32 | El::I32 | El::I64 | El::Bool) => {
                 Some(format!("it reads a list of {} (kernels read lists of f32, i32, i64 and truth values; f64 is not on every GPU)", el_name(*el)))
             }
-            Node::LeafObj(_) => Some("it reads records (kernels work on lists of numbers)".into()),
+            Node::LeafObj(_) | Node::LeafRecs(..) => Some("it reads records (kernels work on lists of numbers)".into()),
             Node::Scalar(_, t) if !matches!(t, Ty::I64 | Ty::Bool | Ty::F64) => Some(format!("it uses a value of type {t} computed before the loop")),
             Node::Apply { f, pt, rt, msl: None, .. } => {
                 // (a lambda has an internal name: "its function")

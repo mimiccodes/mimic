@@ -27,6 +27,16 @@ pub(crate) fn wanted() -> (bool, bool) {
     })
 }
 
+/// Whether value `v` is read only by expressions left to the old path
+/// (and let go): records stored flat need no other reader (fuse.rs).
+fn only_embedded(r: &Region, v: mimic_ir::Val) -> bool {
+    r.result != Some(v)
+        && r.insts.iter().all(|i| match &i.op {
+            Op::Embed { .. } | Op::Drop(_) => true,
+            op => !op.operands().contains(&v) && op.regions().iter().all(|g| only_embedded(g, v)),
+        })
+}
+
 /// Whether the region (or one inside it) takes parameter `n` over, clearing
 /// its slot.
 fn takes(r: &Region, n: u32) -> bool {
@@ -577,6 +587,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems), std::mem::take(&mut self.ir_ranges0), std::mem::take(&mut self.ir_chars));
         let saved_consts = std::mem::take(&mut self.ir_consts);
         let saved_tuple_elems = std::mem::take(&mut self.ir_tuple_elems);
+        let saved_recs = std::mem::take(&mut self.ir_recs);
         let saved_rows = std::mem::take(&mut self.ir_rows);
         let saved_dual = (std::mem::take(&mut self.ir_dual), self.dual.take());
         self.ir_dual = self.ir_dual_vals(f);
@@ -604,6 +615,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.ir_loops = saved_loops;
         (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0, self.ir_chars) = saved;
         self.ir_tuple_elems = saved_tuple_elems;
+        self.ir_recs = saved_recs;
         self.ir_rows = saved_rows;
         self.ir_consts = saved_consts;
         (self.ir_dual, self.dual) = saved_dual;
@@ -1287,6 +1299,7 @@ impl<'ctx> Cg<'ctx, '_> {
                             if let Some(xs) = self.ir_consts.get(&v.0).cloned() {
                                 self.const_slots.insert(slot, xs);
                             }
+                            self.recs_slot(slot, *v, ct);
                             moved.push(crate::Local { name: name.clone(), slot, ty: ct, owned: true, mutable: false, moves: true, range: None });
                             locals.push(crate::Local { name: name.clone(), slot, ty: ct, owned: true, mutable: false, moves: true, range: rng });
                             continue;
@@ -1311,6 +1324,7 @@ impl<'ctx> Cg<'ctx, '_> {
                         if let Some(xs) = self.ir_consts.get(&v.0).cloned() {
                             self.const_slots.insert(slot, xs);
                         }
+                        self.recs_slot(slot, *v, ct);
                         locals.push(crate::Local { name: name.clone(), slot, ty: ct, owned: false, mutable: false, moves: false, range: rng });
                     }
                     self.scopes.push(locals);
@@ -1334,6 +1348,10 @@ impl<'ctx> Cg<'ctx, '_> {
                         Some(n) => self.dual.replace((n, crate::chars::Dual::Unknown)),
                         None => self.dual.clone(),
                     };
+                    // (a list of records only other expressions read, each
+                    // by `¨`: may be stored flat, fuse.rs `fused_each_obj`)
+                    let recs_ok = matches!(ty, Ty::Arr(El::Obj(_), _)) && matches!(e.kind, mimic_syntax::ast::ExprKind::Prim { prim: mimic_syntax::glyphs::Prim::Each, .. }) && only_embedded(&f.body, i.dst);
+                    let saved_recs = (std::mem::replace(&mut self.recs_out, recs_ok.then(|| mimic_check::types::id(e))), std::mem::replace(&mut self.recs_made, false));
                     let out = match chars_j {
                         Some(j) => self.chars_arg(e).map(|(v, ascii)| {
                             self.ir_chars.insert(i.dst.0, (j, ascii));
@@ -1351,6 +1369,11 @@ impl<'ctx> Cg<'ctx, '_> {
                         None => self.expr(e),
                     };
                     self.dual = saved_dual;
+                    let recs_made = std::mem::replace(&mut self.recs_made, saved_recs.1);
+                    self.recs_out = saved_recs.0;
+                    if recs_made {
+                        self.ir_recs.insert(i.dst.0);
+                    }
                     self.lazies.truncate(lazy_mark);
                     self.sunk.truncate(sunk_mark);
                     self.scopes.pop();
@@ -1366,9 +1389,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     if !self.ir_exit_top.contains(&(r as *const mimic_ir::Region as usize)) {
                         self.release_scope(&moved)?;
                     }
-                    // (a list of other numbers wanted as bytes, or bytes as i64s: converted)
+                    // (records stored flat: as they are, read only by `¨`s)
                     let et = self.ty_of(e);
-                    if matches!((et, ty), (Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _), Ty::Arr(El::U8, _)) | (Ty::Arr(El::U8 | El::I32 | El::Int(_), _), Ty::Arr(El::I64 | El::F64, _)))
+                    if recs_made {
+                        out
+                    } else if matches!((et, ty), (Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _), Ty::Arr(El::U8, _)) | (Ty::Arr(El::U8 | El::I32 | El::Int(_), _), Ty::Arr(El::I64 | El::F64, _)))
                         || crate::list_conv(et, ty).is_some_and(|(_, d)| d >= 2 || crate::dynish(et))
                     {
                         let what = self.let_named(e);
@@ -2956,6 +2981,16 @@ impl<'ctx> Cg<'ctx, '_> {
         let phi = self.b.build_phi(self.ptr, "list").s()?;
         phi.add_incoming(&[(&list, here_end), (&r, slow_end)]);
         Ok(phi.as_basic_value().into_pointer_value())
+    }
+
+    /// An expression's slot given IR value `v`: holding records stored flat
+    /// when `v` is (fuse.rs reads it so).
+    fn recs_slot(&mut self, slot: PointerValue<'ctx>, v: mimic_ir::Val, ct: Ty) {
+        if self.ir_recs.contains(&v.0)
+            && let Ty::Arr(El::Obj(oid), _) = ct
+        {
+            self.recs_slots.insert(slot, mimic_check::types::obj_tid(oid));
+        }
     }
 
     /// Whether field `k` of record type `tid` is declared a list of bytes.

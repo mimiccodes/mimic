@@ -576,6 +576,11 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         ir_elems: HashMap::new(),
         ir_tuple_elems: HashMap::new(),
         reg_u8: false,
+        recs_out: None,
+        recs_made: false,
+        recs_store: None,
+        recs_slots: HashMap::new(),
+        ir_recs: HashSet::new(),
         ast_elems: std::cell::RefCell::new(Vec::new()),
         const_slots: HashMap::new(),
         ir_consts: HashMap::new(),
@@ -1287,6 +1292,15 @@ struct Cg<'ctx, 'p> {
     /// While a record's field of bytes kept in registers is changed (ir.rs
     /// `reg_with`): the list kept in registers is of bytes, not of i64
     reg_u8: bool,
+    /// Lists of records stored flat (runtime MIM_RECS, fuse.rs): the `¨`
+    /// (by expression) that may make one, whether it did, the number of
+    /// fields of each record while its loop stores them, the variables'
+    /// slots holding one (→ record type), and IR values that are one
+    recs_out: Option<usize>,
+    recs_made: bool,
+    recs_store: Option<u64>,
+    recs_slots: HashMap<PointerValue<'ctx>, usize>,
+    ir_recs: HashSet<u32>,
     /// a list variable's slot → its numbers, when it is a literal of
     /// numbers written out (`let g = [1 4 6 4 1]`): range.rs reads an
     /// element at a place known when compiling as that number
@@ -7304,6 +7318,59 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             _ => None,
         };
+        // records stored flat in, or wanted out (fuse.rs): each element made
+        // a record for the stages, and theirs stored flat
+        let recs_in = match &base.kind {
+            ExprKind::Path(p) if p.len() == 1 => self.lookup(&p[0]).filter(|l| self.recs_slots.contains_key(&l.slot)).map(|l| (l.slot, l.owned && self.move_at.contains(&id(base)))),
+            _ => None,
+        };
+        let recs_out = match ty {
+            Ty::Arr(El::Obj(oid), _) if self.recs_out == Some(id(e)) && raw_first.is_none() => self.recs_fields(types::obj_tid(oid)).map(|_| self.desc(types::obj_tid(oid), None)),
+            _ => None,
+        };
+        if raw_first.is_none() && (recs_in.is_some() || recs_out.is_some()) {
+            let (a, handed) = match recs_in {
+                Some((slot, moved)) => {
+                    let a = self.b.build_load(self.ptr, slot, "recs").s()?.into_pointer_value();
+                    // (handed over: the variable left empty)
+                    if moved {
+                        self.b.build_store(slot, self.ptr.const_null()).s()?;
+                    }
+                    (a, moved)
+                }
+                None => {
+                    let a = self.expr(base)?;
+                    let a = self.own(self.boxed(a)?)?;
+                    (self.basic(a).into_pointer_value(), true)
+                }
+            };
+            // (the list's own reference for the call, which lets it go)
+            if !handed {
+                self.own(V::P(a, false))?;
+            }
+            let mut own = false;
+            if let ExprKind::Path(path) = &stages[0].1.kind {
+                let fid = self.resolve_fn(path)?;
+                let k = self.cur_spec.as_ref().and_then(|sp| sp.calls.get(&id(stages[0].0)).cloned()).ok_or("internal error: untyped ¨ stage")?;
+                if self.consumed(&k) == [true] {
+                    let kind = if self.plan.entered.contains(&fid) { Kind::Native } else { Kind::Plain };
+                    thunks[0] = (self.thunk_with(&k, kind, true)?, true);
+                    own = true;
+                }
+            }
+            let comp = self.chain_comp(&thunks, None)?;
+            let od = recs_out.unwrap_or(self.ptr.const_null());
+            let f = self.module.get_function("mim_each_recs").unwrap_or_else(|| {
+                let i32t = self.ctx.i32_type();
+                self.module.add_function("mim_each_recs", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), i32t.into(), i32t.into(), self.ptr.into()], false), Some(Linkage::External))
+            });
+            let r = self.b.build_call(f, &[a.into(), self.fn_addr(comp).into(), self.i32c(1), self.i32c(own as i32), od.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+            if recs_out.is_some() {
+                self.recs_made = true;
+                return Ok(Some(V::P(r, true)));
+            }
+            return Ok(Some(self.as_ty(V::P(r, true), ty, "primitive result")?));
+        }
         let a = self.expr(base)?;
         let a = self.boxed(a)?;
         // a list of our own into a first stage that consumes: its elements
@@ -7325,6 +7392,25 @@ impl<'ctx> Cg<'ctx, '_> {
             Some((target, et, rt, depth, _)) => Some(self.raw_thunk(target, et, rt, depth)?),
             None => None,
         };
+        let comp = self.chain_comp(&thunks, first_raw)?;
+        let r = match raw_first {
+            Some((_, _, _, _, el)) => {
+                let dt = if el == El::F64 { 1 } else { 0 };
+                self.call_rt_ptr("mim_each_raw", &[self.basic(a).into(), self.fn_addr(comp).into(), self.i32c(dt), self.i32c(1)])?
+            }
+            None if own_first => {
+                let r = self.call_rt_ptr("mim_each_own", &[self.basic(a).into(), self.fn_addr(comp).into(), self.i32c(1)])?;
+                return Ok(Some(self.as_ty(r, ty, "primitive result")?)); // (the list was handed over)
+            }
+            None => self.call_rt_ptr("mim_each", &[self.basic(a).into(), self.fn_addr(comp).into(), self.i32c(1)])?,
+        };
+        self.drop_tmp(a)?;
+        Ok(Some(self.as_ty(r, ty, "primitive result")?))
+    }
+
+    /// The function applying a chain's stages one after another (the first
+    /// one `first_raw` when it takes a number's bits).
+    fn chain_comp(&mut self, thunks: &[(FunctionValue<'ctx>, bool)], first_raw: Option<FunctionValue<'ctx>>) -> R<FunctionValue<'ctx>> {
         self.lambdas += 1;
         let pt: BasicMetadataTypeEnum = if first_raw.is_some() { self.ctx.i64_type().into() } else { self.ptr.into() };
         let comp = self.module.add_function(&format!("_mimic_chain_{}", self.lambdas), self.ptr.fn_type(&[pt], false), Some(Linkage::Internal));
@@ -7343,19 +7429,7 @@ impl<'ctx> Cg<'ctx, '_> {
             cg.b.build_return(Some(&v)).s()?;
             Ok(())
         })?;
-        let r = match raw_first {
-            Some((_, _, _, _, el)) => {
-                let dt = if el == El::F64 { 1 } else { 0 };
-                self.call_rt_ptr("mim_each_raw", &[self.basic(a).into(), self.fn_addr(comp).into(), self.i32c(dt), self.i32c(1)])?
-            }
-            None if own_first => {
-                let r = self.call_rt_ptr("mim_each_own", &[self.basic(a).into(), self.fn_addr(comp).into(), self.i32c(1)])?;
-                return Ok(Some(self.as_ty(r, ty, "primitive result")?)); // (the list was handed over)
-            }
-            None => self.call_rt_ptr("mim_each", &[self.basic(a).into(), self.fn_addr(comp).into(), self.i32c(1)])?,
-        };
-        self.drop_tmp(a)?;
-        Ok(Some(self.as_ty(r, ty, "primitive result")?))
+        Ok(comp)
     }
 
     /// A list of screen parts (`[ui::Node[M]]`): what `xs ¨ row` makes in
@@ -10421,6 +10495,24 @@ impl<'ctx> Cg<'ctx, '_> {
             && let Some(v) = self.chars_view_prim(e, self.ty_of(e))?
         {
             return Ok(v);
+        }
+        // a variable holding records stored flat (fuse.rs), read other than
+        // by a fused loop: a list of records made from them
+        if let ExprKind::Path(p) = &e.kind
+            && p.len() == 1
+            && let Some(l) = self.lookup(&p[0])
+            && self.recs_slots.contains_key(&l.slot)
+        {
+            let (slot, owned) = (l.slot, l.owned);
+            let v = self.b.build_load(self.ptr, slot, &p[0]).s()?.into_pointer_value();
+            let f = self.module.get_function("mim_recs_box").unwrap_or_else(|| self.module.add_function("mim_recs_box", self.ptr.fn_type(&[self.ptr.into()], false), Some(inkwell::module::Linkage::External)));
+            let r = self.b.build_call(f, &[v.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+            // (its last use, moving it: the flat ones let go here)
+            if owned && self.move_at.contains(&id(e)) {
+                self.release(v)?;
+                self.b.build_store(slot, self.ptr.const_null()).s()?;
+            }
+            return Ok(V::P(r, true));
         }
         // a `let` computed where it is read (see sink_candidate)
         if let ExprKind::Path(p) = &e.kind
