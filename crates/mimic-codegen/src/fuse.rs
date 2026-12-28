@@ -3659,6 +3659,105 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(())
     }
 
+    /// `xs ¨ f ¨ g …` over records stored flat, `xs` (held once here) taken
+    /// over and each record changed in place: one loop over the cores, each
+    /// element a record its function takes over (`comp`: the stages, called
+    /// here, so its code joins the loop's), its fields put back where they
+    /// were. A record the stages give back held once is the next element's.
+    pub(crate) fn recs_chain(&mut self, xs: PointerValue<'ctx>, n: IntValue<'ctx>, nf: u64, desc: PointerValue<'ctx>, comp: FunctionValue<'ctx>) -> R<()> {
+        let i64t = self.ctx.i64_type();
+        let always = self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0);
+        comp.add_attribute(inkwell::attributes::AttributeLoc::Function, always);
+        self.lambdas += 1;
+        let ft = self.ctx.void_type().fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false);
+        let k = self.module.add_function(&self.kernel_name(), ft, Some(Linkage::Internal));
+        self.kernels.push(k.get_name().to_string_lossy().into_owned());
+        self.in_new_fn(k, |cg| {
+            let entry = cg.b.get_insert_block().ok_or("internal compiler error: no block")?;
+            let ctxp = k.get_nth_param(0).unwrap().into_pointer_value();
+            let lo = k.get_nth_param(1).unwrap().into_int_value();
+            let hi = k.get_nth_param(2).unwrap().into_int_value();
+            let data = cg.b.build_load(cg.ptr, ctxp, "data").s()?.into_pointer_value();
+            let dp = unsafe { cg.b.build_in_bounds_gep(cg.ptr, ctxp, &[i64t.const_int(1, false)], "").s()? };
+            let desc = cg.b.build_load(cg.ptr, dp, "desc").s()?.into_pointer_value();
+            let spare = cg.b.build_alloca(cg.ptr, "spare").s()?;
+            cg.b.build_store(spare, cg.ptr.const_null()).s()?;
+            let (body, done) = (cg.ctx.append_basic_block(k, "body"), cg.ctx.append_basic_block(k, "done"));
+            let empty = cg.b.build_int_compare(IntPredicate::SGE, lo, hi, "").s()?;
+            cg.b.build_conditional_branch(empty, done, body).s()?;
+            cg.b.position_at_end(body);
+            let iphi = cg.b.build_phi(i64t, "i").s()?;
+            let i = iphi.as_basic_value().into_int_value();
+            // the record for this element: the one kept, or a new one
+            let kept = cg.b.build_load(cg.ptr, spare, "").s()?.into_pointer_value();
+            let none = cg.b.build_is_null(kept, "").s()?;
+            let (mk, have) = (cg.ctx.append_basic_block(k, "rec_new"), cg.ctx.append_basic_block(k, "rec_have"));
+            let pre = cg.b.get_insert_block().unwrap();
+            cg.b.build_conditional_branch(none, mk, have).s()?;
+            cg.b.position_at_end(mk);
+            let nf_ = cg.recs_fn("mim_recs_record", &[cg.ptr.into()], Some(cg.ptr.into()));
+            let fresh = cg.b.build_call(nf_, &[desc.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+            cg.b.build_unconditional_branch(have).s()?;
+            cg.b.position_at_end(have);
+            let rphi = cg.b.build_phi(cg.ptr, "rec").s()?;
+            rphi.add_incoming(&[(&kept, pre), (&fresh, mk)]);
+            let r = rphi.as_basic_value().into_pointer_value();
+            cg.b.build_store(spare, cg.ptr.const_null()).s()?;
+            let at = cg.b.build_int_mul(i, i64t.const_int(nf, false), "").s()?;
+            let fields = |cg: &Self, v: PointerValue<'ctx>| unsafe { cg.b.build_in_bounds_gep(cg.val_ty(), v, &[cg.ctx.i32_type().const_int(1, false)], "fields") };
+            let rf = fields(cg, r).s()?;
+            for j in 0..nf {
+                let src = unsafe { cg.b.build_in_bounds_gep(i64t, data, &[cg.b.build_int_add(at, i64t.const_int(j, false), "").s()?], "").s()? };
+                let x = cg.b.build_load(i64t, src, "").s()?;
+                cg.b.build_store(unsafe { cg.b.build_in_bounds_gep(i64t, rf, &[i64t.const_int(j, false)], "").s()? }, x).s()?;
+            }
+            let q = cg.b.build_call(comp, &[r.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+            let qf = fields(cg, q).s()?;
+            for j in 0..nf {
+                let x = cg.b.build_load(i64t, unsafe { cg.b.build_in_bounds_gep(i64t, qf, &[i64t.const_int(j, false)], "").s()? }, "").s()?;
+                let dst = unsafe { cg.b.build_in_bounds_gep(i64t, data, &[cg.b.build_int_add(at, i64t.const_int(j, false), "").s()?], "").s()? };
+                cg.b.build_store(dst, x).s()?;
+            }
+            let rc = cg.b.build_load(i64t, cg.b.build_struct_gep(cg.val_ty(), q, 0, "").s()?, "rc").s()?;
+            inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+            let once = cg.b.build_int_compare(IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+            let (keep, shared, next) = (cg.ctx.append_basic_block(k, "rec_keep"), cg.ctx.append_basic_block(k, "rec_shared"), cg.ctx.append_basic_block(k, "rec_next"));
+            cg.b.build_conditional_branch(once, keep, shared).s()?;
+            cg.b.position_at_end(keep);
+            cg.b.build_store(spare, q).s()?;
+            cg.b.build_unconditional_branch(next).s()?;
+            // (held elsewhere too: its handles retained, it let go)
+            cg.b.position_at_end(shared);
+            let pf = cg.recs_fn("mim_recs_put", &[cg.ptr.into(), i64t.into(), i64t.into(), cg.ptr.into()], None);
+            cg.b.build_call(pf, &[data.into(), i.into(), i64t.const_int(nf, false).into(), q.into()], "").s()?;
+            cg.b.build_unconditional_branch(next).s()?;
+            cg.b.position_at_end(next);
+            let i1 = cg.b.build_int_nsw_add(i, i64t.const_int(1, false), "").s()?;
+            let more = cg.b.build_int_compare(IntPredicate::SLT, i1, hi, "").s()?;
+            let latch = cg.b.get_insert_block().unwrap();
+            cg.b.build_conditional_branch(more, body, done).s()?;
+            iphi.add_incoming(&[(&lo, entry), (&i1, latch)]);
+            cg.b.position_at_end(done);
+            // (the record kept: its block alone, its fields are the list's)
+            let last = cg.b.build_load(cg.ptr, spare, "").s()?.into_pointer_value();
+            let (fr, end) = (cg.ctx.append_basic_block(k, "rec_free"), cg.ctx.append_basic_block(k, "end"));
+            cg.b.build_conditional_branch(cg.b.build_is_null(last, "").s()?, end, fr).s()?;
+            cg.b.position_at_end(fr);
+            let sf = cg.recs_fn("mim_recs_free_shell", &[cg.ptr.into()], None);
+            cg.b.build_call(sf, &[last.into()], "").s()?;
+            cg.b.build_unconditional_branch(end).s()?;
+            cg.b.position_at_end(end);
+            cg.b.build_return(None).s()?;
+            Ok(())
+        })?;
+        let ctx = self.entry_alloca_ty(self.ptr.array_type(2).into(), "recs_ctx")?;
+        let data = self.data_of(V::P(xs, false))?;
+        self.b.build_store(ctx, data).s()?;
+        let dp = unsafe { self.b.build_in_bounds_gep(self.ptr, ctx, &[i64t.const_int(1, false)], "").s()? };
+        self.b.build_store(dp, desc).s()?;
+        self.par_for(n, k, ctx)
+    }
+
     /// A runtime function of flat records (MIM_RECS), declared on first use.
     fn recs_fn(&self, name: &str, params: &[inkwell::types::BasicMetadataTypeEnum<'ctx>], ret: Option<BasicTypeEnum<'ctx>>) -> FunctionValue<'ctx> {
         self.module.get_function(name).unwrap_or_else(|| {

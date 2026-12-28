@@ -5601,6 +5601,14 @@ void mim_recs_put(int64_t *base, int64_t i, int64_t nf, mim_val *r) {
     }
 }
 
+/* A record of descriptor d, its fields not set (a loop's over flat records
+ * sets them before each use). */
+mim_val *mim_recs_record(const mim_desc *d) {
+    mim_val *r = alloc(MIM_OBJ, 0, d->nfields);
+    r->desc = d;
+    return r;
+}
+
 /* A record's block (held once, its handles given away) let go. */
 void mim_recs_free_shell(mim_val *r) { free_block(&t_heap, r); }
 

@@ -7359,6 +7359,41 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
             }
             let comp = self.chain_comp(&thunks, None)?;
+            // flat records handed over into flat records of the same kind,
+            // each taken over by the stages: changed in place by a loop of
+            // our own while the list is held once (fuse.rs recs_chain)
+            if let (Some((_, true)), Some(od), true, Ty::Arr(El::Obj(oid), _)) = (recs_in, recs_out, own, ty)
+                && let Some(nf) = self.recs_fields(types::obj_tid(oid))
+                && self.recs_slots.get(&recs_in.unwrap().0) == Some(&types::obj_tid(oid))
+            {
+                let i64t = self.ctx.i64_type();
+                let hdr = self.val_ty();
+                let rc = self.b.build_load(i64t, self.b.build_struct_gep(hdr, a, 0, "").s()?, "rc").s()?;
+                inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+                let once = self.b.build_int_compare(IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+                let f = self.cur_fn.ok_or("internal compiler error: outside a function")?;
+                let (here, rt_bb, join) = (self.ctx.append_basic_block(f, "recs_here"), self.ctx.append_basic_block(f, "recs_rt"), self.ctx.append_basic_block(f, "recs_join"));
+                self.b.build_conditional_branch(once, here, rt_bb).s()?;
+                self.b.position_at_end(here);
+                let len = self.b.build_load(i64t, self.b.build_struct_gep(hdr, a, 3, "").s()?, "len").s()?.into_int_value();
+                let n = self.b.build_int_unsigned_div(len, i64t.const_int(nf, false), "").s()?;
+                self.recs_chain(a, n, nf, od, comp)?;
+                let here_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(join).s()?;
+                self.b.position_at_end(rt_bb);
+                let ef = self.module.get_function("mim_each_recs").unwrap_or_else(|| {
+                    let i32t = self.ctx.i32_type();
+                    self.module.add_function("mim_each_recs", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), i32t.into(), i32t.into(), self.ptr.into()], false), Some(Linkage::External))
+                });
+                let r = self.b.build_call(ef, &[a.into(), self.fn_addr(comp).into(), self.i32c(1), self.i32c(1), od.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                let rt_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(join).s()?;
+                self.b.position_at_end(join);
+                let phi = self.b.build_phi(self.ptr, "recs").s()?;
+                phi.add_incoming(&[(&a, here_end), (&r, rt_end)]);
+                self.recs_made = true;
+                return Ok(Some(V::P(phi.as_basic_value().into_pointer_value(), true)));
+            }
             let od = recs_out.unwrap_or(self.ptr.const_null());
             let f = self.module.get_function("mim_each_recs").unwrap_or_else(|| {
                 let i32t = self.ctx.i32_type();
