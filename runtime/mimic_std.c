@@ -4614,7 +4614,7 @@ static int lu_factor(double *a, int64_t n, int64_t *perm) {
         lu_job j = {a, n, k, nb};
         int64_t rest = n - end, per = (n - end) * nb;
         int64_t grain = rest * per >= 65536 ? (65536 + per - 1) / (per > 0 ? per : 1) : rest;
-        parallel_for_grain(rest, grain < 1 ? 1 : grain, lu_trail, &j);
+        parallel_for_cap(rest, grain < 1 ? 1 : grain, lu_trail, &j, g_dense_threads);
     }
     return singular ? 0 : sign;
 }

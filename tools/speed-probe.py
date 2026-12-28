@@ -110,7 +110,7 @@ def main():
         # on one thread and on all of them (a change to how work is shared
         # out shows on all threads only)
         if a.base:
-            print(f"\nagainst {a.base} (one thread, then all {nproc}; best of 10 each, in turns, each first in turn)")
+            print(f"\nagainst {a.base} (one thread, all {nproc}, then MIMIC_THREADS unset; best of 10 each, in turns, each first in turn)")
             for name in a.benches:
                 src = ROOT / "bench" / name
                 bexe, _ = mimic_build(a.base, src / "main.mim", d, "base", d / "home_base", must=False)
@@ -119,7 +119,9 @@ def main():
                     print(f"{name:<15} new: the base compiler cannot build it", flush=True)
                     continue
                 nexe = d / (src.name + "_mim" + EXE)
-                for label, env in (("1 thr", {"MIMIC_THREADS": "1"}), (f"{nproc} thr", {"MIMIC_THREADS": str(nproc)})):
+                # (and as a program runs by default, MIMIC_THREADS unset:
+                # the runtime then picks its threads itself)
+                for label, env in (("1 thr", {"MIMIC_THREADS": "1"}), (f"{nproc} thr", {"MIMIC_THREADS": str(nproc)}), ("default", {})):
                     bt, nt = [], []
                     # (each first in turn: a machine favouring the first or
                     # the second of two runs favours neither)

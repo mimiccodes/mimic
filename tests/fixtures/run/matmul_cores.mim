@@ -1,0 +1,30 @@
+module main
+
+// Dense linear algebra runs on one thread a physical core (the product's
+// kernel, LU's trailing update), unless MIMIC_THREADS says how many: the
+// same numbers either way. Products large enough to be shared out (of
+// floats and of integers, read as stored and transposed) and an LU of
+// 120 × 120, small integers so every sum is exact.
+
+fn main() {
+    let (n, k, m) = (96, 80, 72)
+    let a = ⍳ (n * k) ¨ (i => 1.0 * ((i * 7 + i div k) % 9 - 4)) ⥊ [n k]
+    let b = ⍳ (k * m) ¨ (i => 1.0 * ((i * 3 + i div m) % 5 - 2)) ⥊ [k m]
+    let c = a ⊠ b
+    print("{c ▷ +/ ▷ +/} {c[5][7]} {c[95][71]}")
+    let g = ⍉ a ⊠ c
+    print("{g ▷ +/ ▷ +/} {g[0][0]}")
+    let h = c ⊠ ⍉ b
+    print("{h ▷ +/ ▷ +/} {h[95][79]}")
+    let ai = ⍳ (n * k) ¨ (i => (i * 5 + i div k) % 7 - 3) ⥊ [n k]
+    let bi = ⍳ (k * m) ¨ (i => (i * 11 + i div m) % 6 - 2) ⥊ [k m]
+    let ci = ai ⊠ bi
+    print("{ci ▷ +/ ▷ +/} {ci[1][2]}")
+    let s = 120
+    let q = ⍳ s ¨ (i => ⍳ s ¨ (j => if i == j { 50.0 } else { 1.0 * ((i * 13 + j * 7) % 5 - 2) }))
+    let x0 = ⍳ s ¨ (i => (i % 7 - 3) * 1.0)
+    let r = q ¨ (row => +/ (row × x0))
+    let x = linalg::lu_solve(linalg::lu(q), r)
+    let ok = ⍳ s ¨ (i => if math::round(x[i]) == x0[i] { 1 } else { 0 })
+    print(+/ ok)
+}

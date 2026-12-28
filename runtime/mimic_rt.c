@@ -323,6 +323,13 @@ static int64_t g_grain = 16384;
 /* the same, for compiled kernels to read without a call */
 int64_t mim_grain = 16384;
 static int g_nthreads = 1;
+/* the threads dense linear algebra runs on (the matrix product's kernel,
+ * LU's trailing update): one a physical core. Two threads sharing a core
+ * share its multiply-add units, so a kernel bound by them gains nothing
+ * from the second and loses to their sharing (the CI machines: 2 cores of
+ * 2 threads each, a product on 4 threads as fast as on 2, at twice the CPU
+ * time). An explicit MIMIC_THREADS is taken as it is. */
+static int g_dense_threads = 1;
 /* g_nthreads for compiled code (a scan on one thread makes one pass) */
 int64_t mim_threads = 1;
 static _Thread_local int t_in_parallel = 0;
@@ -363,6 +370,7 @@ typedef struct {
     int64_t next;      /* atomic: next chunk to claim */
     int64_t remaining; /* atomic: chunks not yet finished */
     int64_t active;    /* workers attached (guarded by g_mu) */
+    int64_t cap;       /* threads it runs on at most, the caller's included */
 } mim_job;
 
 /* The job and chunk this thread is running (job NULL outside a parallel
@@ -459,6 +467,8 @@ static void *worker(void *arg)
         PROF_IDLE(0);
         seen = g_gen;
         mim_job *j = g_job;
+        /* (as many workers as the job takes: the others wait for the next) */
+        if (j->active + 1 >= j->cap) continue;
         j->active++;
         mutex_unlock(&g_mu);
         run_chunks(j, slot);
@@ -499,16 +509,18 @@ typedef int mim_mutex;
 static void stop_in_order(void) {}
 #endif /* MIM_THREADS */
 
-/* Run fn over [0, n) in chunks of `grain`, in parallel when worthwhile.
- * Nested calls (from inside a parallel task) run sequentially. */
-static void parallel_for_grain(int64_t n, int64_t grain, mim_task fn, void *ctx) {
+/* Run fn over [0, n) in chunks of `grain`, in parallel when worthwhile, on
+ * `cap` threads at most (the caller's included). Nested calls (from inside
+ * a parallel task) run sequentially. */
+static void parallel_for_cap(int64_t n, int64_t grain, mim_task fn, void *ctx, int cap) {
     if (n <= 0) return;
     if (grain < 1) grain = 1;
+    if (cap > g_nthreads) cap = g_nthreads;
     int64_t nchunks = (n + grain - 1) / grain;
 #if MIM_THREADS
-    if (g_nthreads > 1 && nchunks > 1 && !t_in_parallel) {
+    if (cap > 1 && nchunks > 1 && !t_in_parallel) {
         if (!g_started) start_pool();
-        mim_job j = {fn, ctx, n, nchunks, grain, 0, nchunks, 0};
+        mim_job j = {fn, ctx, n, nchunks, grain, 0, nchunks, 0, cap};
         prof_job();
         mutex_lock(&g_mu);
         __atomic_store_n(&mim_fj_open, 0, __ATOMIC_RELAXED); /* no regions inside */
@@ -518,9 +530,10 @@ static void parallel_for_grain(int64_t n, int64_t grain, mim_task fn, void *ctx)
          * thread starts on: a pass of 3 chunks wakes 2, not the whole pool
          * (all of them then queueing on g_mu to find no chunk left: on 12
          * cores, as long in the kernel as in the program) */
-        if (nchunks - 1 >= g_nthreads - 1) cond_broadcast(&g_work);
+        int64_t wake = nchunks - 1 < cap - 1 ? nchunks - 1 : cap - 1;
+        if (wake >= g_nthreads - 1) cond_broadcast(&g_work);
         else
-            for (int64_t w = 0; w < nchunks - 1; w++) cond_signal(&g_work);
+            for (int64_t w = 0; w < wake; w++) cond_signal(&g_work);
         mutex_unlock(&g_mu);
         t_in_parallel = 1;
         run_chunks(&j, &t_run);
@@ -544,6 +557,8 @@ static void parallel_for_grain(int64_t n, int64_t grain, mim_task fn, void *ctx)
     }
     t_in_parallel = saved;
 }
+
+static void parallel_for_grain(int64_t n, int64_t grain, mim_task fn, void *ctx) { parallel_for_cap(n, grain, fn, ctx, g_nthreads); }
 
 /* Fixed-size chunks: chunk boundaries never depend on the thread count, so
  * reductions are bit-reproducible. Used by the data-parallel kernels. */
@@ -839,7 +854,7 @@ int32_t mim_fj_enter(void) {
     __atomic_store_n(&mim_fj_open, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_fj_done, 0, __ATOMIC_RELAXED);
     int64_t w = g_nthreads - 1;
-    mim_job j = {fj_worker, NULL, w, w, 1, 0, w, 0};
+    mim_job j = {fj_worker, NULL, w, w, 1, 0, w, 0, w + 1};
     prof_job();
     g_fj_job = j;
     g_job = &g_fj_job;
@@ -2279,6 +2294,53 @@ static void win_start(int32_t *argc, char ***argv) {
 }
 #endif
 
+#if MIM_THREADS
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+/* The physical cores of the machine (0: not known). Linux: the logical
+ * processors sharing cpu0's core (its thread siblings) divide the online
+ * ones; Windows: the cores the system lists; macOS: hw.physicalcpu. */
+static int physical_cores(void) {
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
+    if (len == 0) return 0;
+    char *buf = (char *)malloc(len);
+    if (!buf) return 0;
+    int n = 0;
+    if (GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len))
+        for (DWORD at = 0; at < len; at += ((PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + at))->Size) n++;
+    free(buf);
+    return n;
+#elif defined(__APPLE__)
+    int n = 0;
+    size_t sz = sizeof n;
+    return sysctlbyname("hw.physicalcpu", &n, &sz, NULL, 0) == 0 && n > 0 ? n : 0;
+#elif defined(__linux__)
+    FILE *f = fopen("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list", "r");
+    if (!f) return 0;
+    char line[256];
+    int sib = 0;
+    if (fgets(line, sizeof line, f)) {
+        /* "0", "0,64", "0-1": a count of processors */
+        for (char *q = line; *q && *q != '\n';) {
+            long a = strtol(q, &q, 10), b = a;
+            if (*q == '-') b = strtol(q + 1, &q, 10);
+            if (b >= a) sib += (int)(b - a + 1);
+            if (*q == ',') q++;
+            else if (*q && *q != '\n') { sib = 0; break; }
+        }
+    }
+    fclose(f);
+    long on = sysconf(_SC_NPROCESSORS_ONLN);
+    return sib > 0 && on > 0 ? (int)(on / sib) : 0;
+#else
+    return 0;
+#endif
+}
+#endif
+
 #if !defined(_WIN32) && !defined(__wasi__)
 #include <sys/resource.h>
 /* As many open files as the system allows this process (macOS starts at
@@ -2334,7 +2396,8 @@ void mim_rt_init(int32_t argc, char **argv) {
         g_grain_forced = 1;
     }
 #if MIM_THREADS
-    if (t && atoi(t) > 0) {
+    int set = t && atoi(t) > 0;
+    if (set) {
         g_nthreads = atoi(t);
     } else {
 #ifdef _WIN32
@@ -2347,6 +2410,12 @@ void mim_rt_init(int32_t argc, char **argv) {
 #endif
     }
     if (g_nthreads > 256) g_nthreads = 256;
+    g_dense_threads = g_nthreads;
+    if (!set) {
+        int c = physical_cores();
+        /* (not found: every thread) */
+        if (c > 0 && c < g_nthreads) g_dense_threads = c;
+    }
     mim_threads = g_nthreads;
     if (g_nthreads > 1) {
         int lg = 0;
@@ -4293,9 +4362,9 @@ static mim_val *matmul_t(mim_val *a, mim_val *b, int t) {
          * panel again for each stays cheap. */
         int64_t panels = (m + MM_NR - 1) / MM_NR, work = n * k * m;
         int64_t chunks = 1;
-        if (g_nthreads > 1) {
+        if (g_dense_threads > 1) {
             chunks = (work + 262143) / 262144;
-            if (chunks > 8 * (int64_t)g_nthreads) chunks = 8 * (int64_t)g_nthreads;
+            if (chunks > 8 * (int64_t)g_dense_threads) chunks = 8 * (int64_t)g_dense_threads;
             if (chunks < 1) chunks = 1; /* (an empty product) */
         }
         int64_t nrb = 1;
@@ -4315,10 +4384,10 @@ static mim_val *matmul_t(mim_val *a, mim_val *b, int t) {
         int64_t yrs = tb ? 1 : m, ycs = tb ? k : 1;
         if (f) {
             mm_f_ctx c = {(const double *)x, (const double *)y, (double *)r->data, n, k, m, yrs, ycs, rb, nrb};
-            parallel_for_grain(tasks, grain, ta ? mm_f_range_t : mm_f_range, &c);
+            parallel_for_cap(tasks, grain, ta ? mm_f_range_t : mm_f_range, &c, g_dense_threads);
         } else {
             mm_i_ctx c = {(const int64_t *)x, (const int64_t *)y, (int64_t *)r->data, n, k, m, yrs, ycs, rb, nrb};
-            parallel_for_grain(tasks, grain, ta ? mm_i_range_t : mm_i_range, &c);
+            parallel_for_cap(tasks, grain, ta ? mm_i_range_t : mm_i_range, &c, g_dense_threads);
         }
     }
     if (oa) free(x);
