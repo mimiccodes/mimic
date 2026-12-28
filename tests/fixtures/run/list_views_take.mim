@@ -1,0 +1,63 @@
+module main
+
+// `xs ↑ n` and `xs ↓ n` are slices too: bound to a name or handed to a
+// function that only reads them, they are views of the list they come
+// from, whatever n is (negative: from the end; past the length: all or
+// none), through any depth of calls. Stored or returned, they are copied.
+
+fn show(xs: [i64]) -> i64 {
+    if ≢ xs == 0 { 0 } else { ≢ xs * 1000000 + xs[0] * 1000 + xs[≢ xs - 1] }
+}
+
+// recursion on the rest: a view of a view at every step
+fn sum_rest(xs: [i64], acc: i64) -> i64 {
+    if ≢ xs == 0 { acc } else { sum_rest(xs ↓ 1, acc + xs[0]) }
+}
+
+// halves by ↑ and ↓
+fn has(xs: [i64], x: i64) -> bool {
+    if ≢ xs <= 1 {
+        ≢ xs == 1 and xs[0] == x
+    } else {
+        let m = ≢ xs div 2
+        if x < xs[m] { has(xs ↑ m, x) } else { has(xs ↓ m, x) }
+    }
+}
+
+fn mean(fs: [f64]) -> f64 {
+    let mut s = 0.0
+    for f in fs {
+        s = s + f
+    }
+    s / (≢ fs * 1.0)
+}
+
+fn kept(xs: [i64]) -> [i64] {
+    xs ↓ 2
+}
+
+fn all(xs: [i64]) -> i64 {
+    let ks = [0 1 5 ¯1 ¯5 299 300 400 ¯299 ¯300 ¯400]
+    let mut t = 0
+    for k in ks {
+        let a = xs ↑ k
+        let b = xs ↓ k
+        t = (t * 7 + show(a) + show(b) * 3 + show(b ↑ 3) * 5 + show(a ↓ ¯2)) % 1000000007
+    }
+    t
+}
+
+fn main() {
+    let xs = ⍳ 300 ¨ (i => i * 2 + 1)
+    print(all(xs))
+    print(all(xs ↓ 100))
+    print(sum_rest(xs ↑ 200, 0))
+    print(sum_rest(xs ↓ ¯50, 0))
+    print(⍳ 120 ¨ (q => has(xs ↓ 10, q)) ▷ (bs => +/ (bs ¨ (b => if b { 1 } else { 0 }))))
+    let fs = ⍳ 300 ¨ (i => i / 4.0)
+    print(mean(fs ↓ 290))
+    print(mean(fs ↑ ¯4))
+    let k = kept(xs ↑ 6)
+    print(k)
+    print(xs ↑ 3)
+}

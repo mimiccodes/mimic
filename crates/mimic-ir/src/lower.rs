@@ -2632,11 +2632,15 @@ impl Lower<'_> {
         if let Some(k) = self.view_of(e) {
             return Some((self.views[k].base, self.views[k].off, self.views[k].len));
         }
-        // (`b[lo ‥ hi]` of bytes, as the checker writes it)
-        let (base, lo_e, hi_e) = crate::views::slice_parts(e)?;
-        if !matches!(self.ty(base)?, Ty::List(t) if crate::views::viewable(t)) {
+        // (`b[lo ‥ hi]`, as the checker writes it, or `b ↑ n`, `b ↓ n`)
+        let (base, cut) = crate::views::slice_parts(e)?;
+        if !matches!(self.ty(base)?, Ty::List(t) if crate::views::viewable(t)) || self.ty(e)? != self.ty(base)? {
             return None;
         }
+        let (lo_e, hi_e) = match cut {
+            crate::views::Cut::Range(lo, hi) => (lo, hi),
+            crate::views::Cut::Take(n) | crate::views::Cut::Drop(n) => (n, n),
+        };
         let (mark, env_mark) = (r.insts.len(), self.env.len());
         let inner = self.view_of(base).map(|k| (self.views[k].base, self.views[k].off, self.views[k].len));
         let lowered = (|| {
@@ -2645,7 +2649,7 @@ impl Lower<'_> {
                 None => self.direct(r, base)?,
             };
             let lo = self.expr(r, lo_e)?;
-            let hi = self.expr(r, hi_e)?;
+            let hi = if matches!(cut, crate::views::Cut::Range(..)) { self.expr(r, hi_e)? } else { lo };
             Some((b, lo, hi))
         })();
         let lowered = lowered.filter(|(_, lo, hi)| self.types[lo.0 as usize] == Ty::I64 && self.types[hi.0 as usize] == Ty::I64);
@@ -2660,6 +2664,29 @@ impl Lower<'_> {
             None => self.emit(r, Ty::I64, Op::Len(b), s),
         };
         let zero = self.emit(r, Ty::I64, Op::Int(0), s);
+        if !matches!(cut, crate::views::Cut::Range(..)) {
+            // `↑ k` / `↓ k`: |k| at most the length, from the start, or from
+            // the end when k is negative (never outside the list)
+            let x = lo;
+            let minus = self.emit(r, Ty::I64, Op::Bin(BinOp::Sub, zero, x), s);
+            let abs = self.emit(r, Ty::I64, Op::Bin(BinOp::Max, x, minus), s);
+            let k = self.emit(r, Ty::I64, Op::Bin(BinOp::Min, abs, n), s);
+            let sixty3 = self.emit(r, Ty::I64, Op::Int(63), s);
+            let sign = self.emit(r, Ty::I64, Op::Bin(BinOp::Shr, x, sixty3), s);
+            let neg = self.emit(r, Ty::I64, Op::Bin(BinOp::Sub, zero, sign), s);
+            let rest = self.emit(r, Ty::I64, Op::Bin(BinOp::Sub, n, k), s);
+            let (at, len) = if matches!(cut, crate::views::Cut::Take(_)) {
+                (self.emit(r, Ty::I64, Op::Bin(BinOp::Mul, neg, rest), s), k)
+            } else {
+                let nk = self.emit(r, Ty::I64, Op::Bin(BinOp::Mul, neg, k), s);
+                (self.emit(r, Ty::I64, Op::Bin(BinOp::Sub, k, nk), s), rest)
+            };
+            let off = match inner {
+                Some((_, o, _)) => self.emit(r, Ty::I64, Op::Bin(BinOp::Add, o, at), s),
+                None => at,
+            };
+            return Some((b, off, len));
+        }
         // (none when hi <= lo; a slice of some bytes outside the list stops
         // the program, as the runtime's does)
         let d = self.emit(r, Ty::I64, Op::Bin(BinOp::Sub, hi, lo), s);
