@@ -1032,6 +1032,7 @@ static void *future_main(void *p) {
     mim_future *fu = (mim_future *)p;
     if (fu->started) prof_register("task");
     fu->result = mim_call(fu->f, fu->n, fu->args);
+    if (fu->started) conv_memo_clear(); /* (this thread ends: before its result is seen) */
     fu->done = 1;
     if (fu->started) {
         prof_unregister();
@@ -1125,6 +1126,7 @@ static void detach_run(void *p) {
 #if MIM_THREADS
 static void *detach_thread(void *p) {
     detach_run(p);
+    conv_memo_clear();
     free_list_drain(); /* this thread ends now */
     return NULL;
 }
