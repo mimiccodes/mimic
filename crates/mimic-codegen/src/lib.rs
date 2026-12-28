@@ -3925,8 +3925,9 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_route_int" => self.ctx.i64_type().fn_type(&[p, p, i64t], false),
             "mim_route_float" => self.ctx.f64_type().fn_type(&[p, p, i64t], false),
             "mim_std_bytes_from_lists" | "mim_std_sort" | "mim_std_chars" => ptr.fn_type(&[p], false),
-            "mim_std_bytes_from_each" | "mim_shape_like" => ptr.fn_type(&[p, p], false),
-            "mim_same_shape2" => void.fn_type(&[p, p], false),
+            "mim_std_bytes_from_each" => ptr.fn_type(&[p, p], false),
+            "mim_shape_like" => ptr.fn_type(&[p, p, i64t], false),
+            "mim_same_shape2" => void.fn_type(&[p, i64t, p, i64t], false),
             "mim_str" | "mim_text_of_bytes" => ptr.fn_type(&[p, i64t], false),
             other => panic!("unknown runtime function {other}"),
         };
@@ -10254,9 +10255,10 @@ impl<'ctx> Cg<'ctx, '_> {
         if self.dual_mentions(e) {
             return self.dual_expr(e);
         }
-        // elementwise operations on matrices: one loop (fuse.rs)
-        if matches!(e.kind, ExprKind::Binary { .. } | ExprKind::Unary { .. })
-            && matches!(self.ty_of(e), Ty::Shaped(_))
+        // elementwise operations on matrices, and reductions of their
+        // rows: one loop (fuse.rs)
+        if (matches!(e.kind, ExprKind::Binary { .. } | ExprKind::Unary { .. }) && matches!(self.ty_of(e), Ty::Shaped(_))
+            || matches!(&e.kind, ExprKind::Prim { prim: Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum, args } if args.len() == 1 && matches!(self.ty_of(&args[0]), Ty::Shaped(_))))
             && let Some(v) = self.fused_matrix(e)?
         {
             return Ok(v);

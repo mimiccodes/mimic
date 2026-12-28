@@ -227,7 +227,7 @@ impl Tr {
                     _ => return None,
                 }
             }
-            Node::Apply { .. } | Node::LeafObj(_) => return None,
+            Node::Apply { .. } | Node::LeafObj(_) | Node::Trans(..) | Node::RowRed(..) => return None,
         })
     }
 
@@ -335,6 +335,7 @@ pub(crate) fn why_not(root: &Node, out: El) -> String {
                     )
                 })
             }
+            Node::Trans(..) | Node::RowRed(..) => Some("it reads a matrix transposed or reduces its rows (kernels read lists element by element)".into()),
             Node::Apply { arg, .. } | Node::Un(_, arg) | Node::Narrow(_, arg) | Node::Rev(_, arg) | Node::Shift(_, arg) => walk(arg),
             Node::Bin(_, a, b) => walk(a).or_else(|| walk(b)),
             Node::Sel(c, a, b) => walk(c).or_else(|| walk(a)).or_else(|| walk(b)),

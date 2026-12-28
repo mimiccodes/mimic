@@ -733,19 +733,30 @@ mim_val *mim_count_values(mim_val *xs, int64_t k) {
 }
 
 /* elementwise operations on matrices fused in one loop (fuse.rs
- * fused_matrix): b of a's shape, else the stop the runtime's operator
- * gives */
-void mim_same_shape2(mim_val *a, mim_val *b) {
-    if (same_shape(a, b)) return;
-    char buf[200], sa[80], sb[80];
-    fmt_shape(sa, sizeof sa, a);
-    fmt_shape(sb, sizeof sb, b);
-    snprintf(buf, sizeof buf, "shape mismatch: %s vs %s", sa, sb);
+ * fused_matrix), each matrix read as it is or transposed (`t`): b (as
+ * read) of a's shape (as read), else the stop the runtime's operator gives
+ * (it transposed first, then compared) */
+static void read_dims(const mim_val *m, int64_t t, int64_t d[2]) {
+    d[0] = SHAPE(m)[t ? 1 : 0];
+    d[1] = SHAPE(m)[t ? 0 : 1];
+}
+
+void mim_same_shape2(mim_val *a, int64_t ta, mim_val *b, int64_t tb) {
+    int64_t da[2], db[2];
+    read_dims(a, ta, da);
+    read_dims(b, tb, db);
+    if (da[0] == db[0] && da[1] == db[1]) return;
+    char buf[200];
+    snprintf(buf, sizeof buf, "shape mismatch: [%lld %lld] vs [%lld %lld]", (long long)da[0], (long long)da[1], (long long)db[0], (long long)db[1]);
     mim_panic(buf);
 }
 
-/* r (a fresh list of like's elements' count) given like's shape */
-mim_val *mim_shape_like(mim_val *r, mim_val *like) {
-    if (like->rank >= 2 && r->rank == 1 && r->len == like->len) set_shape(r, like->rank, SHAPE(like));
+/* r (a fresh list of like's elements' count) given like's shape, as read */
+mim_val *mim_shape_like(mim_val *r, mim_val *like, int64_t t) {
+    if (like->rank == 2 && r->rank == 1 && r->len == like->len) {
+        int64_t d[2];
+        read_dims(like, t, d);
+        set_shape(r, 2, d);
+    }
     return r;
 }
