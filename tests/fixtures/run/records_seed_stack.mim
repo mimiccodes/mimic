@@ -32,10 +32,17 @@ fn settled(a: i64) -> i64 {
     +/ s.v + s.n
 }
 
-// pushes past the block the loop's copy has (room for 20)
+// pushes, the loop's block having room for them (20 and 40)
 fn grown(a: i64) -> i64 {
     let s = S { v: ⍳ 20 ¨ (i => a + i), n: 1 } ▷ evolve(40, grow)
     s.v[0] + s.v[19] * 100 + s.v[45] * 10000 + ≢ s.v * 100000000
+}
+
+// a start list of a length known only when running (a block for 256 and
+// the 40 pushes): one that fits but is pushed past it, one that does not fit
+fn longer(xs: [i64]) -> i64 {
+    let s = S { v: concat([1], xs), n: 1 } ▷ evolve(40, grow)
+    s.v[0] + s.v[≢ xs] * 1000 + s.v[≢ s.v - 1] * 1000000 + ≢ s.v * 1000000000000
 }
 
 // escapes: the loop's record given back
@@ -74,6 +81,9 @@ fn main() {
     let g1 = grown(3)
     let g2 = grown(7)
     print("{g1} {g2}")
+    let x1 = longer(⍳ 289 ¨ (i => i + 3))
+    let x2 = longer(⍳ 400 ¨ (i => i + 5))
+    print("{x1} {x2}")
     let k1 = kept(2)
     let k2 = kept(9)
     print("{k1.v ↑ 5} {k1.n} {k2.v ↑ 5} {k2.n}")

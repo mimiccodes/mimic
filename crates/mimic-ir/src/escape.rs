@@ -194,14 +194,26 @@ fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>
             }
             // a loop keeping a record in registers: its list taken out of
             // the record when it starts, copied into the loop's own block
-            // (room for the record's list, when the record is made here)
-            Op::Loop { init, var, done, step, moved: true, extra, .. } if extra.is_empty() && rec_loop(i.ty, *var, done.as_ref(), step, fx).is_some() => {
+            // (room for the record's list, when the record is made here,
+            // and for every step's pushes, when the count is known when
+            // compiling; a list grown otherwise keeps the heap, where it
+            // grows without being copied out of a block first)
+            Op::Loop { init, var, count, done, step, moved: true, extra, .. } if extra.is_empty() && rec_loop(i.ty, *var, done.as_ref(), step, fx).is_some() => {
                 let known: HashMap<Val, u64> = out.iter().copied().collect();
                 let first = r.insts.iter().find(|d| d.dst == *init).and_then(|d| match &d.op {
                     Op::Record { fields, .. } => fields.iter().filter_map(|x| known.get(x)).max().copied(),
                     _ => None,
                 });
-                out.push((i.dst, first.unwrap_or(SHORT)));
+                let steps = count.and_then(|c| consts.get(&c)).and_then(|&c| u64::try_from(c).ok());
+                let room = match (rec_growth(step), done) {
+                    (Some(0), None) => first.or(Some(SHORT)),
+                    (Some(0), Some(d)) => rec_growth(d).filter(|&g| g == 0).and(first.or(Some(SHORT))),
+                    (Some(g), None) => first.zip(steps).map(|(f, c)| f.saturating_add(g.saturating_mul(c))),
+                    _ => None,
+                };
+                if let Some(n) = room.filter(|&n| n <= 1 << 16) {
+                    out.push((i.dst, n));
+                }
             }
             // a list a call makes and gives, into a block of this function
             // when it stays here (the callee's own, Function::ret_block)
@@ -352,6 +364,33 @@ fn rec_loop(ty: Ty, var: Val, done: Option<&Region>, step: &Region, fx: &mut dyn
         })
     }
     (done.is_none_or(|d| keeps_nothing(d, fx)) && keeps_nothing(step, fx)).then_some(tid)
+}
+
+/// How many numbers a step of a loop over a record kept in registers adds
+/// to its lists at most: the pushes of its `with`s, in every branch (None:
+/// a `concat`, or a loop of its own, adds a number not known here).
+fn rec_growth(r: &Region) -> Option<u64> {
+    let mut n = 0u64;
+    for i in &r.insts {
+        match &i.op {
+            Op::With { changes, .. } => {
+                for c in changes.iter().flat_map(|(_, cs)| cs) {
+                    match c {
+                        crate::Change::Put(..) => {}
+                        crate::Change::Push(_) => n += 1,
+                        _ => return None,
+                    }
+                }
+            }
+            Op::Loop { .. } => return None,
+            op => {
+                for g in op.regions() {
+                    n += rec_growth(g)?;
+                }
+            }
+        }
+    }
+    Some(n)
 }
 
 /// Whether the record `rec` made in `r` only starts a loop keeping it in
