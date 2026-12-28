@@ -323,12 +323,12 @@ static int64_t g_grain = 16384;
 /* the same, for compiled kernels to read without a call */
 int64_t mim_grain = 16384;
 static int g_nthreads = 1;
-/* the threads dense linear algebra runs on (the matrix product's kernel,
- * LU's trailing update): one a physical core. Two threads sharing a core
+/* the threads the matrix product's kernel runs on: one a physical core. Two threads sharing a core
  * share its multiply-add units, so a kernel bound by them gains nothing
  * from the second and loses to their sharing (the CI machines: 2 cores of
  * 2 threads each, a product on 4 threads as fast as on 2, at twice the CPU
- * time). An explicit MIMIC_THREADS is taken as it is. */
+ * time). (LU's trailing update, bound by memory, gains from them: it
+ * keeps every thread.) An explicit MIMIC_THREADS is taken as it is. */
 static int g_dense_threads = 1;
 /* g_nthreads for compiled code (a scan on one thread makes one pass) */
 int64_t mim_threads = 1;
