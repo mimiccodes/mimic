@@ -2614,16 +2614,27 @@ impl Walk<'_, '_> {
 
     /// `push(xs, x)` with the prelude's `push`, xs a list of i64 or f64 and
     /// x a number of the same kind, or xs a list of text and x text: that
-    /// list, of any length. A byte onto bytes (a `u8`, a truth value or a
-    /// number written in the program from 0 to 255): bytes. (Not any other
-    /// number onto bytes: one that is not a byte makes a list of i64.)
+    /// list, of any length. A byte onto bytes (a `u8`, a truth value, a
+    /// number written in the program from 0 to 255 or one masked to a byte,
+    /// `x & 255`): bytes. (Not any other number onto bytes: one that is not
+    /// a byte makes a list of i64.)
     fn push_of_numbers(&self, f: FnId, argt: &[Ty], args: &[Expr]) -> Option<Ty> {
         let p = self.inf.p;
         let m = &p.mods[p.fns[f].module];
         if p.fns[f].name != "push" || m.name != "prelude" || m.package != "std" || argt.len() != 2 {
             return None;
         }
-        let byte_lit = args.get(1).is_some_and(|x| matches!(x.kind, ExprKind::Int(v) if (0..=255).contains(&v)));
+        // (a number written from 0 to 255, or one masked to a byte, `x &
+        // 255`, `(v >>> 8) & 0xFF`: a byte whatever `x` is)
+        fn byte_valued(e: &Expr) -> bool {
+            let small = |x: &Expr| matches!(x.kind, ExprKind::Int(v) if (0..=255).contains(&v));
+            match &e.kind {
+                ExprKind::Int(_) => small(e),
+                ExprKind::Binary { op: BinOp::BitAnd, lhs, rhs } => small(lhs) || small(rhs),
+                _ => false,
+            }
+        }
+        let byte_lit = args.get(1).is_some_and(byte_valued);
         match (argt[0], argt[1]) {
             (Ty::Arr(El::I64, _), Ty::I64) => Some(Ty::Arr(El::I64, 0)),
             (Ty::Arr(El::U8, _), Ty::Int(Ik::U8) | Ty::Bool) => Some(Ty::Arr(El::U8, 0)),

@@ -3984,7 +3984,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_bounds_fail" => void.fn_type(&[i64t, i64t], false),
             "mim_sized_len" => void.fn_type(&[self.ptr.into(), i64t, self.ptr.into()], false),
             "mim_sort_i64_small" | "mim_sort_f64_small" => void.fn_type(&[p, i64t], false),
-            "mim_vec_as" => ptr.fn_type(&[p, i32t], false),
+            "mim_vec_as" | "mim_vec_as_memo" => ptr.fn_type(&[p, i32t], false),
             "mim_list_as" => ptr.fn_type(&[p, i32t, i32t, p], false),
             "mim_call" => ptr.fn_type(&[p, i32t, p], false),
             "mim_spawn" => ptr.fn_type(&[p, i32t, p], false),
@@ -9445,7 +9445,9 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.build_conditional_branch(ok, done, slow).s()?;
         self.b.position_at_end(slow);
         self.check_shape(p, to, what, true)?;
-        let r = self.call_rt_ptr("mim_vec_as", &[p.into(), self.i32c(dt as i32)])?;
+        // (the same list handed again: its converted copy again, not a new
+        // one each call, mim_vec_as_memo)
+        let r = self.call_rt_ptr("mim_vec_as_memo", &[p.into(), self.i32c(dt as i32)])?;
         let r = self.basic(r).into_pointer_value();
         let slow_end = self.b.get_insert_block().unwrap();
         self.b.build_unconditional_branch(done).s()?;
