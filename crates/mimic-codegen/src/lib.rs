@@ -2960,7 +2960,16 @@ impl<'ctx> Cg<'ctx, '_> {
             let c = self.size_class_of(&b, bytes)?;
             let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(INLINE_CLASSES, false), "").s()?;
             let zero = i32t.const_zero();
-            let numfit = b.build_and(num, fits, "").s()?;
+            // (a list that records its room, grown into a bigger block than
+            // its length's or shrunk in place, mimic_std.c's grow_owned: the
+            // runtime frees it by that room. Freed here by its length, its
+            // block went to a smaller pool for good, and the bigger pool
+            // took new memory each time: a merge sort pushing its runs from
+            // [] needed 2.6 times the memory with pools 16 bytes apart)
+            let descp = b.build_struct_gep(vt, v, 4, "").s()?;
+            let desc = b.build_load(self.ptr, descp, "desc").s()?.into_pointer_value();
+            let plain = b.build_is_null(desc, "").s()?;
+            let numfit = b.build_and(b.build_and(num, fits, "").s()?, plain, "").s()?;
             let heap_bb = self.ctx.append_basic_block(f, "heap");
             b.build_conditional_branch(numfit, heap_bb, slow).s()?;
             b.position_at_end(heap_bb);
