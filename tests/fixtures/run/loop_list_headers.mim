@@ -1,0 +1,27 @@
+module main
+
+// A loop reading lists made before it (indexed, measured) reads their
+// headers once, before it starts: lists of i64, of floats and of bytes,
+// an index past the end stopped as before, a loop that runs no step.
+
+type S = { i: i64, acc: i64, f: f64 }
+
+fn walk(xs: [i64], ys: [f64], bs: [u8]) -> S {
+    S { i: 0, acc: 0, f: 0.0 } ▷ settle(s => { s with i: s.i + 1, acc: s.acc + xs[s.i] * bs[s.i % ≢ bs], f: s.f + ys[s.i % ≢ ys] }, s => s.i == ≢ xs)
+}
+
+fn count_to(xs: [i64], limit: i64) -> i64 {
+    0 ▷ settle(k => k + 1, k => k >= limit or xs[k] < 0)
+}
+
+fn main() {
+    let xs = ⍳ 1000 ¨ (i => i * 3 % 17)
+    let ys = ⍳ 7 ¨ (i => i * 0.5)
+    let bs = bytes::from(⍳ 5 ¨ (i => i + 1))
+    let s = walk(xs, ys, bs)
+    print(s.acc)
+    print(s.f)
+    print(walk([], ys, bs).acc)
+    print(count_to([3, 4, -1, 6], 10))
+    print(count_to(xs, 1000))
+}

@@ -1,0 +1,2 @@
+Changed
+- A loop reads the header of a list made before it (its kind and length, for `≢ xs` and `xs[i]`) once, before it starts, not at every step: such a list cannot change in the loop, and a runtime call on a rarely taken path (a list grown past its room) had kept the reads in the loop. An index outside the list still stops the program as before (`tests/fixtures/run/loop_list_headers.mim`; the `qoi` encoder 62 → 54 instructions a pixel, M3).
