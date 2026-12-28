@@ -1,0 +1,12 @@
+// expect-error: E0401 `let s`: expected str, found [i64]
+module main
+
+// a list the compiler stores as bytes (its numbers proven 0 … 255) is still
+// an `[i64]` to the program: messages name the program's own type
+
+fn main() {
+    let a = ⍳ 1000 ¨ (i => i % 251)
+    print(a[3])
+    let s: str = a
+    print(s)
+}

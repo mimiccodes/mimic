@@ -343,12 +343,112 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             roots.push(k);
         }
     }
+    let t_infer = std::time::Instant::now();
     let tinfo = types::infer(p, &roots);
+    let t_infer = t_infer.elapsed();
     if let Some(e) = tinfo.errors.first() {
         return Err(format!("type error: {}", e.diag.msg));
     }
-    let specs: HashMap<Key, Rc<Spec>> = tinfo.specs.into_iter().map(|(k, s)| (k, Rc::new(s))).collect();
-    let elems = if settings.opt_level >= 2 { elems::analyse(p, &specs) } else { elems::Elems::default() };
+    let mut specs: HashMap<Key, Rc<Spec>> = tinfo.specs.into_iter().map(|(k, s)| (k, Rc::new(s))).collect();
+    let mut elems = if settings.opt_level >= 2 { elems::analyse(p, &specs) } else { elems::Elems::default() };
+    // lists of whole numbers proven to hold bytes only: typed `[u8]` for
+    // this compile (stored as bytes, read as the same numbers), by a second
+    // inference, run only when there are some (MIMIC_BYTE_LISTS=0: none)
+    if settings.opt_level >= 2 && std::env::var("MIMIC_BYTE_LISTS").map_or(true, |v| v != "0") {
+        let mut slots = elems.byte_slots(&specs);
+        if std::env::var("MIMIC_ELEMS").is_ok() {
+            eprintln!("mimic: byte lists: {} lets, parameters {:?}, results {:?}", slots.lets.len(), slots.params.iter().map(|(f, i)| format!("{}#{i}", p.fn_path(*f).join("::"))).collect::<Vec<_>>(), slots.rets.iter().map(|f| p.fn_path(*f).join("::")).collect::<Vec<_>>());
+        }
+        // (four times at most: a function the bytes made less typed, a
+        // list of bytes met by one of i64 in a `concat`, has its slots
+        // dropped, and so does a parameter or result that converts)
+        for _ in 0..4 {
+            if slots.is_empty() {
+                break;
+            }
+            let t_again = std::time::Instant::now();
+            let again = types::infer_with_bytes(p, &roots, slots.clone());
+            if std::env::var("MIMIC_ELEMS").is_ok() {
+                eprintln!("mimic: byte lists: inference {:.1} ms, again {:.1} ms", t_infer.as_secs_f64() * 1e3, t_again.elapsed().as_secs_f64() * 1e3);
+            }
+            if !again.errors.is_empty() {
+                break;
+            }
+            // (by function: a specialisation's key changes with its
+            // parameters' types)
+            let dynamic = |s: &Spec| s.exprs.values().filter(|t| matches!(t, Ty::Dyn | Ty::Arr(El::Dyn, _))).count();
+            let mut before: HashMap<mimic_check::FnId, usize> = HashMap::new();
+            for (k, s) in &specs {
+                *before.entry(k.0).or_default() += dynamic(s);
+            }
+            let mut after: HashMap<mimic_check::FnId, usize> = HashMap::new();
+            for (k, s) in &again.specs {
+                *after.entry(k.0).or_default() += dynamic(s);
+            }
+            let worse_fns: HashSet<mimic_check::FnId> = after.iter().filter(|(f, n)| **n > before.get(*f).copied().unwrap_or(0)).map(|(f, _)| *f).collect();
+            let worse: Vec<&Key> = specs.keys().filter(|k| worse_fns.contains(&k.0)).collect();
+            if worse_fns.is_empty() {
+                // a parameter, result or `let` handed a list not made as
+                // bytes converts it, at every call for the first two
+                // (`[c]` returned, made of i64s), and a value made for a
+                // slot can lose its quicker way (a `flatten` joined at its
+                // size grown piece by piece instead): no slot
+                let again: HashMap<Key, Rc<Spec>> = again.specs.into_iter().map(|(k, s)| (k, Rc::new(s))).collect();
+                let mut converting = false;
+                for (c, k, e) in elems::crossings(p, &again) {
+                    let slotted = match c {
+                        elems::Cross::Param(f, i) => slots.params.contains(&(f, i)),
+                        elems::Cross::Ret(f) => slots.rets.contains(&f),
+                        elems::Cross::Let(st) => slots.lets.contains(&st),
+                    };
+                    if slotted && !matches!(again.get(&k).and_then(|s| s.exprs.get(&e)), Some(Ty::Arr(El::U8, _))) {
+                        converting = true;
+                        match c {
+                            elems::Cross::Param(f, i) => {
+                                slots.params.remove(&(f, i));
+                            }
+                            elems::Cross::Ret(f) => {
+                                slots.rets.remove(&f);
+                            }
+                            elems::Cross::Let(st) => {
+                                slots.lets.remove(&st);
+                            }
+                        }
+                    }
+                }
+                // (and one read where numbers of eight bytes are stored)
+                for (c, k, e) in elems::outflows(p, &again) {
+                    if !matches!(again.get(&k).and_then(|s| s.exprs.get(&e)), Some(Ty::Arr(El::U8, _))) {
+                        continue;
+                    }
+                    let dropped = match c {
+                        elems::Cross::Param(f, i) => slots.params.remove(&(f, i)),
+                        elems::Cross::Ret(f) => slots.rets.remove(&f),
+                        elems::Cross::Let(st) => slots.lets.remove(&st),
+                    };
+                    converting |= dropped;
+                }
+                if converting {
+                    continue;
+                }
+                specs = again;
+                elems = elems::analyse(p, &specs);
+                break;
+            }
+            for k in worse {
+                if let Some(s) = specs.get(k) {
+                    slots.lets.retain(|l| !s.lets.contains_key(l));
+                }
+                slots.params.retain(|(f, _)| *f != k.0);
+                slots.rets.remove(&k.0);
+                // (and the functions it calls with a list of bytes)
+                for c in specs.get(k).map(|s| s.calls.values().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+                    slots.rets.remove(&c.0);
+                    slots.params.retain(|(f, _)| *f != c.0);
+                }
+            }
+        }
+    }
 
     let main_file = p.files.iter().find(|f| f.package == p.root_package).map(|f| f.path.clone()).unwrap_or_else(|| "main.mim".into());
     let dbg = settings.debug_info.then(|| dbg::Dbg::new(&module, &ctx, &main_file, settings.opt_level >= 2));
@@ -5665,7 +5765,10 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             // an array `let` used only inside other array expressions is fused
             // into those uses rather than materialised
+            // (not a list of bytes, `[u8]` from the byte-list facts, made
+            // where it is bound: the fused loops write numbers of eight bytes)
             if let Stmt::Let { name, mutable: false, ty: None, value, .. } = s
+                && !matches!(self.cur_spec.as_ref().and_then(|sp| sp.lets.get(&id(s)).copied()), Some(Ty::Arr(El::U8, _)))
                 && self.lazy_candidate(name, value, &b.stmts[i + 1..], b.tail.as_deref())
             {
                 self.lazies.push((name.clone(), value as *const Expr));
