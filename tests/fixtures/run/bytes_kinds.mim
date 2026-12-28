@@ -16,6 +16,16 @@ fn build(n: i64) -> [u8] {
     data
 }
 
+fn wide(v: i64) -> i64 { v * 1000 }
+
+// (a masked number is an i64 everywhere but where it is pushed onto bytes:
+// no wrap at 256, its type and value as before)
+fn masked(x: i64) -> [i64] {
+    let y = x & 255
+    let more = push([1 2], x & 255)
+    [(y + 300) ((x & 255) * 2) (if (x & 255) > 200 { 1 } else { 0 }) (wide(y)) (more[2] + 1000)]
+}
+
 fn chunks(d: [u8]) -> i64 {
     match d {
         <<a: 8, rest: bytes>> => a + chunks(rest),
@@ -28,6 +38,11 @@ fn main() {
     print(≢ d)
     print(+/ d)
     print(d[0 ‥ 6])
+    print(masked(1023))
+    print(masked(-1))
+    let y = 4095 & 255
+    print(y + 300)
+    print(y)
     let parts = ⍳ 4 ¨ (k => bytes::from([k k + 1 k + 2 k + 3]))
     let file: [u8] = flatten(parts)
     print(chunks(file))
