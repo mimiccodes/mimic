@@ -1,6 +1,0 @@
-<span data-p="0" style="color:crimson">a</span>
-<span data-p="0" style="color:#ff8800">b</span>
-<span data-p="0" style="font-weight:bold;color:#ff0000">c</span>
-<div data-p="0" style="display:flex;flex-direction:column;padding:4px;background:transparent"><span data-p="0.0">d</span></div>
-<div data-p="0" style="display:flex;flex-direction:row;gap:8px;align-items:center;background:var(--accent)"></div>
-<span data-p="0" style="color:#zz">e</span>

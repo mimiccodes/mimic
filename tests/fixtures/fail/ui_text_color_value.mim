@@ -1,0 +1,10 @@
+// expect-error: E0401 argument `background` of `ui::row`: a color is `[u8 × 4]`, written `#rrggbb` (or `color::hex(text)`), not text
+module main
+
+// A `ui` color given as a text value (not a literal): an error since 0.4.8.
+
+fn accent() -> str { "var(--accent)" }
+
+fn main() {
+    print(ui::html(ui::row([], background: accent())))
+}
