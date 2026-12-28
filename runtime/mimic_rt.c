@@ -1347,7 +1347,15 @@ static const uint8_t g_class_of[65] = {0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 
 static const uint8_t g_text_class_of[65] = {0, 0, 3, 3, 3, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23};
 static inline int size_class(size_t bytes) { return bytes <= POOL_MAX ? g_class_of[(bytes + 15) >> 4] : SIZE_CLASSES; }
 static inline int class_of(int dt, size_t bytes) {
+    /* worked out without a table: 16 bytes or less (most texts and small
+     * lists, one compare) and the 16-byte steps to 256 of anything but a
+     * text (a table's load, and the choice of table by kind, cost the many
+     * small texts of url, http_parse and csv 3-4% more instructions at
+     * their allocating and freeing). A text's 64 and 256 computed here
+     * instead of read from its table cost http_parse 2.5% more */
+    if (__builtin_expect(bytes <= 16, 1)) return 0;
     if (bytes > POOL_MAX) return SIZE_CLASSES;
+    if (dt != MIM_CHAR && bytes <= 256) return (int)((bytes - 1) >> 4);
     return (dt == MIM_CHAR ? g_text_class_of : g_class_of)[(bytes + 15) >> 4];
 }
 

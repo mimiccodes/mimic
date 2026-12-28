@@ -1,0 +1,5 @@
+Changed
+- The runtime works out a block's size class without a table for most values: one compare for 16 bytes or less (most texts and small lists), a shift for anything but a text up to 256 bytes. A table's load, and the choice of table by kind, ran at every allocation and free of a small text since the classes 16 bytes apart. One core, M3 Pro, instructions: `url` 3,767 → 3,646 M (−3.2%), `json` −1.5%, `csv` −0.5 to −2.5%, `http_parse` −1.3%, `headers` −0.6%; `chacha20`, whose 512-byte blocks take two more compares, +0.5 to +1% (`tests/fixtures/run/size_classes.mim` covers every class edge).
+
+Gaps
+- set gaps | Since the size classes of 16 bytes apart (0.4.8), programs making and freeing many small texts | ✅ 0.4.8: the class of 16 bytes or less, and of anything but a text to 256, computed without a table in the runtime's alloc and free: `url` −3.2%, `json` −1.5%, `http_parse` −1.3%, `csv` −0.5 to −2.5% instructions (a text's 64 and 256 computed rather than read cost `http_parse` 2.5% more, so texts past 16 bytes keep their table)
