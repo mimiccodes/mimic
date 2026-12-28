@@ -1,0 +1,29 @@
+// A transposed matrix read in place by fused elementwise operations and by
+// reductions of each row (`+/ ×/ ⌈/ ⌊/`): no transposed copy, the same
+// values as the runtime's transpose.
+module main
+
+fn upd(w: [f64 × _ × _], g: [f64 × _ × _]) -> [f64 × _ × _] { w - ⍉ g * 0.5 }
+
+fn sym(a: [i64 × _ × _]) -> [i64 × _ × _] { a + ⍉ a }
+
+fn main() {
+    let a = ⍳ 12 ¨ (i => 1.0 * i - 3.0) ⥊ [3 4]
+    let g = ⍳ 12 ¨ (i => 2.0 * (i % 5)) ⥊ [4 3]
+    print(upd(a, g))
+    print(⍉ a + g)
+    print(-(⍉ (a * 2.0)) + 1.0)
+    print(⍉ (⍉ a) - a)
+    let m = ⍳ 9 ¨ (i => (i * 7) % 10) ⥊ [3 3]
+    print(sym(m))
+    print((a - 1.0) ▷ +/)
+    print(⍉ a ▷ +/)
+    print(⍉ a ▷ ⌈/)
+    print((m - 4) ▷ ⌊/)
+    print((m + 1) ▷ ×/)
+    print(⍉ (m * m) ▷ +/)
+    let big = ⍳ 240000 ¨ (i => 1.0 * (i % 17) - 8.0) ⥊ [400 600]
+    let bt = ⍳ 240000 ¨ (i => 0.25 * (i % 11)) ⥊ [600 400]
+    print(big + ⍉ bt ▷ +/ ▷ +/)
+    print(⍉ big ▷ ⌈/ ▷ +/)
+}

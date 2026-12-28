@@ -1352,7 +1352,15 @@ static const uint8_t g_class_of[65] = {0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 
 static const uint8_t g_text_class_of[65] = {0, 0, 3, 3, 3, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23};
 static inline int size_class(size_t bytes) { return bytes <= POOL_MAX ? g_class_of[(bytes + 15) >> 4] : SIZE_CLASSES; }
 static inline int class_of(int dt, size_t bytes) {
+    /* worked out without a table: 16 bytes or less (most texts and small
+     * lists, one compare) and the 16-byte steps to 256 of anything but a
+     * text (a table's load, and the choice of table by kind, cost the many
+     * small texts of url, http_parse and csv 3-4% more instructions at
+     * their allocating and freeing). A text's 64 and 256 computed here
+     * instead of read from its table cost http_parse 2.5% more */
+    if (__builtin_expect(bytes <= 16, 1)) return 0;
     if (bytes > POOL_MAX) return SIZE_CLASSES;
+    if (dt != MIM_CHAR && bytes <= 256) return (int)((bytes - 1) >> 4);
     return (dt == MIM_CHAR ? g_text_class_of : g_class_of)[(bytes + 15) >> 4];
 }
 
@@ -1528,7 +1536,53 @@ static int vm_find(const void *p) {
         if (g_vm[i].base == (const char *)p) return i;
     return -1;
 }
+/* Reservations let go, kept (their pages committed) for the next block
+ * that fits: a list of megabytes made again each round (`qoi` decodes
+ * into a fresh 6 MB list five times) would otherwise have every page
+ * committed and zeroed by the system anew, ~0.4 ms a megabyte on GitHub's
+ * Windows machines, where reading them again costs a tenth of that. Two
+ * at most, of VM_KEEP bytes committed or less; the larger kept. */
+#define VM_KEEPS 2
+#define VM_KEEP ((size_t)64 << 20)
+static vm_block g_vm_keep[VM_KEEPS];
+/* (under the lock) a kept reservation holding n bytes, taken: the one with
+ * the most committed, so the least is committed anew; base NULL if none */
+static vm_block vm_keep_take(size_t n) {
+    int best = -1;
+    for (int k = 0; k < VM_KEEPS; k++)
+        if (g_vm_keep[k].base && g_vm_keep[k].reserved >= n && (best < 0 || g_vm_keep[k].committed > g_vm_keep[best].committed)) best = k;
+    vm_block b = {NULL, 0, 0};
+    if (best >= 0) {
+        b = g_vm_keep[best];
+        g_vm_keep[best].base = NULL;
+    }
+    return b;
+}
 static void *vm_new(size_t n) {
+    vm_lock();
+    vm_block kept = vm_keep_take(n);
+    vm_unlock();
+    if (kept.base) {
+        size_t com = vm_round(n);
+        if (com > kept.reserved) com = kept.reserved;
+        if (com > kept.committed) {
+            if (VirtualAlloc(kept.base + kept.committed, com - kept.committed, MEM_COMMIT, PAGE_READWRITE)) kept.committed = com;
+            else {
+                VirtualFree(kept.base, 0, MEM_RELEASE);
+                kept.base = NULL;
+            }
+        }
+    }
+    if (kept.base) {
+        vm_lock();
+        if (g_vm_n < g_vm_cap) {
+            g_vm[g_vm_n++] = kept;
+            vm_unlock();
+            return kept.base;
+        }
+        vm_unlock();
+        VirtualFree(kept.base, 0, MEM_RELEASE);
+    }
     size_t res = vm_round(n > (SIZE_MAX / 4) ? n : n * 4);
     if (res < ((size_t)64 << 20)) res = (size_t)64 << 20;
     char *base = (char *)VirtualAlloc(NULL, res, MEM_RESERVE, PAGE_READWRITE);
@@ -1572,7 +1626,27 @@ static void big_free(void *p) {
     vm_lock();
     int i = vm_find(p);
     if (i >= 0) {
+        vm_block b = g_vm[i];
         g_vm[i] = g_vm[--g_vm_n];
+        /* kept in an empty place, or in place of a smaller one */
+        if (b.committed <= VM_KEEP) {
+            int at = -1;
+            for (int k = 0; k < VM_KEEPS; k++)
+                if (!g_vm_keep[k].base) {
+                    at = k;
+                    break;
+                }
+            if (at < 0)
+                for (int k = 0; k < VM_KEEPS; k++)
+                    if (g_vm_keep[k].committed < b.committed && (at < 0 || g_vm_keep[k].committed < g_vm_keep[at].committed)) at = k;
+            if (at >= 0) {
+                vm_block out = g_vm_keep[at];
+                g_vm_keep[at] = b;
+                vm_unlock();
+                if (out.base) VirtualFree(out.base, 0, MEM_RELEASE);
+                return;
+            }
+        }
         vm_unlock();
         VirtualFree(p, 0, MEM_RELEASE);
         return;
@@ -1638,13 +1712,19 @@ static void *big_realloc(void *p, size_t n) {
  * allows it (transparent huge pages, `madvise` mode): its first touch
  * faults once per 2 MB instead of once per 4 KB, each fault zeroing a page
  * (a program keeping lists of tens of megabytes spent as long in the
- * kernel as in its own code). */
+ * kernel as in its own code). From 2 MB, the block's whole mapping marked,
+ * from the 2 MB boundary at or below its start, as glibc's own
+ * `glibc.malloc.hugetlb=1` does: only the 2 MB parts the mapping holds
+ * whole are given 2 MB pages, so marking past the block costs nothing,
+ * and a mapping marked alike next to it may join it (qoi's encoded bytes
+ * of 1.5 to 3 MB and pixels grown 2, 4, 8 MB a round were all under the
+ * old 4 MB mark or only partly marked: 7,300 faults, 14 of 31 ms). */
 void mim_big_pages(void *p, size_t n) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (n < ((size_t)4 << 20)) return;
-    uintptr_t lo = ((uintptr_t)p + ((2u << 20) - 1)) & ~(uintptr_t)((2u << 20) - 1);
-    uintptr_t hi = ((uintptr_t)p + n) & ~(uintptr_t)((2u << 20) - 1);
-    if (hi > lo) madvise((void *)lo, hi - lo, MADV_HUGEPAGE);
+    if (n < ((size_t)2 << 20)) return;
+    uintptr_t lo = (uintptr_t)p & ~(uintptr_t)((2u << 20) - 1);
+    uintptr_t hi = (uintptr_t)p + n;
+    madvise((void *)lo, hi - lo, MADV_HUGEPAGE);
 #else
     (void)p;
     (void)n;
