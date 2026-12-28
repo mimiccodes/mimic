@@ -3244,6 +3244,12 @@ impl<'ctx> Cg<'ctx, '_> {
         if t == Ty::F32 || t.int_k().is_some() {
             return self.narrow_to(v, t, what);
         }
+        // an f32 where an f64 is wanted (`fn wide(x: f32) -> f64 { x }`):
+        // widened, exactly (it went to the runtime as a handle, and a
+        // function returning it gave a pointer where a double was declared)
+        if t == Ty::F64 && matches!(v, V::F32(_)) {
+            return Ok(V::F(self.to_f64(v)?));
+        }
         if t.is_complex() {
             let (re, im) = self.cplx_parts(v)?;
             self.drop_tmp(v)?;
