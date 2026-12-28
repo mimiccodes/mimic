@@ -146,6 +146,12 @@ pub(crate) enum Node {
     /// the second when the first (a truth value) holds, else the third: how
     /// `+/ (xs ⌿ mask)` reads, without building the filtered list
     Sel(Box<Node>, Box<Node>, Box<Node>),
+    /// `⍉ y`: element `(index mod R) × C + index div R` of the inner
+    /// computation (slots: y's rows R and columns C)
+    Trans(usize, usize, Box<Node>),
+    /// `+/ ×/ ⌈/ ⌊/` of each row of a matrix computation: row `index` of it
+    /// (slot: its columns) reduced, in order (float: in f64)
+    RowRed(Prim, usize, bool, Box<Node>),
     /// a value made f32 (rounded) or i32 (wrapped): kernels compute in f64
     /// and i64 and narrow where the type says so, which is exactly f32 and
     /// i32 arithmetic for + - × ÷ (and what the runtime does)
@@ -236,7 +242,7 @@ fn heavy(n: &Node) -> bool {
     match n {
         Node::Apply { heavy, arg, .. } => *heavy || self::heavy(arg),
         Node::Bin(_, a, b) => heavy(a) || heavy(b),
-        Node::Un(_, a) | Node::Rev(_, a) | Node::Shift(_, a) | Node::Narrow(_, a) => heavy(a),
+        Node::Un(_, a) | Node::Rev(_, a) | Node::Shift(_, a) | Node::Narrow(_, a) | Node::Trans(_, _, a) | Node::RowRed(_, _, _, a) => heavy(a),
         Node::Sel(c, a, b) => heavy(c) || heavy(a) || heavy(b),
         _ => false,
     }
@@ -1091,6 +1097,53 @@ impl<'ctx> Cg<'ctx, '_> {
             Node::Rev(s, a) => {
                 let j = self.b.build_int_sub(slots[*s].into_int_value(), i, "").s()?;
                 self.eval_node(a, j, slots)?
+            }
+            Node::Trans(rs, cs, a) => {
+                // (i ≥ 0, R > 0 where there are elements)
+                let (r, c) = (slots[*rs].into_int_value(), slots[*cs].into_int_value());
+                let q = self.b.build_int_unsigned_div(i, r, "").s()?;
+                let m = self.b.build_int_unsigned_rem(i, r, "").s()?;
+                let mc = self.b.build_int_nuw_mul(m, c, "").s()?;
+                let j = self.b.build_int_nuw_add(mc, q, "tr").s()?;
+                self.eval_node(a, j, slots)?
+            }
+            Node::RowRed(prim, cs, float, a) => {
+                // as the runtime's reduction of each row: in order from the
+                // first element (⌈ ⌊) or the identity (+ ×)
+                let i64t = self.ctx.i64_type();
+                let c = slots[*cs].into_int_value();
+                let base = self.b.build_int_nuw_mul(i, c, "row").s()?;
+                let red = Red::Prim(*prim);
+                let init: BasicValueEnum<'ctx> = match prim {
+                    Prim::Maximum | Prim::Minimum => {
+                        let x = self.eval_node(a, base, slots)?;
+                        if *float { self.to_f64(x)?.into() } else { self.to_i64(x)?.into() }
+                    }
+                    _ => self.identity(Mode::Reduce(red, *float), *float),
+                };
+                let f = self.b.get_insert_block().and_then(|b| b.get_parent()).ok_or("internal compiler error: a row reduction outside a function")?;
+                let pre = self.b.get_insert_block().unwrap();
+                let (body, done) = (self.ctx.append_basic_block(f, "row_red"), self.ctx.append_basic_block(f, "row_red_done"));
+                let any = self.b.build_int_compare(IntPredicate::SGT, c, i64t.const_zero(), "").s()?;
+                self.b.build_conditional_branch(any, body, done).s()?;
+                self.b.position_at_end(body);
+                let jp = self.b.build_phi(i64t, "j").s()?;
+                let ap = self.b.build_phi(init.get_type(), "acc").s()?;
+                let j = jp.as_basic_value().into_int_value();
+                let k = self.b.build_int_nuw_add(base, j, "").s()?;
+                let x = self.eval_node(a, k, slots)?;
+                let acc = self.combine(red, *float, ap.as_basic_value(), x)?;
+                let j1 = self.b.build_int_nuw_add(j, i64t.const_int(1, false), "").s()?;
+                let more = self.b.build_int_compare(IntPredicate::SLT, j1, c, "").s()?;
+                let tail = self.b.get_insert_block().unwrap();
+                self.b.build_conditional_branch(more, body, done).s()?;
+                jp.add_incoming(&[(&i64t.const_zero(), pre), (&j1, tail)]);
+                ap.add_incoming(&[(&init, pre), (&acc, tail)]);
+                self.b.position_at_end(done);
+                let out = self.b.build_phi(init.get_type(), "row_acc").s()?;
+                out.add_incoming(&[(&init, pre), (&acc, tail)]);
+                let v = out.as_basic_value();
+                if *float { V::F(v.into_float_value()) } else { V::I(v.into_int_value()) }
             }
             Node::Narrow(el, a) => {
                 let x = self.eval_node(a, i, slots)?;
@@ -2242,33 +2295,102 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// `e`, elementwise operations on matrices of numbers (`((w + w0 + gw)
-    /// % 5.0 + 5.0) % 5.0 - 2.0`, each of `[f64 × _ × _]`, and numbers):
-    /// one loop over their elements, the result of the first matrix's
-    /// shape, every other matrix checked to have it (as the runtime's
-    /// operator does, which made a matrix for each operation). None where
-    /// `e` is not such an expression.
+    /// % 5.0 + 5.0) % 5.0 - 2.0`, each of `[f64 × _ × _]`, and numbers), or
+    /// a reduction of each row of such an expression or of a transposed
+    /// matrix (`(a - b) ▷ +/`, `⍉ m ▷ ⌈/`): one loop over their elements,
+    /// a matrix of the first matrix's shape (or a list of a value for each
+    /// row), every other matrix checked to have it (as the runtime's
+    /// operator does, which made a matrix for each operation). A
+    /// transposed matrix (`⍉ m`) in it is read in place at transposed
+    /// indices, no transposed copy made. None where `e` is not such an
+    /// expression.
     pub(crate) fn fused_matrix(&mut self, e: &Expr) -> R<Option<V<'ctx>>> {
+        if !matrix_fusion() {
+            return Ok(None);
+        }
+        // a reduction of each row
+        if let ExprKind::Prim { prim: prim @ (Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum), args } = &e.kind
+            && args.len() == 1
+            && let Ty::Shaped(id) = self.ty_of(&args[0])
+            && types::shape_dims(id).len() == 2
+            && matches!(types::shape_el(id), El::I64 | El::F64)
+            && (self.matrix_ok(&args[0], types::shape_el(id)) || self.transpose_ok(&args[0], types::shape_el(id)))
+        {
+            let (prim, el) = (*prim, types::shape_el(id));
+            self.fused_at.set(Some(e.span));
+            self.note(e.span, "fused", "the operations on these matrices and the reduction of each row are one loop, with no matrix made in between; a transposed matrix is read in place; it is split over the cores when large".into());
+            let mut plan = Plan::default();
+            let mut mats = Vec::new();
+            let inner = self.matrix_node(&args[0], el, &mut plan, &mut mats, false)?;
+            let (rows, cols) = self.matrix_checks(&mats)?;
+            let total: Vec<IntValue<'ctx>> = std::mem::take(&mut plan.lens);
+            self.common_len(&total)?;
+            if matches!(prim, Prim::Maximum | Prim::Minimum) {
+                let i64t = self.ctx.i64_type();
+                let none = self.b.build_int_compare(IntPredicate::EQ, cols, i64t.const_zero(), "").s()?;
+                let some = self.b.build_int_compare(IntPredicate::NE, rows, i64t.const_zero(), "").s()?;
+                let bad = self.b.build_and(none, some, "").s()?;
+                self.panic_if(bad, "maximum/minimum of empty rows")?;
+            }
+            plan.slots.push(cols.into());
+            let cs = plan.slots.len() - 1;
+            plan.lens.push(rows);
+            let root = Node::RowRed(prim, cs, el == El::F64, Box::new(inner));
+            let r = self.map_root(root, plan, el, None, None)?;
+            self.release_mats(&mats)?;
+            return Ok(Some(r));
+        }
         let Ty::Shaped(id) = self.ty_of(e) else { return Ok(None) };
         let el = types::shape_el(id);
-        if !matrix_fusion() || types::shape_dims(id).len() != 2 || !matches!(el, El::I64 | El::F64) || !self.matrix_ok(e, el) {
+        if types::shape_dims(id).len() != 2 || !matches!(el, El::I64 | El::F64) || !self.matrix_ok(e, el) {
             return Ok(None);
         }
         self.fused_at.set(Some(e.span));
-        self.note(e.span, "fused", "the elementwise operations on these matrices are one loop, with no matrix made in between; it is split over the cores when large".into());
+        self.note(e.span, "fused", "the elementwise operations on these matrices are one loop, with no matrix made in between; a transposed matrix is read in place; it is split over the cores when large".into());
         let mut plan = Plan::default();
-        let mut mats: Vec<PointerValue<'ctx>> = Vec::new();
-        let root = self.matrix_node(e, el, &mut plan, &mut mats)?;
-        let Some(&m0) = mats.first() else { return Err("internal compiler error: a fused matrix expression without a matrix".into()) };
-        for m in &mats[1..] {
-            self.call_rt("mim_same_shape2", &[m0.into(), (*m).into()])?;
-        }
-        // (the first matrix kept until the result takes its shape)
-        self.call_rt("mim_retain", &[m0.into()])?;
+        let mut mats = Vec::new();
+        let root = self.matrix_node(e, el, &mut plan, &mut mats, false)?;
+        self.matrix_checks(&mats)?;
         let r = self.map_root(root, plan, el, None, None)?;
         let rp = self.basic(r).into_pointer_value();
-        let out = self.call_rt_ptr("mim_shape_like", &[rp.into(), m0.into()])?;
-        self.call_rt("mim_release", &[m0.into()])?;
+        let (m0, t0) = mats[0];
+        let t0 = self.ctx.i64_type().const_int(t0 as u64, false);
+        let out = self.call_rt_ptr("mim_shape_like", &[rp.into(), m0.into(), t0.into()])?;
+        self.release_mats(&mats)?;
         Ok(Some(out))
+    }
+
+    /// Every matrix of a fused matrix expression (as read: transposed or
+    /// not) of the first one's shape, else the runtime's stop; that shape's
+    /// rows and columns. The first matrix is kept until the result takes
+    /// its shape ([`Cg::release_mats`]).
+    fn matrix_checks(&mut self, mats: &[(PointerValue<'ctx>, bool)]) -> R<(IntValue<'ctx>, IntValue<'ctx>)> {
+        let Some(&(m0, t0)) = mats.first() else { return Err("internal compiler error: a fused matrix expression without a matrix".into()) };
+        let i64t = self.ctx.i64_type();
+        for (m, t) in &mats[1..] {
+            let (a, b) = (i64t.const_int(t0 as u64, false), i64t.const_int(*t as u64, false));
+            self.call_rt("mim_same_shape2", &[m0.into(), a.into(), (*m).into(), b.into()])?;
+        }
+        self.call_rt("mim_retain", &[m0.into()])?;
+        self.matrix_dims(m0, t0)
+    }
+
+    fn release_mats(&mut self, mats: &[(PointerValue<'ctx>, bool)]) -> R<()> {
+        self.call_rt("mim_release", &[mats[0].0.into()])?;
+        Ok(())
+    }
+
+    /// A matrix's rows and columns, as read (`t`: transposed).
+    fn matrix_dims(&mut self, m: PointerValue<'ctx>, t: bool) -> R<(IntValue<'ctx>, IntValue<'ctx>)> {
+        let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
+        let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+        let desc = self.b.build_load(self.ptr, self.b.build_struct_gep(hdr, m, 4, "").s()?, "dims").s()?.into_pointer_value();
+        let mut d = Vec::new();
+        for k in 0..2u64 {
+            let p = unsafe { self.b.build_in_bounds_gep(i64t, desc, &[i64t.const_int(k, false)], "").s()? };
+            d.push(self.b.build_load(i64t, p, "dim").s()?.into_int_value());
+        }
+        Ok(if t { (d[1], d[0]) } else { (d[0], d[1]) })
     }
 
     /// Whether `e` (of matrices of `el`) is made of + - × ÷ % div ⌈ ⌊ and
@@ -2291,29 +2413,50 @@ impl<'ctx> Cg<'ctx, '_> {
         }
     }
 
+    /// Whether `e` is `⍉ m` of a matrix of `el`.
+    fn transpose_ok(&self, e: &Expr, el: El) -> bool {
+        matches!(&e.kind, ExprKind::Prim { prim: Prim::Transpose, args } if args.len() == 1
+            && matches!(self.ty_of(&args[0]), Ty::Shaped(id) if types::shape_dims(id).len() == 2 && types::shape_el(id) == el))
+    }
+
     /// The engine's computation of `x` in a fused matrix expression: its
-    /// operations, a matrix read at the index (`mats` each one read), a
-    /// number once before the loop.
-    fn matrix_node(&mut self, x: &Expr, el: El, plan: &mut Plan<'ctx>, mats: &mut Vec<PointerValue<'ctx>>) -> R<Node> {
+    /// operations, a matrix read at the index (`mats`: each one read, and
+    /// whether as transposed), a transposed one at the transposed index, a
+    /// number once before the loop. `t`: `x` is read transposed (inside
+    /// an odd number of `⍉`).
+    fn matrix_node(&mut self, x: &Expr, el: El, plan: &mut Plan<'ctx>, mats: &mut Vec<(PointerValue<'ctx>, bool)>, t: bool) -> R<Node> {
         let is_mat = matches!(self.ty_of(x), Ty::Shaped(_));
         if is_mat && self.matrix_ok(x, el) {
             match &x.kind {
                 ExprKind::Binary { op, lhs, rhs } => {
-                    let a = self.matrix_node(lhs, el, plan, mats)?;
-                    let b = self.matrix_node(rhs, el, plan, mats)?;
+                    let a = self.matrix_node(lhs, el, plan, mats, t)?;
+                    let b = self.matrix_node(rhs, el, plan, mats, t)?;
                     return Ok(Node::Bin(*op, Box::new(a), Box::new(b)));
                 }
                 ExprKind::Unary { op, expr } => {
-                    let a = self.matrix_node(expr, el, plan, mats)?;
+                    let a = self.matrix_node(expr, el, plan, mats, t)?;
                     return Ok(Node::Un(*op, Box::new(a)));
                 }
                 _ => {}
             }
         }
+        // `⍉ y`: y's element (i mod R) × C + i div R, for y of R rows and
+        // C columns
+        if is_mat && self.transpose_ok(x, el) {
+            let ExprKind::Prim { args, .. } = &x.kind else { unreachable!() };
+            let mark = mats.len();
+            let inner = self.matrix_node(&args[0], el, plan, mats, !t)?;
+            let (m, tm) = *mats.get(mark).ok_or("internal compiler error: a transposed matrix expression without a matrix")?;
+            // (y's own rows and columns: its first matrix as y reads it)
+            let (r, c) = self.matrix_dims(m, tm != !t)?;
+            plan.slots.push(r.into());
+            plan.slots.push(c.into());
+            return Ok(Node::Trans(plan.slots.len() - 2, plan.slots.len() - 1, Box::new(inner)));
+        }
         if is_mat {
             let v = self.expr(x)?;
             let v = self.boxed(v)?;
-            mats.push(self.basic(v).into_pointer_value());
+            mats.push((self.basic(v).into_pointer_value(), t));
             let (len, data) = self.vec_header_rank(v, el, 2)?;
             plan.lens.push(len);
             plan.slots.push(data);
@@ -3573,7 +3716,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     names(a, out);
                     names(b, out);
                 }
-                Node::Un(_, a) | Node::Rev(_, a) | Node::Shift(_, a) | Node::Narrow(_, a) => names(a, out),
+                Node::Un(_, a) | Node::Rev(_, a) | Node::Shift(_, a) | Node::Narrow(_, a) | Node::Trans(_, _, a) | Node::RowRed(_, _, _, a) => names(a, out),
                 Node::Sel(c, a, b) => {
                     names(c, out);
                     names(a, out);
