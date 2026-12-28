@@ -1386,7 +1386,9 @@ pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &R
         for i in &r.insts {
             match &i.op {
                 Op::Field { base, borrow, .. } if *base == cur => {
-                    if i.ty == list {
+                    // (a list of i64, or of bytes: the code generator keeps
+                    // either in registers)
+                    if i.ty == list || i.ty == Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)) {
                         // (in the step, borrowed: read before the record
                         // is changed, which may change the list in place)
                         if (may_change && !*borrow) || !reads_only(whole, i.dst) {
@@ -1979,7 +1981,11 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 }
             }
             Op::Concat { list, value, .. } => {
-                if ty(*list, types)? != i.ty || !i64_list(ty(*value, types)?) || i.ty != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) {
+                // (or onto bytes, of bytes or numbers: the code generator's
+                // proven bytes, each number checked where it is stored)
+                let bytes = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0));
+                let onto_bytes = i.ty == bytes && ty(*list, types)? == bytes && (i64_list(ty(*value, types)?) || ty(*value, types)? == bytes);
+                if !onto_bytes && (ty(*list, types)? != i.ty || !i64_list(ty(*value, types)?) || i.ty != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0))) {
                     return Err(format!("{}: concat {} is not of lists of i64", f.name, i.dst));
                 }
             }
@@ -1987,7 +1993,7 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 for (_, cs) in changes {
                     for c in cs {
                         if let Change::Concat(v) = c {
-                            if !i64_list(ty(*v, types)?) {
+                            if !i64_list(ty(*v, types)?) && ty(*v, types)? != Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)) {
                                 return Err(format!("{}: a `concat` in `with` {} of {v}, not a list of i64", f.name, i.dst));
                             }
                             continue;

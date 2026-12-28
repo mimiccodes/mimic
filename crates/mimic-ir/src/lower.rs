@@ -3337,6 +3337,17 @@ impl Lower<'_> {
         // on one that is not a byte; push of one makes the list of i64, as
         // the runtime's push does on the old path)
         let bytes = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0));
+        // concat onto bytes giving bytes (the code generator's proven
+        // bytes, `types::ByteSlots`): of bytes, of i64 or of a short list
+        // of i64 (each number checked a byte where it is stored)
+        if op == "concat" && self.ty(&args[0])? == bytes && self.ty(e)? == bytes {
+            let ok = match self.ty(&args[1])? {
+                Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::I64, 0)) => true,
+                Ty::Agg(a) => crate::short_list(a).is_some_and(|(el, _)| el == mimic_check::types::El::I64),
+                _ => false,
+            };
+            return ok.then_some((op, args));
+        }
         if op != "concat" && self.ty(&args[0])? == bytes && self.ty(e)? == bytes {
             return args[1..].iter().all(|a| matches!(self.ty(a), Some(Ty::I64 | Ty::Bool | Ty::Int(mimic_check::types::Ik::U8)))).then_some((op, args));
         }
