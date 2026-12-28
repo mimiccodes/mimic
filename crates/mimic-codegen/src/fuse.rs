@@ -62,6 +62,14 @@ pub(crate) fn dtype_of(e: El) -> i32 {
     }
 }
 
+/// Whether elementwise operations on matrices are fused
+/// (`MIMIC_MATRIX_FUSION=0`: the runtime's, one matrix an operation, to
+/// compare).
+pub(crate) fn matrix_fusion() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_MATRIX_FUSION").as_deref() != Ok("0"))
+}
+
 /// `v`, the value of `n`, as a `u64` when `n` gives one (a `[u64]`'s
 /// element, a value wrapped to `u64`), which kernels hold as an `i64`.
 fn unsigned_mark<'ctx>(n: &Node, v: V<'ctx>) -> V<'ctx> {
@@ -2193,6 +2201,98 @@ impl<'ctx> Cg<'ctx, '_> {
         })
     }
 
+    /// `e`, elementwise operations on matrices of numbers (`((w + w0 + gw)
+    /// % 5.0 + 5.0) % 5.0 - 2.0`, each of `[f64 × _ × _]`, and numbers):
+    /// one loop over their elements, the result of the first matrix's
+    /// shape, every other matrix checked to have it (as the runtime's
+    /// operator does, which made a matrix for each operation). None where
+    /// `e` is not such an expression.
+    pub(crate) fn fused_matrix(&mut self, e: &Expr) -> R<Option<V<'ctx>>> {
+        let Ty::Shaped(id) = self.ty_of(e) else { return Ok(None) };
+        let el = types::shape_el(id);
+        if !matrix_fusion() || types::shape_dims(id).len() != 2 || !matches!(el, El::I64 | El::F64) || !self.matrix_ok(e, el) {
+            return Ok(None);
+        }
+        self.fused_at.set(Some(e.span));
+        self.note(e.span, "fused", "the elementwise operations on these matrices are one loop, with no matrix made in between; it is split over the cores when large".into());
+        let mut plan = Plan::default();
+        let mut mats: Vec<PointerValue<'ctx>> = Vec::new();
+        let root = self.matrix_node(e, el, &mut plan, &mut mats)?;
+        let Some(&m0) = mats.first() else { return Err("internal compiler error: a fused matrix expression without a matrix".into()) };
+        for m in &mats[1..] {
+            self.call_rt("mim_same_shape2", &[m0.into(), (*m).into()])?;
+        }
+        // (the first matrix kept until the result takes its shape)
+        self.call_rt("mim_retain", &[m0.into()])?;
+        let r = self.map_root(root, plan, el, None, None)?;
+        let rp = self.basic(r).into_pointer_value();
+        let out = self.call_rt_ptr("mim_shape_like", &[rp.into(), m0.into()])?;
+        self.call_rt("mim_release", &[m0.into()])?;
+        Ok(Some(out))
+    }
+
+    /// Whether `e` (of matrices of `el`) is made of + - × ÷ % div ⌈ ⌊ and
+    /// negation on matrices of `el` and numbers ([`Cg::fused_matrix`]).
+    fn matrix_ok(&self, e: &Expr, el: El) -> bool {
+        let side = |cg: &Self, x: &Expr| match cg.ty_of(x) {
+            Ty::Shaped(id) => types::shape_dims(id).len() == 2 && types::shape_el(id) == el,
+            Ty::I64 | Ty::F64 => true,
+            _ => false,
+        };
+        match &e.kind {
+            ExprKind::Binary { op, lhs, rhs } => {
+                matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::IntDiv | BinOp::Max | BinOp::Min)
+                    && (*op != BinOp::Div || el == El::F64)
+                    && side(self, lhs)
+                    && side(self, rhs)
+            }
+            ExprKind::Unary { op: UnOp::Neg, expr } => side(self, expr),
+            _ => false,
+        }
+    }
+
+    /// The engine's computation of `x` in a fused matrix expression: its
+    /// operations, a matrix read at the index (`mats` each one read), a
+    /// number once before the loop.
+    fn matrix_node(&mut self, x: &Expr, el: El, plan: &mut Plan<'ctx>, mats: &mut Vec<PointerValue<'ctx>>) -> R<Node> {
+        let is_mat = matches!(self.ty_of(x), Ty::Shaped(_));
+        if is_mat && self.matrix_ok(x, el) {
+            match &x.kind {
+                ExprKind::Binary { op, lhs, rhs } => {
+                    let a = self.matrix_node(lhs, el, plan, mats)?;
+                    let b = self.matrix_node(rhs, el, plan, mats)?;
+                    return Ok(Node::Bin(*op, Box::new(a), Box::new(b)));
+                }
+                ExprKind::Unary { op, expr } => {
+                    let a = self.matrix_node(expr, el, plan, mats)?;
+                    return Ok(Node::Un(*op, Box::new(a)));
+                }
+                _ => {}
+            }
+        }
+        if is_mat {
+            let v = self.expr(x)?;
+            let v = self.boxed(v)?;
+            mats.push(self.basic(v).into_pointer_value());
+            let (len, data) = self.vec_header_rank(v, el, 2)?;
+            plan.lens.push(len);
+            plan.slots.push(data);
+            plan.temps.push(v);
+            plan.leaf_lens.push((plan.slots.len() - 1, len));
+            return Ok(Node::Leaf(plan.slots.len() - 1, el));
+        }
+        Ok(match &x.kind {
+            ExprKind::Int(n) => Node::ConstI(*n),
+            ExprKind::Float(f) => Node::ConstF(*f),
+            _ => {
+                let t = self.ty_of(x);
+                let v = self.expr(x)?;
+                plan.slots.push(self.basic(v));
+                Node::Scalar(plan.slots.len() - 1, t)
+            }
+        })
+    }
+
     /// The IR's map: the list of the elements `t` computes, in one loop.
     pub(crate) fn map_tree(&mut self, t: &mimic_ir::Tree, val: &dyn Fn(mimic_ir::Val) -> R<V<'ctx>>, el: El, span: mimic_syntax::Span, over: Option<PointerValue<'ctx>>) -> R<V<'ctx>> {
         // `⍳ k ¨ (b => +/ (xs == b))`: counted in one pass (count_each)
@@ -3566,6 +3666,12 @@ impl<'ctx> Cg<'ctx, '_> {
     /// Length and data of a vector a kernel reads: straight from its header
     /// when it is a vector of `el`; anything else is reported by the runtime.
     pub(crate) fn vec_header(&mut self, v: V<'ctx>, el: El) -> R<(IntValue<'ctx>, BasicValueEnum<'ctx>)> {
+        self.vec_header_rank(v, el, 1)
+    }
+
+    /// [`Cg::vec_header`] of an array of `rank` (a matrix's elements, in
+    /// order, follow its header as a list's do).
+    pub(crate) fn vec_header_rank(&mut self, v: V<'ctx>, el: El, want_rank: u32) -> R<(IntValue<'ctx>, BasicValueEnum<'ctx>)> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
         let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
@@ -3587,7 +3693,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let empty = self.b.build_int_compare(IntPredicate::EQ, n, i64t.const_zero(), "").s()?;
             ok_t = self.b.build_or(ok_t, empty, "").s()?;
         }
-        let ok_r = self.b.build_int_compare(IntPredicate::EQ, rank, i32t.const_int(1, false), "").s()?;
+        let ok_r = self.b.build_int_compare(IntPredicate::EQ, rank, i32t.const_int(want_rank as u64, false), "").s()?;
         let ok = self.b.build_and(ok_t, ok_r, "").s()?;
         let f = self.cur_fn.unwrap();
         let bad = self.ctx.append_basic_block(f, "vec_bad");

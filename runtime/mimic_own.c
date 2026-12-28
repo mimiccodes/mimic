@@ -731,3 +731,21 @@ mim_val *mim_count_values(mim_val *xs, int64_t k) {
     }
     return r;
 }
+
+/* elementwise operations on matrices fused in one loop (fuse.rs
+ * fused_matrix): b of a's shape, else the stop the runtime's operator
+ * gives */
+void mim_same_shape2(mim_val *a, mim_val *b) {
+    if (same_shape(a, b)) return;
+    char buf[200], sa[80], sb[80];
+    fmt_shape(sa, sizeof sa, a);
+    fmt_shape(sb, sizeof sb, b);
+    snprintf(buf, sizeof buf, "shape mismatch: %s vs %s", sa, sb);
+    mim_panic(buf);
+}
+
+/* r (a fresh list of like's elements' count) given like's shape */
+mim_val *mim_shape_like(mim_val *r, mim_val *like) {
+    if (like->rank >= 2 && r->rank == 1 && r->len == like->len) set_shape(r, like->rank, SHAPE(like));
+    return r;
+}
