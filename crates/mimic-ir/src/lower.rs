@@ -620,6 +620,9 @@ fn escape(f: &mut Function, fid: FnId, spec: std::rc::Rc<Spec>, hints: &mut dyn 
             let (at, spec) = self.at.get(ctx as usize)?;
             self.hints.ret_block(*at, spec, site)
         }
+        fn reg_record(&mut self, tid: usize) -> bool {
+            self.hints.reg_record(tid)
+        }
     }
     let budget = hints.stack_budget();
     // (a recursive function: every frame would hold its blocks)

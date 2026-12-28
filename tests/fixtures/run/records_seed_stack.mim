@@ -1,0 +1,95 @@
+module main
+
+// A list stored in a record that only starts a loop keeping the record in
+// registers (`evolve`, `settle`), the loop's record read back by field,
+// lives on the stack, and so does the loop's copy of it. Where the record
+// or its list escapes (the loop's record returned, stored, captured, sent
+// on a channel; a step with effects that could keep it), it stays on the
+// heap. A step growing the list past its block goes on on the heap. Each
+// result is read after later calls have made lists of their own.
+
+type S = { v: [i64], n: i64 }
+
+type Box = { s: S, tag: i64 }
+
+fn step(s: S) -> S {
+    let k = s.n % ≢ s.v
+    { s with v: put(s.v, k, s.v[k] * 3 + s.n), n: s.n + 1 }
+}
+
+fn grow(s: S) -> S { { s with v: push(s.v, s.n * s.n), n: s.n + 1 } }
+
+// the start list read again after the loop (as a cipher's block adds it)
+fn mixed(a: i64) -> [i64] {
+    let init = ⍳ 20 ¨ (i => a + i)
+    let v = (S { v: init, n: 1 } ▷ evolve(6, step)).v
+    ⍳ 20 ¨ (j => v[j] + init[j])
+}
+
+fn settled(a: i64) -> i64 {
+    let init = ⍳ 20 ¨ (i => (i + 1) * a)
+    let s = S { v: init, n: 0 } ▷ settle(step, s => s.n == 27)
+    +/ s.v + s.n
+}
+
+// pushes past the block the loop's copy has (room for 20)
+fn grown(a: i64) -> i64 {
+    let s = S { v: ⍳ 20 ¨ (i => a + i), n: 1 } ▷ evolve(40, grow)
+    s.v[0] + s.v[19] * 100 + s.v[45] * 10000 + ≢ s.v * 100000000
+}
+
+// escapes: the loop's record given back
+fn kept(a: i64) -> S { S { v: ⍳ 20 ¨ (i => a + i), n: 1 } ▷ evolve(4, step) }
+
+// stored in a record given back
+fn boxed(a: i64) -> Box { Box { s: S { v: ⍳ 20 ¨ (i => if i == 0 { a } else { i }), n: 1 } ▷ evolve(3, step), tag: a } }
+
+// its list captured by a function given back
+fn reader(a: i64) -> fn(i64) -> i64 {
+    let v = (S { v: ⍳ 20 ¨ (i => a + 5 * i), n: 1 } ▷ evolve(3, step)).v
+    i => v[i]
+}
+
+// its list sent on a channel
+fn sent(tx: chan::Sender[[i64]], a: i64) -> i64 {
+    let s = S { v: ⍳ 20 ¨ (i => a + 2 * i), n: 1 } ▷ evolve(2, step)
+    chan::send(tx, s.v ↑ 3)
+    s.n
+}
+
+// a step with effects reading the record
+fn loud(a: i64) -> [i64] {
+    let s = S { v: ⍳ 20 ¨ (i => a), n: 1 } ▷ evolve(2, s => {
+        print("step {s.v ↑ 3}")
+        step(s)
+    })
+    s.v
+}
+
+fn main() {
+    let m1 = mixed(1)
+    let m2 = mixed(100)
+    print("{m1 ↑ 8} {m2 ↑ 8}")
+    print("{settled(2)} {settled(5)}")
+    let g1 = grown(3)
+    let g2 = grown(7)
+    print("{g1} {g2}")
+    let k1 = kept(2)
+    let k2 = kept(9)
+    print("{k1.v ↑ 5} {k1.n} {k2.v ↑ 5} {k2.n}")
+    let b1 = boxed(4)
+    let b2 = boxed(6)
+    print("{b1.s.v ↑ 4} {b1.tag} {b2.s.v ↑ 4} {b2.tag}")
+    let r1 = reader(10)
+    let r2 = reader(20)
+    print("{r1(0)} {r1(1)} {r2(0)} {r2(1)}")
+    let (tx, rx) = chan::new[[i64]]()
+    let n1 = sent(tx, 3)
+    print("{n1} {chan::receive(rx)}")
+    let n2 = sent(tx, 8)
+    print("{n2} {chan::receive(rx)}")
+    chan::close(tx)
+    let l1 = loud(5)
+    let l2 = mixed(7)
+    print("{l1 ↑ 3} {l2 ↑ 8}")
+}

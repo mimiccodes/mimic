@@ -602,6 +602,8 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         recs_made: false,
         recs_store: None,
         recs_slots: HashMap::new(),
+        ir_seeds: HashMap::new(),
+        ir_unmade: HashMap::new(),
         ir_recs: HashSet::new(),
         ast_elems: std::cell::RefCell::new(Vec::new()),
         const_slots: HashMap::new(),
@@ -1325,6 +1327,14 @@ struct Cg<'ctx, 'p> {
     recs_made: bool,
     recs_store: Option<u64>,
     recs_slots: HashMap<PointerValue<'ctx>, usize>,
+    /// a record only starting a loop that keeps it in registers, not
+    /// made (`Cg::seed_unmade`): its fields' values, by the record's IR
+    /// value, for the loop to start from
+    ir_seeds: HashMap<u32, Vec<V<'ctx>>>,
+    /// such a loop's last record, not made either: its fields in
+    /// registers (each list's length written into its header), read by
+    /// field and dropped, by the loop's IR value
+    ir_unmade: HashMap<u32, ir::RegRec<'ctx>>,
     ir_recs: HashSet<u32>,
     /// a list variable's slot → its numbers, when it is a literal of
     /// numbers written out (`let g = [1 4 6 4 1]`): range.rs reads an
