@@ -110,6 +110,9 @@ pub(crate) fn expr(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) -> bool {
     if let ExprKind::Index { base, index } = &e.kind
         && matches!(&index.kind, ExprKind::Prim { prim: Prim::Range, args } if args.len() == 2)
         && matches!(ty(base), Ty::Arr(..))
+        // (of lists of kinds stored differently in different
+        // specialisations: the generic selection, `crate::glyphs`)
+        && !matches!(ty(base), Ty::Arr(crate::types::El::Dyn, _))
     {
         let text = is_text(ty(base));
         // (of bytes: bytes, copied at once, or read in place by the IR when

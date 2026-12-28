@@ -3456,6 +3456,15 @@ mim_val *mim_bytes_part(mim_val *xs, int64_t at, int64_t n) {
     return r;
 }
 
+/* the n elements of a list of numbers from `at` made a list of their own
+ * (a view of a list other than bytes read whole: mimic_ir::views), of the
+ * list's own kind */
+mim_val *mim_list_part(mim_val *xs, int64_t at, int64_t n) {
+    if (n < 0) n = 0;
+    if (n > 0 && (at < 0 || at + n > xs->len)) mim_index_fail(xs, at < 0 ? at : xs->len);
+    return slice(xs, n > 0 ? at : 0, n);
+}
+
 /* an integer in base 2..36 ("ff", "-1010", "0xff" for 16): 1 and the value,
  * or 0 when the text is not one (or it overflows) */
 static int int_in_base(const char *a, int64_t n, int64_t base, int64_t *out) {

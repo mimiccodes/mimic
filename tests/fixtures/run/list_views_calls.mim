@@ -1,0 +1,152 @@
+module main
+
+// Slices of lists of numbers (`xs[lo ‥ hi]` of i64, f64, i32, bool) bound
+// to a name or handed to functions that only read them stay views of the
+// list they come from, through any depth of calls: the same results as
+// copies. A slice stored, returned or written to is still made a list of
+// its own (of that part only); an index outside a view still stops the
+// program (fail/panic_list_view_call).
+
+type Kept = { tag: i64, data: [i64] }
+
+fn total(xs: [i64]) -> i64 {
+    let mut s = 0
+    let mut i = 0
+    while i < ≢ xs {
+        s = s + xs[i] * (i + 1)
+        i = i + 1
+    }
+    s
+}
+
+// a view halved by recursion: a binary search
+fn has(xs: [i64], x: i64) -> bool {
+    if ≢ xs <= 1 {
+        ≢ xs == 1 and xs[0] == x
+    } else {
+        let m = ≢ xs div 2
+        if x < xs[m] { has(xs[0 ‥ m], x) } else { has(xs[m ‥ ≢ xs], x) }
+    }
+}
+
+// three levels of functions that only read, a slice of a view handed on
+fn level2(xs: [i64]) -> i64 {
+    total(xs) + ≢ xs
+}
+
+fn level1(xs: [i64], k: i64) -> i64 {
+    level2(xs) * 10 + total(xs[k ‥ ≢ xs])
+}
+
+fn mean(fs: [f64]) -> f64 {
+    let mut s = 0.0
+    let mut i = 0
+    while i < ≢ fs {
+        s = s + fs[i]
+        i = i + 1
+    }
+    s / (≢ fs * 1.0)
+}
+
+fn wide(ws: [i32]) -> i64 {
+    let mut s = 0
+    let mut i = 0
+    while i < ≢ ws {
+        s = s + ws[i]
+        i = i + 1
+    }
+    s
+}
+
+fn trues(bs: [bool]) -> i64 {
+    let mut n = 0
+    for b in bs {
+        if b { n += 1 }
+    }
+    n
+}
+
+// read whole: a fold, a map, printed
+fn whole(xs: [i64]) -> i64 {
+    +/ xs + ≢ (xs ¨ (x => x + 1)) + ⌈/ xs
+}
+
+// stored: the copying version
+fn stored(xs: [i64], tag: i64) -> Kept {
+    Kept { tag: tag + ≢ xs, data: xs }
+}
+
+// returned: made a list of its own
+fn middle(xs: [i64]) -> [i64] {
+    xs[1 ‥ ((≢ xs) - 1)]
+}
+
+// a view of a view of a view
+fn nested(xs: [i64]) -> i64 {
+    let a = xs[1 ‥ ≢ xs]
+    let b = a[1 ‥ ≢ a]
+    let c = b[1 ‥ ≢ b]
+    level2(c) + ≢ a + ≢ b
+}
+
+// the same, in a function the IR compiles whole: lets and calls of views
+fn sums(xs: [i64]) -> i64 {
+    let s = xs[5 ‥ 12]
+    let a = total(xs[2 ‥ 9]) + level1(xs[3 ‥ 15], 4) + level1(s, 2)
+    let b = nested(xs) + nested(xs[6 ‥ 14]) + whole(xs[4 ‥ 10])
+    a * 7 + b + total(s) + (if has(xs[2 ‥ 18], xs[7]) { 1 } else { 0 })
+}
+
+fn others(fs: [f64], ws: [i32], flags: [bool]) -> f64 {
+    let w = ws[1 ‥ 5]
+    mean(fs[2 ‥ 6]) + (wide(w) + trues(flags[0 ‥ 7]) + trues(flags[3 ‥ 3])) * 1.0
+}
+
+fn consume(xs: [i64]) -> [i64] {
+    push(xs, 99)
+}
+
+fn main() {
+    let xs = ⍳ 20 ¨ (i => i * 3 + 1)
+    let big = ⍳ 20 ¨ (i => i * 300 + 1)
+    print(sums(big))
+    print(sums(xs))
+    print(total(xs[2 ‥ 9]))
+    print(level1(xs[3 ‥ 15], 4))
+    let s = xs[5 ‥ 12]
+    print(level1(s, 2))
+    print(s)
+    print(⍳ 61 ¨ (q => has(xs[2 ‥ 18], q)) ▷ (bs => trues(bs)))
+    print(has(xs, 31))
+    print(has(xs, 32))
+    print(whole(xs[4 ‥ 10]))
+    print(nested(xs))
+    print(nested(xs[6 ‥ 14]))
+    let fs = ⍳ 10 ¨ (i => i / 4.0)
+    print(mean(fs[2 ‥ 6]))
+    let ws: [i32] = [1 2 3 4 5 6 7]
+    print(wide(ws[1 ‥ 5]))
+    print(others(fs, ws, big ¨ (x => x % 7 < 3)))
+    let flags = xs ¨ (x => x % 2 == 0)
+    print(trues(flags[0 ‥ 7]))
+    print(trues(flags[7 ‥ 7]))
+    print(total(xs[9 ‥ 3]))
+    // escapes: each a list of its own, of the slice alone
+    let k = stored(xs[1 ‥ 4], 7)
+    print("{k.tag} {k.data}")
+    let m = middle(xs[0 ‥ 6])
+    print(m)
+    let mut w = xs[2 ‥ 6]
+    w[0] = 1000
+    print(w)
+    print(xs[2 ‥ 6])
+    print(total(w))
+    // the list moved away while a view of it is still read: the view
+    // sees it unchanged
+    let e = [10 20 30 40 50 60]
+    let v = e[2 ‥ 5]
+    let grown = consume(e)
+    print(grown)
+    print(level1(v, 1))
+    print(total(v))
+}

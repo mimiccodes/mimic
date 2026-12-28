@@ -4059,6 +4059,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_pat_len" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_pat_at" | "mim_pat_rest" => ptr.fn_type(&[p, i64t], false),
             "mim_bytes_part" => ptr.fn_type(&[p, i64t, i64t], false),
+            "mim_list_part" => ptr.fn_type(&[p, i64t, i64t], false),
             "mim_each" | "mim_each_own" => ptr.fn_type(&[p, p, i32t], false),
             "mim_each_raw" => ptr.fn_type(&[p, p, i32t, i32t], false),
             "mim_each_memo" => ptr.fn_type(&[p, p, i32t, p], false),
