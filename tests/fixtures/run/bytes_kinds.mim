@@ -1,0 +1,35 @@
+// Bytes kept bytes: a number masked to a byte pushed onto bytes (`push(data,
+// x & 255)`) keeps the list `[u8]`, grown in place in the Mimic IR (it was a
+// list of unknown kind, copied by the old path at every push); and `let
+// file: [u8] = flatten(parts)`, a list of unknown kind bound where bytes are
+// declared, converted there, then matched with a bit pattern that calls
+// itself on the rest.
+module main
+
+fn build(n: i64) -> [u8] {
+    let mut data: [u8] = []
+    for i in 0 ‥ n {
+        let x = i * 7 - 300
+        data = push(data, x & 255)
+        data = push(data, 0x0F & (x >>> 4))
+    }
+    data
+}
+
+fn chunks(d: [u8]) -> i64 {
+    match d {
+        <<a: 8, rest: bytes>> => a + chunks(rest),
+        _ => 0,
+    }
+}
+
+fn main() {
+    let d = build(1000)
+    print(≢ d)
+    print(+/ d)
+    print(d[0 ‥ 6])
+    let parts = ⍳ 4 ¨ (k => bytes::from([k k + 1 k + 2 k + 3]))
+    let file: [u8] = flatten(parts)
+    print(chunks(file))
+    print(≢ file)
+}
