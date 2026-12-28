@@ -1,0 +1,39 @@
+// Single `f32` values in the Mimic IR: parameters, results, literals of
+// their type, arithmetic rounded to f32 at each step (as on the old path),
+// comparisons, negation and conversion to f64; a loop summing them.
+module main
+
+fn half(x: f32) -> f32 { x * 0.5 }
+
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+fn bigger(a: f32, b: f32) -> bool { a > b }
+
+
+fn neg(x: f32) -> f32 { -x }
+
+// (an f32 given back where an f64 is declared: widened exactly; this
+// stopped the old code generator with invalid LLVM IR before 0.4.8)
+fn wide(x: f32) -> f64 { x + 0.0 }
+
+fn total(n: i64) -> f32 {
+    let mut s: f32 = 0.0
+    for i in 0 ‥ n {
+        s = s + 0.1
+    }
+    s
+}
+
+fn main() {
+    let a: f32 = 0.1
+    let b: f32 = 0.2
+    print(half(3.0))
+    print(mix(a, b, 0.5))
+    print(a + b)
+    print(bigger(a, b))
+    print(neg(a))
+    print(wide(a))
+    let w: f64 = a
+    print(w * 2.0)
+    print(total(10))
+}

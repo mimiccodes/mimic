@@ -111,6 +111,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 binary(*op, a, b)
             }
             ExprKind::Block(b) => self.block_range(b, env, depth),
+            // each branch with what the condition leaves its variables
+            // (`if d > ¯3 and d < 2 { (d + 2) << 4 } else { … }`)
+            ExprKind::If { cond, then, els: Some(els) } => {
+                let t = self.block_range(then, &self.branch_env(cond, env, true, depth), depth)?;
+                let f = self.range_in(els, &self.branch_env(cond, env, false, depth), depth)?;
+                Some((t.0.min(f.0), t.1.max(f.1)))
+            }
             // a byte of a list of bytes (of this function's own
             // expressions: a function followed into has no types here, but
             // its parameters of type `[u8]` are marked in `env`)
@@ -209,6 +216,83 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             _ => None,
         }
+    }
+
+    /// `env` with what `cond` leaves its variables when it holds (or does
+    /// not): comparisons of a variable with a number of known range,
+    /// joined by `and` (when it holds) or `or` (when it does not). A
+    /// branch no value reaches leaves nothing known (never a wrong range).
+    fn branch_env(&self, cond: &Expr, env: &[(String, Option<Range>)], holds: bool, depth: u32) -> Vec<(String, Option<Range>)> {
+        let mut out = env.to_vec();
+        self.narrow_by(cond, &mut out, holds, depth);
+        out
+    }
+
+    fn narrow_by(&self, cond: &Expr, env: &mut Vec<(String, Option<Range>)>, holds: bool, depth: u32) {
+        let ExprKind::Binary { op, lhs, rhs } = &cond.kind else { return };
+        match (op, holds) {
+            (BinOp::And, true) | (BinOp::Or, false) => {
+                self.narrow_by(lhs, env, holds, depth);
+                self.narrow_by(rhs, env, holds, depth);
+                return;
+            }
+            (BinOp::And | BinOp::Or, _) => return,
+            _ => {}
+        }
+        let flip = |o: BinOp| match o {
+            BinOp::Lt => BinOp::Gt,
+            BinOp::Le => BinOp::Ge,
+            BinOp::Gt => BinOp::Lt,
+            BinOp::Ge => BinOp::Le,
+            o => o,
+        };
+        let name = |x: &Expr| match &x.kind {
+            ExprKind::Path(p) if p.len() == 1 && (!followed(env) || last_entry(env, &p[0]).is_some()) => Some(p[0].clone()),
+            _ => None,
+        };
+        let (var, op, other) = match (name(lhs), name(rhs)) {
+            (Some(n), _) if self.range_in(rhs, env, depth).is_some() => (n, *op, rhs),
+            (_, Some(n)) => (n, flip(*op), lhs),
+            _ => return,
+        };
+        // (an immutable number variable only, or a name `env` binds: one
+        // assigned in the branch would not keep the range; a comparison of
+        // lists is elementwise)
+        let var_e = if name(lhs).as_deref() == Some(var.as_str()) { lhs } else { rhs };
+        if last_entry(env, &var).is_none() {
+            if followed(env) {
+                return;
+            }
+            match self.lookup(&var) {
+                Some(l) if !l.mutable && self.ty_of(var_e) == crate::Ty::I64 => {}
+                _ => return,
+            }
+        }
+        let Some((cl, ch)) = self.range_in(other, env, depth) else { return };
+        let path = Expr { kind: ExprKind::Path(vec![var.clone()]), span: cond.span };
+        let (lo, hi) = self.range_in(&path, env, depth).unwrap_or((i64::MIN, i64::MAX));
+        let op = if holds {
+            op
+        } else {
+            match op {
+                BinOp::Lt => BinOp::Ge,
+                BinOp::Le => BinOp::Gt,
+                BinOp::Gt => BinOp::Le,
+                BinOp::Ge => BinOp::Lt,
+                BinOp::Ne => BinOp::Eq,
+                _ => return,
+            }
+        };
+        let (lo, hi) = match op {
+            BinOp::Lt => (lo, hi.min(ch.saturating_sub(1))),
+            BinOp::Le => (lo, hi.min(ch)),
+            BinOp::Gt => (lo.max(cl.saturating_add(1)), hi),
+            BinOp::Ge => (lo.max(cl), hi),
+            BinOp::Eq => (lo.max(cl), hi.min(ch)),
+            _ => return,
+        };
+        let r = if lo > hi || (lo == i64::MIN && hi == i64::MAX) { None } else { Some((lo, hi)) };
+        env.push((var, r));
     }
 
     /// What is known of `index` against the length of `base` (a list read
@@ -526,6 +610,10 @@ impl<'ctx> Cg<'ctx, '_> {
             return None;
         }
         match &base.kind {
+            // (an IR list a map's body reads, while its range is worked out:
+            // that name is the IR's value there, whatever the old path's
+            // scopes hold)
+            ExprKind::Path(p) if p.len() == 1 && let Some(r) = self.ast_elems.borrow().iter().rev().find(|(n, _)| *n == p[0]).map(|(_, r)| *r) => Some(r),
             ExprKind::Path(p) if p.len() == 1 => self.lookup(&p[0]).filter(|l| !l.mutable).and_then(|l| self.elem_slots.get(&l.slot).copied()),
             ExprKind::Field { base: b, name } => match self.ty_of(b) {
                 crate::Ty::Obj(t) => {
@@ -1078,6 +1166,17 @@ pub(crate) fn binary(op: BinOp, a: Option<Range>, b: Option<Range>) -> Option<Ra
     }
 }
 
+/// A dividend in 0 … 2^32 - 1 and a divisor in 1 … 2^32 - 1: floored
+/// division is then a 32-bit unsigned one (lib.rs: so emitted). Not when
+/// the dividend is below twice the divisor: the quotient is then 0 or 1,
+/// and LLVM makes the 64-bit division a compare and a select (a sum kept
+/// below a modulus, `(v - x + p) % p`), where the 32-bit one leaves a
+/// truncation and a mask on every element (gauss +14% on x86).
+pub(crate) fn fits32(x: Range, y: Range) -> bool {
+    const TOP: i64 = 1 << 32;
+    x.0 >= 0 && x.1 < TOP && y.0 > 0 && y.1 < TOP && x.1 >= y.0.saturating_mul(2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1105,5 +1204,15 @@ mod tests {
         assert_eq!(binary(Mul, binary(Max, Some((0, 0)), None), Some((2, 2))), None);
         assert_eq!(binary(Mul, Some((i64::MAX, i64::MAX)), Some((2, 2))), None);
         assert_eq!(binary(UShr, None, Some((1, 1))), Some((0, i64::MAX >> 1)));
+    }
+
+    #[test]
+    fn division_widths() {
+        // a quotient that may pass 1: a 32-bit division
+        assert!(fits32((0, 99_999), (7, 7)));
+        // below twice the divisor (0 or 1): left to LLVM's compare
+        assert!(!fits32((1, 2_000_000_013), (1_000_000_007, 1_000_000_007)));
+        assert!(!fits32((-1, 10), (3, 3)));
+        assert!(!fits32((0, 1 << 32), (3, 3)));
     }
 }

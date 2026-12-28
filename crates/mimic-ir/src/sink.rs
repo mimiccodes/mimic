@@ -79,7 +79,7 @@ fn widens(from: &Ty, to: &Ty) -> bool {
     match (from, to) {
         (Ty::Int(a), Ty::Int(b)) => (a.signed() == b.signed() && b.width() >= a.width()) || (!a.signed() && b.signed() && b.width() > a.width()),
         (Ty::Int(a), Ty::I64) => a.signed() || a.width() < 64,
-        (Ty::Int(_) | Ty::I64, Ty::F64) => true,
+        (Ty::Int(_) | Ty::I64 | Ty::F32, Ty::F64) => true,
         _ => false,
     }
 }
