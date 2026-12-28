@@ -22,6 +22,18 @@ pub(crate) fn num_el(t: Ty) -> Option<El> {
     }
 }
 
+/// A list of complex numbers' element type.
+pub(crate) fn cplx_el(t: Ty) -> Option<El> {
+    match t {
+        Ty::Arr(e @ (El::C64 | El::C128), _) => Some(e),
+        _ => None,
+    }
+}
+
+fn cplx_list(t: Ty) -> bool {
+    cplx_el(t).is_some()
+}
+
 /// The operator a function of two integers is (`(a, b) => a | b`, either
 /// way round, or the parser's lambda for `gather(|)`): one of `+ × ⌈ ⌊ &
 /// | ^`, each associative and commutative on integers.
@@ -58,6 +70,8 @@ pub(crate) fn dtype_of(e: El) -> i32 {
         El::I32 => 10,
         El::Int(k) => k.dtype(),
         El::Bool => 2,
+        El::C128 => 11,
+        El::C64 => 12,
         _ => 0,
     }
 }
@@ -78,6 +92,13 @@ pub(crate) fn fields_only(p: &str, body: &Expr) -> bool {
         _ => {}
     });
     !other && uses == reads
+}
+
+/// Whether maps over complex numbers are fused (`MIMIC_COMPLEX_MAPS=0`:
+/// the runtime's each, to compare).
+pub(crate) fn cplx_maps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_COMPLEX_MAPS").as_deref() != Ok("0"))
 }
 
 /// Whether elementwise operations on matrices are fused
@@ -171,6 +192,12 @@ pub(crate) enum Node {
     /// the second when the first (a truth value) holds, else the third: how
     /// `+/ (xs ⌿ mask)` reads, without building the filtered list
     Sel(Box<Node>, Box<Node>, Box<Node>),
+    /// `⍉ y`: element `(index mod R) × C + index div R` of the inner
+    /// computation (slots: y's rows R and columns C)
+    Trans(usize, usize, Box<Node>),
+    /// `+/ ×/ ⌈/ ⌊/` of each row of a matrix computation: row `index` of it
+    /// (slot: its columns) reduced, in order (float: in f64)
+    RowRed(Prim, usize, bool, Box<Node>),
     /// a value made f32 (rounded) or i32 (wrapped): kernels compute in f64
     /// and i64 and narrow where the type says so, which is exactly f32 and
     /// i32 arithmetic for + - × ÷ (and what the runtime does)
@@ -261,7 +288,7 @@ fn heavy(n: &Node) -> bool {
     match n {
         Node::Apply { heavy, arg, .. } => *heavy || self::heavy(arg),
         Node::Bin(_, a, b) => heavy(a) || heavy(b),
-        Node::Un(_, a) | Node::Rev(_, a) | Node::Shift(_, a) | Node::Narrow(_, a) => heavy(a),
+        Node::Un(_, a) | Node::Rev(_, a) | Node::Shift(_, a) | Node::Narrow(_, a) | Node::Trans(_, _, a) | Node::RowRed(_, _, _, a) => heavy(a),
         Node::Sel(c, a, b) => heavy(c) || heavy(a) || heavy(b),
         _ => false,
     }
@@ -446,7 +473,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// (`records`: `f` may return a record)
     fn each_fusible_to(&self, e: &Expr, args: &[Expr], records: bool) -> bool {
-        if args.len() != 2 || !(self.is_fae(&args[0]) || index_el(self.ty_of(&args[0])).is_some() || matches!(self.ty_of(&args[0]), Ty::Arr(El::Obj(_) | El::Str | El::Tup(_), _)) || self.rows_in(self.ty_of(&args[0]))) {
+        if args.len() != 2 || !(self.is_fae(&args[0]) || index_el(self.ty_of(&args[0])).is_some() || cplx_list(self.ty_of(&args[0])) || matches!(self.ty_of(&args[0]), Ty::Arr(El::Obj(_) | El::Str | El::Tup(_), _)) || self.rows_in(self.ty_of(&args[0]))) {
             return false;
         }
         if !self.purity.operand_is_pure(self.p, self.cur_mod, self.cur_fid, &args[1]) {
@@ -459,10 +486,10 @@ impl<'ctx> Cg<'ctx, '_> {
         let heap_row = |t: Ty| matches!(t, Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool, 0));
         // (a list of numbers made for each element: a row of a list of lists)
         let num_list = |t: Ty| matches!(t, Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool, _));
-        let simple = |t: Ty| simple_num(t) || (records && (matches!(t, Ty::Obj(_) | Ty::Tup(_)) || text(t) || (num_rows(self.ty_of(e)) && num_list(t))));
+        let simple = |t: Ty| simple_num(t) || matches!(t, Ty::C64 | Ty::C128) || (records && (matches!(t, Ty::Obj(_) | Ty::Tup(_)) || text(t) || (num_rows(self.ty_of(e)) && num_list(t))));
         // a record on the heap (or a string) comes in lent, as a pointer; a
         // flat one is read into registers first
-        let simple_in = |t: Ty| simple_num(t) || matches!(t, Ty::Obj(_) | Ty::Tup(_)) || text(t) || heap_row(t);
+        let simple_in = |t: Ty| simple_num(t) || matches!(t, Ty::C64 | Ty::C128 | Ty::Obj(_) | Ty::Tup(_)) || text(t) || heap_row(t);
         match &args[1].kind {
             ExprKind::Lambda { params, body } => {
                 let Some((pts, rt)) = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&args[1])).cloned()) else { return false };
@@ -491,6 +518,15 @@ impl<'ctx> Cg<'ctx, '_> {
     /// (read directly), or an unboxed scalar.
     fn is_operand(&self, x: &Expr) -> bool {
         self.is_fae(x) || index_el(self.ty_of(x)).is_some() || self.ty_of(x).is_unboxed() || self.ty_of(x).int_k().is_some()
+    }
+
+    /// `zs ¨ f` making complex numbers (`zs ¨ (z => z * z + c)`, from
+    /// complex numbers or from numbers): one loop, each element's two parts
+    /// stored side by side, as other maps (cplx_el). A map from complex
+    /// numbers to numbers (`zs ¨ (z => math::abs(z))`) is any fused map's.
+    pub(crate) fn cplx_map(&self, e: &Expr) -> bool {
+        let ExprKind::Prim { prim: Prim::Each, args } = &e.kind else { return false };
+        cplx_maps() && cplx_list(self.ty_of(e)) && self.each_fusible_to(e, args, false)
     }
 
     /// Worth fusing: an operation over arrays (a lone `⍳ n` or variable is not).
@@ -887,6 +923,11 @@ impl<'ctx> Cg<'ctx, '_> {
             plan.temps.push(v);
             return Ok(Node::LeafObj(plan.slots.len() - 1));
         }
+        // a list of complex numbers (`zs ¨ f`, cplx_map)
+        if let Ty::Arr(el @ (El::C64 | El::C128), _) = t {
+            let v = self.expr(x)?;
+            return self.leaf(v, el, plan);
+        }
         if let Some(el) = index_el(t) {
             // a variable read again: the same leaf
             let name = match &x.kind {
@@ -1068,6 +1109,21 @@ impl<'ctx> Cg<'ctx, '_> {
             Node::Leaf(s, el) => {
                 let base = slots[*s].into_pointer_value();
                 match el {
+                    // a complex number: its two parts, side by side
+                    El::C128 | El::C64 => {
+                        let t = if *el == El::C64 { self.ctx.f32_type() } else { self.ctx.f64_type() };
+                        let k = self.b.build_int_nuw_mul(i, self.ctx.i64_type().const_int(2, false), "").s()?;
+                        let mut parts = Vec::new();
+                        for d in 0..2u64 {
+                            let at = self.b.build_int_nuw_add(k, self.ctx.i64_type().const_int(d, false), "").s()?;
+                            let p = unsafe { self.b.build_in_bounds_gep(t, base, &[at], "").s()? };
+                            let x = self.b.build_load(t, p, "").s()?;
+                            self.tbaa(x, "elem")?;
+                            let x = x.into_float_value();
+                            parts.push(if *el == El::C64 { self.b.build_float_ext(x, self.ctx.f64_type(), "").s()? } else { x });
+                        }
+                        self.cplx_make(parts[0], parts[1], *el == El::C64)?
+                    }
                     // 4-byte numbers, widened for the computation
                     El::F32 => {
                         let p = unsafe { self.b.build_in_bounds_gep(self.ctx.f32_type(), base, &[i], "").s()? };
@@ -1161,6 +1217,53 @@ impl<'ctx> Cg<'ctx, '_> {
             Node::Rev(s, a) => {
                 let j = self.b.build_int_sub(slots[*s].into_int_value(), i, "").s()?;
                 self.eval_node(a, j, slots)?
+            }
+            Node::Trans(rs, cs, a) => {
+                // (i ≥ 0, R > 0 where there are elements)
+                let (r, c) = (slots[*rs].into_int_value(), slots[*cs].into_int_value());
+                let q = self.b.build_int_unsigned_div(i, r, "").s()?;
+                let m = self.b.build_int_unsigned_rem(i, r, "").s()?;
+                let mc = self.b.build_int_nuw_mul(m, c, "").s()?;
+                let j = self.b.build_int_nuw_add(mc, q, "tr").s()?;
+                self.eval_node(a, j, slots)?
+            }
+            Node::RowRed(prim, cs, float, a) => {
+                // as the runtime's reduction of each row: in order from the
+                // first element (⌈ ⌊) or the identity (+ ×)
+                let i64t = self.ctx.i64_type();
+                let c = slots[*cs].into_int_value();
+                let base = self.b.build_int_nuw_mul(i, c, "row").s()?;
+                let red = Red::Prim(*prim);
+                let init: BasicValueEnum<'ctx> = match prim {
+                    Prim::Maximum | Prim::Minimum => {
+                        let x = self.eval_node(a, base, slots)?;
+                        if *float { self.to_f64(x)?.into() } else { self.to_i64(x)?.into() }
+                    }
+                    _ => self.identity(Mode::Reduce(red, *float), *float),
+                };
+                let f = self.b.get_insert_block().and_then(|b| b.get_parent()).ok_or("internal compiler error: a row reduction outside a function")?;
+                let pre = self.b.get_insert_block().unwrap();
+                let (body, done) = (self.ctx.append_basic_block(f, "row_red"), self.ctx.append_basic_block(f, "row_red_done"));
+                let any = self.b.build_int_compare(IntPredicate::SGT, c, i64t.const_zero(), "").s()?;
+                self.b.build_conditional_branch(any, body, done).s()?;
+                self.b.position_at_end(body);
+                let jp = self.b.build_phi(i64t, "j").s()?;
+                let ap = self.b.build_phi(init.get_type(), "acc").s()?;
+                let j = jp.as_basic_value().into_int_value();
+                let k = self.b.build_int_nuw_add(base, j, "").s()?;
+                let x = self.eval_node(a, k, slots)?;
+                let acc = self.combine(red, *float, ap.as_basic_value(), x)?;
+                let j1 = self.b.build_int_nuw_add(j, i64t.const_int(1, false), "").s()?;
+                let more = self.b.build_int_compare(IntPredicate::SLT, j1, c, "").s()?;
+                let tail = self.b.get_insert_block().unwrap();
+                self.b.build_conditional_branch(more, body, done).s()?;
+                jp.add_incoming(&[(&i64t.const_zero(), pre), (&j1, tail)]);
+                ap.add_incoming(&[(&init, pre), (&acc, tail)]);
+                self.b.position_at_end(done);
+                let out = self.b.build_phi(init.get_type(), "row_acc").s()?;
+                out.add_incoming(&[(&init, pre), (&acc, tail)]);
+                let v = out.as_basic_value();
+                if *float { V::F(v.into_float_value()) } else { V::I(v.into_int_value()) }
             }
             Node::Narrow(el, a) => {
                 let x = self.eval_node(a, i, slots)?;
@@ -2041,7 +2144,7 @@ impl<'ctx> Cg<'ctx, '_> {
     pub(crate) fn fused_map(&mut self, e: &Expr) -> R<V<'ctx>> {
         self.fused_at.set(Some(e.span));
         self.note(e.span, "fused", "the whole chain of array operations is one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
-        let el = num_el(self.ty_of(e)).ok_or("internal compiler error: fused_map on a non-numeric array")?;
+        let el = num_el(self.ty_of(e)).or_else(|| cplx_el(self.ty_of(e))).ok_or("internal compiler error: fused_map on a non-numeric array")?;
         // (a stack block for this map's list: taken here, so nothing the
         // tree's own computation makes can land in it)
         let stack = self.stack_out.take();
@@ -2058,7 +2161,9 @@ impl<'ctx> Cg<'ctx, '_> {
     /// The list of the elements `root` computes (of a length the program
     /// states: on the stack, in registers).
     fn map_root(&mut self, root: Node, plan: Plan<'ctx>, el: El, fixed: Option<u32>, over: Option<PointerValue<'ctx>>) -> R<V<'ctx>> {
-        let stack = self.stack_out.take();
+        // (a stack block has room for elements of 8 bytes: complex numbers,
+        // 16 each, go on the heap)
+        let stack = self.stack_out.take().filter(|_| !matches!(el, El::C64 | El::C128));
         let n = self.plan_len(&plan)?;
         // elements that may each be much work: timed, then shared out
         if heavy(&root) {
@@ -2321,33 +2426,102 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// `e`, elementwise operations on matrices of numbers (`((w + w0 + gw)
-    /// % 5.0 + 5.0) % 5.0 - 2.0`, each of `[f64 × _ × _]`, and numbers):
-    /// one loop over their elements, the result of the first matrix's
-    /// shape, every other matrix checked to have it (as the runtime's
-    /// operator does, which made a matrix for each operation). None where
-    /// `e` is not such an expression.
+    /// % 5.0 + 5.0) % 5.0 - 2.0`, each of `[f64 × _ × _]`, and numbers), or
+    /// a reduction of each row of such an expression or of a transposed
+    /// matrix (`(a - b) ▷ +/`, `⍉ m ▷ ⌈/`): one loop over their elements,
+    /// a matrix of the first matrix's shape (or a list of a value for each
+    /// row), every other matrix checked to have it (as the runtime's
+    /// operator does, which made a matrix for each operation). A
+    /// transposed matrix (`⍉ m`) in it is read in place at transposed
+    /// indices, no transposed copy made. None where `e` is not such an
+    /// expression.
     pub(crate) fn fused_matrix(&mut self, e: &Expr) -> R<Option<V<'ctx>>> {
+        if !matrix_fusion() {
+            return Ok(None);
+        }
+        // a reduction of each row
+        if let ExprKind::Prim { prim: prim @ (Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum), args } = &e.kind
+            && args.len() == 1
+            && let Ty::Shaped(id) = self.ty_of(&args[0])
+            && types::shape_dims(id).len() == 2
+            && matches!(types::shape_el(id), El::I64 | El::F64)
+            && (self.matrix_ok(&args[0], types::shape_el(id)) || self.transpose_ok(&args[0], types::shape_el(id)))
+        {
+            let (prim, el) = (*prim, types::shape_el(id));
+            self.fused_at.set(Some(e.span));
+            self.note(e.span, "fused", "the operations on these matrices and the reduction of each row are one loop, with no matrix made in between; a transposed matrix is read in place; it is split over the cores when large".into());
+            let mut plan = Plan::default();
+            let mut mats = Vec::new();
+            let inner = self.matrix_node(&args[0], el, &mut plan, &mut mats, false)?;
+            let (rows, cols) = self.matrix_checks(&mats)?;
+            let total: Vec<IntValue<'ctx>> = std::mem::take(&mut plan.lens);
+            self.common_len(&total)?;
+            if matches!(prim, Prim::Maximum | Prim::Minimum) {
+                let i64t = self.ctx.i64_type();
+                let none = self.b.build_int_compare(IntPredicate::EQ, cols, i64t.const_zero(), "").s()?;
+                let some = self.b.build_int_compare(IntPredicate::NE, rows, i64t.const_zero(), "").s()?;
+                let bad = self.b.build_and(none, some, "").s()?;
+                self.panic_if(bad, "maximum/minimum of empty rows")?;
+            }
+            plan.slots.push(cols.into());
+            let cs = plan.slots.len() - 1;
+            plan.lens.push(rows);
+            let root = Node::RowRed(prim, cs, el == El::F64, Box::new(inner));
+            let r = self.map_root(root, plan, el, None, None)?;
+            self.release_mats(&mats)?;
+            return Ok(Some(r));
+        }
         let Ty::Shaped(id) = self.ty_of(e) else { return Ok(None) };
         let el = types::shape_el(id);
-        if !matrix_fusion() || types::shape_dims(id).len() != 2 || !matches!(el, El::I64 | El::F64) || !self.matrix_ok(e, el) {
+        if types::shape_dims(id).len() != 2 || !matches!(el, El::I64 | El::F64) || !self.matrix_ok(e, el) {
             return Ok(None);
         }
         self.fused_at.set(Some(e.span));
-        self.note(e.span, "fused", "the elementwise operations on these matrices are one loop, with no matrix made in between; it is split over the cores when large".into());
+        self.note(e.span, "fused", "the elementwise operations on these matrices are one loop, with no matrix made in between; a transposed matrix is read in place; it is split over the cores when large".into());
         let mut plan = Plan::default();
-        let mut mats: Vec<PointerValue<'ctx>> = Vec::new();
-        let root = self.matrix_node(e, el, &mut plan, &mut mats)?;
-        let Some(&m0) = mats.first() else { return Err("internal compiler error: a fused matrix expression without a matrix".into()) };
-        for m in &mats[1..] {
-            self.call_rt("mim_same_shape2", &[m0.into(), (*m).into()])?;
-        }
-        // (the first matrix kept until the result takes its shape)
-        self.call_rt("mim_retain", &[m0.into()])?;
+        let mut mats = Vec::new();
+        let root = self.matrix_node(e, el, &mut plan, &mut mats, false)?;
+        self.matrix_checks(&mats)?;
         let r = self.map_root(root, plan, el, None, None)?;
         let rp = self.basic(r).into_pointer_value();
-        let out = self.call_rt_ptr("mim_shape_like", &[rp.into(), m0.into()])?;
-        self.call_rt("mim_release", &[m0.into()])?;
+        let (m0, t0) = mats[0];
+        let t0 = self.ctx.i64_type().const_int(t0 as u64, false);
+        let out = self.call_rt_ptr("mim_shape_like", &[rp.into(), m0.into(), t0.into()])?;
+        self.release_mats(&mats)?;
         Ok(Some(out))
+    }
+
+    /// Every matrix of a fused matrix expression (as read: transposed or
+    /// not) of the first one's shape, else the runtime's stop; that shape's
+    /// rows and columns. The first matrix is kept until the result takes
+    /// its shape ([`Cg::release_mats`]).
+    fn matrix_checks(&mut self, mats: &[(PointerValue<'ctx>, bool)]) -> R<(IntValue<'ctx>, IntValue<'ctx>)> {
+        let Some(&(m0, t0)) = mats.first() else { return Err("internal compiler error: a fused matrix expression without a matrix".into()) };
+        let i64t = self.ctx.i64_type();
+        for (m, t) in &mats[1..] {
+            let (a, b) = (i64t.const_int(t0 as u64, false), i64t.const_int(*t as u64, false));
+            self.call_rt("mim_same_shape2", &[m0.into(), a.into(), (*m).into(), b.into()])?;
+        }
+        self.call_rt("mim_retain", &[m0.into()])?;
+        self.matrix_dims(m0, t0)
+    }
+
+    fn release_mats(&mut self, mats: &[(PointerValue<'ctx>, bool)]) -> R<()> {
+        self.call_rt("mim_release", &[mats[0].0.into()])?;
+        Ok(())
+    }
+
+    /// A matrix's rows and columns, as read (`t`: transposed).
+    fn matrix_dims(&mut self, m: PointerValue<'ctx>, t: bool) -> R<(IntValue<'ctx>, IntValue<'ctx>)> {
+        let (i32t, i64t) = (self.ctx.i32_type(), self.ctx.i64_type());
+        let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+        let desc = self.b.build_load(self.ptr, self.b.build_struct_gep(hdr, m, 4, "").s()?, "dims").s()?.into_pointer_value();
+        let mut d = Vec::new();
+        for k in 0..2u64 {
+            let p = unsafe { self.b.build_in_bounds_gep(i64t, desc, &[i64t.const_int(k, false)], "").s()? };
+            d.push(self.b.build_load(i64t, p, "dim").s()?.into_int_value());
+        }
+        Ok(if t { (d[1], d[0]) } else { (d[0], d[1]) })
     }
 
     /// Whether `e` (of matrices of `el`) is made of + - × ÷ % div ⌈ ⌊ and
@@ -2370,29 +2544,50 @@ impl<'ctx> Cg<'ctx, '_> {
         }
     }
 
+    /// Whether `e` is `⍉ m` of a matrix of `el`.
+    fn transpose_ok(&self, e: &Expr, el: El) -> bool {
+        matches!(&e.kind, ExprKind::Prim { prim: Prim::Transpose, args } if args.len() == 1
+            && matches!(self.ty_of(&args[0]), Ty::Shaped(id) if types::shape_dims(id).len() == 2 && types::shape_el(id) == el))
+    }
+
     /// The engine's computation of `x` in a fused matrix expression: its
-    /// operations, a matrix read at the index (`mats` each one read), a
-    /// number once before the loop.
-    fn matrix_node(&mut self, x: &Expr, el: El, plan: &mut Plan<'ctx>, mats: &mut Vec<PointerValue<'ctx>>) -> R<Node> {
+    /// operations, a matrix read at the index (`mats`: each one read, and
+    /// whether as transposed), a transposed one at the transposed index, a
+    /// number once before the loop. `t`: `x` is read transposed (inside
+    /// an odd number of `⍉`).
+    fn matrix_node(&mut self, x: &Expr, el: El, plan: &mut Plan<'ctx>, mats: &mut Vec<(PointerValue<'ctx>, bool)>, t: bool) -> R<Node> {
         let is_mat = matches!(self.ty_of(x), Ty::Shaped(_));
         if is_mat && self.matrix_ok(x, el) {
             match &x.kind {
                 ExprKind::Binary { op, lhs, rhs } => {
-                    let a = self.matrix_node(lhs, el, plan, mats)?;
-                    let b = self.matrix_node(rhs, el, plan, mats)?;
+                    let a = self.matrix_node(lhs, el, plan, mats, t)?;
+                    let b = self.matrix_node(rhs, el, plan, mats, t)?;
                     return Ok(Node::Bin(*op, Box::new(a), Box::new(b)));
                 }
                 ExprKind::Unary { op, expr } => {
-                    let a = self.matrix_node(expr, el, plan, mats)?;
+                    let a = self.matrix_node(expr, el, plan, mats, t)?;
                     return Ok(Node::Un(*op, Box::new(a)));
                 }
                 _ => {}
             }
         }
+        // `⍉ y`: y's element (i mod R) × C + i div R, for y of R rows and
+        // C columns
+        if is_mat && self.transpose_ok(x, el) {
+            let ExprKind::Prim { args, .. } = &x.kind else { unreachable!() };
+            let mark = mats.len();
+            let inner = self.matrix_node(&args[0], el, plan, mats, !t)?;
+            let (m, tm) = *mats.get(mark).ok_or("internal compiler error: a transposed matrix expression without a matrix")?;
+            // (y's own rows and columns: its first matrix as y reads it)
+            let (r, c) = self.matrix_dims(m, tm != !t)?;
+            plan.slots.push(r.into());
+            plan.slots.push(c.into());
+            return Ok(Node::Trans(plan.slots.len() - 2, plan.slots.len() - 1, Box::new(inner)));
+        }
         if is_mat {
             let v = self.expr(x)?;
             let v = self.boxed(v)?;
-            mats.push(self.basic(v).into_pointer_value());
+            mats.push((self.basic(v).into_pointer_value(), t));
             let (len, data) = self.vec_header_rank(v, el, 2)?;
             plan.lens.push(len);
             plan.slots.push(data);
@@ -2664,6 +2859,7 @@ impl<'ctx> Cg<'ctx, '_> {
         match el {
             El::F32 | El::I32 => 4,
             El::Bool | El::U8 => 1,
+            El::C128 => 16,
             El::Int(k) => k.bits() as u64 / 8,
             _ => 8,
         }
@@ -2850,6 +3046,21 @@ impl<'ctx> Cg<'ctx, '_> {
                 let p = unsafe { self.b.build_in_bounds_gep(self.ctx.f64_type(), base, &[i], "").s()? };
                 let st = self.b.build_store(p, self.to_f64(v)?).s()?;
                 self.tbaa(st, "elem")?;
+            }
+            El::C128 | El::C64 => {
+                let (re, im) = self.cplx_parts(v)?;
+                let k = self.b.build_int_nuw_mul(i, i64t.const_int(2, false), "").s()?;
+                for (d, x) in [re, im].into_iter().enumerate() {
+                    let at = self.b.build_int_nuw_add(k, i64t.const_int(d as u64, false), "").s()?;
+                    let st = if el == El::C64 {
+                        let p = unsafe { self.b.build_in_bounds_gep(self.ctx.f32_type(), base, &[at], "").s()? };
+                        self.b.build_store(p, self.b.build_float_trunc(x, self.ctx.f32_type(), "").s()?).s()?
+                    } else {
+                        let p = unsafe { self.b.build_in_bounds_gep(self.ctx.f64_type(), base, &[at], "").s()? };
+                        self.b.build_store(p, x).s()?
+                    };
+                    self.tbaa(st, "elem")?;
+                }
             }
             El::F32 => {
                 let p = unsafe { self.b.build_in_bounds_gep(self.ctx.f32_type(), base, &[i], "").s()? };
@@ -3714,7 +3925,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     names(a, out);
                     names(b, out);
                 }
-                Node::Un(_, a) | Node::Rev(_, a) | Node::Shift(_, a) | Node::Narrow(_, a) => names(a, out),
+                Node::Un(_, a) | Node::Rev(_, a) | Node::Shift(_, a) | Node::Narrow(_, a) | Node::Trans(_, _, a) | Node::RowRed(_, _, _, a) => names(a, out),
                 Node::Sel(c, a, b) => {
                     names(c, out);
                     names(a, out);
@@ -3964,6 +4175,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.basic(n).into()
             }
             Ty::Bool => self.truth(x)?.into(),
+            // a complex number, in registers (its two parts)
+            Ty::C64 | Ty::C128 => {
+                let (re, im) = self.cplx_parts(x)?;
+                let z = self.cplx_make(re, im, pt == Ty::C64)?;
+                self.basic(z).into()
+            }
             // a flat record in registers (read from the heap when it is there)
             Ty::Obj(_) | Ty::Tup(_) if let Some(fs) = self.flat(pt) => {
                 // (an element of a list of these records: no check)
