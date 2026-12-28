@@ -2337,11 +2337,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 T::Scalar(_) | T::Int(_) | T::Float(_) | T::Iota(_) => true,
                 T::Bin(_, a, b) => leaves(a, el, out) && leaves(b, el, out),
-                T::Un(_, a) => leaves(a, el, out),
+                T::Un(_, a) | T::Narrow(_, a) => leaves(a, el, out),
                 T::Ast { .. } => false,
             }
         }
-        if !matches!(el, El::I64 | El::F64) || !self.in_place_ok() {
+        if !matches!(el, El::I64 | El::F64 | El::F32 | El::I32 | El::Int(_) | El::U8) || !self.in_place_ok() {
             return None;
         }
         let mut cands = Vec::new();
