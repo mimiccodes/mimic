@@ -59,7 +59,12 @@ static void *memmem(const void *h, size_t hn, const void *n, size_t nn) {
 
 /* BOXED: a vector of handles (nested arrays, lists of strings/records).
  * OBJ: a record or union variant — `len` field handles plus a descriptor. */
-typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10, MIM_C128 = 11, MIM_C64 = 12, MIM_I8 = 13, MIM_I16 = 14, MIM_U16 = 15, MIM_U32 = 16, MIM_U64 = 17 } mim_dtype;
+typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10, MIM_C128 = 11, MIM_C64 = 12, MIM_I8 = 13, MIM_I16 = 14, MIM_U16 = 15, MIM_U32 = 16, MIM_U64 = 17, MIM_RECS = 18 } mim_dtype;
+/* MIM_RECS: a list of records stored flat, their fields one after another
+ * (each as a record's field: a raw number or a handle), `len` the number
+ * of fields in all, `desc` the records' descriptor. Made and read only by
+ * the compiled code's fused loops (and released): anything else is handed
+ * a list of records made from it (mim_recs_box). */
 /* complex numbers: two f64 (c128) or two f32 (c64), the real part first,
  * flat in a list as in C's `double _Complex` arrays */
 #define IS_CPLX(dt) ((dt) == MIM_C128 || (dt) == MIM_C64)
@@ -892,7 +897,7 @@ static const uint8_t g_elsize[32] = {
     [MIM_MAP] = sizeof(uint64_t), /* (a map's words: 8 bytes on every target, mimic_std.c) */
     [MIM_U8] = 1, [MIM_F32] = 4, [MIM_I32] = 4, [MIM_C128] = 16, [MIM_C64] = 8,
     [MIM_I8] = 1, [MIM_I16] = 2, [MIM_U16] = 2, [MIM_U32] = 4, [MIM_U64] = 8,
-    [18] = 1, [19] = 1, [20] = 1, [21] = 1, [22] = 1, [23] = 1, [24] = 1, [25] = 1,
+    [MIM_RECS] = 8, [19] = 1, [20] = 1, [21] = 1, [22] = 1, [23] = 1, [24] = 1, [25] = 1,
     [26] = 1, [27] = 1, [28] = 1, [29] = 1, [30] = 1, [31] = 1,
 };
 
@@ -1924,7 +1929,7 @@ static inline void release_in(heap_state *h, mim_val *v) {
     else if (rc < MIM_IMMORTAL && __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0) dealloc_in(h, v);
 }
 
-static inline int holds_values(int dt) { return dt == MIM_BOXED || dt == MIM_OBJ || dt == MIM_FN || dt == MIM_MAP; }
+static inline int holds_values(int dt) { return dt == MIM_BOXED || dt == MIM_OBJ || dt == MIM_FN || dt == MIM_MAP || dt == MIM_RECS; }
 
 /* Drop a reference: 1 when it was the last. */
 static inline int drop_ref(mim_val *v) {
@@ -1948,7 +1953,7 @@ static __attribute__((noinline)) void free_block_slow(heap_state *h, mim_val *v)
      * by its length. (By its length, a stack popped back to empty gave its
      * 64-byte block to the 16-byte pool, and every stack after took a fresh
      * block from new memory: brackets' checks) */
-    if (__builtin_expect(v->desc != NULL, 0) && v->rank == 1 && dt != MIM_MAP && dt != MIM_OBJ && dt != MIM_FN && (size_t)(uintptr_t)v->desc > bytes) bytes = (size_t)(uintptr_t)v->desc;
+    if (__builtin_expect(v->desc != NULL, 0) && v->rank == 1 && dt != MIM_MAP && dt != MIM_OBJ && dt != MIM_FN && dt != MIM_RECS && (size_t)(uintptr_t)v->desc > bytes) bytes = (size_t)(uintptr_t)v->desc;
     padded_count *lc = live_of(h);
     __atomic_store_n(&lc->n, lc->n - 1, __ATOMIC_RELAXED);
 #ifdef MIM_MEMCHECK
@@ -1975,7 +1980,7 @@ static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
 #ifndef MIM_MEMCHECK
     int dt = v->dtype;
     /* (a record's or closure's desc is its shape, not a room: those too) */
-    if (__builtin_expect(v->rank < 2 && dt != MIM_MAP && (v->desc == NULL || dt == MIM_OBJ || dt == MIM_FN), 1)) {
+    if (__builtin_expect(v->rank < 2 && dt != MIM_MAP && (v->desc == NULL || dt == MIM_OBJ || dt == MIM_FN || dt == MIM_RECS), 1)) {
         int c = class_of(dt, payload_bytes(dt, v->len));
         if (__builtin_expect(c < SIZE_CLASSES && h->free_len[c] < FREE_LIST_CAP, 1)) {
             padded_count *lc = live_of(h);
@@ -2001,6 +2006,21 @@ typedef struct {
 static void release_task(void *c) {
     release_job *j = (release_job *)c;
     release_all(j->items, j->n);
+}
+
+/* The handles among the fields of records stored flat (MIM_RECS) released
+ * (each through its own release: a list of records nested in a record of
+ * such a list is a level of the data, not of a chain). */
+static __attribute__((noinline)) void recs_drop(mim_val *v) {
+    const mim_desc *d = v->desc;
+    int64_t nf = d ? d->nfields : 0;
+    if (nf <= 0) return;
+    uint64_t raw = d->raw;
+    mim_val **hs = (mim_val **)v->data;
+    for (int64_t i = 0, f = 0; i < v->len; i++, f = f + 1 == nf ? 0 : f + 1) {
+        if (f < 64 && (raw >> f) & 1) continue; /* a number, not a handle */
+        if (hs[i]) mim_release(hs[i]);
+    }
 }
 
 /* Free values whose last reference is gone, and everything only they held:
@@ -2029,7 +2049,15 @@ static void release_all(mim_val **items, int64_t n) {
         mim_val *v = st[--top];
         mim_val **hs = (mim_val **)v->data;
         uint64_t raw = v->dtype == MIM_OBJ && v->desc ? v->desc->raw : 0;
-        for (int64_t i = 0; i < v->len; i++) {
+        int64_t len = v->len;
+        /* (records stored flat: their handles let go by recs_drop, none
+         * walked here; the walk of every other value stays as it was, a
+         * field counter in it cost `tree` 11% more instructions) */
+        if (__builtin_expect(v->dtype == MIM_RECS, 0)) {
+            recs_drop(v);
+            len = 0;
+        }
+        for (int64_t i = 0; i < len; i++) {
             if (i < 64 && (raw >> i) & 1) continue; /* a number, not a handle */
             mim_val *c = hs[i];
             if (!drop_ref(c)) continue;
@@ -4857,6 +4885,100 @@ mim_val *mim_each_own(mim_val *xs, mim_fn1 f, int32_t pure) {
     return r;
 }
 
+static void recs_retain(int64_t *f, int64_t n, uint64_t raw);
+mim_val *mim_recs_new(const mim_desc *d, int64_t n);
+
+/* `xs ¨ f` (a chain of stages, mimic_chain) over records stored flat or
+ * into them (MIM_RECS): each element a record made from its fields and
+ * handed to f; f's record's fields stored flat, or a list of records
+ * made. In place when xs is flat, held once and of the same records. */
+typedef struct {
+    mim_val *xs;
+    mim_fn1 f;
+    mim_val **out;       /* a list of records made: the handles */
+    int64_t *flat;       /* else the flat fields written */
+    const mim_desc *in, *od;
+    int own, take;       /* f consumes its record; xs's elements given away */
+} each_recs_ctx;
+
+/* n fields copied (a few: a loop, not a call of memcpy) */
+static inline void fields_copy(int64_t *d, const int64_t *s, int64_t n) {
+    for (int64_t k = 0; k < n; k++) d[k] = s[k];
+}
+
+static void each_recs_range(void *vc, int64_t lo, int64_t hi) {
+    each_recs_ctx *c = (each_recs_ctx *)vc;
+    heap_state *h = &t_heap;
+    int64_t inf = c->in ? c->in->nfields : 0, onf = c->od ? c->od->nfields : 0;
+    /* (a record f gave back and nothing else holds: the next element's) */
+    mim_val *spare = NULL;
+    for (int64_t i = lo; i < hi; i++) {
+        mim_val *r;
+        if (c->in) {
+            /* (fields moved out of a list given away, else shared) */
+            if (spare) {
+                r = spare;
+                spare = NULL;
+            } else {
+                r = alloc(MIM_OBJ, 0, inf);
+                r->desc = c->in;
+            }
+            int64_t *src = (int64_t *)c->xs->data + i * inf;
+            fields_copy((int64_t *)r->data, src, inf);
+            if (!c->take) recs_retain((int64_t *)r->data, inf, c->in->raw);
+        } else {
+            r = ((mim_val **)c->xs->data)[i];
+            if (!c->take) mim_retain(r);
+        }
+        /* (f's record is ours; the one lent to it, when it does not take
+         * it over, let go after) */
+        mim_val *q = c->f(r);
+        if (!c->own) mim_release(r);
+        if (c->flat) {
+            int64_t *d = c->flat + i * onf;
+            fields_copy(d, (const int64_t *)q->data, onf);
+            if (__atomic_load_n(&q->rc, __ATOMIC_ACQUIRE) == 1) {
+                if (c->in == c->od && !spare) spare = q;
+                else free_block(h, q);
+            } else {
+                recs_retain(d, onf, c->od->raw);
+                mim_release(q);
+            }
+        } else {
+            c->out[i] = q;
+        }
+    }
+    if (spare) free_block(h, spare);
+}
+
+mim_val *mim_each_recs(mim_val *xs, mim_fn1 f, int32_t pure, int32_t own, const mim_desc *od) {
+    need(xs, "¨ (each)");
+    int flat_in = xs->dtype == MIM_RECS;
+    int64_t n = flat_in ? (xs->desc->nfields ? xs->len / xs->desc->nfields : 0) : xs->len;
+    int held = __atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) == 1;
+    each_recs_ctx c = {xs, f, NULL, NULL, flat_in ? xs->desc : NULL, od, own, 0};
+    mim_val *out;
+    if (od && flat_in && held && xs->desc == od) {
+        /* in place: each element's fields given to f and f's put back */
+        out = xs;
+        c.take = 1;
+        c.flat = (int64_t *)xs->data;
+    } else if (od) {
+        out = mim_recs_new(od, n);
+        c.flat = (int64_t *)out->data;
+        c.take = 0;
+    } else {
+        out = alloc(MIM_BOXED, 1, n);
+        c.out = (mim_val **)out->data;
+        c.take = 0;
+    }
+    if (!flat_in && xs->dtype != MIM_BOXED) mim_panic("internal error: ¨ over records of another kind");
+    if (pure && n > 1) each_par(n, each_recs_range, &c, (void *)f);
+    else each_recs_range(&c, 0, n);
+    if (out != xs) mim_release(xs);
+    return out;
+}
+
 typedef struct {
     mim_val *xs;
     mim_val *f;
@@ -5549,7 +5671,136 @@ typedef struct { mim_val *src, *conv; int32_t dtype; } conv_memo_t;
 static __thread conv_memo_t t_conv_memo[CONV_MEMO];
 static __thread int t_conv_next;
 
+/* ==== records stored flat (MIM_RECS) ==== */
+
+/* the handles among a record's n fields retained (bit i of `raw`: field i a
+ * number) */
+static void recs_retain(int64_t *f, int64_t n, uint64_t raw) {
+    for (int64_t k = 0; k < n; k++)
+        if (!(k < 64 && (raw >> k) & 1) && f[k]) mim_retain((mim_val *)f[k]);
+}
+
+/* A list of n records of descriptor d stored flat, its fields not set. */
+mim_val *mim_recs_new(const mim_desc *d, int64_t n) {
+    mim_val *v = alloc(MIM_RECS, 1, n * d->nfields);
+    v->desc = d;
+    return v;
+}
+
+/* Record r (handed over) stored as element i of the flat records at base
+ * (nf fields each): its fields moved there, r's block let go (when held
+ * elsewhere too: its handles retained, r released). */
+void mim_recs_put(int64_t *base, int64_t i, int64_t nf, mim_val *r) {
+    int64_t *d = base + i * nf;
+    fields_copy(d, (const int64_t *)r->data, nf);
+    if (__atomic_load_n(&r->rc, __ATOMIC_ACQUIRE) == 1) {
+        free_block(&t_heap, r);
+    } else {
+        recs_retain(d, nf, r->desc ? r->desc->raw : 0);
+        mim_release(r);
+    }
+}
+
+/* A record of descriptor d, its fields not set (a loop's over flat records
+ * sets them before each use). */
+mim_val *mim_recs_record(const mim_desc *d) {
+    mim_val *r = alloc(MIM_OBJ, 0, d->nfields);
+    r->desc = d;
+    return r;
+}
+
+/* A record's block (held once, its handles given away) let go. */
+void mim_recs_free_shell(mim_val *r) { free_block(&t_heap, r); }
+
+/* Each thread's record lent to a loop's function for each element of a flat
+ * list (its fields copied in, not retained), by descriptor. */
+#define RECS_SCRATCH 8
+static __thread mim_val *t_recs_scratch[RECS_SCRATCH];
+static __thread mim_val **t_recs_retired;
+static __thread int64_t t_recs_retired_n, t_recs_retired_cap;
+
+mim_val *mim_recs_scratch(const mim_desc *d) {
+    for (int k = 0; k < RECS_SCRATCH; k++)
+        if (t_recs_scratch[k] && t_recs_scratch[k]->desc == d) return t_recs_scratch[k];
+    mim_val *s = alloc(MIM_OBJ, 0, d->nfields);
+    s->desc = d;
+    memset(s->data, 0, (size_t)d->nfields * sizeof(int64_t));
+    for (int k = 0; k < RECS_SCRATCH; k++)
+        if (!t_recs_scratch[k]) {
+            t_recs_scratch[k] = s;
+            return s;
+        }
+    /* (all taken: the oldest one set aside, still lent where a loop runs,
+     * and let go with the rest) */
+    if (t_recs_retired_n == t_recs_retired_cap) {
+        int64_t cap = t_recs_retired_cap ? 2 * t_recs_retired_cap : 8;
+        mim_val **nr = (mim_val **)realloc(t_recs_retired, sizeof(mim_val *) * (size_t)cap);
+        if (!nr) mim_panic("out of memory");
+        t_recs_retired = nr;
+        t_recs_retired_cap = cap;
+    }
+    t_recs_retired[t_recs_retired_n++] = t_recs_scratch[0];
+    t_recs_scratch[0] = s;
+    return s;
+}
+
+/* A lent record the function kept (its count above 1): its handles
+ * retained, so it is a record of its own now, and the thread's reference
+ * let go; a new one to lend from now on. */
+mim_val *mim_recs_kept(mim_val *s) {
+    const mim_desc *d = s->desc;
+    for (int k = 0; k < RECS_SCRATCH; k++)
+        if (t_recs_scratch[k] == s) t_recs_scratch[k] = NULL;
+    for (int64_t k = 0; k < t_recs_retired_n; k++)
+        if (t_recs_retired[k] == s) t_recs_retired[k--] = t_recs_retired[--t_recs_retired_n];
+    recs_retain((int64_t *)s->data, s->len, d ? d->raw : 0);
+    mim_release(s);
+    return mim_recs_scratch(d);
+}
+
+/* The record to lend for the next element: s itself while only the
+ * thread holds it, a new one when the function kept it (or none yet). */
+mim_val *mim_recs_lend(mim_val *s, const mim_desc *d) {
+    return s ? mim_recs_kept(s) : mim_recs_scratch(d);
+}
+
+/* the thread's lent records let go (its part of a job done, or it ends) */
+static void recs_scratch_drop(mim_val *s) {
+    if (__atomic_load_n(&s->rc, __ATOMIC_ACQUIRE) != 1) recs_retain((int64_t *)s->data, s->len, s->desc ? s->desc->raw : 0);
+    else memset(s->data, 0, (size_t)s->len * sizeof(int64_t));
+    mim_release(s);
+}
+
+static void recs_scratch_clear(void) {
+    for (int k = 0; k < RECS_SCRATCH; k++) {
+        mim_val *s = t_recs_scratch[k];
+        if (!s) continue;
+        t_recs_scratch[k] = NULL;
+        recs_scratch_drop(s);
+    }
+    for (int64_t k = 0; k < t_recs_retired_n; k++) recs_scratch_drop(t_recs_retired[k]);
+    t_recs_retired_n = 0;
+}
+
+/* The flat records v (lent) as a list of records, each made from its
+ * fields (handles retained): for any use other than a fused loop's. */
+mim_val *mim_recs_box(mim_val *v) {
+    const mim_desc *d = v->desc;
+    int64_t nf = d->nfields, n = nf ? v->len / nf : 0;
+    mim_val *out = alloc(MIM_BOXED, 1, n);
+    for (int64_t i = 0; i < n; i++) {
+        mim_val *r = alloc(MIM_OBJ, 0, nf);
+        r->desc = d;
+        memcpy(r->data, (int64_t *)v->data + i * nf, (size_t)nf * sizeof(int64_t));
+        recs_retain((int64_t *)r->data, nf, d->raw);
+        ((mim_val **)out->data)[i] = r;
+    }
+    return out;
+}
+
+static void recs_scratch_clear(void);
 static void conv_memo_clear(void) {
+    recs_scratch_clear();
     for (int k = 0; k < CONV_MEMO; k++) {
         if (t_conv_memo[k].src) {
             mim_val *a = t_conv_memo[k].src, *b = t_conv_memo[k].conv;
