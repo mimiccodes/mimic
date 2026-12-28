@@ -111,12 +111,16 @@ impl Elems {
                 continue;
             }
             match *k {
-                // (a list written out, `let bytes = [254, r, g, b]`: a short
-                // list kept in registers, as numbers; as bytes it would be
-                // made on the heap)
+                // (a list written out, `let xs = [5 3 9]`: a short list kept
+                // in registers as numbers, where it is made; as bytes it was
+                // made a list of i64 there all the same, then read as bytes)
                 FKey::Let(s) if self.literal_lets.contains(&s) => {}
+                // (a list of a length known when compiling, short: kept in
+                // registers as numbers where it is made, `⍳ 7 ¨ f`; bytes
+                // would save nothing there)
                 FKey::Let(s) => {
-                    if specs.values().any(|sp| sp.lets.get(&s).is_some_and(|t| int_list(*t))) {
+                    let typed: Vec<Ty> = specs.values().filter_map(|sp| sp.lets.get(&s).copied()).collect();
+                    if !typed.is_empty() && typed.iter().all(|t| *t == Ty::Arr(El::I64, 0)) {
                         out.lets.insert(s);
                     }
                 }
