@@ -242,7 +242,7 @@ pub fn expr_len(e: &Expr) -> Option<u64> {
 /// A value nothing can keep: a number, a truth value, nothing, or numbers
 /// in registers.
 fn plain(t: Ty) -> bool {
-    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Cplx(_) | Ty::Unit | Ty::Agg(_))
+    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_) | Ty::Unit | Ty::Agg(_))
 }
 
 /// Whether every use of `v` in `r` (its regions included) only reads it;

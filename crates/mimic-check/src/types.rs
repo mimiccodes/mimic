@@ -2299,16 +2299,21 @@ impl Walk<'_, '_> {
             if let Some(how) = ui_arg(p, f, &prm.name, prm.ty.as_ref(), t) {
                 if self.inf.report {
                     self.inf.ui_args.insert(id(a), how);
+                    // (an error since 0.4.8, a warning in 0.4.7: the
+                    // owner's decision of 2026-12-26)
                     if matches!(how, UiArg::TextColor(_)) && p.mods[self.module].package != "std" {
-                        let mut d = Diag::new(&C::TYPE_MISMATCH, format!("argument `{}` of `{}`: a color is `[u8 × 4]` since 0.4.7, written `#rrggbb` (or `color::hex(text)`); text becomes an error in 0.4.8", prm.name, path.join("::")), a.span)
-                            .note("the text is read as a color when the program runs, as before");
+                        let mut d = Diag::new(&C::TYPE_MISMATCH, format!("argument `{}` of `{}`: a color is `[u8 × 4]`, written `#rrggbb` (or `color::hex(text)`), not text", prm.name, path.join("::")), a.span)
+                            .note("colors became `[u8 × 4]` in 0.4.7; text was read as a color when the program ran, with a warning, until 0.4.8");
                         if let ExprKind::Str(t) = &a.kind
                             && t.starts_with('#')
                         {
                             d = d.help(format!("write `{t}`, without the quotes"));
+                        } else {
+                            d = d.help("write a color literal (`#ff0000`), or `color::hex(text)` for a color known only when running");
                         }
-                        d.severity = mimic_syntax::Severity::Warning;
-                        self.inf.ui_warnings.push(FileDiag { file: self.file, diag: d });
+                        self.err(d);
+                        argt[i] = Ty::Dyn;
+                        continue;
                     }
                 }
                 argt[i] = coerce_in(p, module, prm.ty.as_ref(), Ty::Dyn).unwrap_or(Ty::Dyn);

@@ -263,6 +263,7 @@ pub(crate) fn checker_ty(t: mimic_ir::Ty) -> Ty {
         mimic_ir::Ty::F64 => Ty::F64,
         mimic_ir::Ty::Bool => Ty::Bool,
         mimic_ir::Ty::Int(k) => Ty::int(k),
+        mimic_ir::Ty::F32 => Ty::F32,
         mimic_ir::Ty::Cplx(c64) => if c64 { Ty::C64 } else { Ty::C128 },
         mimic_ir::Ty::Agg(t) | mimic_ir::Ty::List(t) | mimic_ir::Ty::Rec(t) | mimic_ir::Ty::Parts(t) => t,
     }
@@ -853,6 +854,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let v = match &i.op {
                 Op::Int(n) if let mimic_ir::Ty::Int(k) = i.ty => V::N(self.int_ty(k).const_int(*n as u64, true), k),
                 Op::Int(n) => V::I(self.ctx.i64_type().const_int(*n as u64, true)),
+                Op::Float(x) if i.ty == mimic_ir::Ty::F32 => V::F32(self.ctx.f32_type().const_float(*x as f32 as f64)),
                 Op::Float(x) => V::F(self.ctx.f64_type().const_float(*x)),
                 Op::Bool(b) => V::B(self.ctx.bool_type().const_int(*b as u64, false)),
                 // `let x = v else { … }`: whether `v` is `Some`/`Ok`, and its
@@ -1033,10 +1035,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 // big-endian number (`(d[i] << 8) | d[i + 1]`, a bit
                 // pattern's field): one load of 2, 4 or 8 bytes and a swap
                 Op::Bin(mimic_syntax::ast::BinOp::BitOr, ..) if let Some(x) = self.be_read(f, i.dst, vals)? => self.as_ty(x, ty, "operator result")?,
-                Op::Bin(op, a, b) if matches!(i.ty, mimic_ir::Ty::Int(_)) || matches!(get(vals, *a)?, V::N(..)) || matches!(get(vals, *b)?, V::N(..)) => {
+                Op::Bin(op, a, b) if matches!(i.ty, mimic_ir::Ty::Int(_) | mimic_ir::Ty::F32) || matches!(get(vals, *a)?, V::N(..) | V::F32(_)) || matches!(get(vals, *b)?, V::N(..) | V::F32(_)) => {
                     let (x, y) = (get(vals, *a)?, get(vals, *b)?);
                     let num_ty = |v: &V| match v {
                         V::N(_, k) => Ty::int(*k),
+                        V::F32(_) => Ty::F32,
                         V::F(_) => Ty::F64,
                         V::B(_) => Ty::Bool,
                         _ => Ty::I64,
@@ -1064,6 +1067,12 @@ impl<'ctx> Cg<'ctx, '_> {
                     };
                     let r = self.scalar_binary_known(*op, get(vals, *a)?, get(vals, *b)?, known)?;
                     self.as_ty(r, ty, "operator result")?
+                }
+                // (an f32: computed as an f64, rounded back, as `narrow_binary`)
+                Op::Un(op, a) if i.ty == mimic_ir::Ty::F32 => {
+                    let x = self.widen(get(vals, *a)?)?;
+                    let r = self.scalar_unary(*op, x)?;
+                    self.narrow_to(r, Ty::F32, "operator result")?
                 }
                 Op::Un(op, a) => {
                     let r = self.scalar_unary(*op, get(vals, *a)?)?;

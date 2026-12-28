@@ -63,6 +63,13 @@ pub fn stop_branches() -> bool {
 /// Whether views of bytes go across calls and are read whole where they
 /// stand ([`views`]; `MIMIC_BYTE_VIEWS=0`: not, slices only measured and
 /// indexed read in place, to compare).
+/// Whether the IR holds single `f32` values ([`Ty::F32`];
+/// `MIMIC_IR_F32=0`: not, to compare).
+pub fn f32_scalars() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_F32").as_deref() != Ok("0"))
+}
+
 /// Whether the IR holds single complex numbers ([`Ty::Cplx`];
 /// `MIMIC_IR_COMPLEX=0`: not, to compare).
 pub fn complex_scalars() -> bool {
@@ -414,6 +421,9 @@ pub enum Ty {
     /// register of its width; its arithmetic wraps there (the code
     /// generator's `narrow_binary`).
     Int(mimic_check::types::Ik),
+    /// A 32-bit float in a register: its arithmetic rounds to f32 (the
+    /// code generator's `narrow_binary`, as on the old path).
+    F32,
     /// A complex number in registers, its real and imaginary parts (`true`:
     /// a c64, its parts rounded to f32 after each operation, as on the old
     /// path); its arithmetic is the old path's, embedded.
@@ -443,7 +453,7 @@ impl Ty {
     /// A number or a truth value in a register (i64, f64, bool, a sized
     /// whole number).
     pub fn is_num(self) -> bool {
-        matches!(self, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_))
+        matches!(self, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32)
     }
 
     /// The number type of an element kind (i64 or f64; anything else i64).
@@ -458,6 +468,7 @@ impl Ty {
             Ty::F64 => "f64".into(),
             Ty::Bool => "bool".into(),
             Ty::Int(k) => k.name().into(),
+            Ty::F32 => "f32".into(),
             Ty::Cplx(c64) => if c64 { "c64".into() } else { "c128".into() },
             Ty::Agg(t) => format!("regs {t}"),
             Ty::List(t) => format!("list {t}"),
@@ -477,6 +488,7 @@ impl Ty {
             C::Bool => Ty::Bool,
             C::I32 => Ty::Int(mimic_check::types::Ik::I32),
             C::Int(k) => Ty::Int(k),
+            C::F32 if f32_scalars() => Ty::F32,
             C::C64 if complex_scalars() => Ty::Cplx(true),
             C::C128 if complex_scalars() => Ty::Cplx(false),
             _ if parts(p, t).is_some() => Ty::Agg(t),
@@ -669,7 +681,7 @@ pub fn option_or_result(p: &mimic_check::Program, t: mimic_check::types::Ty) -> 
         return false;
     }
     let args = mimic_check::types::obj_args(id);
-    args.first().is_some_and(|a| matches!(Ty::of(p, *a), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Cplx(_) | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_) | mimic_check::types::Ty::Tup(_)))) && !option_or_result(p, *a))
+    args.first().is_some_and(|a| matches!(Ty::of(p, *a), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_) | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_) | mimic_check::types::Ty::Tup(_)))) && !option_or_result(p, *a))
 }
 
 /// The IR types of the parts of a tuple held on the heap: 2 to 4 numbers,
@@ -682,7 +694,7 @@ pub fn heap_tuple(p: &mimic_check::Program, t: mimic_check::types::Ty) -> Option
     }
     let es = mimic_check::types::tuple_elems(id).into_iter().map(|c| Ty::of(p, c)).collect::<Option<Vec<_>>>()?;
     let ok = (2..=4).contains(&es.len())
-        && es.iter().all(|t| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Cplx(_) | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_))))
+        && es.iter().all(|t| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_) | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_))))
         && es.iter().any(|t| matches!(t, Ty::List(_) | Ty::Rec(_)));
     ok.then_some(es)
 }
@@ -1431,7 +1443,7 @@ pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &R
                         if (may_change && !*borrow) || !reads_only(whole, i.dst) {
                             return None;
                         }
-                    } else if !matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Cplx(_)) {
+                    } else if !matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_)) {
                         return None;
                     }
                 }
@@ -1444,7 +1456,7 @@ pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &R
                 // an expression left to the old path that reads the record
                 // and gives a number or a list of i64: the record is put
                 // together for it (and its lists checked after)
-                Op::Embed { uses, moves, .. } if uses.iter().any(|u| u.1 == cur) && (matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Cplx(_)) || i.ty == list) => {
+                Op::Embed { uses, moves, .. } if uses.iter().any(|u| u.1 == cur) && (matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_)) || i.ty == list) => {
                     if uses.iter().zip(moves).any(|(u, m)| u.1 == cur && *m) {
                         return None;
                     }
@@ -1964,7 +1976,7 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                     return Err(format!("{}: a map cell {} of other kinds", f.name, i.dst));
                 }
                 for (_, v, t) in uses {
-                    if ty(*v, types)? != *t || !matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Cplx(_) | Ty::List(_)) {
+                    if ty(*v, types)? != *t || !matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_) | Ty::List(_)) {
                         return Err(format!("{}: a map cell {} reads {v}, not a number", f.name, i.dst));
                     }
                 }
@@ -2097,7 +2109,7 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
             }
             Op::Loop { init, var, count, index, done, step, extra, .. } => {
                 for x in extra {
-                    if !matches!(ty(*x, types)?, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Cplx(_)) {
+                    if !matches!(ty(*x, types)?, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_)) {
                         return Err(format!("{}: the loop {} carries {x}, not a number", f.name, i.dst));
                     }
                 }
