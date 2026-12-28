@@ -77,6 +77,8 @@ pub(crate) struct Elems {
     /// give bytes only (by expression): one of bytes and one of i64 gives
     /// bytes in the code generator's second inference
     pub(crate) concats: HashSet<usize>,
+    /// `let`s (by statement) of a list written out (`[a, b, c]`)
+    pub(crate) literal_lets: HashSet<usize>,
 }
 
 impl Elems {
@@ -109,6 +111,10 @@ impl Elems {
                 continue;
             }
             match *k {
+                // (a list written out, `let bytes = [254, r, g, b]`: a short
+                // list kept in registers, as numbers; as bytes it would be
+                // made on the heap)
+                FKey::Let(s) if self.literal_lets.contains(&s) => {}
                 FKey::Let(s) => {
                     if specs.values().any(|sp| sp.lets.get(&s).is_some_and(|t| int_list(*t))) {
                         out.lets.insert(s);
@@ -169,7 +175,7 @@ struct Walk<'a> {
     /// the functions that added to each fact (their comparisons' numbers
     /// are where a growing fact is tried first: see [`analyse`])
     writers: HashMap<FKey, HashSet<FnId>>,
-    /// the prelude's `concat`s of two lists of whole numbers that give
+    /// the prelude's `concat`s and `push`es of whole numbers that give
     /// bytes only (by expression)
     concats: HashSet<usize>,
 }
@@ -728,11 +734,12 @@ impl Walk<'_> {
                 for a in args {
                     self.visit(a, env);
                 }
-                // (a `concat` giving bytes: see `Elems::concats`)
+                // (a `concat` or `push` giving bytes: see `Elems::concats`)
                 if args.len() == 2
-                    && matches!(&callee.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == "concat" && Self::lookup(env, &p[0]).is_none())
+                    && matches!(&callee.kind, ExprKind::Path(p) if p.len() == 1 && (p[0] == "concat" || p[0] == "push") && Self::lookup(env, &p[0]).is_none())
                     && self.callee(callee, env).is_none_or(|f| self.p.mods[self.p.fns[f].module].package != self.p.root_package)
-                    && args.iter().all(|a| int_list(self.ty(a)))
+                    && int_list(self.ty(&args[0]))
+                    && (int_list(self.ty(&args[1])) || self.ty(&args[1]) == Ty::I64)
                     && matches!(self.list(e, env, DEPTH), E::R(lo, hi) if lo >= 0 && hi <= 255)
                 {
                     self.concats.insert(id(e));
@@ -1266,7 +1273,28 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
             eprintln!("mimic: elems: {l}");
         }
     }
-    Elems { facts, concats }
+    // (`let`s of lists written out)
+    let mut literal_lets = HashSet::new();
+    for f in &p.fns {
+        if let FnKind::User(d) = &f.kind {
+            let mut visit = |blk: &Block| {
+                for st in &blk.stmts {
+                    if let Stmt::Let { value, .. } = st
+                        && matches!(value.kind, ExprKind::Array(_))
+                    {
+                        literal_lets.insert(id(st));
+                    }
+                }
+            };
+            visit(&d.body);
+            d.body.walk(&mut |e| match &e.kind {
+                ExprKind::Block(x) | ExprKind::Unsafe(x) => visit(x),
+                ExprKind::If { then, .. } => visit(then),
+                _ => {}
+            });
+        }
+    }
+    Elems { facts, concats, literal_lets }
 }
 
 /// Where a list crosses into a slot: a call's argument into a parameter, a
@@ -1292,11 +1320,18 @@ pub(crate) fn crossings(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Vec<(Cro
     let mut out = Vec::new();
     for (k, s) in specs {
         let FnKind::User(d) = &p.fns[k.0].kind else { continue };
-        let mut rets: Vec<usize> = Vec::new();
+        // (each returned value, and the parts of a tuple written out)
+        let ret = |e: &Expr| -> (usize, Vec<usize>) {
+            match &e.kind {
+                ExprKind::Tuple(xs) => (id(e), xs.iter().map(id).collect()),
+                _ => (id(e), Vec::new()),
+            }
+        };
+        let mut rets: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut lets: Vec<(usize, usize)> = Vec::new();
-        let scan = |b: &Block, rets: &mut Vec<usize>, lets: &mut Vec<(usize, usize)>| {
+        let scan = |b: &Block, rets: &mut Vec<(usize, Vec<usize>)>, lets: &mut Vec<(usize, usize)>| {
             let mut one = |st: &Stmt| match st {
-                Stmt::Return(Some(e), _) => rets.push(id(e)),
+                Stmt::Return(Some(e), _) => rets.push(ret(e)),
                 // (a value built where it is bound, a map, a range, a
                 // literal, is built as the slot's bytes; one handed on, a
                 // call's result, a variable, a choice of lists, is converted)
@@ -1312,7 +1347,7 @@ pub(crate) fn crossings(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Vec<(Cro
         };
         scan(&d.body, &mut rets, &mut lets);
         if let Some(t) = &d.body.tail {
-            rets.push(id(t));
+            rets.push(ret(t));
         }
         d.body.walk(&mut |e| {
             match &e.kind {
@@ -1359,10 +1394,12 @@ pub(crate) fn crossings(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Vec<(Cro
             Ty::Tup(t) => tuple_elems(t).len(),
             _ => 0,
         };
-        for r in rets {
+        for (r, xs) in rets {
             out.push((Cross::Ret(k.0), k.clone(), r));
             for j in 0..parts {
-                out.push((Cross::RetPart(k.0, j), k.clone(), r));
+                // (a tuple written out: its part, else the whole tuple)
+                let x = if xs.len() == parts { xs[j] } else { r };
+                out.push((Cross::RetPart(k.0, j), k.clone(), x));
             }
         }
         for (st, v) in lets {

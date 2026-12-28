@@ -1,0 +1,36 @@
+module main
+
+// A counter kept in a record and reset when it reaches a number stays
+// below it (`run == 62` resets `run`), so lists made of it are proven
+// bytes; one reset at 300 is not, and keeps its numbers whole. A field
+// read under a condition (`s.run > 0`) is narrowed by it, as a variable
+// is, and `x != c` at an end of x's range narrows it there.
+
+type C = { i: i64, run: i64, big: i64, out: [i64], wide: [i64], seen: [i64] }
+
+fn mark(r: i64) -> [i64] { [192 | r - 1] }
+
+fn step(s: C) -> C {
+    let run = s.run + 1
+    let big = s.big + 1
+    let wide = if big == 300 { push(s.wide, big) } else { s.wide }
+    let big2 = if big == 300 { 0 } else { big }
+    if run == 62 or s.i % 97 == 0 {
+        { s with i: s.i + 1, run: 0, big: big2, wide: wide, out: concat(s.out, mark(run)), seen: put(s.seen, s.i % 8, run) }
+    } else if s.i % 5 == 0 and s.run > 0 {
+        { s with i: s.i + 1, run: 0, big: big2, wide: push(wide, big2), out: concat(s.out, mark(s.run)) }
+    } else {
+        { s with i: s.i + 1, run: run, big: big2, wide: wide }
+    }
+}
+
+fn main() {
+    let c = C { i: 0, run: 0, big: 0, out: [], wide: [], seen: 0 ⥊ [8] } ▷ evolve(50000, step)
+    print(≢ c.out)
+    print(c.out ▷ +/)
+    print(c.out ↑ 6)
+    print(≢ c.wide)
+    print(c.wide ▷ +/)
+    print(c.wide ▷ ⌈/)
+    print(c.seen)
+}

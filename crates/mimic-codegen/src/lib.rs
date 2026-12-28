@@ -378,10 +378,11 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                 slots.fields.iter().map(|(t, k)| format!("{}.{k}", p.types[*t as usize].name)).collect::<Vec<_>>()
             );
         }
-        // (four times at most: a function the bytes made less typed, a
+        // (six times at most: a function the bytes made less typed, a
         // list of bytes met by one of i64 in a `concat`, has its slots
-        // dropped, and so does a parameter or result that converts)
-        for _ in 0..4 {
+        // dropped, and so does a parameter, result, field or result part
+        // that converts)
+        for _ in 0..6 {
             if slots.is_empty() {
                 break;
             }
@@ -427,7 +428,8 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                         // (the tuple returned: its part)
                         elems::Cross::RetPart(_, j) => match given {
                             Some(Ty::Tup(t)) => matches!(types::tuple_elems(t).get(j), Some(Ty::Arr(El::U8, _))),
-                            _ => false,
+                            // (the part of a tuple written out)
+                            g => matches!(g, Some(Ty::Arr(El::U8, _))),
                         },
                         _ => matches!(given, Some(Ty::Arr(El::U8, _))),
                     };
@@ -466,20 +468,6 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             }
             if std::env::var("MIMIC_ELEMS").is_ok() {
                 eprintln!("mimic: byte lists: less typed: {:?}", worse_fns.iter().map(|f| p.fn_path(*f).join("::")).collect::<Vec<_>>());
-                for f in &worse_fns {
-                    if let mimic_check::FnKind::User(d) = &p.fns[*f].kind {
-                        let b = mimic_syntax::ast::Expr { kind: mimic_syntax::ast::ExprKind::Block(d.body.clone()), span: d.body.span };
-                        let _ = b;
-                        d.body.walk(&mut |e| {
-                            let k = mimic_check::types::id(e);
-                            let was = specs.iter().filter(|(kk, _)| kk.0 == *f).find_map(|(_, s)| s.exprs.get(&k).copied());
-                            let now = again.specs.iter().filter(|(kk, _)| kk.0 == *f).find_map(|(_, s)| s.exprs.get(&k).copied());
-                            if matches!(now, Some(Ty::Dyn | Ty::Arr(El::Dyn, _))) && !matches!(was, Some(Ty::Dyn | Ty::Arr(El::Dyn, _))) {
-                                eprintln!("mimic: byte lists:   {}:{} was {:?} now {:?}", e.span.line, e.span.col, was, now);
-                            }
-                        });
-                    }
-                }
             }
             for k in worse {
                 if let Some(s) = specs.get(k) {
@@ -587,6 +575,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         elem_slots: HashMap::new(),
         ir_elems: HashMap::new(),
         ir_tuple_elems: HashMap::new(),
+        reg_u8: false,
         ast_elems: std::cell::RefCell::new(Vec::new()),
         const_slots: HashMap::new(),
         ir_consts: HashMap::new(),
@@ -1295,6 +1284,9 @@ struct Cg<'ctx, 'p> {
     ast_elems: std::cell::RefCell<Vec<(String, range::Range)>>,
     /// an IR tuple value → the range of the numbers of each list part
     ir_tuple_elems: HashMap<u32, Vec<Option<range::Range>>>,
+    /// While a record's field of bytes kept in registers is changed (ir.rs
+    /// `reg_with`): the list kept in registers is of bytes, not of i64
+    reg_u8: bool,
     /// a list variable's slot → its numbers, when it is a literal of
     /// numbers written out (`let g = [1 4 6 4 1]`): range.rs reads an
     /// element at a place known when compiling as that number

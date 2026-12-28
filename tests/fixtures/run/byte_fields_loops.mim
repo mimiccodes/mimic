@@ -1,0 +1,43 @@
+module main
+
+// A record's list field proven to hold bytes is stored as bytes, and a loop
+// over the record keeps it in registers as bytes: pushes, short lists
+// appended (of a known length and of one known only when running), lists
+// appended (of bytes and of numbers), `put`, copies of a number (`⥊`),
+// the field read in the loop, and a start list held elsewhere too (copied
+// where the loop takes it).
+
+type S = { i: i64, run: i64, out: [i64], sum: i64 }
+
+fn tag(n: i64) -> [i64] { [192 | n - 1] }
+
+fn step(s: S, src: [i64]) -> S {
+    let b = src[s.i % ≢ src]
+    let run = s.run + 1
+    if run == 5 {
+        { s with i: s.i + 1, run: 0, out: concat(s.out, tag(run)) }
+    } else if b % 7 == 0 {
+        let flush = if s.run > 0 { tag(s.run) } else { [] }
+        { s with i: s.i + 1, run: 0, out: concat(s.out, push(flush, b & 63)) }
+    } else if b % 7 == 1 {
+        { s with i: s.i + 1, run: run, out: concat(s.out, src ↑ 3) }
+    } else if b % 7 == 2 {
+        { s with i: s.i + 1, run: run, out: put(s.out, 1, b) }
+    } else if b % 7 == 3 {
+        { s with i: s.i + 1, run: run, out: concat(s.out, (b & 15) ⥊ [3]) }
+    } else {
+        { s with i: s.i + 1, run: run, sum: s.sum + ≢ s.out + s.out[0], out: push(s.out, b) }
+    }
+}
+
+fn main() {
+    let src = ⍳ 1000 ¨ (k => (k * 37 + 11) % 256)
+    let start = ⍳ 3 ¨ (k => k + 7)
+    let e = S { i: 0, run: 0, out: start, sum: 0 } ▷ settle(s => step(s, src), s => s.i == 20000)
+    print(≢ e.out)
+    print(e.out ▷ +/)
+    print(e.out[0] + e.out[1] + e.out[≢ e.out - 1])
+    print(e.sum)
+    print(start)
+    print(e.out ↑ 12)
+}

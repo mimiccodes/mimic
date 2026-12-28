@@ -1040,6 +1040,55 @@ mim_val *mim_own_i64(mim_val *xs) {
     return r;
 }
 
+/* A list of bytes held once by the caller (a loop keeping a record's field
+ * of bytes in registers): xs itself when it is one, else a copy (a list of
+ * other numbers converted, one that is not a byte stopping the program). */
+mim_val *mim_own_u8(mim_val *xs) {
+    if (own_plain(xs) && xs->dtype == MIM_U8) return xs;
+    mim_val *r = xs ? mim_vec_as(xs, MIM_U8) : mim_alloc_vec(MIM_U8, 0);
+    if (r == xs) {
+        /* (shared: a copy of its own) */
+        mim_val *c = mim_alloc_vec(MIM_U8, xs->len);
+        memcpy(c->data, xs->data, (size_t)xs->len);
+        mim_release(r);
+        r = c;
+    }
+    mim_release(xs);
+    return r;
+}
+
+static void not_a_byte(int64_t v) {
+    char buf[128];
+    snprintf(buf, sizeof buf, "%lld is not a byte (0 … 255), in a list of bytes", (long long)v);
+    mim_panic(buf);
+}
+
+/* concat(xs, ys) onto a list of bytes the compiler keeps bytes (a loop's
+ * field of bytes): ys of bytes or of numbers each a byte (else the program
+ * stops), xs grown in place when held once. Always a list of bytes. */
+mim_val *mim_concat_bytes_own(mim_val *xs, mim_val *ys) {
+    if (ys && ys->rank == 1 && ys->dtype != MIM_U8)
+        for (int64_t k = 0; k < ys->len; k++) {
+            int64_t v = geti(ys, k);
+            if (v < 0 || v > 255) not_a_byte(v);
+        }
+    mim_val *b = ys && ys->dtype != MIM_U8 ? mim_vec_as(ys, MIM_U8) : (mim_retain(ys), ys);
+    mim_val *r = mim_std_concat_own(mim_own_u8(xs), b);
+    mim_release(b);
+    return r;
+}
+
+/* concat(xs, x ⥊ [n]) onto a list of bytes the compiler keeps bytes */
+mim_val *mim_fill_u8_own(mim_val *xs, int64_t v, int64_t n) {
+    if (n < 0) mim_panic("⥊ (reshape): negative dimension");
+    if (v < 0 || v > 255) not_a_byte(v);
+    xs = mim_own_u8(xs);
+    int64_t k = xs->len;
+    xs = grow_owned(xs, k + n);
+    memset((uint8_t *)xs->data + k, (int)v, (size_t)n);
+    return xs;
+}
+
 /* push(xs, v) on a list of bytes held once, with a raw number: no boxing;
  * anything else (shared, not a byte) goes the general way */
 mim_val *mim_push_u8_own(mim_val *xs, int64_t v) {
@@ -1052,6 +1101,26 @@ mim_val *mim_push_u8_own(mim_val *xs, int64_t v) {
     mim_val *x = mim_int(v);
     mim_val *r = mim_std_push_own(xs, x);
     mim_release(x);
+    return r;
+}
+
+/* concat(xs, the m numbers at ys) where the compiler typed the result a
+ * list of bytes, every number proven one (a short list kept in registers
+ * appended to a record's field of bytes): in place when xs is bytes held
+ * once; a number that is not a byte stops the program */
+mim_val *mim_concat_u8_i64s_own(mim_val *xs, const int64_t *ys, int64_t m) {
+    for (int64_t k = 0; k < m; k++)
+        if (ys[k] < 0 || ys[k] > 255) not_a_byte(ys[k]);
+    if (own_plain(xs) && xs->dtype == MIM_U8) {
+        int64_t n = xs->len;
+        xs = grow_owned(xs, n + m);
+        for (int64_t k = 0; k < m; k++) ((uint8_t *)xs->data)[n + k] = (uint8_t)ys[k];
+        return xs;
+    }
+    mim_val *y = alloc(MIM_U8, 1, m);
+    for (int64_t k = 0; k < m; k++) ((uint8_t *)y->data)[k] = (uint8_t)ys[k];
+    mim_val *r = mim_std_concat_own(xs, y);
+    mim_release(y);
     return r;
 }
 
@@ -1205,6 +1274,14 @@ mim_val *mim_put_u8_own(mim_val *xs, int64_t i, int64_t v) {
     mim_release(k);
     mim_release(x);
     return r;
+}
+
+/* put(xs, i, v) on a list of bytes kept in registers where the compiled
+ * code's check failed: the index out of range or the number not a byte,
+ * either of which stops the program here */
+mim_val *mim_put_u8_fail(mim_val *xs, int64_t i, int64_t v) {
+    if (i >= 0 && i < xs->len && (v < 0 || v > 255)) not_a_byte(v);
+    return mim_put_u8_own(xs, i, v);
 }
 
 /* put(xs, i, v) off the fast path, xs owned. Held once but the value's

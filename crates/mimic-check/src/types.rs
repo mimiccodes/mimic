@@ -719,9 +719,9 @@ pub struct ByteSlots {
     pub ret_parts: HashSet<(FnId, usize)>,
     /// a list field of a record type (type, position)
     pub fields: HashSet<(u32, usize)>,
-    /// `concat`s (by expression) of lists of whole numbers proven to give
-    /// bytes only: one of bytes and one of i64 gives bytes (each number
-    /// narrowed where it is copied), not a list of i64
+    /// `concat`s and `push`es (by expression) of whole numbers proven to
+    /// give bytes only: one of bytes and one of i64 gives bytes (each
+    /// number narrowed where it is copied), not a list of i64
     pub concats: HashSet<usize>,
 }
 
@@ -2652,7 +2652,7 @@ impl Walk<'_, '_> {
     /// list, of any length. A byte onto bytes (a `u8`, a truth value or a
     /// number written in the program from 0 to 255): bytes. (Not any other
     /// number onto bytes: one that is not a byte makes a list of i64.)
-    fn push_of_numbers(&self, f: FnId, argt: &[Ty], args: &[Expr]) -> Option<Ty> {
+    fn push_of_numbers(&self, f: FnId, argt: &[Ty], args: &[Expr], at: usize) -> Option<Ty> {
         let p = self.inf.p;
         let m = &p.mods[p.fns[f].module];
         if p.fns[f].name != "push" || m.name != "prelude" || m.package != "std" || argt.len() != 2 {
@@ -2663,6 +2663,8 @@ impl Walk<'_, '_> {
             (Ty::Arr(El::I64, _), Ty::I64) => Some(Ty::Arr(El::I64, 0)),
             (Ty::Arr(El::U8, _), Ty::Int(Ik::U8) | Ty::Bool) => Some(Ty::Arr(El::U8, 0)),
             (Ty::Arr(El::U8, _), Ty::I64) if byte_lit => Some(Ty::Arr(El::U8, 0)),
+            // (a number the code generator proved a byte: `ByteSlots::concats`)
+            (Ty::Arr(El::U8, _), Ty::I64) if BYTE_SLOTS.with(|b| b.borrow().as_ref().is_some_and(|s| s.concats.contains(&at))) => Some(Ty::Arr(El::U8, 0)),
             (Ty::Arr(El::F64, _), Ty::F64) => Some(Ty::Arr(El::F64, 0)),
             (Ty::Arr(El::Str, 0), Ty::Arr(El::Char, 0)) => Some(Ty::Arr(El::Str, 0)),
             // a row onto a list of such rows (of any lengths): still one
@@ -2897,7 +2899,7 @@ impl Walk<'_, '_> {
                             // the prelude's `push(xs, x)`: a number onto a list of
                             // that kind of number gives such a list (the runtime
                             // keeps it typed), so a list grown in a loop stays typed
-                            let pushed = self.push_of_numbers(f, &argt, args);
+                            let pushed = self.push_of_numbers(f, &argt, args, id(e));
                             // the prelude's `flatten` of a list of lists: the one
                             // copy for lists of unknown type, as before lists of
                             // lists had a type. Rows of numbers go to the runtime's
