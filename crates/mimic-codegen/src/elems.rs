@@ -70,6 +70,8 @@ pub(crate) enum FKey {
 #[derive(Default)]
 pub(crate) struct Elems {
     pub(crate) facts: HashMap<FKey, E>,
+    /// `let`s (by statement) of a list written out (`[a, b, c]`)
+    pub(crate) literal_lets: HashSet<usize>,
 }
 
 impl Elems {
@@ -102,8 +104,16 @@ impl Elems {
                 continue;
             }
             match *k {
+                // (a list written out, `let xs = [5 3 9]`: a short list kept
+                // in registers as numbers, where it is made; as bytes it was
+                // made a list of i64 there all the same, then read as bytes)
+                FKey::Let(s) if self.literal_lets.contains(&s) => {}
+                // (a list of a length known when compiling, short: kept in
+                // registers as numbers where it is made, `⍳ 7 ¨ f`; bytes
+                // would save nothing there)
                 FKey::Let(s) => {
-                    if specs.values().any(|sp| sp.lets.get(&s).is_some_and(|t| int_list(*t))) {
+                    let typed: Vec<Ty> = specs.values().filter_map(|sp| sp.lets.get(&s).copied()).collect();
+                    if !typed.is_empty() && typed.iter().all(|t| *t == Ty::Arr(El::I64, 0)) {
                         out.lets.insert(s);
                     }
                 }
@@ -1081,7 +1091,28 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
             eprintln!("mimic: elems: {l}");
         }
     }
-    Elems { facts }
+    // (`let`s of lists written out)
+    let mut literal_lets = HashSet::new();
+    for f in &p.fns {
+        if let FnKind::User(d) = &f.kind {
+            let mut visit = |blk: &Block| {
+                for st in &blk.stmts {
+                    if let Stmt::Let { value, .. } = st
+                        && matches!(value.kind, ExprKind::Array(_))
+                    {
+                        literal_lets.insert(id(st));
+                    }
+                }
+            };
+            visit(&d.body);
+            d.body.walk(&mut |e| match &e.kind {
+                ExprKind::Block(x) | ExprKind::Unsafe(x) => visit(x),
+                ExprKind::If { then, .. } => visit(then),
+                _ => {}
+            });
+        }
+    }
+    Elems { facts, literal_lets }
 }
 
 /// Where a list crosses into a slot: a call's argument into a parameter, a
