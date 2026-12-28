@@ -26,6 +26,14 @@ fn count_high(s: (i64, i64), b: [i64]) -> (i64, i64) {
     (i + 1, n + (if b[i] >= 128 { 1 } else { 0 }))
 }
 
+// a list of bytes stored in a record's field of i64s at every step: kept
+// as i64s (converted at every store otherwise)
+type Cars = { t: i64, v: [i64] }
+fn drive(c: Cars) -> Cars {
+    let speeds = ⍳ (≢ c.v) ¨ (i => (c.v[i] + i + c.t) % 6)
+    { c with t: c.t + 1, v: speeds }
+}
+
 fn main() {
     let n = 1000
     let a = ⍳ n ¨ (i => i % 251)
@@ -48,4 +56,10 @@ fn main() {
     let cut = if (≢ bs) % 2 == 0 { bs ↓ ¯1 } else { bs }
     let (_, high) = (0, 0) ▷ settle(s => count_high(s, cut), s => s.0 == ≢ cut)
     print("{≢ bs} {≢ cut} {high} {bs ▷ +/}")
+    let cars = Cars { t: 0, v: ⍳ 8 ¨ (_ => 0) } ▷ evolve(5, drive)
+    print("{cars.v} {cars.v ▷ +/}")
+    // a list of bytes, used once inside another list's arithmetic
+    let xs = ⍳ 10
+    let ds = xs ↓ 2
+    print(ds × ds ▷ +/)
 }

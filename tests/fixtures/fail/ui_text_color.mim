@@ -1,0 +1,8 @@
+// expect-error: E0401 argument `color` of `ui::text`: a color is `[u8 × 4]`, written `#rrggbb` (or `color::hex(text)`), not text
+module main
+
+// A `ui` color given as text: an error since 0.4.8 (a warning in 0.4.7).
+
+fn main() {
+    print(ui::html(ui::text("a", color: "#f80")))
+}

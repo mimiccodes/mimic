@@ -1,0 +1,43 @@
+// A `match` arm reading the matched node whole in one branch and building
+// it again in the others (`Node(l, v, r) => if k < v { Node(insert(l, k),
+// v, r) } else { t }`): `t` there is `Node(l, v, r)`, so the node is taken
+// over and written in place. A node still held elsewhere is copied, the
+// original left as it was; a guard and a nested `if` too.
+module main
+
+type Tree = Leaf | Node(Tree, i64, Tree)
+
+fn insert(t: Tree, k: i64) -> Tree {
+    match t {
+        Leaf => Node(Leaf, k, Leaf),
+        Node(l, v, r) => if k < v { Node(insert(l, k), v, r) } else if k > v { Node(l, v, insert(r, k)) } else { t },
+    }
+}
+
+fn bump(t: Tree, k: i64) -> Tree {
+    match t {
+        Leaf => t,
+        Node(l, v, r) if v == k => Node(l, v + 1000, r),
+        Node(l, v, r) => if k < v { Node(bump(l, k), v, r) } else { if k > v { Node(l, v, bump(r, k)) } else { t } },
+    }
+}
+
+fn keys(t: Tree) -> [i64] {
+    match t {
+        Leaf => [],
+        Node(l, v, r) => concat(push(keys(l), v), keys(r)),
+    }
+}
+
+fn main() {
+    let mut t = Leaf
+    for i in 0 ‥ 40 {
+        t = insert(t, (i * 17) % 23)
+    }
+    let kept = t
+    let u = insert(bump(t, 5), 100)
+    print(keys(kept))
+    print(keys(u))
+    let w = insert(u, 5)
+    print(keys(w))
+}
