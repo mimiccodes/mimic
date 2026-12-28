@@ -2601,6 +2601,8 @@ impl<'ctx> Cg<'ctx, '_> {
             let four = b.build_or(small(9).s()?, small(10).s()?, "").s()?;
             let es = b.build_select(four, i64t.const_int(4, false), i64t.const_int(8, false), "").s()?.into_int_value();
             let es = b.build_select(one, i64t.const_int(1, false), es, "").s()?.into_int_value();
+            // c128: 16 bytes (made 8, a list of them overran its block)
+            let es = b.build_select(small(11).s()?, i64t.const_int(16, false), es, "").s()?.into_int_value();
             // (1-byte elements: one more byte, kept 0; see payload_bytes)
             let extra = b.build_int_z_extend(one, i64t, "").s()?;
             let bytes = b.build_int_add(b.build_int_mul(n, es, "").s()?, extra, "bytes").s()?;

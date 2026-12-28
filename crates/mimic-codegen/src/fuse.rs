@@ -1991,7 +1991,9 @@ impl<'ctx> Cg<'ctx, '_> {
     /// The list of the elements `root` computes (of a length the program
     /// states: on the stack, in registers).
     fn map_root(&mut self, root: Node, plan: Plan<'ctx>, el: El, fixed: Option<u32>, over: Option<PointerValue<'ctx>>) -> R<V<'ctx>> {
-        let stack = self.stack_out.take();
+        // (a stack block has room for elements of 8 bytes: complex numbers,
+        // 16 each, go on the heap)
+        let stack = self.stack_out.take().filter(|_| !matches!(el, El::C64 | El::C128));
         let n = self.plan_len(&plan)?;
         // elements that may each be much work: timed, then shared out
         if heavy(&root) {

@@ -3,6 +3,7 @@ Changed
 
 Fixed
 - A list of complex numbers bound where a list of the other width is declared (`let h: [c64] = [1j1 2j0]`, `let h: [c64] = math::fft(xs)`) is made that list. It held c128s, which is also why such a `let` kept its function on the old code generator.
+- A list of c128s allocated inline by an optimised build was given 8 bytes an element, not 16 (nothing made one there until this change).
 
 Gaps
 - set gaps | Complex numbers (`c64`, `c128`, 0.4.6) through the Mimic IR | 0.4.8 (every function through the IR); ✅ lists of complex numbers held by the IR, and single complex numbers in it (`tests/fixtures/run/ir_complex.mim`); ✅ maps over lists of them fused into one loop, their arithmetic in registers (`tests/fixtures/run/complex_maps.mim`). Left: the map is the old path's fused loop, embedded (not the IR's own map, which writes over a list held once), and not vectorised
