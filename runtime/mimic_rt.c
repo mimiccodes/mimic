@@ -1523,7 +1523,53 @@ static int vm_find(const void *p) {
         if (g_vm[i].base == (const char *)p) return i;
     return -1;
 }
+/* Reservations let go, kept (their pages committed) for the next block
+ * that fits: a list of megabytes made again each round (`qoi` decodes
+ * into a fresh 6 MB list five times) would otherwise have every page
+ * committed and zeroed by the system anew, ~0.4 ms a megabyte on GitHub's
+ * Windows machines, where reading them again costs a tenth of that. Two
+ * at most, of VM_KEEP bytes committed or less; the larger kept. */
+#define VM_KEEPS 2
+#define VM_KEEP ((size_t)64 << 20)
+static vm_block g_vm_keep[VM_KEEPS];
+/* (under the lock) a kept reservation holding n bytes, taken: the one with
+ * the most committed, so the least is committed anew; base NULL if none */
+static vm_block vm_keep_take(size_t n) {
+    int best = -1;
+    for (int k = 0; k < VM_KEEPS; k++)
+        if (g_vm_keep[k].base && g_vm_keep[k].reserved >= n && (best < 0 || g_vm_keep[k].committed > g_vm_keep[best].committed)) best = k;
+    vm_block b = {NULL, 0, 0};
+    if (best >= 0) {
+        b = g_vm_keep[best];
+        g_vm_keep[best].base = NULL;
+    }
+    return b;
+}
 static void *vm_new(size_t n) {
+    vm_lock();
+    vm_block kept = vm_keep_take(n);
+    vm_unlock();
+    if (kept.base) {
+        size_t com = vm_round(n);
+        if (com > kept.reserved) com = kept.reserved;
+        if (com > kept.committed) {
+            if (VirtualAlloc(kept.base + kept.committed, com - kept.committed, MEM_COMMIT, PAGE_READWRITE)) kept.committed = com;
+            else {
+                VirtualFree(kept.base, 0, MEM_RELEASE);
+                kept.base = NULL;
+            }
+        }
+    }
+    if (kept.base) {
+        vm_lock();
+        if (g_vm_n < g_vm_cap) {
+            g_vm[g_vm_n++] = kept;
+            vm_unlock();
+            return kept.base;
+        }
+        vm_unlock();
+        VirtualFree(kept.base, 0, MEM_RELEASE);
+    }
     size_t res = vm_round(n > (SIZE_MAX / 4) ? n : n * 4);
     if (res < ((size_t)64 << 20)) res = (size_t)64 << 20;
     char *base = (char *)VirtualAlloc(NULL, res, MEM_RESERVE, PAGE_READWRITE);
@@ -1567,7 +1613,27 @@ static void big_free(void *p) {
     vm_lock();
     int i = vm_find(p);
     if (i >= 0) {
+        vm_block b = g_vm[i];
         g_vm[i] = g_vm[--g_vm_n];
+        /* kept in an empty place, or in place of a smaller one */
+        if (b.committed <= VM_KEEP) {
+            int at = -1;
+            for (int k = 0; k < VM_KEEPS; k++)
+                if (!g_vm_keep[k].base) {
+                    at = k;
+                    break;
+                }
+            if (at < 0)
+                for (int k = 0; k < VM_KEEPS; k++)
+                    if (g_vm_keep[k].committed < b.committed && (at < 0 || g_vm_keep[k].committed < g_vm_keep[at].committed)) at = k;
+            if (at >= 0) {
+                vm_block out = g_vm_keep[at];
+                g_vm_keep[at] = b;
+                vm_unlock();
+                if (out.base) VirtualFree(out.base, 0, MEM_RELEASE);
+                return;
+            }
+        }
         vm_unlock();
         VirtualFree(p, 0, MEM_RELEASE);
         return;
