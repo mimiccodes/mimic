@@ -2329,6 +2329,7 @@ const CODE_SWITCHES: &[&str] = &[
     "MIMIC_BYTE_VIEWS",
     "MIMIC_ASSOC",
     "MIMIC_ELEMS",
+    "MIMIC_BYTE_LISTS",
     "MIMIC_MEMO",
     "MIMIC_COUNT_RC",
     "MIMIC_DEBUG_CPU",

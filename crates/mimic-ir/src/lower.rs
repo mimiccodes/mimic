@@ -1829,7 +1829,7 @@ impl Lower<'_> {
                 }
                 // a `let` the old path computes only where it is read (on
                 // the right of an `and` / `or`): left to it
-                Stmt::Let { name, mutable: false, ty: None, value, .. } if self.sink(name, value, &stmts[i + 1..], tail) => {
+                Stmt::Let { name, mutable: false, ty: None, value, .. } if !self.retyped(s) && self.sink(name, value, &stmts[i + 1..], tail) => {
                     // (read once, where it is read: a lazy let, computed
                     // there as the old path does, only when that side runs)
                     if self.sink_lazy(name, value) {
@@ -1858,10 +1858,10 @@ impl Lower<'_> {
                 }
                 // a slice of bytes only measured and indexed after it: read
                 // in place, never made
-                Stmt::Let { name, mutable: false, ty: None, value, .. } if (self.view_of(value).is_some() || crate::views::slice_parts(value).is_some()) && self.view_ok(name, &stmts[i + 1..], tail) && self.view_let(r, name, value).is_some() => {}
+                Stmt::Let { name, mutable: false, ty: None, value, .. } if !self.retyped(s) && (self.view_of(value).is_some() || crate::views::slice_parts(value).is_some()) && self.view_ok(name, &stmts[i + 1..], tail) && self.view_let(r, name, value).is_some() => {}
                 // a list used only inside array expressions: never built,
                 // fused where it is read (by the embedded expressions)
-                Stmt::Let { name, mutable: false, ty: None, value, .. } if self.lazy(name, value, &stmts[i + 1..], tail) => {}
+                Stmt::Let { name, mutable: false, ty: None, value, .. } if !self.retyped(s) && self.lazy(name, value, &stmts[i + 1..], tail) => {}
                 // `let x = v else { …; return e }` in the function's own
                 // body: an `if` on whether `v` is `Some`/`Ok`, the rest of
                 // the body with `x` its value one branch, the `else` block
@@ -2023,6 +2023,7 @@ impl Lower<'_> {
                 }
                 Stmt::Let { name, mutable: false, ty, value, .. } => {
                     if ty.is_none()
+                        && !self.retyped(s)
                         && let Some(v) = self.counted_let(r, name, value, &stmts[i + 1..], tail)
                     {
                         let t = self.types[v.0 as usize];
@@ -2031,13 +2032,17 @@ impl Lower<'_> {
                     }
                     let vt = self.ty(value)?;
                     let lt = self.spec.lets.get(&id(s)).and_then(|t| Ty::of(self.p, *t));
+                    // (a type the `let` takes though none is written: a list
+                    // of whole numbers the code generator proved bytes,
+                    // `types::ByteSlots`, converted as a declared one is)
+                    let ty_given = ty.is_some() || matches!((lt, vt), (Some(Ty::List(a)), Ty::List(b)) if a != b);
                     // a number converted to the sized whole number declared
                     // (`let b: u8 = x & 255`, checked): the old path's conversion
                     let to_list = |t: Ty| matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_) | mimic_check::types::El::I64 | mimic_check::types::El::F64, 0)));
                     // `let b: [u8] = ⍳ n ¨ (k => …)`: the map written as bytes
                     // in its own loop, each value checked (as the old path's
                     // fused loop does), not made as numbers and converted
-                    if ty.is_some()
+                    if ty_given
                         && lt == Some(Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)))
                         && vt == Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0))
                     {
@@ -2053,7 +2058,7 @@ impl Lower<'_> {
                         self.env.truncate(env_mark);
                     }
                     // (a number of one kind given to another: converted here)
-                    if ty.is_some()
+                    if ty_given
                         && let Some(lt) = lt
                         && lt != vt
                         && lt.is_num()
@@ -2072,7 +2077,7 @@ impl Lower<'_> {
                     // old path's `let` converts it (not one made a list of
                     // i64 or f64 on the heap: the old path's `let` does that)
                     let num_list = |t: Ty| to_list(t) || matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F32, 0))) || matches!(t, Ty::Agg(a) if crate::short_list(a).is_some());
-                    if ty.is_some()
+                    if ty_given
                         && let Some(lt) = lt
                         && ((matches!(lt, Ty::Int(_)) && vt.is_num()) || (matches!(lt, Ty::I64 | Ty::F64) && matches!(vt, Ty::Int(_))) || (to_list(lt) && to_list(vt) && matches!(lt, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::Int(_), _))) != matches!(vt, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::Int(_), _)))) || (num_list(lt) && num_list(vt) && !matches!(lt, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64, _)))))
                         && vt != lt
@@ -2086,7 +2091,7 @@ impl Lower<'_> {
                     }
                     let v = self.expr(r, value)?;
                     // a declared type that converts the value: not covered yet
-                    if ty.is_some() && lt != Some(vt) {
+                    if ty_given && lt != Some(vt) {
                         return None;
                     }
                     // a sized list longer than registers hold: its length is
@@ -2484,6 +2489,15 @@ impl Lower<'_> {
 
     /// Whether `let name = value` is lazy (see [`crate::Hints::lazy`]); if
     /// so it is recorded, in scope from here.
+    /// A `let` whose type is not its value's though none is written: a
+    /// list of whole numbers the code generator proved bytes
+    /// (`types::ByteSlots`). It is bound as a declared one is: made, or
+    /// converted, where it is bound, never left to be computed where read.
+    fn retyped(&self, s: &Stmt) -> bool {
+        let Stmt::Let { ty: None, value, .. } = s else { return false };
+        matches!((self.spec.lets.get(&id(s)), self.spec.exprs.get(&id(value))), (Some(a @ mimic_check::types::Ty::Arr(..)), Some(b @ mimic_check::types::Ty::Arr(..))) if a != b)
+    }
+
     fn sink(&mut self, name: &str, value: &Expr, rest: &[Stmt], tail: Option<&Expr>) -> bool {
         let scope: Vec<(String, Ty)> = self.env.iter().filter(|(_, v, _)| v.0 < LAZY).map(|(n, _, t)| (n.clone(), *t)).collect();
         self.hints.sink(name, value, rest, tail, &scope)
