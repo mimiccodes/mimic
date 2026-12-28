@@ -1,0 +1,17 @@
+// expect-panic: color::hex: "#zz" is not a color: write #rgb, #rgba, #rrggbb or #rrggbbaa
+module main
+
+// `if bad { panic(…) }` in a function the Mimic IR compiles (since 0.4.8;
+// before, a `panic` as a branch's value, of type `never`, kept it on the
+// old code generator): the program stops there, with its message.
+
+fn check(n: i64) -> i64 {
+    if n < 0 { panic("negative") }
+    n * 2
+}
+
+fn main() {
+    print(check(21))
+    print(color::hex("#f80"))
+    print(color::hex("#zz"))
+}
