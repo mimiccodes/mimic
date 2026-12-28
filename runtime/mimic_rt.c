@@ -1633,13 +1633,19 @@ static void *big_realloc(void *p, size_t n) {
  * allows it (transparent huge pages, `madvise` mode): its first touch
  * faults once per 2 MB instead of once per 4 KB, each fault zeroing a page
  * (a program keeping lists of tens of megabytes spent as long in the
- * kernel as in its own code). */
+ * kernel as in its own code). From 2 MB, the block's whole mapping marked,
+ * from the 2 MB boundary at or below its start, as glibc's own
+ * `glibc.malloc.hugetlb=1` does: only the 2 MB parts the mapping holds
+ * whole are given 2 MB pages, so marking past the block costs nothing,
+ * and a mapping marked alike next to it may join it (qoi's encoded bytes
+ * of 1.5 to 3 MB and pixels grown 2, 4, 8 MB a round were all under the
+ * old 4 MB mark or only partly marked: 7,300 faults, 14 of 31 ms). */
 void mim_big_pages(void *p, size_t n) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (n < ((size_t)4 << 20)) return;
-    uintptr_t lo = ((uintptr_t)p + ((2u << 20) - 1)) & ~(uintptr_t)((2u << 20) - 1);
-    uintptr_t hi = ((uintptr_t)p + n) & ~(uintptr_t)((2u << 20) - 1);
-    if (hi > lo) madvise((void *)lo, hi - lo, MADV_HUGEPAGE);
+    if (n < ((size_t)2 << 20)) return;
+    uintptr_t lo = (uintptr_t)p & ~(uintptr_t)((2u << 20) - 1);
+    uintptr_t hi = (uintptr_t)p + n;
+    madvise((void *)lo, hi - lo, MADV_HUGEPAGE);
 #else
     (void)p;
     (void)n;
