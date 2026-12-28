@@ -1,0 +1,33 @@
+module main
+
+// Records stored flat, made and changed where they are: a record written
+// out by the map's function goes straight into its place (text fields
+// included, a captured number too), and a chain of steps that each only
+// change number fields from the record's fields (`{ p with … }`) changes
+// them in place, every new value computed from the old ones. A step that
+// changes anything else (a text) is run as before. The values are the
+// same.
+
+type Q = { id: i64, tag: str, a: i64, b: i64, x: f64, on: bool }
+
+fn swap(q: Q) -> Q { { q with a: q.b, b: q.a } }
+
+fn grow(q: Q) -> Q { { q with x: q.x * 2.0 + q.a, a: q.a + 1, on: q.b % 2 == 0 } }
+
+fn retag(q: Q) -> Q { { q with tag: "t{q.id}" } }
+
+fn main() {
+    let k = 7
+    let qs = ⍳ 2000 ¨ (i => Q { id: i, tag: "q{i % 10}", a: i * k, b: i % 13, x: 0.5, on: false })
+    let moved = qs ¨ swap ¨ grow ¨ grow ¨ swap
+    print(moved ¨ (q => q.a) ▷ +/)
+    print(moved ¨ (q => q.b) ▷ +/)
+    print(moved ¨ (q => q.x) ▷ +/)
+    print(moved ¨ (q => if q.on { 1 } else { 0 }) ▷ +/)
+    print(moved ¨ (q => ≢ q.tag) ▷ +/)
+    let rs = ⍳ 300 ¨ (i => Q { id: i, tag: "r", a: i, b: 2 * i, x: 1.0, on: true })
+    let tagged = rs ¨ grow ¨ retag ¨ swap
+    print(tagged ¨ (q => q.a - q.b) ▷ +/)
+    print(tagged ¨ (q => ≢ q.tag) ▷ +/)
+    print(tagged ¨ (q => q.x) ▷ +/)
+}

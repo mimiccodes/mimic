@@ -78,7 +78,7 @@ pub(crate) fn dtype_of(e: El) -> i32 {
 
 /// Whether `body` uses `p` only to read its fields (`p.x`), binding no name
 /// `p` of its own and making no function (which could keep `p`).
-fn fields_only(p: &str, body: &Expr) -> bool {
+pub(crate) fn fields_only(p: &str, body: &Expr) -> bool {
     let (mut uses, mut reads, mut other) = (0usize, 0usize, false);
     body.walk(&mut |e| match &e.kind {
         ExprKind::Path(q) if q.len() == 1 && q[0] == p => uses += 1,
@@ -752,6 +752,15 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.pending_iota = None;
                         self.rt_skip = false;
                         let (f, pts, rt) = made?;
+                        // making records stored flat: a version writing
+                        // each record into its place (`lambda_into`)
+                        if self.recs_out == Some(id(e))
+                            && let Ty::Arr(El::Obj(oid), _) = self.ty_of(e)
+                            && self.recs_fields(types::obj_tid(oid)).is_some()
+                            && let Some(g) = self.lambda_into(&args[1], &caps, types::obj_tid(oid))?
+                        {
+                            self.recs_into_fn = Some((f.get_name().to_str().unwrap().to_string(), g.get_name().to_str().unwrap().to_string()));
+                        }
                         // SIMD across elements for work that loops (`mandelbrot`'s
                         // escape, 51% slower as rows and columns)
                         let lanes = if self.opt_level >= 2 && heavy { self.simd_lambda(&args[1], &caps) } else { None };
@@ -1299,29 +1308,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     (_, None, Some(g)) if self.narrow_bytes => (g, None),
                     _ => (f, None),
                 };
-                let x: BasicMetadataValueEnum = match pt {
-                    Ty::F64 => self.to_f64(x)?.into(),
-                    Ty::F32 | Ty::I32 | Ty::Int(_) => {
-                        let n = self.narrow_to(x, *pt, "argument")?;
-                        self.basic(n).into()
-                    }
-                    Ty::Bool => self.truth(x)?.into(),
-                    // a complex number, in registers (its two parts)
-                    Ty::C64 | Ty::C128 => {
-                        let (re, im) = self.cplx_parts(x)?;
-                        let z = self.cplx_make(re, im, *pt == Ty::C64)?;
-                        self.basic(z).into()
-                    }
-                    // a flat record in registers (read from the heap when it is there)
-                    Ty::Obj(_) | Ty::Tup(_) if let Some(fs) = self.flat(*pt) => {
-                        // (an element of a list of these records: no check)
-                        let r = self.as_flat_in(x, *pt, &fs, "argument", false)?;
-                        self.basic(r).into()
-                    }
-                    // a record, a string or a row of a list of lists, lent
-                    Ty::Obj(_) | Ty::Tup(_) | Ty::Arr(El::Char | El::I64 | El::F64 | El::U8 | El::Bool, 0) => self.basic(x).into(),
-                    _ => self.to_i64(x)?.into(),
-                };
+                let x = self.apply_arg(x, *pt)?;
                 let mut args = vec![x];
                 for c in caps {
                     args.push(slots[*c].into());
@@ -1776,9 +1763,34 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 _ => i,
             };
-            let v = cg.eval_node(&root, iv, &slots)?;
+            // (records stored flat, each written into its place by the
+            // function's version: nothing made to be stored)
+            let into = match (&cg.recs_into, &root, mode) {
+                (Some((g, nf)), Node::Apply { arg, caps, pt, .. }, Mode::Map(_)) => Some((g.clone(), *nf, arg.clone(), caps.clone(), *pt)),
+                _ => None,
+            };
+            let v = match &into {
+                Some((g, nf, arg, caps, pt)) => {
+                    let at = cg.b.build_int_mul(i, i64t.const_int(*nf, false), "").s()?;
+                    let el = unsafe { cg.b.build_in_bounds_gep(i64t, out, &[at], "").s()? };
+                    let place = unsafe { cg.b.build_gep(cg.val_ty(), el, &[i64t.const_all_ones()], "fields_at").s()? };
+                    let x = cg.eval_node(arg, iv, &slots)?;
+                    let mut args = vec![cg.apply_arg(x, *pt)?];
+                    for c in caps {
+                        args.push(slots[*c].into());
+                    }
+                    args.push(place.into());
+                    let fv = cg.module.get_function(g).ok_or("internal compiler error: missing ¨ function")?;
+                    let call = cg.b.build_call(fv, &args, "").s()?;
+                    let always = cg.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0);
+                    call.add_attribute(inkwell::attributes::AttributeLoc::Function, always);
+                    V::I(i64t.const_zero())
+                }
+                None => cg.eval_node(&root, iv, &slots)?,
+            };
             let acc = accphi.as_basic_value();
             let next_acc: BasicValueEnum = match mode {
+                Mode::Map(_) if into.is_some() => acc,
                 Mode::Map(el) => {
                     cg.store_elem(out.into(), el, i, v)?;
                     acc
@@ -2743,7 +2755,11 @@ impl<'ctx> Cg<'ctx, '_> {
             let data = self.data_of(V::P(out, true))?;
             let mode = Mode::Map(el);
             let saved = self.recs_store.replace(nf);
+            // (the function's version writing each record into its place)
+            let into = self.recs_into_fn.take().filter(|(fname, _)| matches!(&root, Node::Apply { f, split: None, depth: false, .. } if f == fname)).map(|(_, g)| (g, nf));
+            let saved_into = std::mem::replace(&mut self.recs_into, into);
             let k = self.emit_kernel(&root, &plan, mode);
+            self.recs_into = saved_into;
             self.recs_store = saved;
             let k = k?;
             let ctx = self.pack_ctx(&plan, &[data, i64t.const_zero().into()])?;
@@ -4147,6 +4163,144 @@ impl<'ctx> Cg<'ctx, '_> {
         let dp = unsafe { self.b.build_in_bounds_gep(self.ptr, ctx, &[i64t.const_int(1, false)], "").s()? };
         self.b.build_store(dp, desc).s()?;
         self.par_for(n, k, ctx)
+    }
+
+    /// An element handed to a map's function taking `pt`, as the function
+    /// takes it.
+    fn apply_arg(&self, x: V<'ctx>, pt: Ty) -> R<BasicMetadataValueEnum<'ctx>> {
+        Ok(match pt {
+            Ty::F64 => self.to_f64(x)?.into(),
+            Ty::F32 | Ty::I32 | Ty::Int(_) => {
+                let n = self.narrow_to(x, pt, "argument")?;
+                self.basic(n).into()
+            }
+            Ty::Bool => self.truth(x)?.into(),
+            // a complex number, in registers (its two parts)
+            Ty::C64 | Ty::C128 => {
+                let (re, im) = self.cplx_parts(x)?;
+                let z = self.cplx_make(re, im, pt == Ty::C64)?;
+                self.basic(z).into()
+            }
+            // a flat record in registers (read from the heap when it is there)
+            Ty::Obj(_) | Ty::Tup(_) if let Some(fs) = self.flat(pt) => {
+                // (an element of a list of these records: no check)
+                let r = self.as_flat_in(x, pt, &fs, "argument", false)?;
+                self.basic(r).into()
+            }
+            // a record, a string or a row of a list of lists, lent
+            Ty::Obj(_) | Ty::Tup(_) | Ty::Arr(El::Char | El::I64 | El::F64 | El::U8 | El::Bool, 0) => self.basic(x).into(),
+            _ => self.to_i64(x)?.into(),
+        })
+    }
+
+    /// [`Self::recs_chain`] when every stage only changes number fields
+    /// from the record's fields (`stages`: `Self::recs_field_stage`'s): each
+    /// stage given the element's fields where they are, so no record is
+    /// made or copied for it and no count is read; the fields a stage
+    /// writes stay in registers for the next one.
+    pub(crate) fn recs_chain_fields(&mut self, xs: PointerValue<'ctx>, n: IntValue<'ctx>, nf: u64, stages: &[FunctionValue<'ctx>]) -> R<()> {
+        let i64t = self.ctx.i64_type();
+        self.lambdas += 1;
+        let ft = self.ctx.void_type().fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false);
+        let k = self.module.add_function(&self.kernel_name(), ft, Some(Linkage::Internal));
+        self.kernels.push(k.get_name().to_string_lossy().into_owned());
+        self.in_new_fn(k, |cg| {
+            let entry = cg.b.get_insert_block().ok_or("internal compiler error: no block")?;
+            let ctxp = k.get_nth_param(0).unwrap().into_pointer_value();
+            let lo = k.get_nth_param(1).unwrap().into_int_value();
+            let hi = k.get_nth_param(2).unwrap().into_int_value();
+            let data = cg.b.build_load(cg.ptr, ctxp, "data").s()?.into_pointer_value();
+            let (body, done) = (cg.ctx.append_basic_block(k, "body"), cg.ctx.append_basic_block(k, "done"));
+            let empty = cg.b.build_int_compare(IntPredicate::SGE, lo, hi, "").s()?;
+            cg.b.build_conditional_branch(empty, done, body).s()?;
+            cg.b.position_at_end(body);
+            let iphi = cg.b.build_phi(i64t, "i").s()?;
+            let i = iphi.as_basic_value().into_int_value();
+            let at = cg.b.build_int_mul(i, i64t.const_int(nf, false), "").s()?;
+            let el = unsafe { cg.b.build_in_bounds_gep(i64t, data, &[at], "").s()? };
+            // (where a record's header would be before the fields: the
+            // stages read and write only fields)
+            let r = unsafe { cg.b.build_gep(cg.val_ty(), el, &[i64t.const_all_ones()], "fields_at").s()? };
+            for st in stages {
+                cg.b.build_call(*st, &[r.into()], "").s()?;
+            }
+            let i1 = cg.b.build_int_nsw_add(i, i64t.const_int(1, false), "").s()?;
+            let more = cg.b.build_int_compare(IntPredicate::SLT, i1, hi, "").s()?;
+            let latch = cg.b.get_insert_block().unwrap();
+            cg.b.build_conditional_branch(more, body, done).s()?;
+            iphi.add_incoming(&[(&lo, entry), (&i1, latch)]);
+            cg.b.position_at_end(done);
+            cg.b.build_return(None).s()?;
+            Ok(())
+        })?;
+        let ctx = self.entry_alloca_ty(self.ptr.array_type(2).into(), "recs_ctx")?;
+        let data = self.data_of(V::P(xs, false))?;
+        self.b.build_store(ctx, data).s()?;
+        self.par_for(n, k, ctx)
+    }
+
+    /// The version of the stage `k` (a function of one record of type
+    /// `tid`, stored flat) for [`Self::recs_chain_fields`], when its body is
+    /// `{ p with f: e, … }` of its parameter `p`, each `f` a number field
+    /// and each `e` reading only `p`'s fields: `void (ptr record)`, the new
+    /// values computed first and then written into the record's fields.
+    pub(crate) fn recs_field_stage(&mut self, k: &Key, tid: usize) -> R<Option<FunctionValue<'ctx>>> {
+        let p = self.p;
+        let FnKind::User(d) = &p.fns[k.0].kind else { return Ok(None) };
+        let spec = self.spec(k)?;
+        let [prm] = d.params.as_slice() else { return Ok(None) };
+        if !matches!(spec.params.as_slice(), [Ty::Obj(o)] if types::obj_tid(*o) == tid) || spec.ret != spec.params[0] || !d.body.stmts.is_empty() {
+            return Ok(None);
+        }
+        let Some(ExprKind::With { base, fields }) = d.body.tail.as_deref().map(|t| &t.kind) else { return Ok(None) };
+        if !matches!(&base.kind, ExprKind::Path(q) if q.len() == 1 && q[0] == prm.name) {
+            return Ok(None);
+        }
+        let mut writes = Vec::new();
+        for (name, x, _) in fields {
+            let Some(i) = p.types[tid].field_index(name) else { return Ok(None) };
+            let Some(el) = self.raw_field(tid, None, i) else { return Ok(None) };
+            let want = match el {
+                El::I64 => Ty::I64,
+                El::F64 => Ty::F64,
+                El::Bool => Ty::Bool,
+                _ => return Ok(None),
+            };
+            if !fields_only(&prm.name, x) || spec.exprs.get(&id(x)) != Some(&want) {
+                return Ok(None);
+            }
+            writes.push((i, el, x));
+        }
+        let name = format!("{}$fields", p.fn_path(k.0).join("::"));
+        if let Some(f) = self.module.get_function(&name) {
+            return Ok(Some(f));
+        }
+        let f = self.module.add_function(&name, self.ctx.void_type().fn_type(&[self.ptr.into()], false), Some(Linkage::Internal));
+        let always = self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0);
+        f.add_attribute(inkwell::attributes::AttributeLoc::Function, always);
+        // (the stage's own types and module, for its expressions)
+        let saved = (self.cur_spec.replace(spec.clone()), self.cur_mod, self.cur_fid, self.cur_key.replace(k.clone()), std::mem::take(&mut self.move_at));
+        self.cur_mod = p.fns[k.0].module;
+        self.cur_fid = Some(k.0);
+        let r = self.in_new_fn(f, |cg| {
+            let rp = f.get_nth_param(0).unwrap().into_pointer_value();
+            let slot = cg.entry_alloca(spec.params[0], &prm.name)?;
+            cg.b.build_store(slot, rp).s()?;
+            cg.scopes = vec![vec![Local { name: prm.name.clone(), slot, ty: spec.params[0], owned: false, mutable: false, moves: false, range: None }]];
+            let mut vals = Vec::new();
+            for (i, el, x) in &writes {
+                vals.push((*i, *el, cg.expr(x)?));
+            }
+            for (i, el, v) in vals {
+                let fp = cg.slot_ptr(rp, i)?;
+                cg.store_raw(fp, v, el)?;
+            }
+            cg.b.build_return(None).s()?;
+            Ok(())
+        });
+        (self.cur_spec, self.cur_mod, self.cur_fid, self.cur_key, self.move_at) = saved;
+        r?;
+        Ok(Some(f))
     }
 
     /// A runtime function of flat records (MIM_RECS), declared on first use.
