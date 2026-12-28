@@ -144,6 +144,15 @@ struct Lower<'a> {
     /// parallel ([`crate::Hints::fork_run`]): each `let` embedded, the
     /// first one's embedding starting them all.
     forking: Vec<*const Expr>,
+    /// The `let`s (their ids) the old path keeps as text views, a text
+    /// only looked into ([`crate::Hints::view_lets_of`]): bound to a
+    /// [`Ty::View`] here too where every text it points into lives on.
+    view_lets: std::collections::HashSet<usize>,
+    /// Each view's texts it points into (as an embedding's uses): read by
+    /// every expression that reads the view, so they outlive it.
+    view_src: std::collections::HashMap<u32, Vec<(String, Val, Ty)>>,
+    /// A `let` the old path keeps as a view made a text here instead.
+    view_missed: bool,
 }
 
 /// `let v = b[lo ‥ hi]` of bytes whose every read is `≢ v` or `v[i]`: the
@@ -365,7 +374,7 @@ fn function_with(
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new(), rebuild: Vec::new(), views: Vec::new(), made: Vec::new(), deny: deny.clone(), tuples: Vec::new(), tail_as: None, forking: Vec::new() };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new(), rebuild: Vec::new(), views: Vec::new(), made: Vec::new(), deny: deny.clone(), tuples: Vec::new(), tail_as: None, forking: Vec::new(), view_lets: std::collections::HashSet::new(), view_src: std::collections::HashMap::new(), view_missed: false };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     let mut pvals = Vec::new();
@@ -455,6 +464,13 @@ fn function_with(
         return Err(());
     }
     l.top = true;
+    // (the texts the old path keeps as views, block by block)
+    if crate::text_views_on() {
+        each_block(&decl.body, &mut |b| {
+            let ids = l.hints.view_lets_of(b);
+            l.view_lets.extend(ids);
+        });
+    }
     // (`flatten`'s `[?]` in a function returning `[T]`, `Node[_]` where
     // `Node[Msg]` is returned: converted where it is given back, as the
     // old path does)
@@ -507,8 +523,9 @@ fn function_with(
     }
     // (only of expressions left to the old path, where the old path keeps
     // texts as views, `url`'s `parts`: through the IR each text was made,
-    // 15% more instructions; left to it until the IR has text views)
-    if !crate::worth_as(&f, false) && l.hints.text_views(&decl.body) {
+    // 15% more instructions; left to it where the IR did not keep one as
+    // a view too)
+    if !crate::worth_as(&f, false) && (l.view_missed || (!crate::text_views_on() && l.hints.text_views(&decl.body))) {
         return Ok(miss("it only leaves expressions to the old path, which keeps its texts as views (not in the IR yet)"));
     }
     // (a loop gathering its state with an associative operator: the IR
@@ -622,6 +639,49 @@ fn runs_apart(hints: &mut dyn crate::Hints, body: &Block) -> bool {
 /// Whether a block of `body`'s (see [`runs_apart`]) starts a call as a task.
 fn starts_task(hints: &mut dyn crate::Hints, body: &Block) -> bool {
     apart_by(body, &mut |stmts| hints.starts_task(stmts))
+}
+
+/// `f` for `body` and each block inside it (of expressions, loops and
+/// `let … else`), not those of lambdas: each once. (One walk finds the
+/// blocks of expressions at every depth; walking each of those again for
+/// the blocks inside it was exponential in how deeply they nest:
+/// `run/deep_blocks`, 20 deep, never finished compiling.)
+fn each_block(body: &Block, f: &mut dyn FnMut(&Block)) {
+    let mut in_lambda: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    body.walk(&mut |e| {
+        if let ExprKind::Lambda { body: lb, .. } = &e.kind {
+            lb.walk(&mut |y| {
+                in_lambda.insert(id(y));
+            });
+        }
+    });
+    let mut blocks: Vec<*const Block> = vec![body as *const Block];
+    body.walk(&mut |e| {
+        if in_lambda.contains(&id(e)) {
+            return;
+        }
+        if let ExprKind::Block(x) | ExprKind::Unsafe(x) | ExprKind::If { then: x, .. } | ExprKind::Arms { body: x, .. } = &e.kind {
+            blocks.push(x as *const Block);
+        }
+    });
+    // (and the blocks of statements: loops' bodies, `let … else`'s)
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut k = 0;
+    while k < blocks.len() {
+        let b = blocks[k];
+        k += 1;
+        if !seen.insert(b as usize) {
+            continue;
+        }
+        // SAFETY: the syntax tree outlives the lowering
+        let b = unsafe { &*b };
+        for st in &b.stmts {
+            if let Stmt::While { body: x, .. } | Stmt::LetElse { els: x, .. } = st {
+                blocks.push(x as *const Block);
+            }
+        }
+        f(b);
+    }
 }
 
 /// Whether `test` holds for the statements of a block of `body`'s.
@@ -1752,6 +1812,22 @@ impl Lower<'_> {
                     self.forking.extend(run.iter().copied());
                     fork = run;
                 }
+            }
+            // a text only looked into, kept as a view (see `view_lets`)
+            if let Stmt::Let { name, mutable: false, ty: None, value, .. } = s
+                && self.view_lets.contains(&id(s))
+                && self.inline_depth == 0
+                && self.ctx == 0
+                && !self.forking.contains(&(value as *const Expr))
+            {
+                let mark = (r.insts.len(), self.env.len());
+                if let Some(v) = self.text_view_let(r, value) {
+                    self.env.push((name.clone(), v, Ty::View));
+                    continue;
+                }
+                r.insts.truncate(mark.0);
+                self.env.truncate(mark.1);
+                self.view_missed = true;
             }
             match s {
                 Stmt::Let { name, value, .. } if self.forking.contains(&(value as *const Expr)) => {
@@ -3316,6 +3392,54 @@ impl Lower<'_> {
 
     /// `e` kept whole for the old path, its value converted to `ty` (a
     /// short list in registers put on the heap).
+    /// `let name = value`, a text the old path keeps as a view: the view
+    /// (an embedding giving [`Ty::View`]), its texts recorded, when every
+    /// text it points into lives on ([`Self::view_stable`]).
+    fn text_view_let(&mut self, r: &mut Region, value: &Expr) -> Option<Val> {
+        if !self.view_stable(value, true) || self.takes_var(value) {
+            return None;
+        }
+        let v = self.embed_as(r, value, Ty::View)?;
+        let Op::Embed { uses, .. } = &r.insts.last()?.op else { return None };
+        let srcs: Vec<(String, Val, Ty)> = uses.iter().filter(|u| u.2 != Ty::View).cloned().collect();
+        self.view_src.insert(v.0, srcs);
+        Some(v)
+    }
+
+    /// Whether the texts `e` (a text) points into live on: a constant, a
+    /// view, a text this function holds (read again wherever the view is,
+    /// so not released before), or a call over views or a slice of such
+    /// texts; `top`: `e` itself the value bound (known to be such a call).
+    fn view_stable(&mut self, e: &Expr, top: bool) -> bool {
+        let text = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, 0));
+        match &e.kind {
+            ExprKind::Str(_) => true,
+            ExprKind::Path(p) if p.len() == 1 => match self.env.iter().rev().find(|(n, ..)| *n == p[0]) {
+                Some((_, v, t)) => v.0 < LAZY && !self.counted.contains(v) && self.virt_named(&p[0]).is_none() && (*t == Ty::View || *t == text),
+                None => false,
+            },
+            ExprKind::Call { args, .. } if top || self.hints.view_made(e) => args.iter().all(|a| {
+                let at = self.spec.exprs.get(&id(a)).copied();
+                at != Some(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, 0)) || self.view_stable(a, false)
+            }),
+            _ => false,
+        }
+    }
+
+    /// Whether `e` reads a variable bound to a text view.
+    fn reads_view(&self, e: &Expr) -> bool {
+        let mut found = false;
+        e.walk(&mut |x| {
+            if let ExprKind::Path(p) = &x.kind
+                && p.len() == 1
+                && self.env.iter().rev().find(|(n, ..)| *n == p[0]).is_some_and(|(_, _, t)| *t == Ty::View)
+            {
+                found = true;
+            }
+        });
+        found
+    }
+
     fn embed_as(&mut self, r: &mut Region, e: &Expr, ty: Ty) -> Option<Val> {
         self.embed_with(r, e, ty, &[])
     }
@@ -3862,6 +3986,13 @@ impl Lower<'_> {
         if unknown || has_stmt(e, &|s| matches!(s, Stmt::While { .. } | Stmt::Break(_))) {
             return None;
         }
+        // (a view read: the texts it points into read too, so they live on)
+        let srcs: Vec<(String, Val, Ty)> = uses.iter().filter(|u| u.2 == Ty::View).flat_map(|u| self.view_src.get(&u.1.0).cloned().unwrap_or_default()).collect();
+        for x in srcs {
+            if !uses.iter().any(|u| u.0 == x.0) {
+                uses.push(x);
+            }
+        }
         // the lazy lets it reads, and those they read (in the order they
         // were bound), with the variables they read
         let mut all: Vec<usize> = Vec::new();
@@ -3889,6 +4020,16 @@ impl Lower<'_> {
     }
 
     fn lower(&mut self, r: &mut Region, e: &Expr) -> Option<Val> {
+        // (reading a text view: left to the old path whole, which reads it
+        // as a view, `≢ v`, `slice(v, …)`, a call over views)
+        if !self.view_src.is_empty() && self.reads_view(e) {
+            return None;
+        }
+        // (a chain of calls over views, `num(after(s, "="))`: left to the
+        // old path whole, which makes no text between them)
+        if crate::text_views_on() && matches!(e.kind, ExprKind::Call { .. }) && self.hints.view_chain(e) {
+            return None;
+        }
         if let Some((t, tt)) = self.tail_tuple
             && std::ptr::eq(t, e)
             && self.ctx == 0
