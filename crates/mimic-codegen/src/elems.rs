@@ -1477,3 +1477,59 @@ pub(crate) fn crossings(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Vec<(Cro
     }
     out
 }
+
+/// The lists written out (`[c]`, `[x y]`) that are all a byte slot is
+/// handed at one crossing (each value an `if`, a `match` or a block can
+/// give, `[]` too): typed `[u8]` in the second inference
+/// (`ByteSlots::literals`), so each is made as bytes where it is written,
+/// not made of i64s and converted where it crosses (`bench/diff`: a line
+/// edited, `[line]`, returned into a list of bytes). Whatever is in a
+/// slot was proven a byte, so its numbers are.
+pub(crate) fn slot_literals(p: &Program, specs: &HashMap<Key, Rc<Spec>>, slots: &mimic_check::types::ByteSlots) -> HashSet<usize> {
+    fn tails<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match &e.kind {
+            ExprKind::If { then, els: Some(els), .. } => {
+                match &then.tail {
+                    Some(t) => tails(t, out),
+                    None => out.push(e),
+                }
+                tails(els, out);
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => match &b.tail {
+                Some(t) => tails(t, out),
+                None => out.push(e),
+            },
+            ExprKind::Match { arms, .. } => arms.iter().for_each(|a| tails(&a.body, out)),
+            _ => out.push(e),
+        }
+    }
+    let wanted: HashSet<usize> = crossings(p, specs)
+        .into_iter()
+        .filter(|(c, _, _)| match *c {
+            Cross::Param(f, i) => slots.params.contains(&(f, i)),
+            Cross::Ret(f) => slots.rets.contains(&f),
+            Cross::Let(st) => slots.lets.contains(&st),
+            Cross::RetPart(f, j) => slots.ret_parts.contains(&(f, j)),
+            Cross::Field(t, j) => slots.fields.contains(&(t, j)),
+        })
+        .map(|(_, _, e)| e)
+        .collect();
+    let mut out = HashSet::new();
+    if wanted.is_empty() {
+        return out;
+    }
+    for f in &p.fns {
+        let FnKind::User(d) = &f.kind else { continue };
+        d.body.walk(&mut |e| {
+            if !wanted.contains(&id(e)) {
+                return;
+            }
+            let mut ts = Vec::new();
+            tails(e, &mut ts);
+            if ts.iter().all(|t| matches!(t.kind, ExprKind::Array(_))) {
+                out.extend(ts.iter().filter(|t| matches!(&t.kind, ExprKind::Array(xs) if !xs.is_empty())).map(|t| id(*t)));
+            }
+        });
+    }
+    out
+}
