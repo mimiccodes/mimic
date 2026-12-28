@@ -1,0 +1,38 @@
+module main
+
+// Lists written out (`[c]`, `[x y]`, `[]`) that are all a list proven to
+// hold bytes is handed, returned or bound, are made as bytes where they
+// are written; the numbers are the same either way.
+
+type Kind = Same | Drop | Pair
+
+fn edited(i: i64, line: i64) -> [i64] {
+    let r = (i * 37 + 11) % 10
+    if r < 2 { [] }
+    else if r < 4 { [(i * 7) % 50] }
+    else if r < 5 { [(i * 3) % 50, line] }
+    else { [line] }
+}
+
+fn picked(k: Kind, x: i64) -> [i64] {
+    match k {
+        Same => [x],
+        Drop => [],
+        Pair => [x, 7],
+    }
+}
+
+fn same(a: [i64], b: [i64], i: i64) -> i64 {
+    if i < ≢ a and i < ≢ b and a[i] == b[i] { same(a, b, i + 1) } else { i }
+}
+
+fn main() {
+    let a = ⍳ 40 ¨ (i => (i * 13) % 50)
+    let b = flatten(⍳ ≢ a ¨ (i => edited(i, a[i])))
+    print(b)
+    print(same(a, b, 0))
+    let c = flatten(⍳ 9 ¨ (i => picked(if i % 3 == 0 { Same } else if i % 3 == 1 { Drop } else { Pair }, a[i])))
+    print(c)
+    print(same(c, a, 0))
+    print(b ▷ +/)
+}
