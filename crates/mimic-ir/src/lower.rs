@@ -136,6 +136,14 @@ struct Lower<'a> {
     /// value never made, standing for its parts, which tuple patterns test
     /// and bind one by one. No tuple is made ([`Lower::match_parts`]).
     tuples: Vec<(Val, Vec<(Val, Ty)>)>,
+    /// The body's last expression when it is of a type known only when
+    /// running and the function returns another: embedded whole as that
+    /// type, the old path converting it as it does a return.
+    tail_as: Option<(*const Expr, Ty)>,
+    /// The calls of a run of independent `let`s the old path runs in
+    /// parallel ([`crate::Hints::fork_run`]): each `let` embedded, the
+    /// first one's embedding starting them all.
+    forking: Vec<*const Expr>,
 }
 
 /// `let v = b[lo ‥ hi]` of bytes whose every read is `≢ v` or `v[i]`: the
@@ -327,12 +335,14 @@ fn function_with(
         (None, Some(_)) => Ty::Rec(spec.ret),
         (None, None) => return Ok(miss(&format!("it returns a `{}`", mimic_check::types::show(p, spec.ret)))),
     };
-    if runs_apart(hints, &decl.body) {
-        return Ok(miss("the old path runs some of its calls apart (in parallel, or as a task)"));
+    // (a run of independent calls the old path runs in parallel: started
+    // by the IR's first embedding of them, see `forking`)
+    if starts_task(hints, &decl.body) {
+        return Ok(miss("the old path starts some of its calls as tasks"));
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new(), rebuild: Vec::new(), views: Vec::new(), made: Vec::new(), deny: deny.clone(), tuples: Vec::new() };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new(), rebuild: Vec::new(), views: Vec::new(), made: Vec::new(), deny: deny.clone(), tuples: Vec::new(), tail_as: None, forking: Vec::new() };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     let mut pvals = Vec::new();
@@ -422,6 +432,15 @@ fn function_with(
         return Err(());
     }
     l.top = true;
+    // (`flatten`'s `[?]` in a function returning `[T]`, `Node[_]` where
+    // `Node[Msg]` is returned: converted where it is given back, as the
+    // old path does)
+    if let Some(t) = decl.body.tail.as_deref()
+        && ret != Ty::Unit
+        && l.ty(t).is_some_and(|tt| looser(tt, ret))
+    {
+        l.tail_as = Some((t as *const Expr, ret));
+    }
     let Some(r) = l.block(&mut body, &decl.body) else {
         let at = l.miss.take().unwrap_or_else(|| "a statement it does not cover".into());
         return Ok(miss(&at));
@@ -490,6 +509,46 @@ fn function_with(
     Ok(Some(f))
 }
 
+/// Whether a value of IR type `a` is one of `b` less known: of a type
+/// known only when running, or an instance of the same generic union
+/// with type arguments not known where `b` knows them (`Node[_]` for
+/// `Node[Msg]`, a list of them for a list of the other). The old path
+/// converts it where it is given as `b`.
+fn looser(a: Ty, b: Ty) -> bool {
+    use mimic_check::types::{El, Ty as C};
+    match (a, b) {
+        _ if a == b => false,
+        (Ty::Rec(C::Dyn | C::Arr(El::Dyn, 0)), _) => true,
+        _ => union_args(a, b, false),
+    }
+}
+
+/// Whether `a` and `b` are instances of the same generic union (or lists
+/// of them) whose type arguments differ only where one side's is not
+/// known (`Node[_]` and `Node[Msg]`, either way): laid out the same, the
+/// fields of a type parameter boxed.
+fn unions_alike(a: Ty, b: Ty) -> bool {
+    union_args(a, b, true)
+}
+
+/// [`unions_alike`]; `either`: the argument not known may be on either
+/// side (else only on `a`'s).
+fn union_args(a: Ty, b: Ty, either: bool) -> bool {
+    use mimic_check::types::{El, Ty as C};
+    let unknown = |t: &C| matches!(t, C::Dyn | C::Never);
+    let same = |x: u32, y: u32| {
+        let (ax, ay) = (mimic_check::types::obj_args(x), mimic_check::types::obj_args(y));
+        x != y
+            && mimic_check::types::obj_tid(x) == mimic_check::types::obj_tid(y)
+            && ax.len() == ay.len()
+            && ax.iter().zip(&ay).all(|(p, q)| p == q || unknown(p) || (either && unknown(q)))
+    };
+    match (a, b) {
+        (Ty::Rec(C::Obj(x)), Ty::Rec(C::Obj(y))) | (Ty::List(C::Arr(El::Obj(x), 0)), Ty::List(C::Arr(El::Obj(y), 0))) => same(x, y),
+        _ => false,
+    }
+}
+
 /// The lists of `f` (function `fid`) that live on its stack
 /// ([`crate::escape`]), the purity of what they are lent to asked of the
 /// code generator.
@@ -527,6 +586,16 @@ fn escape(f: &mut Function, fid: FnId, spec: std::rc::Rc<Spec>, hints: &mut dyn 
 /// Whether the old path runs some statements of a block of `body` apart
 /// (see [`crate::Hints::runs_apart`]).
 fn runs_apart(hints: &mut dyn crate::Hints, body: &Block) -> bool {
+    apart_by(body, &mut |stmts| hints.runs_apart(stmts))
+}
+
+/// Whether a block of `body`'s (see [`runs_apart`]) starts a call as a task.
+fn starts_task(hints: &mut dyn crate::Hints, body: &Block) -> bool {
+    apart_by(body, &mut |stmts| hints.starts_task(stmts))
+}
+
+/// Whether `test` holds for the statements of a block of `body`'s.
+fn apart_by(body: &Block, test: &mut dyn FnMut(&[Stmt]) -> bool) -> bool {
     // every block: the body, those of expressions, and the `else` blocks
     // of `let … else` (statements, not expressions), at any depth
     let mut todo: Vec<&Block> = vec![body];
@@ -534,7 +603,7 @@ fn runs_apart(hints: &mut dyn crate::Hints, body: &Block) -> bool {
     while seen < todo.len() {
         let b = todo[seen];
         seen += 1;
-        if hints.runs_apart(&b.stmts) {
+        if test(&b.stmts) {
             return true;
         }
         for st in &b.stmts {
@@ -982,10 +1051,23 @@ impl Lower<'_> {
         let mut fields = Vec::new();
         for (k, x) in args.iter().enumerate() {
             let ft = self.variant_field_ty(tid, inst, vi, k)?;
-            if matches!(x.kind, ExprKind::Named { .. }) || self.ty(x)? != ft {
+            // (`[Attr[_]]` for `[Attr[M]]`, or the other way: an instance
+            // of the same union, its type arguments not all known on one
+            // side, laid out the same, its fields of them boxed)
+            // (one of a type known only when running, `push(attrs,
+            // Prop(…))` onto a `[Attr[_]]`: left to the old path, which
+            // converts it to the field's type)
+            let xt = self.ty(x)?;
+            if matches!(x.kind, ExprKind::Named { .. }) {
                 return None;
             }
-            fields.push(self.expr(r, x)?);
+            fields.push(if xt == ft || unions_alike(xt, ft) {
+                self.expr(r, x)?
+            } else if looser(xt, ft) {
+                self.embed_as(r, x, ft)?
+            } else {
+                return None;
+            });
         }
         let moves = vec![false; fields.len()];
         // (a build of the variant a `match` arm matched on a node the
@@ -1569,7 +1651,13 @@ impl Lower<'_> {
 
     /// The IR type of an expression, from the checker.
     fn ty(&self, e: &Expr) -> Option<Ty> {
-        Ty::of(self.p, *self.spec.exprs.get(&id(e))?)
+        let t = Ty::of(self.p, *self.spec.exprs.get(&id(e))?)?;
+        // (`[]` alone says nothing of its elements: no type of its own, the
+        // list wanted where it stands made, `next: []` in a `with`)
+        if matches!(&e.kind, ExprKind::Array(xs) if xs.is_empty()) && t == Ty::Rec(mimic_check::types::Ty::Arr(mimic_check::types::El::Dyn, 0)) {
+            return None;
+        }
+        Some(t)
     }
 
     /// Whether `name` is read in an `unsafe` block or given to a C
@@ -1619,7 +1707,38 @@ impl Lower<'_> {
         let top = std::mem::replace(&mut self.top, false);
         let mark = self.env.len();
         for (i, s) in stmts.iter().enumerate() {
+            // a run of independent calls the old path runs in parallel
+            // (`let a = count(…)` `let b = count(…)`): each `let` embedded,
+            // the first starting them all, the others taking their results
+            let mut fork = Vec::new();
+            if let Stmt::Let { mutable: false, value, .. } = s
+                && self.inline_depth == 0
+                && self.ctx == 0
+                && self.views.is_empty()
+                && !self.forking.contains(&(value as *const Expr))
+            {
+                let run = self.hints.fork_run(&stmts[i..]);
+                if run.len() >= 2 && std::ptr::eq(run[0], value) {
+                    self.forking.extend(run.iter().copied());
+                    fork = run;
+                }
+            }
             match s {
+                Stmt::Let { name, value, .. } if self.forking.contains(&(value as *const Expr)) => {
+                    let lt = match self.spec.lets.get(&id(s)) {
+                        Some(t) => Ty::of(self.p, *t),
+                        None => self.ty(value),
+                    };
+                    let Some(lt) = lt else {
+                        self.env.truncate(mark);
+                        return None;
+                    };
+                    let Some(v) = self.embed_with(r, value, lt, &fork) else {
+                        self.env.truncate(mark);
+                        return None;
+                    };
+                    self.env.push((name.clone(), v, lt));
+                }
                 // a loop: the IR's, its state the variables it changes
                 Stmt::While { cond, body, span: ws } => match self.while_loop(r, cond, body, *ws, floor) {
                     None => {
@@ -2324,6 +2443,11 @@ impl Lower<'_> {
     /// by the old path where it stands. What a failed lowering emitted is
     /// taken back first, so nothing runs twice.
     fn expr(&mut self, r: &mut Region, e: &Expr) -> Option<Val> {
+        if let Some((t, ty)) = self.tail_as
+            && std::ptr::eq(t, e)
+        {
+            return self.embed_as(r, e, ty);
+        }
         let (mark, env_mark) = (r.insts.len(), self.env.len());
         if let Some(v) = self.lower(r, e) {
             return Some(v);
@@ -3149,6 +3273,12 @@ impl Lower<'_> {
     /// `e` kept whole for the old path, its value converted to `ty` (a
     /// short list in registers put on the heap).
     fn embed_as(&mut self, r: &mut Region, e: &Expr, ty: Ty) -> Option<Val> {
+        self.embed_with(r, e, ty, &[])
+    }
+
+    /// [`Self::embed_as`], starting the calls `fork` (`e` the first) in
+    /// parallel there, as the old path does ([`Op::Embed`]'s `fork`).
+    fn embed_with(&mut self, r: &mut Region, e: &Expr, ty: Ty, fork: &[*const Expr]) -> Option<Val> {
         // (a lambda on its own is a function value: not an IR type anyway)
         if matches!(e.kind, ExprKind::Lambda { .. }) {
             return None;
@@ -3191,10 +3321,30 @@ impl Lower<'_> {
         }
         let read = self.reads(e);
         self.env.truncate(env_mark);
-        let (uses, lazies) = read?;
+        let (mut uses, mut lazies) = read?;
+        // (the other calls started here: what they read too)
+        for &c in fork.iter().filter(|c| !std::ptr::eq(**c, e)) {
+            // SAFETY: the syntax tree outlives the lowering
+            let c = unsafe { &*c };
+            if self.takes_var(c) {
+                self.bail = true;
+                return None;
+            }
+            let (us, ls) = self.reads(c)?;
+            for u in us {
+                if !uses.iter().any(|x| x.0 == u.0) {
+                    uses.push(u);
+                }
+            }
+            for l in ls {
+                if !lazies.iter().any(|x| x.0 == l.0) {
+                    lazies.push(l);
+                }
+            }
+        }
         let moves = vec![false; uses.len()];
         let ctx = self.ctx;
-        Some(self.emit(r, ty, Op::Embed { expr: e as *const Expr, uses, lazies, moves, ctx }, e.span))
+        Some(self.emit(r, ty, Op::Embed { expr: e as *const Expr, uses, lazies, moves, ctx, fork: fork.to_vec() }, e.span))
     }
 
     /// `put(xs, i, x)` or `push(xs, x)` (the prelude's) of a list of i64
