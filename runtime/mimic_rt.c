@@ -328,6 +328,7 @@ int64_t mim_threads = 1;
 static _Thread_local int t_in_parallel = 0;
 extern int32_t mim_fj_open;
 
+static void conv_memo_clear(void); /* (declared for every build: the shutdown calls it, threads or not) */
 #if MIM_THREADS
 #ifdef _WIN32
 typedef SRWLOCK mim_mutex;
@@ -437,7 +438,6 @@ static void stop_in_order(void) {
     if (__atomic_load_n(&g_stop_chunk, __ATOMIC_ACQUIRE) != c) park_forever();
 }
 
-static void conv_memo_clear(void);
 #ifdef _WIN32
 static DWORD WINAPI worker(LPVOID arg)
 #else

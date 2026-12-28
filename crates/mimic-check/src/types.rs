@@ -1301,6 +1301,14 @@ pub fn ann_in(p: &Program, module: ModId, t: &Type) -> Option<Ty> {
     ann_env(p, module, t, &[])
 }
 
+/// Is the record field declared as `ft` one the code generator stores as
+/// bytes ([`set_byte_fields`]: proven to hold bytes only), rather than one
+/// the program declares `[u8]` (onto which `push` of a number that is not
+/// a byte makes a list of i64)?
+pub fn is_byte_field(ft: &Type) -> bool {
+    BYTE_FIELDS.with(|b| b.borrow().contains(&(ft as *const Type as usize)))
+}
+
 /// An annotation's type with type parameters bound by `env` (`T → i64`).
 pub fn ann_env(p: &Program, module: ModId, t: &Type, env: &[(String, Ty)]) -> Option<Ty> {
     let r = ann_env0(p, module, t, env);
@@ -2603,8 +2611,11 @@ impl Walk<'_, '_> {
                 // (widened), whole numbers for `[u8]` (each checked): the
                 // callee compiled for the declaration, the list converted
                 // by this call
+                // (a parameter the code generator stores as bytes is one:
+                // bytes handed to it are not converted)
                 if i < args.len()
                     && let Some(t) = prm.ty.as_ref().and_then(|t| ann_in(self.inf.p, m, t)).map(regs_only)
+                    && let t = as_byte_slot(t, |s| s.params.contains(&(fid, i)))
                     && matches!(
                         (t, args[i]),
                         (Ty::Arr(El::I64 | El::F64, 0), Ty::Arr(El::U8 | El::I32 | El::Int(_), _)) | (Ty::Arr(El::U8, 0), Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _))

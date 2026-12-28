@@ -462,6 +462,19 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                         }
                     }
                 }
+                // (and one read where numbers of eight bytes are stored)
+                for (c, k, e) in elems::outflows(p, &again, &slots.fields) {
+                    if !matches!(again.get(&k).and_then(|s| s.exprs.get(&e)), Some(Ty::Arr(El::U8, _))) {
+                        continue;
+                    }
+                    let dropped = match c {
+                        elems::Cross::Param(f, i) => slots.params.remove(&(f, i)),
+                        elems::Cross::Ret(f) => slots.rets.remove(&f),
+                        elems::Cross::Let(st) => slots.lets.remove(&st),
+                        elems::Cross::RetPart(..) | elems::Cross::Field(..) => false,
+                    };
+                    converting |= dropped;
+                }
                 if converting {
                     continue;
                 }
@@ -5825,7 +5838,10 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             // an array `let` used only inside other array expressions is fused
             // into those uses rather than materialised
+            // (not a list of bytes, `[u8]` from the byte-list facts, made
+            // where it is bound: the fused loops write numbers of eight bytes)
             if let Stmt::Let { name, mutable: false, ty: None, value, .. } = s
+                && !matches!(self.cur_spec.as_ref().and_then(|sp| sp.lets.get(&id(s)).copied()), Some(Ty::Arr(El::U8, _)))
                 && self.lazy_candidate(name, value, &b.stmts[i + 1..], b.tail.as_deref())
             {
                 self.lazies.push((name.clone(), value as *const Expr));

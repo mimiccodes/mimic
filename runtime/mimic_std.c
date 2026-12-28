@@ -1125,6 +1125,20 @@ mim_val *mim_concat_u8_i64s_own(mim_val *xs, const int64_t *ys, int64_t m) {
     return r;
 }
 
+/* push or concat of the m numbers at ys onto a record's field declared or
+ * kept a list of bytes (outside a loop keeping it in registers): bytes when
+ * every number is one; else the list becomes one of i64, as `push` of a
+ * number that is not a byte onto bytes does everywhere */
+mim_val *mim_concat_i64_own(mim_val *xs, const int64_t *ys, int64_t m);
+mim_val *mim_append_u8_i64s_own(mim_val *xs, const int64_t *ys, int64_t m) {
+    uint64_t all = 0;
+    for (int64_t k = 0; k < m; k++) all |= (uint64_t)ys[k];
+    if (all <= 255 || !xs || xs->rank != 1 || (xs->dtype != MIM_U8 && xs->dtype != MIM_I64)) return mim_concat_u8_i64s_own(xs, ys, m);
+    mim_val *w = mim_vec_as(xs, MIM_I64);
+    mim_release(xs);
+    return mim_concat_i64_own(w, ys, m);
+}
+
 mim_val *mim_concat_i64_own(mim_val *xs, const int64_t *ys, int64_t m) {
     if (own_plain(xs) && xs->dtype == MIM_I64) {
         int64_t n = xs->len;

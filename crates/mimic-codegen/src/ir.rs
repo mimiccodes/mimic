@@ -2924,8 +2924,8 @@ impl<'ctx> Cg<'ctx, '_> {
     /// `xs` (the first `count` of them, else all) appended to the owned
     /// list of bytes `list`: held once, of bytes, one dimension, with room,
     /// and every number a byte, stored here; anything else is the
-    /// runtime's mim_concat_u8_i64s_own (which grows, converts, or stops
-    /// the program on a number that is not a byte).
+    /// runtime's mim_append_u8_i64s_own (which grows, or converts: a
+    /// number that is not a byte makes the list one of i64, as `push`'s).
     fn append_u8_inline(&mut self, list: PointerValue<'ctx>, xs: &[IntValue<'ctx>], count: Option<IntValue<'ctx>>) -> R<PointerValue<'ctx>> {
         let (i64t, i32t, i8t) = (self.ctx.i64_type(), self.ctx.i32_type(), self.ctx.i8_type());
         let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
@@ -2995,7 +2995,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(slow_bb);
         let xs_v: Vec<BasicValueEnum<'ctx>> = xs.iter().map(|x| (*x).into()).collect();
         let tmp = self.short_tmp(&xs_v)?;
-        let rf = self.module.get_function("mim_concat_u8_i64s_own").unwrap_or_else(|| self.module.add_function("mim_concat_u8_i64s_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+        let rf = self.module.get_function("mim_append_u8_i64s_own").unwrap_or_else(|| self.module.add_function("mim_append_u8_i64s_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
         let r = self.b.build_call(rf, &[list.into(), tmp.into(), n.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
         let slow_end = self.b.get_insert_block().unwrap();
         self.b.build_unconditional_branch(done).s()?;
@@ -4170,8 +4170,11 @@ impl<'ctx> Cg<'ctx, '_> {
         for (k, t) in tys.iter().enumerate() {
             out.push(match self.raw_field(tid, None, k) {
                 Some(el) => RegKind::Num(el, *t),
-                // (or of bytes: `reg_u8` while it is changed)
-                None if *t == Ty::Arr(El::I64, 0) || *t == Ty::Arr(El::U8, 0) => RegKind::List,
+                // (or of bytes: `reg_u8` while it is changed; only one the
+                // compiler proved holds bytes, not one declared `[u8]`,
+                // where a `push` of a number that is not a byte makes a
+                // list of i64)
+                None if *t == Ty::Arr(El::I64, 0) || (*t == Ty::Arr(El::U8, 0) && mimic_check::types::is_byte_field(&fs[k].1)) => RegKind::List,
                 None => return None,
             });
         }
