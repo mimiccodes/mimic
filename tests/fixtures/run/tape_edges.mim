@@ -1,0 +1,30 @@
+// A stack of 8 numbers held in registers, read and written at a running
+// index by a small interpreter whose loop calls nothing: kept in one stack
+// slot in an optimised build, a block entering the loop's phis with the
+// same empty stack on more than one edge included. The same results as a
+// debug build.
+module main
+
+type M = { pc: i64, sp: i64, n: i64, st: [i64] }
+
+fn step(m: M, code: [i64]) -> M {
+    let op = code[m.pc % ≢ code]
+    if op == 0 and m.sp < 8 { { m with pc: m.pc + 1, sp: m.sp + 1, n: m.n + 1, st: put(m.st, m.sp, m.pc % 7) } }
+    else if op == 1 and m.sp >= 2 { { m with pc: m.pc + 1, sp: m.sp - 1, n: m.n + 1, st: put(m.st, m.sp - 2, m.st[m.sp - 2] + m.st[m.sp - 1]) } }
+    else if op == 2 and m.sp >= 2 { { m with pc: m.pc + 1, sp: m.sp - 1, n: m.n + 1, st: put(m.st, m.sp - 2, (m.st[m.sp - 2] * m.st[m.sp - 1]) % 1000) } }
+    else if op == 3 and m.sp >= 1 { { m with pc: m.pc + 1, sp: m.sp - 1, n: m.n + 1 } }
+    else if m.sp >= 7 { { m with pc: m.pc + 1, sp: 1, n: m.n + 1 } }
+    else { { m with pc: m.pc + 1, n: m.n + 1 } }
+}
+
+fn run(code: [i64], steps: i64) -> M {
+    let start = M { pc: 0, sp: 0, n: 0, st: ⍳ 8 ¨ (_ => 0) }
+    start ▷ settle(m => step(m, code), m => m.n >= steps)
+}
+
+fn main() {
+    let a = run([0 0 1 0 2 0 0 1 4 3], 100000)
+    print("{a.n} {a.sp} {a.st}")
+    let b = run([0 0 0 2 1 4], 77777)
+    print("{b.n} {b.sp} {b.st}")
+}

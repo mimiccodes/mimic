@@ -1717,6 +1717,13 @@ const DYN_IN_MEMORY: u32 = 8;
 /// keep it (`lend_on_stack`): a longer one is made on the heap.
 const LEND_SHORT: u64 = 64;
 
+/// Whether typed reads check their list's kind (`MIMIC_KIND_CHECK=0`: not,
+/// to measure).
+fn kind_checks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_KIND_CHECK").as_deref() != Ok("0"))
+}
+
 fn fixed(t: Ty) -> Option<(El, u32)> {
     match t {
         Ty::Arr(el, n) if types::reg_el(el) && n > 0 && n as usize <= types::MAX_FIXED => Some((el, n)),
@@ -10164,7 +10171,7 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         let want = self.kind_want(el);
         let b = &self.b;
-        let ok_k = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
+        let ok_k = if kind_checks() { b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()? } else { self.ctx.bool_type().const_int(1, false) };
         // one unsigned compare checks 0 <= i < len
         let ok_i = b.build_int_compare(IntPredicate::ULT, i, len, "").s()?;
         let go = b.build_and(ok_k, ok_i, "").s()?;
