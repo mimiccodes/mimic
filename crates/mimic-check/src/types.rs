@@ -679,6 +679,25 @@ thread_local! {
     /// The code generator's byte slots (see [`ByteSlots`]), for its own
     /// second inference only.
     static BYTE_SLOTS: std::cell::RefCell<Option<ByteSlots>> = const { std::cell::RefCell::new(None) };
+    /// The declared types (by address, in the program's type declarations)
+    /// of the record fields the code generator stores as bytes: while it
+    /// compiles a program (see [`set_byte_fields`]).
+    static BYTE_FIELDS: std::cell::RefCell<HashSet<usize>> = std::cell::RefCell::new(HashSet::new());
+}
+
+/// The record fields of `fields` (type, position) read as `[u8]` wherever
+/// their declared type is resolved ([`ann_env`]), until set again: by the
+/// code generator, for its second inference and for the code it makes
+/// after it. An empty set turns it off.
+pub fn set_byte_fields(p: &Program, fields: &HashSet<(u32, usize)>) {
+    let addrs: HashSet<usize> = fields
+        .iter()
+        .filter_map(|(t, k)| match &p.types.get(*t as usize)?.decl.kind {
+            TypeKind::Record(fs) => fs.get(*k).map(|(_, ft, _)| ft as *const Type as usize),
+            TypeKind::Union(_) => None,
+        })
+        .collect();
+    BYTE_FIELDS.with(|b| *b.borrow_mut() = addrs);
 }
 
 /// Lists of whole numbers the code generator proved to hold bytes only
@@ -698,19 +717,28 @@ pub struct ByteSlots {
     pub rets: HashSet<FnId>,
     /// a list part of a function's tuple result (function, position)
     pub ret_parts: HashSet<(FnId, usize)>,
+    /// a list field of a record type (type, position)
+    pub fields: HashSet<(u32, usize)>,
+    /// `concat`s (by expression) of lists of whole numbers proven to give
+    /// bytes only: one of bytes and one of i64 gives bytes (each number
+    /// narrowed where it is copied), not a list of i64
+    pub concats: HashSet<usize>,
 }
 
 impl ByteSlots {
     pub fn is_empty(&self) -> bool {
-        self.lets.is_empty() && self.params.is_empty() && self.rets.is_empty() && self.ret_parts.is_empty()
+        self.lets.is_empty() && self.params.is_empty() && self.rets.is_empty() && self.ret_parts.is_empty() && self.fields.is_empty()
     }
 }
 
 /// [`infer`] with the code generator's byte slots taken as declared `[u8]`.
 pub fn infer_with_bytes(p: &Program, roots: &[Key], slots: ByteSlots) -> TypeInfo {
+    let before = BYTE_FIELDS.with(|b| b.borrow().clone());
+    set_byte_fields(p, &slots.fields);
     BYTE_SLOTS.with(|b| *b.borrow_mut() = Some(slots));
     let r = infer(p, roots);
     BYTE_SLOTS.with(|b| *b.borrow_mut() = None);
+    BYTE_FIELDS.with(|b| *b.borrow_mut() = before);
     r
 }
 
@@ -1275,6 +1303,15 @@ pub fn ann_in(p: &Program, module: ModId, t: &Type) -> Option<Ty> {
 
 /// An annotation's type with type parameters bound by `env` (`T → i64`).
 pub fn ann_env(p: &Program, module: ModId, t: &Type, env: &[(String, Ty)]) -> Option<Ty> {
+    let r = ann_env0(p, module, t, env);
+    // (a record field the code generator stores as bytes)
+    if r == Some(Ty::Arr(El::I64, 0)) && BYTE_FIELDS.with(|b| !b.borrow().is_empty() && b.borrow().contains(&(t as *const Type as usize))) {
+        return Some(Ty::Arr(El::U8, 0));
+    }
+    r
+}
+
+fn ann_env0(p: &Program, module: ModId, t: &Type, env: &[(String, Ty)]) -> Option<Ty> {
     if let Type::Named(n, _) = t
         && let Some((_, b)) = env.iter().find(|(m, _)| m == n)
     {
@@ -2431,6 +2468,9 @@ impl Walk<'_, '_> {
                         // concat of two lists of one kind of number: that
                         // kind of list (the runtime copies them as they are)
                         ("concat", [Ty::Arr(e1 @ (El::I64 | El::F64 | El::Bool | El::U8), _), Ty::Arr(e2, _)]) if e1 == e2 => return Ty::Arr(*e1, 0),
+                        // (the code generator's: one of bytes and one of i64
+                        // whose numbers it proved bytes, `ByteSlots::concats`)
+                        ("concat", [Ty::Arr(El::U8, _), Ty::Arr(El::I64, _)] | [Ty::Arr(El::I64, _), Ty::Arr(El::U8, _)]) if BYTE_SLOTS.with(|b| b.borrow().as_ref().is_some_and(|s| s.concats.contains(&at))) => return Ty::Arr(El::U8, 0),
                         // and of two lists of the same kind of rows
                         ("concat", [Ty::Arr(e1 @ El::Rows(_), _), Ty::Arr(e2, _)]) if e1 == e2 => return Ty::Arr(*e1, 0),
                         // concat(a, b, axis: k) of two lists of the same kind of

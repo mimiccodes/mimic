@@ -64,12 +64,19 @@ pub(crate) enum FKey {
     Step(usize),
     /// a `let` of a list (by statement), as the code generator binds it
     Let(usize),
+    /// a whole-number field of a record type of the program's own (its
+    /// values, as `Field` for lists: from every literal and `with`)
+    NumField(u32, usize),
 }
 
 /// The facts, by key.
 #[derive(Default)]
 pub(crate) struct Elems {
     pub(crate) facts: HashMap<FKey, E>,
+    /// the prelude's `concat`s of two lists of whole numbers proven to
+    /// give bytes only (by expression): one of bytes and one of i64 gives
+    /// bytes in the code generator's second inference
+    pub(crate) concats: HashSet<usize>,
 }
 
 impl Elems {
@@ -80,8 +87,8 @@ impl Elems {
     /// The lists of whole numbers proven to hold bytes only (every value
     /// made or handed there 0 … 255): `let`s, parameters, results and the
     /// list parts of tuple results, of the types `specs` gives them.
-    pub(crate) fn byte_slots(&self, specs: &HashMap<Key, Rc<Spec>>) -> mimic_check::types::ByteSlots {
-        let mut out = mimic_check::types::ByteSlots::default();
+    pub(crate) fn byte_slots(&self, p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> mimic_check::types::ByteSlots {
+        let mut out = mimic_check::types::ByteSlots { concats: self.concats.clone(), ..Default::default() };
         let byte = |k: FKey| matches!(self.facts.get(&k), Some(E::R(lo, hi)) if *lo >= 0 && *hi <= 255);
         // (a slot every specialisation of its function types as a list of
         // whole numbers)
@@ -113,8 +120,18 @@ impl Elems {
                 FKey::Ret(f) if all_ints(f, &|s| Some(s.ret)) => {
                     out.rets.insert(f);
                 }
-                // (a list part of a tuple result: not yet, nothing converts a
-                // part where it is returned)
+                FKey::RetPart(f, j) if all_ints(f, &|s| match s.ret {
+                    Ty::Tup(t) => tuple_elems(t).get(j).copied(),
+                    _ => None,
+                }) =>
+                {
+                    out.ret_parts.insert((f, j));
+                }
+                // a list field declared `[i64]` of the program's own record
+                // type (the facts of any other are unknown already)
+                FKey::Field(t, k) if p.types.get(t as usize).is_some_and(|d| d.decl.params.is_empty() && matches!(&d.decl.kind, mimic_syntax::ast::TypeKind::Record(fs) if fs.get(k).is_some_and(|(_, ft, _)| mimic_check::types::ann_in(p, d.module, ft) == Some(Ty::Arr(El::I64, 0))))) => {
+                    out.fields.insert((t, k));
+                }
                 _ => {}
             }
         }
@@ -133,6 +150,8 @@ enum Bind {
     List(E),
     /// a name bound to something else (it hides an outer name)
     Other,
+    /// a `let mut` variable: never narrowed, nor its fields
+    Mut,
 }
 
 struct Walk<'a> {
@@ -147,6 +166,12 @@ struct Walk<'a> {
     module: usize,
     spec: &'a Spec,
     specs: &'a HashMap<Key, Rc<Spec>>,
+    /// the functions that added to each fact (their comparisons' numbers
+    /// are where a growing fact is tried first: see [`analyse`])
+    writers: HashMap<FKey, HashSet<FnId>>,
+    /// the prelude's `concat`s of two lists of whole numbers that give
+    /// bytes only (by expression)
+    concats: HashSet<usize>,
 }
 
 const DEPTH: u32 = 4;
@@ -155,6 +180,54 @@ impl Walk<'_> {
     fn add(&mut self, k: FKey, e: E) {
         let cur = self.new.get(&k).copied().unwrap_or(E::Bot);
         self.new.insert(k, cur.join(e));
+        self.writers.entry(k).or_default().insert(self.fid);
+    }
+
+    /// The key a narrowed field of a variable is kept under in `env`
+    /// (`s.run`): of an immutable variable only (a record never changes).
+    fn field_key(base: &Expr, name: &str, env: &[(String, Bind)]) -> Option<String> {
+        let ExprKind::Path(p) = &base.kind else { return None };
+        if p.len() != 1 || matches!(Self::lookup(env, &p[0]), None | Some(Bind::Mut)) {
+            return None;
+        }
+        Some(format!("{}.{name}", p[0]))
+    }
+
+    /// A field's range narrowed by a condition, when bound after its
+    /// variable last was (a later `let s` hides it).
+    fn narrowed_field(base: &Expr, name: &str, env: &[(String, Bind)]) -> Option<E> {
+        let key = Self::field_key(base, name, env)?;
+        let ExprKind::Path(p) = &base.kind else { return None };
+        let at = env.iter().rposition(|(m, _)| *m == key)?;
+        let var = env.iter().rposition(|(m, _)| *m == p[0])?;
+        match &env[at].1 {
+            Bind::Num(r) if at > var => Some(*r),
+            _ => None,
+        }
+    }
+
+    /// The range of a whole-number field read, `s.run`: what a condition
+    /// left it, else its type's fact.
+    fn num_field(&self, e: &Expr, base: &Expr, name: &str, env: &[(String, Bind)]) -> E {
+        if self.ty(e) != Ty::I64 {
+            return E::Top;
+        }
+        if let Some(r) = Self::narrowed_field(base, name, env) {
+            return r;
+        }
+        match self.ty(base) {
+            Ty::Obj(t) if self.own_type(obj_tid(t) as u32) => match self.p.types.get(obj_tid(t)).and_then(|d| d.field_index(name)) {
+                Some(k) => self.fact(FKey::NumField(obj_tid(t) as u32, k)),
+                None => E::Top,
+            },
+            _ => E::Top,
+        }
+    }
+
+    /// A record type of the program's own package that only its literals
+    /// and `with`s make (not a decoder's, not one handed to or from C).
+    fn own_type(&self, t: u32) -> bool {
+        !self.open_types.contains(&t) && self.p.types.get(t as usize).is_some_and(|d| d.is_record() && self.p.mods[d.module].package == self.p.root_package)
     }
 
     fn fact(&self, k: FKey) -> E {
@@ -219,6 +292,8 @@ impl Walk<'_> {
                 Some(Bind::Num(r)) => Some((p[0].clone(), *r)),
                 _ => None,
             },
+            // (a field of an immutable record variable: `s.run > 0`)
+            ExprKind::Field { base, name } if self.ty(x) == Ty::I64 => Self::field_key(base, name, env).map(|k| (k, self.num(x, env, depth))),
             _ => None,
         };
         let (name, cur, op, other) = match (var(lhs), var(rhs)) {
@@ -242,6 +317,7 @@ impl Walk<'_> {
                 BinOp::Gt => BinOp::Le,
                 BinOp::Ge => BinOp::Lt,
                 BinOp::Ne => BinOp::Eq,
+                BinOp::Eq => BinOp::Ne,
                 _ => return Vec::new(),
             }
         };
@@ -251,6 +327,10 @@ impl Walk<'_> {
             BinOp::Gt => (lo.max(cl.saturating_add(1)), hi),
             BinOp::Ge => (lo.max(cl), hi),
             BinOp::Eq => (lo.max(cl), hi.min(ch)),
+            // (`x != c` at an end of x's range: one fewer there, as a
+            // counter `run` that is never 62 where it is kept)
+            BinOp::Ne if cl == ch && lo == cl && hi != cl => (lo + 1, hi),
+            BinOp::Ne if cl == ch && hi == cl && lo != cl => (lo, hi - 1),
             _ => return Vec::new(),
         };
         let r = if lo > hi {
@@ -299,6 +379,7 @@ impl Walk<'_> {
                 E::of(binary(*op, opt(a), opt(b)))
             }
             ExprKind::Index { base, .. } => self.list(base, env, depth),
+            ExprKind::Field { base, name } => self.num_field(e, base, name, env),
             ExprKind::Prim { prim: Prim::Len, .. } => E::R(0, i64::MAX),
             ExprKind::Block(b) => self.block_num(b, env, depth),
             ExprKind::If { cond, then, els: Some(els) } => self.block_num(then, &self.branch_env(cond, env, true, depth), depth).join(self.num(els, &self.branch_env(cond, env, false, depth), depth)),
@@ -330,7 +411,7 @@ impl Walk<'_> {
     }
 
     fn shallow(&self) -> Walk<'_> {
-        Walk { p: self.p, old: self.old, new: HashMap::new(), open_fns: self.open_fns, open_types: self.open_types, fid: self.fid, module: self.module, spec: self.spec, specs: self.specs }
+        Walk { p: self.p, old: self.old, new: HashMap::new(), open_fns: self.open_fns, open_types: self.open_types, fid: self.fid, module: self.module, spec: self.spec, specs: self.specs, writers: HashMap::new(), concats: HashSet::new() }
     }
 
     /// What the parameter of `xs ¨ (x => …)` takes: `⍳ n`'s numbers, or a
@@ -378,7 +459,7 @@ impl Walk<'_> {
         match s {
             Stmt::Let { name, mutable, value, .. } => {
                 let b = if *mutable {
-                    Bind::Other
+                    Bind::Mut
                 } else {
                     match self.ty(value) {
                         Ty::I64 => Bind::Num(self.num(value, env, depth)),
@@ -485,6 +566,12 @@ impl Walk<'_> {
             // a part or a selection of a list: its numbers (`xs ⌿ counts`,
             // `xs ↑ n`, `xs ↓ n`)
             ExprKind::Prim { prim: Prim::Keep | Prim::Take | Prim::Drop, args } if args.len() == 2 && int_list(self.ty(&args[0])) => self.list(&args[0], env, depth),
+            // `x ⥊ dims`: x's numbers, repeated (`0 ⥊ [64]`)
+            ExprKind::Prim { prim: Prim::Reshape, args } if args.len() == 2 => match self.ty(&args[0]) {
+                Ty::I64 => self.num(&args[0], env, depth),
+                t if int_list(t) => self.list(&args[0], env, depth),
+                _ => E::Top,
+            },
             // `xs ¨ f` of a function of one number: its body, its parameter
             // the numbers of `xs` (as a call of it is followed)
             ExprKind::Prim { prim: Prim::Each, args } if args.len() == 2 && matches!(args[1].kind, ExprKind::Path(_)) && depth > 0 => {
@@ -641,6 +728,15 @@ impl Walk<'_> {
                 for a in args {
                     self.visit(a, env);
                 }
+                // (a `concat` giving bytes: see `Elems::concats`)
+                if args.len() == 2
+                    && matches!(&callee.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == "concat" && Self::lookup(env, &p[0]).is_none())
+                    && self.callee(callee, env).is_none_or(|f| self.p.mods[self.p.fns[f].module].package != self.p.root_package)
+                    && args.iter().all(|a| int_list(self.ty(a)))
+                    && matches!(self.list(e, env, DEPTH), E::R(lo, hi) if lo >= 0 && hi <= 255)
+                {
+                    self.concats.insert(id(e));
+                }
                 if let Some(f) = self.callee(callee, env) {
                     if let Some(k) = self.spec.calls.get(&id(e)) {
                         for (i, a) in args.iter().enumerate() {
@@ -686,8 +782,11 @@ impl Walk<'_> {
                     Some(t) if self.p.types.get(t as usize).is_some_and(|d| d.is_record()) => {
                         for (name, v, _) in fields {
                             if let Some(k) = self.p.types[t as usize].field_index(name) {
-                                let r = if int_list(self.ty(v)) { self.list(v, env, DEPTH) } else { E::Top };
+                                // (`out: []`, of no element type of its own: no numbers)
+                                let r = if int_list(self.ty(v)) || matches!(&v.kind, ExprKind::Array(xs) if xs.is_empty()) { self.list(v, env, DEPTH) } else { E::Top };
                                 self.add(FKey::Field(t, k), r);
+                                let n = if self.ty(v) == Ty::I64 { self.num(v, env, DEPTH) } else { E::Top };
+                                self.add(FKey::NumField(t, k), n);
                             }
                         }
                     }
@@ -697,6 +796,7 @@ impl Walk<'_> {
                             for (t, d) in self.p.types.iter().enumerate() {
                                 if let Some(k) = d.field_index(name) {
                                     self.add(FKey::Field(t as u32, k), E::Top);
+                                    self.add(FKey::NumField(t as u32, k), E::Top);
                                 }
                             }
                         }
@@ -985,7 +1085,65 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
         if matches!(&f.kind, FnKind::User(d) if d.export_c) {
             open_fns.insert(i);
         }
+        // (a record handed to or from C, or made by the runtime: its
+        // fields are not only what literals and `with`s write)
+        let mut names = Vec::new();
+        match &f.kind {
+            FnKind::User(d) if d.export_c => {
+                d.params.iter().filter_map(|q| q.ty.as_ref()).for_each(|t| type_names(t, &mut names));
+                d.ret.iter().for_each(|t| type_names(t, &mut names));
+            }
+            FnKind::Extern { decl, .. } => {
+                decl.params.iter().for_each(|(_, t)| type_names(t, &mut names));
+                decl.ret.iter().for_each(|t| type_names(t, &mut names));
+            }
+            _ => {}
+        }
+        for name in names {
+            let path: Vec<String> = name.split("::").map(str::to_string).collect();
+            if let Ok(Resolved::Type(t)) = p.resolve(f.module, &path) {
+                open_types.insert(t as u32);
+            }
+        }
     }
+    // the numbers each function tests equal or not (`run == 62`), one
+    // either side too: where a fact it adds to that is still growing is tried
+    // first, so a counter reset at 62 is found to stay at 0 … 61
+    let mut marks: HashMap<FnId, Vec<i64>> = HashMap::new();
+    for (i, f) in p.fns.iter().enumerate() {
+        if let FnKind::User(d) = &f.kind {
+            let b = Expr { kind: ExprKind::Block(d.body.clone()), span: d.body.span };
+            let mut out = Vec::new();
+            b.walk(&mut |e| {
+                // (`<` and the like narrow a branch whatever the range,
+                // so a fact stops growing at them by itself; `==` and `!=`
+                // only at an end of the range)
+                if let ExprKind::Binary { op: BinOp::Eq | BinOp::Ne, lhs, rhs } = &e.kind {
+                    for x in [lhs, rhs] {
+                        let c = match &x.kind {
+                            ExprKind::Int(c) => Some(*c),
+                            ExprKind::Unary { op: UnOp::Neg, expr } => match expr.kind {
+                                ExprKind::Int(c) => c.checked_neg(),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(c) = c {
+                            out.extend([c.saturating_sub(1), c, c.saturating_add(1)]);
+                        }
+                    }
+                }
+            });
+            out.sort_unstable();
+            out.dedup();
+            marks.insert(i, out);
+        }
+    }
+    let mut writers: HashMap<FKey, HashSet<FnId>> = HashMap::new();
+    let mut concats: HashSet<usize> = HashSet::new();
+    // (how often each fact was widened to a function's number: a few
+    // times, then to the fixed bounds only, so the rounds stay few)
+    let mut tried: HashMap<FKey, u32> = HashMap::new();
     // (the order does not matter: facts only join)
     let keys: Vec<&Key> = specs.keys().filter(|k| matches!(p.fns[k.0].kind, FnKind::User(_))).collect();
     let mut facts: HashMap<FKey, E> = HashMap::new();
@@ -995,7 +1153,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
         for k in &keys {
             let FnKind::User(d) = &p.fns[k.0].kind else { continue };
             let spec = &specs[*k];
-            let mut w = Walk { p, old: &facts, new: std::mem::take(&mut new), open_fns: &open_fns, open_types: &open_types, fid: k.0, module: p.fns[k.0].module, spec, specs };
+            let mut w = Walk { p, old: &facts, new: std::mem::take(&mut new), open_fns: &open_fns, open_types: &open_types, fid: k.0, module: p.fns[k.0].module, spec, specs, writers: std::mem::take(&mut writers), concats: std::mem::take(&mut concats) };
             let mut env: Vec<(String, Bind)> = Vec::new();
             for (i, prm) in d.params.iter().enumerate() {
                 let t = spec.params.get(i).copied().unwrap_or(Ty::Dyn);
@@ -1027,11 +1185,15 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
                 }
             }
             new = w.new;
+            writers = w.writers;
+            concats = w.concats;
         }
         for t in &open_types {
             for k in 0..64 {
-                if new.contains_key(&FKey::Field(*t, k)) {
-                    new.insert(FKey::Field(*t, k), E::Top);
+                for key in [FKey::Field(*t, k), FKey::NumField(*t, k)] {
+                    if new.contains_key(&key) {
+                        new.insert(key, E::Top);
+                    }
                 }
             }
         }
@@ -1041,8 +1203,28 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
         if round >= 4 {
             for (k, v) in new.iter_mut() {
                 if let (Some(E::R(ol, oh)), E::R(nl, nh)) = (facts.get(k).copied(), *v) {
-                    let lo = if nl < ol { LOWS.iter().copied().find(|&b| b <= nl) } else { Some(ol) };
-                    let hi = if nh > oh { HIGHS.iter().copied().find(|&b| b >= nh) } else { Some(oh) };
+                    // (the nearest of its writers' numbers past the new
+                    // end, when nearer than the fixed bound)
+                    let n = tried.entry(*k).or_insert(0);
+                    let own: Vec<i64> = if *n < 3 { writers.get(k).into_iter().flatten().filter_map(|f| marks.get(f)).flatten().copied().collect() } else { Vec::new() };
+                    let mut moved = false;
+                    let lo = if nl < ol {
+                        moved = true;
+                        let fixed = LOWS.iter().copied().find(|&b| b <= nl);
+                        own.iter().copied().filter(|&b| b <= nl).max().into_iter().chain(fixed).max()
+                    } else {
+                        Some(ol)
+                    };
+                    let hi = if nh > oh {
+                        moved = true;
+                        let fixed = HIGHS.iter().copied().find(|&b| b >= nh);
+                        own.iter().copied().filter(|&b| b >= nh).min().into_iter().chain(fixed).min()
+                    } else {
+                        Some(oh)
+                    };
+                    if moved {
+                        *n += 1;
+                    }
                     *v = match (lo, hi) {
                         (Some(l), Some(h)) => E::R(l, h),
                         _ => E::Top,
@@ -1057,6 +1239,8 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
             break;
         }
         facts = new;
+        // (each round's own: the last round's are of the facts settled)
+        concats.clear();
     }
     if !settled {
         return Elems::default();
@@ -1070,6 +1254,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
                 FKey::Param(f, i) => format!("param {} #{i}: {v:?}", name(*f)),
                 FKey::Num(f, i) => format!("number {} #{i}: {v:?}", name(*f)),
                 FKey::Field(t, k) => format!("field {}.{k}: {v:?}", p.types.get(*t as usize).map_or("?", |d| d.name.as_str())),
+                FKey::NumField(t, k) => format!("number field {}.{k}: {v:?}", p.types.get(*t as usize).map_or("?", |d| d.name.as_str())),
                 FKey::Ret(f) => format!("result {}: {v:?}", name(*f)),
                 FKey::RetPart(f, k) => format!("result {} part {k}: {v:?}", name(*f)),
                 FKey::Let(_) | FKey::Step(_) => String::new(),
@@ -1081,7 +1266,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
             eprintln!("mimic: elems: {l}");
         }
     }
-    Elems { facts }
+    Elems { facts, concats }
 }
 
 /// Where a list crosses into a slot: a call's argument into a parameter, a
@@ -1093,6 +1278,11 @@ pub(crate) enum Cross {
     Ret(FnId),
     /// a `let`'s value (keyed by the statement, as the checker's lets)
     Let(usize),
+    /// part `k` of a function's tuple result (the whole tuple crossing)
+    RetPart(FnId, usize),
+    /// a value written into a record's field (type, position): in a
+    /// literal or a `with`
+    Field(u32, usize),
 }
 
 /// Every crossing of `specs`, with the specialisation it is in and the
@@ -1133,13 +1323,47 @@ pub(crate) fn crossings(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Vec<(Cro
                         }
                     }
                 }
+                ExprKind::Record { fields, .. } | ExprKind::With { fields, .. } => {
+                    let tid = match (s.exprs.get(&id(e)), &e.kind) {
+                        (Some(Ty::Obj(t)), _) => Some(obj_tid(*t)),
+                        (_, ExprKind::Record { path, .. }) => match p.resolve(p.fns[k.0].module, path) {
+                            Ok(Resolved::Type(t)) => Some(t),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    for (name, v, _) in fields {
+                        // (`out: []` is made as the field's list)
+                        if matches!(&v.kind, ExprKind::Array(xs) if xs.is_empty()) {
+                            continue;
+                        }
+                        match tid.and_then(|t| Some((t, p.types.get(t)?.field_index(name)?))) {
+                            Some((t, j)) => out.push((Cross::Field(t as u32, j), k.clone(), id(v))),
+                            // (a record of a type not known: every field so named)
+                            None => {
+                                for (t, d) in p.types.iter().enumerate() {
+                                    if let Some(j) = d.field_index(name) {
+                                        out.push((Cross::Field(t as u32, j), k.clone(), usize::MAX));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 ExprKind::If { then, .. } => scan(then, &mut rets, &mut lets),
                 ExprKind::Block(b) | ExprKind::Unsafe(b) => scan(b, &mut rets, &mut lets),
                 _ => {}
             }
         });
+        let parts = match s.ret {
+            Ty::Tup(t) => tuple_elems(t).len(),
+            _ => 0,
+        };
         for r in rets {
             out.push((Cross::Ret(k.0), k.clone(), r));
+            for j in 0..parts {
+                out.push((Cross::RetPart(k.0, j), k.clone(), r));
+            }
         }
         for (st, v) in lets {
             out.push((Cross::Let(st), k.clone(), v));

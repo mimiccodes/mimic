@@ -223,6 +223,16 @@ pub fn plan(p: &Program, settings: &Settings) -> R<Vec<Decision>> {
     r.map(|_| log)
 }
 
+/// Turns the record fields stored as bytes off when a compile ends, however
+/// it ends.
+struct ByteFieldsOff<'a>(&'a Program);
+
+impl Drop for ByteFieldsOff<'_> {
+    fn drop(&mut self) {
+        types::set_byte_fields(self.0, &HashSet::new());
+    }
+}
+
 pub fn compile(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>, net_out: Option<&Path>) -> R<Vec<std::path::PathBuf>> {
     compile_inner(p, settings, obj, ir, net_out, false)
 }
@@ -351,13 +361,22 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     }
     let mut specs: HashMap<Key, Rc<Spec>> = tinfo.specs.into_iter().map(|(k, s)| (k, Rc::new(s))).collect();
     let mut elems = if settings.opt_level >= 2 { elems::analyse(p, &specs) } else { elems::Elems::default() };
+    // (record fields stored as bytes, below: for this compile only)
+    let _byte_fields = ByteFieldsOff(p);
     // lists of whole numbers proven to hold bytes only: typed `[u8]` for
     // this compile (stored as bytes, read as the same numbers), by a second
     // inference, run only when there are some (MIMIC_BYTE_LISTS=0: none)
     if settings.opt_level >= 2 && std::env::var("MIMIC_BYTE_LISTS").map_or(true, |v| v != "0") {
-        let mut slots = elems.byte_slots(&specs);
+        let mut slots = elems.byte_slots(p, &specs);
         if std::env::var("MIMIC_ELEMS").is_ok() {
-            eprintln!("mimic: byte lists: {} lets, parameters {:?}, results {:?}", slots.lets.len(), slots.params.iter().map(|(f, i)| format!("{}#{i}", p.fn_path(*f).join("::"))).collect::<Vec<_>>(), slots.rets.iter().map(|f| p.fn_path(*f).join("::")).collect::<Vec<_>>());
+            eprintln!(
+                "mimic: byte lists: {} lets, parameters {:?}, results {:?}, result parts {:?}, fields {:?}",
+                slots.lets.len(),
+                slots.params.iter().map(|(f, i)| format!("{}#{i}", p.fn_path(*f).join("::"))).collect::<Vec<_>>(),
+                slots.rets.iter().map(|f| p.fn_path(*f).join("::")).collect::<Vec<_>>(),
+                slots.ret_parts.iter().map(|(f, j)| format!("{}.{j}", p.fn_path(*f).join("::"))).collect::<Vec<_>>(),
+                slots.fields.iter().map(|(t, k)| format!("{}.{k}", p.types[*t as usize].name)).collect::<Vec<_>>()
+            );
         }
         // (four times at most: a function the bytes made less typed, a
         // list of bytes met by one of i64 in a `concat`, has its slots
@@ -400,10 +419,30 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                         elems::Cross::Param(f, i) => slots.params.contains(&(f, i)),
                         elems::Cross::Ret(f) => slots.rets.contains(&f),
                         elems::Cross::Let(st) => slots.lets.contains(&st),
+                        elems::Cross::RetPart(f, j) => slots.ret_parts.contains(&(f, j)),
+                        elems::Cross::Field(t, j) => slots.fields.contains(&(t, j)),
                     };
-                    if slotted && !matches!(again.get(&k).and_then(|s| s.exprs.get(&e)), Some(Ty::Arr(El::U8, _))) {
+                    let given = again.get(&k).and_then(|s| s.exprs.get(&e)).copied();
+                    let bytes = match c {
+                        // (the tuple returned: its part)
+                        elems::Cross::RetPart(_, j) => match given {
+                            Some(Ty::Tup(t)) => matches!(types::tuple_elems(t).get(j), Some(Ty::Arr(El::U8, _))),
+                            _ => false,
+                        },
+                        _ => matches!(given, Some(Ty::Arr(El::U8, _))),
+                    };
+                    if slotted && !bytes {
+                        if std::env::var("MIMIC_ELEMS").is_ok() {
+                            eprintln!("mimic: byte lists: {c:?} given {} in {}", given.map_or("?".into(), |t| types::show(p, t)), p.fn_path(k.0).join("::"));
+                        }
                         converting = true;
                         match c {
+                            elems::Cross::RetPart(f, j) => {
+                                slots.ret_parts.remove(&(f, j));
+                            }
+                            elems::Cross::Field(t, j) => {
+                                slots.fields.remove(&(t, j));
+                            }
                             elems::Cross::Param(f, i) => {
                                 slots.params.remove(&(f, i));
                             }
@@ -420,8 +459,27 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                     continue;
                 }
                 specs = again;
+                // (the fields stay bytes for the code made from these types)
+                types::set_byte_fields(p, &slots.fields);
                 elems = elems::analyse(p, &specs);
                 break;
+            }
+            if std::env::var("MIMIC_ELEMS").is_ok() {
+                eprintln!("mimic: byte lists: less typed: {:?}", worse_fns.iter().map(|f| p.fn_path(*f).join("::")).collect::<Vec<_>>());
+                for f in &worse_fns {
+                    if let mimic_check::FnKind::User(d) = &p.fns[*f].kind {
+                        let b = mimic_syntax::ast::Expr { kind: mimic_syntax::ast::ExprKind::Block(d.body.clone()), span: d.body.span };
+                        let _ = b;
+                        d.body.walk(&mut |e| {
+                            let k = mimic_check::types::id(e);
+                            let was = specs.iter().filter(|(kk, _)| kk.0 == *f).find_map(|(_, s)| s.exprs.get(&k).copied());
+                            let now = again.specs.iter().filter(|(kk, _)| kk.0 == *f).find_map(|(_, s)| s.exprs.get(&k).copied());
+                            if matches!(now, Some(Ty::Dyn | Ty::Arr(El::Dyn, _))) && !matches!(was, Some(Ty::Dyn | Ty::Arr(El::Dyn, _))) {
+                                eprintln!("mimic: byte lists:   {}:{} was {:?} now {:?}", e.span.line, e.span.col, was, now);
+                            }
+                        });
+                    }
+                }
             }
             for k in worse {
                 if let Some(s) = specs.get(k) {
@@ -429,10 +487,14 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                 }
                 slots.params.retain(|(f, _)| *f != k.0);
                 slots.rets.remove(&k.0);
+                slots.ret_parts.retain(|(f, _)| *f != k.0);
+                // (fields: any function may read them; all dropped)
+                slots.fields.clear();
                 // (and the functions it calls with a list of bytes)
                 for c in specs.get(k).map(|s| s.calls.values().cloned().collect::<Vec<_>>()).unwrap_or_default() {
                     slots.rets.remove(&c.0);
                     slots.params.retain(|(f, _)| *f != c.0);
+                    slots.ret_parts.retain(|(f, _)| *f != c.0);
                 }
             }
         }

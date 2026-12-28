@@ -876,7 +876,47 @@ mim_val *mim_reserve_own(mim_val *xs, int64_t extra) {
 }
 
 /* concat(xs, ys), xs owned */
+/* every number of a list of i64 a byte (0 … 255): their bits or'd */
+static int i64s_bytes(const mim_val *v) {
+    const int64_t *x = (const int64_t *)v->data;
+    uint64_t all = 0;
+    for (int64_t k = 0; k < v->len; k++) all |= (uint64_t)x[k];
+    return all <= 255;
+}
+
+/* concat of a list of bytes and a list of i64, either first: bytes when
+ * every number of the other is a byte (as `push` of a byte onto bytes stays
+ * bytes; the compiler, where it proved them bytes, typed it so), else a list
+ * of i64. One copy, no boxed numbers between. */
+static mim_val *concat_u8_i64(const mim_val *xs, const mim_val *ys) {
+    int dt = i64s_bytes(xs->dtype == MIM_I64 ? xs : ys) ? MIM_U8 : MIM_I64;
+    mim_val *r = alloc(dt, 1, xs->len + ys->len);
+    const mim_val *parts[2] = {xs, ys};
+    int64_t at = 0;
+    for (int s = 0; s < 2; s++) {
+        const mim_val *v = parts[s];
+        if (v->dtype == dt) memcpy((char *)r->data + (size_t)at * elsize(dt), v->data, (size_t)v->len * elsize(dt));
+        else if (dt == MIM_U8)
+            for (int64_t k = 0; k < v->len; k++) ((uint8_t *)r->data)[at + k] = (uint8_t)((const int64_t *)v->data)[k];
+        else
+            for (int64_t k = 0; k < v->len; k++) ((int64_t *)r->data)[at + k] = ((const uint8_t *)v->data)[k];
+        at += v->len;
+    }
+    return r;
+}
+
+static int u8_i64_pair(const mim_val *xs, const mim_val *ys) {
+    return xs && ys && xs->rank == 1 && ys->rank == 1 && ((xs->dtype == MIM_U8 && ys->dtype == MIM_I64) || (xs->dtype == MIM_I64 && ys->dtype == MIM_U8));
+}
+
 mim_val *mim_std_concat_own(mim_val *xs, mim_val *ys) {
+    /* numbers that are bytes onto bytes held once: in place, narrowed */
+    if (own_plain(xs) && xs->dtype == MIM_U8 && ys && ys != xs && ys->rank == 1 && ys->dtype == MIM_I64 && i64s_bytes(ys)) {
+        int64_t n = xs->len, m = ys->len;
+        xs = grow_owned(xs, n + m);
+        for (int64_t k = 0; k < m; k++) ((uint8_t *)xs->data)[n + k] = (uint8_t)((const int64_t *)ys->data)[k];
+        return xs;
+    }
     if (own_plain(xs) && ys != xs && ys && ys->rank == 1 && ys->dtype == xs->dtype && xs->dtype != MIM_CHAR) {
         int64_t n = xs->len, m = ys->len;
         size_t es = elsize(xs->dtype);
@@ -1453,6 +1493,7 @@ mim_val *mim_std_concat(mim_val *xs, mim_val *ys) {
     }
     /* matrices made by `⥊`: joined by rows (axis 0) */
     if (xs->rank >= 2 || ys->rank >= 2) return concat_shaped(xs, ys, 0);
+    if (u8_i64_pair(xs, ys)) return concat_u8_i64(xs, ys);
     /* two arrays of the same plain element type (bytes, numbers): one copy */
     if (xs->rank == 1 && ys->rank == 1 && xs->dtype == ys->dtype && !IS_HANDLES(xs)) {
         size_t es = elsize(xs->dtype);
