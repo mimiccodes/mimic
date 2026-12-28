@@ -3623,7 +3623,33 @@ impl<'ctx> Cg<'ctx, '_> {
         let at = unsafe { self.b.build_in_bounds_gep(et, data, &[n], "").s()? };
         let src = unsafe { self.b.build_in_bounds_gep(hdr, ys, &[i32t.const_int(1, false)], "data").s()? };
         let bytes = self.b.build_int_mul(m, i64t.const_int(es, false), "").s()?;
-        self.b.build_memcpy(at, al, src, al, bytes).map_err(|e| e.to_string())?;
+        if self.reg_u8 {
+            // (bytes: 1 … 4 of them, a UTF-8 character's, copied straight,
+            // by a switch on the count; more by memcpy, which a few bytes
+            // would pay a call for)
+            let copied = self.ctx.append_basic_block(f, "concat_copied");
+            let wide = self.ctx.append_basic_block(f, "concat_wide");
+            let cases: Vec<_> = (1..=4u64).map(|k| (k, self.ctx.append_basic_block(f, "concat_n"))).collect();
+            let sw: Vec<_> = cases.iter().map(|(k, bb)| (i64t.const_int(*k, false), *bb)).collect();
+            self.b.build_switch(m, wide, &sw).s()?;
+            for (k, bb) in &cases {
+                self.b.position_at_end(*bb);
+                for j in 0..*k {
+                    let jv = i64t.const_int(j, false);
+                    let x = self.b.build_load(i8t, unsafe { self.b.build_in_bounds_gep(i8t, src, &[jv], "").s()? }, "").s()?;
+                    self.tbaa(x, "elem")?;
+                    let st = self.b.build_store(unsafe { self.b.build_in_bounds_gep(i8t, at, &[jv], "").s()? }, x).s()?;
+                    self.tbaa(st, "elem")?;
+                }
+                self.b.build_unconditional_branch(copied).s()?;
+            }
+            self.b.position_at_end(wide);
+            self.b.build_memcpy(at, al, src, al, bytes).map_err(|e| e.to_string())?;
+            self.b.build_unconditional_branch(copied).s()?;
+            self.b.position_at_end(copied);
+        } else {
+            self.b.build_memcpy(at, al, src, al, bytes).map_err(|e| e.to_string())?;
+        }
         self.reg_end_zero(data, total)?;
         let here_end = self.b.get_insert_block().unwrap();
         self.b.build_unconditional_branch(done).s()?;

@@ -1529,7 +1529,10 @@ pub(crate) fn slot_literals(p: &Program, specs: &HashMap<Key, Rc<Spec>>, slots: 
             }
             let mut ts = Vec::new();
             tails(e, &mut ts);
-            if ts.iter().all(|t| matches!(t.kind, ExprKind::Array(_))) {
+            // (a list of numbers written alone is made once for the whole
+            // program: left so, `md5`'s table of shifts)
+            let written = |t: &Expr| matches!(&t.kind, ExprKind::Array(xs) if xs.iter().all(|x| matches!(x.kind, ExprKind::Int(_))));
+            if ts.iter().all(|t| matches!(t.kind, ExprKind::Array(_))) && !ts.iter().any(|t| written(t) && matches!(&t.kind, ExprKind::Array(xs) if !xs.is_empty())) {
                 out.extend(ts.iter().filter(|t| matches!(&t.kind, ExprKind::Array(xs) if !xs.is_empty())).map(|t| id(*t)));
             }
         });
