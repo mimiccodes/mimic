@@ -230,7 +230,7 @@ fn tree_silent(t: &Tree) -> bool {
     match t {
         Tree::Ast { expr, uses, lazies, .. } => lazies.is_empty() && syntax_silent(*expr, uses),
         Tree::Bin(_, a, b) => tree_silent(a) && tree_silent(b),
-        Tree::Un(_, a) => tree_silent(a),
+        Tree::Un(_, a) | Tree::Narrow(_, a) => tree_silent(a),
         _ => true,
     }
 }
@@ -262,7 +262,7 @@ fn syntax_silent(e: *const mimic_syntax::ast::Expr, uses: &[(String, Val, Ty)]) 
 fn size(t: &Tree) -> usize {
     match t {
         Tree::Bin(_, a, b) => 1 + size(a) + size(b),
-        Tree::Un(_, a) => 1 + size(a),
+        Tree::Un(_, a) | Tree::Narrow(_, a) => 1 + size(a),
         _ => 1,
     }
 }
@@ -275,7 +275,7 @@ fn leaf_vals(t: &Tree, out: &mut Vec<Val>) {
             leaf_vals(a, out);
             leaf_vals(b, out);
         }
-        Tree::Un(_, a) => leaf_vals(a, out),
+        Tree::Un(_, a) | Tree::Narrow(_, a) => leaf_vals(a, out),
         _ => {}
     }
 }
@@ -287,7 +287,7 @@ fn replace_leaf(t: &mut Tree, v: Val, with: &Tree) {
             replace_leaf(a, v, with);
             replace_leaf(b, v, with);
         }
-        Tree::Un(_, a) => replace_leaf(a, v, with),
+        Tree::Un(_, a) | Tree::Narrow(_, a) => replace_leaf(a, v, with),
         _ => {}
     }
 }

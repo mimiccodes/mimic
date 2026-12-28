@@ -1,0 +1,33 @@
+// Maps over lists of a sized type in the Mimic IR: each operation on the
+// type wraps (whole numbers) or rounds (f32) as that type's arithmetic
+// does, then the next one reads the wrapped value (`(xs + 200) div 2` on
+// bytes wraps before dividing); a result of another type (a comparison,
+// an i64) is not narrowed.
+module main
+
+fn halve(xs: [u8]) -> [u8] { (xs + 200) div 2 }
+
+fn scale(xs: [u16], k: u16) -> [u16] { xs * k + 1 }
+
+fn mix(a: [i32], b: [i32]) -> [i32] { (a - b) * 3 }
+
+fn soft(xs: [f32]) -> [f32] { xs * 0.1 + 1.0 }
+
+fn big(xs: [u8]) -> [bool] { xs > 100 }
+
+fn neg(xs: [i16]) -> [i16] { -xs }
+
+fn main() {
+    let bs: [u8] = [0 50 100 200 255]
+    print(halve(bs))
+    let ws: [u16] = [1 1000 30000 65535]
+    print(scale(ws, 3))
+    let a: [i32] = [2147483647 0 -5]
+    let b: [i32] = [-1 1 5]
+    print(mix(a, b))
+    let fs: [f32] = [0.1 0.2 3.0]
+    print(soft(fs))
+    print(big(bs))
+    let hs: [i16] = [-32768 1 32767]
+    print(neg(hs))
+}
