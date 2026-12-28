@@ -5601,6 +5601,9 @@ void mim_recs_put(int64_t *base, int64_t i, int64_t nf, mim_val *r) {
     }
 }
 
+/* A record's block (held once, its handles given away) let go. */
+void mim_recs_free_shell(mim_val *r) { free_block(&t_heap, r); }
+
 /* Each thread's record lent to a loop's function for each element of a flat
  * list (its fields copied in, not retained), by descriptor. */
 #define RECS_SCRATCH 8

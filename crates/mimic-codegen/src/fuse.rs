@@ -2754,11 +2754,34 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
             }
             // a record into records stored flat: its fields there
+            // (fields moved over, and the record's block, held once, back to
+            // its free list here: no call for each)
             El::Obj(_) if let Some(nf) = self.recs_store => {
                 let b = self.boxed(v)?;
                 let b = self.own(b)?;
-                let f = self.recs_fn("mim_recs_put", &[self.ptr.into(), i64t.into(), i64t.into(), self.ptr.into()], None);
-                self.b.build_call(f, &[base.into(), i.into(), i64t.const_int(nf, false).into(), self.basic(b).into()], "").s()?;
+                let r = self.basic(b).into_pointer_value();
+                let f = self.cur_fn.ok_or("internal compiler error: a store outside a function")?;
+                let fields = unsafe { self.b.build_in_bounds_gep(self.val_ty(), r, &[self.ctx.i32_type().const_int(1, false)], "fields").s()? };
+                let at = self.b.build_int_mul(i, i64t.const_int(nf, false), "").s()?;
+                for k in 0..nf {
+                    let x = self.b.build_load(i64t, unsafe { self.b.build_in_bounds_gep(i64t, fields, &[i64t.const_int(k, false)], "").s()? }, "").s()?;
+                    let d = unsafe { self.b.build_in_bounds_gep(i64t, base, &[self.b.build_int_add(at, i64t.const_int(k, false), "").s()?], "").s()? };
+                    self.b.build_store(d, x).s()?;
+                }
+                let rc = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), r, 0, "").s()?, "rc").s()?;
+                inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+                let once = self.b.build_int_compare(IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+                let (free_bb, shared_bb, done) = (self.ctx.append_basic_block(f, "recs_free"), self.ctx.append_basic_block(f, "recs_shared"), self.ctx.append_basic_block(f, "recs_done"));
+                self.b.build_conditional_branch(once, free_bb, shared_bb).s()?;
+                self.b.position_at_end(free_bb);
+                self.free_shell(r, nf)?;
+                self.b.build_unconditional_branch(done).s()?;
+                // (held elsewhere too: its handles retained, it let go)
+                self.b.position_at_end(shared_bb);
+                let pf = self.recs_fn("mim_recs_put", &[self.ptr.into(), i64t.into(), i64t.into(), self.ptr.into()], None);
+                self.b.build_call(pf, &[base.into(), i.into(), i64t.const_int(nf, false).into(), r.into()], "").s()?;
+                self.b.build_unconditional_branch(done).s()?;
+                self.b.position_at_end(done);
             }
             El::Obj(_) | El::Str | El::Tup(_) | El::Rows(_) => {
                 let p = unsafe { self.b.build_in_bounds_gep(self.ptr, base, &[i], "").s()? };
@@ -3595,6 +3618,47 @@ impl<'ctx> Cg<'ctx, '_> {
     /// The elements of a vector just allocated: a new vector keeps them
     /// right after its header (alloc in mimic_rt.c), so this is an address,
     /// not a load, and LLVM sees they belong to the new vector alone.
+    /// The block of record `r` (held once, `nf` fields, its handles given
+    /// away) back to this thread's free list, as the inline release does;
+    /// past the inline classes or a full list, the runtime's.
+    fn free_shell(&self, r: PointerValue<'ctx>, nf: u64) -> R<()> {
+        let (i64t, i32t) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let f = self.cur_fn.ok_or("internal compiler error: outside a function")?;
+        let c = self.size_class_of(&self.b, i64t.const_int(nf * 8, false))?;
+        let ht = self.heap_ty();
+        let h = self.b.build_call(self.rt("mim_heap"), &[], "heap").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+        let zero = i32t.const_zero();
+        let fits = c.get_zero_extended_constant().is_some_and(|c| c < super::INLINE_CLASSES);
+        let (push_bb, slow_bb, done) = (self.ctx.append_basic_block(f, "shell_push"), self.ctx.append_basic_block(f, "shell_slow"), self.ctx.append_basic_block(f, "shell_done"));
+        if !fits {
+            self.b.build_unconditional_branch(slow_bb).s()?;
+        } else {
+            let lenp = unsafe { self.b.build_in_bounds_gep(ht, h, &[zero, i32t.const_int(1, false), c], "").s()? };
+            let fl = self.b.build_load(i32t, lenp, "").s()?.into_int_value();
+            let room = self.b.build_int_compare(IntPredicate::ULT, fl, i32t.const_int(1 << 18, false), "").s()?; // FREE_LIST_CAP
+            self.b.build_conditional_branch(room, push_bb, slow_bb).s()?;
+            self.b.position_at_end(push_bb);
+            let slot = unsafe { self.b.build_in_bounds_gep(ht, h, &[zero, zero, c], "").s()? };
+            let head = self.b.build_load(self.ptr, slot, "").s()?;
+            self.b.build_store(r, head).s()?;
+            self.b.build_store(slot, r).s()?;
+            self.b.build_store(lenp, self.b.build_int_add(fl, i32t.const_int(1, false), "").s()?).s()?;
+            let livep = self.b.build_struct_gep(ht, h, 2, "").s()?;
+            let live = self.b.build_load(self.ptr, livep, "").s()?.into_pointer_value();
+            let cnt = self.b.build_load(i64t, live, "").s()?;
+            inkwell::values::BasicValue::as_instruction_value(&cnt).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Monotonic).map_err(|e| e.to_string())?;
+            let st = self.b.build_store(live, self.b.build_int_sub(cnt.into_int_value(), i64t.const_int(1, false), "").s()?).s()?;
+            st.set_atomic_ordering(inkwell::AtomicOrdering::Monotonic).map_err(|e| e.to_string())?;
+            self.b.build_unconditional_branch(done).s()?;
+        }
+        self.b.position_at_end(slow_bb);
+        let sf = self.recs_fn("mim_recs_free_shell", &[self.ptr.into()], None);
+        self.b.build_call(sf, &[r.into()], "").s()?;
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        Ok(())
+    }
+
     /// A runtime function of flat records (MIM_RECS), declared on first use.
     fn recs_fn(&self, name: &str, params: &[inkwell::types::BasicMetadataTypeEnum<'ctx>], ret: Option<BasicTypeEnum<'ctx>>) -> FunctionValue<'ctx> {
         self.module.get_function(name).unwrap_or_else(|| {
