@@ -4801,17 +4801,30 @@ typedef struct {
     int own, take;       /* f consumes its record; xs's elements given away */
 } each_recs_ctx;
 
+/* n fields copied (a few: a loop, not a call of memcpy) */
+static inline void fields_copy(int64_t *d, const int64_t *s, int64_t n) {
+    for (int64_t k = 0; k < n; k++) d[k] = s[k];
+}
+
 static void each_recs_range(void *vc, int64_t lo, int64_t hi) {
     each_recs_ctx *c = (each_recs_ctx *)vc;
+    heap_state *h = &t_heap;
     int64_t inf = c->in ? c->in->nfields : 0, onf = c->od ? c->od->nfields : 0;
+    /* (a record f gave back and nothing else holds: the next element's) */
+    mim_val *spare = NULL;
     for (int64_t i = lo; i < hi; i++) {
         mim_val *r;
         if (c->in) {
             /* (fields moved out of a list given away, else shared) */
-            r = alloc(MIM_OBJ, 0, inf);
-            r->desc = c->in;
+            if (spare) {
+                r = spare;
+                spare = NULL;
+            } else {
+                r = alloc(MIM_OBJ, 0, inf);
+                r->desc = c->in;
+            }
             int64_t *src = (int64_t *)c->xs->data + i * inf;
-            memcpy(r->data, src, (size_t)inf * sizeof(int64_t));
+            fields_copy((int64_t *)r->data, src, inf);
             if (!c->take) recs_retain((int64_t *)r->data, inf, c->in->raw);
         } else {
             r = ((mim_val **)c->xs->data)[i];
@@ -4823,9 +4836,10 @@ static void each_recs_range(void *vc, int64_t lo, int64_t hi) {
         if (!c->own) mim_release(r);
         if (c->flat) {
             int64_t *d = c->flat + i * onf;
-            memcpy(d, q->data, (size_t)onf * sizeof(int64_t));
+            fields_copy(d, (const int64_t *)q->data, onf);
             if (__atomic_load_n(&q->rc, __ATOMIC_ACQUIRE) == 1) {
-                free_block(&t_heap, q);
+                if (c->in == c->od && !spare) spare = q;
+                else free_block(h, q);
             } else {
                 recs_retain(d, onf, c->od->raw);
                 mim_release(q);
@@ -4834,6 +4848,7 @@ static void each_recs_range(void *vc, int64_t lo, int64_t hi) {
             c->out[i] = q;
         }
     }
+    if (spare) free_block(h, spare);
 }
 
 mim_val *mim_each_recs(mim_val *xs, mim_fn1 f, int32_t pure, int32_t own, const mim_desc *od) {
@@ -5577,7 +5592,7 @@ mim_val *mim_recs_new(const mim_desc *d, int64_t n) {
  * elsewhere too: its handles retained, r released). */
 void mim_recs_put(int64_t *base, int64_t i, int64_t nf, mim_val *r) {
     int64_t *d = base + i * nf;
-    memcpy(d, r->data, (size_t)nf * sizeof(int64_t));
+    fields_copy(d, (const int64_t *)r->data, nf);
     if (__atomic_load_n(&r->rc, __ATOMIC_ACQUIRE) == 1) {
         free_block(&t_heap, r);
     } else {
