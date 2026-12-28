@@ -1303,10 +1303,11 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
 
 /// Where a list leaves a slot for a place that holds numbers of eight
 /// bytes: a variable, parameter or call result given as a record's field
-/// (a literal or `with`) whose declared type is not `[u8]`. A slot read
+/// (a literal or `with`) whose declared type is not `[u8]` and that is not
+/// stored as bytes itself (`byte_fields`). A slot read
 /// there is converted at every store (`bench/traffic`: the speeds of a
 /// step, a list of bytes, stored into the road's `v: [i64]` at every step).
-pub(crate) fn outflows(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Vec<(Cross, Key, usize)> {
+pub(crate) fn outflows(p: &Program, specs: &HashMap<Key, Rc<Spec>>, byte_fields: &HashSet<(u32, usize)>) -> Vec<(Cross, Key, usize)> {
     fn lets_in(b: &Block, out: &mut HashMap<String, HashSet<usize>>) {
         for st in &b.stmts {
             match st {
@@ -1338,8 +1339,9 @@ pub(crate) fn outflows(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Vec<(Cros
             let td = &p.types[obj_tid(o)];
             let mimic_syntax::ast::TypeKind::Record(decl) = &td.decl.kind else { return };
             for (name, v, _) in fields {
-                let Some((_, ft, _)) = decl.iter().find(|(n, _, _)| n == name) else { continue };
-                if matches!(mimic_check::types::ann_in(p, td.module, ft), Some(Ty::Arr(El::U8, _))) {
+                let Some(j) = decl.iter().position(|(n, _, _)| n == name) else { continue };
+                let ft = &decl[j].1;
+                if byte_fields.contains(&(obj_tid(o) as u32, j)) || matches!(mimic_check::types::ann_in(p, td.module, ft), Some(Ty::Arr(El::U8, _))) {
                     continue;
                 }
                 match &v.kind {

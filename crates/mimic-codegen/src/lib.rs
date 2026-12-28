@@ -463,7 +463,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                     }
                 }
                 // (and one read where numbers of eight bytes are stored)
-                for (c, k, e) in elems::outflows(p, &again) {
+                for (c, k, e) in elems::outflows(p, &again, &slots.fields) {
                     if !matches!(again.get(&k).and_then(|s| s.exprs.get(&e)), Some(Ty::Arr(El::U8, _))) {
                         continue;
                     }
@@ -471,6 +471,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                         elems::Cross::Param(f, i) => slots.params.remove(&(f, i)),
                         elems::Cross::Ret(f) => slots.rets.remove(&f),
                         elems::Cross::Let(st) => slots.lets.remove(&st),
+                        elems::Cross::RetPart(..) | elems::Cross::Field(..) => false,
                     };
                     converting |= dropped;
                 }

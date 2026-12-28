@@ -30,6 +30,11 @@ fn step(s: S, src: [i64]) -> S {
     }
 }
 
+// a field the program declares bytes: a push of a number that is not a
+// byte makes it a list of i64, in a loop as anywhere
+type B = { i: i64, out: [u8] }
+fn grow(b: B) -> B { { b with i: b.i + 1, out: push(b.out, b.i) } }
+
 fn main() {
     let src = ⍳ 1000 ¨ (k => (k * 37 + 11) % 256)
     let start = ⍳ 3 ¨ (k => k + 7)
@@ -40,4 +45,6 @@ fn main() {
     print(e.sum)
     print(start)
     print(e.out ↑ 12)
+    let g = B { i: 250, out: bytes::of_text("") } ▷ settle(grow, b => b.i == 260)
+    print(g.out)
 }
