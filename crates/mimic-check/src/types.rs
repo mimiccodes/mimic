@@ -723,6 +723,9 @@ pub struct ByteSlots {
     /// give bytes only: one of bytes and one of i64 gives bytes (each
     /// number narrowed where it is copied), not a list of i64
     pub concats: HashSet<usize>,
+    /// lists of whole numbers written out (by expression) that are all a
+    /// byte slot is handed where they cross into it: made as bytes
+    pub literals: HashSet<usize>,
 }
 
 impl ByteSlots {
@@ -2787,6 +2790,9 @@ impl Walk<'_, '_> {
                     }
                 }
                 match el {
+                    // (the code generator's: numbers proven bytes, handed to
+                    // a byte slot, `ByteSlots::literals`)
+                    Ty::I64 if BYTE_SLOTS.with(|b| b.borrow().as_ref().is_some_and(|s| s.literals.contains(&id(e)))) => Ty::Arr(El::U8, 0),
                     // `[]` has no element type of its own: it fits any list
                     Ty::Never if xs.is_empty() => Ty::Arr(El::Dyn, 0),
                     Ty::Never => Ty::Never,

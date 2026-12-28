@@ -393,8 +393,9 @@ enum Ch<'ctx> {
     /// put and push on a list of f64
     PutF64(IntValue<'ctx>, inkwell::values::FloatValue<'ctx>),
     PushF64(inkwell::values::FloatValue<'ctx>),
-    /// appends a list of i64 (lent)
-    Concat(PointerValue<'ctx>),
+    /// appends a list of i64 (lent), or of bytes onto bytes (`true`: the
+    /// code generator's lists proven bytes)
+    Concat(PointerValue<'ctx>, bool),
     /// appends these numbers (a short list of i64 kept in registers: no
     /// list made for it)
     Append(Vec<IntValue<'ctx>>),
@@ -1621,7 +1622,7 @@ impl<'ctx> Cg<'ctx, '_> {
                                             b
                                         }
                                     };
-                                    Ch::Concat(self.basic(b).into_pointer_value())
+                                    Ch::Concat(self.basic(b).into_pointer_value(), false)
                                 }
                             });
                         }
@@ -2148,7 +2149,8 @@ impl<'ctx> Cg<'ctx, '_> {
                             V::P(self.ir_change(l, c)?, true)
                         } else {
                             let b = self.boxed(v)?;
-                            let r = self.ir_change(l, Ch::Concat(self.basic(b).into_pointer_value()))?;
+                            let bytes = matches!(i.ty, mimic_ir::Ty::List(Ty::Arr(El::U8, _)));
+                            let r = self.ir_change(l, Ch::Concat(self.basic(b).into_pointer_value(), bytes))?;
                             if !matches!(v, V::P(..)) {
                                 self.drop_tmp(b)?;
                             }
@@ -2184,8 +2186,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     // helper inlined there released a sudoku grid of nine
                     // rows through mim_release, a row at a time.
                     let rows = self.heap_ok().then(|| def_in(&f.body, *v).map(|d| checker_ty(d.ty))).flatten().filter(|t| self.rows_in(*t));
+                    // (a list of bytes: given back without the runtime too)
+                    let bytes = || def_in(&f.body, *v).is_some_and(|d| matches!(d.ty, mimic_ir::Ty::List(Ty::Arr(El::U8, _))));
                     match (x, rows) {
                         (V::P(p, true), Some(t)) => self.release_typed(p, t)?,
+                        (V::P(p, true), None) if bytes() => self.release_bytes(p)?,
                         (x, _) => self.drop_tmp(x)?,
                     }
                     self.null()
@@ -2772,7 +2777,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let f = self.module.get_function("mim_fill_i64_own").unwrap_or_else(|| self.module.add_function("mim_fill_i64_own", self.ptr.fn_type(&[self.ptr.into(), i64t.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
                 Ok(self.b.build_call(f, &[list.into(), x.into(), n.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value())
             }
-            Ch::Concat(ys) => {
+            Ch::Concat(ys, bytes) => {
                 // an empty list of one dimension (`flush` when no run ends:
                 // the one immortal `[]`): the list as it is, no call
                 let i32t = self.ctx.i32_type();
@@ -2807,15 +2812,17 @@ impl<'ctx> Cg<'ctx, '_> {
                 let len = len.into_int_value();
                 let desc = self.b.build_load(self.ptr, self.b.build_struct_gep(hdr, list, 4, "").s()?, "room").s()?.into_pointer_value();
                 let desc = self.b.build_ptr_to_int(desc, i64t, "").s()?;
-                let room = self.room_of(desc, len)?;
+                // (of bytes: one each and the 0 after them, as reg_need)
+                let room = self.reg_bytes_if(bytes, |cg| cg.room_of(desc, len))?;
                 let total = self.b.build_int_add(len, n, "").s()?;
-                let need = self.b.build_int_mul(total, i64t.const_int(8, false), "").s()?;
+                let need = self.reg_bytes_if(bytes, |cg| cg.reg_need(total))?;
+                let dt = if bytes { crate::fuse::dtype_of(El::U8) as u64 } else { 0 };
                 let eq32 = |cg: &Self, v: inkwell::values::BasicValueEnum<'ctx>, k: u64| cg.b.build_int_compare(inkwell::IntPredicate::EQ, v.into_int_value(), i32t.const_int(k, false), "");
                 let conds = [
                     self.b.build_int_compare(inkwell::IntPredicate::EQ, lrc.into_int_value(), i64t.const_int(1, false), "").s()?,
-                    eq32(self, ldt, 0).s()?,
+                    eq32(self, ldt, dt).s()?,
                     eq32(self, lrank, 1).s()?,
-                    eq32(self, ydt, 0).s()?,
+                    eq32(self, ydt, dt).s()?,
                     self.b.build_int_compare(inkwell::IntPredicate::EQ, rank, i32t.const_int(1, false), "").s()?,
                     self.b.build_int_compare(inkwell::IntPredicate::NE, list, ys, "").s()?,
                                         self.b.build_int_compare(inkwell::IntPredicate::ULE, need, room, "").s()?,
@@ -2836,16 +2843,18 @@ impl<'ctx> Cg<'ctx, '_> {
                 let cases: Vec<_> = (1..=4u64).map(|m| (m, self.ctx.append_basic_block(fun, "concat_n"))).collect();
                 let sw: Vec<_> = cases.iter().map(|(m, bb)| (i64t.const_int(*m, false), *bb)).collect();
                 self.b.build_switch(n, slow, &sw).s()?;
+                let et = if bytes { self.ctx.i8_type() } else { i64t };
                 for (m, bb) in &cases {
                     self.b.position_at_end(*bb);
                     for k in 0..*m {
                         let kv = i64t.const_int(k, false);
-                        let x = self.b.build_load(i64t, unsafe { self.b.build_in_bounds_gep(i64t, ydata, &[kv], "").s()? }, "").s()?;
+                        let x = self.b.build_load(et, unsafe { self.b.build_in_bounds_gep(et, ydata, &[kv], "").s()? }, "").s()?;
                         self.tbaa(x, "elem")?;
                         let at = self.b.build_int_add(len, kv, "").s()?;
-                        let st = self.b.build_store(unsafe { self.b.build_in_bounds_gep(i64t, data, &[at], "").s()? }, x).s()?;
+                        let st = self.b.build_store(unsafe { self.b.build_in_bounds_gep(et, data, &[at], "").s()? }, x).s()?;
                         self.tbaa(st, "elem")?;
                     }
+                    self.reg_bytes_if(bytes, |cg| cg.reg_end_zero(data, total))?;
                     self.b.build_unconditional_branch(copied).s()?;
                 }
                 self.b.position_at_end(copied);

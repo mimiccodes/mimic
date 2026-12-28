@@ -386,6 +386,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             if slots.is_empty() {
                 break;
             }
+            // (lists written out that are all a slot is handed: made as
+            // its bytes, for the slots still kept)
+            slots.literals = elems::slot_literals(p, &specs, &slots);
             let t_again = std::time::Instant::now();
             let again = types::infer_with_bytes(p, &roots, slots.clone());
             if std::env::var("MIMIC_ELEMS").is_ok() {
@@ -2171,6 +2174,16 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// Release a value: short numeric vectors held once go straight back to
     /// this thread's free list, inline; everything else through mim_release.
+    /// [`Self::release`] of a value the type says is a list of bytes: held
+    /// once, given back without the runtime (`_mimic_release_bytes`).
+    pub(crate) fn release_bytes(&self, p: PointerValue<'ctx>) -> R<()> {
+        if self.heap_ok() {
+            self.b.build_call(self.release_bytes_fn(false), &[p.into()], "").s()?;
+            return Ok(());
+        }
+        self.release(p)
+    }
+
     fn release(&self, p: PointerValue<'ctx>) -> R<()> {
         // (this thread's heap fetched inside, only when it frees)
         match self.heap_ok() {
@@ -2376,8 +2389,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     let Ok(c) = CallSiteValue::try_from(i) else { continue };
                     match names(&c).as_deref() {
                         Some("mim_heap") => heaps.push(i),
-                        Some("_mimic_release") => releases.push((i, false)),
-                        Some("_mimic_release_rows") => releases.push((i, true)),
+                        Some("_mimic_release") => releases.push((i, 0)),
+                        Some("_mimic_release_rows") => releases.push((i, 1)),
+                        Some("_mimic_release_bytes") => releases.push((i, 2)),
                         _ => {}
                     }
                 }
@@ -2398,9 +2412,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 i.replace_all_uses_with(&hi);
                 i.erase_from_basic_block();
             }
-            for (i, rows) in releases {
+            for (i, kind) in releases {
                 let v = i.get_operand(0).and_then(|o| o.value()).ok_or("internal compiler error: a release without its value")?;
-                let g = if rows { self.release_rows_fn(true) } else { self.release_fn(true) };
+                let g = match kind {
+                    1 => self.release_rows_fn(true),
+                    2 => self.release_bytes_fn(true),
+                    _ => self.release_fn(true),
+                };
                 b.position_before(&i);
                 let args: [BasicMetadataValueEnum; 2] = [h.into(), v.into()];
                 b.build_call(g, &args, "").s()?;
@@ -2841,7 +2859,23 @@ impl<'ctx> Cg<'ctx, '_> {
     /// fetched only then: releases that free nothing cost nothing more).
     /// (`with_heap`: `_mimic_release_h(heap, v)`, for functions that have it.)
     fn release_fn(&self, with_heap: bool) -> FunctionValue<'ctx> {
-        let name = if with_heap { "_mimic_release_h" } else { "_mimic_release" };
+        self.release_fn_of(with_heap, false)
+    }
+
+    /// [`Self::release_fn`] for a list of bytes (`_mimic_release_bytes`):
+    /// called only where the type says so, the plain one left as it is
+    /// (every release passes there: see `release_fn`'s callers).
+    fn release_bytes_fn(&self, with_heap: bool) -> FunctionValue<'ctx> {
+        self.release_fn_of(with_heap, true)
+    }
+
+    fn release_fn_of(&self, with_heap: bool, bytes: bool) -> FunctionValue<'ctx> {
+        let name = match (bytes, with_heap) {
+            (false, true) => "_mimic_release_h",
+            (false, false) => "_mimic_release",
+            (true, true) => "_mimic_release_bytes_h",
+            (true, false) => "_mimic_release_bytes",
+        };
         if let Some(f) = self.module.get_function(name) {
             return f;
         }
@@ -2882,11 +2916,19 @@ impl<'ctx> Cg<'ctx, '_> {
             let kind = b.build_load(i64t, kp, "").s()?.into_int_value();
             let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
             let k = |dt: u64| if little { (1u64 << 32) | dt } else { (dt << 32) | 1 };
-            let is_i = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(k(0), false), "").s()?;
-            let is_f = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(k(1), false), "").s()?;
-            let num = b.build_or(is_i, is_f, "").s()?;
-            let len = b.build_load(i64t, b.build_struct_gep(vt, v, 3, "").s()?, "").s()?.into_int_value();
-            let bytes = b.build_int_mul(len, i64t.const_int(8, false), "").s()?;
+            let (num, bytes) = if bytes {
+                // (a vector of bytes: one each and the 0 after them, as
+                // the runtime's payload_bytes)
+                let num = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(k(crate::fuse::dtype_of(El::U8) as u64), false), "").s()?;
+                let len = b.build_load(i64t, b.build_struct_gep(vt, v, 3, "").s()?, "").s()?.into_int_value();
+                (num, b.build_int_add(len, i64t.const_int(1, false), "").s()?)
+            } else {
+                let is_i = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(k(0), false), "").s()?;
+                let is_f = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(k(1), false), "").s()?;
+                let num = b.build_or(is_i, is_f, "").s()?;
+                let len = b.build_load(i64t, b.build_struct_gep(vt, v, 3, "").s()?, "").s()?.into_int_value();
+                (num, b.build_int_mul(len, i64t.const_int(8, false), "").s()?)
+            };
             let c = self.size_class_of(&b, bytes)?;
             let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(INLINE_CLASSES, false), "").s()?;
             let zero = i32t.const_zero();
@@ -14012,6 +14054,8 @@ impl<'ctx> Cg<'ctx, '_> {
         let (dt, short): (u64, Option<u32>) = match rt {
             Ty::Arr(El::I64, 0) => (0, None),
             Ty::Arr(El::F64, 0) => (1, None),
+            // (of bytes: the code generator's, pieces of bytes appended)
+            Ty::Arr(El::U8, 0) => (crate::fuse::dtype_of(El::U8) as u64, None),
             Ty::Arr(El::Str | El::Obj(_) | El::Rows(_), 0) => (4, None),
             _ => match fixed(rt) {
                 Some((El::I64, k)) => (0, Some(k)),
