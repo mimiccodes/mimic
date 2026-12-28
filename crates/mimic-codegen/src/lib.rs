@@ -433,6 +433,11 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                         },
                         _ => matches!(given, Some(Ty::Arr(El::U8, _))),
                     };
+                    // (a `concat` or `push` typed bytes handed where no
+                    // bytes are wanted: not typed so, `ByteSlots::concats`)
+                    if !slotted && bytes && slots.concats.remove(&e) {
+                        converting = true;
+                    }
                     if slotted && !bytes {
                         if std::env::var("MIMIC_ELEMS").is_ok() {
                             eprintln!("mimic: byte lists: {c:?} given {} in {}", given.map_or("?".into(), |t| types::show(p, t)), p.fn_path(k.0).join("::"));
@@ -11285,6 +11290,24 @@ impl<'ctx> Cg<'ctx, '_> {
                         });
                         let r = self.b.build_call(f, &[(*list).into(), (*x).into()], "").s()?.try_as_basic_value().basic().unwrap();
                         return self.as_ty(V::P(r.into_pointer_value(), true), ty, "result of `push`");
+                    }
+                    // `concat` of a list of i64 and one of bytes typed bytes
+                    // (the code generator's proven bytes, ByteSlots::concats):
+                    // made bytes, each number checked
+                    if m.name == "prelude"
+                        && decl.name == "concat"
+                        && matches!(ty, Ty::Arr(El::U8, _))
+                        && vals.len() == 2
+                        && args.iter().any(|a| matches!(self.ty_of(a), Ty::Arr(El::I64, _)))
+                    {
+                        let xb = self.own(self.boxed(vals[0])?)?;
+                        let yb = self.boxed(vals[1])?;
+                        let f = self.module.get_function("mim_concat_bytes_own").unwrap_or_else(|| {
+                            self.module.add_function("mim_concat_bytes_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false), Some(Linkage::External))
+                        });
+                        let r = self.b.build_call(f, &[self.basic(xb).into(), self.basic(yb).into()], "").s()?.try_as_basic_value().basic().unwrap();
+                        self.drop_tmp(yb)?;
+                        return self.as_ty(V::P(r.into_pointer_value(), true), ty, "result of `concat`");
                     }
                     // `concat(xs, ys)` with ys a list of numbers of our own
                     // (a temporary): handed over, xs put in front of it in

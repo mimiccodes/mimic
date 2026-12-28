@@ -889,7 +889,8 @@ static int i64s_bytes(const mim_val *v) {
  * bytes; the compiler, where it proved them bytes, typed it so), else a list
  * of i64. One copy, no boxed numbers between. */
 static mim_val *concat_u8_i64(const mim_val *xs, const mim_val *ys) {
-    int dt = i64s_bytes(xs->dtype == MIM_I64 ? xs : ys) ? MIM_U8 : MIM_I64;
+    /* (bytes first, as `push` onto bytes; i64s first stay i64s, as before) */
+    int dt = xs->dtype == MIM_U8 && i64s_bytes(ys) ? MIM_U8 : MIM_I64;
     mim_val *r = alloc(dt, 1, xs->len + ys->len);
     const mim_val *parts[2] = {xs, ys};
     int64_t at = 0;
