@@ -486,7 +486,7 @@ fn tree_plain(t: &crate::Tree) -> bool {
     match t {
         Tree::Ast { .. } => false,
         Tree::Bin(_, a, b) => tree_plain(a) && tree_plain(b),
-        Tree::Un(_, a) => tree_plain(a),
+        Tree::Un(_, a) | Tree::Narrow(_, a) => tree_plain(a),
         _ => true,
     }
 }

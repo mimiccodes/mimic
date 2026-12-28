@@ -832,7 +832,7 @@ fn tree_direct(t: &mimic_ir::Tree, v: mimic_ir::Val) -> bool {
         Tree::Leaf(x, _) | Tree::Scalar(x) | Tree::Iota(x) => *x == v,
         Tree::Int(_) | Tree::Float(_) | Tree::Ast { .. } => false,
         Tree::Bin(_, a, b) => tree_direct(a, v) || tree_direct(b, v),
-        Tree::Un(_, a) => tree_direct(a, v),
+        Tree::Un(_, a) | Tree::Narrow(_, a) => tree_direct(a, v),
     }
 }
 
@@ -846,7 +846,7 @@ pub(crate) fn tree_asts<'a>(t: &'a mimic_ir::Tree, out: &mut Vec<(*const Expr, &
             tree_asts(a, out);
             tree_asts(b, out);
         }
-        Tree::Un(_, a) => tree_asts(a, out),
+        Tree::Un(_, a) | Tree::Narrow(_, a) => tree_asts(a, out),
         _ => {}
     }
 }
