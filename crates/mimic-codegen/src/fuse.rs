@@ -2219,6 +2219,9 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             T::Scalar(v) => {
                 let x = val(*v)?;
+                // (a sized number: held wide, as the engine holds its
+                // operands, narrowed where an operation on its type is)
+                let x = self.widen(x)?;
                 let ty = match x {
                     V::F(_) => Ty::F64,
                     _ => Ty::I64,
@@ -2240,6 +2243,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 Node::Bin(*op, Box::new(a), Box::new(b))
             }
             T::Un(op, a) => Node::Un(*op, Box::new(self.ir_node(a, val, plan)?)),
+            T::Narrow(el, a) => Node::Narrow(*el, Box::new(self.ir_node(a, val, plan)?)),
             // the engine's own computation of the syntax, its variables
             // the IR's values (lent, in slots of their own)
             T::Ast { expr, uses, lazies, ctx } => {
