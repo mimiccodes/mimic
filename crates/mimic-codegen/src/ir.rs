@@ -32,7 +32,20 @@ pub(crate) fn wanted() -> (bool, bool) {
 fn only_embedded(r: &Region, v: mimic_ir::Val) -> bool {
     r.result != Some(v)
         && r.insts.iter().all(|i| match &i.op {
-            Op::Embed { .. } | Op::Drop(_) => true,
+            // (each expression reading it only as what a `¨` goes over:
+            // read any other way, a list of records would be made there)
+            Op::Embed { expr, uses, .. } => uses.iter().filter(|(_, u, _)| *u == v).all(|(n, ..)| {
+                // SAFETY: the syntax tree outlives the compile
+                let e: &mimic_syntax::ast::Expr = unsafe { &**expr };
+                let (mut all, mut each) = (0usize, 0usize);
+                e.walk(&mut |x| match &x.kind {
+                    mimic_syntax::ast::ExprKind::Path(p) if p.len() == 1 && p[0] == *n => all += 1,
+                    mimic_syntax::ast::ExprKind::Prim { prim: mimic_syntax::glyphs::Prim::Each, args } if matches!(args.first().map(|a| &a.kind), Some(mimic_syntax::ast::ExprKind::Path(p)) if p.len() == 1 && p[0] == *n) => each += 1,
+                    _ => {}
+                });
+                all == each
+            }),
+            Op::Drop(_) => true,
             op => !op.operands().contains(&v) && op.regions().iter().all(|g| only_embedded(g, v)),
         })
 }

@@ -1,9 +1,10 @@
 module main
 
 // A list of records only `¨`s read is stored flat (the fields one after
-// another, no record each), text fields included; read any other way
-// (indexed, printed, handed to a function, kept by a step) it is made a
-// list of records there, with the same values.
+// another, no record each), text fields included: read by functions that
+// only read fields, changed in place by a chain of steps, its records kept
+// by a step (`T { p: p }`). One read any other way (indexed, printed,
+// handed to a function) is not stored flat. The values are the same.
 
 type P = { id: i64, name: str, x: f64, v: f64 }
 type T = { p: P, tag: str }
