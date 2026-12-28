@@ -125,6 +125,24 @@ impl mimic_ir::Hints for Cg<'_, '_> {
         lazy
     }
 
+    fn view_lets_of(&mut self, b: &mimic_syntax::ast::Block) -> Vec<usize> {
+        let saved = std::mem::take(&mut self.view_let_ids);
+        self.view_lets(b);
+        let ids: Vec<usize> = self.view_let_ids.iter().copied().collect();
+        self.view_let_ids = saved;
+        ids
+    }
+
+    fn view_made(&mut self, e: &mimic_syntax::ast::Expr) -> bool {
+        let Some(sp) = self.cur_spec.clone() else { return false };
+        self.view_made_in(&sp, e)
+    }
+
+    fn view_chain(&mut self, e: &mimic_syntax::ast::Expr) -> bool {
+        let Some(sp) = self.cur_spec.clone() else { return false };
+        self.view_chain_in(&sp, e)
+    }
+
     fn text_views(&mut self, body: &mimic_syntax::ast::Block) -> bool {
         let saved = std::mem::take(&mut self.view_let_ids);
         self.view_lets(body);
@@ -264,7 +282,10 @@ pub(crate) fn checker_ty(t: mimic_ir::Ty) -> Ty {
         mimic_ir::Ty::Bool => Ty::Bool,
         mimic_ir::Ty::Int(k) => Ty::int(k),
         mimic_ir::Ty::F32 => Ty::F32,
+        mimic_ir::Ty::Cplx(c64) => if c64 { Ty::C64 } else { Ty::C128 },
         mimic_ir::Ty::Agg(t) | mimic_ir::Ty::List(t) | mimic_ir::Ty::Rec(t) | mimic_ir::Ty::Parts(t) => t,
+        // (a text view: its bytes and length, read as a text)
+        mimic_ir::Ty::View => Ty::Arr(El::Char, 0),
     }
 }
 
@@ -1060,6 +1081,9 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.wrap_to(r, ty)?
                     }
                 }
+                // a complex number on either side: in registers, as the old
+                // path does (+ - × ÷ give one, == ≠ a truth value)
+                Op::Bin(op, a, b) if matches!(i.ty, mimic_ir::Ty::Cplx(_)) || matches!(get(vals, *a)?, V::C(..)) || matches!(get(vals, *b)?, V::C(..)) => self.cplx_binary(*op, get(vals, *a)?, get(vals, *b)?, ty)?,
                 Op::Bin(op, a, b) => {
                     // `div`, `%`: a dividend not negative and a positive
                     // divisor, known by their ranges: a plain division
@@ -1263,7 +1287,24 @@ impl<'ctx> Cg<'ctx, '_> {
                     let e: &mimic_syntax::ast::Expr = unsafe { &**expr };
                     let mut locals = Vec::new();
                     let mut moved = Vec::new();
+                    // (reading a text view: what it points into is not moved
+                    // away by the expression, released after it if owned)
+                    let reads_view = uses.iter().any(|u| u.2 == mimic_ir::Ty::View);
                     for ((name, v, t), m) in uses.iter().zip(moves) {
+                        // a text view: a view local, its bytes and length in
+                        // slots of their own (view.rs reads it as such)
+                        if *t == mimic_ir::Ty::View {
+                            let V::R(sv, _) = get(vals, *v)? else { return Err("internal compiler error: an IR text view not of its bytes and length".into()) };
+                            let a = self.b.build_extract_value(sv, 0, "").s()?;
+                            let n = self.b.build_extract_value(sv, 1, "").s()?;
+                            let slot = self.entry_alloca(Ty::Arr(El::Char, 0), name)?;
+                            let len = self.view_alloca()?;
+                            self.b.build_store(slot, a).s()?;
+                            self.b.build_store(len, n).s()?;
+                            self.view_lens.insert(slot, len);
+                            locals.push(crate::Local { name: name.clone(), slot, ty: Ty::Arr(El::Char, 0), owned: false, mutable: false, moves: false, range: None });
+                            continue;
+                        }
                         let ct = checker_ty(*t);
                         // a number keeps its range (range.rs)
                         let rng = if ct == crate::Ty::I64 { self.ir_ranges0.get(&v.0).copied() } else { None };
@@ -1297,8 +1338,8 @@ impl<'ctx> Cg<'ctx, '_> {
                             if let Some(xs) = self.ir_consts.get(&v.0).cloned() {
                                 self.const_slots.insert(slot, xs);
                             }
-                            moved.push(crate::Local { name: name.clone(), slot, ty: ct, owned: true, mutable: false, moves: true, range: None });
-                            locals.push(crate::Local { name: name.clone(), slot, ty: ct, owned: true, mutable: false, moves: true, range: rng });
+                            moved.push(crate::Local { name: name.clone(), slot, ty: ct, owned: true, mutable: false, moves: !reads_view, range: None });
+                            locals.push(crate::Local { name: name.clone(), slot, ty: ct, owned: true, mutable: false, moves: !reads_view, range: rng });
                             continue;
                         }
                         // a parameter read as it is: its own slot (never
@@ -1344,6 +1385,26 @@ impl<'ctx> Cg<'ctx, '_> {
                         Some(n) => self.dual.replace((n, crate::chars::Dual::Unknown)),
                         None => self.dual.clone(),
                     };
+                    // (a text kept as a view: its bytes and length, nothing made)
+                    if i.ty == mimic_ir::Ty::View {
+                        let mut temps = Vec::new();
+                        let w = self.view_arg(e, Ty::Arr(El::Char, 0), &mut temps, &mut Vec::new())?;
+                        let crate::view::W::T(a, n) = w else { return Err("internal compiler error: an IR text view that is not a text".into()) };
+                        if !temps.is_empty() {
+                            return Err("internal compiler error: an IR text view of a text made for it".into());
+                        }
+                        self.dual = saved_dual;
+                        self.lazies.truncate(lazy_mark);
+                        self.sunk.truncate(sunk_mark);
+                        self.scopes.pop();
+                        let st = self.ctx.struct_type(&[self.ptr.into(), self.ctx.i64_type().into()], false);
+                        let sv = self.b.build_insert_value(st.get_undef(), a, 0, "").s()?.into_struct_value();
+                        let sv = self.b.build_insert_value(sv, n, 1, "").s()?.into_struct_value();
+                        if !self.ir_exit_top.contains(&(r as *const mimic_ir::Region as usize)) {
+                            self.release_scope(&moved)?;
+                        }
+                        return Ok(V::R(sv, Ty::Arr(El::Char, 0)));
+                    }
                     let out = match chars_j {
                         Some(j) => self.chars_arg(e).map(|(v, ascii)| {
                             self.ir_chars.insert(i.dst.0, (j, ascii));
