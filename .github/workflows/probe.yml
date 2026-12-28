@@ -90,12 +90,15 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
             echo "CPU: $(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" | tr -d '\r')"
+            echo "cores: $(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).NumberOfCores" | tr -d '\r') cores, $(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).NumberOfLogicalProcessors" | tr -d '\r') threads"
             export PATH="/c/Program Files/LLVM/bin:$PATH"
           elif [ "$RUNNER_OS" = macOS ]; then
             echo "CPU: $(sysctl -n machdep.cpu.brand_string)"
+            echo "cores: $(sysctl -n hw.physicalcpu) cores, $(sysctl -n hw.logicalcpu) threads"
             export PATH="$PWD/.llvm/bin:$PATH"
           else
             echo "CPU: $(lscpu | sed -n 's/^Model name: *//p')"
+            echo "cores: $(lscpu | sed -n 's/^Core(s) per socket: *//p') cores a socket, $(lscpu | sed -n 's/^Thread(s) per core: *//p') threads a core, $(nproc) threads"
             export PATH="$PWD/.llvm/bin:$PATH"
           fi
           # (an assignment fails with a failing command in it: the test
