@@ -1,0 +1,13 @@
+// expect-panic: a u8 cannot hold 300
+module main
+
+// a list handed to a `[u8]` parameter at every step still stops the
+// program on a number that is not a byte, at the first call
+
+fn at(b: [u8], i: i64) -> i64 { b[i] }
+
+fn main() {
+    let xs = ⍳ 100 ¨ (i => if i == 77 { 300 } else { i })
+    let (_, total) = (0, 0) ▷ settle(s => (s.0 + 1, s.1 + at(xs, s.0)), s => s.0 == 10)
+    print(total)
+}

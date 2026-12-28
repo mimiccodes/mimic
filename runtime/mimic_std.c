@@ -699,7 +699,12 @@ mim_val *mim_std_put(mim_val *m, mim_val *k, mim_val *v);
 mim_val *mim_std_put_own(mim_val *xs, mim_val *k, mim_val *v);
 
 static int own_plain(const mim_val *xs) {
-    return xs && xs->rank == 1 && !IS_HANDLES(xs) && xs->dtype != MIM_MAP && __atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) == 1;
+    if (!xs || xs->rank != 1 || IS_HANDLES(xs) || xs->dtype == MIM_MAP) return 0;
+    int64_t rc = __atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE);
+    /* (held besides only by this thread's last conversions, mim_vec_as_memo:
+     * let go, so the list still grows in place) */
+    if (rc == 2 && conv_memo_drop(xs)) rc = __atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE);
+    return rc == 1;
 }
 
 /* xs (held once, plain elements) with room for n elements, len set to n;
