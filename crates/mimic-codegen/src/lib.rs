@@ -1809,6 +1809,17 @@ const DYN_IN_MEMORY: u32 = 8;
 /// keep it (`lend_on_stack`): a longer one is made on the heap.
 const LEND_SHORT: u64 = 64;
 
+/// Whether typed reads check their list's kind (`MIMIC_KIND_CHECK=0`: not,
+/// in an optimised build, to measure). Every list of numbers is the kind
+/// its type says (#542, #544), and `vm`'s stack keeps its stack slot
+/// without the check (tape.rs), but dropping it changes which loops LLVM
+/// unswitches: `regex`'s state loop keeps a test it hoisted out with the
+/// check (+6% instructions, +5% on Linux).
+fn kind_checks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_KIND_CHECK").as_deref() != Ok("0"))
+}
+
 fn fixed(t: Ty) -> Option<(El, u32)> {
     match t {
         Ty::Arr(el, n) if types::reg_el(el) && n > 0 && n as usize <= types::MAX_FIXED => Some((el, n)),
@@ -2808,6 +2819,8 @@ impl<'ctx> Cg<'ctx, '_> {
             let four = b.build_or(small(9).s()?, small(10).s()?, "").s()?;
             let es = b.build_select(four, i64t.const_int(4, false), i64t.const_int(8, false), "").s()?.into_int_value();
             let es = b.build_select(one, i64t.const_int(1, false), es, "").s()?.into_int_value();
+            // c128: 16 bytes (made 8, a list of them overran its block)
+            let es = b.build_select(small(11).s()?, i64t.const_int(16, false), es, "").s()?.into_int_value();
             // (1-byte elements: one more byte, kept 0; see payload_bytes)
             let extra = b.build_int_z_extend(one, i64t, "").s()?;
             let bytes = b.build_int_add(b.build_int_mul(n, es, "").s()?, extra, "bytes").s()?;
@@ -3491,6 +3504,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let narrow = match t {
             Ty::Arr(El::F32, _) => Some(9),
             Ty::Arr(El::I32, _) => Some(10),
+            // (complex numbers of the type's width, a value made here: `let
+            // h: [c64] = [1j1 2j0]` held c128s, which a loop reading c64s
+            // reads wrong)
+            Ty::Arr(El::C128, _) if matches!(v, V::P(_, true)) => Some(11),
+            Ty::Arr(El::C64, _) if matches!(v, V::P(_, true)) => Some(12),
             // (the other sized types: only when not already such a list, a
             // test of its header)
             Ty::Arr(El::Int(k), _) => return self.list_as_int(v, k),
@@ -4156,8 +4174,9 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_route_int" => self.ctx.i64_type().fn_type(&[p, p, i64t], false),
             "mim_route_float" => self.ctx.f64_type().fn_type(&[p, p, i64t], false),
             "mim_std_bytes_from_lists" | "mim_std_sort" | "mim_std_chars" => ptr.fn_type(&[p], false),
-            "mim_std_bytes_from_each" | "mim_shape_like" | "mim_take_reshape" => ptr.fn_type(&[p, p], false),
-            "mim_same_shape2" => void.fn_type(&[p, p], false),
+            "mim_std_bytes_from_each" | "mim_take_reshape" => ptr.fn_type(&[p, p], false),
+            "mim_shape_like" => ptr.fn_type(&[p, p, i64t], false),
+            "mim_same_shape2" => void.fn_type(&[p, i64t, p, i64t], false),
             "mim_str" | "mim_text_of_bytes" => ptr.fn_type(&[p, i64t], false),
             other => panic!("unknown runtime function {other}"),
         };
@@ -10447,7 +10466,7 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         let want = self.kind_want(el);
         let b = &self.b;
-        let ok_k = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
+        let ok_k = if kind_checks() || self.opt_level == 0 { b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()? } else { self.ctx.bool_type().const_int(1, false) };
         // one unsigned compare checks 0 <= i < len
         let ok_i = b.build_int_compare(IntPredicate::ULT, i, len, "").s()?;
         let go = b.build_and(ok_k, ok_i, "").s()?;
@@ -10639,9 +10658,10 @@ impl<'ctx> Cg<'ctx, '_> {
         if self.dual_mentions(e) {
             return self.dual_expr(e);
         }
-        // elementwise operations on matrices: one loop (fuse.rs)
-        if matches!(e.kind, ExprKind::Binary { .. } | ExprKind::Unary { .. })
-            && matches!(self.ty_of(e), Ty::Shaped(_))
+        // elementwise operations on matrices, and reductions of their
+        // rows: one loop (fuse.rs)
+        if (matches!(e.kind, ExprKind::Binary { .. } | ExprKind::Unary { .. }) && matches!(self.ty_of(e), Ty::Shaped(_))
+            || matches!(&e.kind, ExprKind::Prim { prim: Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum, args } if args.len() == 1 && matches!(self.ty_of(&args[0]), Ty::Shaped(_))))
             && let Some(v) = self.fused_matrix(e)?
         {
             return Ok(v);
@@ -10847,7 +10867,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let r = self.count_each(e)?.ok_or("internal compiler error: counts")?;
                 return self.as_ty(r, self.ty_of(e), "counts");
             }
-            _ if self.fusible_root(e) => return self.fused_map(e),
+            _ if self.fusible_root(e) || self.cplx_map(e) => return self.fused_map(e),
             // numbers into records: one fused pass
             ExprKind::Prim { prim: Prim::Each, .. } if self.each_obj_fusible(e) && !self.heavy_text_each(e) => return self.fused_each_obj(e),
             _ => {}
