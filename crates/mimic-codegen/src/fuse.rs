@@ -62,6 +62,24 @@ pub(crate) fn dtype_of(e: El) -> i32 {
     }
 }
 
+/// Whether `body` uses `p` only to read its fields (`p.x`), binding no name
+/// `p` of its own and making no function (which could keep `p`).
+fn fields_only(p: &str, body: &Expr) -> bool {
+    let (mut uses, mut reads, mut other) = (0usize, 0usize, false);
+    body.walk(&mut |e| match &e.kind {
+        ExprKind::Path(q) if q.len() == 1 && q[0] == p => uses += 1,
+        ExprKind::Field { base, .. } if matches!(&base.kind, ExprKind::Path(q) if q.len() == 1 && q[0] == p) => reads += 1,
+        ExprKind::Lambda { .. } | ExprKind::Arms { .. } | ExprKind::Match { .. } => other = true,
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+            let mut names = Vec::new();
+            b.bound_names(&mut names);
+            other |= names.iter().any(|n| n == p);
+        }
+        _ => {}
+    });
+    !other && uses == reads
+}
+
 /// `v`, the value of `n`, as a `u64` when `n` gives one (a `[u64]`'s
 /// element, a value wrapped to `u64`), which kernels hold as an `i64`.
 fn unsigned_mark<'ctx>(n: &Node, v: V<'ctx>) -> V<'ctx> {
@@ -86,7 +104,10 @@ pub(crate) enum Node {
     /// a list of records stored flat (MIM_RECS) read at the index: its
     /// fields copied into a record the thread lends (slot holds the fields'
     /// pointer; record type, fields of each)
-    LeafRecs(usize, usize, u64),
+    /// `direct`: the function only reads the record's fields, so it is
+    /// given the fields where they are (the place a record's header would
+    /// be before them), no record made
+    LeafRecs(usize, usize, u64, bool),
     /// a scalar computed once before the loop (slot holds its value)
     Scalar(usize, Ty),
     /// a number written in the program: a constant inside the kernel, so
@@ -713,6 +734,12 @@ impl<'ctx> Cg<'ctx, '_> {
                         };
                         let range = if rt == Ty::I64 { self.lambda_range(&args[1], &caps, param) } else { None };
                         let bytes = range.is_some_and(|(lo, hi)| lo >= 0 && hi <= 255);
+                        // (records stored flat, of which it only reads fields:
+                        // read where they are)
+                        let arg = match *arg {
+                            Node::LeafRecs(s, tid, nf, false) if fields_only(&params[0], body) => Box::new(Node::LeafRecs(s, tid, nf, true)),
+                            a => Box::new(a),
+                        };
                         Ok(Node::Apply { f: f.get_name().to_str().unwrap().to_string(), arg, caps: slots, pt: pts[0], rt, depth: false, heavy, msl, simd, split, narrow, total, bytes, range })
                     }
                     ExprKind::Path(path) => {
@@ -807,7 +834,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 plan.temps.push(V::P(v, true));
                 self.b.build_store(slot, self.ptr.const_null()).s()?;
             }
-            return Ok(Node::LeafRecs(plan.slots.len() - 1, tid, nf));
+            return Ok(Node::LeafRecs(plan.slots.len() - 1, tid, nf, false));
         }
         if let Ty::Arr(el @ (El::Obj(_) | El::Str | El::Tup(_) | El::Rows(_)), _) = t
             && (!matches!(el, El::Rows(_)) || self.rows_in(t))
@@ -1055,7 +1082,14 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.tbaa(x, "handle")?;
                 V::P(x.into_pointer_value(), false)
             }
-            Node::LeafRecs(s, tid, nf) => self.recs_lend(slots[*s].into_pointer_value(), i, *tid, *nf)?,
+            Node::LeafRecs(s, _, nf, true) => {
+                let i64t = self.ctx.i64_type();
+                let at = self.b.build_int_mul(i, i64t.const_int(*nf, false), "").s()?;
+                let el = unsafe { self.b.build_in_bounds_gep(i64t, slots[*s].into_pointer_value(), &[at], "").s()? };
+                let r = unsafe { self.b.build_gep(self.val_ty(), el, &[i64t.const_all_ones()], "fields_at").s()? };
+                V::P(r, false)
+            }
+            Node::LeafRecs(s, tid, nf, false) => self.recs_lend(slots[*s].into_pointer_value(), i, *tid, *nf)?,
             Node::Scalar(s, t) => self.val_of(slots[*s], *t, false),
             Node::ConstI(v) => V::I(self.ctx.i64_type().const_int(*v as u64, true)),
             Node::ConstF(v) => V::F(self.ctx.f64_type().const_float(*v)),
