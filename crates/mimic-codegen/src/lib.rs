@@ -2783,6 +2783,8 @@ impl<'ctx> Cg<'ctx, '_> {
             let four = b.build_or(small(9).s()?, small(10).s()?, "").s()?;
             let es = b.build_select(four, i64t.const_int(4, false), i64t.const_int(8, false), "").s()?.into_int_value();
             let es = b.build_select(one, i64t.const_int(1, false), es, "").s()?.into_int_value();
+            // c128: 16 bytes (made 8, a list of them overran its block)
+            let es = b.build_select(small(11).s()?, i64t.const_int(16, false), es, "").s()?.into_int_value();
             // (1-byte elements: one more byte, kept 0; see payload_bytes)
             let extra = b.build_int_z_extend(one, i64t, "").s()?;
             let bytes = b.build_int_add(b.build_int_mul(n, es, "").s()?, extra, "bytes").s()?;
@@ -3466,6 +3468,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let narrow = match t {
             Ty::Arr(El::F32, _) => Some(9),
             Ty::Arr(El::I32, _) => Some(10),
+            // (complex numbers of the type's width, a value made here: `let
+            // h: [c64] = [1j1 2j0]` held c128s, which a loop reading c64s
+            // reads wrong)
+            Ty::Arr(El::C128, _) if matches!(v, V::P(_, true)) => Some(11),
+            Ty::Arr(El::C64, _) if matches!(v, V::P(_, true)) => Some(12),
             // (the other sized types: only when not already such a list, a
             // test of its header)
             Ty::Arr(El::Int(k), _) => return self.list_as_int(v, k),
@@ -10657,7 +10664,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let r = self.count_each(e)?.ok_or("internal compiler error: counts")?;
                 return self.as_ty(r, self.ty_of(e), "counts");
             }
-            _ if self.fusible_root(e) => return self.fused_map(e),
+            _ if self.fusible_root(e) || self.cplx_map(e) => return self.fused_map(e),
             // numbers into records: one fused pass
             ExprKind::Prim { prim: Prim::Each, .. } if self.each_obj_fusible(e) && !self.heavy_text_each(e) => return self.fused_each_obj(e),
             _ => {}
