@@ -1,0 +1,42 @@
+module main
+
+// A list handed to a parameter declared another kind (`[i64]` to `[u8]`,
+// `[u8]` to `[i64]`) is converted where it is handed; handed again and
+// again (a step of `settle`), the conversion is made once and reused
+// (mim_vec_as_memo), and a list changed between calls is converted again.
+
+fn at(b: [u8], i: i64) -> i64 { b[i] * 2 }
+fn wide(b: [i64], i: i64) -> i64 { b[i] + 1000 }
+
+fn main() {
+    let xs = ⍳ 5000 ¨ (i => (i * 7) % 256)
+    let (_, total) = (0, 0) ▷ settle(s => (s.0 + 1, s.1 + at(xs, s.0)), s => s.0 == ≢ xs)
+    print("{total} {(xs ¨ (x => x * 2)) ▷ +/}")
+    let bs: [u8] = ⍳ 3000 ¨ (i => i % 200)
+    let (_, w) = (0, 0) ▷ settle(s => (s.0 + 1, s.1 + wide(bs, s.0)), s => s.0 == ≢ bs)
+    print("{w} {(bs ▷ +/) + 1000 * 3000}")
+    // changed between calls, in place: each call sees the list as it is
+    let mut ys = ⍳ 100 ¨ (i => i)
+    let mut seen = 0
+    let mut k = 0
+    while k < 50 {
+        seen = seen + at(ys, 99)
+        ys = put(ys, 99, k)
+        k = k + 1
+    }
+    print("{seen} {ys[99]}")
+    // a different list of the same length each time
+    let sums = ⍳ 40 ¨ (j => (⍳ 64 ¨ (i => (i + j) % 256)) ▷ (l => at(l, 63)))
+    print(sums ▷ +/)
+    // handed, then grown in place by `push` (the kept conversion lets
+    // go of it): each call sees the list as it is then
+    let mut b = ⍳ 64 ¨ (i => i % 200)
+    let mut t = 0
+    let mut m = 0
+    while m < 2000 {
+        t = t + at(b, m % 64 + (≢ b) - 64)
+        b = push(b, m % 200)
+        m = m + 1
+    }
+    print("{t} {≢ b} {b ▷ +/}")
+}

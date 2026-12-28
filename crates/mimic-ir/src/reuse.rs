@@ -312,7 +312,7 @@ pub(crate) fn rename(op: &mut Op, m: &HashMap<Val, Val>) {
                 tree(a, g);
                 tree(b, g);
             }
-            crate::Tree::Un(_, a) => tree(a, g),
+            crate::Tree::Un(_, a) | crate::Tree::Narrow(_, a) => tree(a, g),
             crate::Tree::Ast { uses, .. } => uses.iter_mut().for_each(|u| g(&mut u.1)),
         }
     }

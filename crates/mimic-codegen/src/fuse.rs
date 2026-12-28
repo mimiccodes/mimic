@@ -70,6 +70,14 @@ pub(crate) fn matrix_fusion() -> bool {
     *ON.get_or_init(|| std::env::var("MIMIC_MATRIX_FUSION").as_deref() != Ok("0"))
 }
 
+/// Whether u64's division, order, `⌈ ⌊` and `>>` are computed in fused
+/// kernels (`MIMIC_U64_KERNELS=0`: by the runtime, one element a call, to
+/// compare).
+pub(crate) fn u64_kernels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_U64_KERNELS").as_deref() != Ok("0"))
+}
+
 /// `v`, the value of `n`, as a `u64` when `n` gives one (a `[u64]`'s
 /// element, a value wrapped to `u64`), which kernels hold as an `i64`.
 fn unsigned_mark<'ctx>(n: &Node, v: V<'ctx>) -> V<'ctx> {
@@ -77,6 +85,19 @@ fn unsigned_mark<'ctx>(n: &Node, v: V<'ctx>) -> V<'ctx> {
         (Node::Leaf(_, El::Int(types::Ik::U64)) | Node::Narrow(El::Int(types::Ik::U64), _), V::I(x)) => V::N(x, types::Ik::U64),
         _ => v,
     }
+}
+
+/// Whether `n` gives a `u64` (a `[u64]`'s element, a value wrapped to
+/// `u64`), held as an i64 of the same bits.
+pub(crate) fn u64_node(n: &Node) -> bool {
+    matches!(n, Node::Leaf(_, El::Int(types::Ik::U64)) | Node::Narrow(El::Int(types::Ik::U64), _))
+}
+
+/// The operations whose u64 version is not an i64's: division, the order,
+/// `⌈ ⌊`, `>>`.
+pub(crate) fn u64_op(op: BinOp) -> bool {
+    use BinOp::*;
+    matches!(op, Div | IntDiv | Mod | Lt | Le | Gt | Ge | Max | Min | Shr)
 }
 
 /// The fused computation of one element, given the loop index.
@@ -281,7 +302,9 @@ impl<'ctx> Cg<'ctx, '_> {
         match &e.kind {
             ExprKind::Prim { prim: Prim::Iota, args } => self.ty_of(&args[0]) == Ty::I64,
             ExprKind::Prim { prim: Prim::Range, args } => self.ty_of(&args[0]) == Ty::I64 && self.ty_of(&args[1]) == Ty::I64,
-            ExprKind::Binary { op, lhs, rhs } => !self.u64_order(*op, lhs, rhs) && self.is_operand(lhs) && self.is_operand(rhs),
+            // (u64's division, order and `>>`: unsigned in the kernel, see
+            // eval_node; before 0.4.8 the runtime's, one element a call)
+            ExprKind::Binary { op, lhs, rhs } => (!self.u64_order(*op, lhs, rhs) || crate::fuse::u64_kernels()) && self.is_operand(lhs) && self.is_operand(rhs),
             ExprKind::Unary { expr, .. } => self.is_operand(expr),
             ExprKind::Path(p) => p.len() == 1 && self.lazy_expr(&p[0]).is_some(),
             ExprKind::Prim { prim: Prim::Each, args } => self.each_fusible(e, args),
@@ -1046,7 +1069,20 @@ impl<'ctx> Cg<'ctx, '_> {
                 // (a u64 is read as an i64 of the same bits: marked as
                 // one, so meeting a float it is its unsigned value)
                 let (x, y) = (unsigned_mark(a, x), unsigned_mark(b, y));
-                self.scalar_binary(*op, x, y)?
+                // (u64's division, order, `⌈ ⌊` and `>>`: unsigned, as the
+                // runtime's; a u64 result held as an i64 of its bits)
+                if u64_op(*op) && (u64_node(a) || u64_node(b)) && !matches!(x, V::F(_)) && !matches!(y, V::F(_)) {
+                    let k = types::Ik::U64;
+                    let xn = V::N(self.to_i64(x)?, k);
+                    let yn = V::N(self.to_i64(y)?, k);
+                    let rt = if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) { Ty::Bool } else { Ty::Int(k) };
+                    match self.narrow_binary(*op, xn, Ty::Int(k), yn, Ty::Int(k), rt)? {
+                        V::N(v, _) => V::I(v),
+                        r => r,
+                    }
+                } else {
+                    self.scalar_binary(*op, x, y)?
+                }
             }
             Node::Un(op, a) => {
                 let x = self.eval_node(a, i, slots)?;
@@ -2133,6 +2169,9 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             T::Scalar(v) => {
                 let x = val(*v)?;
+                // (a sized number: held wide, as the engine holds its
+                // operands, narrowed where an operation on its type is)
+                let x = self.widen(x)?;
                 let ty = match x {
                     V::F(_) => Ty::F64,
                     _ => Ty::I64,
@@ -2154,6 +2193,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 Node::Bin(*op, Box::new(a), Box::new(b))
             }
             T::Un(op, a) => Node::Un(*op, Box::new(self.ir_node(a, val, plan)?)),
+            T::Narrow(el, a) => Node::Narrow(*el, Box::new(self.ir_node(a, val, plan)?)),
             // the engine's own computation of the syntax, its variables
             // the IR's values (lent, in slots of their own)
             T::Ast { expr, uses, lazies, ctx } => {
