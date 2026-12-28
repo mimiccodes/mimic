@@ -367,6 +367,9 @@ pub(crate) struct OpenLoop<'ctx> {
     /// and only read in it, loaded in the block before it (by the list's
     /// value): a step reads no header of it
     hdrs: std::collections::HashMap<u32, (IntValue<'ctx>, IntValue<'ctx>)>,
+    /// the values made at every step: those of the step's (and `done`'s)
+    /// own instructions, not of an `if` or a loop inside it
+    always: std::collections::HashSet<u32>,
 }
 
 /// A record a loop keeps as loop variables (see
@@ -1498,7 +1501,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.ir_loops.lens.insert(i.dst.0, v.0);
                     // (a list made before the loop: its length read there)
                     if let V::P(p, _) = get(vals, *v)?
-                        && let Some((_, n)) = self.loop_hdr(*v, p)?
+                        && let Some((_, n)) = self.loop_hdr(*v, p, i.dst)?
                     {
                         V::I(n)
                     } else {
@@ -2341,7 +2344,7 @@ impl<'ctx> Cg<'ctx, '_> {
                                 // (a list made before the loop: its header
                                 // read there, the index checked against it
                                 // here, no header read in the step)
-                                None if matches!(el, El::I64 | El::F64 | El::U8 | El::Bool) && let Some((kind, len)) = self.loop_hdr(*v, p)? => {
+                                None if matches!(el, El::I64 | El::F64 | El::U8 | El::Bool) && let Some((kind, len)) = self.loop_hdr(*v, p, i.dst)? => {
                                     let i64t = self.ctx.i64_type();
                                     let ok_k = self.b.build_int_compare(inkwell::IntPredicate::EQ, kind, i64t.const_int(self.kind_want(*el), false), "").s()?;
                                     let ok_i = self.b.build_int_compare(inkwell::IntPredicate::ULT, ix, len, "").s()?;
@@ -5126,6 +5129,7 @@ impl<'ctx> Cg<'ctx, '_> {
             defs(d, &mut inside);
         }
         defs(step, &mut inside);
+        let always: std::collections::HashSet<u32> = done.iter().flat_map(|d| d.insts.iter()).chain(step.insts.iter()).map(|i| i.dst.0).collect();
         let f = self.cur_fn.ok_or("internal compiler error: a loop outside a function")?;
         let pre = self.ctx.append_basic_block(f, "loop_pre");
         self.b.build_unconditional_branch(pre).s()?;
@@ -5149,7 +5153,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             _ => None,
         };
-        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), counted, count_checks: std::collections::HashMap::new(), reg: Vec::new(), hdrs: std::collections::HashMap::new() });
+        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), counted, count_checks: std::collections::HashMap::new(), reg: Vec::new(), hdrs: std::collections::HashMap::new(), always });
         Ok(())
     }
 
@@ -5171,14 +5175,21 @@ impl<'ctx> Cg<'ctx, '_> {
     /// innermost open loop and not kept in registers: loaded once, in the
     /// block before the loop (a list made before a loop never changes in
     /// it: a change in place would be of a value made inside). None
-    /// outside a loop.
-    fn loop_hdr(&mut self, list: mimic_ir::Val, p: PointerValue<'ctx>) -> R<Option<(IntValue<'ctx>, IntValue<'ctx>)>> {
+    /// outside a loop, and for a read `at` (the value it makes) on a
+    /// branch of the step, unless a read made at every step loaded the
+    /// header already: kept in registers through the whole loop for a
+    /// read made on some steps only, it made the other branches spill
+    /// (sieve's crossing off, +6–20% on x86).
+    fn loop_hdr(&mut self, list: mimic_ir::Val, p: PointerValue<'ctx>, at: mimic_ir::Val) -> R<Option<(IntValue<'ctx>, IntValue<'ctx>)>> {
         let Some(top) = self.ir_loops.open.last() else { return Ok(None) };
         if top.inside.contains(&list.0) || self.reg_lists.contains_key(&list.0) || self.ir_loops.held.contains(&list.0) {
             return Ok(None);
         }
         if let Some(&h) = top.hdrs.get(&list.0) {
             return Ok(Some(h));
+        }
+        if !top.always.contains(&at.0) {
+            return Ok(None);
         }
         let pre = top.pre;
         let here = self.b.get_insert_block().ok_or("internal compiler error: no block")?;
