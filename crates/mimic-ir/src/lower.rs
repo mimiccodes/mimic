@@ -3221,7 +3221,13 @@ impl Lower<'_> {
     }
 
     fn embed_here(&mut self, r: &mut Region, e: &Expr) -> Option<Val> {
-        let ty = self.ty(e)?;
+        // (one that never gives a value, `panic(…)` as a branch's last
+        // expression: embedded as giving nothing, the block it ends left
+        // there by the old path)
+        let ty = match self.spec.exprs.get(&id(e)) {
+            Some(mimic_check::types::Ty::Never) => Ty::Unit,
+            _ => self.ty(e)?,
+        };
         self.embed_as(r, e, ty)
     }
 
