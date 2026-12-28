@@ -22,6 +22,18 @@ pub(crate) fn num_el(t: Ty) -> Option<El> {
     }
 }
 
+/// A list of complex numbers' element type.
+pub(crate) fn cplx_el(t: Ty) -> Option<El> {
+    match t {
+        Ty::Arr(e @ (El::C64 | El::C128), _) => Some(e),
+        _ => None,
+    }
+}
+
+fn cplx_list(t: Ty) -> bool {
+    cplx_el(t).is_some()
+}
+
 /// The operator a function of two integers is (`(a, b) => a | b`, either
 /// way round, or the parser's lambda for `gather(|)`): one of `+ × ⌈ ⌊ &
 /// | ^`, each associative and commutative on integers.
@@ -58,8 +70,17 @@ pub(crate) fn dtype_of(e: El) -> i32 {
         El::I32 => 10,
         El::Int(k) => k.dtype(),
         El::Bool => 2,
+        El::C128 => 11,
+        El::C64 => 12,
         _ => 0,
     }
+}
+
+/// Whether maps over complex numbers are fused (`MIMIC_COMPLEX_MAPS=0`:
+/// the runtime's each, to compare).
+pub(crate) fn cplx_maps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_COMPLEX_MAPS").as_deref() != Ok("0"))
 }
 
 /// `v`, the value of `n`, as a `u64` when `n` gives one (a `[u64]`'s
@@ -390,7 +411,7 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// (`records`: `f` may return a record)
     fn each_fusible_to(&self, e: &Expr, args: &[Expr], records: bool) -> bool {
-        if args.len() != 2 || !(self.is_fae(&args[0]) || index_el(self.ty_of(&args[0])).is_some() || matches!(self.ty_of(&args[0]), Ty::Arr(El::Obj(_) | El::Str | El::Tup(_), _)) || self.rows_in(self.ty_of(&args[0]))) {
+        if args.len() != 2 || !(self.is_fae(&args[0]) || index_el(self.ty_of(&args[0])).is_some() || cplx_list(self.ty_of(&args[0])) || matches!(self.ty_of(&args[0]), Ty::Arr(El::Obj(_) | El::Str | El::Tup(_), _)) || self.rows_in(self.ty_of(&args[0]))) {
             return false;
         }
         if !self.purity.operand_is_pure(self.p, self.cur_mod, self.cur_fid, &args[1]) {
@@ -403,10 +424,10 @@ impl<'ctx> Cg<'ctx, '_> {
         let heap_row = |t: Ty| matches!(t, Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool, 0));
         // (a list of numbers made for each element: a row of a list of lists)
         let num_list = |t: Ty| matches!(t, Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool, _));
-        let simple = |t: Ty| simple_num(t) || (records && (matches!(t, Ty::Obj(_) | Ty::Tup(_)) || text(t) || (num_rows(self.ty_of(e)) && num_list(t))));
+        let simple = |t: Ty| simple_num(t) || matches!(t, Ty::C64 | Ty::C128) || (records && (matches!(t, Ty::Obj(_) | Ty::Tup(_)) || text(t) || (num_rows(self.ty_of(e)) && num_list(t))));
         // a record on the heap (or a string) comes in lent, as a pointer; a
         // flat one is read into registers first
-        let simple_in = |t: Ty| simple_num(t) || matches!(t, Ty::Obj(_) | Ty::Tup(_)) || text(t) || heap_row(t);
+        let simple_in = |t: Ty| simple_num(t) || matches!(t, Ty::C64 | Ty::C128 | Ty::Obj(_) | Ty::Tup(_)) || text(t) || heap_row(t);
         match &args[1].kind {
             ExprKind::Lambda { params, body } => {
                 let Some((pts, rt)) = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(&args[1])).cloned()) else { return false };
@@ -435,6 +456,15 @@ impl<'ctx> Cg<'ctx, '_> {
     /// (read directly), or an unboxed scalar.
     fn is_operand(&self, x: &Expr) -> bool {
         self.is_fae(x) || index_el(self.ty_of(x)).is_some() || self.ty_of(x).is_unboxed() || self.ty_of(x).int_k().is_some()
+    }
+
+    /// `zs ¨ f` making complex numbers (`zs ¨ (z => z * z + c)`, from
+    /// complex numbers or from numbers): one loop, each element's two parts
+    /// stored side by side, as other maps (cplx_el). A map from complex
+    /// numbers to numbers (`zs ¨ (z => math::abs(z))`) is any fused map's.
+    pub(crate) fn cplx_map(&self, e: &Expr) -> bool {
+        let ExprKind::Prim { prim: Prim::Each, args } = &e.kind else { return false };
+        cplx_maps() && cplx_list(self.ty_of(e)) && self.each_fusible_to(e, args, false)
     }
 
     /// Worth fusing: an operation over arrays (a lone `⍳ n` or variable is not).
@@ -794,6 +824,11 @@ impl<'ctx> Cg<'ctx, '_> {
             plan.temps.push(v);
             return Ok(Node::LeafObj(plan.slots.len() - 1));
         }
+        // a list of complex numbers (`zs ¨ f`, cplx_map)
+        if let Ty::Arr(el @ (El::C64 | El::C128), _) = t {
+            let v = self.expr(x)?;
+            return self.leaf(v, el, plan);
+        }
         if let Some(el) = index_el(t) {
             // a variable read again: the same leaf
             let name = match &x.kind {
@@ -975,6 +1010,21 @@ impl<'ctx> Cg<'ctx, '_> {
             Node::Leaf(s, el) => {
                 let base = slots[*s].into_pointer_value();
                 match el {
+                    // a complex number: its two parts, side by side
+                    El::C128 | El::C64 => {
+                        let t = if *el == El::C64 { self.ctx.f32_type() } else { self.ctx.f64_type() };
+                        let k = self.b.build_int_nuw_mul(i, self.ctx.i64_type().const_int(2, false), "").s()?;
+                        let mut parts = Vec::new();
+                        for d in 0..2u64 {
+                            let at = self.b.build_int_nuw_add(k, self.ctx.i64_type().const_int(d, false), "").s()?;
+                            let p = unsafe { self.b.build_in_bounds_gep(t, base, &[at], "").s()? };
+                            let x = self.b.build_load(t, p, "").s()?;
+                            self.tbaa(x, "elem")?;
+                            let x = x.into_float_value();
+                            parts.push(if *el == El::C64 { self.b.build_float_ext(x, self.ctx.f64_type(), "").s()? } else { x });
+                        }
+                        self.cplx_make(parts[0], parts[1], *el == El::C64)?
+                    }
                     // 4-byte numbers, widened for the computation
                     El::F32 => {
                         let p = unsafe { self.b.build_in_bounds_gep(self.ctx.f32_type(), base, &[i], "").s()? };
@@ -1098,6 +1148,12 @@ impl<'ctx> Cg<'ctx, '_> {
                         self.basic(n).into()
                     }
                     Ty::Bool => self.truth(x)?.into(),
+                    // a complex number, in registers (its two parts)
+                    Ty::C64 | Ty::C128 => {
+                        let (re, im) = self.cplx_parts(x)?;
+                        let z = self.cplx_make(re, im, *pt == Ty::C64)?;
+                        self.basic(z).into()
+                    }
                     // a flat record in registers (read from the heap when it is there)
                     Ty::Obj(_) | Ty::Tup(_) if let Some(fs) = self.flat(*pt) => {
                         // (an element of a list of these records: no check)
@@ -1918,7 +1974,7 @@ impl<'ctx> Cg<'ctx, '_> {
     pub(crate) fn fused_map(&mut self, e: &Expr) -> R<V<'ctx>> {
         self.fused_at.set(Some(e.span));
         self.note(e.span, "fused", "the whole chain of array operations is one loop, with no arrays in between; it is split over the cores when large, and uses SIMD where the CPU has it".into());
-        let el = num_el(self.ty_of(e)).ok_or("internal compiler error: fused_map on a non-numeric array")?;
+        let el = num_el(self.ty_of(e)).or_else(|| cplx_el(self.ty_of(e))).ok_or("internal compiler error: fused_map on a non-numeric array")?;
         // (a stack block for this map's list: taken here, so nothing the
         // tree's own computation makes can land in it)
         let stack = self.stack_out.take();
@@ -2413,6 +2469,7 @@ impl<'ctx> Cg<'ctx, '_> {
         match el {
             El::F32 | El::I32 => 4,
             El::Bool | El::U8 => 1,
+            El::C128 => 16,
             El::Int(k) => k.bits() as u64 / 8,
             _ => 8,
         }
@@ -2599,6 +2656,21 @@ impl<'ctx> Cg<'ctx, '_> {
                 let p = unsafe { self.b.build_in_bounds_gep(self.ctx.f64_type(), base, &[i], "").s()? };
                 let st = self.b.build_store(p, self.to_f64(v)?).s()?;
                 self.tbaa(st, "elem")?;
+            }
+            El::C128 | El::C64 => {
+                let (re, im) = self.cplx_parts(v)?;
+                let k = self.b.build_int_nuw_mul(i, i64t.const_int(2, false), "").s()?;
+                for (d, x) in [re, im].into_iter().enumerate() {
+                    let at = self.b.build_int_nuw_add(k, i64t.const_int(d as u64, false), "").s()?;
+                    let st = if el == El::C64 {
+                        let p = unsafe { self.b.build_in_bounds_gep(self.ctx.f32_type(), base, &[at], "").s()? };
+                        self.b.build_store(p, self.b.build_float_trunc(x, self.ctx.f32_type(), "").s()?).s()?
+                    } else {
+                        let p = unsafe { self.b.build_in_bounds_gep(self.ctx.f64_type(), base, &[at], "").s()? };
+                        self.b.build_store(p, x).s()?
+                    };
+                    self.tbaa(st, "elem")?;
+                }
             }
             El::F32 => {
                 let p = unsafe { self.b.build_in_bounds_gep(self.ctx.f32_type(), base, &[i], "").s()? };

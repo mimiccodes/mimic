@@ -2048,13 +2048,16 @@ impl Lower<'_> {
                     // in registers or on the heap, converted (checked) as the
                     // old path's `let` converts it (not one made a list of
                     // i64 or f64 on the heap: the old path's `let` does that)
+                    let cplx_list = |t: Ty| matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::C64 | mimic_check::types::El::C128, 0)));
                     let num_list = |t: Ty| to_list(t) || matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F32, 0))) || matches!(t, Ty::Agg(a) if crate::short_list(a).is_some());
                     if ty.is_some()
                         && let Some(lt) = lt
                         && ((matches!(lt, Ty::Int(_)) && vt.is_num()) || (matches!(lt, Ty::I64 | Ty::F64) && matches!(vt, Ty::Int(_))) || (to_list(lt) && to_list(vt) && matches!(lt, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::Int(_), _))) != matches!(vt, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::Int(_), _)))) || (num_list(lt) && num_list(vt) && !matches!(lt, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64, _))))
                             // (a complex number of the other width, or a real one,
                             // bound where one is declared: `let a: c64 = 0.1j0.2`)
-                            || (matches!(lt, Ty::Cplx(_)) && (vt.is_num() || matches!(vt, Ty::Cplx(_)))))
+                            || (matches!(lt, Ty::Cplx(_)) && (vt.is_num() || matches!(vt, Ty::Cplx(_))))
+                            // (and a list of them: `let h: [c64] = [1j1 2j0]`)
+                            || (cplx_list(lt) && cplx_list(vt)))
                         && vt != lt
                     {
                         let v = self.embed_as(r, value, lt)?;

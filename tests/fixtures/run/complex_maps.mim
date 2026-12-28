@@ -1,0 +1,28 @@
+// Maps over complex numbers in one loop: from complex numbers to complex
+// numbers (capturing one), to numbers, from numbers to complex numbers,
+// c64 and c128, then their reductions; the same values as the runtime's
+// each.
+module main
+
+fn step(zs: [c128], c: c128) -> [c128] { zs ¨ (z => z * 0.6j0.7 + c) }
+
+fn mags(zs: [c128]) -> [f64] { zs ¨ (z => math::abs(z)) }
+
+fn small(zs: [c64]) -> [c64] { zs ¨ (z => z * z - 1) }
+
+fn main() {
+    let n = 200000
+    let mut zs = math::fft(⍳ n ¨ (i => 0.000001 * (i % 97)))
+    let mut k = 0
+    while k < 20 {
+        zs = step(zs, 0.0001j0.0002)
+        k += 1
+    }
+    print(mags(zs) ▷ +/)
+    print(zs ¨ (z => math::re(z)) ▷ +/)
+    let w = ⍳ 8 ¨ (i => math::cis(i * 0.25))
+    print(w)
+    let h: [c64] = [1j1 2j0 0j3]
+    print(small(h))
+    print(w ¨ (z => math::conj(z) * 2) ¨ (z => math::im(z)))
+}
