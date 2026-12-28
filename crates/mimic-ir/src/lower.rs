@@ -192,6 +192,28 @@ struct Virt {
 /// The IR of `fid` specialised as `spec`, if the IR covers all of it.
 /// `takes`: the parameters it takes over (owned here).
 pub fn function(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool], hints: &mut dyn crate::Hints) -> Option<Function> {
+    NEVER.set(0);
+    let f = function_once(p, fid, spec.clone(), takes, hints);
+    // (left to the old path only for a `panic(…)` given as a value: again,
+    // that call embedded as giving nothing)
+    if f.is_none() && NEVER.get() == 1 {
+        NEVER.set(2);
+        let g = function_once(p, fid, spec, takes, hints);
+        NEVER.set(0);
+        return g;
+    }
+    NEVER.set(0);
+    f
+}
+
+thread_local! {
+    /// An expression typed `never` (`panic(…)`) met where a value is
+    /// embedded: 0 not met, 1 met and not taken (the function is lowered
+    /// again, taking it), 2 taken, as giving nothing ([`Lower::embed_here`]).
+    static NEVER: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn function_once(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool], hints: &mut dyn crate::Hints) -> Option<Function> {
     // a loop made of a function calling itself, inlined in a step, is
     // kept only where its record stays in registers; else lowered again
     // without (the call left as it was)
@@ -299,7 +321,8 @@ fn function_with(
 ) -> Result<Option<Function>, ()> {
     let FnKind::User(decl) = &p.fns[fid].kind else { return Ok(None) };
     let miss = |why: &str| {
-        if crate::why() {
+        // (not where it is lowered again, a `panic` as a value taken)
+        if crate::why() && NEVER.get() != 1 {
             eprintln!("mimic: IR: `{}` stays on the old path: {why}", p.fn_path(fid).join("::"));
         }
         if crate::copies::on() {
@@ -3228,7 +3251,21 @@ impl Lower<'_> {
     }
 
     fn embed_here(&mut self, r: &mut Region, e: &Expr) -> Option<Val> {
-        let ty = self.ty(e)?;
+        // (one that never gives a value, `panic(…)` as a branch's last
+        // expression: embedded as giving nothing, the block it ends left
+        // there by the old path)
+        // (only where the function would stay on the old path without:
+        // embedded so, the `if` around it is the IR's and no longer one
+        // expression the old path compiles whole, which `headers`' bit
+        // syntax checks showed slower, 12-27%)
+        let ty = match self.spec.exprs.get(&id(e)) {
+            Some(mimic_check::types::Ty::Never) if NEVER.get() == 2 => Ty::Unit,
+            Some(mimic_check::types::Ty::Never) => {
+                NEVER.set(1);
+                return None;
+            }
+            _ => self.ty(e)?,
+        };
         self.embed_as(r, e, ty)
     }
 
