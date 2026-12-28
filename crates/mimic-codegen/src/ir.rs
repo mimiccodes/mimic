@@ -363,6 +363,16 @@ pub(crate) struct OpenLoop<'ctx> {
     /// (which the step can only make larger) and the block that length is
     /// known at the end of
     reg: Vec<(std::collections::HashSet<u32>, IntValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)>,
+    /// the header (kind word and length) of a list made before the loop
+    /// and only read in it, loaded in the block before it (by the list's
+    /// value): a step reads no header of it
+    hdrs: std::collections::HashMap<u32, (IntValue<'ctx>, IntValue<'ctx>)>,
+    /// the values made at every step: those of the step's (and `done`'s)
+    /// own instructions, not of an `if` or a loop inside it
+    always: std::collections::HashSet<u32>,
+    /// the state keeps a list in registers as an array (vm's stack): no
+    /// header read before the loop (see [`Cg::loop_hdr`])
+    arrays: bool,
 }
 
 /// A record a loop keeps as loop variables (see
@@ -1492,11 +1502,18 @@ impl<'ctx> Cg<'ctx, '_> {
                 Op::Len(v) if self.reg_lists.contains_key(&v.0) => V::I(self.reg_lists[&v.0].1),
                 Op::Len(v) => {
                     self.ir_loops.lens.insert(i.dst.0, v.0);
-                    let b = self.boxed(get(vals, *v)?)?;
-                    let p = self.basic(b).into_pointer_value();
-                    let i64t = self.ctx.i64_type();
-                    let n = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?.into_int_value();
-                    V::I(n)
+                    // (a list made before the loop: its length read there)
+                    if let V::P(p, _) = get(vals, *v)?
+                        && let Some((_, n)) = self.loop_hdr(*v, p, i.dst)?
+                    {
+                        V::I(n)
+                    } else {
+                        let b = self.boxed(get(vals, *v)?)?;
+                        let p = self.basic(b).into_pointer_value();
+                        let i64t = self.ctx.i64_type();
+                        let n = self.b.build_load(i64t, self.b.build_struct_gep(self.val_ty(), p, 3, "").s()?, "len").s()?.into_int_value();
+                        V::I(n)
+                    }
                 }
                 // a reduction: the fused engine's kernel over the one list
                 // (lent to it)
@@ -2325,7 +2342,19 @@ impl<'ctx> Cg<'ctx, '_> {
                             // (a list only the loop holds: of i64, checked
                             // by the length it starts with)
                             V::P(..) if self.ir_loops.held.contains(&v.0) && matches!(el, El::I64 | El::F64) => self.reg_count_check(*v, *k, vals)?.map_or(crate::range::Bound::Unknown, crate::range::Bound::Pre),
-                            V::P(p, _) => self.count_check(*v, p, *k, *el, vals)?.map_or(crate::range::Bound::Unknown, crate::range::Bound::Pre),
+                            V::P(p, _) => match self.count_check(*v, p, *k, *el, vals)? {
+                                Some(ok) => crate::range::Bound::Pre(ok),
+                                // (a list made before the loop: its header
+                                // read there, the index checked against it
+                                // here, no header read in the step)
+                                None if matches!(el, El::I64 | El::F64 | El::U8 | El::Bool) && let Some((kind, len)) = self.loop_hdr(*v, p, i.dst)? => {
+                                    let i64t = self.ctx.i64_type();
+                                    let ok_k = self.b.build_int_compare(inkwell::IntPredicate::EQ, kind, i64t.const_int(self.kind_want(*el), false), "").s()?;
+                                    let ok_i = self.b.build_int_compare(inkwell::IntPredicate::ULT, ix, len, "").s()?;
+                                    crate::range::Bound::Pre(self.b.build_and(ok_k, ok_i, "hdr_ok").s()?)
+                                }
+                                None => crate::range::Bound::Unknown,
+                            },
                             _ => crate::range::Bound::Unknown,
                         },
                     };
@@ -3955,6 +3984,12 @@ impl<'ctx> Cg<'ctx, '_> {
             inkwell::types::BasicTypeEnum::StructType(st) => (0..st.count_fields()).map(|k| self.b.build_phi(st.get_field_type_at_index(k).unwrap(), "state_part").s()).collect::<R<Vec<_>>>()?,
             _ => Vec::new(),
         };
+        if let inkwell::types::BasicTypeEnum::StructType(st) = rt
+            && st.get_field_types().iter().any(|t| t.is_array_type())
+            && let Some(top) = self.ir_loops.open.last_mut()
+        {
+            top.arrays = true;
+        }
         let xp = if parts.is_empty() { Some(self.b.build_phi(rt, "state").s()?) } else { None };
         let ip = match n {
             Some(_) => Some(self.b.build_phi(i64t, "i").s()?),
@@ -5103,6 +5138,7 @@ impl<'ctx> Cg<'ctx, '_> {
             defs(d, &mut inside);
         }
         defs(step, &mut inside);
+        let always: std::collections::HashSet<u32> = done.iter().flat_map(|d| d.insts.iter()).chain(step.insts.iter()).map(|i| i.dst.0).collect();
         let f = self.cur_fn.ok_or("internal compiler error: a loop outside a function")?;
         let pre = self.ctx.append_basic_block(f, "loop_pre");
         self.b.build_unconditional_branch(pre).s()?;
@@ -5126,7 +5162,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             _ => None,
         };
-        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), counted, count_checks: std::collections::HashMap::new(), reg: Vec::new() });
+        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), counted, count_checks: std::collections::HashMap::new(), reg: Vec::new(), hdrs: std::collections::HashMap::new(), always, arrays: false });
         Ok(())
     }
 
@@ -5144,6 +5180,51 @@ impl<'ctx> Cg<'ctx, '_> {
     /// being compiled and `i` at most `hi`: `hi < ≢ xs` and the list's
     /// kind checked once, in the block before the loop (where the list is
     /// already made); that check's result. None: not such an index.
+    /// The kind word and length of `list` (at `p`), made before the
+    /// innermost open loop and not kept in registers: loaded once, in the
+    /// block before the loop (a list made before a loop never changes in
+    /// it: a change in place would be of a value made inside). None
+    /// outside a loop, and for a read `at` (the value it makes) on a
+    /// branch of the step, unless a read made at every step loaded the
+    /// header already: kept in registers through the whole loop for a
+    /// read made on some steps only, it made the other branches spill
+    /// (sieve's crossing off, +6–20% on x86). Nor in a loop whose state
+    /// keeps a list in registers as an array: LLVM copied such a loop on a
+    /// condition it made up from `i < n` (n read before it), and in the
+    /// copy vm's stack of 16 numbers was stored whole to memory at each
+    /// read (+60–150%); turning that LLVM step off for every loop made
+    /// segments' search 13% slower.
+    fn loop_hdr(&mut self, list: mimic_ir::Val, p: PointerValue<'ctx>, at: mimic_ir::Val) -> R<Option<(IntValue<'ctx>, IntValue<'ctx>)>> {
+        let Some(top) = self.ir_loops.open.last() else { return Ok(None) };
+        if top.inside.contains(&list.0) || self.reg_lists.contains_key(&list.0) || self.ir_loops.held.contains(&list.0) || top.arrays {
+            return Ok(None);
+        }
+        if let Some(&h) = top.hdrs.get(&list.0) {
+            return Ok(Some(h));
+        }
+        if !top.always.contains(&at.0) {
+            return Ok(None);
+        }
+        let pre = top.pre;
+        let here = self.b.get_insert_block().ok_or("internal compiler error: no block")?;
+        match pre.get_terminator() {
+            Some(t) => self.b.position_before(&t),
+            None => self.b.position_at_end(pre),
+        }
+        let i64t = self.ctx.i64_type();
+        let vt = self.val_ty();
+        let kind = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 1, "").s()?, "kind").s()?;
+        self.tbaa(kind, "header")?;
+        let len = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 3, "").s()?, "len").s()?;
+        self.tbaa(len, "header")?;
+        self.b.position_at_end(here);
+        let h = (kind.into_int_value(), len.into_int_value());
+        if let Some(top) = self.ir_loops.open.last_mut() {
+            top.hdrs.insert(list.0, h);
+        }
+        Ok(Some(h))
+    }
+
     fn loop_check(&mut self, list: mimic_ir::Val, p: PointerValue<'ctx>, hi: i64, el: El) -> R<Option<IntValue<'ctx>>> {
         let Some(top) = self.ir_loops.open.last() else { return Ok(None) };
         if top.inside.contains(&list.0) || self.reg_lists.contains_key(&list.0) || matches!(el, El::Obj(_) | El::Str | El::Rows(_)) {
