@@ -458,7 +458,14 @@ fn function_with(
     } else {
         r
     };
-    let rt = l.types[r.0 as usize];
+    let mut rt = l.types[r.0 as usize];
+    // (an f32 where an f64 is returned: widened, exactly, as the old
+    // path does)
+    let mut r = r;
+    if rt == Ty::F32 && ret == Ty::F64 {
+        r = l.emit(&mut body, ret, Op::Convert(r), decl.body.span);
+        rt = ret;
+    }
     if ret != Ty::Unit && rt != ret {
         return Ok(miss("its body gives another type than it returns"));
     }
@@ -1493,7 +1500,7 @@ impl Lower<'_> {
             if k == state {
                 continue;
             }
-            if matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_)) {
+            if matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32) {
                 shape.carried.push(k);
             } else if !bound.contains(name)
                 && self_calls.iter().all(|a| matches!(a.get(k).map(|x| &x.kind), Some(ExprKind::Path(q)) if q.len() == 1 && q[0] == *name))
@@ -1637,7 +1644,7 @@ impl Lower<'_> {
 
 /// A single number or truth value (not a value with parts).
 fn scalar(t: Ty) -> bool {
-    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_))
+    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32)
 }
 
 impl Lower<'_> {
@@ -2366,7 +2373,7 @@ impl Lower<'_> {
             Pattern::Variant { args, .. } => match &args[0] {
                 Pattern::Bind(n, _) => {
                     let pt = Ty::of(self.p, *self.spec.binds.get(&id(&args[0]))?)?;
-                    if !matches!(pt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::List(_) | Ty::Rec(_)) {
+                    if !matches!(pt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::List(_) | Ty::Rec(_)) {
                         return None;
                     }
                     Some((n.clone(), pt))
@@ -2413,7 +2420,7 @@ impl Lower<'_> {
             return None;
         }
         let pt = Ty::of(self.p, *self.spec.lets.get(&id(s))?)?;
-        if !matches!(pt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::List(_) | Ty::Rec(_)) {
+        if !matches!(pt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::List(_) | Ty::Rec(_)) {
             return None;
         }
         let opt = self.embed_as(r, value, Ty::Rec(vt))?;
@@ -3387,7 +3394,7 @@ impl Lower<'_> {
         }
         let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return false };
         match &self.p.fns[f].kind {
-            FnKind::Extern { .. } => self.prelude_change(e).is_none() && matches!(self.ty(e), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_))),
+            FnKind::Extern { .. } => self.prelude_change(e).is_none() && matches!(self.ty(e), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32)),
             FnKind::User(_) => match self.spec.calls.get(&id(e)).cloned() {
                 Some(key) => !args.is_empty() && !self.hints.takes(&key).first().copied().unwrap_or(true),
                 None => false,
@@ -3874,6 +3881,9 @@ impl Lower<'_> {
             // (a number written next to a sized whole number: of its type)
             ExprKind::Int(n) if let Ty::Int(k) = ty => Some(self.emit(r, ty, Op::Int(k.wrap(*n)), e.span)),
             ExprKind::Float(x) if ty == Ty::F64 => Some(self.emit(r, ty, Op::Float(*x), e.span)),
+            // (a number written next to an f32: of its type, rounded)
+            ExprKind::Float(x) if ty == Ty::F32 => Some(self.emit(r, ty, Op::Float(*x as f32 as f64), e.span)),
+            ExprKind::Int(n) if ty == Ty::F32 => Some(self.emit(r, ty, Op::Float(*n as f32 as f64), e.span)),
             ExprKind::Bool(b) if ty == Ty::Bool => Some(self.emit(r, ty, Op::Bool(*b), e.span)),
             // a variant without fields (`Add`)
             ExprKind::Path(_) if let Some(var) = self.variant_named(e, ty) => self.make_variant(r, e, var, &[], ty),
@@ -4318,7 +4328,7 @@ impl Lower<'_> {
             // in registers (texts): its parts tested one by one, no tuple made
             ExprKind::Match { scrut, arms } if matches!(&scrut.kind, ExprKind::Tuple(xs) if xs.len() >= 2) && !matches!(self.ty(scrut), Some(Ty::Agg(_))) => self.match_parts(r, e, scrut, arms, ty),
             // (on a number, a truth value or a value in registers: below)
-            ExprKind::Match { scrut, arms } if !matches!(self.ty(scrut), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Agg(_))) && !self.ty(scrut).is_some_and(|t| self.own_union_ty(t) || is_text(t)) => self.match_ok(r, e, scrut, arms, ty),
+            ExprKind::Match { scrut, arms } if !matches!(self.ty(scrut), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Agg(_))) && !self.ty(scrut).is_some_and(|t| self.own_union_ty(t) || is_text(t)) => self.match_ok(r, e, scrut, arms, ty),
             // `if has(m, k) { m[k] } else { d }` on a map: kept whole for the
             // old path, which looks the key up once
             ExprKind::If { cond, then, els: Some(els) } if has_then_index(cond, then, els).is_some_and(|m| matches!(self.spec.exprs.get(&id(m)), Some(mimic_check::types::Ty::Map(_)))) => self.embed(r, e),
@@ -4448,7 +4458,7 @@ impl Lower<'_> {
             // tested with the arm's names bound, where its pattern matched)
             ExprKind::Match { scrut, arms } if !arms.is_empty() => {
                 let st = self.ty(scrut)?;
-                if !(matches!(st, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Agg(_)) || self.own_union_ty(st) || is_text(st)) {
+                if !(matches!(st, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Agg(_)) || self.own_union_ty(st) || is_text(st)) {
                     return None;
                 }
                 let v = self.expr(r, scrut)?;
@@ -4953,7 +4963,7 @@ impl Lower<'_> {
         let mut uses = Vec::new();
         for n in names {
             let (_, v, vt) = self.env.iter().rev().find(|(x, ..)| *x == n)?.clone();
-            if v.0 >= LAZY || !matches!(vt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, _))) {
+            if v.0 >= LAZY || !matches!(vt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, _))) {
                 return None;
             }
             uses.push((n, v, vt));
@@ -5264,7 +5274,7 @@ impl Lower<'_> {
     /// or a text, guards included).
     fn match_on(&mut self, scrut: &Expr, arms: &[Arm], span: mimic_syntax::Span) -> Option<Ty> {
         let vt = self.ty(scrut)?;
-        if arms.is_empty() || !(matches!(vt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Agg(_)) || self.own_union_ty(vt) || is_text(vt)) {
+        if arms.is_empty() || !(matches!(vt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Agg(_)) || self.own_union_ty(vt) || is_text(vt)) {
             return self.why_not(format!("line {}:{}: a `match` changing variables or leaving a loop, on a value of another kind (not covered yet)", span.line, span.col)).map(|_| vt);
         }
         Some(vt)
@@ -5619,7 +5629,7 @@ impl Lower<'_> {
         // the heap, which the state holds as null until the `return` sets it)
         let ret = block_returns(body).then_some(self.ret);
         if let Some(t) = ret
-            && !(matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Unit | Ty::List(_) | Ty::Rec(_)) || matches!(t, Ty::Agg(c) if crate::parts(self.p, c).is_some()))
+            && !(matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Unit | Ty::List(_) | Ty::Rec(_)) || matches!(t, Ty::Agg(c) if crate::parts(self.p, c).is_some()))
         {
             return self.why_not(format!("line {}:{}: a `return` of a `{}` inside a loop (not covered yet)", span.line, span.col, t.name())).map(|_| None);
         }

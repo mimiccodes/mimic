@@ -2027,11 +2027,112 @@ pub fn normalize(p: &mut Program) -> Vec<FileDiag> {
         let inline_count = !bound.iter().any(|n| n == "count");
         let mut n = Norm { p, module, file, info: &info, diags: &mut diags, inline_count };
         n.block(&mut body);
+        if let FnKind::User(d) = &p.fns[fid].kind {
+            let params: Vec<String> = d.params.iter().map(|q| q.name.clone()).collect();
+            rebuild_whole(p, module, &params, &mut body);
+        }
         if let FnKind::User(d) = &mut p.fns[fid].kind {
             d.body = body;
         }
     }
     diags
+}
+
+/// `match t { Node(l, v, r) => if k < v { Node(insert(l, k), v, r) } else
+/// { t } }`, `t` a parameter and the match the function's value: `t` read
+/// whole as a value of an arm that takes its variant apart into names and
+/// builds it again is that build, `Node(l, v, r)` (the same value). The
+/// parameter is then used only where a node is rebuilt, so it is taken over
+/// and every build writes into the matched node, held once (the code
+/// generator's `reuse_match`); read whole, it kept the node from being
+/// taken, and every level of an insert made a node and freed one.
+fn rebuild_whole(p: &Program, module: ModId, params: &[String], body: &mut Block) {
+    let Some(tail) = body.tail.as_deref_mut() else { return };
+    let ExprKind::Match { scrut, arms } = &mut tail.kind else { return };
+    let ExprKind::Path(q) = &scrut.kind else { return };
+    if q.len() != 1 || !params.contains(&q[0]) {
+        return;
+    }
+    let name = q[0].clone();
+    // (no arm binds the name again)
+    if arms.iter().any(|a| {
+        let mut ns = Vec::new();
+        a.pat.bound_names(&mut ns);
+        ns.contains(&name)
+    }) {
+        return;
+    }
+    // the values an expression gives through blocks, `if`s and `match`es
+    fn tails<'e>(e: &'e mut Expr, out: &mut Vec<&'e mut Expr>) {
+        if !matches!(e.kind, ExprKind::Block(_) | ExprKind::If { .. } | ExprKind::Match { .. }) {
+            out.push(e);
+            return;
+        }
+        match &mut e.kind {
+            ExprKind::Block(b) => {
+                if let Some(t) = b.tail.as_deref_mut() {
+                    tails(t, out);
+                }
+            }
+            ExprKind::If { then, els, .. } => {
+                if let Some(t) = then.tail.as_deref_mut() {
+                    tails(t, out);
+                }
+                if let Some(x) = els.as_deref_mut() {
+                    tails(x, out);
+                }
+            }
+            ExprKind::Match { arms, .. } => {
+                for a in arms {
+                    tails(&mut a.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for arm in arms.iter_mut() {
+        let Pattern::Variant { path, args, .. } = &arm.pat else { continue };
+        let fields: Vec<String> = args
+            .iter()
+            .filter_map(|a| match a {
+                Pattern::Bind(n, _) => Some(n.clone()),
+                _ => None,
+            })
+            .collect();
+        if fields.is_empty() || fields.len() != args.len() {
+            continue;
+        }
+        let Ok(Resolved::Variant(t, v)) = p.resolve(module, path) else { continue };
+        // (none of the fields' names bound again inside the arm)
+        let mut inner = Vec::new();
+        Block { stmts: vec![], tail: Some(Box::new(arm.body.clone())), span: arm.body.span }.bound_names(&mut inner);
+        if fields.iter().any(|f| inner.contains(f)) || arm.guard.as_ref().is_some_and(|g| {
+            let mut used = false;
+            g.walk(&mut |x| used |= matches!(&x.kind, ExprKind::Path(q) if q.len() == 1 && q[0] == name));
+            used
+        }) {
+            continue;
+        }
+        let path = path.clone();
+        let mut out = Vec::new();
+        tails(&mut arm.body, &mut out);
+        // (only in an arm that builds its variant again somewhere)
+        let builds = out.iter().any(|x| {
+            matches!(&x.kind, ExprKind::Call { callee, args: made } if made.len() == fields.len()
+                && matches!(&callee.kind, ExprKind::Path(c) if p.resolve(module, c).is_ok_and(|r| matches!(r, Resolved::Variant(t2, v2) if (t2, v2) == (t, v)))))
+        });
+        if !builds {
+            continue;
+        }
+        for x in out {
+            if matches!(&x.kind, ExprKind::Path(c) if c.len() == 1 && c[0] == name) {
+                let span = x.span;
+                let callee = Box::new(Expr { kind: ExprKind::Path(path.clone()), span });
+                let made = fields.iter().map(|f| Expr { kind: ExprKind::Path(vec![f.clone()]), span }).collect();
+                x.kind = ExprKind::Call { callee, args: made };
+            }
+        }
+    }
 }
 
 struct Norm<'a> {

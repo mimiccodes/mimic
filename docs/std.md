@@ -669,7 +669,7 @@ ui::run(State { count: 0 }, view, update)               // http://localhost:8080
 | `ui::spacer()`, `ui::divider()` | |
 | `ui::keyed(key, node)` | `node`, known by `key` among its siblings (see below) |
 
-Sizes (`gap`, `padding`, `size`, `width`, `height`) are a `ui::Size`: a number is so many pixels, and `ui::em(1.5)` (times the font's size), `ui::percent(50)` (of the space around) and `ui::fill` (all of it) are the others; 0 pixels leaves it to the theme. Colors (`color`, `background`) are `[u8 × 4]`, written `#3366ff` (see [color literals](syntax.md#colors)); alpha 0 (`#0000`, the default) leaves it to the theme. A color given as text (`"#888"`, `"red"`) still works in 0.4.7, with a warning, and is an error from 0.4.8.
+Sizes (`gap`, `padding`, `size`, `width`, `height`) are a `ui::Size`: a number is so many pixels, and `ui::em(1.5)` (times the font's size), `ui::percent(50)` (of the space around) and `ui::fill` (all of it) are the others; 0 pixels leaves it to the theme. Colors (`color`, `background`) are `[u8 × 4]`, written `#3366ff` (see [color literals](syntax.md#colors)); alpha 0 (`#0000`, the default) leaves it to the theme. A color given as text (`"#888"`, `"red"`) is an error since 0.4.8 (a warning in 0.4.7); `color::hex(text)` reads one known only when running.
 
 | Function | Result |
 |---|---|
