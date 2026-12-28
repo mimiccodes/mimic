@@ -155,6 +155,8 @@ impl Tr {
                     _ => return None,
                 }
             }
+            // (u64's unsigned operations: not on the GPU)
+            Node::Bin(op, a, b) if crate::fuse::u64_op(*op) && (crate::fuse::u64_node(a) || crate::fuse::u64_node(b)) => return None,
             Node::Bin(op, a, b) => {
                 let (x, tx) = self.node(a, ix)?;
                 let (y, ty) = self.node(b, ix)?;
