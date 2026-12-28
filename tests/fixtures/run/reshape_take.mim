@@ -1,0 +1,27 @@
+// `a ⥊ dims` of a list the code holds for the last time (made right there,
+// or a variable at its last use), of as many elements as the shape: the
+// same storage given the new shape, nothing copied. A list still used after
+// is copied and stays as it was; a shape of another size repeats or cuts
+// the elements, as always.
+module main
+
+fn grid(n: i64, d: i64) -> [f64 × _ × _] { ⍳ (n * d) ¨ (i => 1.0 * (i % 7)) ⥊ [n d] }
+
+fn main() {
+    let m = grid(3, 4)
+    print(m)
+    let xs = ⍳ 6
+    let a = xs ⥊ [2 3]
+    print(a)
+    print(xs)
+    let ys = ⍳ 6 ¨ (i => i * i)
+    let b = ys ⥊ [3 2]
+    print(b)
+    let c = b ⥊ [6]
+    print(c)
+    print(⍳ 4 ⥊ [2 3])
+    print(["a" "b" "c" "d"] ⥊ [2 2])
+    let back = m ⥊ [2 6]
+    print(back)
+    print(+/ (back ⥊ [12]))
+}
