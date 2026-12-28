@@ -1,0 +1,23 @@
+// Whole lists of u64: division, remainder, the order, `⌈ ⌊` and `>>` are
+// unsigned (a u64 above 2⁶³ is not negative), computed in one fused loop
+// since 0.4.8 (the runtime did them one element at a time before).
+module main
+
+fn main() {
+    let n = 2000
+    let xs: [u64] = ⍳ n ¨ (i => i * 0x9E3779B97F4A7C15)
+    let big: [u64] = [(0 - 1) (1 << 63) 9223372036854775807 7 0]
+    print(big div 3)
+    print(big % 1000)
+    print(big >> 60)
+    print(big ⌈ (1 << 63))
+    print(big ⌊ (1 << 63))
+    print(big > 9223372036854775807)
+    print(big <= 7)
+    print((big div 7) % 10)
+    print(+/ (xs div 7))
+    print(+/ (xs % 1000))
+    print(+/ (xs >> 3))
+    print(+/ ((xs > (1 << 63)) ¨ (t => if t { 1 } else { 0 })))
+    print(⌈/ (xs ⌊ 0xAB54A98CEB1F0AD2))
+}
