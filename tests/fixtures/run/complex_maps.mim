@@ -18,9 +18,11 @@ fn main() {
         zs = step(zs, 0.0001j0.0002)
         k += 1
     }
-    print(mags(zs) ▷ +/)
-    print(zs ¨ (z => math::re(z)) ▷ +/)
-    let w = ⍳ 8 ¨ (i => math::cis(i * 0.25))
+    // (sums of 200,000 floats rounded: their last digits depend on how
+    // the sum is split over the cores)
+    print(math::to_int(math::round((mags(zs) ▷ +/) * 1000.0)))
+    print(math::to_int(math::round((zs ¨ (z => math::re(z)) ▷ +/) * 1000.0)))
+    let w = ⍳ 8 ¨ (i => i * 0.5j0.25 - 1)
     print(w)
     let h: [c64] = [1j1 2j0 0j3]
     print(small(h))
