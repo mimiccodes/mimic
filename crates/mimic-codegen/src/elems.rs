@@ -1503,8 +1503,11 @@ pub(crate) fn slot_literals(p: &Program, specs: &HashMap<Key, Rc<Spec>>, slots: 
             _ => out.push(e),
         }
     }
+    // (a value of a length known when compiling, `[c]` alone, is kept in
+    // registers, which beats a list of bytes on the heap: not these)
     let wanted: HashSet<usize> = crossings(p, specs)
         .into_iter()
+        .filter(|(_, k, e)| matches!(specs.get(k).and_then(|s| s.exprs.get(e)), Some(Ty::Arr(_, 0))))
         .filter(|(c, _, _)| match *c {
             Cross::Param(f, i) => slots.params.contains(&(f, i)),
             Cross::Ret(f) => slots.rets.contains(&f),
