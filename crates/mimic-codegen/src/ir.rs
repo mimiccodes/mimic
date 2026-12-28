@@ -176,6 +176,19 @@ impl mimic_ir::Hints for Cg<'_, '_> {
         Cg::runs_apart(self, stmts)
     }
 
+    fn starts_task(&mut self, stmts: &[mimic_syntax::ast::Stmt]) -> bool {
+        Cg::starts_task(self, stmts)
+    }
+
+    fn fork_run(&mut self, stmts: &[mimic_syntax::ast::Stmt]) -> Vec<*const mimic_syntax::ast::Expr> {
+        // (where `fork_lets` would fork them: the function being defined)
+        if self.cur_fn.is_none() || self.cur_fn != self.fj_site() {
+            return Vec::new();
+        }
+        let run = Cg::fork_run(self, stmts);
+        if run.len() >= 2 { run } else { Vec::new() }
+    }
+
     fn enter(&mut self, at: Option<(mimic_check::FnId, std::rc::Rc<crate::types::Spec>)>) {
         match at {
             Some((f, spec)) => {
@@ -424,6 +437,8 @@ impl<'ctx> Cg<'ctx, '_> {
         use crate::elems::FKey;
         match op {
             Op::Param(n) | Op::Take(n) => self.elems.get(FKey::Param(self.cur_fid?, *n as usize)),
+            // a part of a tuple made here
+            Op::Get(v, k) => self.ir_tuple_elems.get(&v.0)?.get(*k as usize).copied().flatten(),
             // (a tuple's part: nothing known)
             Op::Field { tid, var, .. } if *tid == usize::MAX || var.is_some() => None,
             Op::Field { tid, k, .. } => self.elems.get(FKey::Field(mimic_check::types::obj_tid(*tid as u32) as u32, *k as usize)),
@@ -441,7 +456,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// numbers, indices (`⍳ n`), elements of lists whose numbers' range is
     /// known, and operators on them; a map the old path builds, `⍳ n ¨ (i
     /// => …)`, by its function's body, `i` in 0 … n - 1.
-    fn tree_range(&self, t: &mimic_ir::Tree) -> Option<crate::range::Range> {
+    pub(crate) fn tree_range(&self, t: &mimic_ir::Tree) -> Option<crate::range::Range> {
         use mimic_ir::Tree;
         use mimic_syntax::ast::ExprKind;
         let r0 = |v: &mimic_ir::Val| self.ir_ranges0.get(&v.0).copied();
@@ -473,7 +488,40 @@ impl<'ctx> Cg<'ctx, '_> {
                     _ => None,
                 };
                 let at = count.filter(|r| r.1 >= 1).map(|(_, hi)| (0, hi - 1));
-                self.range_in(body, &[(params[0].clone(), at)], crate::range::DEPTH)
+                // the IR's numbers and lists it reads, with what is known of
+                // them, where the body binds none of their names again
+                let names: Vec<&str> = uses.iter().map(|(n, ..)| n.as_str()).filter(|n| *n != params[0]).collect();
+                let keeps = match &body.kind {
+                    ExprKind::Block(b) => crate::block_keeps(b, &names),
+                    _ => {
+                        let mut plain = true;
+                        body.walk(&mut |x| plain &= !matches!(x.kind, ExprKind::Lambda { .. } | ExprKind::Block(_) | ExprKind::Match { .. }));
+                        plain
+                    }
+                };
+                let mut env = vec![(params[0].clone(), at)];
+                let mut lists = Vec::new();
+                if keeps {
+                    for (n, v, t) in uses {
+                        if *n == params[0] {
+                            continue;
+                        }
+                        match t {
+                            mimic_ir::Ty::I64 => env.insert(0, (n.clone(), r0(v))),
+                            mimic_ir::Ty::List(Ty::Arr(El::I64, _)) => {
+                                if let Some(r) = self.ir_elems.get(&v.0) {
+                                    lists.push((n.clone(), *r));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mark = self.ast_elems.borrow().len();
+                self.ast_elems.borrow_mut().extend(lists);
+                let r = self.range_in(body, &env, crate::range::DEPTH);
+                self.ast_elems.borrow_mut().truncate(mark);
+                r
             }
             _ => None,
         }
@@ -525,6 +573,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // them is the function's own)
         let saved = (std::mem::take(&mut self.ir_ranges), std::mem::take(&mut self.ir_tuples), std::mem::take(&mut self.ir_elems), std::mem::take(&mut self.ir_ranges0), std::mem::take(&mut self.ir_chars));
         let saved_consts = std::mem::take(&mut self.ir_consts);
+        let saved_tuple_elems = std::mem::take(&mut self.ir_tuple_elems);
         let saved_rows = std::mem::take(&mut self.ir_rows);
         let saved_dual = (std::mem::take(&mut self.ir_dual), self.dual.take());
         self.ir_dual = self.ir_dual_vals(f);
@@ -551,6 +600,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.ir_inlined = saved_inl;
         self.ir_loops = saved_loops;
         (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0, self.ir_chars) = saved;
+        self.ir_tuple_elems = saved_tuple_elems;
         self.ir_rows = saved_rows;
         self.ir_consts = saved_consts;
         (self.ir_dual, self.dual) = saved_dual;
@@ -700,6 +750,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.ir_tuples.insert(i.dst.0, rs);
                 let rs = xs.iter().map(|x| self.ir_ranges0.get(&x.0).copied()).collect();
                 self.ir_loops.tuples0.insert(i.dst.0, rs);
+                // (and its lists' numbers: `let (pos, v) = (r.pos, r.v)`)
+                let es: Vec<Option<crate::range::Range>> = xs.iter().map(|x| self.ir_elems.get(&x.0).copied()).collect();
+                if es.iter().any(Option::is_some) {
+                    self.ir_tuple_elems.insert(i.dst.0, es);
+                }
             }
             if i.ty == mimic_ir::Ty::I64 {
                 if let Some(rg) = self.ir_range(&i.op, true) {
@@ -709,10 +764,22 @@ impl<'ctx> Cg<'ctx, '_> {
                     self.ir_ranges0.insert(i.dst.0, rg);
                 }
             }
-            if matches!(i.ty, mimic_ir::Ty::List(mimic_check::types::Ty::Arr(El::I64, _)))
-                && let Some(rg) = self.ir_elems_of(&i.op)
-            {
-                self.ir_elems.insert(i.dst.0, rg);
+            if matches!(i.ty, mimic_ir::Ty::List(mimic_check::types::Ty::Arr(El::I64, _))) {
+                // (a map of a body inlined in the IR: read with that
+                // function's types, as fuse.rs builds it)
+                let inl = match &i.op {
+                    Op::Map(mimic_ir::Tree::Ast { ctx, .. }) if *ctx != 0 => self.ir_inlined.get(*ctx as usize - 1).cloned(),
+                    _ => None,
+                };
+                let saved = inl.map(|(fid, spec)| (self.cur_spec.replace(spec), self.cur_fid.replace(fid)));
+                let rg = self.ir_elems_of(&i.op);
+                if let Some((spec, fid)) = saved {
+                    self.cur_spec = spec;
+                    self.cur_fid = fid;
+                }
+                if let Some(rg) = rg {
+                    self.ir_elems.insert(i.dst.0, rg);
+                }
             }
             // (a short list of numbers known when compiling, kept in
             // registers: its numbers, range.rs)
@@ -1176,7 +1243,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 // an expression the IR does not cover yet: the old path
                 // compiles it here, its variables the IR's values (lent: in
                 // slots of their own, never released from there)
-                Op::Embed { expr, uses, lazies, moves, .. } => {
+                Op::Embed { expr, uses, lazies, moves, fork, .. } => {
                     // SAFETY: the syntax tree outlives the compile
                     let e: &mimic_syntax::ast::Expr = unsafe { &**expr };
                     let mut locals = Vec::new();
@@ -1246,6 +1313,12 @@ impl<'ctx> Cg<'ctx, '_> {
                     let lazy_mark = self.lazies.len();
                     let sunk_mark = self.sunk.len();
                     self.install_lazies(lazies);
+                    // (a run of independent calls, this the first: started
+                    // here in parallel, as `fork_lets` does; each embedding
+                    // of one then takes its result)
+                    if !fork.is_empty() {
+                        self.fork_site(fork)?;
+                    }
                     // (`chars(s)` handed to a function reading it as a view:
                     // the text itself where it is ASCII, see chars.rs)
                     let chars_j = if self.prelude_call(e, "chars").is_some() && !self.ir_dual.contains(&i.dst.0) { self.ir_chars_use(&f.body, r, i) } else { None };
@@ -4432,9 +4505,10 @@ impl<'ctx> Cg<'ctx, '_> {
         {
             return Ok(V::R(sv, ty));
         }
-        // (a list, a record, a tuple or a map on the heap: owned from either
+        // (a list, a record, a tuple, a map or a value of a type known only
+        // when running, on the heap: owned from either
         // branch)
-        let owned = matches!(ty, Ty::Arr(..) | Ty::Shaped(_) | Ty::Obj(_) | Ty::Tup(_) | Ty::Map(_)) && matches!(self.val_of(phi.as_basic_value(), ty, false), V::P(..));
+        let owned = matches!(ty, Ty::Arr(..) | Ty::Shaped(_) | Ty::Obj(_) | Ty::Tup(_) | Ty::Map(_) | Ty::Dyn) && matches!(self.val_of(phi.as_basic_value(), ty, false), V::P(..));
         Ok(self.val_of(phi.as_basic_value(), ty, owned))
     }
 

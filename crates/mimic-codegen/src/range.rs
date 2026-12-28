@@ -610,6 +610,10 @@ impl<'ctx> Cg<'ctx, '_> {
             return None;
         }
         match &base.kind {
+            // (an IR list a map's body reads, while its range is worked out:
+            // that name is the IR's value there, whatever the old path's
+            // scopes hold)
+            ExprKind::Path(p) if p.len() == 1 && let Some(r) = self.ast_elems.borrow().iter().rev().find(|(n, _)| *n == p[0]).map(|(_, r)| *r) => Some(r),
             ExprKind::Path(p) if p.len() == 1 => self.lookup(&p[0]).filter(|l| !l.mutable).and_then(|l| self.elem_slots.get(&l.slot).copied()),
             ExprKind::Field { base: b, name } => match self.ty_of(b) {
                 crate::Ty::Obj(t) => {
@@ -1162,6 +1166,17 @@ pub(crate) fn binary(op: BinOp, a: Option<Range>, b: Option<Range>) -> Option<Ra
     }
 }
 
+/// A dividend in 0 … 2^32 - 1 and a divisor in 1 … 2^32 - 1: floored
+/// division is then a 32-bit unsigned one (lib.rs: so emitted). Not when
+/// the dividend is below twice the divisor: the quotient is then 0 or 1,
+/// and LLVM makes the 64-bit division a compare and a select (a sum kept
+/// below a modulus, `(v - x + p) % p`), where the 32-bit one leaves a
+/// truncation and a mask on every element (gauss +14% on x86).
+pub(crate) fn fits32(x: Range, y: Range) -> bool {
+    const TOP: i64 = 1 << 32;
+    x.0 >= 0 && x.1 < TOP && y.0 > 0 && y.1 < TOP && x.1 >= y.0.saturating_mul(2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1189,5 +1204,15 @@ mod tests {
         assert_eq!(binary(Mul, binary(Max, Some((0, 0)), None), Some((2, 2))), None);
         assert_eq!(binary(Mul, Some((i64::MAX, i64::MAX)), Some((2, 2))), None);
         assert_eq!(binary(UShr, None, Some((1, 1))), Some((0, i64::MAX >> 1)));
+    }
+
+    #[test]
+    fn division_widths() {
+        // a quotient that may pass 1: a 32-bit division
+        assert!(fits32((0, 99_999), (7, 7)));
+        // below twice the divisor (0 or 1): left to LLVM's compare
+        assert!(!fits32((1, 2_000_000_013), (1_000_000_007, 1_000_000_007)));
+        assert!(!fits32((-1, 10), (3, 3)));
+        assert!(!fits32((0, 1 << 32), (3, 3)));
     }
 }
