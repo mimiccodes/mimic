@@ -612,16 +612,11 @@ fn starts_task(hints: &mut dyn crate::Hints, body: &Block) -> bool {
 }
 
 /// `f` for `body` and each block inside it (of expressions, loops and
-/// `let … else`), not those of lambdas.
+/// `let … else`), not those of lambdas: each once. (One walk finds the
+/// blocks of expressions at every depth; walking each of those again for
+/// the blocks inside it was exponential in how deeply they nest:
+/// `run/deep_blocks`, 20 deep, never finished compiling.)
 fn each_block(body: &Block, f: &mut dyn FnMut(&Block)) {
-    f(body);
-    for st in &body.stmts {
-        match st {
-            Stmt::While { body: b, .. } | Stmt::LetElse { els: b, .. } => each_block(b, f),
-            _ => {}
-        }
-    }
-    let mut inner: Vec<*const Block> = Vec::new();
     let mut in_lambda: std::collections::HashSet<usize> = std::collections::HashSet::new();
     body.walk(&mut |e| {
         if let ExprKind::Lambda { body: lb, .. } = &e.kind {
@@ -630,17 +625,32 @@ fn each_block(body: &Block, f: &mut dyn FnMut(&Block)) {
             });
         }
     });
+    let mut blocks: Vec<*const Block> = vec![body as *const Block];
     body.walk(&mut |e| {
         if in_lambda.contains(&id(e)) {
             return;
         }
         if let ExprKind::Block(x) | ExprKind::Unsafe(x) | ExprKind::If { then: x, .. } | ExprKind::Arms { body: x, .. } = &e.kind {
-            inner.push(x as *const Block);
+            blocks.push(x as *const Block);
         }
     });
-    for x in inner {
+    // (and the blocks of statements: loops' bodies, `let … else`'s)
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut k = 0;
+    while k < blocks.len() {
+        let b = blocks[k];
+        k += 1;
+        if !seen.insert(b as usize) {
+            continue;
+        }
         // SAFETY: the syntax tree outlives the lowering
-        each_block(unsafe { &*x }, f);
+        let b = unsafe { &*b };
+        for st in &b.stmts {
+            if let Stmt::While { body: x, .. } | Stmt::LetElse { els: x, .. } = st {
+                blocks.push(x as *const Block);
+            }
+        }
+        f(b);
     }
 }
 
