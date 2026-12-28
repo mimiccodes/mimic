@@ -1301,6 +1301,69 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
     Elems { facts, concats, literal_lets }
 }
 
+/// Where a list leaves a slot for a place that holds numbers of eight
+/// bytes: a variable, parameter or call result given as a record's field
+/// (a literal or `with`) whose declared type is not `[u8]`. A slot read
+/// there is converted at every store (`bench/traffic`: the speeds of a
+/// step, a list of bytes, stored into the road's `v: [i64]` at every step).
+pub(crate) fn outflows(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Vec<(Cross, Key, usize)> {
+    fn lets_in(b: &Block, out: &mut HashMap<String, HashSet<usize>>) {
+        for st in &b.stmts {
+            match st {
+                Stmt::Let { name, .. } => {
+                    out.entry(name.clone()).or_default().insert(id(st));
+                }
+                Stmt::While { body, .. } | Stmt::LetElse { els: body, .. } => lets_in(body, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (k, s) in specs {
+        let FnKind::User(d) = &p.fns[k.0].kind else { continue };
+        let mut lets: HashMap<String, HashSet<usize>> = HashMap::new();
+        lets_in(&d.body, &mut lets);
+        d.body.walk(&mut |e| {
+            if let ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::If { then: b, .. } | ExprKind::Arms { body: b, .. } = &e.kind {
+                lets_in(b, &mut lets);
+            }
+        });
+        d.body.walk(&mut |e| {
+            let fields = match &e.kind {
+                ExprKind::Record { fields, .. } => fields,
+                ExprKind::With { fields, .. } => fields,
+                _ => return,
+            };
+            let Some(Ty::Obj(o)) = s.exprs.get(&id(e)).copied() else { return };
+            let td = &p.types[obj_tid(o)];
+            let mimic_syntax::ast::TypeKind::Record(decl) = &td.decl.kind else { return };
+            for (name, v, _) in fields {
+                let Some((_, ft, _)) = decl.iter().find(|(n, _, _)| n == name) else { continue };
+                if matches!(mimic_check::types::ann_in(p, td.module, ft), Some(Ty::Arr(El::U8, _))) {
+                    continue;
+                }
+                match &v.kind {
+                    ExprKind::Path(x) if x.len() == 1 => {
+                        for st in lets.get(&x[0]).into_iter().flatten() {
+                            out.push((Cross::Let(*st), k.clone(), id(v)));
+                        }
+                        if let Some(i) = d.params.iter().position(|q| q.name == x[0]) {
+                            out.push((Cross::Param(k.0, i), k.clone(), id(v)));
+                        }
+                    }
+                    ExprKind::Call { .. } => {
+                        if let Some(ck) = s.calls.get(&id(v)) {
+                            out.push((Cross::Ret(ck.0), k.clone(), id(v)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+    out
+}
+
 /// Where a list crosses into a slot: a call's argument into a parameter, a
 /// function's value (its body's last expression, a `return`) out as its
 /// result, a `let`'s value into its variable.
