@@ -63,6 +63,13 @@ pub fn stop_branches() -> bool {
 /// Whether views of bytes go across calls and are read whole where they
 /// stand ([`views`]; `MIMIC_BYTE_VIEWS=0`: not, slices only measured and
 /// indexed read in place, to compare).
+/// Whether the IR keeps texts only looked into as views, as the old path
+/// does ([`Ty::View`]; `MIMIC_IR_TEXT_VIEWS=0`: not, to compare).
+pub fn text_views_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_TEXT_VIEWS").as_deref() != Ok("0"))
+}
+
 pub fn byte_views_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("MIMIC_BYTE_VIEWS").as_deref() != Ok("0"))
@@ -104,6 +111,27 @@ pub trait Hints {
     /// a view into another text (`let rest = after(u, "://")` only looked
     /// into: no text made, `view.rs`), which the IR does not do yet.
     fn text_views(&mut self, _body: &mimic_syntax::ast::Block) -> bool {
+        false
+    }
+
+    /// The `let`s of `b`'s own statements (their ids) the old path keeps as
+    /// views ([`Ty::View`]): a text made by a call over views or a slice,
+    /// only looked into after it.
+    fn view_lets_of(&mut self, _b: &mimic_syntax::ast::Block) -> Vec<usize> {
+        Vec::new()
+    }
+
+    /// Whether `e` makes a text a view can stand for: a call of a function
+    /// with a version over views, or a slice.
+    fn view_made(&mut self, _e: &mimic_syntax::ast::Expr) -> bool {
+        false
+    }
+
+    /// Whether `e` is a call of a function with a version over views one of
+    /// whose texts is a constant or made by another such call or a slice
+    /// (`num(after(s, "="))`): the old path hands the views along, no text
+    /// made between them.
+    fn view_chain(&mut self, _e: &mimic_syntax::ast::Expr) -> bool {
         false
     }
 
@@ -419,6 +447,13 @@ pub enum Ty {
     /// A record on the heap (a plain record type, not generic, not kept in
     /// registers): owned or borrowed as a list is.
     Rec(mimic_check::types::Ty),
+    /// A text kept as a view (`let rest = after(u, "://")` only looked
+    /// into, as the old path keeps it, the code generator's view.rs): its
+    /// bytes and length in another text, never made, owned by nothing.
+    /// Bound by an [`Op::Embed`] and read only by embedded expressions,
+    /// each of which also reads the texts it points into, so they live on
+    /// past its last use.
+    View,
     /// The parts of a tuple (the checker's type) a call gives, no tuple
     /// made: 2 to 4 numbers, truth values and values on the heap, each
     /// taken once by an [`Op::Part`] right after the call, and nothing else.
@@ -451,6 +486,7 @@ impl Ty {
             Ty::List(t) => format!("list {t}"),
             Ty::Rec(t) => format!("rec {t}"),
             Ty::Parts(t) => format!("parts {t}"),
+            Ty::View => "view".into(),
         }
     }
 
