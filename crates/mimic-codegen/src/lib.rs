@@ -586,6 +586,8 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         elems,
         elem_slots: HashMap::new(),
         ir_elems: HashMap::new(),
+        ir_tuple_elems: HashMap::new(),
+        ast_elems: std::cell::RefCell::new(Vec::new()),
         const_slots: HashMap::new(),
         ir_consts: HashMap::new(),
         ir_rows: HashMap::new(),
@@ -1287,6 +1289,12 @@ struct Cg<'ctx, 'p> {
     elem_slots: HashMap<PointerValue<'ctx>, range::Range>,
     /// an IR list value → the range of its numbers
     ir_elems: HashMap<u32, range::Range>,
+    /// While a map's body's range is worked out from its syntax (ir.rs
+    /// `tree_range`): the ranges of the numbers of the IR's lists it reads,
+    /// by name (range.rs `elems_of`)
+    ast_elems: std::cell::RefCell<Vec<(String, range::Range)>>,
+    /// an IR tuple value → the range of the numbers of each list part
+    ir_tuple_elems: HashMap<u32, Vec<Option<range::Range>>>,
     /// a list variable's slot → its numbers, when it is a literal of
     /// numbers written out (`let g = [1 4 6 4 1]`): range.rs reads an
     /// element at a place known when compiling as that number
@@ -6311,6 +6319,9 @@ impl<'ctx> Cg<'ctx, '_> {
                 let ExprKind::Tuple(xs) = &value.kind else { unreachable!() };
                 let mut parts = Vec::new();
                 for (i, x) in xs.iter().enumerate() {
+                    // (a list's numbers' range, a record field's: kept by
+                    // the name it is bound to, as a `let`'s)
+                    let er = self.elems_of(x);
                     let v = self.expr(x)?;
                     if names[i] == "_" {
                         self.drop_tmp(v)?;
@@ -6320,12 +6331,17 @@ impl<'ctx> Cg<'ctx, '_> {
                     let t = self.cur_spec.as_ref().and_then(|sp| sp.tuple_lets.get(&(id(s), i)).copied()).unwrap_or(Ty::Dyn);
                     let fv = self.as_ty(v, t, &format!("`{}`", names[i]))?;
                     let fv = self.own(fv)?;
-                    parts.push(Some((fv, t)));
+                    parts.push(Some((fv, t, er)));
                 }
                 for (n, p) in names.iter().zip(parts) {
-                    let Some((fv, t)) = p else { continue };
+                    let Some((fv, t, er)) = p else { continue };
                     let slot = self.entry_alloca(t, n)?;
                     self.b.build_store(slot, self.basic(fv)).s()?;
+                    if let Some(r) = er
+                        && matches!(t, Ty::Arr(El::I64, _))
+                    {
+                        self.elem_slots.insert(slot, r);
+                    }
                     let owned = matches!(fv, V::P(..));
                     let moves = owned && self.tuple_moves.contains(n);
                     self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: t, owned, mutable: false, moves, range: None });
@@ -11924,6 +11940,23 @@ impl<'ctx> Cg<'ctx, '_> {
                     return self.narrow_binary(*op, a, ta, b, tb, ty);
                 }
                 if Self::is_unboxed(&a) && Self::is_unboxed(&b) && ty.is_unboxed() {
+                    // (both in 32 bits by their ranges, range.rs `fits32`: a
+                    // 32-bit division, whose high multiply by a constant
+                    // vector units have; one of 64 bits in each lane is
+                    // emulated: `traffic`'s `% road()` +12–13% on x86 so)
+                    if matches!(op, BinOp::IntDiv | BinOp::Mod)
+                        && ta == Ty::I64
+                        && tb == Ty::I64
+                        && let (Some(x), Some(y)) = (self.range_of(lhs), self.range_of(rhs))
+                        && range::fits32(x, y)
+                    {
+                        let (x, y) = (self.to_i64(a)?, self.to_i64(b)?);
+                        let i32t = self.ctx.i32_type();
+                        let (x, y) = (self.b.build_int_truncate(x, i32t, "").s()?, self.b.build_int_truncate(y, i32t, "").s()?);
+                        let r = if *op == BinOp::IntDiv { self.b.build_int_unsigned_div(x, y, "").s()? } else { self.b.build_int_unsigned_rem(x, y, "").s()? };
+                        let r = self.b.build_int_z_extend(r, self.ctx.i64_type(), "").s()?;
+                        return self.as_ty(V::I(r), ty, "operator result");
+                    }
                     let known = if matches!(op, BinOp::IntDiv | BinOp::Mod) && ta == Ty::I64 && tb == Ty::I64 { self.div_known(lhs, rhs)? } else { None };
                     return self.scalar_binary_known(*op, a, b, known);
                 }
