@@ -1717,15 +1717,15 @@ const DYN_IN_MEMORY: u32 = 8;
 /// keep it (`lend_on_stack`): a longer one is made on the heap.
 const LEND_SHORT: u64 = 64;
 
-/// Whether typed reads in an optimised build check their list's kind (a
-/// debug build always does): not since every list of
-/// numbers is the kind its type says (#542, #544), and a list in registers
-/// read at a running index is kept in a stack slot without the check's
-/// call to hold LLVM back (tape.rs). `MIMIC_KIND_CHECK=1`: checked, as
-/// before, to compare.
+/// Whether typed reads check their list's kind (`MIMIC_KIND_CHECK=0`: not,
+/// in an optimised build, to measure). Every list of numbers is the kind
+/// its type says (#542, #544), and `vm`'s stack keeps its stack slot
+/// without the check (tape.rs), but dropping it changes which loops LLVM
+/// unswitches: `regex`'s state loop keeps a test it hoisted out with the
+/// check (+6% instructions, +5% on Linux).
 fn kind_checks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MIMIC_KIND_CHECK").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("MIMIC_KIND_CHECK").as_deref() != Ok("0"))
 }
 
 fn fixed(t: Ty) -> Option<(El, u32)> {
