@@ -1266,7 +1266,8 @@ pub fn row_changes(r: &Region) -> Vec<(Val, Val)> {
 /// yields; nothing else sees it (no call, no branch, no record), so nothing
 /// takes another reference to it and it stays held once by the loop.
 pub fn list_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Region) -> bool {
-    if !matches!(var_ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0))) {
+    // (of i64, or of bytes the code generator proved: kept so too)
+    if !matches!(var_ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::U8, 0))) {
         return false;
     }
     // a region in which `cur` (the list) is only read
