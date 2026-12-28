@@ -2891,6 +2891,7 @@ static void *conn_main(void *p) {
     mim_release(j->handler);
     free(j);
     prof_unregister();
+    conv_memo_clear();
     free_list_drain(); /* this thread ends now */
     return NULL;
 }
