@@ -4145,7 +4145,8 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_route_int" => self.ctx.i64_type().fn_type(&[p, p, i64t], false),
             "mim_route_float" => self.ctx.f64_type().fn_type(&[p, p, i64t], false),
             "mim_std_bytes_from_lists" | "mim_std_sort" | "mim_std_chars" => ptr.fn_type(&[p], false),
-            "mim_std_bytes_from_each" => ptr.fn_type(&[p, p], false),
+            "mim_std_bytes_from_each" | "mim_shape_like" | "mim_take_reshape" => ptr.fn_type(&[p, p], false),
+            "mim_same_shape2" => void.fn_type(&[p, p], false),
             "mim_str" | "mim_text_of_bytes" => ptr.fn_type(&[p, i64t], false),
             other => panic!("unknown runtime function {other}"),
         };
@@ -10573,6 +10574,13 @@ impl<'ctx> Cg<'ctx, '_> {
         if self.dual_mentions(e) {
             return self.dual_expr(e);
         }
+        // elementwise operations on matrices: one loop (fuse.rs)
+        if matches!(e.kind, ExprKind::Binary { .. } | ExprKind::Unary { .. })
+            && matches!(self.ty_of(e), Ty::Shaped(_))
+            && let Some(v) = self.fused_matrix(e)?
+        {
+            return Ok(v);
+        }
         self.dbg_at(e.span);
         // `m[k]` where `m[k] = …` keeps its place (map_cells)
         if let Some((_, c, vk)) = self.map_cells.iter().rev().find(|c| c.0.contains(&id(e))) {
@@ -12367,6 +12375,17 @@ impl<'ctx> Cg<'ctx, '_> {
                     return Ok(r);
                 }
                 let a = self.boxed(a)?;
+                // `a ⥊ dims` of a list or array this code owns (made here,
+                // or a variable at its last use): handed over, its storage
+                // given the new shape where it is held once and the sizes
+                // agree, nothing copied (mim_take_reshape)
+                if *prim == Prim::Reshape && args.len() == 2 && matches!(a, V::P(_, true)) && reshape_in_place() {
+                    let b = self.expr(&args[1])?;
+                    let b = self.boxed(b)?;
+                    let r = self.call_rt_ptr("mim_take_reshape", &[self.basic(a).into(), self.basic(b).into()])?;
+                    self.drop_tmp(b)?;
+                    return self.as_ty(r, ty, "primitive result");
+                }
                 // +/ ×/ ⌈/ ⌊/ of a list of integers or truth values to an
                 // integer: in a register, not boxed (`all(mask)` of a few)
                 if matches!(prim, Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum)
@@ -14632,6 +14651,13 @@ pub(crate) fn dynish(t: Ty) -> bool {
         Ty::Arr(El::Rows(r), _) => dynish(types::rows_of(r)),
         _ => false,
     }
+}
+
+/// Whether `a ⥊ dims` of a list the code owns reuses its storage
+/// (`MIMIC_RESHAPE_TAKE=0`: copied, to compare).
+fn reshape_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_RESHAPE_TAKE").as_deref() != Ok("0"))
 }
 
 #[cfg(test)]

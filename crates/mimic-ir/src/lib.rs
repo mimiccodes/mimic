@@ -1040,6 +1040,11 @@ pub enum Tree {
     Iota(Val),
     Bin(BinOp, Box<Tree>, Box<Tree>),
     Un(UnOp, Box<Tree>),
+    /// The value made one of a sized type (`f32`, `u16`, …: rounded or
+    /// wrapped), as an operation on that type gives it: its operands, and
+    /// its result where the result is of that type (the code generator's
+    /// fuse.rs `Node::Narrow`).
+    Narrow(mimic_check::types::El, Box<Tree>),
     /// A list the old path's engine computes element by element (`xs ¨ f`),
     /// built inside the loop from its syntax: `uses` the variables it reads,
     /// `lazies` the lazy lets (as for [`Op::Embed`]).
@@ -1058,7 +1063,7 @@ impl Tree {
                 a.vals(out);
                 b.vals(out);
             }
-            Tree::Un(_, a) => a.vals(out),
+            Tree::Un(_, a) | Tree::Narrow(_, a) => a.vals(out),
             Tree::Ast { uses, .. } => out.extend(uses.iter().map(|(_, v, _)| *v)),
         }
     }
@@ -1078,6 +1083,7 @@ impl Tree {
             Tree::Iota(n) => format!("⍳{n}"),
             Tree::Bin(op, a, b) => format!("({} {} {})", a.show(), op.symbol(), b.show()),
             Tree::Un(op, a) => format!("{op:?}({})", a.show()),
+            Tree::Narrow(el, a) => format!("{el:?}({})", a.show()),
             Tree::Ast { uses, lazies, .. } => {
                 let mut a: Vec<String> = uses.iter().map(|(n, v, _)| format!("{n}={v}")).collect();
                 a.extend(lazies.iter().map(|(n, _)| format!("{n}=lazy")));
@@ -1817,10 +1823,10 @@ fn tree_ok(f: &Function, t: &Tree, types: &[Option<Ty>], scope: &[Val]) -> Resul
     };
     match t {
         Tree::Leaf(v, _) if !matches!(ty(*v)?, Ty::List(_)) => Err(format!("{}: {v} read element-wise is not a list", f.name)),
-        Tree::Scalar(v) if !matches!(ty(*v)?, Ty::I64 | Ty::F64) => Err(format!("{}: {v} is not a number", f.name)),
+        Tree::Scalar(v) if !matches!(ty(*v)?, Ty::I64 | Ty::F64 | Ty::Int(_) | Ty::F32) => Err(format!("{}: {v} is not a number", f.name)),
         Tree::Iota(v) if ty(*v)? != Ty::I64 => Err(format!("{}: ⍳ of {v}, not an i64", f.name)),
         Tree::Bin(_, a, b) => tree_ok(f, a, types, scope).and(tree_ok(f, b, types, scope)),
-        Tree::Un(_, a) => tree_ok(f, a, types, scope),
+        Tree::Un(_, a) | Tree::Narrow(_, a) => tree_ok(f, a, types, scope),
         Tree::Ast { uses, .. } => {
             for (_, v, t) in uses {
                 if ty(*v)? != *t {

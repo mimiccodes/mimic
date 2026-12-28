@@ -218,7 +218,7 @@ fn tree_len(t: &Tree, consts: &HashMap<Val, i64>, known: &HashMap<Val, u64>) -> 
         Tree::Iota(n) => consts.get(n).and_then(|&n| u64::try_from(n).ok()),
         Tree::Leaf(v, _) => known.get(v).copied(),
         Tree::Bin(_, a, b) => tree_len(a, consts, known).or_else(|| tree_len(b, consts, known)),
-        Tree::Un(_, a) => tree_len(a, consts, known),
+        Tree::Un(_, a) | Tree::Narrow(_, a) => tree_len(a, consts, known),
         // SAFETY: the syntax tree lives as long as the compile
         Tree::Ast { expr, .. } => expr_len(unsafe { &**expr }),
         Tree::Scalar(_) | Tree::Int(_) | Tree::Float(_) => None,
@@ -311,7 +311,7 @@ fn tree_pure(t: &Tree, v: Val, fx: &mut dyn Effects) -> bool {
     match t {
         Tree::Ast { expr, uses, ctx, .. } => !uses.iter().any(|u| u.1 == v) || fx.pure_expr(*ctx, unsafe { &**expr }),
         Tree::Bin(_, a, b) => tree_pure(a, v, fx) && tree_pure(b, v, fx),
-        Tree::Un(_, a) => tree_pure(a, v, fx),
+        Tree::Un(_, a) | Tree::Narrow(_, a) => tree_pure(a, v, fx),
         _ => true,
     }
 }

@@ -731,3 +731,57 @@ mim_val *mim_count_values(mim_val *xs, int64_t k) {
     }
     return r;
 }
+
+/* elementwise operations on matrices fused in one loop (fuse.rs
+ * fused_matrix): b of a's shape, else the stop the runtime's operator
+ * gives */
+void mim_same_shape2(mim_val *a, mim_val *b) {
+    if (same_shape(a, b)) return;
+    char buf[200], sa[80], sb[80];
+    fmt_shape(sa, sizeof sa, a);
+    fmt_shape(sb, sizeof sb, b);
+    snprintf(buf, sizeof buf, "shape mismatch: %s vs %s", sa, sb);
+    mim_panic(buf);
+}
+
+/* r (a fresh list of like's elements' count) given like's shape */
+mim_val *mim_shape_like(mim_val *r, mim_val *like) {
+    if (like->rank >= 2 && r->rank == 1 && r->len == like->len) set_shape(r, like->rank, SHAPE(like));
+    return r;
+}
+
+/* a ⥊ dims, a owned (a list or array the compiled code made or holds for the
+ * last time): held once and of as many elements as the shape, the same
+ * storage given the new shape, nothing copied (`⍳ (n × d) ¨ f ⥊ [n d]` made
+ * the list, then copied it whole into the matrix); else reshape's copy, a
+ * released */
+mim_val *mim_take_reshape(mim_val *a, mim_val *b) {
+    if (a && b && a != b && a->rank >= 1 && a->dtype != MIM_OBJ && a->dtype != MIM_MAP && a->dtype != MIM_FN && !IS_FLOAT(b->dtype) && !IS_HANDLES(b) && b->rank <= 1 &&
+        __atomic_load_n(&a->rc, __ATOMIC_ACQUIRE) == 1) {
+        int R = b->rank == 0 ? 1 : (int)b->len;
+        if (R >= 1 && R <= 16) {
+            int64_t dims[16], n = 1;
+            int ok = 1;
+            for (int k = 0; k < R; k++) {
+                dims[k] = geti(b, b->rank == 0 ? 0 : k);
+                if (dims[k] < 0) ok = 0;
+                n *= dims[k];
+            }
+            if (ok && n == a->len && n > 0) {
+                if (a->rank >= 2) {
+                    free((void *)a->desc);
+                    a->desc = NULL;
+                }
+                if (R >= 2) {
+                    set_shape(a, R, dims);
+                } else {
+                    a->rank = 1;
+                }
+                return a;
+            }
+        }
+    }
+    mim_val *r = reshape(a, b);
+    mim_release(a);
+    return r;
+}
