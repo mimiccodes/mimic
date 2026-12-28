@@ -251,11 +251,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // fact turning `(s - 1) ⌈ 0` into a saturating subtract made
         // traffic's select on a hash a branch mispredicted one time in
         // four (+30% on Zen 5)
-        // Nor a loop copied whole on a condition LLVM makes up from an
-        // index check against a length read before it (`i < n` everywhere
-        // in one copy): vm's stack of 16 numbers, kept in registers in the
-        // copy, was stored whole to memory at each read (+60–150%).
-        let args = [c"mimic".as_ptr(), c"-x86-cmov-converter=false".as_ptr(), c"-disable-cgp-select2branch".as_ptr(), c"-simple-loop-unswitch-inject-invariant-conditions=false".as_ptr()];
+        let args = [c"mimic".as_ptr(), c"-x86-cmov-converter=false".as_ptr(), c"-disable-cgp-select2branch".as_ptr()];
         unsafe { inkwell::llvm_sys::support::LLVMParseCommandLineOptions(args.len() as i32, args.as_ptr(), std::ptr::null()) };
     });
     let triple = match &settings.triple {

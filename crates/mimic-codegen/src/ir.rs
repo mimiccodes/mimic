@@ -370,6 +370,9 @@ pub(crate) struct OpenLoop<'ctx> {
     /// the values made at every step: those of the step's (and `done`'s)
     /// own instructions, not of an `if` or a loop inside it
     always: std::collections::HashSet<u32>,
+    /// the state keeps a list in registers as an array (vm's stack): no
+    /// header read before the loop (see [`Cg::loop_hdr`])
+    arrays: bool,
 }
 
 /// A record a loop keeps as loop variables (see
@@ -3981,6 +3984,12 @@ impl<'ctx> Cg<'ctx, '_> {
             inkwell::types::BasicTypeEnum::StructType(st) => (0..st.count_fields()).map(|k| self.b.build_phi(st.get_field_type_at_index(k).unwrap(), "state_part").s()).collect::<R<Vec<_>>>()?,
             _ => Vec::new(),
         };
+        if let inkwell::types::BasicTypeEnum::StructType(st) = rt
+            && st.get_field_types().iter().any(|t| t.is_array_type())
+            && let Some(top) = self.ir_loops.open.last_mut()
+        {
+            top.arrays = true;
+        }
         let xp = if parts.is_empty() { Some(self.b.build_phi(rt, "state").s()?) } else { None };
         let ip = match n {
             Some(_) => Some(self.b.build_phi(i64t, "i").s()?),
@@ -5153,7 +5162,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             _ => None,
         };
-        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), counted, count_checks: std::collections::HashMap::new(), reg: Vec::new(), hdrs: std::collections::HashMap::new(), always });
+        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), counted, count_checks: std::collections::HashMap::new(), reg: Vec::new(), hdrs: std::collections::HashMap::new(), always, arrays: false });
         Ok(())
     }
 
@@ -5179,10 +5188,15 @@ impl<'ctx> Cg<'ctx, '_> {
     /// branch of the step, unless a read made at every step loaded the
     /// header already: kept in registers through the whole loop for a
     /// read made on some steps only, it made the other branches spill
-    /// (sieve's crossing off, +6–20% on x86).
+    /// (sieve's crossing off, +6–20% on x86). Nor in a loop whose state
+    /// keeps a list in registers as an array: LLVM copied such a loop on a
+    /// condition it made up from `i < n` (n read before it), and in the
+    /// copy vm's stack of 16 numbers was stored whole to memory at each
+    /// read (+60–150%); turning that LLVM step off for every loop made
+    /// segments' search 13% slower.
     fn loop_hdr(&mut self, list: mimic_ir::Val, p: PointerValue<'ctx>, at: mimic_ir::Val) -> R<Option<(IntValue<'ctx>, IntValue<'ctx>)>> {
         let Some(top) = self.ir_loops.open.last() else { return Ok(None) };
-        if top.inside.contains(&list.0) || self.reg_lists.contains_key(&list.0) || self.ir_loops.held.contains(&list.0) {
+        if top.inside.contains(&list.0) || self.reg_lists.contains_key(&list.0) || self.ir_loops.held.contains(&list.0) || top.arrays {
             return Ok(None);
         }
         if let Some(&h) = top.hdrs.get(&list.0) {
