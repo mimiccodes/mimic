@@ -1703,7 +1703,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 Op::Put { list, index, value, moved: true } if self.reg_lists.contains_key(&list.0) => {
                     let (ix, x) = (self.to_i64(get(vals, *index)?)?, self.to_i64(get(vals, *value)?)?);
                     let pre = self.reg_count_check(*list, *index, vals)?;
-                    let r = self.reg_put(self.reg_lists[&list.0], ix, x, pre)?;
+                    let t = self.reg_lists[&list.0];
+                    let r = self.reg_bytes_of(list.0, i.dst.0, |cg| cg.reg_put(t, ix, x, pre))?;
                     self.reg_lists.insert(i.dst.0, r);
                     V::P(r.0, true)
                 }
@@ -1857,7 +1858,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 Op::Push { list, value, moved: true } if self.reg_lists.contains_key(&list.0) => {
                     let x = self.to_i64(get(vals, *value)?)?;
-                    let r = self.reg_push(self.reg_lists[&list.0], x)?;
+                    let t = self.reg_lists[&list.0];
+                    let r = self.reg_bytes_of(list.0, i.dst.0, |cg| cg.reg_push(t, x))?;
                     self.reg_lists.insert(i.dst.0, r);
                     V::P(r.0, true)
                 }
@@ -1916,21 +1918,25 @@ impl<'ctx> Cg<'ctx, '_> {
                 // concat onto a list kept in registers: its numbers pushed
                 Op::Concat { list, value, moved: true } if self.reg_lists.contains_key(&list.0) => {
                     let mut t = self.reg_lists[&list.0];
-                    match get(vals, *value)? {
-                        V::A(a, El::I64) => {
-                            for j in 0..a.get_type().len() {
-                                let x = self.to_i64(self.elem_at(a, El::I64, j)?)?;
-                                t = self.reg_push(t, x)?;
+                    let v = get(vals, *value)?;
+                    t = self.reg_bytes_of(list.0, i.dst.0, |cg| {
+                        match v {
+                            V::A(a, El::I64) => {
+                                for j in 0..a.get_type().len() {
+                                    let x = cg.to_i64(cg.elem_at(a, El::I64, j)?)?;
+                                    t = cg.reg_push(t, x)?;
+                                }
+                            }
+                            v => {
+                                let b = cg.boxed(v)?;
+                                t = cg.reg_concat(t, cg.basic(b).into_pointer_value())?;
+                                if !matches!(v, V::P(..)) {
+                                    cg.drop_tmp(b)?;
+                                }
                             }
                         }
-                        v => {
-                            let b = self.boxed(v)?;
-                            t = self.reg_concat(t, self.basic(b).into_pointer_value())?;
-                            if !matches!(v, V::P(..)) {
-                                self.drop_tmp(b)?;
-                            }
-                        }
-                    }
+                        Ok(t)
+                    })?;
                     self.reg_lists.insert(i.dst.0, t);
                     V::P(t.0, true)
                 }
@@ -2287,7 +2293,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     let i = self.to_i64(get(vals, *k)?)?;
                     let (p, n, _) = self.reg_lists[&v.0];
                     let pre = self.reg_count_check(*v, *k, vals)?;
-                    V::I(self.reg_index(p, n, i, pre)?)
+                    let bytes = self.reg_bytes.contains(&v.0);
+                    V::I(self.reg_bytes_if(bytes, |cg| cg.reg_index(p, n, i, pre))?)
                 }
                 Op::Index(v, k, el, borrow) => {
                     let b = self.boxed(get(vals, *v)?)?;
@@ -3199,6 +3206,16 @@ impl<'ctx> Cg<'ctx, '_> {
     /// length raised by `cnt`; else the runtime's, from memory.
     /// `f` with the list kept in registers it changes taken as one of
     /// bytes when `bytes` (a record's field of bytes, `reg_u8`).
+    /// `f` changing the list kept in registers `list` into `dst`, as one of
+    /// bytes when `list` is one (`reg_bytes`), and so `dst` too.
+    fn reg_bytes_of<T>(&mut self, list: u32, dst: u32, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let bytes = self.reg_bytes.contains(&list);
+        if bytes {
+            self.reg_bytes.insert(dst);
+        }
+        self.reg_bytes_if(bytes, f)
+    }
+
     fn reg_bytes_if<T>(&mut self, bytes: bool, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         let was = std::mem::replace(&mut self.reg_u8, bytes);
         let r = f(self);
@@ -3566,9 +3583,14 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.build_unreachable().s()?;
         self.b.position_at_end(fast);
         let data = unsafe { self.b.build_in_bounds_gep(self.val_ty(), p, &[i32t.const_int(1, false)], "data").s()? };
-        let at = unsafe { self.b.build_in_bounds_gep(i64t, data, &[i], "").s()? };
-        let x = self.b.build_load(i64t, at, "").s()?;
+        // (a list of bytes, `reg_u8`: a byte, as a number)
+        let et = if self.reg_u8 { self.ctx.i8_type() } else { i64t };
+        let at = unsafe { self.b.build_in_bounds_gep(et, data, &[i], "").s()? };
+        let x = self.b.build_load(et, at, "").s()?;
         self.tbaa(x, "elem")?;
+        if self.reg_u8 {
+            return self.b.build_int_z_extend(x.into_int_value(), i64t, "").s();
+        }
         Ok(x.into_int_value())
     }
 
@@ -3802,9 +3824,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 Some(cap) => Some((self.block_of(f, i.dst, cap)?, cap)),
                 None => None,
             };
-            let (v, regs) = self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals, from, stack)?;
+            // (a list of bytes: its elements a byte each, `reg_u8`)
+            let bytes = matches!(i.ty, mimic_ir::Ty::List(Ty::Arr(El::U8, 0)));
+            let stack = stack.filter(|_| !bytes);
+            let (v, regs) = self.ir_loop_regs(f, init, *var, count, done.as_ref(), step, vals, from, stack, bytes)?;
             if from.is_some() {
                 self.reg_lists.insert(i.dst.0, regs);
+                if bytes {
+                    self.reg_bytes.insert(i.dst.0);
+                }
             }
             v
         } else {
@@ -4027,7 +4055,7 @@ impl<'ctx> Cg<'ctx, '_> {
     #[allow(clippy::too_many_arguments)]
     /// `stack`: the elements of the loop's stack block (escape.rs), when
     /// it has one.
-    fn ir_loop_regs(&mut self, f: &Function, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>, from: Option<RegList<'ctx>>, stack: Option<(PointerValue<'ctx>, u64)>) -> R<(V<'ctx>, RegList<'ctx>)> {
+    fn ir_loop_regs(&mut self, f: &Function, init: V<'ctx>, var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>, from: Option<RegList<'ctx>>, stack: Option<(PointerValue<'ctx>, u64)>, bytes: bool) -> R<(V<'ctx>, RegList<'ctx>)> {
         let i64t = self.ctx.i64_type();
         // the numbers the loop adds in all: its count times a step's pushes
         let extra = match (count, mimic_ir::loop_growth(var, step)) {
@@ -4040,7 +4068,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let (x0, len0, room0) = match (from, stack, extra) {
             (Some(t), _, _) => t,
             (None, Some((buf, cap)), Some(extra)) => self.loop_regs_start(init, buf, cap, extra)?,
-            (None, _, _) => self.loop_regs_heap(init, extra)?,
+            (None, _, _) => self.reg_bytes_if(bytes, |cg| cg.loop_regs_heap(init, extra))?,
         };
         let count_flag = self.count_loop()?;
         let n = match count {
@@ -4091,6 +4119,9 @@ impl<'ctx> Cg<'ctx, '_> {
         // after it, as IR values are numbered afresh in each function)
         let before: std::collections::HashSet<u32> = self.reg_lists.keys().copied().collect();
         self.reg_lists.insert(var.0, (p, len, rp.as_basic_value().into_int_value()));
+        if bytes {
+            self.reg_bytes.insert(var.0);
+        }
         vals[var.0 as usize] = Some(V::P(p, false));
         let stop = match (n, done) {
             (Some(n), _) => {
@@ -4132,6 +4163,7 @@ impl<'ctx> Cg<'ctx, '_> {
             self.reg_sync(p, len)?;
         }
         self.reg_lists.retain(|k, _| before.contains(k));
+        self.reg_bytes.retain(|k| before.contains(k));
         Ok((V::P(p, true), (p, len, rp.as_basic_value().into_int_value())))
     }
 
@@ -4159,7 +4191,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// once, not doubled step by step): its pointer, length and room.
     fn loop_regs_heap(&mut self, init: V<'ctx>, extra: Option<IntValue<'ctx>>) -> R<RegList<'ctx>> {
         let V::P(x0, _) = self.boxed(init)? else { return Err("internal compiler error: a list loop's state not on the heap".into()) };
-        let mut x0 = self.rt_list_fn("mim_own_i64", &[x0.into()])?;
+        let mut x0 = self.rt_list_fn(if self.reg_u8 { "mim_own_u8" } else { "mim_own_i64" }, &[x0.into()])?;
         if let Some(e) = extra
             && self.heap_ok()
         {

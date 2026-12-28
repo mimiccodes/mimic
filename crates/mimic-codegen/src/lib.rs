@@ -567,6 +567,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         kernels: Vec::new(),
         ir_exit_top: Vec::new(),
         reg_lists: std::collections::HashMap::new(),
+        reg_bytes: std::collections::HashSet::new(),
         in_assoc: false,
         ir_index: None,
         ir_ranges: std::collections::HashMap::new(),
@@ -1232,6 +1233,9 @@ struct Cg<'ctx, 'p> {
     /// its length (the header's is behind until the loop ends or the
     /// runtime is called) and its room in bytes
     reg_lists: std::collections::HashMap<u32, (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)>,
+    /// those of `reg_lists` that are lists of bytes (the code generator's,
+    /// proven bytes): their elements one byte each (`reg_u8`)
+    reg_bytes: std::collections::HashSet<u32>,
     /// Compiling a gathering loop's kernel (assoc.rs): loops inside it run
     /// in place.
     in_assoc: bool,
@@ -10975,6 +10979,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 let r = self.call_rt_ptr("mim_array_lit", &[i64t.const_int(n as u64, false).into(), arr.into()])?;
                 for v in vals {
                     self.drop_tmp(v)?;
+                }
+                // (numbers typed bytes by the code generator, a byte slot's
+                // `ByteSlots::literals`: made a list of bytes, each checked)
+                if let (Ty::Arr(El::U8, _), V::P(p, _)) = (ty, r) {
+                    return Ok(V::P(self.rt_list_fn("mim_own_u8", &[p.into()])?, true));
                 }
                 Ok(r)
             }

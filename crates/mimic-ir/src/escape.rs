@@ -161,7 +161,9 @@ fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>
                     consts.insert(i.dst, v);
                 }
             }
-            Op::Map(t) if matches!(i.ty, Ty::List(C::Arr(El::I64 | El::F64, 0))) => {
+            // (of bytes too: the code generator's, a byte each, a block
+            // of the same size holds them)
+            Op::Map(t) if matches!(i.ty, Ty::List(C::Arr(El::I64 | El::F64 | El::U8, 0))) => {
                 let known: HashMap<Val, u64> = out.iter().copied().collect();
                 out.push((i.dst, tree_len(t, consts, &known).unwrap_or(SHORT)));
             }
