@@ -3247,13 +3247,31 @@ impl Lower<'_> {
     /// `e`, an operand of an element-by-element computation: a number (the
     /// same for every element), or a list, computed element by element
     /// where it is `⍳`, an operator or a list the IR holds.
+    /// The sized element type (f32, i32, u16, …) `lhs op rhs` computes in,
+    /// as the checker joins their types (a list's element, or a number):
+    /// None for i64 and f64.
+    fn sized_join(&self, lhs: &Expr, rhs: &Expr) -> Option<mimic_check::types::El> {
+        use mimic_check::types::Ty as C;
+        let el_of = |t: C| match t {
+            C::Arr(el, _) => (C::of_el(el), true),
+            t => (t, false),
+        };
+        let (x, xl) = el_of(*self.spec.exprs.get(&id(lhs))?);
+        let (y, yl) = el_of(*self.spec.exprs.get(&id(rhs))?);
+        let joint = mimic_check::types::num_join(x, xl, y, yl);
+        (joint == C::F32 || joint.int_k().is_some()).then(|| joint.el())
+    }
+
     fn tree(&mut self, r: &mut Region, e: &Expr) -> Option<Tree> {
         let ty = self.ty(e)?;
-        if matches!(ty, Ty::I64 | Ty::F64) {
+        if matches!(ty, Ty::I64 | Ty::F64) || (sized_maps() && matches!(ty, Ty::Int(_) | Ty::F32)) {
             return Some(match &e.kind {
-                // (written in the program: a constant inside the loop)
+                // (written in the program: a constant inside the loop; one
+                // of a sized type wrapped or rounded to it)
                 ExprKind::Int(n) if ty == Ty::I64 => Tree::Int(*n),
+                ExprKind::Int(n) if let Ty::Int(k) = ty => Tree::Int(k.wrap(*n)),
                 ExprKind::Float(x) if ty == Ty::F64 => Tree::Float(*x),
+                ExprKind::Float(x) if ty == Ty::F32 => Tree::Float(*x as f32 as f64),
                 _ => Tree::Scalar(self.expr(r, e)?),
             });
         }
@@ -3268,9 +3286,23 @@ impl Lower<'_> {
             ExprKind::Binary { op, lhs, rhs } if !matches!(op, BinOp::And | BinOp::Or) => {
                 let a = self.tree(r, lhs)?;
                 let b = self.tree(r, rhs)?;
+                // an operation on a sized type (f32, u16, …): its operands
+                // made that type, and its result where it is of that type,
+                // as the engine's fused loops do (fuse.rs `Node::Narrow`)
+                if let Some(el) = self.sized_join(lhs, rhs) {
+                    let bin = Tree::Bin(*op, Box::new(Tree::Narrow(el, Box::new(a))), Box::new(Tree::Narrow(el, Box::new(b))));
+                    let of_el = matches!(self.spec.exprs.get(&id(e)), Some(mimic_check::types::Ty::Arr(x, _)) if *x == el);
+                    return Some(if of_el { Tree::Narrow(el, Box::new(bin)) } else { bin });
+                }
                 Some(Tree::Bin(*op, Box::new(a), Box::new(b)))
             }
-            ExprKind::Unary { op, expr } => Some(Tree::Un(*op, Box::new(self.tree(r, expr)?))),
+            ExprKind::Unary { op, expr } => {
+                let a = Tree::Un(*op, Box::new(self.tree(r, expr)?));
+                Some(match self.spec.exprs.get(&id(e)) {
+                    Some(mimic_check::types::Ty::Arr(el @ (mimic_check::types::El::F32 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_)), _)) => Tree::Narrow(*el, Box::new(a)),
+                    _ => a,
+                })
+            }
             // a small helper's body, inlined (else the call's list, below)
             ExprKind::Call { .. } if self.inlinable(e).is_some() => {
                 let (mark, env_mark) = (r.insts.len(), self.env.len());
@@ -4816,6 +4848,15 @@ fn list_piece(list: Ty, t: Ty) -> bool {
 
 fn elementwise_list(t: Ty) -> bool {
     matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64, 0)))
+        || (sized_maps() && matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F32 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_) | mimic_check::types::El::U8, 0))))
+}
+
+/// Whether maps over lists of a sized type (`[u16]`, `[f32]`, …) are the
+/// IR's own (`MIMIC_IR_SIZED_MAPS=0`: the old path's loops embedded, to
+/// compare).
+fn sized_maps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_SIZED_MAPS").as_deref() != Ok("0"))
 }
 
 // ---- loops and the variables they change ------------------------------------
