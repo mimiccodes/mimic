@@ -1,0 +1,16 @@
+// expect-panic: index 6 out of bounds for length 6
+module main
+// a decoder whose last record's tag says more bytes follow than are left:
+// the read past the end, checked against the length worked out before
+// the loop, stopped with the exact index
+type D = { pos: i64, acc: i64 }
+fn decode(data: [u8]) -> D {
+    D { pos: 0, acc: 0 } ▷ settle(s => {
+        let b = data[s.pos]
+        if b == 2 { { s with pos: s.pos + 3, acc: s.acc + data[s.pos + 1] + data[s.pos + 2] } }
+        else { { s with pos: s.pos + 1, acc: s.acc + 1 } }
+    }, s => s.pos >= ≢ data)
+}
+fn main() {
+    print(decode(bytes::from([2, 1, 1, 0, 0, 2])).acc)
+}

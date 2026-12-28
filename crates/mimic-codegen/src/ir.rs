@@ -367,6 +367,10 @@ pub(crate) struct OpenLoop<'ctx> {
     /// and only read in it, loaded in the block before it (by the list's
     /// value): a step reads no header of it
     hdrs: std::collections::HashMap<u32, (IntValue<'ctx>, IntValue<'ctx>)>,
+    /// a list's length from [`Self::hdrs`] when its kind is the one wanted,
+    /// else 0, made in the block before the loop (by the list's value and
+    /// the kind): an index below it needs no other check in the step
+    lims: std::collections::HashMap<(u32, u64), IntValue<'ctx>>,
     /// the values made at every step: those of the step's (and `done`'s)
     /// own instructions, not of an `if` or a loop inside it
     always: std::collections::HashSet<u32>,
@@ -2347,11 +2351,8 @@ impl<'ctx> Cg<'ctx, '_> {
                                 // (a list made before the loop: its header
                                 // read there, the index checked against it
                                 // here, no header read in the step)
-                                None if matches!(el, El::I64 | El::F64 | El::U8 | El::Bool) && let Some((kind, len)) = self.loop_hdr(*v, p, i.dst)? => {
-                                    let i64t = self.ctx.i64_type();
-                                    let ok_k = self.b.build_int_compare(inkwell::IntPredicate::EQ, kind, i64t.const_int(self.kind_want(*el), false), "").s()?;
-                                    let ok_i = self.b.build_int_compare(inkwell::IntPredicate::ULT, ix, len, "").s()?;
-                                    crate::range::Bound::Pre(self.b.build_and(ok_k, ok_i, "hdr_ok").s()?)
+                                None if matches!(el, El::I64 | El::F64 | El::U8 | El::Bool) && let Some(lim) = self.loop_lim(*v, p, i.dst, *el)? => {
+                                    crate::range::Bound::Pre(self.b.build_int_compare(inkwell::IntPredicate::ULT, ix, lim, "hdr_ok").s()?)
                                 }
                                 None => crate::range::Bound::Unknown,
                             },
@@ -5162,7 +5163,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             _ => None,
         };
-        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), counted, count_checks: std::collections::HashMap::new(), reg: Vec::new(), hdrs: std::collections::HashMap::new(), always, arrays: false });
+        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), counted, count_checks: std::collections::HashMap::new(), reg: Vec::new(), hdrs: std::collections::HashMap::new(), lims: std::collections::HashMap::new(), always, arrays: false });
         Ok(())
     }
 
@@ -5223,6 +5224,34 @@ impl<'ctx> Cg<'ctx, '_> {
             top.hdrs.insert(list.0, h);
         }
         Ok(Some(h))
+    }
+
+    /// The length of `list` (see [`Self::loop_hdr`]) when its kind is the
+    /// one `el` wants, else 0, made once in the block before the loop: a
+    /// read's check in the step is one comparison, not two (the kind's,
+    /// the same at every step, was a compare and a branch at each read:
+    /// LLVM kept the `and`).
+    fn loop_lim(&mut self, list: mimic_ir::Val, p: PointerValue<'ctx>, at: mimic_ir::Val, el: El) -> R<Option<IntValue<'ctx>>> {
+        let Some((kind, len)) = self.loop_hdr(list, p, at)? else { return Ok(None) };
+        let want = self.kind_want(el);
+        let Some(top) = self.ir_loops.open.last() else { return Ok(None) };
+        if let Some(&lim) = top.lims.get(&(list.0, want)) {
+            return Ok(Some(lim));
+        }
+        let pre = top.pre;
+        let here = self.b.get_insert_block().ok_or("internal compiler error: no block")?;
+        match pre.get_terminator() {
+            Some(t) => self.b.position_before(&t),
+            None => self.b.position_at_end(pre),
+        }
+        let i64t = self.ctx.i64_type();
+        let ok_k = self.b.build_int_compare(inkwell::IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
+        let lim = self.b.build_select(ok_k, len, i64t.const_zero(), "lim").s()?.into_int_value();
+        self.b.position_at_end(here);
+        if let Some(top) = self.ir_loops.open.last_mut() {
+            top.lims.insert((list.0, want), lim);
+        }
+        Ok(Some(lim))
     }
 
     fn loop_check(&mut self, list: mimic_ir::Val, p: PointerValue<'ctx>, hi: i64, el: El) -> R<Option<IntValue<'ctx>>> {

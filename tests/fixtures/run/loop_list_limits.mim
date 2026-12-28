@@ -1,0 +1,39 @@
+module main
+
+// A loop reading lists made before it checks each index against one
+// length worked out before the loop (the list's length when its kind is
+// the one read, else 0): lists of i64, floats, bytes and bools, reads at
+// several offsets from one position (a decoder's), a list read on some
+// steps only, and an empty list that is never read.
+
+type D = { pos: i64, acc: i64, n: i64 }
+
+// a byte stream of tagged records: tag 1 takes one byte after it, tag 2
+// three, anything else none
+fn decode(data: [u8]) -> D {
+    D { pos: 0, acc: 0, n: 0 } ▷ settle(s => {
+        let b = data[s.pos]
+        if b == 1 { { s with pos: s.pos + 2, acc: s.acc + data[s.pos + 1], n: s.n + 1 } }
+        else if b == 2 { { s with pos: s.pos + 4, acc: s.acc + data[s.pos + 1] * 65536 + data[s.pos + 2] * 256 + data[s.pos + 3], n: s.n + 1 } }
+        else { { s with pos: s.pos + 1, n: s.n + 1 } }
+    }, s => s.pos >= ≢ data)
+}
+
+type W = { i: i64, x: i64, f: f64, t: i64 }
+
+fn walk(xs: [i64], fs: [f64], bs: [bool], es: [i64]) -> W {
+    W { i: 0, x: 0, f: 0.0, t: 0 } ▷ settle(w => {
+        let t = if bs[w.i % ≢ bs] { w.t + 1 } else { w.t }
+        let x = if ≢ es > 0 { w.x + es[0] } else { w.x + xs[w.i] }
+        { w with i: w.i + 1, x: x, f: w.f + fs[w.i % ≢ fs], t: t }
+    }, w => w.i == ≢ xs)
+}
+
+fn main() {
+    let data = bytes::from([1, 7, 2, 0, 1, 2, 9, 1, 200, 2, 3, 4, 5, 0, 0])
+    let d = decode(data)
+    print("{d.acc} {d.n} {d.pos}")
+    let w = walk(⍳ 100 ¨ (i => i * i % 31), [0.5, 1.5, 2.25], [true, false, false, true, true], [])
+    print("{w.x} {w.f} {w.t}")
+    print(walk([], [1.0], [true], []).x)
+}
