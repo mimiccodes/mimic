@@ -525,7 +525,19 @@ impl Ty {
             // (a union of the program's own, not generic: on the heap as the
             // old path makes one, its variant read by `Tag`, its fields by
             // `Field` with the variant)
-            C::Obj(id) if own_union(p, t) => Ty::Rec(C::Obj(if mimic_check::types::obj_args(id).is_empty() { mimic_check::types::obj_tid(id) as u32 } else { id })),
+            // (one whose type arguments are not all known, `ui::text`'s
+            // `Node[_]`, its message type not named by what it is given:
+            // the same layout, its fields of a parameter's type boxed, so
+            // `Never` and `Dyn` are one, a value of unknown type)
+            C::Obj(id) if own_union(p, t) => Ty::Rec(C::Obj(if mimic_check::types::obj_args(id).is_empty() {
+                mimic_check::types::obj_tid(id) as u32
+            } else if mimic_check::types::obj_args(id).contains(&C::Never) {
+                let args: Vec<C> = mimic_check::types::obj_args(id).iter().map(|a| if *a == C::Never { C::Dyn } else { *a }).collect();
+                let C::Obj(k) = mimic_check::types::obj(mimic_check::types::obj_tid(id), &args) else { unreachable!() };
+                k
+            } else {
+                id
+            })),
             // (a map: moved and released as a record is; read by the old
             // path, changed by `Op::Put` when its key and value are of the
             // kinds [`map_put_ok`] takes)
@@ -534,9 +546,21 @@ impl Ty {
             // points to its dimensions, moved and released as a list is;
             // its operations are the old path's, embedded)
             C::Shaped(..) => Ty::List(t),
+            // (a value of a type known only when running, a list of such
+            // values too: the old path's handle on the heap, moved and
+            // released as a record is; everything done with it the old
+            // path's, embedded. `http::json(value: any)`, `__lu`'s parts)
+            C::Dyn | C::Arr(mimic_check::types::El::Dyn, 0) if dyn_values() => Ty::Rec(t),
             _ => return None,
         })
     }
+}
+
+/// Whether the IR holds values of a type known only when running
+/// (`MIMIC_IR_DYN=0`: not, to compare).
+pub fn dyn_values() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_DYN").as_deref() != Ok("0"))
 }
 
 /// Whether `id` is an instance of a generic record whose every type
@@ -566,9 +590,10 @@ pub fn own_union(p: &mimic_check::Program, t: mimic_check::types::Ty) -> bool {
     let mimic_check::types::Ty::Obj(id) = t else { return false };
     let td = &p.types[mimic_check::types::obj_tid(id)];
     // (the standard library's too, `ui::Node[Msg]`, but for `Option` and
-    // `Result`, which [`option_or_result`] takes; every type argument known)
+    // `Result`, which [`option_or_result`] takes; one with a type argument
+    // not known, `Node[_]`, with [`dyn_values`])
     matches!(td.decl.kind, mimic_syntax::ast::TypeKind::Union(_))
-        && (p.mods[td.module].package != "std" || (std_unions() && !matches!(td.decl.name.as_str(), "Option" | "Result") && mimic_check::types::obj_args(id).iter().all(|a| !matches!(a, mimic_check::types::Ty::Dyn | mimic_check::types::Ty::Never))))
+        && (p.mods[td.module].package != "std" || (std_unions() && !matches!(td.decl.name.as_str(), "Option" | "Result") && (dyn_values() || mimic_check::types::obj_args(id).iter().all(|a| !matches!(a, mimic_check::types::Ty::Dyn | mimic_check::types::Ty::Never)))))
         && unions()
 }
 
