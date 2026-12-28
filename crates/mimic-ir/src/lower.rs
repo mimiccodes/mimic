@@ -3622,6 +3622,17 @@ impl Lower<'_> {
         // on one that is not a byte; push of one makes the list of i64, as
         // the runtime's push does on the old path)
         let bytes = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0));
+        // concat onto bytes giving bytes (the code generator's proven
+        // bytes, `types::ByteSlots`): of bytes, of i64 or of a short list
+        // of i64 (each number checked a byte where it is stored)
+        if op == "concat" && self.ty(&args[0])? == bytes && self.ty(e)? == bytes {
+            let ok = match self.ty(&args[1])? {
+                Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::I64, 0)) => true,
+                Ty::Agg(a) => crate::short_list(a).is_some_and(|(el, _)| el == mimic_check::types::El::I64),
+                _ => false,
+            };
+            return ok.then_some((op, args));
+        }
         if op != "concat" && self.ty(&args[0])? == bytes && self.ty(e)? == bytes {
             return args[1..].iter().all(|a| matches!(self.ty(a), Some(Ty::I64 | Ty::Bool | Ty::Int(mimic_check::types::Ik::U8)))).then_some((op, args));
         }
@@ -3799,7 +3810,7 @@ impl Lower<'_> {
         each.len() == 2
             && matches!(&each[0].kind, ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1)
             && matches!(&each[1].kind, ExprKind::Lambda { params, body } if params.len() == 1 && !crate::heavy_body(self.p, self.module, body))
-            && matches!(self.ty(e), Some(Ty::List(T::Arr(El::I64 | El::F64 | El::Str | El::Obj(_) | El::Rows(_), 0))))
+            && matches!(self.ty(e), Some(Ty::List(T::Arr(El::I64 | El::F64 | El::U8 | El::Str | El::Obj(_) | El::Rows(_), 0))))
     }
 
     /// `flatten(⍳ n ¨ (k => piece))` (see [`Self::flatten_of_iota_map`])
@@ -3816,11 +3827,13 @@ impl Lower<'_> {
         let ExprKind::Prim { args: each, .. } = &args[0].kind else { return None };
         let ExprKind::Prim { args: ia, .. } = &each[0].kind else { return None };
         let ExprKind::Lambda { params, body } = &each[1].kind else { return None };
-        let list = Ty::List(T::Arr(El::I64, 0));
-        if self.ty(e)? != list || self.ty(&ia[0])? != Ty::I64 {
+        // (of i64, or of bytes the code generator proved: each piece then
+        // a list of bytes too)
+        let list = self.ty(e)?;
+        if !matches!(list, Ty::List(T::Arr(El::I64 | El::U8, 0))) || self.ty(&ia[0])? != Ty::I64 {
             return None;
         }
-        if !self.ty(body).is_some_and(i64_piece) {
+        if !self.ty(body).is_some_and(|t| list_piece(list, t)) {
             return None;
         }
         let (mark, env_mark, n_inl) = (r.insts.len(), self.env.len(), self.inlined.len());
@@ -3857,7 +3870,7 @@ impl Lower<'_> {
         let p = self.expr(&mut g, body);
         self.env.pop();
         let p = p?;
-        if !i64_piece(self.types[p.0 as usize]) || self.bail {
+        if !list_piece(list, self.types[p.0 as usize]) || self.bail {
             return None;
         }
         let next = self.emit(&mut g, list, Op::Concat { list: var, value: p, moved: false }, e.span);
@@ -4700,16 +4713,30 @@ impl Lower<'_> {
                 if let Some(nt) = match ty {
                     Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) => Some(Ty::I64),
                     Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F64, 0)) => Some(Ty::F64),
+                    // (of numbers proven bytes, typed `[u8]` by the code
+                    // generator: each stored as a byte, `[c]` too)
+                    Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)) => Some(Ty::I64),
                     _ => None,
                 } && !xs.is_empty()
-                    && !xs.iter().all(|x| matches!(x.kind, ExprKind::Int(_) | ExprKind::Float(_))) =>
+                    && (!xs.iter().all(|x| matches!(x.kind, ExprKind::Int(_) | ExprKind::Float(_))) || matches!(ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)))) =>
             {
                 if xs.iter().any(|x| self.ty(x) != Some(nt)) {
                     return None;
                 }
+                // (numbers typed bytes by the code generator's proof, a
+                // byte slot's: kept to their low byte, which is all they
+                // have, so the join's check of each folds away)
+                let bytes = matches!(ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)));
                 let mut ps = Vec::new();
                 for x in xs {
-                    ps.push(crate::Piece::Num(self.expr(r, x)?));
+                    let v = self.expr(r, x)?;
+                    let v = if bytes {
+                        let m = self.emit(r, Ty::I64, Op::Int(255), e.span);
+                        self.emit(r, Ty::I64, Op::Bin(BinOp::BitAnd, v, m), e.span)
+                    } else {
+                        v
+                    };
+                    ps.push(crate::Piece::Num(v));
                 }
                 Some(self.emit(r, ty, Op::Join(ps), e.span))
             }
@@ -4807,6 +4834,16 @@ fn ir_work(op: &Op) -> bool {
 fn i64_piece(t: Ty) -> bool {
     use mimic_check::types::{El, Ty as T};
     t == Ty::List(T::Arr(El::I64, 0)) || matches!(t, Ty::Agg(a) if crate::short_list(a).is_some_and(|(el, _)| el == El::I64))
+}
+
+/// A piece a flatten loop appends onto `list`: onto a list of i64, an
+/// [`i64_piece`]; onto one of bytes, a list of bytes.
+fn list_piece(list: Ty, t: Ty) -> bool {
+    use mimic_check::types::{El, Ty as T};
+    match list {
+        Ty::List(T::Arr(El::U8, 0)) => t == list,
+        _ => i64_piece(t),
+    }
 }
 
 fn elementwise_list(t: Ty) -> bool {

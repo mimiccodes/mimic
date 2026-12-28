@@ -1,0 +1,26 @@
+module main
+
+// `concat` of a list of bytes and a list of i64 (either first) gives bytes
+// when every number is a byte, as `push` of a byte onto bytes stays bytes;
+// the numbers are the same whichever it is, and a list declared `[i64]`
+// takes it converted.
+
+fn total(xs: [i64]) -> i64 { xs ▷ +/ }
+
+fn main() {
+    let a = [1 2 3]
+    let b = bytes::from([4 5])
+    let c = concat(a, b)
+    let d: [i64] = concat(a, b)
+    let e = concat(b, a)
+    print(c)
+    print(d[0] + d[4])
+    print(total(c))
+    print(total(e))
+    let f = push(c, 7)
+    print(f)
+    print(c ≡ [1 2 3 4 5])
+    let g = concat(b, [300])
+    print(g)
+    print(total(g))
+}

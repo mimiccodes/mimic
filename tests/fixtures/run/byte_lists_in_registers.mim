@@ -1,0 +1,27 @@
+module main
+
+// Lists proven to hold bytes, grown by loops that keep them in registers
+// (a flatten of pieces, a loop pushing and reading its own last byte, the
+// list on the stack when it is short) and made on the stack: the numbers
+// are the same as lists of i64 give.
+
+fn piece(x: i64) -> [i64] {
+    if x % 3 == 0 { [] } else if x % 3 == 1 { [x] } else { [x, 255 - x] }
+}
+
+fn grow(n: i64) -> [i64] {
+    [1] ▷ evolve(n, z => push(z, (z[≢ z - 1] * 5 + 3) % 256))
+}
+
+fn main() {
+    let xs = ⍳ 300 ¨ (i => i * 7 % 256)
+    let ys = flatten(⍳ ≢ xs ¨ (i => piece(xs[i])))
+    print(≢ ys)
+    print(ys ▷ +/)
+    print(ys[17] + ys[≢ ys - 1])
+    let zs = grow(500)
+    print(zs ▷ +/)
+    print(zs[499] + zs[3])
+    let short = grow(5)
+    print(short)
+}
