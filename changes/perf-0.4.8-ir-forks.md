@@ -1,0 +1,2 @@
+Changed
+- A run of independent `let`s bound to calls of pure functions, which run in parallel (fork-join), no longer keeps its function on the old code generator: the Mimic IR embeds each `let`, the first embedding starting them all in parallel as before and each later one taking its result. `regex`'s `main` (four searches at once) goes through the IR, as fast as before on one core and on four; a call started as a task still keeps its function on the old path (`MIMIC_IR=why`: "the old path starts some of its calls as tasks") (`tests/fixtures/run/ir_fork_lets.mim`).

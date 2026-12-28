@@ -272,6 +272,15 @@ impl<'ctx> Cg<'ctx, '_> {
     /// Whether compiling a block with these statements would run some of
     /// them apart: a run of independent calls in parallel (`fork_lets`), or
     /// a call with effects that may overlap started as a task (start_future).
+    pub(crate) fn starts_task(&mut self, stmts: &[Stmt]) -> bool {
+        stmts.iter().any(|s| matches!(s, Stmt::Let { mutable: false, value, .. } if self.purity.future_call(self.p, self.cur_mod, self.cur_fid, value).is_some()))
+    }
+
+    /// The function whose fork sites are known (the one being defined).
+    pub(crate) fn fj_site(&self) -> Option<FunctionValue<'ctx>> {
+        self.fj.site_fn
+    }
+
     pub(crate) fn runs_apart(&mut self, stmts: &[Stmt]) -> bool {
         (0..stmts.len()).any(|i| {
             self.fork_run(&stmts[i..]).len() >= 2

@@ -137,6 +137,18 @@ pub trait Hints {
     /// such a function to the old path.
     fn runs_apart(&mut self, stmts: &[mimic_syntax::ast::Stmt]) -> bool;
 
+    /// Whether a statement of these starts a call with effects as a task
+    /// (they may overlap): the old path's, so the function is left to it.
+    fn starts_task(&mut self, stmts: &[mimic_syntax::ast::Stmt]) -> bool;
+
+    /// The calls a run of independent `let`s at the start of `stmts` binds,
+    /// when the old path runs them in parallel (fork-join, two or more);
+    /// else none. The IR embeds them, the first embedding starting them all
+    /// ([`Op::Embed`]'s `fork`).
+    fn fork_run(&mut self, _stmts: &[mimic_syntax::ast::Stmt]) -> Vec<*const mimic_syntax::ast::Expr> {
+        Vec::new()
+    }
+
     /// Lowering enters (`Some`) or leaves (`None`) the body of a function
     /// inlined as a computation: until it leaves, the questions above are
     /// about that body's syntax, with its types.
@@ -874,7 +886,11 @@ pub enum Op {
     /// may move on there (into a loop that changes it in place, a `push`
     /// that grows it in place) or release after it.
     /// `ctx`: the body it is in, as [`Op::Call`]'s.
-    Embed { expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, lazies: Vec<(String, *const mimic_syntax::ast::Expr)>, moves: Vec<bool>, ctx: u32 },
+    /// `fork`: the calls of a run of independent `let`s (this expression
+    /// the first) the old path starts here in parallel, each later one's
+    /// embedding taking its result ([`Hints::fork_run`]); `uses` then holds
+    /// what they all read.
+    Embed { expr: *const mimic_syntax::ast::Expr, uses: Vec<(String, Val, Ty)>, lazies: Vec<(String, *const mimic_syntax::ast::Expr)>, moves: Vec<bool>, ctx: u32, fork: Vec<*const mimic_syntax::ast::Expr> },
     /// `name[k] = expr` on a map whose values are numbers or truth values,
     /// `expr` reading `name[k]` only at `cells` (expression ids: `name[k]`,
     /// or `if has(name, k) { name[k] } else { d }`, `default` then `d`) and
