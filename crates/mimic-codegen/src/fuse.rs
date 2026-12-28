@@ -4099,8 +4099,14 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// The fields of a record type that can be stored flat (a record of
     /// the program's own, not generic, each field a number, a truth value
-    /// or a value on the heap): how many.
+    /// or a value on the heap): how many. None on a target whose pointers
+    /// are not 64 bits (wasm32): a field holds a handle in 8 bytes, where
+    /// the runtime reads a handle in a pointer's (`ui_terminal` on wasm32
+    /// read its rows' handles at the wrong places).
     pub(crate) fn recs_fields(&self, tid: usize) -> Option<u64> {
+        if self.size.get_bit_width() != 64 {
+            return None;
+        }
         let td = self.p.types.get(tid)?;
         let mimic_syntax::ast::TypeKind::Record(fs) = &td.decl.kind else { return None };
         if !td.decl.params.is_empty() || fs.is_empty() || fs.len() > 64 {
