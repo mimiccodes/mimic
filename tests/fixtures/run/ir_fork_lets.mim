@@ -1,0 +1,32 @@
+// A run of independent `let`s bound to calls of pure functions, which the
+// old path runs in parallel (fork-join), in a function the Mimic IR
+// compiles: each `let` embedded, the first starting them all, the others
+// taking their results. In the function's body, in a branch, reading
+// lists and texts the function holds.
+module main
+
+fn fib(n: i64) -> i64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+
+fn total(xs: [i64], k: i64) -> i64 { if k == 0 { 0 } else { xs[k - 1] + total(xs, k - 1) } }
+
+fn letters(s: str, k: i64) -> i64 { if k == 0 { 0 } else { (if s[k - 1] == 'a' { 1 } else { 0 }) + letters(s, k - 1) } }
+
+fn both(n: i64) -> i64 {
+    if n > 10 {
+        let a = fib(n)
+        let b = fib(n - 1)
+        a + b
+    } else {
+        n
+    }
+}
+
+fn main() {
+    let xs = ⍳ 30 ¨ (i => i * i)
+    let s = "banana and a cat"
+    let a = fib(20)
+    let b = total(xs, ≢ xs)
+    let c = letters(s, ≢ s)
+    let d = fib(15)
+    print("{a} {b} {c} {d} {both(18)} {both(4)}")
+}

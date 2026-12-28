@@ -176,6 +176,19 @@ impl mimic_ir::Hints for Cg<'_, '_> {
         Cg::runs_apart(self, stmts)
     }
 
+    fn starts_task(&mut self, stmts: &[mimic_syntax::ast::Stmt]) -> bool {
+        Cg::starts_task(self, stmts)
+    }
+
+    fn fork_run(&mut self, stmts: &[mimic_syntax::ast::Stmt]) -> Vec<*const mimic_syntax::ast::Expr> {
+        // (where `fork_lets` would fork them: the function being defined)
+        if self.cur_fn.is_none() || self.cur_fn != self.fj_site() {
+            return Vec::new();
+        }
+        let run = Cg::fork_run(self, stmts);
+        if run.len() >= 2 { run } else { Vec::new() }
+    }
+
     fn enter(&mut self, at: Option<(mimic_check::FnId, std::rc::Rc<crate::types::Spec>)>) {
         match at {
             Some((f, spec)) => {
@@ -1230,7 +1243,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 // an expression the IR does not cover yet: the old path
                 // compiles it here, its variables the IR's values (lent: in
                 // slots of their own, never released from there)
-                Op::Embed { expr, uses, lazies, moves, .. } => {
+                Op::Embed { expr, uses, lazies, moves, fork, .. } => {
                     // SAFETY: the syntax tree outlives the compile
                     let e: &mimic_syntax::ast::Expr = unsafe { &**expr };
                     let mut locals = Vec::new();
@@ -1300,6 +1313,12 @@ impl<'ctx> Cg<'ctx, '_> {
                     let lazy_mark = self.lazies.len();
                     let sunk_mark = self.sunk.len();
                     self.install_lazies(lazies);
+                    // (a run of independent calls, this the first: started
+                    // here in parallel, as `fork_lets` does; each embedding
+                    // of one then takes its result)
+                    if !fork.is_empty() {
+                        self.fork_site(fork)?;
+                    }
                     // (`chars(s)` handed to a function reading it as a view:
                     // the text itself where it is ASCII, see chars.rs)
                     let chars_j = if self.prelude_call(e, "chars").is_some() && !self.ir_dual.contains(&i.dst.0) { self.ir_chars_use(&f.body, r, i) } else { None };
