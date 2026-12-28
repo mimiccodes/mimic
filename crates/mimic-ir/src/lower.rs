@@ -4691,9 +4691,20 @@ impl Lower<'_> {
                 if xs.iter().any(|x| self.ty(x) != Some(nt)) {
                     return None;
                 }
+                // (numbers typed bytes by the code generator's proof, a
+                // byte slot's: kept to their low byte, which is all they
+                // have, so the join's check of each folds away)
+                let bytes = matches!(ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)));
                 let mut ps = Vec::new();
                 for x in xs {
-                    ps.push(crate::Piece::Num(self.expr(r, x)?));
+                    let v = self.expr(r, x)?;
+                    let v = if bytes {
+                        let m = self.emit(r, Ty::I64, Op::Int(255), e.span);
+                        self.emit(r, Ty::I64, Op::Bin(BinOp::BitAnd, v, m), e.span)
+                    } else {
+                        v
+                    };
+                    ps.push(crate::Piece::Num(v));
                 }
                 Some(self.emit(r, ty, Op::Join(ps), e.span))
             }
