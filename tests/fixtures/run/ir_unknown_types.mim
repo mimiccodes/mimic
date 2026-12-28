@@ -13,6 +13,13 @@ fn wrap(value: any) -> str { "<{json::encode(value)}>" }
 
 fn pick(value: any, k: i64) -> any { if k == 0 { value } else { [value, value] } }
 
+// (an `if` giving such a value from one branch and a call's from the
+// other: owned either way, released once)
+fn either(value: any, k: i64) -> any {
+    let x = pick(value, k)
+    if k > 0 { pick(x, 0) } else { x }
+}
+
 fn joined[T](xss: [[T]]) -> [T] { flatten(xss) }
 
 fn word(j: i64) -> [i64] { push(⍳ (1 + j % 4) ¨ (k => 97 + k), 32) }
@@ -41,6 +48,8 @@ fn main() {
     print(wrap([1 2 3]))
     print(json::encode(pick("x", 0)))
     print(json::encode(pick(7, 1)))
+    print(json::encode(either([1 2], 1)))
+    print(json::encode(either("y", 0)))
     let data = flatten(⍳ 6 ¨ word)
     print("{≢ data} {+/ data}")
     let rows = joined([[1 2] [3] [4 5 6]])
