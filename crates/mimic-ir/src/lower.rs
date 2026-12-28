@@ -2156,6 +2156,11 @@ impl Lower<'_> {
                     if ty_given
                         && let Some(lt) = lt
                         && ((matches!(lt, Ty::Int(_)) && vt.is_num()) || (matches!(lt, Ty::I64 | Ty::F64) && matches!(vt, Ty::Int(_))) || (to_list(lt) && to_list(vt) && matches!(lt, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::Int(_), _))) != matches!(vt, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::Int(_), _)))) || (num_list(lt) && num_list(vt) && !matches!(lt, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64, _))))
+                            // (a value of a type known only when running bound
+                            // where a type is declared, `let file: [u8] =
+                            // flatten(parts)`: converted and checked, as the old
+                            // path's `let` does)
+                            || matches!(vt, Ty::Rec(mimic_check::types::Ty::Dyn | mimic_check::types::Ty::Arr(mimic_check::types::El::Dyn, 0)))
                             // (a complex number of the other width, or a real one,
                             // bound where one is declared: `let a: c64 = 0.1j0.2`)
                             || (matches!(lt, Ty::Cplx(_)) && (vt.is_num() || matches!(vt, Ty::Cplx(_)))))
