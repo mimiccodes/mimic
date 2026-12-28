@@ -63,11 +63,25 @@ pub fn stop_branches() -> bool {
 /// Whether views of bytes go across calls and are read whole where they
 /// stand ([`views`]; `MIMIC_BYTE_VIEWS=0`: not, slices only measured and
 /// indexed read in place, to compare).
+/// Whether the IR keeps texts only looked into as views, as the old path
+/// does ([`Ty::View`]; `MIMIC_IR_TEXT_VIEWS=0`: not, to compare).
+pub fn text_views_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_TEXT_VIEWS").as_deref() != Ok("0"))
+}
+
 /// Whether the IR holds single `f32` values ([`Ty::F32`];
 /// `MIMIC_IR_F32=0`: not, to compare).
 pub fn f32_scalars() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("MIMIC_IR_F32").as_deref() != Ok("0"))
+}
+
+/// Whether the IR holds single complex numbers ([`Ty::Cplx`];
+/// `MIMIC_IR_COMPLEX=0`: not, to compare).
+pub fn complex_scalars() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_COMPLEX").as_deref() != Ok("0"))
 }
 
 pub fn byte_views_on() -> bool {
@@ -111,6 +125,27 @@ pub trait Hints {
     /// a view into another text (`let rest = after(u, "://")` only looked
     /// into: no text made, `view.rs`), which the IR does not do yet.
     fn text_views(&mut self, _body: &mimic_syntax::ast::Block) -> bool {
+        false
+    }
+
+    /// The `let`s of `b`'s own statements (their ids) the old path keeps as
+    /// views ([`Ty::View`]): a text made by a call over views or a slice,
+    /// only looked into after it.
+    fn view_lets_of(&mut self, _b: &mimic_syntax::ast::Block) -> Vec<usize> {
+        Vec::new()
+    }
+
+    /// Whether `e` makes a text a view can stand for: a call of a function
+    /// with a version over views, or a slice.
+    fn view_made(&mut self, _e: &mimic_syntax::ast::Expr) -> bool {
+        false
+    }
+
+    /// Whether `e` is a call of a function with a version over views one of
+    /// whose texts is a constant or made by another such call or a slice
+    /// (`num(after(s, "="))`): the old path hands the views along, no text
+    /// made between them.
+    fn view_chain(&mut self, _e: &mimic_syntax::ast::Expr) -> bool {
         false
     }
 
@@ -417,6 +452,10 @@ pub enum Ty {
     /// A 32-bit float in a register: its arithmetic rounds to f32 (the
     /// code generator's `narrow_binary`, as on the old path).
     F32,
+    /// A complex number in registers, its real and imaginary parts (`true`:
+    /// a c64, its parts rounded to f32 after each operation, as on the old
+    /// path); its arithmetic is the old path's, embedded.
+    Cplx(bool),
     /// A value kept in registers: a list of 1 … 16 numbers or truth values,
     /// or a tuple or record of numbers, truth values and such lists (at
     /// most 64 numbers). The checker's type says which.
@@ -429,6 +468,13 @@ pub enum Ty {
     /// A record on the heap (a plain record type, not generic, not kept in
     /// registers): owned or borrowed as a list is.
     Rec(mimic_check::types::Ty),
+    /// A text kept as a view (`let rest = after(u, "://")` only looked
+    /// into, as the old path keeps it, the code generator's view.rs): its
+    /// bytes and length in another text, never made, owned by nothing.
+    /// Bound by an [`Op::Embed`] and read only by embedded expressions,
+    /// each of which also reads the texts it points into, so they live on
+    /// past its last use.
+    View,
     /// The parts of a tuple (the checker's type) a call gives, no tuple
     /// made: 2 to 4 numbers, truth values and values on the heap, each
     /// taken once by an [`Op::Part`] right after the call, and nothing else.
@@ -458,10 +504,12 @@ impl Ty {
             Ty::Bool => "bool".into(),
             Ty::Int(k) => k.name().into(),
             Ty::F32 => "f32".into(),
+            Ty::Cplx(c64) => if c64 { "c64".into() } else { "c128".into() },
             Ty::Agg(t) => format!("regs {t}"),
             Ty::List(t) => format!("list {t}"),
             Ty::Rec(t) => format!("rec {t}"),
             Ty::Parts(t) => format!("parts {t}"),
+            Ty::View => "view".into(),
         }
     }
 
@@ -477,6 +525,8 @@ impl Ty {
             C::I32 => Ty::Int(mimic_check::types::Ik::I32),
             C::Int(k) => Ty::Int(k),
             C::F32 if f32_scalars() => Ty::F32,
+            C::C64 if complex_scalars() => Ty::Cplx(true),
+            C::C128 if complex_scalars() => Ty::Cplx(false),
             _ if parts(p, t).is_some() => Ty::Agg(t),
             // (truth values, text, lists of text, of lists, of records, of
             // tuples and of complex numbers too: the IR moves and releases them as any
@@ -667,7 +717,7 @@ pub fn option_or_result(p: &mimic_check::Program, t: mimic_check::types::Ty) -> 
         return false;
     }
     let args = mimic_check::types::obj_args(id);
-    args.first().is_some_and(|a| matches!(Ty::of(p, *a), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_) | mimic_check::types::Ty::Tup(_)))) && !option_or_result(p, *a))
+    args.first().is_some_and(|a| matches!(Ty::of(p, *a), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_) | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_) | mimic_check::types::Ty::Tup(_)))) && !option_or_result(p, *a))
 }
 
 /// The IR types of the parts of a tuple held on the heap: 2 to 4 numbers,
@@ -680,7 +730,7 @@ pub fn heap_tuple(p: &mimic_check::Program, t: mimic_check::types::Ty) -> Option
     }
     let es = mimic_check::types::tuple_elems(id).into_iter().map(|c| Ty::of(p, c)).collect::<Option<Vec<_>>>()?;
     let ok = (2..=4).contains(&es.len())
-        && es.iter().all(|t| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_))))
+        && es.iter().all(|t| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_) | Ty::List(_) | Ty::Rec(mimic_check::types::Ty::Obj(_))))
         && es.iter().any(|t| matches!(t, Ty::List(_) | Ty::Rec(_)));
     ok.then_some(es)
 }
@@ -1435,7 +1485,7 @@ pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &R
                         if (may_change && !*borrow) || !reads_only(whole, i.dst) {
                             return None;
                         }
-                    } else if !matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32) {
+                    } else if !matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_)) {
                         return None;
                     }
                 }
@@ -1448,7 +1498,7 @@ pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &R
                 // an expression left to the old path that reads the record
                 // and gives a number or a list of i64: the record is put
                 // together for it (and its lists checked after)
-                Op::Embed { uses, moves, .. } if uses.iter().any(|u| u.1 == cur) && (matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32) || i.ty == list) => {
+                Op::Embed { uses, moves, .. } if uses.iter().any(|u| u.1 == cur) && (matches!(i.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_)) || i.ty == list) => {
                     if uses.iter().zip(moves).any(|(u, m)| u.1 == cur && *m) {
                         return None;
                     }
@@ -1968,7 +2018,7 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                     return Err(format!("{}: a map cell {} of other kinds", f.name, i.dst));
                 }
                 for (_, v, t) in uses {
-                    if ty(*v, types)? != *t || !matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::List(_)) {
+                    if ty(*v, types)? != *t || !matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_) | Ty::List(_)) {
                         return Err(format!("{}: a map cell {} reads {v}, not a number", f.name, i.dst));
                     }
                 }
@@ -2101,7 +2151,7 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
             }
             Op::Loop { init, var, count, index, done, step, extra, .. } => {
                 for x in extra {
-                    if !matches!(ty(*x, types)?, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32) {
+                    if !matches!(ty(*x, types)?, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_)) {
                         return Err(format!("{}: the loop {} carries {x}, not a number", f.name, i.dst));
                     }
                 }

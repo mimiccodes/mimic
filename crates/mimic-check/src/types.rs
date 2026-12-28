@@ -15,7 +15,7 @@ use mimic_syntax::ast::*;
 use mimic_syntax::codes as C;
 use mimic_syntax::glyphs::Prim;
 use mimic_syntax::{Diag, Span};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 /// Tuple shapes, interned so a tuple type is a small copyable id.
@@ -676,6 +676,54 @@ pub const MAX_FIXED: usize = 16;
 thread_local! {
     /// While [`infer`] runs: lengths of any size are carried (see [`fixed_len`]).
     static LONG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The code generator's byte slots (see [`ByteSlots`]), for its own
+    /// second inference only.
+    static BYTE_SLOTS: std::cell::RefCell<Option<ByteSlots>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Lists of whole numbers the code generator proved to hold bytes only
+/// (0 … 255, for every value made or handed there), which it stores as
+/// bytes: typed `[u8]` in its own second inference as if the program had
+/// declared them so. An element of a `[u8]` is an i64 with i64 arithmetic,
+/// as one of an `[i64]` is, so the program means the same; only the code
+/// generator sees these types (checking, messages and editors run the
+/// first inference only).
+#[derive(Default, Clone, Debug)]
+pub struct ByteSlots {
+    /// `let`s of a list, by statement id
+    pub lets: HashSet<usize>,
+    /// a function's list parameter (function, position)
+    pub params: HashSet<(FnId, usize)>,
+    /// a function's list result
+    pub rets: HashSet<FnId>,
+    /// a list part of a function's tuple result (function, position)
+    pub ret_parts: HashSet<(FnId, usize)>,
+}
+
+impl ByteSlots {
+    pub fn is_empty(&self) -> bool {
+        self.lets.is_empty() && self.params.is_empty() && self.rets.is_empty() && self.ret_parts.is_empty()
+    }
+}
+
+/// [`infer`] with the code generator's byte slots taken as declared `[u8]`.
+pub fn infer_with_bytes(p: &Program, roots: &[Key], slots: ByteSlots) -> TypeInfo {
+    BYTE_SLOTS.with(|b| *b.borrow_mut() = Some(slots));
+    let r = infer(p, roots);
+    BYTE_SLOTS.with(|b| *b.borrow_mut() = None);
+    r
+}
+
+/// `t` as bytes when the slot `pick` names is a byte slot and `t` a list of
+/// whole numbers.
+fn as_byte_slot(t: Ty, pick: impl FnOnce(&ByteSlots) -> bool) -> Ty {
+    if !matches!(t, Ty::Arr(El::I64, _)) {
+        return t;
+    }
+    BYTE_SLOTS.with(|b| match b.borrow().as_ref() {
+        Some(s) if pick(s) => Ty::Arr(El::U8, 0),
+        _ => t,
+    })
 }
 
 /// The known length of a list of `el` with `n` elements: lists of numbers
@@ -1865,6 +1913,8 @@ impl Infer<'_> {
                         Ty::Dyn
                     }
                 };
+                let i = w.out.params.len();
+                let t = as_byte_slot(t, |s| s.params.contains(&(k.0, i)));
                 w.out.params.push(t);
                 w.scopes[0].insert(prm.name.clone(), (id(prm), t));
             }
@@ -1950,6 +2000,14 @@ impl Infer<'_> {
             }
             if d.ret.is_some() {
                 ret = ret_kinds(ret, gave);
+            }
+            ret = as_byte_slot(ret, |s| s.rets.contains(&k.0));
+            if let Ty::Tup(t) = ret {
+                let es = tuple_elems(t);
+                let r: Vec<Ty> = es.iter().enumerate().map(|(j, e)| as_byte_slot(*e, |s| s.ret_parts.contains(&(k.0, j)))).collect();
+                if r != es {
+                    ret = Ty::Tup(tuple_id(&r));
+                }
             }
             w.out.ret = ret;
             let out = std::mem::take(&mut w.out);
@@ -2059,6 +2117,11 @@ impl Walk<'_, '_> {
                     // known, `if r > 0 { run_byte(r) } else { [] }` was `[?]`,
                     // and a join kept it so in every later walk)
                     let key = id(s);
+                    // (the code generator's byte slots: before the join, so
+                    // every pass gives the same `[u8]`)
+                    if !*mutable {
+                        t = as_byte_slot(t, |s| s.lets.contains(&key));
+                    }
                     if let Some(prev) = self.out.lets.get(&key)
                         && (*mutable || !matches!(prev, Ty::Dyn | Ty::Arr(El::Dyn, _)))
                     {

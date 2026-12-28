@@ -1,0 +1,42 @@
+// Single complex numbers (c128, c64) in the Mimic IR: parameters, results,
+// + - × ÷, negation, == and ≠, a loop carrying one, a complex number and a
+// real one together, and the math module's functions on them.
+module main
+
+fn turn(z: c128, k: i64) -> c128 {
+    let mut w = z
+    for _ in 0 ‥ k { w = w * 0j1 }
+    w
+}
+
+fn mix(a: c128, b: c128) -> c128 { (a + b) * (a - b) / 2j0 }
+
+fn neg(z: c128) -> c128 { -z }
+
+fn same(a: c128, b: c128) -> bool { a == b and not (a != b) }
+
+fn scale(z: c128, k: f64) -> c128 { z * k + 1 }
+
+fn mag(z: c128) -> f64 { math::abs(z) }
+
+fn small(a: c64, b: c64) -> c64 { a * b + a }
+
+fn spin(n: i64) -> c128 {
+    let mut s = 0j0
+    for k in 0 ‥ n {
+        s = s + math::cis(k * 0.5)
+    }
+    s
+}
+
+fn main() {
+    print(turn(1j0, 3))
+    print(mix(3j4, 1j2))
+    print(neg(3j¯4))
+    print(same(1j1, 1j1))
+    print(scale(1j2, 2.5))
+    print(mag(3j4))
+    let a: c64 = 0.1j0.2
+    print(small(a, a))
+    print(spin(10))
+}
