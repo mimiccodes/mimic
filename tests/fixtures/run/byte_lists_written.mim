@@ -1,0 +1,54 @@
+module main
+
+// A list the compiler proves holds bytes is stored as bytes in an optimised
+// build, but the program never declared `[u8]`: a copy of it written with
+// a number that is not proven a byte (negative, or over 255) stays a list
+// of i64 and takes the number. Every line is the same in a debug build, an
+// optimised one and with MIMIC_IR=0 (an optimised build stopped at
+// "indexed assignment: a byte is an integer from 0 to 255").
+
+// a callee writing into its own copy of a list of bytes handed to it
+fn poke(xs: [i64], v: i64) -> [i64] {
+    let mut ys = xs
+    if ≢ ys > 0 { ys[0] = v }
+    ys
+}
+
+// the same, writing bytes only (proven): may stay bytes
+fn poke_byte(xs: [i64], v: i64) -> [i64] {
+    let mut ys = xs
+    if ≢ ys > 1 { ys[1] = v % 256 }
+    ys
+}
+
+// a push of a number over 255 onto a copy
+fn grow(xs: [i64], n: i64) -> [i64] {
+    let mut p = xs
+    p = push(p, 300 + n)
+    p
+}
+
+fn main() {
+    let n = 7
+    let xs = ⍳ ((n * 13) % 40)
+    // a mutable copy written with a negative number
+    let mut m = xs
+    if ≢ m > 0 { m[(≢ [7 9]) % ≢ m] = (5 - n) - 1 }
+    print(m ↑ 5)
+    // a push of a number over 255
+    print(grow(xs, n) ↓ (≢ xs - 2))
+    // several writes in a loop, one of them too big for a byte
+    let mut w = xs
+    let mut i = 0
+    while i < 4 {
+        w[i] = i * 100
+        i = i + 1
+    }
+    print(w ↑ 6)
+    // a callee writing into it
+    print(poke(xs, -n) ↑ 3)
+    print(poke(xs, 1000 * n) ↑ 3)
+    print(poke_byte(xs, 1000 * n + 3) ↑ 3)
+    // the list itself is still the same numbers
+    print(xs ▷ +/)
+}
