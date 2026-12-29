@@ -601,7 +601,12 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         recs_out: None,
         recs_made: false,
         recs_store: None,
+        record_into: None,
+        recs_into_fn: None,
+        recs_into: None,
         recs_slots: HashMap::new(),
+        ir_seeds: HashMap::new(),
+        ir_unmade: HashMap::new(),
         ir_recs: HashSet::new(),
         ast_elems: std::cell::RefCell::new(Vec::new()),
         const_slots: HashMap::new(),
@@ -1324,7 +1329,23 @@ struct Cg<'ctx, 'p> {
     recs_out: Option<usize>,
     recs_made: bool,
     recs_store: Option<u64>,
+    /// a record literal (by expression) written straight into these
+    /// fields of records stored flat (`Cg::lambda_into`), not made
+    record_into: Option<(usize, PointerValue<'ctx>)>,
+    /// a map making records stored flat: its function's version writing
+    /// each record into its place (`Cg::lambda_into`), by the function's
+    /// name; while the kernel is made, the version and the fields of each
+    recs_into_fn: Option<(String, String)>,
+    recs_into: Option<(String, u64)>,
     recs_slots: HashMap<PointerValue<'ctx>, usize>,
+    /// a record only starting a loop that keeps it in registers, not
+    /// made (`Cg::seed_unmade`): its fields' values, by the record's IR
+    /// value, for the loop to start from
+    ir_seeds: HashMap<u32, Vec<V<'ctx>>>,
+    /// such a loop's last record, not made either: its fields in
+    /// registers (each list's length written into its header), read by
+    /// field and dropped, by the loop's IR value
+    ir_unmade: HashMap<u32, ir::RegRec<'ctx>>,
     ir_recs: HashSet<u32>,
     /// a list variable's slot → its numbers, when it is a literal of
     /// numbers written out (`let g = [1 4 6 4 1]`): range.rs reads an
@@ -6763,6 +6784,45 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok((f, pts, rt))
     }
 
+    /// `x => T { … }` making records of type `tid` stored flat: a version
+    /// writing each field into the record's place among them, `void
+    /// (params…, captures…, ptr place)` (`place`: where a record's header
+    /// would be before its fields), no record made, copied and freed.
+    pub(crate) fn lambda_into(&mut self, e: &Expr, caps: &[(String, Ty)], tid: usize) -> R<Option<FunctionValue<'ctx>>> {
+        let ExprKind::Lambda { params, body } = &e.kind else { return Ok(None) };
+        let ExprKind::Record { path, .. } = &body.kind else { return Ok(None) };
+        if !matches!(self.p.resolve(self.cur_mod, path), Ok(Resolved::Type(t)) if t == tid) || self.flat(self.ty_of(body)).is_some() {
+            return Ok(None);
+        }
+        let Some((pts, _)) = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(e)).cloned()) else { return Ok(None) };
+        if pts.len() != params.len() || pts.iter().chain(caps.iter().map(|(_, t)| t)).any(|t| matches!(t, Ty::Dyn | Ty::Never)) {
+            return Ok(None);
+        }
+        let names: Vec<(String, Ty)> = params.iter().cloned().zip(pts.iter().copied()).chain(caps.iter().cloned()).collect();
+        let mut sig: Vec<BasicMetadataTypeEnum> = names.iter().map(|(_, t)| self.repr(*t).into()).collect();
+        sig.push(self.ptr.into());
+        self.lambdas += 1;
+        let f = self.module.add_function(&format!("_mimic_into_{}", self.lambdas), self.ctx.void_type().fn_type(&sig, false), Some(Linkage::Internal));
+        let body_id = id(body.as_ref());
+        self.in_new_fn(f, |cg| {
+            let mut locals = Vec::new();
+            for (i, (name, t)) in names.iter().enumerate() {
+                let slot = cg.entry_alloca(*t, name)?;
+                cg.b.build_store(slot, f.get_nth_param(i as u32).unwrap()).s()?;
+                locals.push(Local { name: name.clone(), slot, ty: *t, owned: false, mutable: false, moves: false, range: None });
+            }
+            cg.scopes = vec![locals];
+            let dst = f.get_nth_param(names.len() as u32).unwrap().into_pointer_value();
+            let saved = cg.record_into.replace((body_id, dst));
+            let r = cg.expr(body);
+            cg.record_into = saved;
+            r?;
+            cg.b.build_return(None).s()?;
+            Ok(())
+        })?;
+        Ok(Some(f))
+    }
+
     fn lambda_fn(&mut self, e: &Expr) -> R<(FunctionValue<'ctx>, Vec<Ty>, Ty)> {
         let ExprKind::Lambda { params, body } = &e.kind else { return Err("expected a lambda".into()) };
         let (pts, rt) = self
@@ -7471,7 +7531,22 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.b.position_at_end(here);
                 let len = self.b.build_load(i64t, self.b.build_struct_gep(hdr, a, 3, "").s()?, "len").s()?.into_int_value();
                 let n = self.b.build_int_unsigned_div(len, i64t.const_int(nf, false), "").s()?;
-                self.recs_chain(a, n, nf, od, comp)?;
+                // (stages that only change number fields from the fields:
+                // each given the fields where they are, no record)
+                let mut field_stages = Vec::new();
+                for (se, sf) in stages.iter() {
+                    let ExprKind::Path(_) = &sf.kind else { break };
+                    let Some(k) = self.cur_spec.as_ref().and_then(|sp| sp.calls.get(&id(*se)).cloned()) else { break };
+                    match self.recs_field_stage(&k, types::obj_tid(oid))? {
+                        Some(g) => field_stages.push(g),
+                        None => break,
+                    }
+                }
+                if field_stages.len() == stages.len() {
+                    self.recs_chain_fields(a, n, nf, &field_stages)?;
+                } else {
+                    self.recs_chain(a, n, nf, od, comp)?;
+                }
                 let here_end = self.b.get_insert_block().unwrap();
                 self.b.build_unconditional_branch(join).s()?;
                 self.b.position_at_end(rt_bb);
@@ -12571,6 +12646,23 @@ impl<'ctx> Cg<'ctx, '_> {
                     slots[i] = Some(self.convert_slot(v, self.ty_of(x), ftys[i], &format!("field `{n}`"))?);
                 }
                 let vals: Vec<V> = slots.into_iter().map(|s| s.ok_or("missing field")).collect::<Result<_, _>>()?;
+                // written into its place among records stored flat (see
+                // `lambda_into`): each field there, numbers raw, handles ours
+                if let Some((rid, dst)) = self.record_into
+                    && rid == id(e)
+                {
+                    for (k, v) in vals.into_iter().enumerate() {
+                        let fp = self.slot_ptr(dst, k)?;
+                        match self.raw_field(t, None, k) {
+                            Some(el) => self.store_raw(fp, v, el)?,
+                            None => {
+                                let v = self.own(self.boxed(v)?)?;
+                                self.b.build_store(fp, self.basic(v)).s()?;
+                            }
+                        }
+                    }
+                    return Ok(V::I(self.ctx.i64_type().const_zero()));
+                }
                 // a flat record: built in registers
                 if let Some(fs) = self.flat(ty) {
                     let st = self.repr(ty).into_struct_type();
