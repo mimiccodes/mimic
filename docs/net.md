@@ -122,6 +122,7 @@ What `fib` compiles to:
 A pure interpreter of nets is several times slower per core than compiled code. Mimic therefore uses the net to **split** work and native code to **do** it:
 
 * The compiled program registers, for each definition, the native body (`<fn>.native`) of the function it came from.
+  The body for values of any type is the version for its arguments' types when they fit; else, for a function whose every parameter is declared (numbers, truth values, text, lists of numbers or bytes), the declared version, each argument converted as a call from dynamic code converts it (no dynamic version compiled); else, where dynamic code calls the function, the dynamic version; else the version typed code made whose kinds the arguments have (the last one with its arguments converted). A definition no typed code calls registers none: only the net reaches it.
 * When a call is about to expand, the runtime calls the native body instead if all three of these hold:
   * every argument is already a value;
   * every worker is busy;

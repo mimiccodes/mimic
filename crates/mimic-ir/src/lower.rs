@@ -30,6 +30,11 @@ struct Lazy {
     expr: *const Expr,
     uses: Vec<(String, Val, Ty)>,
     deps: Vec<usize>,
+    /// Computed only where it is read, on the right of an `and` / `or`
+    /// ([`Lower::sink_lazy`]): not one the old path fuses into what reads
+    /// it, so never expanded into the IR's own maps; what reads it is left
+    /// to the old path with it.
+    sunk: bool,
 }
 
 struct Lower<'a> {
@@ -126,6 +131,28 @@ struct Lower<'a> {
     /// The views not to make (their keys): the bytes made a list once where
     /// they are named, as without views.
     deny: std::collections::HashSet<usize>,
+    /// The scrutinees of `match (a, b) { … }` written as a tuple of values
+    /// on the heap and others (`(method, path)` of texts): each a marker
+    /// value never made, standing for its parts, which tuple patterns test
+    /// and bind one by one. No tuple is made ([`Lower::match_parts`]).
+    tuples: Vec<(Val, Vec<(Val, Ty)>)>,
+    /// The body's last expression when it is of a type known only when
+    /// running and the function returns another: embedded whole as that
+    /// type, the old path converting it as it does a return.
+    tail_as: Option<(*const Expr, Ty)>,
+    /// The calls of a run of independent `let`s the old path runs in
+    /// parallel ([`crate::Hints::fork_run`]): each `let` embedded, the
+    /// first one's embedding starting them all.
+    forking: Vec<*const Expr>,
+    /// The `let`s (their ids) the old path keeps as text views, a text
+    /// only looked into ([`crate::Hints::view_lets_of`]): bound to a
+    /// [`Ty::View`] here too where every text it points into lives on.
+    view_lets: std::collections::HashSet<usize>,
+    /// Each view's texts it points into (as an embedding's uses): read by
+    /// every expression that reads the view, so they outlive it.
+    view_src: std::collections::HashMap<u32, Vec<(String, Val, Ty)>>,
+    /// A `let` the old path keeps as a view made a text here instead.
+    view_missed: bool,
 }
 
 /// `let v = b[lo ‥ hi]` of bytes whose every read is `≢ v` or `v[i]`: the
@@ -146,6 +173,19 @@ struct View {
 /// The environment's marker entry of a view (no program name has it).
 fn view_marker(k: usize) -> String {
     format!("\u{1}view{k}")
+}
+
+/// The kind of element a view of the list `t` reads.
+fn view_el(t: Ty) -> mimic_check::types::El {
+    match t {
+        Ty::List(mimic_check::types::Ty::Arr(el, _)) => el,
+        _ => mimic_check::types::El::U8,
+    }
+}
+
+/// What stops the program when a view of the list `b` is read outside it.
+fn view_bounds(b: Val, types: &[Ty]) -> &'static str {
+    if view_el(types[b.0 as usize]) == mimic_check::types::El::U8 { "index out of bounds for the length of the bytes read" } else { "index out of bounds for the length of the slice read" }
 }
 
 /// What follows a statement holding a `return` (see [`Lower::cont`]): its
@@ -174,6 +214,28 @@ struct Virt {
 /// The IR of `fid` specialised as `spec`, if the IR covers all of it.
 /// `takes`: the parameters it takes over (owned here).
 pub fn function(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool], hints: &mut dyn crate::Hints) -> Option<Function> {
+    NEVER.set(0);
+    let f = function_once(p, fid, spec.clone(), takes, hints);
+    // (left to the old path only for a `panic(…)` given as a value: again,
+    // that call embedded as giving nothing)
+    if f.is_none() && NEVER.get() == 1 {
+        NEVER.set(2);
+        let g = function_once(p, fid, spec, takes, hints);
+        NEVER.set(0);
+        return g;
+    }
+    NEVER.set(0);
+    f
+}
+
+thread_local! {
+    /// An expression typed `never` (`panic(…)`) met where a value is
+    /// embedded: 0 not met, 1 met and not taken (the function is lowered
+    /// again, taking it), 2 taken, as giving nothing ([`Lower::embed_here`]).
+    static NEVER: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn function_once(p: &Program, fid: FnId, spec: std::rc::Rc<Spec>, takes: &[bool], hints: &mut dyn crate::Hints) -> Option<Function> {
     // a loop made of a function calling itself, inlined in a step, is
     // kept only where its record stays in registers; else lowered again
     // without (the call left as it was)
@@ -281,7 +343,8 @@ fn function_with(
 ) -> Result<Option<Function>, ()> {
     let FnKind::User(decl) = &p.fns[fid].kind else { return Ok(None) };
     let miss = |why: &str| {
-        if crate::why() {
+        // (not where it is lowered again, a `panic` as a value taken)
+        if crate::why() && NEVER.get() != 1 {
             eprintln!("mimic: IR: `{}` stays on the old path: {why}", p.fn_path(fid).join("::"));
         }
         if crate::copies::on() {
@@ -305,10 +368,11 @@ fn function_with(
         _ => None,
     };
     // (one written in the branches of an `if` or `match`, `find`'s `(parent,
-    // i)` and `(compressed, root)`: the old path returns its parts from each
-    // branch, where the IR would make the tuple on the heap and take it apart,
-    // a union-find's `find` 9× the instructions)
-    if tail_tuple.is_none() && crate::heap_tuple(p, spec.ret).is_some() {
+    // i)` and `(compressed, root)`: in the version giving parts the code
+    // generator gives each branch's tuple as its parts, as the old path does,
+    // not made on the heap and taken apart (a union-find's `find` was 9× the
+    // instructions so); `MIMIC_IR_BRANCH_PARTS=0` leaves it to the old path)
+    if tail_tuple.is_none() && crate::heap_tuple(p, spec.ret).is_some() && !crate::branch_parts() {
         return Ok(miss("it returns a tuple holding values on the heap from its branches"));
     }
     let ret = match (Ty::of(p, spec.ret), tail_tuple) {
@@ -316,12 +380,14 @@ fn function_with(
         (None, Some(_)) => Ty::Rec(spec.ret),
         (None, None) => return Ok(miss(&format!("it returns a `{}`", mimic_check::types::show(p, spec.ret)))),
     };
-    if runs_apart(hints, &decl.body) {
-        return Ok(miss("the old path runs some of its calls apart (in parallel, or as a task)"));
+    // (a run of independent calls the old path runs in parallel: started
+    // by the IR's first embedding of them, see `forking`)
+    if starts_task(hints, &decl.body) {
+        return Ok(miss("the old path starts some of its calls as tasks"));
     }
     let mut local_names: Vec<String> = decl.params.iter().map(|q| q.name.clone()).collect();
     decl.body.bound_names(&mut local_names);
-    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new(), rebuild: Vec::new(), views: Vec::new(), made: Vec::new(), deny: deny.clone() };
+    let mut l = Lower { p, hints, lazies: Vec::new(), module: p.fns[fid].module, spec: spec.clone(), fid, inline_depth: 0, next: 0, types: Vec::new(), local_names, env: Vec::new(), bail: false, miss: None, inlined: Vec::new(), ctx: 0, inside: Vec::new(), tail_tuple: None, in_step: 0, found: Vec::new(), tail_loops, tail_self: Vec::new(), top: false, tail_top: std::ptr::null(), body_at: 0, virt: Vec::new(), ret, cont: Vec::new(), rets: 0, counted: Vec::new(), taken: Vec::new(), rebuild: Vec::new(), views: Vec::new(), made: Vec::new(), deny: deny.clone(), tuples: Vec::new(), tail_as: None, forking: Vec::new(), view_lets: std::collections::HashSet::new(), view_src: std::collections::HashMap::new(), view_missed: false };
     l.tail_tuple = tail_tuple;
     let mut body = Region::default();
     let mut pvals = Vec::new();
@@ -367,7 +433,7 @@ fn function_with(
         }
         let k = l.views.len();
         l.env.push((view_marker(k), base, bt));
-        l.views.push(View { name: params[i].0.clone(), base, off, len, el: mimic_check::types::El::U8, marker: l.env.len() - 1, key: i });
+        l.views.push(View { name: params[i].0.clone(), base, off, len, el: view_el(bt), marker: l.env.len() - 1, key: i });
     }
     for k in 0..q {
         params.push((format!("\u{1}off{k}"), Ty::I64));
@@ -411,6 +477,22 @@ fn function_with(
         return Err(());
     }
     l.top = true;
+    // (the texts the old path keeps as views, block by block)
+    if crate::text_views_on() {
+        each_block(&decl.body, &mut |b| {
+            let ids = l.hints.view_lets_of(b);
+            l.view_lets.extend(ids);
+        });
+    }
+    // (`flatten`'s `[?]` in a function returning `[T]`, `Node[_]` where
+    // `Node[Msg]` is returned: converted where it is given back, as the
+    // old path does)
+    if let Some(t) = decl.body.tail.as_deref()
+        && ret != Ty::Unit
+        && l.ty(t).is_some_and(|tt| looser(tt, ret))
+    {
+        l.tail_as = Some((t as *const Expr, ret));
+    }
     let Some(r) = l.block(&mut body, &decl.body) else {
         let at = l.miss.take().unwrap_or_else(|| "a statement it does not cover".into());
         return Ok(miss(&at));
@@ -428,7 +510,14 @@ fn function_with(
     } else {
         r
     };
-    let rt = l.types[r.0 as usize];
+    let mut rt = l.types[r.0 as usize];
+    // (an f32 where an f64 is returned: widened, exactly, as the old
+    // path does)
+    let mut r = r;
+    if rt == Ty::F32 && ret == Ty::F64 {
+        r = l.emit(&mut body, ret, Op::Convert(r), decl.body.span);
+        rt = ret;
+    }
     if ret != Ty::Unit && rt != ret {
         return Ok(miss("its body gives another type than it returns"));
     }
@@ -444,6 +533,13 @@ fn function_with(
     escape(&mut f, fid, spec.clone(), l.hints);
     if tail_loops && !crate::tail_loops_ok(&f, &mut |tid| l.hints.reg_record(tid)) {
         return Err(());
+    }
+    // (only of expressions left to the old path, where the old path keeps
+    // texts as views, `url`'s `parts`: through the IR each text was made,
+    // 15% more instructions; left to it where the IR did not keep one as
+    // a view too)
+    if !crate::worth_as(&f, false) && (l.view_missed || (!crate::text_views_on() && l.hints.text_views(&decl.body))) {
+        return Ok(miss("it only leaves expressions to the old path, which keeps its texts as views (not in the IR yet)"));
     }
     // (a loop gathering its state with an associative operator: the IR
     // runs it over the cores, assoc.rs, which the old path does not)
@@ -473,6 +569,46 @@ fn function_with(
     Ok(Some(f))
 }
 
+/// Whether a value of IR type `a` is one of `b` less known: of a type
+/// known only when running, or an instance of the same generic union
+/// with type arguments not known where `b` knows them (`Node[_]` for
+/// `Node[Msg]`, a list of them for a list of the other). The old path
+/// converts it where it is given as `b`.
+fn looser(a: Ty, b: Ty) -> bool {
+    use mimic_check::types::{El, Ty as C};
+    match (a, b) {
+        _ if a == b => false,
+        (Ty::Rec(C::Dyn | C::Arr(El::Dyn, 0)), _) => true,
+        _ => union_args(a, b, false),
+    }
+}
+
+/// Whether `a` and `b` are instances of the same generic union (or lists
+/// of them) whose type arguments differ only where one side's is not
+/// known (`Node[_]` and `Node[Msg]`, either way): laid out the same, the
+/// fields of a type parameter boxed.
+fn unions_alike(a: Ty, b: Ty) -> bool {
+    union_args(a, b, true)
+}
+
+/// [`unions_alike`]; `either`: the argument not known may be on either
+/// side (else only on `a`'s).
+fn union_args(a: Ty, b: Ty, either: bool) -> bool {
+    use mimic_check::types::{El, Ty as C};
+    let unknown = |t: &C| matches!(t, C::Dyn | C::Never);
+    let same = |x: u32, y: u32| {
+        let (ax, ay) = (mimic_check::types::obj_args(x), mimic_check::types::obj_args(y));
+        x != y
+            && mimic_check::types::obj_tid(x) == mimic_check::types::obj_tid(y)
+            && ax.len() == ay.len()
+            && ax.iter().zip(&ay).all(|(p, q)| p == q || unknown(p) || (either && unknown(q)))
+    };
+    match (a, b) {
+        (Ty::Rec(C::Obj(x)), Ty::Rec(C::Obj(y))) | (Ty::List(C::Arr(El::Obj(x), 0)), Ty::List(C::Arr(El::Obj(y), 0))) => same(x, y),
+        _ => false,
+    }
+}
+
 /// The lists of `f` (function `fid`) that live on its stack
 /// ([`crate::escape`]), the purity of what they are lent to asked of the
 /// code generator.
@@ -497,6 +633,9 @@ fn escape(f: &mut Function, fid: FnId, spec: std::rc::Rc<Spec>, hints: &mut dyn 
             let (at, spec) = self.at.get(ctx as usize)?;
             self.hints.ret_block(*at, spec, site)
         }
+        fn reg_record(&mut self, tid: usize) -> bool {
+            self.hints.reg_record(tid)
+        }
     }
     let budget = hints.stack_budget();
     // (a recursive function: every frame would hold its blocks)
@@ -510,6 +649,59 @@ fn escape(f: &mut Function, fid: FnId, spec: std::rc::Rc<Spec>, hints: &mut dyn 
 /// Whether the old path runs some statements of a block of `body` apart
 /// (see [`crate::Hints::runs_apart`]).
 fn runs_apart(hints: &mut dyn crate::Hints, body: &Block) -> bool {
+    apart_by(body, &mut |stmts| hints.runs_apart(stmts))
+}
+
+/// Whether a block of `body`'s (see [`runs_apart`]) starts a call as a task.
+fn starts_task(hints: &mut dyn crate::Hints, body: &Block) -> bool {
+    apart_by(body, &mut |stmts| hints.starts_task(stmts))
+}
+
+/// `f` for `body` and each block inside it (of expressions, loops and
+/// `let … else`), not those of lambdas: each once. (One walk finds the
+/// blocks of expressions at every depth; walking each of those again for
+/// the blocks inside it was exponential in how deeply they nest:
+/// `run/deep_blocks`, 20 deep, never finished compiling.)
+fn each_block(body: &Block, f: &mut dyn FnMut(&Block)) {
+    let mut in_lambda: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    body.walk(&mut |e| {
+        if let ExprKind::Lambda { body: lb, .. } = &e.kind {
+            lb.walk(&mut |y| {
+                in_lambda.insert(id(y));
+            });
+        }
+    });
+    let mut blocks: Vec<*const Block> = vec![body as *const Block];
+    body.walk(&mut |e| {
+        if in_lambda.contains(&id(e)) {
+            return;
+        }
+        if let ExprKind::Block(x) | ExprKind::Unsafe(x) | ExprKind::If { then: x, .. } | ExprKind::Arms { body: x, .. } = &e.kind {
+            blocks.push(x as *const Block);
+        }
+    });
+    // (and the blocks of statements: loops' bodies, `let … else`'s)
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut k = 0;
+    while k < blocks.len() {
+        let b = blocks[k];
+        k += 1;
+        if !seen.insert(b as usize) {
+            continue;
+        }
+        // SAFETY: the syntax tree outlives the lowering
+        let b = unsafe { &*b };
+        for st in &b.stmts {
+            if let Stmt::While { body: x, .. } | Stmt::LetElse { els: x, .. } = st {
+                blocks.push(x as *const Block);
+            }
+        }
+        f(b);
+    }
+}
+
+/// Whether `test` holds for the statements of a block of `body`'s.
+fn apart_by(body: &Block, test: &mut dyn FnMut(&[Stmt]) -> bool) -> bool {
     // every block: the body, those of expressions, and the `else` blocks
     // of `let … else` (statements, not expressions), at any depth
     let mut todo: Vec<&Block> = vec![body];
@@ -517,7 +709,7 @@ fn runs_apart(hints: &mut dyn crate::Hints, body: &Block) -> bool {
     while seen < todo.len() {
         let b = todo[seen];
         seen += 1;
-        if hints.runs_apart(&b.stmts) {
+        if test(&b.stmts) {
             return true;
         }
         for st in &b.stmts {
@@ -710,6 +902,21 @@ impl Lower<'_> {
                 }
                 acc
             }
+            Pattern::Tuple(ps, _) if let Some(parts) = self.tuple_parts(v) => {
+                if parts.len() != ps.len() {
+                    return None;
+                }
+                let mut acc: Option<Val> = None;
+                for ((x, pt), sub) in parts.into_iter().zip(ps) {
+                    if let Some(t) = self.test(r, x, pt, sub)? {
+                        acc = Some(match acc {
+                            None => t,
+                            Some(c) => self.emit(r, Ty::Bool, Op::Bin(BinOp::And, c, t), span),
+                        });
+                    }
+                }
+                acc
+            }
             Pattern::Tuple(ps, _) => {
                 let Ty::Agg(t @ mimic_check::types::Ty::Tup(_)) = vt else { return None };
                 let parts = crate::parts(self.p, t)?;
@@ -797,14 +1004,22 @@ impl Lower<'_> {
         match pat {
             Pattern::Wild(_) | Pattern::Lit(_) | Pattern::Range { .. } | Pattern::Or(..) => {}
             Pattern::Bind(name, _) => {
-                if self.spec.binds.get(&id(pat)).and_then(|t| Ty::of(self.p, *t)) != Some(vt) {
+                if self.tuple_parts(v).is_some() || self.spec.binds.get(&id(pat)).and_then(|t| Ty::of(self.p, *t)) != Some(vt) {
                     return None;
                 }
                 self.env.push((name.clone(), v, vt));
             }
             Pattern::As(inner, name, _) => {
+                if self.tuple_parts(v).is_some() {
+                    return None;
+                }
                 self.bind(r, v, vt, inner)?;
                 self.env.push((name.clone(), v, vt));
+            }
+            Pattern::Tuple(ps, _) if let Some(parts) = self.tuple_parts(v) => {
+                for ((x, pt), sub) in parts.into_iter().zip(ps) {
+                    self.bind(r, x, pt, sub)?;
+                }
             }
             Pattern::Tuple(ps, _) => {
                 let Ty::Agg(t) = vt else { return None };
@@ -942,10 +1157,23 @@ impl Lower<'_> {
         let mut fields = Vec::new();
         for (k, x) in args.iter().enumerate() {
             let ft = self.variant_field_ty(tid, inst, vi, k)?;
-            if matches!(x.kind, ExprKind::Named { .. }) || self.ty(x)? != ft {
+            // (`[Attr[_]]` for `[Attr[M]]`, or the other way: an instance
+            // of the same union, its type arguments not all known on one
+            // side, laid out the same, its fields of them boxed)
+            // (one of a type known only when running, `push(attrs,
+            // Prop(…))` onto a `[Attr[_]]`: left to the old path, which
+            // converts it to the field's type)
+            let xt = self.ty(x)?;
+            if matches!(x.kind, ExprKind::Named { .. }) {
                 return None;
             }
-            fields.push(self.expr(r, x)?);
+            fields.push(if xt == ft || unions_alike(xt, ft) {
+                self.expr(r, x)?
+            } else if looser(xt, ft) {
+                self.embed_as(r, x, ft)?
+            } else {
+                return None;
+            });
         }
         let moves = vec![false; fields.len()];
         // (a build of the variant a `match` arm matched on a node the
@@ -1213,7 +1441,7 @@ impl Lower<'_> {
                 let bt = self.types[b.0 as usize];
                 let n = self.views.len() + inner_views.len();
                 binds.push((view_marker(n), b, bt));
-                inner_views.push(View { name: prm.name.clone(), base: b, off, len, el: mimic_check::types::El::U8, marker: binds.len() - 1, key: a as *const Expr as usize });
+                inner_views.push(View { name: prm.name.clone(), base: b, off, len, el: view_el(bt), marker: binds.len() - 1, key: a as *const Expr as usize });
                 continue;
             }
             let Some(x) = self.expr(r, a) else {
@@ -1371,7 +1599,7 @@ impl Lower<'_> {
             if k == state {
                 continue;
             }
-            if matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_)) {
+            if matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_)) {
                 shape.carried.push(k);
             } else if !bound.contains(name)
                 && self_calls.iter().all(|a| matches!(a.get(k).map(|x| &x.kind), Some(ExprKind::Path(q)) if q.len() == 1 && q[0] == *name))
@@ -1515,7 +1743,7 @@ impl Lower<'_> {
 
 /// A single number or truth value (not a value with parts).
 fn scalar(t: Ty) -> bool {
-    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_))
+    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_))
 }
 
 impl Lower<'_> {
@@ -1529,7 +1757,13 @@ impl Lower<'_> {
 
     /// The IR type of an expression, from the checker.
     fn ty(&self, e: &Expr) -> Option<Ty> {
-        Ty::of(self.p, *self.spec.exprs.get(&id(e))?)
+        let t = Ty::of(self.p, *self.spec.exprs.get(&id(e))?)?;
+        // (`[]` alone says nothing of its elements: no type of its own, the
+        // list wanted where it stands made, `next: []` in a `with`)
+        if matches!(&e.kind, ExprKind::Array(xs) if xs.is_empty()) && t == Ty::Rec(mimic_check::types::Ty::Arr(mimic_check::types::El::Dyn, 0)) {
+            return None;
+        }
+        Some(t)
     }
 
     /// Whether `name` is read in an `unsafe` block or given to a C
@@ -1579,7 +1813,54 @@ impl Lower<'_> {
         let top = std::mem::replace(&mut self.top, false);
         let mark = self.env.len();
         for (i, s) in stmts.iter().enumerate() {
+            // a run of independent calls the old path runs in parallel
+            // (`let a = count(…)` `let b = count(…)`): each `let` embedded,
+            // the first starting them all, the others taking their results
+            let mut fork = Vec::new();
+            if let Stmt::Let { mutable: false, value, .. } = s
+                && self.inline_depth == 0
+                && self.ctx == 0
+                && self.views.is_empty()
+                && !self.forking.contains(&(value as *const Expr))
+            {
+                let run = self.hints.fork_run(&stmts[i..]);
+                if run.len() >= 2 && std::ptr::eq(run[0], value) {
+                    self.forking.extend(run.iter().copied());
+                    fork = run;
+                }
+            }
+            // a text only looked into, kept as a view (see `view_lets`)
+            if let Stmt::Let { name, mutable: false, ty: None, value, .. } = s
+                && self.view_lets.contains(&id(s))
+                && self.inline_depth == 0
+                && self.ctx == 0
+                && !self.forking.contains(&(value as *const Expr))
+            {
+                let mark = (r.insts.len(), self.env.len());
+                if let Some(v) = self.text_view_let(r, value) {
+                    self.env.push((name.clone(), v, Ty::View));
+                    continue;
+                }
+                r.insts.truncate(mark.0);
+                self.env.truncate(mark.1);
+                self.view_missed = true;
+            }
             match s {
+                Stmt::Let { name, value, .. } if self.forking.contains(&(value as *const Expr)) => {
+                    let lt = match self.spec.lets.get(&id(s)) {
+                        Some(t) => Ty::of(self.p, *t),
+                        None => self.ty(value),
+                    };
+                    let Some(lt) = lt else {
+                        self.env.truncate(mark);
+                        return None;
+                    };
+                    let Some(v) = self.embed_with(r, value, lt, &fork) else {
+                        self.env.truncate(mark);
+                        return None;
+                    };
+                    self.env.push((name.clone(), v, lt));
+                }
                 // a loop: the IR's, its state the variables it changes
                 Stmt::While { cond, body, span: ws } => match self.while_loop(r, cond, body, *ws, floor) {
                     None => {
@@ -1640,7 +1921,12 @@ impl Lower<'_> {
                 }
                 // a `let` the old path computes only where it is read (on
                 // the right of an `and` / `or`): left to it
-                Stmt::Let { name, mutable: false, ty: None, value, .. } if self.sink(name, value, &stmts[i + 1..], tail) => {
+                Stmt::Let { name, mutable: false, ty: None, value, .. } if !self.retyped(s) && self.sink(name, value, &stmts[i + 1..], tail) => {
+                    // (read once, where it is read: a lazy let, computed
+                    // there as the old path does, only when that side runs)
+                    if self.sink_lazy(name, value) {
+                        continue;
+                    }
                     if self.miss.is_none() && self.inline_depth == 0 {
                         self.miss = Some(format!("`let {name}` is computed only where it is read, on the right of an `and` / `or`"));
                     }
@@ -1664,10 +1950,10 @@ impl Lower<'_> {
                 }
                 // a slice of bytes only measured and indexed after it: read
                 // in place, never made
-                Stmt::Let { name, mutable: false, ty: None, value, .. } if (self.view_of(value).is_some() || crate::views::slice_parts(value).is_some()) && self.view_ok(name, &stmts[i + 1..], tail) && self.view_let(r, name, value).is_some() => {}
+                Stmt::Let { name, mutable: false, ty: None, value, .. } if !self.retyped(s) && (self.view_of(value).is_some() || crate::views::slice_parts(value).is_some()) && self.view_ok(name, &stmts[i + 1..], tail) && self.view_let(r, name, value).is_some() => {}
                 // a list used only inside array expressions: never built,
                 // fused where it is read (by the embedded expressions)
-                Stmt::Let { name, mutable: false, ty: None, value, .. } if self.lazy(name, value, &stmts[i + 1..], tail) => {}
+                Stmt::Let { name, mutable: false, ty: None, value, .. } if !self.retyped(s) && self.lazy(name, value, &stmts[i + 1..], tail) => {}
                 // `let x = v else { …; return e }` in the function's own
                 // body: an `if` on whether `v` is `Some`/`Ok`, the rest of
                 // the body with `x` its value one branch, the `else` block
@@ -1829,6 +2115,7 @@ impl Lower<'_> {
                 }
                 Stmt::Let { name, mutable: false, ty, value, .. } => {
                     if ty.is_none()
+                        && !self.retyped(s)
                         && let Some(v) = self.counted_let(r, name, value, &stmts[i + 1..], tail)
                     {
                         let t = self.types[v.0 as usize];
@@ -1837,13 +2124,17 @@ impl Lower<'_> {
                     }
                     let vt = self.ty(value)?;
                     let lt = self.spec.lets.get(&id(s)).and_then(|t| Ty::of(self.p, *t));
+                    // (a type the `let` takes though none is written: a list
+                    // of whole numbers the code generator proved bytes,
+                    // `types::ByteSlots`, converted as a declared one is)
+                    let ty_given = ty.is_some() || matches!((lt, vt), (Some(Ty::List(a)), Ty::List(b)) if a != b);
                     // a number converted to the sized whole number declared
                     // (`let b: u8 = x & 255`, checked): the old path's conversion
                     let to_list = |t: Ty| matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_) | mimic_check::types::El::I64 | mimic_check::types::El::F64, 0)));
                     // `let b: [u8] = ⍳ n ¨ (k => …)`: the map written as bytes
                     // in its own loop, each value checked (as the old path's
                     // fused loop does), not made as numbers and converted
-                    if ty.is_some()
+                    if ty_given
                         && lt == Some(Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)))
                         && vt == Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0))
                     {
@@ -1859,7 +2150,7 @@ impl Lower<'_> {
                         self.env.truncate(env_mark);
                     }
                     // (a number of one kind given to another: converted here)
-                    if ty.is_some()
+                    if ty_given
                         && let Some(lt) = lt
                         && lt != vt
                         && lt.is_num()
@@ -1877,10 +2168,21 @@ impl Lower<'_> {
                     // in registers or on the heap, converted (checked) as the
                     // old path's `let` converts it (not one made a list of
                     // i64 or f64 on the heap: the old path's `let` does that)
+                    let cplx_list = |t: Ty| matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::C64 | mimic_check::types::El::C128, 0)));
                     let num_list = |t: Ty| to_list(t) || matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F32, 0))) || matches!(t, Ty::Agg(a) if crate::short_list(a).is_some());
-                    if ty.is_some()
+                    if ty_given
                         && let Some(lt) = lt
-                        && ((matches!(lt, Ty::Int(_)) && vt.is_num()) || (matches!(lt, Ty::I64 | Ty::F64) && matches!(vt, Ty::Int(_))) || (to_list(lt) && to_list(vt) && matches!(lt, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::Int(_), _))) != matches!(vt, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::Int(_), _)))) || (num_list(lt) && num_list(vt) && !matches!(lt, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64, _)))))
+                        && ((matches!(lt, Ty::Int(_)) && vt.is_num()) || (matches!(lt, Ty::I64 | Ty::F64) && matches!(vt, Ty::Int(_))) || (to_list(lt) && to_list(vt) && matches!(lt, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::Int(_), _))) != matches!(vt, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::Int(_), _)))) || (num_list(lt) && num_list(vt) && !matches!(lt, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64, _))))
+                            // (a value of a type known only when running bound
+                            // where a type is declared, `let file: [u8] =
+                            // flatten(parts)`: converted and checked, as the old
+                            // path's `let` does)
+                            || matches!(vt, Ty::Rec(mimic_check::types::Ty::Dyn | mimic_check::types::Ty::Arr(mimic_check::types::El::Dyn, 0)))
+                            // (a complex number of the other width, or a real one,
+                            // bound where one is declared: `let a: c64 = 0.1j0.2`)
+                            || (matches!(lt, Ty::Cplx(_)) && (vt.is_num() || matches!(vt, Ty::Cplx(_))))
+                            // (and a list of them: `let h: [c64] = [1j1 2j0]`)
+                            || (cplx_list(lt) && cplx_list(vt)))
                         && vt != lt
                     {
                         let v = self.embed_as(r, value, lt)?;
@@ -1892,7 +2194,7 @@ impl Lower<'_> {
                     }
                     let v = self.expr(r, value)?;
                     // a declared type that converts the value: not covered yet
-                    if ty.is_some() && lt != Some(vt) {
+                    if ty_given && lt != Some(vt) {
                         return None;
                     }
                     // a sized list longer than registers hold: its length is
@@ -2124,6 +2426,35 @@ impl Lower<'_> {
         v
     }
 
+    /// `match (a, b) { (p, q) => …, _ => … }` where the tuple is written
+    /// out: each part computed once, in order, then the arms tested on the
+    /// parts (a marker value in [`Lower::tuples`] stands for the tuple; a
+    /// pattern naming it whole is not taken).
+    fn match_parts(&mut self, r: &mut Region, e: &Expr, scrut: &Expr, arms: &[Arm], ty: Ty) -> Option<Val> {
+        let ExprKind::Tuple(xs) = &scrut.kind else { return None };
+        if arms.is_empty() || !arms.iter().all(|a| matches!(&a.pat, Pattern::Wild(_)) || matches!(&a.pat, Pattern::Tuple(ps, _) if ps.len() == xs.len())) {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for x in xs {
+            let t = self.ty(x)?;
+            parts.push((self.expr(r, x)?, t));
+        }
+        // (the marker: a value never made, of no type the IR reads)
+        let v = Val(self.next);
+        self.next += 1;
+        self.types.push(Ty::Unit);
+        self.tuples.push((v, parts));
+        let out = self.arms(r, v, Ty::Unit, arms, ty, e);
+        self.tuples.pop();
+        out
+    }
+
+    /// The parts a marker of [`Lower::tuples`] stands for.
+    fn tuple_parts(&self, v: Val) -> Option<Vec<(Val, Ty)>> {
+        self.tuples.iter().rev().find(|(m, _)| *m == v).map(|(_, ps)| ps.clone())
+    }
+
     /// `match v { Some(x) => a, None => b }` (or `Ok(x)`, and `Err(_)`
     /// or `_`) of an `Option` or `Result` on the heap: an `if` on whether
     /// it is `Some`/`Ok`, `x` its value in that arm.
@@ -2168,7 +2499,7 @@ impl Lower<'_> {
             Pattern::Variant { args, .. } => match &args[0] {
                 Pattern::Bind(n, _) => {
                     let pt = Ty::of(self.p, *self.spec.binds.get(&id(&args[0]))?)?;
-                    if !matches!(pt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::List(_) | Ty::Rec(_)) {
+                    if !matches!(pt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_) | Ty::List(_) | Ty::Rec(_)) {
                         return None;
                     }
                     Some((n.clone(), pt))
@@ -2215,7 +2546,7 @@ impl Lower<'_> {
             return None;
         }
         let pt = Ty::of(self.p, *self.spec.lets.get(&id(s))?)?;
-        if !matches!(pt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::List(_) | Ty::Rec(_)) {
+        if !matches!(pt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_) | Ty::List(_) | Ty::Rec(_)) {
             return None;
         }
         let opt = self.embed_as(r, value, Ty::Rec(vt))?;
@@ -2245,6 +2576,11 @@ impl Lower<'_> {
     /// by the old path where it stands. What a failed lowering emitted is
     /// taken back first, so nothing runs twice.
     fn expr(&mut self, r: &mut Region, e: &Expr) -> Option<Val> {
+        if let Some((t, ty)) = self.tail_as
+            && std::ptr::eq(t, e)
+        {
+            return self.embed_as(r, e, ty);
+        }
         let (mark, env_mark) = (r.insts.len(), self.env.len());
         if let Some(v) = self.lower(r, e) {
             return Some(v);
@@ -2256,6 +2592,15 @@ impl Lower<'_> {
 
     /// Whether `let name = value` is lazy (see [`crate::Hints::lazy`]); if
     /// so it is recorded, in scope from here.
+    /// A `let` whose type is not its value's though none is written: a
+    /// list of whole numbers the code generator proved bytes
+    /// (`types::ByteSlots`). It is bound as a declared one is: made, or
+    /// converted, where it is bound, never left to be computed where read.
+    fn retyped(&self, s: &Stmt) -> bool {
+        let Stmt::Let { ty: None, value, .. } = s else { return false };
+        matches!((self.spec.lets.get(&id(s)), self.spec.exprs.get(&id(value))), (Some(a @ mimic_check::types::Ty::Arr(..)), Some(b @ mimic_check::types::Ty::Arr(..))) if a != b)
+    }
+
     fn sink(&mut self, name: &str, value: &Expr, rest: &[Stmt], tail: Option<&Expr>) -> bool {
         let scope: Vec<(String, Ty)> = self.env.iter().filter(|(_, v, _)| v.0 < LAZY).map(|(n, _, t)| (n.clone(), *t)).collect();
         self.hints.sink(name, value, rest, tail, &scope)
@@ -2278,7 +2623,7 @@ impl Lower<'_> {
         let k = self.views.len();
         let bt = self.types[b.0 as usize];
         self.env.push((view_marker(k), b, bt));
-        self.views.push(View { name: name.to_string(), base: b, off, len, el: mimic_check::types::El::U8, marker: self.env.len() - 1, key });
+        self.views.push(View { name: name.to_string(), base: b, off, len, el: view_el(bt), marker: self.env.len() - 1, key });
         Some(())
     }
 
@@ -2290,11 +2635,15 @@ impl Lower<'_> {
         if let Some(k) = self.view_of(e) {
             return Some((self.views[k].base, self.views[k].off, self.views[k].len));
         }
-        // (`b[lo ‥ hi]` of bytes, as the checker writes it)
-        let (base, lo_e, hi_e) = crate::views::slice_parts(e)?;
-        if !matches!(self.ty(base)?, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, _))) {
+        // (`b[lo ‥ hi]`, as the checker writes it, or `b ↑ n`, `b ↓ n`)
+        let (base, cut) = crate::views::slice_parts(e)?;
+        if !matches!(self.ty(base)?, Ty::List(t) if crate::views::viewable(t)) || self.ty(e)? != self.ty(base)? {
             return None;
         }
+        let (lo_e, hi_e) = match cut {
+            crate::views::Cut::Range(lo, hi) => (lo, hi),
+            crate::views::Cut::Take(n) | crate::views::Cut::Drop(n) => (n, n),
+        };
         let (mark, env_mark) = (r.insts.len(), self.env.len());
         let inner = self.view_of(base).map(|k| (self.views[k].base, self.views[k].off, self.views[k].len));
         let lowered = (|| {
@@ -2303,7 +2652,7 @@ impl Lower<'_> {
                 None => self.direct(r, base)?,
             };
             let lo = self.expr(r, lo_e)?;
-            let hi = self.expr(r, hi_e)?;
+            let hi = if matches!(cut, crate::views::Cut::Range(..)) { self.expr(r, hi_e)? } else { lo };
             Some((b, lo, hi))
         })();
         let lowered = lowered.filter(|(_, lo, hi)| self.types[lo.0 as usize] == Ty::I64 && self.types[hi.0 as usize] == Ty::I64);
@@ -2318,6 +2667,29 @@ impl Lower<'_> {
             None => self.emit(r, Ty::I64, Op::Len(b), s),
         };
         let zero = self.emit(r, Ty::I64, Op::Int(0), s);
+        if !matches!(cut, crate::views::Cut::Range(..)) {
+            // `↑ k` / `↓ k`: |k| at most the length, from the start, or from
+            // the end when k is negative (never outside the list)
+            let x = lo;
+            let minus = self.emit(r, Ty::I64, Op::Bin(BinOp::Sub, zero, x), s);
+            let abs = self.emit(r, Ty::I64, Op::Bin(BinOp::Max, x, minus), s);
+            let k = self.emit(r, Ty::I64, Op::Bin(BinOp::Min, abs, n), s);
+            let sixty3 = self.emit(r, Ty::I64, Op::Int(63), s);
+            let sign = self.emit(r, Ty::I64, Op::Bin(BinOp::Shr, x, sixty3), s);
+            let neg = self.emit(r, Ty::I64, Op::Bin(BinOp::Sub, zero, sign), s);
+            let rest = self.emit(r, Ty::I64, Op::Bin(BinOp::Sub, n, k), s);
+            let (at, len) = if matches!(cut, crate::views::Cut::Take(_)) {
+                (self.emit(r, Ty::I64, Op::Bin(BinOp::Mul, neg, rest), s), k)
+            } else {
+                let nk = self.emit(r, Ty::I64, Op::Bin(BinOp::Mul, neg, k), s);
+                (self.emit(r, Ty::I64, Op::Bin(BinOp::Sub, k, nk), s), rest)
+            };
+            let off = match inner {
+                Some((_, o, _)) => self.emit(r, Ty::I64, Op::Bin(BinOp::Add, o, at), s),
+                None => at,
+            };
+            return Some((b, off, len));
+        }
         // (none when hi <= lo; a slice of some bytes outside the list stops
         // the program, as the runtime's does)
         let d = self.emit(r, Ty::I64, Op::Bin(BinOp::Sub, hi, lo), s);
@@ -2327,7 +2699,7 @@ impl Lower<'_> {
         let past = self.emit(r, Ty::Bool, Op::Bin(BinOp::Gt, hi, n), s);
         let out = self.emit(r, Ty::Bool, Op::Bin(BinOp::Or, neg, past), s);
         let bad = self.emit(r, Ty::Bool, Op::Bin(BinOp::And, some, out), s);
-        self.emit(r, Ty::Unit, Op::Check(bad, "index out of bounds for the length of the bytes read"), s);
+        self.emit(r, Ty::Unit, Op::Check(bad, view_bounds(b, &self.types)), s);
         let off = match inner {
             Some((_, o, _)) => self.emit(r, Ty::I64, Op::Bin(BinOp::Add, o, lo), s),
             None => lo,
@@ -2339,7 +2711,7 @@ impl Lower<'_> {
     /// they are read whole.
     fn view_made(&mut self, r: &mut Region, k: usize, span: mimic_syntax::Span) -> Val {
         let (b, off, len) = (self.views[k].base, self.views[k].off, self.views[k].len);
-        let t = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0));
+        let t = self.types[b.0 as usize];
         let v = self.emit(r, t, Op::Join(vec![crate::Piece::Part(b, off, len)]), span);
         self.made.push((v, self.views[k].key));
         v
@@ -2361,16 +2733,76 @@ impl Lower<'_> {
         crate::views::uses(name, rest, tail, false, &mut ok).is_some_and(|n| n <= 1)
     }
 
+    /// What `xs[i]` of a list of `el` gives in the IR.
+    fn el_read(&self, el: mimic_check::types::El) -> Option<Ty> {
+        use mimic_check::types::El;
+        Some(match el {
+            El::F64 => Ty::F64,
+            // a record or a row: a reference of its own (released at its
+            // last use, as a field's is). Not a text: a function whose
+            // last missing piece was `ts[i]` entered the IR with its text
+            // work (`split`, `before`, a list of interpolated texts indexed
+            // once), which the old path does better: url 20% and semver
+            // 18-25% slower
+            El::Obj(_) | El::Rows(_) => Ty::of(self.p, mimic_check::types::Ty::of_el(el))?,
+            El::Str => return None,
+            // (a sized whole number: of its type, read at its width)
+            El::I32 | El::Int(_) => Ty::of(self.p, mimic_check::types::Ty::of_el(el))?,
+            _ => Ty::I64,
+        })
+    }
+
     /// The slice read in place that `e` names, if it is one in scope.
     fn view_of(&self, e: &Expr) -> Option<usize> {
         let ExprKind::Path(p) = &e.kind else { return None };
         if p.len() != 1 {
             return None;
         }
-        let k = self.views.iter().rposition(|v| v.name == p[0])?;
+        // (the innermost one still in scope: a function inlined may have
+        // bound a view of the same name, out of scope once it returned)
+        let k = (0..self.views.len()).rev().find(|&k| self.views[k].name == p[0] && self.env.get(self.views[k].marker).is_some_and(|(n, ..)| *n == view_marker(k)))?;
         let m = self.views[k].marker;
-        let live = self.env.get(m).is_some_and(|(n, ..)| *n == view_marker(k));
-        (live && !self.env[m..].iter().any(|(n, ..)| *n == p[0])).then_some(k)
+        (!self.env[m..].iter().any(|(n, ..)| *n == p[0])).then_some(k)
+    }
+
+    /// A `let` the old path computes only where it is read, once, on the
+    /// right of an `and` / `or` ([`crate::Hints::sink`]): a lazy let, computed
+    /// where it is read. Its lambdas' own parameters are its own.
+    fn sink_lazy(&mut self, name: &str, value: &Expr) -> bool {
+        let mut inside = Vec::new();
+        Block { stmts: vec![], tail: Some(Box::new(value.clone())), span: value.span }.bound_names(&mut inside);
+        let mut uses: Vec<(String, Val, Ty)> = Vec::new();
+        let mut deps = Vec::new();
+        let mut ok = true;
+        value.walk(&mut |x| {
+            if let ExprKind::Path(p) = &x.kind
+                && p.len() == 1
+                && !inside.contains(&p[0])
+            {
+                if self.virt_named(&p[0]).is_some() {
+                    ok = false;
+                }
+                match self.env.iter().rev().find(|(n, ..)| *n == p[0]) {
+                    Some((_, v, _)) if v.0 >= LAZY => deps.push((v.0 - LAZY) as usize),
+                    Some((_, v, _)) if self.counted.contains(v) => ok = false,
+                    Some((n, v, t)) => {
+                        if !uses.iter().any(|(u, ..)| u == n) {
+                            uses.push((n.clone(), *v, *t));
+                        }
+                    }
+                    None if self.local_names.contains(&p[0]) => ok = false,
+                    None => {}
+                }
+            }
+        });
+        let Some(t) = self.ty(value) else { return false };
+        if !ok {
+            return false;
+        }
+        let k = self.lazies.len() as u32;
+        self.lazies.push(Lazy { name: name.to_string(), ty: t, expr: value as *const Expr, uses, deps, sunk: true });
+        self.env.push((name.to_string(), Val(LAZY + k), t));
+        true
     }
 
     fn lazy(&mut self, name: &str, value: &Expr, rest: &[Stmt], tail: Option<&Expr>) -> bool {
@@ -2414,7 +2846,7 @@ impl Lower<'_> {
         }
         let k = self.lazies.len() as u32;
         let t = self.ty(value).unwrap_or(Ty::Unit);
-        self.lazies.push(Lazy { name: name.to_string(), ty: t, expr: value as *const Expr, uses, deps });
+        self.lazies.push(Lazy { name: name.to_string(), ty: t, expr: value as *const Expr, uses, deps, sunk: false });
         self.env.push((name.to_string(), Val(LAZY + k), t));
         true
     }
@@ -2426,6 +2858,18 @@ impl Lower<'_> {
         // a variable holding a function: not covered yet
         if path.len() == 1 && self.env.iter().any(|(n, ..)| *n == path[0]) {
             return None;
+        }
+        // the prelude's `all` / `any` of truth values worked out there
+        // (`all(⍳ n ¨ (i => a[i] == b[i]))`): the old path counts them as they
+        // are computed, stopping at the first that decides, no list made
+        if args.len() == 1
+            && !matches!(args[0].kind, ExprKind::Path(_))
+            && let Some(Resolved::Fn(g)) = self.p.lookup(self.module, path)
+            && matches!(self.p.fns[g].name.as_str(), "all" | "any")
+            && self.p.mods[self.p.fns[g].module].name == "prelude"
+            && self.p.mods[self.p.fns[g].module].package == "std"
+        {
+            return self.embed(r, e);
         }
         // in a loop's step, a call handed a record: its body in place; in
         // a function's body made a loop, the call of itself: the next state
@@ -2522,7 +2966,19 @@ impl Lower<'_> {
         let out: Vec<bool> = args
             .iter()
             .enumerate()
-            .map(|(j, a)| vs[j] && !self.spec.converts.contains(&(id(e), j)) && (self.view_of(a).is_some() || crate::views::slice_parts(a).is_some_and(|(x, ..)| matches!(self.ty(x), Some(Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, _)))))))
+            .map(|(j, a)| {
+                // (of a list of the parameter's own kind: bytes handed
+                // where `[i64]` is declared are converted, not viewed)
+                let want = key.1.get(j).map(|t| Ty::List(*t));
+                let of = match self.view_of(a) {
+                    Some(k) => Some(self.types[self.views[k].base.0 as usize]),
+                    None => crate::views::slice_parts(a).and_then(|(x, ..)| match self.view_of(x) {
+                        Some(k) => Some(self.types[self.views[k].base.0 as usize]),
+                        None => self.ty(x),
+                    }),
+                };
+                vs[j] && !self.spec.converts.contains(&(id(e), j)) && of.is_some_and(|t| matches!(t, Ty::List(c) if crate::views::viewable(c)) && Some(t) == want)
+            })
             .collect();
         if out.iter().any(|v| *v) { out } else { Vec::new() }
     }
@@ -2869,13 +3325,31 @@ impl Lower<'_> {
     /// `e`, an operand of an element-by-element computation: a number (the
     /// same for every element), or a list, computed element by element
     /// where it is `⍳`, an operator or a list the IR holds.
+    /// The sized element type (f32, i32, u16, …) `lhs op rhs` computes in,
+    /// as the checker joins their types (a list's element, or a number):
+    /// None for i64 and f64.
+    fn sized_join(&self, lhs: &Expr, rhs: &Expr) -> Option<mimic_check::types::El> {
+        use mimic_check::types::Ty as C;
+        let el_of = |t: C| match t {
+            C::Arr(el, _) => (C::of_el(el), true),
+            t => (t, false),
+        };
+        let (x, xl) = el_of(*self.spec.exprs.get(&id(lhs))?);
+        let (y, yl) = el_of(*self.spec.exprs.get(&id(rhs))?);
+        let joint = mimic_check::types::num_join(x, xl, y, yl);
+        (joint == C::F32 || joint.int_k().is_some()).then(|| joint.el())
+    }
+
     fn tree(&mut self, r: &mut Region, e: &Expr) -> Option<Tree> {
         let ty = self.ty(e)?;
-        if matches!(ty, Ty::I64 | Ty::F64) {
+        if matches!(ty, Ty::I64 | Ty::F64) || (sized_maps() && matches!(ty, Ty::Int(_) | Ty::F32)) {
             return Some(match &e.kind {
-                // (written in the program: a constant inside the loop)
+                // (written in the program: a constant inside the loop; one
+                // of a sized type wrapped or rounded to it)
                 ExprKind::Int(n) if ty == Ty::I64 => Tree::Int(*n),
+                ExprKind::Int(n) if let Ty::Int(k) = ty => Tree::Int(k.wrap(*n)),
                 ExprKind::Float(x) if ty == Ty::F64 => Tree::Float(*x),
+                ExprKind::Float(x) if ty == Ty::F32 => Tree::Float(*x as f32 as f64),
                 _ => Tree::Scalar(self.expr(r, e)?),
             });
         }
@@ -2890,9 +3364,23 @@ impl Lower<'_> {
             ExprKind::Binary { op, lhs, rhs } if !matches!(op, BinOp::And | BinOp::Or) => {
                 let a = self.tree(r, lhs)?;
                 let b = self.tree(r, rhs)?;
+                // an operation on a sized type (f32, u16, …): its operands
+                // made that type, and its result where it is of that type,
+                // as the engine's fused loops do (fuse.rs `Node::Narrow`)
+                if let Some(el) = self.sized_join(lhs, rhs) {
+                    let bin = Tree::Bin(*op, Box::new(Tree::Narrow(el, Box::new(a))), Box::new(Tree::Narrow(el, Box::new(b))));
+                    let of_el = matches!(self.spec.exprs.get(&id(e)), Some(mimic_check::types::Ty::Arr(x, _)) if *x == el);
+                    return Some(if of_el { Tree::Narrow(el, Box::new(bin)) } else { bin });
+                }
                 Some(Tree::Bin(*op, Box::new(a), Box::new(b)))
             }
-            ExprKind::Unary { op, expr } => Some(Tree::Un(*op, Box::new(self.tree(r, expr)?))),
+            ExprKind::Unary { op, expr } => {
+                let a = Tree::Un(*op, Box::new(self.tree(r, expr)?));
+                Some(match self.spec.exprs.get(&id(e)) {
+                    Some(mimic_check::types::Ty::Arr(el @ (mimic_check::types::El::F32 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_)), _)) => Tree::Narrow(*el, Box::new(a)),
+                    _ => a,
+                })
+            }
             // a small helper's body, inlined (else the call's list, below)
             ExprKind::Call { .. } if self.inlinable(e).is_some() => {
                 let (mark, env_mark) = (r.insts.len(), self.env.len());
@@ -2923,6 +3411,9 @@ impl Lower<'_> {
             ExprKind::Path(p) if p.len() == 1 && self.env.iter().rev().find(|(n, ..)| *n == p[0]).is_some_and(|(_, v, _)| v.0 >= LAZY) => {
                 let k = self.env.iter().rev().find(|(n, ..)| *n == p[0]).map(|(_, v, _)| (v.0 - LAZY) as usize)?;
                 let z = &self.lazies[k];
+                if z.sunk {
+                    return None;
+                }
                 let (expr, uses, deps) = (z.expr, z.uses.clone(), z.deps.clone());
                 let mark = self.env.len();
                 self.env.extend(uses);
@@ -2968,7 +3459,21 @@ impl Lower<'_> {
     }
 
     fn embed_here(&mut self, r: &mut Region, e: &Expr) -> Option<Val> {
-        let ty = self.ty(e)?;
+        // (one that never gives a value, `panic(…)` as a branch's last
+        // expression: embedded as giving nothing, the block it ends left
+        // there by the old path)
+        // (only where the function would stay on the old path without:
+        // embedded so, the `if` around it is the IR's and no longer one
+        // expression the old path compiles whole, which `headers`' bit
+        // syntax checks showed slower, 12-27%)
+        let ty = match self.spec.exprs.get(&id(e)) {
+            Some(mimic_check::types::Ty::Never) if NEVER.get() == 2 => Ty::Unit,
+            Some(mimic_check::types::Ty::Never) => {
+                NEVER.set(1);
+                return None;
+            }
+            _ => self.ty(e)?,
+        };
         self.embed_as(r, e, ty)
     }
 
@@ -2979,7 +3484,7 @@ impl Lower<'_> {
     fn record_on_heap(&mut self, r: &mut Region, e: &Expr, ty: Ty) -> Option<Val> {
         let ExprKind::Record { fields, .. } = &e.kind else { return None };
         let Ty::Rec(mimic_check::types::Ty::Obj(id)) = ty else { return None };
-        let tid = id as usize;
+        let tid = mimic_check::types::obj_tid(id);
         let td = &self.p.types[tid];
         let mimic_syntax::ast::TypeKind::Record(fs) = &td.decl.kind else { return None };
         let mut vals: Vec<Option<Val>> = vec![None; fs.len()];
@@ -2988,7 +3493,7 @@ impl Lower<'_> {
             if vals[i].is_some() {
                 return None;
             }
-            let want = Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, &fs[i].1)?)?;
+            let want = Ty::of(self.p, crate::rec_field(self.p, id, i)?.1)?;
             let xt = self.ty(x)?;
             let v = if xt == want {
                 self.expr(r, x)?
@@ -3005,7 +3510,61 @@ impl Lower<'_> {
 
     /// `e` kept whole for the old path, its value converted to `ty` (a
     /// short list in registers put on the heap).
+    /// `let name = value`, a text the old path keeps as a view: the view
+    /// (an embedding giving [`Ty::View`]), its texts recorded, when every
+    /// text it points into lives on ([`Self::view_stable`]).
+    fn text_view_let(&mut self, r: &mut Region, value: &Expr) -> Option<Val> {
+        if !self.view_stable(value, true) || self.takes_var(value) {
+            return None;
+        }
+        let v = self.embed_as(r, value, Ty::View)?;
+        let Op::Embed { uses, .. } = &r.insts.last()?.op else { return None };
+        let srcs: Vec<(String, Val, Ty)> = uses.iter().filter(|u| u.2 != Ty::View).cloned().collect();
+        self.view_src.insert(v.0, srcs);
+        Some(v)
+    }
+
+    /// Whether the texts `e` (a text) points into live on: a constant, a
+    /// view, a text this function holds (read again wherever the view is,
+    /// so not released before), or a call over views or a slice of such
+    /// texts; `top`: `e` itself the value bound (known to be such a call).
+    fn view_stable(&mut self, e: &Expr, top: bool) -> bool {
+        let text = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, 0));
+        match &e.kind {
+            ExprKind::Str(_) => true,
+            ExprKind::Path(p) if p.len() == 1 => match self.env.iter().rev().find(|(n, ..)| *n == p[0]) {
+                Some((_, v, t)) => v.0 < LAZY && !self.counted.contains(v) && self.virt_named(&p[0]).is_none() && (*t == Ty::View || *t == text),
+                None => false,
+            },
+            ExprKind::Call { args, .. } if top || self.hints.view_made(e) => args.iter().all(|a| {
+                let at = self.spec.exprs.get(&id(a)).copied();
+                at != Some(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, 0)) || self.view_stable(a, false)
+            }),
+            _ => false,
+        }
+    }
+
+    /// Whether `e` reads a variable bound to a text view.
+    fn reads_view(&self, e: &Expr) -> bool {
+        let mut found = false;
+        e.walk(&mut |x| {
+            if let ExprKind::Path(p) = &x.kind
+                && p.len() == 1
+                && self.env.iter().rev().find(|(n, ..)| *n == p[0]).is_some_and(|(_, _, t)| *t == Ty::View)
+            {
+                found = true;
+            }
+        });
+        found
+    }
+
     fn embed_as(&mut self, r: &mut Region, e: &Expr, ty: Ty) -> Option<Val> {
+        self.embed_with(r, e, ty, &[])
+    }
+
+    /// [`Self::embed_as`], starting the calls `fork` (`e` the first) in
+    /// parallel there, as the old path does ([`Op::Embed`]'s `fork`).
+    fn embed_with(&mut self, r: &mut Region, e: &Expr, ty: Ty, fork: &[*const Expr]) -> Option<Val> {
         // (a lambda on its own is a function value: not an IR type anyway)
         if matches!(e.kind, ExprKind::Lambda { .. }) {
             return None;
@@ -3048,10 +3607,30 @@ impl Lower<'_> {
         }
         let read = self.reads(e);
         self.env.truncate(env_mark);
-        let (uses, lazies) = read?;
+        let (mut uses, mut lazies) = read?;
+        // (the other calls started here: what they read too)
+        for &c in fork.iter().filter(|c| !std::ptr::eq(**c, e)) {
+            // SAFETY: the syntax tree outlives the lowering
+            let c = unsafe { &*c };
+            if self.takes_var(c) {
+                self.bail = true;
+                return None;
+            }
+            let (us, ls) = self.reads(c)?;
+            for u in us {
+                if !uses.iter().any(|x| x.0 == u.0) {
+                    uses.push(u);
+                }
+            }
+            for l in ls {
+                if !lazies.iter().any(|x| x.0 == l.0) {
+                    lazies.push(l);
+                }
+            }
+        }
         let moves = vec![false; uses.len()];
         let ctx = self.ctx;
-        Some(self.emit(r, ty, Op::Embed { expr: e as *const Expr, uses, lazies, moves, ctx }, e.span))
+        Some(self.emit(r, ty, Op::Embed { expr: e as *const Expr, uses, lazies, moves, ctx, fork: fork.to_vec() }, e.span))
     }
 
     /// `put(xs, i, x)` or `push(xs, x)` (the prelude's) of a list of i64
@@ -3094,7 +3673,7 @@ impl Lower<'_> {
         }
         let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { return false };
         match &self.p.fns[f].kind {
-            FnKind::Extern { .. } => self.prelude_change(e).is_none() && matches!(self.ty(e), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_))),
+            FnKind::Extern { .. } => self.prelude_change(e).is_none() && matches!(self.ty(e), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_))),
             FnKind::User(_) => match self.spec.calls.get(&id(e)).cloned() {
                 Some(key) => !args.is_empty() && !self.hints.takes(&key).first().copied().unwrap_or(true),
                 None => false,
@@ -3121,6 +3700,17 @@ impl Lower<'_> {
         // on one that is not a byte; push of one makes the list of i64, as
         // the runtime's push does on the old path)
         let bytes = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0));
+        // concat onto bytes giving bytes (the code generator's proven
+        // bytes, `types::ByteSlots`): of bytes, of i64 or of a short list
+        // of i64 (each number checked a byte where it is stored)
+        if op == "concat" && self.ty(&args[0])? == bytes && self.ty(e)? == bytes {
+            let ok = match self.ty(&args[1])? {
+                Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8 | mimic_check::types::El::I64, 0)) => true,
+                Ty::Agg(a) => crate::short_list(a).is_some_and(|(el, _)| el == mimic_check::types::El::I64),
+                _ => false,
+            };
+            return ok.then_some((op, args));
+        }
         if op != "concat" && self.ty(&args[0])? == bytes && self.ty(e)? == bytes {
             return args[1..].iter().all(|a| matches!(self.ty(a), Some(Ty::I64 | Ty::Bool | Ty::Int(mimic_check::types::Ik::U8)))).then_some((op, args));
         }
@@ -3298,7 +3888,7 @@ impl Lower<'_> {
         each.len() == 2
             && matches!(&each[0].kind, ExprKind::Prim { prim: Prim::Iota, args: ia } if ia.len() == 1)
             && matches!(&each[1].kind, ExprKind::Lambda { params, body } if params.len() == 1 && !crate::heavy_body(self.p, self.module, body))
-            && matches!(self.ty(e), Some(Ty::List(T::Arr(El::I64 | El::F64 | El::Str | El::Obj(_) | El::Rows(_), 0))))
+            && matches!(self.ty(e), Some(Ty::List(T::Arr(El::I64 | El::F64 | El::U8 | El::Str | El::Obj(_) | El::Rows(_), 0))))
     }
 
     /// `flatten(⍳ n ¨ (k => piece))` (see [`Self::flatten_of_iota_map`])
@@ -3315,11 +3905,13 @@ impl Lower<'_> {
         let ExprKind::Prim { args: each, .. } = &args[0].kind else { return None };
         let ExprKind::Prim { args: ia, .. } = &each[0].kind else { return None };
         let ExprKind::Lambda { params, body } = &each[1].kind else { return None };
-        let list = Ty::List(T::Arr(El::I64, 0));
-        if self.ty(e)? != list || self.ty(&ia[0])? != Ty::I64 {
+        // (of i64, or of bytes the code generator proved: each piece then
+        // a list of bytes too)
+        let list = self.ty(e)?;
+        if !matches!(list, Ty::List(T::Arr(El::I64 | El::U8, 0))) || self.ty(&ia[0])? != Ty::I64 {
             return None;
         }
-        if !self.ty(body).is_some_and(i64_piece) {
+        if !self.ty(body).is_some_and(|t| list_piece(list, t)) {
             return None;
         }
         let (mark, env_mark, n_inl) = (r.insts.len(), self.env.len(), self.inlined.len());
@@ -3356,7 +3948,7 @@ impl Lower<'_> {
         let p = self.expr(&mut g, body);
         self.env.pop();
         let p = p?;
-        if !i64_piece(self.types[p.0 as usize]) || self.bail {
+        if !list_piece(list, self.types[p.0 as usize]) || self.bail {
             return None;
         }
         let next = self.emit(&mut g, list, Op::Concat { list: var, value: p, moved: false }, e.span);
@@ -3441,11 +4033,23 @@ impl Lower<'_> {
     fn takes_var(&mut self, e: &Expr) -> bool {
         let heap_var = |l: &Self, x: &Expr| matches!(&x.kind, ExprKind::Path(q) if q.len() == 1 && l.env.iter().rev().find(|(n, ..)| *n == q[0]).is_some_and(|(_, _, t)| matches!(t, Ty::List(_) | Ty::Rec(_))));
         let mut found = false;
+        // (the calls inside a lambda: each call of it is handed a reference
+        // of its own, the variable captured, never the IR's)
+        let mut in_lambda: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        e.walk(&mut |x| {
+            if let ExprKind::Lambda { body, .. } = &x.kind {
+                body.walk(&mut |y| {
+                    if matches!(y.kind, ExprKind::Call { .. }) {
+                        in_lambda.insert(id(y));
+                    }
+                });
+            }
+        });
         // (each call passing one: its node, its callee, which arguments are such variables)
         let mut calls: Vec<(usize, Vec<String>, Vec<bool>)> = Vec::new();
         e.walk(&mut |x| match &x.kind {
             ExprKind::With { base, .. } if heap_var(self, base) => found = true,
-            ExprKind::Call { callee, args } if args.iter().any(|a| heap_var(self, a)) => {
+            ExprKind::Call { callee, args } if !in_lambda.contains(&id(x)) && args.iter().any(|a| heap_var(self, a)) => {
                 if let ExprKind::Path(path) = &callee.kind {
                     calls.push((id(x), path.clone(), args.iter().map(|a| heap_var(self, a)).collect()));
                 }
@@ -3513,6 +4117,13 @@ impl Lower<'_> {
         if unknown || has_stmt(e, &|s| matches!(s, Stmt::While { .. } | Stmt::Break(_))) {
             return None;
         }
+        // (a view read: the texts it points into read too, so they live on)
+        let srcs: Vec<(String, Val, Ty)> = uses.iter().filter(|u| u.2 == Ty::View).flat_map(|u| self.view_src.get(&u.1.0).cloned().unwrap_or_default()).collect();
+        for x in srcs {
+            if !uses.iter().any(|u| u.0 == x.0) {
+                uses.push(x);
+            }
+        }
         // the lazy lets it reads, and those they read (in the order they
         // were bound), with the variables they read
         let mut all: Vec<usize> = Vec::new();
@@ -3540,6 +4151,16 @@ impl Lower<'_> {
     }
 
     fn lower(&mut self, r: &mut Region, e: &Expr) -> Option<Val> {
+        // (reading a text view: left to the old path whole, which reads it
+        // as a view, `≢ v`, `slice(v, …)`, a call over views)
+        if !self.view_src.is_empty() && self.reads_view(e) {
+            return None;
+        }
+        // (a chain of calls over views, `num(after(s, "="))`: left to the
+        // old path whole, which makes no text between them)
+        if crate::text_views_on() && matches!(e.kind, ExprKind::Call { .. }) && self.hints.view_chain(e) {
+            return None;
+        }
         if let Some((t, tt)) = self.tail_tuple
             && std::ptr::eq(t, e)
             && self.ctx == 0
@@ -3558,6 +4179,9 @@ impl Lower<'_> {
             // (a number written next to a sized whole number: of its type)
             ExprKind::Int(n) if let Ty::Int(k) = ty => Some(self.emit(r, ty, Op::Int(k.wrap(*n)), e.span)),
             ExprKind::Float(x) if ty == Ty::F64 => Some(self.emit(r, ty, Op::Float(*x), e.span)),
+            // (a number written next to an f32: of its type, rounded)
+            ExprKind::Float(x) if ty == Ty::F32 => Some(self.emit(r, ty, Op::Float(*x as f32 as f64), e.span)),
+            ExprKind::Int(n) if ty == Ty::F32 => Some(self.emit(r, ty, Op::Float(*n as f32 as f64), e.span)),
             ExprKind::Bool(b) if ty == Ty::Bool => Some(self.emit(r, ty, Op::Bool(*b), e.span)),
             // a variant without fields (`Add`)
             ExprKind::Path(_) if let Some(var) = self.variant_named(e, ty) => self.make_variant(r, e, var, &[], ty),
@@ -3576,9 +4200,9 @@ impl Lower<'_> {
                 (self.types[v.0 as usize] == ty).then_some(v)
             }
             // a slice of a view read whole: those bytes made a list
-            ExprKind::Call { .. } if crate::views::slice_parts(e).is_some_and(|(x, ..)| self.view_of(x).is_some()) => {
+            _ if crate::views::slice_parts(e).is_some_and(|(x, ..)| self.view_of(x).is_some()) => {
                 let (b, off, len) = self.view_parts(r, e)?;
-                let t = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0));
+                let t = self.types[b.0 as usize];
                 (t == ty).then(|| self.emit(r, t, Op::Join(vec![crate::Piece::Part(b, off, len)]), e.span))
             }
             ExprKind::Path(path) if path.len() == 1 => {
@@ -3640,7 +4264,8 @@ impl Lower<'_> {
                 Some(self.emit(r, ty, Op::Bin(*op, a, b), e.span))
             }
             ExprKind::Unary { op, expr } => {
-                if !scalar(ty) || !scalar(self.ty(expr)?) {
+                // (a complex number's negation: the old path's, embedded)
+                if !scalar(ty) || !scalar(self.ty(expr)?) || matches!(ty, Ty::Cplx(_)) {
                     return None;
                 }
                 let a = self.expr(r, expr)?;
@@ -3650,13 +4275,13 @@ impl Lower<'_> {
             // field declares, in declaration order
             ExprKind::Record { fields, .. } if matches!(ty, Ty::Rec(_)) => {
                 let Ty::Rec(mimic_check::types::Ty::Obj(id)) = ty else { return None };
-                let tid = id as usize;
+                let tid = mimic_check::types::obj_tid(id);
                 let td = &self.p.types[tid];
                 let mimic_syntax::ast::TypeKind::Record(fs) = &td.decl.kind else { return None };
                 let mut vals: Vec<Option<Val>> = vec![None; fs.len()];
                 for (n, x, _) in fields {
                     let i = fs.iter().position(|(m, _, _)| m == n)?;
-                    let want = Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, &fs[i].1)?)?;
+                    let want = Ty::of(self.p, crate::rec_field(self.p, id, i)?.1)?;
                     let v = self.expr(r, x)?;
                     if self.types[v.0 as usize] != want {
                         return None;
@@ -3705,14 +4330,15 @@ impl Lower<'_> {
             // a field of a record on the heap, of the type it declares
             ExprKind::Field { base, name } if matches!(self.ty(base)?, Ty::Rec(_)) => {
                 let Ty::Rec(mimic_check::types::Ty::Obj(id)) = self.ty(base)? else { return None };
-                let td = &self.p.types[id as usize];
+                let tid = mimic_check::types::obj_tid(id);
+                let td = &self.p.types[tid];
                 let mimic_syntax::ast::TypeKind::Record(fs) = &td.decl.kind else { return None };
                 let k = fs.iter().position(|(m, _, _)| m == name)?;
-                if Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, &fs[k].1)?)? != ty {
+                if Ty::of(self.p, crate::rec_field(self.p, id, k)?.1)? != ty {
                     return None;
                 }
                 let b = self.expr(r, base)?;
-                Some(self.emit(r, ty, Op::Field { base: b, tid: id as usize, var: None, k: k as u32, borrow: false, take: false }, e.span))
+                Some(self.emit(r, ty, Op::Field { base: b, tid, var: None, k: k as u32, borrow: false, take: false }, e.span))
             }
             // `{ r with f: x, … }` of a record on the heap, each new value of
             // the type its field declares. A list of i64 changed from its own
@@ -3721,7 +4347,7 @@ impl Lower<'_> {
             // field value changing a field of the base: the old path's.
             ExprKind::With { base, fields } if matches!(ty, Ty::Rec(_)) && self.ty(base)? == ty => {
                 let Ty::Rec(mimic_check::types::Ty::Obj(id)) = ty else { return None };
-                let tid = id as usize;
+                let tid = mimic_check::types::obj_tid(id);
                 let td = &self.p.types[tid];
                 let mimic_syntax::ast::TypeKind::Record(fs) = &td.decl.kind else { return None };
                 let bp = match &base.kind {
@@ -3738,7 +4364,7 @@ impl Lower<'_> {
                     let k = fs.iter().position(|(m, _, _)| m == n)?;
                     // (a change of a field the record holds as a list of
                     // i64 or of bytes: a short list's changes are its)
-                    let int_field = Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, &fs[k].1)?).is_some_and(crate::int_list);
+                    let int_field = Ty::of(self.p, crate::rec_field(self.p, id, k)?.1).is_some_and(crate::int_list);
                     // `next: if d == 0 { push(k.next, w) } else { k.next }`:
                     // two updates, one changing the field in place and one
                     // keeping it, chosen by the condition (each branch's own
@@ -3785,7 +4411,7 @@ impl Lower<'_> {
                             return None;
                         }
                     }
-                    let want = Ty::of(self.p, mimic_check::types::ann_in(self.p, td.module, &fs[k].1)?)?;
+                    let want = Ty::of(self.p, crate::rec_field(self.p, id, k)?.1)?;
                     // `next: []`: an empty list of the field's type (the
                     // literal alone says nothing of its elements)
                     if matches!(&x.kind, ExprKind::Array(xs) if xs.is_empty()) && matches!(want, Ty::List(_)) && self.ty(x).is_none_or(|t| t == want) {
@@ -3834,7 +4460,7 @@ impl Lower<'_> {
             ExprKind::Index { base, index } if self.view_of(base).is_some() && !is_range(index) => {
                 let k = self.view_of(base)?;
                 let (b, off, len, el) = (self.views[k].base, self.views[k].off, self.views[k].len, self.views[k].el);
-                if self.ty(index)? != Ty::I64 || ty != Ty::I64 {
+                if self.ty(index)? != Ty::I64 || Some(ty) != self.el_read(el) {
                     return None;
                 }
                 let i = self.expr(r, index)?;
@@ -3842,7 +4468,7 @@ impl Lower<'_> {
                 let below = self.emit(r, Ty::Bool, Op::Bin(BinOp::Lt, i, zero), e.span);
                 let above = self.emit(r, Ty::Bool, Op::Bin(BinOp::Ge, i, len), e.span);
                 let bad = self.emit(r, Ty::Bool, Op::Bin(BinOp::Or, below, above), e.span);
-                self.emit(r, Ty::Unit, Op::Check(bad, "index out of bounds for the length of the bytes read"), e.span);
+                self.emit(r, Ty::Unit, Op::Check(bad, view_bounds(b, &self.types)), e.span);
                 let at = self.emit(r, Ty::I64, Op::Bin(BinOp::Add, off, i), e.span);
                 Some(self.emit(r, ty, Op::Index(b, at, el, false), e.span))
             }
@@ -3891,20 +4517,7 @@ impl Lower<'_> {
             // xs[i] of a list: a number of its kind
             ExprKind::Index { base, index } if matches!(self.ty(base)?, Ty::List(_)) => {
                 let Ty::List(mimic_check::types::Ty::Arr(el, _)) = self.ty(base)? else { return None };
-                let want = match el {
-                    mimic_check::types::El::F64 => Ty::F64,
-                    // a record or a row: a reference of its own (released
-                    // at its last use, as a field's is). Not a text: a
-                    // function whose last missing piece was `ts[i]` entered
-                    // the IR with its text work (`split`, `before`, a list
-                    // of interpolated texts indexed once), which the old
-                    // path does better: url 20% and semver 18-25% slower
-                    mimic_check::types::El::Obj(_) | mimic_check::types::El::Rows(_) => Ty::of(self.p, mimic_check::types::Ty::of_el(el))?,
-                    mimic_check::types::El::Str => return None,
-                    // (a sized whole number: of its type, read at its width)
-                    mimic_check::types::El::I32 | mimic_check::types::El::Int(_) => Ty::of(self.p, mimic_check::types::Ty::of_el(el))?,
-                    _ => Ty::I64,
-                };
+                let want = self.el_read(el)?;
                 // (a record kept in registers, read out of its list: only
                 // a plain record)
                 if matches!(want, Ty::Agg(_)) && !matches!(el, mimic_check::types::El::Obj(_)) {
@@ -3997,8 +4610,11 @@ impl Lower<'_> {
             }
             ExprKind::Call { callee, args } if let Some(var) = self.variant_named(callee, ty) => self.make_variant(r, e, var, args, ty),
             ExprKind::Call { .. } => self.call(r, e, ty),
+            // `match (a, b) { (p, q) => … }` of a tuple written out, not kept
+            // in registers (texts): its parts tested one by one, no tuple made
+            ExprKind::Match { scrut, arms } if matches!(&scrut.kind, ExprKind::Tuple(xs) if xs.len() >= 2) && !matches!(self.ty(scrut), Some(Ty::Agg(_))) => self.match_parts(r, e, scrut, arms, ty),
             // (on a number, a truth value or a value in registers: below)
-            ExprKind::Match { scrut, arms } if !matches!(self.ty(scrut), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Agg(_))) && !self.ty(scrut).is_some_and(|t| self.own_union_ty(t) || is_text(t)) => self.match_ok(r, e, scrut, arms, ty),
+            ExprKind::Match { scrut, arms } if !matches!(self.ty(scrut), Some(Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Agg(_))) && !self.ty(scrut).is_some_and(|t| self.own_union_ty(t) || is_text(t)) => self.match_ok(r, e, scrut, arms, ty),
             // `if has(m, k) { m[k] } else { d }` on a map: kept whole for the
             // old path, which looks the key up once
             ExprKind::If { cond, then, els: Some(els) } if has_then_index(cond, then, els).is_some_and(|m| matches!(self.spec.exprs.get(&id(m)), Some(mimic_check::types::Ty::Map(_)))) => self.embed(r, e),
@@ -4128,7 +4744,7 @@ impl Lower<'_> {
             // tested with the arm's names bound, where its pattern matched)
             ExprKind::Match { scrut, arms } if !arms.is_empty() => {
                 let st = self.ty(scrut)?;
-                if !(matches!(st, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Agg(_)) || self.own_union_ty(st) || is_text(st)) {
+                if !(matches!(st, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Agg(_)) || self.own_union_ty(st) || is_text(st)) {
                     return None;
                 }
                 let v = self.expr(r, scrut)?;
@@ -4162,16 +4778,30 @@ impl Lower<'_> {
                 if let Some(nt) = match ty {
                     Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) => Some(Ty::I64),
                     Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F64, 0)) => Some(Ty::F64),
+                    // (of numbers proven bytes, typed `[u8]` by the code
+                    // generator: each stored as a byte, `[c]` too)
+                    Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)) => Some(Ty::I64),
                     _ => None,
                 } && !xs.is_empty()
-                    && !xs.iter().all(|x| matches!(x.kind, ExprKind::Int(_) | ExprKind::Float(_))) =>
+                    && (!xs.iter().all(|x| matches!(x.kind, ExprKind::Int(_) | ExprKind::Float(_))) || matches!(ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)))) =>
             {
                 if xs.iter().any(|x| self.ty(x) != Some(nt)) {
                     return None;
                 }
+                // (numbers typed bytes by the code generator's proof, a
+                // byte slot's: kept to their low byte, which is all they
+                // have, so the join's check of each folds away)
+                let bytes = matches!(ty, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)));
                 let mut ps = Vec::new();
                 for x in xs {
-                    ps.push(crate::Piece::Num(self.expr(r, x)?));
+                    let v = self.expr(r, x)?;
+                    let v = if bytes {
+                        let m = self.emit(r, Ty::I64, Op::Int(255), e.span);
+                        self.emit(r, Ty::I64, Op::Bin(BinOp::BitAnd, v, m), e.span)
+                    } else {
+                        v
+                    };
+                    ps.push(crate::Piece::Num(v));
                 }
                 Some(self.emit(r, ty, Op::Join(ps), e.span))
             }
@@ -4271,8 +4901,27 @@ fn i64_piece(t: Ty) -> bool {
     t == Ty::List(T::Arr(El::I64, 0)) || matches!(t, Ty::Agg(a) if crate::short_list(a).is_some_and(|(el, _)| el == El::I64))
 }
 
+/// A piece a flatten loop appends onto `list`: onto a list of i64, an
+/// [`i64_piece`]; onto one of bytes, a list of bytes.
+fn list_piece(list: Ty, t: Ty) -> bool {
+    use mimic_check::types::{El, Ty as T};
+    match list {
+        Ty::List(T::Arr(El::U8, 0)) => t == list,
+        _ => i64_piece(t),
+    }
+}
+
 fn elementwise_list(t: Ty) -> bool {
     matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64 | mimic_check::types::El::F64, 0)))
+        || (sized_maps() && matches!(t, Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::F32 | mimic_check::types::El::I32 | mimic_check::types::El::Int(_) | mimic_check::types::El::U8, 0))))
+}
+
+/// Whether maps over lists of a sized type (`[u16]`, `[f32]`, …) are the
+/// IR's own (`MIMIC_IR_SIZED_MAPS=0`: the old path's loops embedded, to
+/// compare).
+fn sized_maps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_IR_SIZED_MAPS").as_deref() != Ok("0"))
 }
 
 // ---- loops and the variables they change ------------------------------------
@@ -4633,7 +5282,7 @@ impl Lower<'_> {
         let mut uses = Vec::new();
         for n in names {
             let (_, v, vt) = self.env.iter().rev().find(|(x, ..)| *x == n)?.clone();
-            if v.0 >= LAZY || !matches!(vt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, _))) {
+            if v.0 >= LAZY || !matches!(vt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::Char, _))) {
                 return None;
             }
             uses.push((n, v, vt));
@@ -4944,7 +5593,7 @@ impl Lower<'_> {
     /// or a text, guards included).
     fn match_on(&mut self, scrut: &Expr, arms: &[Arm], span: mimic_syntax::Span) -> Option<Ty> {
         let vt = self.ty(scrut)?;
-        if arms.is_empty() || !(matches!(vt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Agg(_)) || self.own_union_ty(vt) || is_text(vt)) {
+        if arms.is_empty() || !(matches!(vt, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Agg(_)) || self.own_union_ty(vt) || is_text(vt)) {
             return self.why_not(format!("line {}:{}: a `match` changing variables or leaving a loop, on a value of another kind (not covered yet)", span.line, span.col)).map(|_| vt);
         }
         Some(vt)
@@ -5299,7 +5948,7 @@ impl Lower<'_> {
         // the heap, which the state holds as null until the `return` sets it)
         let ret = block_returns(body).then_some(self.ret);
         if let Some(t) = ret
-            && !(matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Unit | Ty::List(_) | Ty::Rec(_)) || matches!(t, Ty::Agg(c) if crate::parts(self.p, c).is_some()))
+            && !(matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_) | Ty::Unit | Ty::List(_) | Ty::Rec(_)) || matches!(t, Ty::Agg(c) if crate::parts(self.p, c).is_some()))
         {
             return self.why_not(format!("line {}:{}: a `return` of a `{}` inside a loop (not covered yet)", span.line, span.col, t.name())).map(|_| None);
         }

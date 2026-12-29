@@ -324,7 +324,7 @@ mim_val *mim_shrink_own(mim_val *xs, int64_t k, int32_t drop) {
         /* the first element kept */
         int64_t from = (!drop && k < 0) || (drop && k >= 0) ? len - keep : 0;
         int dt = xs->dtype;
-        int c_old = size_class(payload_bytes(dt, len)), c_new = size_class(payload_bytes(dt, keep));
+        int c_old = class_of(dt, payload_bytes(dt, len)), c_new = class_of(dt, payload_bytes(dt, keep));
         /* (a pooled block into a smaller pool: the block is bigger than
          * that pool's, which is no harm there; a stack popped back and
          * forth over a pool's edge was copied at each pop) */
@@ -337,9 +337,9 @@ mim_val *mim_shrink_own(mim_val *xs, int64_t k, int32_t drop) {
             }
             if (from) memmove(xs->data, (char *)xs->data + from * es, (size_t)keep * es);
             /* a pooled block into a smaller pool's length: its own pool's
-             * room recorded, so it goes back there when freed (numbers of
-             * 8 bytes are freed by the compiled code, by length: as before) */
-            if (c_new < c_old && c_old < SIZE_CLASSES && !xs->desc && dt != MIM_I64 && dt != MIM_F64) xs->desc = (const mim_desc *)(uintptr_t)class_bytes[c_old];
+             * room recorded, so it goes back there when freed (the compiled
+             * code's release leaves a list with a room to the runtime) */
+            if (c_new < c_old && c_old < SIZE_CLASSES && !xs->desc) xs->desc = (const mim_desc *)(uintptr_t)class_bytes[c_old];
             xs->len = keep;
             if (es == 1) ((char *)xs->data)[keep] = 0;
             return xs;
@@ -556,8 +556,11 @@ static void memcheck_hit(const mim_val *v, const char *what) {
     mim_memcheck_failed(buf);
 }
 
-static mim_val *memcheck_hold(mim_val *v, size_t bytes, size_t *out_bytes) {
+static mim_val *memcheck_hold(mim_val *v, size_t bytes, size_t *out_bytes, int *out_dt) {
     mc_entry e = {v, bytes, v->dtype, v->rank, v->len, v->desc};
+    /* (the block that goes back is freed by its own size and type: texts
+     * keep classes of their own, class_of) */
+    *out_dt = v->dtype;
     size_t size = sizeof(mim_val) + bytes;
     memset(v->data, 0xDB, bytes < MC_BIG ? bytes : MC_BIG);
     v->rc = MIM_FREED_RC;
@@ -588,6 +591,7 @@ static mim_val *memcheck_hold(mim_val *v, size_t bytes, size_t *out_bytes) {
     g_mc_bytes += size;
     mc_unlock();
     *out_bytes = out.bytes;
+    *out_dt = out.dtype;
     return out.v;
 }
 #endif
@@ -725,5 +729,70 @@ mim_val *mim_count_values(mim_val *xs, int64_t k) {
         for (int64_t i = 0; i < n; i++)
             if ((uint64_t)d[i] < (uint64_t)k) c[d[i]]++;
     }
+    return r;
+}
+
+/* elementwise operations on matrices fused in one loop (fuse.rs
+ * fused_matrix), each matrix read as it is or transposed (`t`): b (as
+ * read) of a's shape (as read), else the stop the runtime's operator gives
+ * (it transposed first, then compared) */
+static void read_dims(const mim_val *m, int64_t t, int64_t d[2]) {
+    d[0] = SHAPE(m)[t ? 1 : 0];
+    d[1] = SHAPE(m)[t ? 0 : 1];
+}
+
+void mim_same_shape2(mim_val *a, int64_t ta, mim_val *b, int64_t tb) {
+    int64_t da[2], db[2];
+    read_dims(a, ta, da);
+    read_dims(b, tb, db);
+    if (da[0] == db[0] && da[1] == db[1]) return;
+    char buf[200];
+    snprintf(buf, sizeof buf, "shape mismatch: [%lld %lld] vs [%lld %lld]", (long long)da[0], (long long)da[1], (long long)db[0], (long long)db[1]);
+    mim_panic(buf);
+}
+
+/* r (a fresh list of like's elements' count) given like's shape, as read */
+mim_val *mim_shape_like(mim_val *r, mim_val *like, int64_t t) {
+    if (like->rank == 2 && r->rank == 1 && r->len == like->len) {
+        int64_t d[2];
+        read_dims(like, t, d);
+        set_shape(r, 2, d);
+    }
+    return r;
+}
+
+/* a ⥊ dims, a owned (a list or array the compiled code made or holds for the
+ * last time): held once and of as many elements as the shape, the same
+ * storage given the new shape, nothing copied (`⍳ (n × d) ¨ f ⥊ [n d]` made
+ * the list, then copied it whole into the matrix); else reshape's copy, a
+ * released */
+mim_val *mim_take_reshape(mim_val *a, mim_val *b) {
+    if (a && b && a != b && a->rank >= 1 && a->dtype != MIM_OBJ && a->dtype != MIM_MAP && a->dtype != MIM_FN && !IS_FLOAT(b->dtype) && !IS_HANDLES(b) && b->rank <= 1 &&
+        __atomic_load_n(&a->rc, __ATOMIC_ACQUIRE) == 1) {
+        int R = b->rank == 0 ? 1 : (int)b->len;
+        if (R >= 1 && R <= 16) {
+            int64_t dims[16], n = 1;
+            int ok = 1;
+            for (int k = 0; k < R; k++) {
+                dims[k] = geti(b, b->rank == 0 ? 0 : k);
+                if (dims[k] < 0) ok = 0;
+                n *= dims[k];
+            }
+            if (ok && n == a->len && n > 0) {
+                if (a->rank >= 2) {
+                    free((void *)a->desc);
+                    a->desc = NULL;
+                }
+                if (R >= 2) {
+                    set_shape(a, R, dims);
+                } else {
+                    a->rank = 1;
+                }
+                return a;
+            }
+        }
+    }
+    mim_val *r = reshape(a, b);
+    mim_release(a);
     return r;
 }

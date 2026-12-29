@@ -56,6 +56,11 @@ pub trait Effects {
     fn ret_block(&mut self, _ctx: u32, _site: usize) -> Option<u64> {
         None
     }
+    /// Whether a loop over a record of type `tid` keeps its fields in
+    /// registers on this target ([`crate::Hints::reg_record`]).
+    fn reg_record(&mut self, _tid: usize) -> bool {
+        false
+    }
 }
 
 /// Places on the stack the lists of `f` that do not escape, `budget` bytes
@@ -161,7 +166,9 @@ fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>
                     consts.insert(i.dst, v);
                 }
             }
-            Op::Map(t) if matches!(i.ty, Ty::List(C::Arr(El::I64 | El::F64, 0))) => {
+            // (of bytes too: the code generator's, a byte each, a block
+            // of the same size holds them)
+            Op::Map(t) if matches!(i.ty, Ty::List(C::Arr(El::I64 | El::F64 | El::U8, 0))) => {
                 let known: HashMap<Val, u64> = out.iter().copied().collect();
                 out.push((i.dst, tree_len(t, consts, &known).unwrap_or(SHORT)));
             }
@@ -182,6 +189,29 @@ fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>
                 });
                 if let (Some(first), Some(g)) = (first, crate::loop_growth(*var, step)) {
                     let n = consts.get(c).and_then(|&c| u64::try_from(c).ok()).map_or(SHORT, |c| first.saturating_add(g.saturating_mul(c)));
+                    out.push((i.dst, n));
+                }
+            }
+            // a loop keeping a record in registers: its list taken out of
+            // the record when it starts, copied into the loop's own block
+            // (room for the record's list, when the record is made here,
+            // and for every step's pushes, when the count is known when
+            // compiling; a list grown otherwise keeps the heap, where it
+            // grows without being copied out of a block first)
+            Op::Loop { init, var, count, done, step, moved: true, extra, .. } if extra.is_empty() && rec_loop(i.ty, *var, done.as_ref(), step, fx).is_some() => {
+                let known: HashMap<Val, u64> = out.iter().copied().collect();
+                let first = r.insts.iter().find(|d| d.dst == *init).and_then(|d| match &d.op {
+                    Op::Record { fields, .. } => fields.iter().filter_map(|x| known.get(x)).max().copied(),
+                    _ => None,
+                });
+                let steps = count.and_then(|c| consts.get(&c)).and_then(|&c| u64::try_from(c).ok());
+                let room = match (rec_growth(step), done) {
+                    (Some(0), None) => first.or(Some(SHORT)),
+                    (Some(0), Some(d)) => rec_growth(d).filter(|&g| g == 0).and(first.or(Some(SHORT))),
+                    (Some(g), None) => first.zip(steps).map(|(f, c)| f.saturating_add(g.saturating_mul(c))),
+                    _ => None,
+                };
+                if let Some(n) = room.filter(|&n| n <= 1 << 16) {
                     out.push((i.dst, n));
                 }
             }
@@ -216,7 +246,7 @@ fn tree_len(t: &Tree, consts: &HashMap<Val, i64>, known: &HashMap<Val, u64>) -> 
         Tree::Iota(n) => consts.get(n).and_then(|&n| u64::try_from(n).ok()),
         Tree::Leaf(v, _) => known.get(v).copied(),
         Tree::Bin(_, a, b) => tree_len(a, consts, known).or_else(|| tree_len(b, consts, known)),
-        Tree::Un(_, a) => tree_len(a, consts, known),
+        Tree::Un(_, a) | Tree::Narrow(_, a) => tree_len(a, consts, known),
         // SAFETY: the syntax tree lives as long as the compile
         Tree::Ast { expr, .. } => expr_len(unsafe { &**expr }),
         Tree::Scalar(_) | Tree::Int(_) | Tree::Float(_) => None,
@@ -242,7 +272,7 @@ pub fn expr_len(e: &Expr) -> Option<u64> {
 /// A value nothing can keep: a number, a truth value, nothing, or numbers
 /// in registers.
 fn plain(t: Ty) -> bool {
-    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Unit | Ty::Agg(_))
+    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_) | Ty::Unit | Ty::Agg(_))
 }
 
 /// Whether every use of `v` in `r` (its regions included) only reads it;
@@ -277,6 +307,18 @@ fn stays(r: &Region, v: Val, fx: &mut dyn Effects, flows: &mut Vec<Val>, given: 
                     None
                 }
                 Op::Loop { .. } => Some("it starts a loop's state"),
+                // (a record only starting a loop keeping it in registers:
+                // the loop takes its lists out and copies them, `v` is read
+                // by nothing after)
+                Op::Record { .. } if seeds_loop(r, i.dst, fx) => None,
+                // (a field of a record that does not escape: what it gives
+                // asked in turn)
+                Op::Field { base, .. } if *base == v => {
+                    if !plain(i.ty) {
+                        flows.push(i.dst);
+                    }
+                    None
+                }
                 Op::Record { .. } | Op::With { .. } | Op::Pack { .. } | Op::Make(_) => Some("it is stored"),
                 _ => Some("it is used where it may be kept"),
             };
@@ -303,13 +345,88 @@ fn stays(r: &Region, v: Val, fx: &mut dyn Effects, flows: &mut Vec<Val>, given: 
     Ok(())
 }
 
+/// The record type of a loop over a record (of type `ty`, its state
+/// `var`) that the code generator keeps in registers
+/// ([`crate::record_in_registers`]) and whose regions keep nothing of it:
+/// each expression they leave to the old path pure and giving a value in
+/// registers (else one could be given the record put together, and keep
+/// its list).
+fn rec_loop(ty: Ty, var: Val, done: Option<&Region>, step: &Region, fx: &mut dyn Effects) -> Option<usize> {
+    let Ty::Rec(C::Obj(t)) = ty else { return None };
+    let tid = mimic_check::types::obj_tid(t);
+    if !(crate::reg_loops().1 && fx.reg_record(tid) && crate::record_in_registers(var, ty, done, step)) {
+        return None;
+    }
+    fn keeps_nothing(r: &Region, fx: &mut dyn Effects) -> bool {
+        r.insts.iter().all(|i| match &i.op {
+            Op::Embed { expr, ctx, .. } => plain(i.ty) && fx.pure_expr(*ctx, unsafe { &**expr }),
+            op => op.regions().into_iter().all(|g| keeps_nothing(g, fx)),
+        })
+    }
+    (done.is_none_or(|d| keeps_nothing(d, fx)) && keeps_nothing(step, fx)).then_some(tid)
+}
+
+/// How many numbers a step of a loop over a record kept in registers adds
+/// to its lists at most: the pushes of its `with`s, in every branch (None:
+/// a `concat`, or a loop of its own, adds a number not known here).
+fn rec_growth(r: &Region) -> Option<u64> {
+    let mut n = 0u64;
+    for i in &r.insts {
+        match &i.op {
+            Op::With { changes, .. } => {
+                for c in changes.iter().flat_map(|(_, cs)| cs) {
+                    match c {
+                        crate::Change::Put(..) => {}
+                        crate::Change::Push(_) => n += 1,
+                        _ => return None,
+                    }
+                }
+            }
+            Op::Loop { .. } => return None,
+            op => {
+                for g in op.regions() {
+                    n += rec_growth(g)?;
+                }
+            }
+        }
+    }
+    Some(n)
+}
+
+/// Whether the record `rec` made in `r` only starts a loop keeping it in
+/// registers ([`rec_loop`]), handed over: read by nothing else, the loop
+/// takes its lists out of it when it starts (each copied, or taken when
+/// held once) and it is gone.
+fn seeds_loop(r: &Region, rec: Val, fx: &mut dyn Effects) -> bool {
+    if r.result == Some(rec) {
+        return false;
+    }
+    let mut seeds = false;
+    for i in &r.insts {
+        let used = i.op.operands().contains(&rec) || i.op.regions().iter().any(|g| g.mentions(rec));
+        if !used {
+            continue;
+        }
+        match &i.op {
+            Op::Loop { init, var, count, done, step, moved: true, extra, .. } if *init == rec && *count != Some(rec) && extra.is_empty() && !seeds && !done.as_ref().is_some_and(|d| d.mentions(rec)) && !step.mentions(rec) => {
+                if rec_loop(i.ty, *var, done.as_ref(), step, fx).is_none() {
+                    return false;
+                }
+                seeds = true;
+            }
+            _ => return false,
+        }
+    }
+    seeds
+}
+
 /// A map's elements computed by the old path from syntax that reads `v`
 /// are pure (they give numbers; nothing else may keep it).
 fn tree_pure(t: &Tree, v: Val, fx: &mut dyn Effects) -> bool {
     match t {
         Tree::Ast { expr, uses, ctx, .. } => !uses.iter().any(|u| u.1 == v) || fx.pure_expr(*ctx, unsafe { &**expr }),
         Tree::Bin(_, a, b) => tree_pure(a, v, fx) && tree_pure(b, v, fx),
-        Tree::Un(_, a) => tree_pure(a, v, fx),
+        Tree::Un(_, a) | Tree::Narrow(_, a) => tree_pure(a, v, fx),
         _ => true,
     }
 }

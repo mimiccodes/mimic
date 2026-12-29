@@ -1,0 +1,64 @@
+// Functions returning a tuple that holds a list or a union from their
+// branches (an `if`, a `match`, a call's tuple in one branch) go through the
+// Mimic IR; the version giving the tuple as parts gives each branch's parts,
+// none made on the heap.
+module main
+
+type Re = Ch(i64) | Cat(Re, Re) | Alt(Re, Re)
+
+fn atom(p: [i64], i: i64) -> (Re, i64) {
+    if p[i] == 40 {
+        let (a, j) = alt(p, i + 1)
+        (a, j + 1)
+    } else { (Ch(p[i]), i + 1) }
+}
+
+fn cat(p: [i64], i: i64) -> (Re, i64) {
+    let (a, j) = atom(p, i)
+    if j < ≢ p and p[j] != 124 and p[j] != 41 {
+        let (b, k) = cat(p, j)
+        (Cat(a, b), k)
+    } else { (a, j) }
+}
+
+fn alt(p: [i64], i: i64) -> (Re, i64) {
+    let (a, j) = cat(p, i)
+    if j < ≢ p and p[j] == 124 {
+        let (b, k) = alt(p, j + 1)
+        (Alt(a, b), k)
+    } else { (a, j) }
+}
+
+fn size(r: Re) -> i64 {
+    match r {
+        Ch(_) => 1,
+        Cat(a, b) => 1 + size(a) + size(b),
+        Alt(a, b) => 1 + size(a) + size(b),
+    }
+}
+
+// a union-find's find: the parent list changed on the way back
+fn find(parent: [i64], i: i64) -> ([i64], i64) {
+    if parent[i] == i { (parent, i) } else {
+        let (q, root) = find(parent, parent[i])
+        (put(q, i, root), root)
+    }
+}
+
+fn step(xs: [i64], k: i64) -> ([i64], i64) {
+    match k % 3 {
+        0 => (push(xs, k), k),
+        1 => find(xs, ≢ xs - 1),
+        _ => (xs, -k),
+    }
+}
+
+fn main() {
+    let p = bytes::of_text("a(b|cd)e|f(g)") ¨ (c => c + 0)
+    let (r, n) = alt(p, 0)
+    print("{size(r)} {n}")
+    let (q, root) = find([0 0 1 2 3 4 5], 6)
+    print("{q} {root}")
+    let (xs, last) = ⍳ 7 ▷ fold((s, k) => step(s.0, k), ([0 0 1], 0))
+    print("{xs} {last}")
+}

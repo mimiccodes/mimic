@@ -1,0 +1,24 @@
+// Functions whose every expression the Mimic IR leaves to the old code
+// generator (embedded) go through the IR too: constant lists, texts built
+// and appended, a list of texts indexed, joins of maps, `print`.
+module main
+
+fn words() -> [str] { ["alpha" "beta" "gamma" "delta"] }
+
+fn word(i: i64) -> str { words()[i % 4] }
+
+fn line(k: i64) -> str { "#" + string(k) + " " + join(⍳ 3 ¨ (j => word(k + j)), " ") }
+
+fn table() -> [i64] { [3 1 4 1 5 9 2 6] }
+
+fn grow(s: str, n: i64) -> str { if n == 0 { s } else { grow(s + "ab", n - 1) } }
+
+fn halves(xs: [f64]) -> f64 { math::sqrt(xs ▷ +/) }
+
+fn main() {
+    print(line(1))
+    print(join(⍳ 3 ¨ line, "|"))
+    print("{table() ▷ +/} {table() ▷ ⌈/} {sort(table())}")
+    print(≢ grow("", 1000))
+    print(halves([4.0, 5.0, 7.0]))
+}

@@ -244,7 +244,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.module.add_function(name, ty, Some(Linkage::External))
     }
 
-    fn view_alloca(&self) -> R<PointerValue<'ctx>> {
+    pub(crate) fn view_alloca(&self) -> R<PointerValue<'ctx>> {
         let f = self.cur_fn.unwrap();
         let entry = f.get_first_basic_block().unwrap();
         let tmp = self.ctx.create_builder();
@@ -661,6 +661,26 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// `e` makes a text a view can stand for: a call over views, or a slice.
     fn view_made(&mut self, sp: &Spec, e: &Expr) -> bool {
+        self.view_made_in(sp, e)
+    }
+
+    /// `e` a call of a function over views (view_ok) one of whose texts is
+    /// a constant or made by a call over views or a slice: compiled whole,
+    /// the views handed along (for the IR's hints).
+    pub(crate) fn view_chain_in(&mut self, sp: &Spec, e: &Expr) -> bool {
+        let ExprKind::Call { callee, args } = &e.kind else { return false };
+        if self.view_callee(self.cur_mod, callee) != Some(Callee::User) {
+            return false;
+        }
+        let Some(k) = sp.calls.get(&id(e)).cloned() else { return false };
+        if args.len() != k.1.len() || !self.view_ok(&k) {
+            return false;
+        }
+        args.iter().zip(&k.1).any(|(a, t)| is_text(*t) && (matches!(a.kind, ExprKind::Str(_)) || self.view_made_in(sp, a)))
+    }
+
+    /// [`Cg::view_made`], for the IR's hints.
+    pub(crate) fn view_made_in(&mut self, sp: &Spec, e: &Expr) -> bool {
         let ExprKind::Call { callee, args } = &e.kind else { return false };
         match self.view_callee(self.cur_mod, callee) {
             Some(Callee::Slice) => args.len() == 3 && is_text(self.ty_in(sp, &args[0])),
@@ -771,7 +791,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// is (a constant's bytes; another such call's result; else the text
     /// made, kept in `temps` until the result is made), or its number.
     /// `whole` collects the texts given whole (see `view_call`).
-    fn view_arg(&mut self, e: &Expr, t: Ty, temps: &mut Vec<V<'ctx>>, whole: &mut Vec<PointerValue<'ctx>>) -> R<W<'ctx>> {
+    pub(crate) fn view_arg(&mut self, e: &Expr, t: Ty, temps: &mut Vec<V<'ctx>>, whole: &mut Vec<PointerValue<'ctx>>) -> R<W<'ctx>> {
         let i64t = self.ctx.i64_type();
         if is_text(t) {
             if let Some((slot, len)) = self.view_local(e) {

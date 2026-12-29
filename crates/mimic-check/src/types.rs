@@ -15,7 +15,7 @@ use mimic_syntax::ast::*;
 use mimic_syntax::codes as C;
 use mimic_syntax::glyphs::Prim;
 use mimic_syntax::{Diag, Span};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 /// Tuple shapes, interned so a tuple type is a small copyable id.
@@ -349,6 +349,63 @@ pub fn refine(a: Ty, got: Ty) -> Ty {
     }
 }
 
+/// Whether `t` holds a list of numbers anywhere: itself, rows of them, a
+/// tuple's part or a generic record's (`Option[[u8]]`).
+fn holds_num_list(t: Ty) -> bool {
+    match t {
+        Ty::Arr(El::I64 | El::F64 | El::Bool | El::U8 | El::I32 | El::F32 | El::Int(_), _) => true,
+        Ty::Arr(El::Rows(r), _) => holds_num_list(rows_of(r)),
+        Ty::Tup(id) => tuple_elems(id).into_iter().any(holds_num_list),
+        Ty::Obj(id) => obj_args(id).into_iter().any(holds_num_list),
+        _ => false,
+    }
+}
+
+/// A function's result type: its declared type `d` where the body gives
+/// that (`g`), and the body's own type at each list of numbers inside it
+/// (rows, a tuple's part, an `Option`'s value) that the body does not give
+/// as such. The code generator converts a whole list returned (`-> [u8]`
+/// of other whole numbers, `-> [i64]` of a list of unknown type), not one
+/// inside another value, so a declaration taken there unconverted made a
+/// list of one kind typed as another: `-> ([u8], i64)` returning
+/// `(concat(be(n), bs), 2)`, whose `[i64]` part was then read as bytes and
+/// stopped the program. A list of numbers is always of the kind its type
+/// says, which typed reads rely on.
+pub fn ret_kinds(d: Ty, g: Ty) -> Ty {
+    match d {
+        // (a whole list of numbers: as before, converted where returned)
+        Ty::Arr(El::I64 | El::F64 | El::Bool | El::U8 | El::I32 | El::F32 | El::Int(_), _) => d,
+        _ => inner_kinds(d, g),
+    }
+}
+
+fn inner_kinds(d: Ty, g: Ty) -> Ty {
+    if d == g || g == Ty::Never || !holds_num_list(d) {
+        return d;
+    }
+    match (d, g) {
+        (Ty::Tup(a), Ty::Tup(b)) => {
+            let (x, y) = (tuple_elems(a), tuple_elems(b));
+            if x.len() != y.len() {
+                return g;
+            }
+            let r: Vec<Ty> = x.iter().zip(&y).map(|(p, q)| inner_kinds(*p, *q)).collect();
+            Ty::Tup(tuple_id(&r))
+        }
+        (Ty::Obj(a), Ty::Obj(b)) if obj_tid(a) == obj_tid(b) => {
+            let (x, y) = (obj_args(a), obj_args(b));
+            if x.len() != y.len() {
+                return d;
+            }
+            let r: Vec<Ty> = x.iter().zip(&y).map(|(p, q)| inner_kinds(*p, *q)).collect();
+            obj_shaped(obj_tid(a), &r, &obj_lens(a))
+        }
+        (Ty::Arr(El::Rows(r1), _), Ty::Arr(El::Rows(r2), _)) if inner_kinds(rows_of(r1), rows_of(r2)) == rows_of(r1) => d,
+        (Ty::Arr(e1, _), Ty::Arr(e2, _)) if e1 == e2 => d,
+        _ => g,
+    }
+}
+
 /// Bind type parameters by matching annotation `t` against an actual type.
 /// A parameter seen with two different concrete types reports a conflict.
 pub fn unify(p: &Program, module: ModId, t: &Type, got: Ty, params: &[String], env: &mut Vec<(String, Ty)>, conflict: &mut Option<String>) {
@@ -619,6 +676,121 @@ pub const MAX_FIXED: usize = 16;
 thread_local! {
     /// While [`infer`] runs: lengths of any size are carried (see [`fixed_len`]).
     static LONG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The code generator's byte slots (see [`ByteSlots`]), for its own
+    /// second inference only.
+    static BYTE_SLOTS: std::cell::RefCell<Option<ByteSlots>> = const { std::cell::RefCell::new(None) };
+    /// The declared types (by address, in the program's type declarations)
+    /// of the record fields the code generator stores as bytes: while it
+    /// compiles a program (see [`set_byte_fields`]).
+    static BYTE_FIELDS: std::cell::RefCell<HashSet<usize>> = std::cell::RefCell::new(HashSet::new());
+}
+
+/// The record fields of `fields` (type, position) read as `[u8]` wherever
+/// their declared type is resolved ([`ann_env`]), until set again: by the
+/// code generator, for its second inference and for the code it makes
+/// after it. An empty set turns it off.
+pub fn set_byte_fields(p: &Program, fields: &HashSet<(u32, usize)>) {
+    let addrs: HashSet<usize> = fields
+        .iter()
+        .filter_map(|(t, k)| match &p.types.get(*t as usize)?.decl.kind {
+            TypeKind::Record(fs) => fs.get(*k).map(|(_, ft, _)| ft as *const Type as usize),
+            TypeKind::Union(_) => None,
+        })
+        .collect();
+    BYTE_FIELDS.with(|b| *b.borrow_mut() = addrs);
+}
+
+/// Lists of whole numbers the code generator proved to hold bytes only
+/// (0 … 255, for every value made or handed there), which it stores as
+/// bytes: typed `[u8]` in its own second inference as if the program had
+/// declared them so. An element of a `[u8]` is an i64 with i64 arithmetic,
+/// as one of an `[i64]` is, so the program means the same; only the code
+/// generator sees these types (checking, messages and editors run the
+/// first inference only).
+#[derive(Default, Clone, Debug)]
+pub struct ByteSlots {
+    /// `let`s of a list, by statement id
+    pub lets: HashSet<usize>,
+    /// a function's list parameter (function, position)
+    pub params: HashSet<(FnId, usize)>,
+    /// a function's list result
+    pub rets: HashSet<FnId>,
+    /// a list part of a function's tuple result (function, position)
+    pub ret_parts: HashSet<(FnId, usize)>,
+    /// a list field of a record type (type, position)
+    pub fields: HashSet<(u32, usize)>,
+    /// `concat`s and `push`es (by expression) of whole numbers proven to
+    /// give bytes only: one of bytes and one of i64 gives bytes (each
+    /// number narrowed where it is copied), not a list of i64
+    pub concats: HashSet<usize>,
+    /// lists of whole numbers written out (by expression) that are all a
+    /// byte slot is handed where they cross into it: made as bytes
+    pub literals: HashSet<usize>,
+    /// indexed assignments (by statement) whose value was proven a byte
+    /// (or a list of bytes): taken by a list of bytes as they are
+    pub stores: HashSet<usize>,
+    /// `let`s (by statement) typed a list of i64 before any slot: one the
+    /// slots' bytes reach (`let mut m = xs`, `xs` a slot) stays a list of
+    /// i64 when an indexed assignment writes into it what is not proven a
+    /// byte, as the program meant; a list the program itself made bytes
+    /// keeps them, and stops at a number that is not one
+    pub wide: HashSet<usize>,
+}
+
+impl ByteSlots {
+    pub fn is_empty(&self) -> bool {
+        self.lets.is_empty() && self.params.is_empty() && self.rets.is_empty() && self.ret_parts.is_empty() && self.fields.is_empty()
+    }
+}
+
+/// [`infer`] with the code generator's byte slots taken as declared `[u8]`.
+pub fn infer_with_bytes(p: &Program, roots: &[Key], slots: ByteSlots) -> TypeInfo {
+    let before = BYTE_FIELDS.with(|b| b.borrow().clone());
+    set_byte_fields(p, &slots.fields);
+    BYTE_SLOTS.with(|b| *b.borrow_mut() = Some(slots));
+    let r = infer(p, roots);
+    BYTE_SLOTS.with(|b| *b.borrow_mut() = None);
+    BYTE_FIELDS.with(|b| *b.borrow_mut() = before);
+    r
+}
+
+/// A number written from 0 to 255, or one masked to a byte (`x & 255`,
+/// `(v >>> 8) & 0xFF`): a byte whatever `x` is.
+fn byte_valued(e: &Expr) -> bool {
+    let small = |x: &Expr| matches!(x.kind, ExprKind::Int(v) if (0..=255).contains(&v));
+    match &e.kind {
+        ExprKind::Int(_) => small(e),
+        ExprKind::Binary { op: BinOp::BitAnd, lhs, rhs } => small(lhs) || small(rhs),
+        _ => false,
+    }
+}
+
+/// Whether the `let` `key` was a list of i64 before the second inference's
+/// slots (see [`ByteSlots::wide`]): bytes they give it may widen back.
+fn slot_widened(key: usize) -> bool {
+    BYTE_SLOTS.with(|b| b.borrow().as_ref().is_some_and(|sl| sl.wide.contains(&key)))
+}
+
+/// Whether the second inference's slots made the `let` `key` (a list of
+/// i64 before them) a list of bytes that the indexed assignment `s` of
+/// `value` writes what is not proven a byte into: it stays a list of i64.
+fn slot_store_widens(key: usize, s: &Stmt, value: &Expr, v: Ty) -> bool {
+    BYTE_SLOTS.with(|b| match b.borrow().as_ref() {
+        Some(sl) => sl.wide.contains(&key) && !sl.stores.contains(&id(s)) && !matches!(v, Ty::Arr(El::U8, _) | Ty::Int(Ik::U8) | Ty::Bool | Ty::Never) && !byte_valued(value),
+        None => false,
+    })
+}
+
+/// `t` as bytes when the slot `pick` names is a byte slot and `t` a list of
+/// whole numbers.
+fn as_byte_slot(t: Ty, pick: impl FnOnce(&ByteSlots) -> bool) -> Ty {
+    if !matches!(t, Ty::Arr(El::I64, _)) {
+        return t;
+    }
+    BYTE_SLOTS.with(|b| match b.borrow().as_ref() {
+        Some(s) if pick(s) => Ty::Arr(El::U8, 0),
+        _ => t,
+    })
 }
 
 /// The known length of a list of `el` with `n` elements: lists of numbers
@@ -1168,8 +1340,25 @@ pub fn ann_in(p: &Program, module: ModId, t: &Type) -> Option<Ty> {
     ann_env(p, module, t, &[])
 }
 
+/// Is the record field declared as `ft` one the code generator stores as
+/// bytes ([`set_byte_fields`]: proven to hold bytes only), rather than one
+/// the program declares `[u8]` (onto which `push` of a number that is not
+/// a byte makes a list of i64)?
+pub fn is_byte_field(ft: &Type) -> bool {
+    BYTE_FIELDS.with(|b| b.borrow().contains(&(ft as *const Type as usize)))
+}
+
 /// An annotation's type with type parameters bound by `env` (`T → i64`).
 pub fn ann_env(p: &Program, module: ModId, t: &Type, env: &[(String, Ty)]) -> Option<Ty> {
+    let r = ann_env0(p, module, t, env);
+    // (a record field the code generator stores as bytes)
+    if r == Some(Ty::Arr(El::I64, 0)) && BYTE_FIELDS.with(|b| !b.borrow().is_empty() && b.borrow().contains(&(t as *const Type as usize))) {
+        return Some(Ty::Arr(El::U8, 0));
+    }
+    r
+}
+
+fn ann_env0(p: &Program, module: ModId, t: &Type, env: &[(String, Ty)]) -> Option<Ty> {
     if let Type::Named(n, _) = t
         && let Some((_, b)) = env.iter().find(|(m, _)| m == n)
     {
@@ -1482,6 +1671,12 @@ fn coerce_ty(a: Ty, got: Ty) -> Result<Ty, String> {
         // outside 0 … 255 stopping the program, as `bytes::from`)
         (Ty::Arr(El::U8, _), Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _)) => Ty::Arr(El::U8, 0),
         (Ty::Arr(El::F64 | El::I64, _), Ty::Arr(El::F32 | El::I32 | El::Int(_) | El::U8, _)) => a,
+        // a list of a kind not known bound where a list of numbers is
+        // declared (`let v: [u8] = push(bs, 300)`): the declared list, made
+        // and checked where it is bound (mim_list_as), as one of another
+        // known kind is; it kept the value's unknown type, and its
+        // declaration went unchecked
+        (Ty::Arr(El::I64 | El::F64 | El::Bool | El::U8, _), Ty::Dyn | Ty::Arr(El::Dyn, _)) => a,
         (Ty::Arr(_, _), g) if g != Ty::Dyn && g != Ty::Never => g, // arrays: a check, not a conversion
         (Ty::Arr(_, _), _) => got,
         (scalar, _) => scalar,
@@ -1802,11 +1997,14 @@ impl Infer<'_> {
                         Ty::Dyn
                     }
                 };
+                let i = w.out.params.len();
+                let t = as_byte_slot(t, |s| s.params.contains(&(k.0, i)));
                 w.out.params.push(t);
                 w.scopes[0].insert(prm.name.clone(), (id(prm), t));
             }
             let body = w.block(&d.body);
             let mut ret = body.join(w.ret);
+            let gave = ret;
             // a function named where the declared result is a value: `run`
             // where `now` was meant, in `-> R { if k == 0 { run } else { now } }`.
             // A function value is not typed yet (it is dynamic), so the check
@@ -1882,6 +2080,17 @@ impl Infer<'_> {
                         }
                     }
                     ret = shaped_ty(shape_el(id), &got);
+                }
+            }
+            if d.ret.is_some() {
+                ret = ret_kinds(ret, gave);
+            }
+            ret = as_byte_slot(ret, |s| s.rets.contains(&k.0));
+            if let Ty::Tup(t) = ret {
+                let es = tuple_elems(t);
+                let r: Vec<Ty> = es.iter().enumerate().map(|(j, e)| as_byte_slot(*e, |s| s.ret_parts.contains(&(k.0, j)))).collect();
+                if r != es {
+                    ret = Ty::Tup(tuple_id(&r));
                 }
             }
             w.out.ret = ret;
@@ -1992,10 +2201,18 @@ impl Walk<'_, '_> {
                     // known, `if r > 0 { run_byte(r) } else { [] }` was `[?]`,
                     // and a join kept it so in every later walk)
                     let key = id(s);
+                    // (the code generator's byte slots: before the join, so
+                    // every pass gives the same `[u8]`)
+                    if !*mutable {
+                        t = as_byte_slot(t, |s| s.lets.contains(&key));
+                    }
                     if let Some(prev) = self.out.lets.get(&key)
                         && (*mutable || !matches!(prev, Ty::Dyn | Ty::Arr(El::Dyn, _)))
                     {
-                        t = t.join(*prev);
+                        // (bytes the slots gave a variable an indexed
+                        // assignment made a list of i64: converted where it
+                        // is bound, `slot_store_widens`)
+                        t = if *mutable && matches!((t, prev), (Ty::Arr(El::U8, _), Ty::Arr(El::I64, _))) && slot_widened(key) { *prev } else { t.join(*prev) };
                     }
                     self.out.lets.insert(key, t);
                     self.scopes.last_mut().unwrap().insert(name.clone(), (key, t));
@@ -2013,6 +2230,10 @@ impl Walk<'_, '_> {
                     let it = index.as_ref().map(|i| self.expr(i));
                     if let Some((key, cur)) = self.lookup(name) {
                         let nt = match index {
+                            // (a list the slots made bytes given a list of
+                            // i64, `m = push(m, 300)`: a list of i64, as the
+                            // program meant, not one of unknown kind)
+                            None if matches!((cur, v), (Ty::Arr(El::U8, _), Ty::Arr(El::I64, _))) && slot_widened(key) => Ty::Arr(El::I64, 0),
                             None => cur.join(v),
                             // `m[k] = v` on a typed map: the key and the value
                             // of its types (or one they become)
@@ -2029,6 +2250,9 @@ impl Walk<'_, '_> {
                                     map_ty(mk.join(kt), mv.join(v))
                                 }
                             }
+                            // a list the slots made bytes, written what is not
+                            // proven a byte: a list of i64, as the program meant
+                            Some(_) if matches!(cur, Ty::Arr(El::U8, _)) && slot_store_widens(key, s, value, v) => Ty::Arr(El::I64, 0),
                             // `xs[is] = vs` (or one value for them all): a scatter
                             Some(_) if it.is_some_and(is_index_list) && matches!(cur, Ty::Arr(e, _) if e != El::Char) => {
                                 let Ty::Arr(e, _) = cur else { unreachable!() };
@@ -2232,16 +2456,21 @@ impl Walk<'_, '_> {
             if let Some(how) = ui_arg(p, f, &prm.name, prm.ty.as_ref(), t) {
                 if self.inf.report {
                     self.inf.ui_args.insert(id(a), how);
+                    // (an error since 0.4.8, a warning in 0.4.7: the
+                    // owner's decision of 2026-12-26)
                     if matches!(how, UiArg::TextColor(_)) && p.mods[self.module].package != "std" {
-                        let mut d = Diag::new(&C::TYPE_MISMATCH, format!("argument `{}` of `{}`: a color is `[u8 × 4]` since 0.4.7, written `#rrggbb` (or `color::hex(text)`); text becomes an error in 0.4.8", prm.name, path.join("::")), a.span)
-                            .note("the text is read as a color when the program runs, as before");
+                        let mut d = Diag::new(&C::TYPE_MISMATCH, format!("argument `{}` of `{}`: a color is `[u8 × 4]`, written `#rrggbb` (or `color::hex(text)`), not text", prm.name, path.join("::")), a.span)
+                            .note("colors became `[u8 × 4]` in 0.4.7; text was read as a color when the program ran, with a warning, until 0.4.8");
                         if let ExprKind::Str(t) = &a.kind
                             && t.starts_with('#')
                         {
                             d = d.help(format!("write `{t}`, without the quotes"));
+                        } else {
+                            d = d.help("write a color literal (`#ff0000`), or `color::hex(text)` for a color known only when running");
                         }
-                        d.severity = mimic_syntax::Severity::Warning;
-                        self.inf.ui_warnings.push(FileDiag { file: self.file, diag: d });
+                        self.err(d);
+                        argt[i] = Ty::Dyn;
+                        continue;
                     }
                 }
                 argt[i] = coerce_in(p, module, prm.ty.as_ref(), Ty::Dyn).unwrap_or(Ty::Dyn);
@@ -2301,6 +2530,9 @@ impl Walk<'_, '_> {
                         // concat of two lists of one kind of number: that
                         // kind of list (the runtime copies them as they are)
                         ("concat", [Ty::Arr(e1 @ (El::I64 | El::F64 | El::Bool | El::U8), _), Ty::Arr(e2, _)]) if e1 == e2 => return Ty::Arr(*e1, 0),
+                        // (the code generator's: one of bytes and one of i64
+                        // whose numbers it proved bytes, `ByteSlots::concats`)
+                        ("concat", [Ty::Arr(El::U8, _), Ty::Arr(El::I64, _)] | [Ty::Arr(El::I64, _), Ty::Arr(El::U8, _)]) if BYTE_SLOTS.with(|b| b.borrow().as_ref().is_some_and(|s| s.concats.contains(&at))) => return Ty::Arr(El::U8, 0),
                         // and of two lists of the same kind of rows
                         ("concat", [Ty::Arr(e1 @ El::Rows(_), _), Ty::Arr(e2, _)]) if e1 == e2 => return Ty::Arr(*e1, 0),
                         // concat(a, b, axis: k) of two lists of the same kind of
@@ -2428,8 +2660,11 @@ impl Walk<'_, '_> {
                 // (widened), whole numbers for `[u8]` (each checked): the
                 // callee compiled for the declaration, the list converted
                 // by this call
+                // (a parameter the code generator stores as bytes is one:
+                // bytes handed to it are not converted)
                 if i < args.len()
                     && let Some(t) = prm.ty.as_ref().and_then(|t| ann_in(self.inf.p, m, t)).map(regs_only)
+                    && let t = as_byte_slot(t, |s| s.params.contains(&(fid, i)))
                     && matches!(
                         (t, args[i]),
                         (Ty::Arr(El::I64 | El::F64, 0), Ty::Arr(El::U8 | El::I32 | El::Int(_), _)) | (Ty::Arr(El::U8, 0), Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _))
@@ -2479,20 +2714,23 @@ impl Walk<'_, '_> {
 
     /// `push(xs, x)` with the prelude's `push`, xs a list of i64 or f64 and
     /// x a number of the same kind, or xs a list of text and x text: that
-    /// list, of any length. A byte onto bytes (a `u8`, a truth value or a
-    /// number written in the program from 0 to 255): bytes. (Not any other
-    /// number onto bytes: one that is not a byte makes a list of i64.)
-    fn push_of_numbers(&self, f: FnId, argt: &[Ty], args: &[Expr]) -> Option<Ty> {
+    /// list, of any length. A byte onto bytes (a `u8`, a truth value, a
+    /// number written in the program from 0 to 255 or one masked to a byte,
+    /// `x & 255`): bytes. (Not any other number onto bytes: one that is not
+    /// a byte makes a list of i64.)
+    fn push_of_numbers(&self, f: FnId, argt: &[Ty], args: &[Expr], at: usize) -> Option<Ty> {
         let p = self.inf.p;
         let m = &p.mods[p.fns[f].module];
         if p.fns[f].name != "push" || m.name != "prelude" || m.package != "std" || argt.len() != 2 {
             return None;
         }
-        let byte_lit = args.get(1).is_some_and(|x| matches!(x.kind, ExprKind::Int(v) if (0..=255).contains(&v)));
+        let byte_lit = args.get(1).is_some_and(byte_valued);
         match (argt[0], argt[1]) {
             (Ty::Arr(El::I64, _), Ty::I64) => Some(Ty::Arr(El::I64, 0)),
             (Ty::Arr(El::U8, _), Ty::Int(Ik::U8) | Ty::Bool) => Some(Ty::Arr(El::U8, 0)),
             (Ty::Arr(El::U8, _), Ty::I64) if byte_lit => Some(Ty::Arr(El::U8, 0)),
+            // (a number the code generator proved a byte: `ByteSlots::concats`)
+            (Ty::Arr(El::U8, _), Ty::I64) if BYTE_SLOTS.with(|b| b.borrow().as_ref().is_some_and(|s| s.concats.contains(&at))) => Some(Ty::Arr(El::U8, 0)),
             (Ty::Arr(El::F64, _), Ty::F64) => Some(Ty::Arr(El::F64, 0)),
             (Ty::Arr(El::Str, 0), Ty::Arr(El::Char, 0)) => Some(Ty::Arr(El::Str, 0)),
             // a row onto a list of such rows (of any lengths): still one
@@ -2599,6 +2837,9 @@ impl Walk<'_, '_> {
                     }
                 }
                 match el {
+                    // (the code generator's: numbers proven bytes, handed to
+                    // a byte slot, `ByteSlots::literals`)
+                    Ty::I64 if BYTE_SLOTS.with(|b| b.borrow().as_ref().is_some_and(|s| s.literals.contains(&id(e)))) => Ty::Arr(El::U8, 0),
                     // `[]` has no element type of its own: it fits any list
                     Ty::Never if xs.is_empty() => Ty::Arr(El::Dyn, 0),
                     Ty::Never => Ty::Never,
@@ -2727,7 +2968,7 @@ impl Walk<'_, '_> {
                             // the prelude's `push(xs, x)`: a number onto a list of
                             // that kind of number gives such a list (the runtime
                             // keeps it typed), so a list grown in a loop stays typed
-                            let pushed = self.push_of_numbers(f, &argt, args);
+                            let pushed = self.push_of_numbers(f, &argt, args, id(e));
                             // the prelude's `flatten` of a list of lists: the one
                             // copy for lists of unknown type, as before lists of
                             // lists had a type. Rows of numbers go to the runtime's

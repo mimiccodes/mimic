@@ -1,0 +1,51 @@
+module main
+
+// Ranges narrowed by the conditions that guard them: a value known to be a
+// byte only inside `if d > ¯3 and d < 2` (or `else` of its negation, a
+// comparison turned around, `==`, `!=`) is stored as a byte without a check
+// there, and checked or kept wide elsewhere. Results the same as computed
+// without any narrowing; a mutable variable reassigned in its branch is
+// never narrowed.
+
+fn wrap(d: i64) -> i64 { (d + 384) % 256 - 128 }
+
+fn code(a: i64, b: i64) -> i64 {
+    let d = wrap(a - b)
+    if d > ¯3 and d < 2 { 64 | (d + 2) << 4 }
+    else if ¯33 < d and d < 32 { 128 | (d + 32) }
+    else if d == 100 { d + 100 }
+    else { d + 128 }
+}
+
+fn chunk(a: i64, b: i64) -> ([i64], i64) {
+    let d = wrap(a - b)
+    if d > ¯3 and d < 2 { ([64 | (d + 2) << 4], 2) }
+    else if d < ¯32 or d > 31 { ([254, a & 255, d + 128], 4) }
+    else { ([128 | (d + 32)], 3) }
+}
+
+fn small(x: i64) -> i64 {
+    if x != 7 { 0 } else { x * 30 }
+}
+
+fn shifted(x: i64) -> i64 {
+    let mut y = x
+    if y < 10 {
+        y = y + 1000
+        y % 256
+    } else {
+        y & 255
+    }
+}
+
+fn main() {
+    let n = 5000
+    let bs = bytes::from(⍳ n ¨ (i => code(i * 7, i * 3)))
+    print("{≢ bs} {bs ▷ +/} {bs[0]} {bs[4999]}")
+    let ws = ⍳ n ¨ (i => code(i * 13, i))
+    print("{ws ▷ +/} {ws ▷ ⌈/}")
+    let parts = flatten(⍳ 300 ¨ (i => chunk(i * 11, i).0))
+    print("{≢ parts} {parts ▷ +/} {parts ▷ ⌈/}")
+    print(bytes::from(⍳ 10 ¨ (i => small(i))))
+    print(bytes::from(⍳ 20 ¨ (i => shifted(i))))
+}

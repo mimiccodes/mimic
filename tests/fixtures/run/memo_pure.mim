@@ -22,6 +22,9 @@ fn fib(n: i64) -> i64 {
 }
 
 // recursion with an argument of no known range: not remembered, still right
+// (called with `i + off - off`, `off` the count of the program's arguments,
+// known only when it runs: a call `fib2(i)` with `i` in 0 … 19 would be
+// bounded, the branch `n < 2` keeping `n - 1` at 1 or more)
 fn fib2(n: i64) -> i64 {
     if n < 2 { n } else { fib2(n - 1) + fib2(n - 2) }
 }
@@ -45,7 +48,8 @@ fn main() {
     print(ms ▷ +/)
     print(⍳ 62 ¨ (i => fib(i % 31)) ▷ +/)
     print(fib(30))
-    print(⍳ 20 ¨ (i => fib2(i)))
+    let off = ≢ os::args()
+    print(⍳ 20 ¨ (i => fib2(i + off - off)))
     let ns = ⍳ 6 ¨ (i => noisy(i % 2))
     print(ns)
     let ds = ⍳ 40 ¨ (i => draw(i % 2))

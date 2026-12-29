@@ -59,7 +59,12 @@ static void *memmem(const void *h, size_t hn, const void *n, size_t nn) {
 
 /* BOXED: a vector of handles (nested arrays, lists of strings/records).
  * OBJ: a record or union variant — `len` field handles plus a descriptor. */
-typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10, MIM_C128 = 11, MIM_C64 = 12, MIM_I8 = 13, MIM_I16 = 14, MIM_U16 = 15, MIM_U32 = 16, MIM_U64 = 17 } mim_dtype;
+typedef enum { MIM_I64 = 0, MIM_F64 = 1, MIM_BOOL = 2, MIM_CHAR = 3, MIM_BOXED = 4, MIM_OBJ = 5, MIM_FN = 6, MIM_MAP = 7, MIM_U8 = 8, MIM_F32 = 9, MIM_I32 = 10, MIM_C128 = 11, MIM_C64 = 12, MIM_I8 = 13, MIM_I16 = 14, MIM_U16 = 15, MIM_U32 = 16, MIM_U64 = 17, MIM_RECS = 18 } mim_dtype;
+/* MIM_RECS: a list of records stored flat, their fields one after another
+ * (each as a record's field: a raw number or a handle), `len` the number
+ * of fields in all, `desc` the records' descriptor. Made and read only by
+ * the compiled code's fused loops (and released): anything else is handed
+ * a list of records made from it (mim_recs_box). */
 /* complex numbers: two f64 (c128) or two f32 (c64), the real part first,
  * flat in a list as in C's `double _Complex` arrays */
 #define IS_CPLX(dt) ((dt) == MIM_C128 || (dt) == MIM_C64)
@@ -159,7 +164,7 @@ typedef struct mim_val {
 #define MIM_FREED_RC ((int64_t)-0x5EED0DEAD)
 #define MIM_FREED_DT 0x7EED
 static void memcheck_hit(const mim_val *v, const char *what);
-static mim_val *memcheck_hold(mim_val *v, size_t bytes, size_t *out_bytes);
+static mim_val *memcheck_hold(mim_val *v, size_t bytes, size_t *out_bytes, int *out_dt);
 #define MEMCHECK(v, what) do { if ((v) && (v)->rc == MIM_FREED_RC) memcheck_hit((v), (what)); } while (0)
 #else
 #define MEMCHECK(v, what) ((void)0)
@@ -323,6 +328,7 @@ int64_t mim_threads = 1;
 static _Thread_local int t_in_parallel = 0;
 extern int32_t mim_fj_open;
 
+static void conv_memo_clear(void); /* (declared for every build: the shutdown calls it, threads or not) */
 #if MIM_THREADS
 #ifdef _WIN32
 typedef SRWLOCK mim_mutex;
@@ -456,6 +462,7 @@ static void *worker(void *arg)
         j->active++;
         mutex_unlock(&g_mu);
         run_chunks(j, slot);
+        conv_memo_clear(); /* (before the job is done: nothing of it kept) */
         mutex_lock(&g_mu);
         if (--j->active == 0) cond_broadcast(&g_done);
     }
@@ -890,14 +897,12 @@ static const uint8_t g_elsize[32] = {
     [MIM_MAP] = sizeof(uint64_t), /* (a map's words: 8 bytes on every target, mimic_std.c) */
     [MIM_U8] = 1, [MIM_F32] = 4, [MIM_I32] = 4, [MIM_C128] = 16, [MIM_C64] = 8,
     [MIM_I8] = 1, [MIM_I16] = 2, [MIM_U16] = 2, [MIM_U32] = 4, [MIM_U64] = 8,
-    [18] = 1, [19] = 1, [20] = 1, [21] = 1, [22] = 1, [23] = 1, [24] = 1, [25] = 1,
+    [MIM_RECS] = 8, [19] = 1, [20] = 1, [21] = 1, [22] = 1, [23] = 1, [24] = 1, [25] = 1,
     [26] = 1, [27] = 1, [28] = 1, [29] = 1, [30] = 1, [31] = 1,
 };
 
 static inline size_t elsize(int dt) { return g_elsize[dt & 31]; }
 
-#define SMALL_BYTES 16 /* payload bytes (incl. NUL) served by the free list */
-#define MID_BYTES 64   /* a second free list: short vectors, small records, short strings */
 #define FREE_LIST_CAP (1 << 18) /* blocks per size class and thread; also in the compiler (release_fn) */
 #define MAX_SLOTS 257
 
@@ -907,9 +912,17 @@ static padded_count g_live_slots[MAX_SLOTS];
 static int g_next_slot = 0;
 /* Everything the allocator keeps per thread, in one place: one thread-local
  * lookup per allocation (each lookup is a call on some systems). Blocks are
- * kept in free lists by size class: payloads up to 16, 64 and 256 bytes. */
-#define SIZE_CLASSES 3
-static const size_t class_bytes[SIZE_CLASSES] = {SMALL_BYTES, MID_BYTES, 256};
+ * kept in free lists by size class: payloads of 16, 32, 48, … 256 bytes (16
+ * classes, 16 bytes apart), then 320, 384, 448, 512, 640, 768, 896 and 1024
+ * (a quarter apart). With classes of 16, 64 and 256 only, a value of 65
+ * bytes took a 256-byte block: headers' 400,000 packets of 40 to 127 bytes
+ * filled 113 MB, where their bytes are 34 MB, and each pass over them read
+ * three times the memory (2.5 times C's wall time for 1.22 times its
+ * instructions). The compiler's inline allocator serves the first 16. */
+#define SIZE_CLASSES 24
+#define INLINE_CLASSES 16 /* classes up to 256 bytes: also in the compiler (size_class_of) */
+#define POOL_MAX 1024     /* the largest class's payload */
+static const size_t class_bytes[SIZE_CLASSES] = {16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 320, 384, 448, 512, 640, 768, 896, 1024};
 
 typedef struct {
     mim_val *free[SIZE_CLASSES];
@@ -935,8 +948,8 @@ static padded_count *live_slot(void) { return live_of(&t_heap); }
  * release_fn mirror alloc and dealloc below for that case). A coroutine
  * never moves between threads, so the pointer stays right for the whole
  * call. The layout is shared with the compiler: keep them in step. */
-_Static_assert(SIZE_CLASSES == 3, "the compiler's inline allocator knows three size classes");
-_Static_assert(offsetof(heap_state, free_len) == 3 * sizeof(void *), "heap_state layout is shared with the compiler");
+_Static_assert(SIZE_CLASSES == 24 && INLINE_CLASSES == 16, "the compiler's inline allocator knows 24 size classes, the first 16 16 bytes apart");
+_Static_assert(offsetof(heap_state, free_len) == SIZE_CLASSES * sizeof(void *), "heap_state layout is shared with the compiler");
 _Static_assert(offsetof(padded_count, n) == 0, "padded_count layout is shared with the compiler");
 heap_state *mim_heap(void) {
     heap_state *h = &t_heap;
@@ -1326,9 +1339,29 @@ static void prof_unregister(void) {}
 static void prof_start(const char *path) { (void)path; }
 #endif
 
-/* The size class of a payload, or SIZE_CLASSES when it is bigger. */
-static inline int size_class(size_t bytes) {
-    return bytes <= SMALL_BYTES ? 0 : bytes <= MID_BYTES ? 1 : bytes <= 256 ? 2 : SIZE_CLASSES;
+/* The class of each payload size up to 1 KB (SIZE_CLASSES past it), by its 16-byte step
+ * (`(bytes + 15) >> 4`): one load (with the three ranges worked out inline,
+ * clang stopped inlining alloc into mim_str and the like, and url, http_parse
+ * and csv ran 4-8% more instructions). Texts keep the classes of 16, 64 and
+ * 256 bytes up to 256: a text is built by appending to it, in place while
+ * its block has room, and a request line of 90 bytes followed by its headers
+ * took a 96-byte block and was copied at the first append (http_parse made
+ * 34 MB more). The compiler's inline allocator and its in-place appends do
+ * the same (size_class_of, alloc_vec_fn, text_pool_room). */
+static const uint8_t g_class_of[65] = {0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23};
+static const uint8_t g_text_class_of[65] = {0, 0, 3, 3, 3, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23};
+static inline int size_class(size_t bytes) { return bytes <= POOL_MAX ? g_class_of[(bytes + 15) >> 4] : SIZE_CLASSES; }
+static inline int class_of(int dt, size_t bytes) {
+    /* worked out without a table: 16 bytes or less (most texts and small
+     * lists, one compare) and the 16-byte steps to 256 of anything but a
+     * text (a table's load, and the choice of table by kind, cost the many
+     * small texts of url, http_parse and csv 3-4% more instructions at
+     * their allocating and freeing). A text's 64 and 256 computed here
+     * instead of read from its table cost http_parse 2.5% more */
+    if (__builtin_expect(bytes <= 16, 1)) return 0;
+    if (bytes > POOL_MAX) return SIZE_CLASSES;
+    if (dt != MIM_CHAR && bytes <= 256) return (int)((bytes - 1) >> 4);
+    return (dt == MIM_CHAR ? g_text_class_of : g_class_of)[(bytes + 15) >> 4];
 }
 
 /* Payload bytes: vectors of 1-byte elements (text, bytes, truth values) get
@@ -1349,6 +1382,8 @@ static inline size_t payload_bytes(int dtype, int64_t len) {
 #define HUGE_AFTER 4                 /* chunks of 256 KB first */
 static __thread int t_chunks[SIZE_CLASSES];
 #endif
+/* the part of this thread's last chunk of each class not yet handed out */
+static __thread char *t_carve[SIZE_CLASSES], *t_carve_end[SIZE_CLASSES];
 #define POOL_BATCH 4096
 typedef struct {
     int32_t lock;
@@ -1380,8 +1415,10 @@ static void pool_give(heap_state *h, int c) {
     h->free_len[c] = 0;
 }
 
-/* Fill this thread's empty list of class c: a batch from the pool, or a
- * new chunk. */
+static void carve(heap_state *h, int c);
+
+/* Fill this thread's empty list of class c: a batch from the pool, or
+ * blocks of its chunk. */
 static void refill(heap_state *h, int c) {
     block_pool *p = &g_pool[c];
     if (__atomic_load_n(&p->n, __ATOMIC_RELAXED) > 0) {
@@ -1403,26 +1440,44 @@ static void refill(heap_state *h, int c) {
         pool_unlock(p);
         if (k) return;
     }
+    carve(h, c);
+}
+
+/* Blocks of class c onto this thread's empty list, from its last chunk (a
+ * new one when that is used up). */
+static void carve(heap_state *h, int c) {
     size_t block = sizeof(mim_val) + class_bytes[c];
-    size_t nb = CHUNK_BYTES / block;
-    char *chunk = NULL;
+    if (!t_carve[c] || t_carve[c] + block > t_carve_end[c]) {
+        size_t nb = CHUNK_BYTES / block;
+        char *chunk = NULL;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    /* a thread past a megabyte of one size's blocks: chunks of 4 MB on 2 MB
-     * pages, as big blocks have (mim_big_pages). Each 4 KB of a chunk
-     * faulted on its first touch, the kernel zeroing it: brackets' 57 MB of
-     * texts and tuples, 8% of its time on Linux */
-    if (++t_chunks[c] > HUGE_AFTER) {
-        chunk = (char *)aligned_alloc(HUGE_CHUNK, HUGE_CHUNK * 2);
-        if (chunk) {
-            madvise(chunk, HUGE_CHUNK * 2, MADV_HUGEPAGE);
-            nb = HUGE_CHUNK * 2 / block;
+        /* a thread past a megabyte of one size's blocks: chunks of 4 MB on 2 MB
+         * pages, as big blocks have (mim_big_pages). Each 4 KB of a chunk
+         * faulted on its first touch, the kernel zeroing it: brackets' 57 MB of
+         * texts and tuples, 8% of its time on Linux */
+        if (++t_chunks[c] > HUGE_AFTER) {
+            chunk = (char *)aligned_alloc(HUGE_CHUNK, HUGE_CHUNK * 2);
+            if (chunk) {
+                madvise(chunk, HUGE_CHUNK * 2, MADV_HUGEPAGE);
+                nb = HUGE_CHUNK * 2 / block;
+            }
         }
-    }
 #endif
-    if (!chunk) chunk = (char *)malloc(nb * block);
-    if (!chunk) mim_panic("out of memory");
+        if (!chunk) chunk = (char *)malloc(nb * block);
+        if (!chunk) mim_panic("out of memory");
+        t_carve[c] = chunk;
+        t_carve_end[c] = chunk + nb * block;
+    }
+    /* a part of the chunk at a time (16 KB of blocks): a chunk linked whole
+     * touched all its pages, 256 KB for each size used once, which with 24
+     * classes was a millisecond of page faults for a small program */
+    size_t nb = (size_t)(t_carve_end[c] - t_carve[c]) / block, most = 16384 / block;
+    if (most < 8) most = 8;
+    if (nb > most) nb = most;
+    char *from = t_carve[c];
+    t_carve[c] = from + nb * block;
     for (size_t i = nb; i-- > 0;) {
-        mim_val *b = (mim_val *)(chunk + i * block);
+        mim_val *b = (mim_val *)(from + i * block);
         *(mim_val **)b = h->free[c];
         h->free[c] = b;
     }
@@ -1481,7 +1536,53 @@ static int vm_find(const void *p) {
         if (g_vm[i].base == (const char *)p) return i;
     return -1;
 }
+/* Reservations let go, kept (their pages committed) for the next block
+ * that fits: a list of megabytes made again each round (`qoi` decodes
+ * into a fresh 6 MB list five times) would otherwise have every page
+ * committed and zeroed by the system anew, ~0.4 ms a megabyte on GitHub's
+ * Windows machines, where reading them again costs a tenth of that. Two
+ * at most, of VM_KEEP bytes committed or less; the larger kept. */
+#define VM_KEEPS 2
+#define VM_KEEP ((size_t)64 << 20)
+static vm_block g_vm_keep[VM_KEEPS];
+/* (under the lock) a kept reservation holding n bytes, taken: the one with
+ * the most committed, so the least is committed anew; base NULL if none */
+static vm_block vm_keep_take(size_t n) {
+    int best = -1;
+    for (int k = 0; k < VM_KEEPS; k++)
+        if (g_vm_keep[k].base && g_vm_keep[k].reserved >= n && (best < 0 || g_vm_keep[k].committed > g_vm_keep[best].committed)) best = k;
+    vm_block b = {NULL, 0, 0};
+    if (best >= 0) {
+        b = g_vm_keep[best];
+        g_vm_keep[best].base = NULL;
+    }
+    return b;
+}
 static void *vm_new(size_t n) {
+    vm_lock();
+    vm_block kept = vm_keep_take(n);
+    vm_unlock();
+    if (kept.base) {
+        size_t com = vm_round(n);
+        if (com > kept.reserved) com = kept.reserved;
+        if (com > kept.committed) {
+            if (VirtualAlloc(kept.base + kept.committed, com - kept.committed, MEM_COMMIT, PAGE_READWRITE)) kept.committed = com;
+            else {
+                VirtualFree(kept.base, 0, MEM_RELEASE);
+                kept.base = NULL;
+            }
+        }
+    }
+    if (kept.base) {
+        vm_lock();
+        if (g_vm_n < g_vm_cap) {
+            g_vm[g_vm_n++] = kept;
+            vm_unlock();
+            return kept.base;
+        }
+        vm_unlock();
+        VirtualFree(kept.base, 0, MEM_RELEASE);
+    }
     size_t res = vm_round(n > (SIZE_MAX / 4) ? n : n * 4);
     if (res < ((size_t)64 << 20)) res = (size_t)64 << 20;
     char *base = (char *)VirtualAlloc(NULL, res, MEM_RESERVE, PAGE_READWRITE);
@@ -1525,7 +1626,27 @@ static void big_free(void *p) {
     vm_lock();
     int i = vm_find(p);
     if (i >= 0) {
+        vm_block b = g_vm[i];
         g_vm[i] = g_vm[--g_vm_n];
+        /* kept in an empty place, or in place of a smaller one */
+        if (b.committed <= VM_KEEP) {
+            int at = -1;
+            for (int k = 0; k < VM_KEEPS; k++)
+                if (!g_vm_keep[k].base) {
+                    at = k;
+                    break;
+                }
+            if (at < 0)
+                for (int k = 0; k < VM_KEEPS; k++)
+                    if (g_vm_keep[k].committed < b.committed && (at < 0 || g_vm_keep[k].committed < g_vm_keep[at].committed)) at = k;
+            if (at >= 0) {
+                vm_block out = g_vm_keep[at];
+                g_vm_keep[at] = b;
+                vm_unlock();
+                if (out.base) VirtualFree(out.base, 0, MEM_RELEASE);
+                return;
+            }
+        }
         vm_unlock();
         VirtualFree(p, 0, MEM_RELEASE);
         return;
@@ -1591,13 +1712,19 @@ static void *big_realloc(void *p, size_t n) {
  * allows it (transparent huge pages, `madvise` mode): its first touch
  * faults once per 2 MB instead of once per 4 KB, each fault zeroing a page
  * (a program keeping lists of tens of megabytes spent as long in the
- * kernel as in its own code). */
+ * kernel as in its own code). From 2 MB, the block's whole mapping marked,
+ * from the 2 MB boundary at or below its start, as glibc's own
+ * `glibc.malloc.hugetlb=1` does: only the 2 MB parts the mapping holds
+ * whole are given 2 MB pages, so marking past the block costs nothing,
+ * and a mapping marked alike next to it may join it (qoi's encoded bytes
+ * of 1.5 to 3 MB and pixels grown 2, 4, 8 MB a round were all under the
+ * old 4 MB mark or only partly marked: 7,300 faults, 14 of 31 ms). */
 void mim_big_pages(void *p, size_t n) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (n < ((size_t)4 << 20)) return;
-    uintptr_t lo = ((uintptr_t)p + ((2u << 20) - 1)) & ~(uintptr_t)((2u << 20) - 1);
-    uintptr_t hi = ((uintptr_t)p + n) & ~(uintptr_t)((2u << 20) - 1);
-    if (hi > lo) madvise((void *)lo, hi - lo, MADV_HUGEPAGE);
+    if (n < ((size_t)2 << 20)) return;
+    uintptr_t lo = (uintptr_t)p & ~(uintptr_t)((2u << 20) - 1);
+    uintptr_t hi = (uintptr_t)p + n;
+    madvise((void *)lo, hi - lo, MADV_HUGEPAGE);
 #else
     (void)p;
     (void)n;
@@ -1713,7 +1840,7 @@ static inline mim_val *alloc_init(heap_state *h, mim_val *v, int dtype, int rank
 static __attribute__((noinline)) mim_val *alloc_slow(int dtype, int rank, int64_t len) {
     size_t bytes = payload_bytes(dtype, len);
     heap_state *h = &t_heap;
-    int c = size_class(bytes);
+    int c = class_of(dtype, bytes);
     mim_val *v = NULL;
     if (c >= SIZE_CLASSES) {
         if (t_loop_depth > 0) {
@@ -1741,10 +1868,13 @@ static __attribute__((noinline)) mim_val *alloc_slow(int dtype, int rank, int64_
     return alloc_init(h, v, dtype, rank, len, bytes);
 }
 
-static mim_val *alloc(int dtype, int rank, int64_t len) {
+/* (always inlined: its usual way is a few instructions, and with 24 size
+ * classes clang stopped inlining it into mim_str and the like, a call for
+ * every value made: url, http_parse and csv 4-8% more instructions) */
+static inline __attribute__((always_inline)) mim_val *alloc(int dtype, int rank, int64_t len) {
 #ifndef MIM_COUNT_RC
     size_t bytes = payload_bytes(dtype, len);
-    int c = size_class(bytes);
+    int c = class_of(dtype, bytes);
     if (__builtin_expect(c < SIZE_CLASSES, 1)) {
         heap_state *h = &t_heap;
         mim_val *v = h->free[c];
@@ -1799,7 +1929,7 @@ static inline void release_in(heap_state *h, mim_val *v) {
     else if (rc < MIM_IMMORTAL && __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0) dealloc_in(h, v);
 }
 
-static inline int holds_values(int dt) { return dt == MIM_BOXED || dt == MIM_OBJ || dt == MIM_FN || dt == MIM_MAP; }
+static inline int holds_values(int dt) { return dt == MIM_BOXED || dt == MIM_OBJ || dt == MIM_FN || dt == MIM_MAP || dt == MIM_RECS; }
 
 /* Drop a reference: 1 when it was the last. */
 static inline int drop_ref(mim_val *v) {
@@ -1823,15 +1953,15 @@ static __attribute__((noinline)) void free_block_slow(heap_state *h, mim_val *v)
      * by its length. (By its length, a stack popped back to empty gave its
      * 64-byte block to the 16-byte pool, and every stack after took a fresh
      * block from new memory: brackets' checks) */
-    if (__builtin_expect(v->desc != NULL, 0) && v->rank == 1 && dt != MIM_MAP && dt != MIM_OBJ && dt != MIM_FN && (size_t)(uintptr_t)v->desc > bytes) bytes = (size_t)(uintptr_t)v->desc;
+    if (__builtin_expect(v->desc != NULL, 0) && v->rank == 1 && dt != MIM_MAP && dt != MIM_OBJ && dt != MIM_FN && dt != MIM_RECS && (size_t)(uintptr_t)v->desc > bytes) bytes = (size_t)(uintptr_t)v->desc;
     padded_count *lc = live_of(h);
     __atomic_store_n(&lc->n, lc->n - 1, __ATOMIC_RELAXED);
 #ifdef MIM_MEMCHECK
     /* kept, marked, a while; what comes back is an older one to free now */
-    v = memcheck_hold(v, bytes, &bytes);
+    v = memcheck_hold(v, bytes, &bytes, &dt);
     if (!v) return;
 #endif
-    int c = size_class(bytes);
+    int c = class_of(dt, bytes);
     if (c < SIZE_CLASSES) {
         if (h->free_len[c] >= FREE_LIST_CAP) pool_give(h, c);
         *(mim_val **)v = h->free[c];
@@ -1850,8 +1980,8 @@ static __attribute__((noinline)) void free_block(heap_state *h, mim_val *v) {
 #ifndef MIM_MEMCHECK
     int dt = v->dtype;
     /* (a record's or closure's desc is its shape, not a room: those too) */
-    if (__builtin_expect(v->rank < 2 && dt != MIM_MAP && (v->desc == NULL || dt == MIM_OBJ || dt == MIM_FN), 1)) {
-        int c = size_class(payload_bytes(dt, v->len));
+    if (__builtin_expect(v->rank < 2 && dt != MIM_MAP && (v->desc == NULL || dt == MIM_OBJ || dt == MIM_FN || dt == MIM_RECS), 1)) {
+        int c = class_of(dt, payload_bytes(dt, v->len));
         if (__builtin_expect(c < SIZE_CLASSES && h->free_len[c] < FREE_LIST_CAP, 1)) {
             padded_count *lc = live_of(h);
             __atomic_store_n(&lc->n, lc->n - 1, __ATOMIC_RELAXED);
@@ -1876,6 +2006,21 @@ typedef struct {
 static void release_task(void *c) {
     release_job *j = (release_job *)c;
     release_all(j->items, j->n);
+}
+
+/* The handles among the fields of records stored flat (MIM_RECS) released
+ * (each through its own release: a list of records nested in a record of
+ * such a list is a level of the data, not of a chain). */
+static __attribute__((noinline)) void recs_drop(mim_val *v) {
+    const mim_desc *d = v->desc;
+    int64_t nf = d ? d->nfields : 0;
+    if (nf <= 0) return;
+    uint64_t raw = d->raw;
+    mim_val **hs = (mim_val **)v->data;
+    for (int64_t i = 0, f = 0; i < v->len; i++, f = f + 1 == nf ? 0 : f + 1) {
+        if (f < 64 && (raw >> f) & 1) continue; /* a number, not a handle */
+        if (hs[i]) mim_release(hs[i]);
+    }
 }
 
 /* Free values whose last reference is gone, and everything only they held:
@@ -1904,7 +2049,15 @@ static void release_all(mim_val **items, int64_t n) {
         mim_val *v = st[--top];
         mim_val **hs = (mim_val **)v->data;
         uint64_t raw = v->dtype == MIM_OBJ && v->desc ? v->desc->raw : 0;
-        for (int64_t i = 0; i < v->len; i++) {
+        int64_t len = v->len;
+        /* (records stored flat: their handles let go by recs_drop, none
+         * walked here; the walk of every other value stays as it was, a
+         * field counter in it cost `tree` 11% more instructions) */
+        if (__builtin_expect(v->dtype == MIM_RECS, 0)) {
+            recs_drop(v);
+            len = 0;
+        }
+        for (int64_t i = 0; i < len; i++) {
             if (i < 64 && (raw >> i) & 1) continue; /* a number, not a handle */
             mim_val *c = hs[i];
             if (!drop_ref(c)) continue;
@@ -1960,7 +2113,11 @@ static void dealloc(mim_val *v) { dealloc_in(&t_heap, v); }
 /* Give this thread's cached blocks to the shared pool (the thread ends). */
 static void free_list_drain(void) {
     heap_state *h = &t_heap;
-    for (int c = 0; c < SIZE_CLASSES; c++) pool_give(h, c);
+    for (int c = 0; c < SIZE_CLASSES; c++) {
+        /* (the rest of its chunks too, so they are not lost with it) */
+        while (t_carve[c] && t_carve[c] + sizeof(mim_val) + class_bytes[c] <= t_carve_end[c]) carve(h, c);
+        pool_give(h, c);
+    }
 }
 
 /* `let xs: [i64 × 81] = …`, a sized list longer than registers hold: its
@@ -2236,6 +2393,7 @@ static void memo_release_all(void);
 int32_t mim_rt_shutdown(int32_t leak_check) {
     fflush(stdout);
     memo_release_all(); /* rows kept for the next frame (mim_each_memo) */
+    conv_memo_clear();
     if (__atomic_load_n(&g_detached_running, __ATOMIC_ACQUIRE) > 0) leak_check = 0;
     int64_t live = 0;
     for (int i = 0; i < MAX_SLOTS; i++) live += __atomic_load_n(&g_live_slots[i].n, __ATOMIC_ACQUIRE);
@@ -4727,6 +4885,100 @@ mim_val *mim_each_own(mim_val *xs, mim_fn1 f, int32_t pure) {
     return r;
 }
 
+static void recs_retain(int64_t *f, int64_t n, uint64_t raw);
+mim_val *mim_recs_new(const mim_desc *d, int64_t n);
+
+/* `xs ¨ f` (a chain of stages, mimic_chain) over records stored flat or
+ * into them (MIM_RECS): each element a record made from its fields and
+ * handed to f; f's record's fields stored flat, or a list of records
+ * made. In place when xs is flat, held once and of the same records. */
+typedef struct {
+    mim_val *xs;
+    mim_fn1 f;
+    mim_val **out;       /* a list of records made: the handles */
+    int64_t *flat;       /* else the flat fields written */
+    const mim_desc *in, *od;
+    int own, take;       /* f consumes its record; xs's elements given away */
+} each_recs_ctx;
+
+/* n fields copied (a few: a loop, not a call of memcpy) */
+static inline void fields_copy(int64_t *d, const int64_t *s, int64_t n) {
+    for (int64_t k = 0; k < n; k++) d[k] = s[k];
+}
+
+static void each_recs_range(void *vc, int64_t lo, int64_t hi) {
+    each_recs_ctx *c = (each_recs_ctx *)vc;
+    heap_state *h = &t_heap;
+    int64_t inf = c->in ? c->in->nfields : 0, onf = c->od ? c->od->nfields : 0;
+    /* (a record f gave back and nothing else holds: the next element's) */
+    mim_val *spare = NULL;
+    for (int64_t i = lo; i < hi; i++) {
+        mim_val *r;
+        if (c->in) {
+            /* (fields moved out of a list given away, else shared) */
+            if (spare) {
+                r = spare;
+                spare = NULL;
+            } else {
+                r = alloc(MIM_OBJ, 0, inf);
+                r->desc = c->in;
+            }
+            int64_t *src = (int64_t *)c->xs->data + i * inf;
+            fields_copy((int64_t *)r->data, src, inf);
+            if (!c->take) recs_retain((int64_t *)r->data, inf, c->in->raw);
+        } else {
+            r = ((mim_val **)c->xs->data)[i];
+            if (!c->take) mim_retain(r);
+        }
+        /* (f's record is ours; the one lent to it, when it does not take
+         * it over, let go after) */
+        mim_val *q = c->f(r);
+        if (!c->own) mim_release(r);
+        if (c->flat) {
+            int64_t *d = c->flat + i * onf;
+            fields_copy(d, (const int64_t *)q->data, onf);
+            if (__atomic_load_n(&q->rc, __ATOMIC_ACQUIRE) == 1) {
+                if (c->in == c->od && !spare) spare = q;
+                else free_block(h, q);
+            } else {
+                recs_retain(d, onf, c->od->raw);
+                mim_release(q);
+            }
+        } else {
+            c->out[i] = q;
+        }
+    }
+    if (spare) free_block(h, spare);
+}
+
+mim_val *mim_each_recs(mim_val *xs, mim_fn1 f, int32_t pure, int32_t own, const mim_desc *od) {
+    need(xs, "¨ (each)");
+    int flat_in = xs->dtype == MIM_RECS;
+    int64_t n = flat_in ? (xs->desc->nfields ? xs->len / xs->desc->nfields : 0) : xs->len;
+    int held = __atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) == 1;
+    each_recs_ctx c = {xs, f, NULL, NULL, flat_in ? xs->desc : NULL, od, own, 0};
+    mim_val *out;
+    if (od && flat_in && held && xs->desc == od) {
+        /* in place: each element's fields given to f and f's put back */
+        out = xs;
+        c.take = 1;
+        c.flat = (int64_t *)xs->data;
+    } else if (od) {
+        out = mim_recs_new(od, n);
+        c.flat = (int64_t *)out->data;
+        c.take = 0;
+    } else {
+        out = alloc(MIM_BOXED, 1, n);
+        c.out = (mim_val **)out->data;
+        c.take = 0;
+    }
+    if (!flat_in && xs->dtype != MIM_BOXED) mim_panic("internal error: ¨ over records of another kind");
+    if (pure && n > 1) each_par(n, each_recs_range, &c, (void *)f);
+    else each_recs_range(&c, 0, n);
+    if (out != xs) mim_release(xs);
+    return out;
+}
+
 typedef struct {
     mim_val *xs;
     mim_val *f;
@@ -5402,6 +5654,205 @@ static int64_t int_as(int dt, const mim_val *v, int64_t k) {
     return 0;
 }
 
+/* A list handed to a parameter declared another kind (`[i64]` to `b:
+ * [u8]`) is converted at the call. Called again and again with the same
+ * list (a step function of a `settle` given the document), that was a copy
+ * of the whole list each call: quadratic (`utf8` with a `[u8]` parameter
+ * 0.55 G instructions to 170 G). The last few conversions of each thread
+ * are kept, each holding its source: a list held twice is never changed in
+ * place, so the same source is the same numbers, and the copy is handed out
+ * again. Cleared when a worker finishes its part of a job and at exit, so
+ * nothing outlives the work that made it; a list held only by its caller
+ * and an entry is let go when it is about to change in place (own_plain),
+ * so `b = push(b, x)` after handing `b` still grows it in place. */
+#define CONV_MEMO 4
+#define CONV_MEMO_MIN 32 /* (shorter lists: converting is as cheap) */
+typedef struct { mim_val *src, *conv; int32_t dtype; } conv_memo_t;
+static __thread conv_memo_t t_conv_memo[CONV_MEMO];
+static __thread int t_conv_next;
+
+/* ==== records stored flat (MIM_RECS) ==== */
+
+/* the handles among a record's n fields retained (bit i of `raw`: field i a
+ * number) */
+static void recs_retain(int64_t *f, int64_t n, uint64_t raw) {
+    for (int64_t k = 0; k < n; k++)
+        if (!(k < 64 && (raw >> k) & 1) && f[k]) mim_retain((mim_val *)f[k]);
+}
+
+/* A list of n records of descriptor d stored flat, its fields not set. */
+mim_val *mim_recs_new(const mim_desc *d, int64_t n) {
+    mim_val *v = alloc(MIM_RECS, 1, n * d->nfields);
+    v->desc = d;
+    return v;
+}
+
+/* Record r (handed over) stored as element i of the flat records at base
+ * (nf fields each): its fields moved there, r's block let go (when held
+ * elsewhere too: its handles retained, r released). */
+void mim_recs_put(int64_t *base, int64_t i, int64_t nf, mim_val *r) {
+    int64_t *d = base + i * nf;
+    fields_copy(d, (const int64_t *)r->data, nf);
+    if (__atomic_load_n(&r->rc, __ATOMIC_ACQUIRE) == 1) {
+        free_block(&t_heap, r);
+    } else {
+        recs_retain(d, nf, r->desc ? r->desc->raw : 0);
+        mim_release(r);
+    }
+}
+
+/* A record of descriptor d, its fields not set (a loop's over flat records
+ * sets them before each use). */
+mim_val *mim_recs_record(const mim_desc *d) {
+    mim_val *r = alloc(MIM_OBJ, 0, d->nfields);
+    r->desc = d;
+    return r;
+}
+
+/* A record's block (held once, its handles given away) let go. */
+void mim_recs_free_shell(mim_val *r) { free_block(&t_heap, r); }
+
+/* Each thread's record lent to a loop's function for each element of a flat
+ * list (its fields copied in, not retained), by descriptor. */
+#define RECS_SCRATCH 8
+static __thread mim_val *t_recs_scratch[RECS_SCRATCH];
+static __thread mim_val **t_recs_retired;
+static __thread int64_t t_recs_retired_n, t_recs_retired_cap;
+
+mim_val *mim_recs_scratch(const mim_desc *d) {
+    for (int k = 0; k < RECS_SCRATCH; k++)
+        if (t_recs_scratch[k] && t_recs_scratch[k]->desc == d) return t_recs_scratch[k];
+    mim_val *s = alloc(MIM_OBJ, 0, d->nfields);
+    s->desc = d;
+    memset(s->data, 0, (size_t)d->nfields * sizeof(int64_t));
+    for (int k = 0; k < RECS_SCRATCH; k++)
+        if (!t_recs_scratch[k]) {
+            t_recs_scratch[k] = s;
+            return s;
+        }
+    /* (all taken: the oldest one set aside, still lent where a loop runs,
+     * and let go with the rest) */
+    if (t_recs_retired_n == t_recs_retired_cap) {
+        int64_t cap = t_recs_retired_cap ? 2 * t_recs_retired_cap : 8;
+        mim_val **nr = (mim_val **)realloc(t_recs_retired, sizeof(mim_val *) * (size_t)cap);
+        if (!nr) mim_panic("out of memory");
+        t_recs_retired = nr;
+        t_recs_retired_cap = cap;
+    }
+    t_recs_retired[t_recs_retired_n++] = t_recs_scratch[0];
+    t_recs_scratch[0] = s;
+    return s;
+}
+
+/* A lent record the function kept (its count above 1): its handles
+ * retained, so it is a record of its own now, and the thread's reference
+ * let go; a new one to lend from now on. */
+mim_val *mim_recs_kept(mim_val *s) {
+    const mim_desc *d = s->desc;
+    for (int k = 0; k < RECS_SCRATCH; k++)
+        if (t_recs_scratch[k] == s) t_recs_scratch[k] = NULL;
+    for (int64_t k = 0; k < t_recs_retired_n; k++)
+        if (t_recs_retired[k] == s) t_recs_retired[k--] = t_recs_retired[--t_recs_retired_n];
+    recs_retain((int64_t *)s->data, s->len, d ? d->raw : 0);
+    mim_release(s);
+    return mim_recs_scratch(d);
+}
+
+/* The record to lend for the next element: s itself while only the
+ * thread holds it, a new one when the function kept it (or none yet). */
+mim_val *mim_recs_lend(mim_val *s, const mim_desc *d) {
+    return s ? mim_recs_kept(s) : mim_recs_scratch(d);
+}
+
+/* the thread's lent records let go (its part of a job done, or it ends) */
+static void recs_scratch_drop(mim_val *s) {
+    if (__atomic_load_n(&s->rc, __ATOMIC_ACQUIRE) != 1) recs_retain((int64_t *)s->data, s->len, s->desc ? s->desc->raw : 0);
+    else memset(s->data, 0, (size_t)s->len * sizeof(int64_t));
+    mim_release(s);
+}
+
+static void recs_scratch_clear(void) {
+    for (int k = 0; k < RECS_SCRATCH; k++) {
+        mim_val *s = t_recs_scratch[k];
+        if (!s) continue;
+        t_recs_scratch[k] = NULL;
+        recs_scratch_drop(s);
+    }
+    for (int64_t k = 0; k < t_recs_retired_n; k++) recs_scratch_drop(t_recs_retired[k]);
+    t_recs_retired_n = 0;
+}
+
+/* The flat records v (lent) as a list of records, each made from its
+ * fields (handles retained): for any use other than a fused loop's. */
+mim_val *mim_recs_box(mim_val *v) {
+    const mim_desc *d = v->desc;
+    int64_t nf = d->nfields, n = nf ? v->len / nf : 0;
+    mim_val *out = alloc(MIM_BOXED, 1, n);
+    for (int64_t i = 0; i < n; i++) {
+        mim_val *r = alloc(MIM_OBJ, 0, nf);
+        r->desc = d;
+        memcpy(r->data, (int64_t *)v->data + i * nf, (size_t)nf * sizeof(int64_t));
+        recs_retain((int64_t *)r->data, nf, d->raw);
+        ((mim_val **)out->data)[i] = r;
+    }
+    return out;
+}
+
+static void recs_scratch_clear(void);
+static void conv_memo_clear(void) {
+    recs_scratch_clear();
+    for (int k = 0; k < CONV_MEMO; k++) {
+        if (t_conv_memo[k].src) {
+            mim_val *a = t_conv_memo[k].src, *b = t_conv_memo[k].conv;
+            t_conv_memo[k].src = t_conv_memo[k].conv = NULL;
+            mim_release(b);
+            mim_release(a);
+        }
+    }
+}
+
+/* xs held by an entry: the entry let go (its copy released), 1; else 0 */
+static int conv_memo_drop(const mim_val *xs) {
+    if (xs->len < CONV_MEMO_MIN) return 0;
+    for (int k = 0; k < CONV_MEMO; k++) {
+        if (t_conv_memo[k].src == xs) {
+            mim_val *a = t_conv_memo[k].src, *b = t_conv_memo[k].conv;
+            t_conv_memo[k].src = t_conv_memo[k].conv = NULL;
+            mim_release(b);
+            mim_release(a);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+mim_val *mim_vec_as(mim_val *v, int32_t dtype);
+mim_val *mim_vec_as_memo(mim_val *v, int32_t dtype) {
+    if (!v || v->rank < 1 || v->len < CONV_MEMO_MIN) return mim_vec_as(v, dtype);
+    for (int k = 0; k < CONV_MEMO; k++) {
+        if (t_conv_memo[k].src == v && t_conv_memo[k].dtype == dtype) {
+            mim_retain(t_conv_memo[k].conv);
+            return t_conv_memo[k].conv;
+        }
+    }
+    mim_val *r = mim_vec_as(v, dtype); /* (stops the program on a number that does not fit, as before) */
+    if (r == v || !r) return r;
+    conv_memo_t *e = &t_conv_memo[t_conv_next];
+    t_conv_next = (t_conv_next + 1) % CONV_MEMO;
+    if (e->src) {
+        mim_val *a = e->src, *b = e->conv;
+        e->src = e->conv = NULL;
+        mim_release(b);
+        mim_release(a);
+    }
+    mim_retain(v);
+    mim_retain(r);
+    e->src = v;
+    e->conv = r;
+    e->dtype = dtype;
+    return r;
+}
+
 static mim_val *cplx_vec_as(mim_val *v, int32_t dtype);
 mim_val *mim_vec_as(mim_val *v, int32_t dtype) {
     if (IS_CPLX(dtype) && v && v->rank >= 1 && v->dtype != dtype) return cplx_vec_as(v, dtype);
@@ -5414,6 +5865,21 @@ mim_val *mim_vec_as(mim_val *v, int32_t dtype) {
         int64_t n = v->len;
         mim_val *r = alloc(dtype, v->rank, n);
         if (v->rank >= 2) set_shape(r, v->rank, SHAPE(v));
+        /* i64s to bytes (the compiler's lists proven bytes, a declared
+         * `[u8]`): every value checked at once (their bits or'd: none
+         * above 255, none negative), then narrowed, both loops vectorised;
+         * a value that does not fit goes the element-by-element way below,
+         * which stops the program naming it */
+        if (dtype == MIM_U8 && v->dtype == MIM_I64) {
+            const int64_t *x = (const int64_t *)v->data;
+            uint64_t all = 0;
+            for (int64_t k = 0; k < n; k++) all |= (uint64_t)x[k];
+            if (all <= 255) {
+                uint8_t *o = (uint8_t *)r->data;
+                for (int64_t k = 0; k < n; k++) o[k] = (uint8_t)x[k];
+                return r;
+            }
+        }
         for (int64_t k = 0; k < n; k++) {
             if (dtype == MIM_F32) ((float *)r->data)[k] = (float)getf(v, k);
             else if (v->dtype == MIM_BOOL || (!IS_FLOAT(v->dtype) && holds_dt(dtype, v->dtype))) seti(r, k, geti(v, k));

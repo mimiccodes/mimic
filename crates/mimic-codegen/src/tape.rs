@@ -32,6 +32,13 @@ use inkwell::values::{AsValueRef, FunctionValue, InstructionOpcode, InstructionV
 use std::collections::{HashMap, HashSet};
 
 const GET: &str = "mim.list.get.";
+
+/// Whether one block may hand a web's phis the same constant list on more
+/// than one edge (`MIMIC_TAPE_EDGES=0`: not, as before, to compare).
+fn same_const_edges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_TAPE_EDGES").as_deref() != Ok("0"))
+}
 const PUT: &str = "mim.list.put.";
 
 type K = usize;
@@ -412,13 +419,23 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
             }
         }
-        // two constants stored at the end of one block
-        let mut seen = HashSet::new();
-        for (b, _) in &const_in {
-            if !seen.insert(*b) {
-                return Ok(false);
+        // two constants stored at the end of one block: not unless they are
+        // the same one, stored once (a block reaching the web's phi by more
+        // than one edge, as a `switch` whose cases go to one block does, or
+        // reaching two of them with the same list: `vm`'s loop, peeled by
+        // LLVM when nothing in it calls out, entered with its empty stack
+        // from one block on two edges)
+        let mut seen: HashMap<usize, K> = HashMap::new();
+        for (b, c) in &const_in {
+            match seen.get(b) {
+                Some(k) if *k != key(*c) || !same_const_edges() => return Ok(false),
+                _ => {
+                    seen.insert(*b, key(*c));
+                }
             }
         }
+        let mut stored = HashSet::new();
+        const_in.retain(|(b, _)| stored.insert(*b));
         if phis.iter().any(|p| p.len() > 1) {
             return Ok(false);
         }

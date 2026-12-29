@@ -1,0 +1,12 @@
+[]
+true
+["children 0.3 0 changed"]
+true
+["remove 0 4 ","insert 0 4 <button data-p=\"0.4\" type=\"button\" data-key=\"k40\" data-e=\"click\">item 4</button>"]
+true
+["children 0 0 <button data-p=\"0.0\" type=\"button\" data-key=\"k0\" data-e=\"click\">item 0</button><button data-p=\"0.1\" type=\"button\" data-key=\"k2\" data-e=\"click\">item 2</button><button data-p=\"0.2\" type=\"button\" data-key=\"k1\" data-e=\"click\">item 1</button><button data-p=\"0.3\" type=\"button\" data-key=\"k3\" data-e=\"click\">item 3</button><button data-p=\"0.4\" type=\"button\" data-key=\"k4\" data-e=\"click\">item 4</button><button data-p=\"0.5\" type=\"button\" data-key=\"k5\" data-e=\"click\">item 5</button>"]
+true
+["remove 0 5 ","insert 0 5 <button data-p=\"0.5\" type=\"button\" data-key=\"k7\" data-e=\"click\">seven</button>"]
+true
+[]
+true

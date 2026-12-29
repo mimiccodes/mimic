@@ -2307,6 +2307,46 @@ fn codegen_and_link(
     }
 }
 
+/// The variables the compiler reads that change the code it makes: each is
+/// part of a build's key, so a build with another value is made anew, never
+/// taken from the cache. Every `MIMIC_…` variable the compiler's crates read
+/// must be here (`code_switches_complete` checks).
+const CODE_SWITCHES: &[&str] = &[
+    "MIMIC_IR",
+    "MIMIC_IR_ONLY",
+    "MIMIC_IR_UNIONS",
+    "MIMIC_IR_STD_UNIONS",
+    "MIMIC_IR_RECSHAPE",
+    "MIMIC_IR_EMBED_ALL",
+    "MIMIC_KIND_CHECK",
+    "MIMIC_TAPE_EDGES",
+    "MIMIC_COMPLEX_MAPS",
+    "MIMIC_MATRIX_FUSION",
+    "MIMIC_IR_SIZED_MAPS",
+    "MIMIC_RESHAPE_TAKE",
+    "MIMIC_U64_KERNELS",
+    "MIMIC_IR_TEXT_VIEWS",
+    "MIMIC_IR_F32",
+    "MIMIC_IR_COMPLEX",
+    "MIMIC_IR_DYN",
+    "MIMIC_IR_BRANCH_PARTS",
+    "MIMIC_INLINE",
+    "MIMIC_INLINE_STEPS",
+    "MIMIC_PARTS_STATES",
+    "MIMIC_REG_LOOPS",
+    "MIMIC_STOP_BRANCHES",
+    "MIMIC_BYTE_VIEWS",
+    "MIMIC_LIST_VIEWS",
+    "MIMIC_ASSOC",
+    "MIMIC_ELEMS",
+    "MIMIC_BYTE_LISTS",
+    "MIMIC_MEMO",
+    "MIMIC_COUNT_RC",
+    "MIMIC_DEBUG_CPU",
+    "MIMIC_DEBUG_DISABLE",
+    "MIMIC_LLVM_KEEP",
+];
+
 /// What a build's output depends on, as one key: every source file, the C
 /// declarations imported from headers, the C sources compiled with it, the
 /// profile, the target and CPU, the project's link settings, and this
@@ -2332,7 +2372,7 @@ fn build_key(input: &Input, p: &Program, profile: &Profile, target: &Target, cpu
         text.push_str(&format!("{:?}{:?}", pr.manifest.ffi_link, pr.manifest.ffi_search));
     }
     // switches that change the code made (the IR, parts turned off for tests)
-    for v in ["MIMIC_IR", "MIMIC_IR_ONLY", "MIMIC_DEBUG_DISABLE", "MIMIC_COUNT_RC", "MIMIC_INLINE", "MIMIC_LLVM_KEEP"] {
+    for v in CODE_SWITCHES {
         text.push_str(&format!("|{v}={}", std::env::var(v).unwrap_or_default()));
     }
     let exe = std::env::current_exe().ok().and_then(|e| fs::metadata(e).ok());
@@ -2578,6 +2618,29 @@ pub fn build_net(file: &Path, release: bool) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod std_tests {
+    /// Every `MIMIC_…` variable the compiler's crates read is a part of the
+    /// build's key ([`super::CODE_SWITCHES`]): a switch left out made a
+    /// build with it on come from the cache of one with it off.
+    #[test]
+    fn code_switches_complete() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut missing = Vec::new();
+        for krate in ["mimic-ir", "mimic-codegen", "mimic-check", "mimic-net"] {
+            let Ok(dir) = std::fs::read_dir(root.join(krate).join("src")) else { continue };
+            for f in dir.flatten() {
+                let src = std::fs::read_to_string(f.path()).unwrap_or_default();
+                for (k, _) in src.match_indices("(\"MIMIC_") {
+                    let name: String = src[k + 2..].chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect();
+                    let call = &src.as_bytes()[k.saturating_sub(8)..k];
+                    if (call.ends_with(b"var") || call.ends_with(b"var_os")) && !super::CODE_SWITCHES.contains(&name.as_str()) {
+                        missing.push(format!("{name} ({})", f.path().display()));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "variables the compiler reads, not in the build's key: {missing:?}");
+    }
+
     use super::*;
 
     /// Programs skip checking the standard library's own function bodies;

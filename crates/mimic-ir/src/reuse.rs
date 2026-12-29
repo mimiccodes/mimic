@@ -140,7 +140,7 @@ fn sweep(r: &mut Region, uses: &HashMap<Val, usize>) -> bool {
 /// A number or truth value (what reuse gives again; a value on the heap
 /// has references to count).
 fn plain(t: Ty) -> bool {
-    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_))
+    matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_))
 }
 
 impl Cx<'_> {
@@ -312,7 +312,7 @@ pub(crate) fn rename(op: &mut Op, m: &HashMap<Val, Val>) {
                 tree(a, g);
                 tree(b, g);
             }
-            crate::Tree::Un(_, a) => tree(a, g),
+            crate::Tree::Un(_, a) | crate::Tree::Narrow(_, a) => tree(a, g),
             crate::Tree::Ast { uses, .. } => uses.iter_mut().for_each(|u| g(&mut u.1)),
         }
     }

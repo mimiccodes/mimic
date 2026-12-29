@@ -55,11 +55,13 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(f)
     }
 
-    /// The bytes a view reads made a list of their own (owned).
-    pub(crate) fn bview_made(&mut self, base: V<'ctx>, off: V<'ctx>, len: V<'ctx>) -> R<V<'ctx>> {
+    /// The elements a view reads made a list of their own (owned), of the
+    /// list's type `t` (bytes, or another kind of number).
+    pub(crate) fn bview_made(&mut self, base: V<'ctx>, off: V<'ctx>, len: V<'ctx>, t: Ty) -> R<V<'ctx>> {
         let b = self.boxed(base)?;
         let (o, n) = (self.to_i64(off)?, self.to_i64(len)?);
-        let r = self.call_rt_ptr("mim_bytes_part", &[self.basic(b).into(), o.into(), n.into()])?;
+        let f = if mimic_ir::views::bytes(t) { "mim_bytes_part" } else { "mim_list_part" };
+        let r = self.call_rt_ptr(f, &[self.basic(b).into(), o.into(), n.into()])?;
         self.drop_tmp(b)?;
         Ok(r)
     }
@@ -95,13 +97,14 @@ impl<'ctx> Cg<'ctx, '_> {
             V::P(p, true) if !m => V::P(p, false),
             x => x,
         };
+        let tys: Vec<Ty> = (0..n).map(|j| k.as_ref().and_then(|k| k.1.get(j).copied()).unwrap_or(Ty::Arr(El::U8, 0))).collect();
         if !serve {
             // each view made a list, lent to the ordinary function
             let mut args = Vec::new();
             let mut made = Vec::new();
             for j in 0..n {
                 if views[j] {
-                    let c = self.bview_made(a[j], parts[j].0, parts[j].1)?;
+                    let c = self.bview_made(a[j], parts[j].0, parts[j].1, tys[j])?;
                     made.push(c);
                     args.push(match c {
                         V::P(p, _) => V::P(p, false),
@@ -153,12 +156,12 @@ impl<'ctx> Cg<'ctx, '_> {
         let mut argv: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
         let mut made = Vec::new();
         let mut q = n as u32;
-        for j in 0..n {
+        for (j, &pt) in s.params.iter().enumerate() {
             let p = fv.get_nth_param(j as u32).ok_or("internal compiler error: a parameter missing")?;
             if mask.get(j).copied().unwrap_or(false) {
                 let (o, l) = (fv.get_nth_param(q).unwrap().into_int_value(), fv.get_nth_param(q + 1).unwrap().into_int_value());
                 q += 2;
-                let c = self.bview_made(V::P(p.into_pointer_value(), false), V::I(o), V::I(l))?;
+                let c = self.bview_made(V::P(p.into_pointer_value(), false), V::I(o), V::I(l), pt)?;
                 if consumed.get(j).copied().unwrap_or(false) {
                     // (taken over by the ordinary version)
                     argv.push(self.basic(c).into());

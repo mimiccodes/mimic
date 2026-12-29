@@ -1,0 +1,22 @@
+// expect-panic: out of bounds for
+module main
+
+// a view of a list of numbers handed to a function that only reads it
+// still checks its own bounds there, not those of the list it reads
+
+fn at(xs: [f64], i: i64) -> f64 {
+    xs[i]
+}
+
+fn third(xs: [f64]) -> f64 {
+    at(xs, 2)
+}
+
+fn first_two(xs: [f64]) -> f64 {
+    third(xs[0 ‥ 2])
+}
+
+fn main() {
+    let xs = ⍳ 300 ¨ (i => i / 2.0)
+    print(first_two(xs))
+}

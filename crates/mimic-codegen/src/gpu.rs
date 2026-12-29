@@ -155,6 +155,8 @@ impl Tr {
                     _ => return None,
                 }
             }
+            // (u64's unsigned operations: not on the GPU)
+            Node::Bin(op, a, b) if crate::fuse::u64_op(*op) && (crate::fuse::u64_node(a) || crate::fuse::u64_node(b)) => return None,
             Node::Bin(op, a, b) => {
                 let (x, tx) = self.node(a, ix)?;
                 let (y, ty) = self.node(b, ix)?;
@@ -227,7 +229,7 @@ impl Tr {
                     _ => return None,
                 }
             }
-            Node::Apply { .. } | Node::LeafObj(_) => return None,
+            Node::Apply { .. } | Node::LeafObj(_) | Node::LeafRecs(..) | Node::Trans(..) | Node::RowRed(..) => return None,
         })
     }
 
@@ -321,7 +323,7 @@ pub(crate) fn why_not(root: &Node, out: El) -> String {
             Node::Leaf(_, el) if !matches!(el, El::F32 | El::I32 | El::I64 | El::Bool) => {
                 Some(format!("it reads a list of {} (kernels read lists of f32, i32, i64 and truth values; f64 is not on every GPU)", el_name(*el)))
             }
-            Node::LeafObj(_) => Some("it reads records (kernels work on lists of numbers)".into()),
+            Node::LeafObj(_) | Node::LeafRecs(..) => Some("it reads records (kernels work on lists of numbers)".into()),
             Node::Scalar(_, t) if !matches!(t, Ty::I64 | Ty::Bool | Ty::F64) => Some(format!("it uses a value of type {t} computed before the loop")),
             Node::Apply { f, pt, rt, msl: None, .. } => {
                 // (a lambda has an internal name: "its function")
@@ -335,6 +337,7 @@ pub(crate) fn why_not(root: &Node, out: El) -> String {
                     )
                 })
             }
+            Node::Trans(..) | Node::RowRed(..) => Some("it reads a matrix transposed or reduces its rows (kernels read lists element by element)".into()),
             Node::Apply { arg, .. } | Node::Un(_, arg) | Node::Narrow(_, arg) | Node::Rev(_, arg) | Node::Shift(_, arg) => walk(arg),
             Node::Bin(_, a, b) => walk(a).or_else(|| walk(b)),
             Node::Sel(c, a, b) => walk(c).or_else(|| walk(a)).or_else(|| walk(b)),

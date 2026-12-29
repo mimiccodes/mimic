@@ -223,6 +223,16 @@ pub fn plan(p: &Program, settings: &Settings) -> R<Vec<Decision>> {
     r.map(|_| log)
 }
 
+/// Turns the record fields stored as bytes off when a compile ends, however
+/// it ends.
+struct ByteFieldsOff<'a>(&'a Program);
+
+impl Drop for ByteFieldsOff<'_> {
+    fn drop(&mut self) {
+        types::set_byte_fields(self.0, &HashSet::new());
+    }
+}
+
 pub fn compile(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>, net_out: Option<&Path>) -> R<Vec<std::path::PathBuf>> {
     compile_inner(p, settings, obj, ir, net_out, false)
 }
@@ -334,15 +344,170 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     for f in &c_exports {
         roots.push((*f, vec![Ty::Dyn; p.fns[*f].arity()]));
     }
+    // (a net definition's native fallback calls the versions typed code
+    // made, `dispatch_thunk`: every parameter declared, the declared one,
+    // its arguments converted; else the one whose kinds the arguments have.
+    // A dynamic version only where dynamic code calls the function)
     for f in plan.def_index.keys() {
-        roots.push((*f, vec![Ty::Dyn; p.fns[*f].arity()]));
+        if let Some(k) = declared_key(p, *f) {
+            roots.push(k);
+        }
     }
+    let t_infer = std::time::Instant::now();
     let tinfo = types::infer(p, &roots);
+    let t_infer = t_infer.elapsed();
     if let Some(e) = tinfo.errors.first() {
         return Err(format!("type error: {}", e.diag.msg));
     }
-    let specs: HashMap<Key, Rc<Spec>> = tinfo.specs.into_iter().map(|(k, s)| (k, Rc::new(s))).collect();
-    let elems = if settings.opt_level >= 2 { elems::analyse(p, &specs) } else { elems::Elems::default() };
+    let mut specs: HashMap<Key, Rc<Spec>> = tinfo.specs.into_iter().map(|(k, s)| (k, Rc::new(s))).collect();
+    let mut elems = if settings.opt_level >= 2 { elems::analyse(p, &specs) } else { elems::Elems::default() };
+    // (record fields stored as bytes, below: for this compile only)
+    let _byte_fields = ByteFieldsOff(p);
+    // lists of whole numbers proven to hold bytes only: typed `[u8]` for
+    // this compile (stored as bytes, read as the same numbers), by a second
+    // inference, run only when there are some (MIMIC_BYTE_LISTS=0: none)
+    if settings.opt_level >= 2 && std::env::var("MIMIC_BYTE_LISTS").map_or(true, |v| v != "0") {
+        let mut slots = elems.byte_slots(p, &specs);
+        if std::env::var("MIMIC_ELEMS").is_ok() {
+            eprintln!(
+                "mimic: byte lists: {} lets, parameters {:?}, results {:?}, result parts {:?}, fields {:?}",
+                slots.lets.len(),
+                slots.params.iter().map(|(f, i)| format!("{}#{i}", p.fn_path(*f).join("::"))).collect::<Vec<_>>(),
+                slots.rets.iter().map(|f| p.fn_path(*f).join("::")).collect::<Vec<_>>(),
+                slots.ret_parts.iter().map(|(f, j)| format!("{}.{j}", p.fn_path(*f).join("::"))).collect::<Vec<_>>(),
+                slots.fields.iter().map(|(t, k)| format!("{}.{k}", p.types[*t as usize].name)).collect::<Vec<_>>()
+            );
+        }
+        // (six times at most: a function the bytes made less typed, a
+        // list of bytes met by one of i64 in a `concat`, has its slots
+        // dropped, and so does a parameter, result, field or result part
+        // that converts)
+        for _ in 0..6 {
+            if slots.is_empty() {
+                break;
+            }
+            // (lists written out that are all a slot is handed: made as
+            // its bytes, for the slots still kept)
+            slots.literals = elems::slot_literals(p, &specs, &slots);
+            let t_again = std::time::Instant::now();
+            let again = types::infer_with_bytes(p, &roots, slots.clone());
+            if std::env::var("MIMIC_ELEMS").is_ok() {
+                eprintln!("mimic: byte lists: inference {:.1} ms, again {:.1} ms", t_infer.as_secs_f64() * 1e3, t_again.elapsed().as_secs_f64() * 1e3);
+            }
+            if !again.errors.is_empty() {
+                break;
+            }
+            // (by function: a specialisation's key changes with its
+            // parameters' types)
+            let dynamic = |s: &Spec| s.exprs.values().filter(|t| matches!(t, Ty::Dyn | Ty::Arr(El::Dyn, _))).count();
+            let mut before: HashMap<mimic_check::FnId, usize> = HashMap::new();
+            for (k, s) in &specs {
+                *before.entry(k.0).or_default() += dynamic(s);
+            }
+            let mut after: HashMap<mimic_check::FnId, usize> = HashMap::new();
+            for (k, s) in &again.specs {
+                *after.entry(k.0).or_default() += dynamic(s);
+            }
+            let worse_fns: HashSet<mimic_check::FnId> = after.iter().filter(|(f, n)| **n > before.get(*f).copied().unwrap_or(0)).map(|(f, _)| *f).collect();
+            let worse: Vec<&Key> = specs.keys().filter(|k| worse_fns.contains(&k.0)).collect();
+            if worse_fns.is_empty() {
+                // a parameter, result or `let` handed a list not made as
+                // bytes converts it, at every call for the first two
+                // (`[c]` returned, made of i64s), and a value made for a
+                // slot can lose its quicker way (a `flatten` joined at its
+                // size grown piece by piece instead): no slot
+                let again: HashMap<Key, Rc<Spec>> = again.specs.into_iter().map(|(k, s)| (k, Rc::new(s))).collect();
+                let mut converting = false;
+                for (c, k, e) in elems::crossings(p, &again) {
+                    let slotted = match c {
+                        elems::Cross::Param(f, i) => slots.params.contains(&(f, i)),
+                        elems::Cross::Ret(f) => slots.rets.contains(&f),
+                        elems::Cross::Let(st) => slots.lets.contains(&st),
+                        elems::Cross::RetPart(f, j) => slots.ret_parts.contains(&(f, j)),
+                        elems::Cross::Field(t, j) => slots.fields.contains(&(t, j)),
+                    };
+                    let given = again.get(&k).and_then(|s| s.exprs.get(&e)).copied();
+                    let bytes = match c {
+                        // (the tuple returned: its part)
+                        elems::Cross::RetPart(_, j) => match given {
+                            Some(Ty::Tup(t)) => matches!(types::tuple_elems(t).get(j), Some(Ty::Arr(El::U8, _))),
+                            // (the part of a tuple written out)
+                            g => matches!(g, Some(Ty::Arr(El::U8, _))),
+                        },
+                        _ => matches!(given, Some(Ty::Arr(El::U8, _))),
+                    };
+                    // (a `concat` or `push` typed bytes handed where no
+                    // bytes are wanted: not typed so, `ByteSlots::concats`)
+                    if !slotted && bytes && slots.concats.remove(&e) {
+                        converting = true;
+                    }
+                    if slotted && !bytes {
+                        if std::env::var("MIMIC_ELEMS").is_ok() {
+                            eprintln!("mimic: byte lists: {c:?} given {} in {}", given.map_or("?".into(), |t| types::show(p, t)), p.fn_path(k.0).join("::"));
+                        }
+                        converting = true;
+                        match c {
+                            elems::Cross::RetPart(f, j) => {
+                                slots.ret_parts.remove(&(f, j));
+                            }
+                            elems::Cross::Field(t, j) => {
+                                slots.fields.remove(&(t, j));
+                            }
+                            elems::Cross::Param(f, i) => {
+                                slots.params.remove(&(f, i));
+                            }
+                            elems::Cross::Ret(f) => {
+                                slots.rets.remove(&f);
+                            }
+                            elems::Cross::Let(st) => {
+                                slots.lets.remove(&st);
+                            }
+                        }
+                    }
+                }
+                // (and one read where numbers of eight bytes are stored)
+                for (c, k, e) in elems::outflows(p, &again, &slots.fields) {
+                    if !matches!(again.get(&k).and_then(|s| s.exprs.get(&e)), Some(Ty::Arr(El::U8, _))) {
+                        continue;
+                    }
+                    let dropped = match c {
+                        elems::Cross::Param(f, i) => slots.params.remove(&(f, i)),
+                        elems::Cross::Ret(f) => slots.rets.remove(&f),
+                        elems::Cross::Let(st) => slots.lets.remove(&st),
+                        elems::Cross::RetPart(..) | elems::Cross::Field(..) => false,
+                    };
+                    converting |= dropped;
+                }
+                if converting {
+                    continue;
+                }
+                specs = again;
+                // (the fields stay bytes for the code made from these types)
+                types::set_byte_fields(p, &slots.fields);
+                elems = elems::analyse(p, &specs);
+                break;
+            }
+            if std::env::var("MIMIC_ELEMS").is_ok() {
+                eprintln!("mimic: byte lists: less typed: {:?}", worse_fns.iter().map(|f| p.fn_path(*f).join("::")).collect::<Vec<_>>());
+            }
+            for k in worse {
+                if let Some(s) = specs.get(k) {
+                    slots.lets.retain(|l| !s.lets.contains_key(l));
+                }
+                slots.params.retain(|(f, _)| *f != k.0);
+                slots.rets.remove(&k.0);
+                slots.ret_parts.retain(|(f, _)| *f != k.0);
+                // (fields: any function may read them; all dropped)
+                slots.fields.clear();
+                // (and the functions it calls with a list of bytes)
+                for c in specs.get(k).map(|s| s.calls.values().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+                    slots.rets.remove(&c.0);
+                    slots.params.retain(|(f, _)| *f != c.0);
+                    slots.ret_parts.retain(|(f, _)| *f != c.0);
+                }
+            }
+        }
+    }
 
     let main_file = p.files.iter().find(|f| f.package == p.root_package).map(|f| f.path.clone()).unwrap_or_else(|| "main.mim".into());
     let dbg = settings.debug_info.then(|| dbg::Dbg::new(&module, &ctx, &main_file, settings.opt_level >= 2));
@@ -400,8 +565,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         tail_calls: HashMap::new(),
         tail_fns: std::collections::HashSet::new(),
         kernels: Vec::new(),
-        ir_exit_top: 0,
+        ir_exit_top: Vec::new(),
         reg_lists: std::collections::HashMap::new(),
+        reg_bytes: std::collections::HashSet::new(),
         in_assoc: false,
         ir_index: None,
         ir_ranges: std::collections::HashMap::new(),
@@ -430,6 +596,19 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         elems,
         elem_slots: HashMap::new(),
         ir_elems: HashMap::new(),
+        ir_tuple_elems: HashMap::new(),
+        reg_u8: false,
+        recs_out: None,
+        recs_made: false,
+        recs_store: None,
+        record_into: None,
+        recs_into_fn: None,
+        recs_into: None,
+        recs_slots: HashMap::new(),
+        ir_seeds: HashMap::new(),
+        ir_unmade: HashMap::new(),
+        ir_recs: HashSet::new(),
+        ast_elems: std::cell::RefCell::new(Vec::new()),
         const_slots: HashMap::new(),
         ir_consts: HashMap::new(),
         ir_rows: HashMap::new(),
@@ -1050,12 +1229,15 @@ struct Cg<'ctx, 'p> {
     /// The IR region of `main`'s body while it is compiled (its address):
     /// what an expression there is handed is not released after it either,
     /// as main's own values are not (the process exits next)
-    ir_exit_top: usize,
+    ir_exit_top: Vec<usize>,
     /// IR values of lists of i64 a loop keeps held once with their length
     /// and room in registers (see mimic_ir::list_in_registers): the list,
     /// its length (the header's is behind until the loop ends or the
     /// runtime is called) and its room in bytes
     reg_lists: std::collections::HashMap<u32, (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)>,
+    /// those of `reg_lists` that are lists of bytes (the code generator's,
+    /// proven bytes): their elements one byte each (`reg_u8`)
+    reg_bytes: std::collections::HashSet<u32>,
     /// Compiling a gathering loop's kernel (assoc.rs): loops inside it run
     /// in place.
     in_assoc: bool,
@@ -1131,6 +1313,40 @@ struct Cg<'ctx, 'p> {
     elem_slots: HashMap<PointerValue<'ctx>, range::Range>,
     /// an IR list value → the range of its numbers
     ir_elems: HashMap<u32, range::Range>,
+    /// While a map's body's range is worked out from its syntax (ir.rs
+    /// `tree_range`): the ranges of the numbers of the IR's lists it reads,
+    /// by name (range.rs `elems_of`)
+    ast_elems: std::cell::RefCell<Vec<(String, range::Range)>>,
+    /// an IR tuple value → the range of the numbers of each list part
+    ir_tuple_elems: HashMap<u32, Vec<Option<range::Range>>>,
+    /// While a record's field of bytes kept in registers is changed (ir.rs
+    /// `reg_with`): the list kept in registers is of bytes, not of i64
+    reg_u8: bool,
+    /// Lists of records stored flat (runtime MIM_RECS, fuse.rs): the `¨`
+    /// (by expression) that may make one, whether it did, the number of
+    /// fields of each record while its loop stores them, the variables'
+    /// slots holding one (→ record type), and IR values that are one
+    recs_out: Option<usize>,
+    recs_made: bool,
+    recs_store: Option<u64>,
+    /// a record literal (by expression) written straight into these
+    /// fields of records stored flat (`Cg::lambda_into`), not made
+    record_into: Option<(usize, PointerValue<'ctx>)>,
+    /// a map making records stored flat: its function's version writing
+    /// each record into its place (`Cg::lambda_into`), by the function's
+    /// name; while the kernel is made, the version and the fields of each
+    recs_into_fn: Option<(String, String)>,
+    recs_into: Option<(String, u64)>,
+    recs_slots: HashMap<PointerValue<'ctx>, usize>,
+    /// a record only starting a loop that keeps it in registers, not
+    /// made (`Cg::seed_unmade`): its fields' values, by the record's IR
+    /// value, for the loop to start from
+    ir_seeds: HashMap<u32, Vec<V<'ctx>>>,
+    /// such a loop's last record, not made either: its fields in
+    /// registers (each list's length written into its header), read by
+    /// field and dropped, by the loop's IR value
+    ir_unmade: HashMap<u32, ir::RegRec<'ctx>>,
+    ir_recs: HashSet<u32>,
     /// a list variable's slot → its numbers, when it is a literal of
     /// numbers written out (`let g = [1 4 6 4 1]`): range.rs reads an
     /// element at a place known when compiling as that number
@@ -1582,6 +1798,12 @@ fn tuple_takes(name: &str, body: &Expr) -> Vec<usize> {
     out
 }
 
+/// The runtime allocator's size classes (`SIZE_CLASSES` in mimic_rt.c,
+/// the length of `heap_state`'s two arrays), and how many of them, 16
+/// bytes apart up to 256, the inline allocator serves (`INLINE_CLASSES`).
+const SIZE_CLASSES: u32 = 24;
+const INLINE_CLASSES: u64 = 16;
+
 /// A list in registers this long or longer, read at an index known only
 /// when running, is read through a stack slot (a store of the list, one
 /// load) rather than a select per element: vm's 16-slot stack 0.18 s to
@@ -1597,11 +1819,36 @@ const DYN_IN_MEMORY: u32 = 8;
 /// keep it (`lend_on_stack`): a longer one is made on the heap.
 const LEND_SHORT: u64 = 64;
 
+/// Whether typed reads check their list's kind (`MIMIC_KIND_CHECK=0`: not,
+/// in an optimised build, to measure). Every list of numbers is the kind
+/// its type says (#542, #544), and `vm`'s stack keeps its stack slot
+/// without the check (tape.rs), but dropping it changes which loops LLVM
+/// unswitches: `regex`'s state loop keeps a test it hoisted out with the
+/// check (+6% instructions, +5% on Linux).
+fn kind_checks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_KIND_CHECK").as_deref() != Ok("0"))
+}
+
 fn fixed(t: Ty) -> Option<(El, u32)> {
     match t {
         Ty::Arr(el, n) if types::reg_el(el) && n > 0 && n as usize <= types::MAX_FIXED => Some((el, n)),
         _ => None,
     }
+}
+
+/// The version of `fid` for its declared parameter types, when every
+/// parameter is declared with a type known when compiling (no type
+/// parameter, nothing dynamic): numbers, truth values, text and lists of
+/// numbers, truth values or bytes.
+fn declared_key(p: &mimic_check::Program, fid: usize) -> Option<Key> {
+    let FnKind::User(d) = &p.fns[fid].kind else { return None };
+    if d.params.is_empty() {
+        return None;
+    }
+    let m = p.fns[fid].module;
+    let tys = d.params.iter().map(|prm| prm.ty.as_ref().and_then(|t| types::ann_in(p, m, t))).collect::<Option<Vec<Ty>>>()?;
+    tys.iter().all(|t| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::Arr(El::I64 | El::F64 | El::Bool | El::U8 | El::Char, 0))).then_some((fid, tys))
 }
 
 fn ty_suffix(tys: &[Ty]) -> String {
@@ -1963,6 +2210,16 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// Release a value: short numeric vectors held once go straight back to
     /// this thread's free list, inline; everything else through mim_release.
+    /// [`Self::release`] of a value the type says is a list of bytes: held
+    /// once, given back without the runtime (`_mimic_release_bytes`).
+    pub(crate) fn release_bytes(&self, p: PointerValue<'ctx>) -> R<()> {
+        if self.heap_ok() {
+            self.b.build_call(self.release_bytes_fn(false), &[p.into()], "").s()?;
+            return Ok(());
+        }
+        self.release(p)
+    }
+
     fn release(&self, p: PointerValue<'ctx>) -> R<()> {
         // (this thread's heap fetched inside, only when it frees)
         match self.heap_ok() {
@@ -2168,8 +2425,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     let Ok(c) = CallSiteValue::try_from(i) else { continue };
                     match names(&c).as_deref() {
                         Some("mim_heap") => heaps.push(i),
-                        Some("_mimic_release") => releases.push((i, false)),
-                        Some("_mimic_release_rows") => releases.push((i, true)),
+                        Some("_mimic_release") => releases.push((i, 0)),
+                        Some("_mimic_release_rows") => releases.push((i, 1)),
+                        Some("_mimic_release_bytes") => releases.push((i, 2)),
                         _ => {}
                     }
                 }
@@ -2190,9 +2448,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 i.replace_all_uses_with(&hi);
                 i.erase_from_basic_block();
             }
-            for (i, rows) in releases {
+            for (i, kind) in releases {
                 let v = i.get_operand(0).and_then(|o| o.value()).ok_or("internal compiler error: a release without its value")?;
-                let g = if rows { self.release_rows_fn(true) } else { self.release_fn(true) };
+                let g = match kind {
+                    1 => self.release_rows_fn(true),
+                    2 => self.release_bytes_fn(true),
+                    _ => self.release_fn(true),
+                };
                 b.position_before(&i);
                 let args: [BasicMetadataValueEnum; 2] = [h.into(), v.into()];
                 b.build_call(g, &args, "").s()?;
@@ -2490,17 +2752,53 @@ impl<'ctx> Cg<'ctx, '_> {
 
     fn heap_ty(&self) -> inkwell::types::StructType<'ctx> {
         let i32t = self.ctx.i32_type();
-        self.ctx.struct_type(&[self.ptr.array_type(3).into(), i32t.array_type(3).into(), self.ptr.into()], false)
+        self.ctx.struct_type(&[self.ptr.array_type(SIZE_CLASSES).into(), i32t.array_type(SIZE_CLASSES).into(), self.ptr.into()], false)
     }
 
-    /// The size class of a payload of `bytes` (0, 1, 2; 3: too big), as in
-    /// the runtime's size_class.
+    /// The size class of a payload of `bytes` served inline (0 … 15:
+    /// payloads of 16, 32, … 256 bytes, as the runtime's size_class gives
+    /// them), or [`INLINE_CLASSES`] past 256 bytes (the runtime's classes
+    /// up to 1 KB, and blocks of their own): `(max(bytes, 1) - 1) >> 4`.
     fn size_class_of(&self, b: &Builder<'ctx>, bytes: IntValue<'ctx>) -> R<IntValue<'ctx>> {
         let i64t = self.ctx.i64_type();
+        let one = i64t.const_int(1, false);
+        let at_least = b.build_select(b.build_int_compare(IntPredicate::EQ, bytes, i64t.const_zero(), "").s()?, one, bytes, "").s()?.into_int_value();
+        let c = b.build_right_shift(b.build_int_sub(at_least, one, "").s()?, i64t.const_int(4, false), false, "").s()?;
+        let inline = b.build_int_compare(IntPredicate::ULE, bytes, i64t.const_int(256, false), "").s()?;
+        Ok(b.build_select(inline, c, i64t.const_int(INLINE_CLASSES, false), "class").s()?.into_int_value())
+    }
+
+    /// The payload bytes of the pool block a text of `bytes` payload bytes
+    /// takes: 16, 64 or 256 up to 256 bytes (texts keep these classes, as
+    /// the runtime's class_of gives them); past 256, 0 (not known here: the
+    /// runtime's append reads it, as before the finer classes).
+    pub(crate) fn text_pool_room(&self, bytes: IntValue<'ctx>) -> R<IntValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let b = &self.b;
         let le = |n: u64| b.build_int_compare(IntPredicate::ULE, bytes, i64t.const_int(n, false), "");
-        let c2 = b.build_select(le(256).s()?, i64t.const_int(2, false), i64t.const_int(3, false), "").s()?.into_int_value();
-        let c1 = b.build_select(le(64).s()?, i64t.const_int(1, false), c2, "").s()?.into_int_value();
-        Ok(b.build_select(le(16).s()?, i64t.const_zero(), c1, "").s()?.into_int_value())
+        let r = b.build_select(le(256).s()?, i64t.const_int(256, false), i64t.const_zero(), "").s()?.into_int_value();
+        let r = b.build_select(le(64).s()?, i64t.const_int(64, false), r, "").s()?.into_int_value();
+        Ok(b.build_select(le(16).s()?, i64t.const_int(16, false), r, "text_room").s()?.into_int_value())
+    }
+
+    /// The payload bytes of the runtime's pool block that a value of
+    /// `bytes` payload bytes takes (16-byte steps to 256, then 64-byte steps
+    /// to 512 and 128-byte steps to 1 KB, as its class_bytes); 0 past them
+    /// (a block of its own, whose room the runtime records or asks for).
+    pub(crate) fn pool_room(&self, bytes: IntValue<'ctx>) -> R<IntValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let b = &self.b;
+        let one = i64t.const_int(1, false);
+        let at_least = b.build_select(b.build_int_compare(IntPredicate::EQ, bytes, i64t.const_zero(), "").s()?, one, bytes, "").s()?.into_int_value();
+        // rounded up to a multiple of `step` (a power of two)
+        let up = |step: u64| -> R<IntValue<'ctx>> {
+            let plus = b.build_int_add(at_least, i64t.const_int(step - 1, false), "").s()?;
+            b.build_and(plus, i64t.const_int(!(step - 1), false), "").s()
+        };
+        let le = |n: u64| b.build_int_compare(IntPredicate::ULE, at_least, i64t.const_int(n, false), "");
+        let r = b.build_select(le(1024).s()?, up(128)?, i64t.const_zero(), "").s()?.into_int_value();
+        let r = b.build_select(le(512).s()?, up(64)?, r, "").s()?.into_int_value();
+        Ok(b.build_select(le(256).s()?, up(16)?, r, "pool_room").s()?.into_int_value())
     }
 
     /// `_mimic_alloc_vec(heap, dtype, n)`: alloc (mimic_rt.c) for a vector,
@@ -2531,11 +2829,20 @@ impl<'ctx> Cg<'ctx, '_> {
             let four = b.build_or(small(9).s()?, small(10).s()?, "").s()?;
             let es = b.build_select(four, i64t.const_int(4, false), i64t.const_int(8, false), "").s()?.into_int_value();
             let es = b.build_select(one, i64t.const_int(1, false), es, "").s()?.into_int_value();
+            // c128: 16 bytes (made 8, a list of them overran its block)
+            let es = b.build_select(small(11).s()?, i64t.const_int(16, false), es, "").s()?.into_int_value();
             // (1-byte elements: one more byte, kept 0; see payload_bytes)
             let extra = b.build_int_z_extend(one, i64t, "").s()?;
             let bytes = b.build_int_add(b.build_int_mul(n, es, "").s()?, extra, "bytes").s()?;
             let c = self.size_class_of(&b, bytes)?;
-            let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(3, false), "").s()?;
+            // (a text: the classes of 16, 64 and 256 bytes, 0, 3 and 15, as
+            // the runtime's class_of gives them)
+            let is_text = small(3).s()?;
+            let le = |n: u64| b.build_int_compare(IntPredicate::ULE, bytes, i64t.const_int(n, false), "");
+            let coarse = b.build_select(le(64).s()?, i64t.const_int(3, false), b.build_select(le(256).s()?, i64t.const_int(15, false), c, "").s()?.into_int_value(), "").s()?.into_int_value();
+            let coarse = b.build_select(le(16).s()?, i64t.const_zero(), coarse, "").s()?.into_int_value();
+            let c = b.build_select(is_text, coarse, c, "class").s()?.into_int_value();
+            let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(INLINE_CLASSES, false), "").s()?;
             // (a profiling build counts every allocation: the runtime's path)
             let fits = if self.profiling { self.ctx.bool_type().const_zero() } else { fits };
             b.build_conditional_branch(fits, pop, slow).s()?;
@@ -2590,7 +2897,23 @@ impl<'ctx> Cg<'ctx, '_> {
     /// fetched only then: releases that free nothing cost nothing more).
     /// (`with_heap`: `_mimic_release_h(heap, v)`, for functions that have it.)
     fn release_fn(&self, with_heap: bool) -> FunctionValue<'ctx> {
-        let name = if with_heap { "_mimic_release_h" } else { "_mimic_release" };
+        self.release_fn_of(with_heap, false)
+    }
+
+    /// [`Self::release_fn`] for a list of bytes (`_mimic_release_bytes`):
+    /// called only where the type says so, the plain one left as it is
+    /// (every release passes there: see `release_fn`'s callers).
+    fn release_bytes_fn(&self, with_heap: bool) -> FunctionValue<'ctx> {
+        self.release_fn_of(with_heap, true)
+    }
+
+    fn release_fn_of(&self, with_heap: bool, bytes: bool) -> FunctionValue<'ctx> {
+        let name = match (bytes, with_heap) {
+            (false, true) => "_mimic_release_h",
+            (false, false) => "_mimic_release",
+            (true, true) => "_mimic_release_bytes_h",
+            (true, false) => "_mimic_release_bytes",
+        };
         if let Some(f) = self.module.get_function(name) {
             return f;
         }
@@ -2631,15 +2954,32 @@ impl<'ctx> Cg<'ctx, '_> {
             let kind = b.build_load(i64t, kp, "").s()?.into_int_value();
             let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
             let k = |dt: u64| if little { (1u64 << 32) | dt } else { (dt << 32) | 1 };
-            let is_i = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(k(0), false), "").s()?;
-            let is_f = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(k(1), false), "").s()?;
-            let num = b.build_or(is_i, is_f, "").s()?;
-            let len = b.build_load(i64t, b.build_struct_gep(vt, v, 3, "").s()?, "").s()?.into_int_value();
-            let bytes = b.build_int_mul(len, i64t.const_int(8, false), "").s()?;
+            let (num, bytes) = if bytes {
+                // (a vector of bytes: one each and the 0 after them, as
+                // the runtime's payload_bytes)
+                let num = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(k(crate::fuse::dtype_of(El::U8) as u64), false), "").s()?;
+                let len = b.build_load(i64t, b.build_struct_gep(vt, v, 3, "").s()?, "").s()?.into_int_value();
+                (num, b.build_int_add(len, i64t.const_int(1, false), "").s()?)
+            } else {
+                let is_i = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(k(0), false), "").s()?;
+                let is_f = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(k(1), false), "").s()?;
+                let num = b.build_or(is_i, is_f, "").s()?;
+                let len = b.build_load(i64t, b.build_struct_gep(vt, v, 3, "").s()?, "").s()?.into_int_value();
+                (num, b.build_int_mul(len, i64t.const_int(8, false), "").s()?)
+            };
             let c = self.size_class_of(&b, bytes)?;
-            let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(3, false), "").s()?;
+            let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(INLINE_CLASSES, false), "").s()?;
             let zero = i32t.const_zero();
-            let numfit = b.build_and(num, fits, "").s()?;
+            // (a list that records its room, grown into a bigger block than
+            // its length's or shrunk in place, mimic_std.c's grow_owned: the
+            // runtime frees it by that room. Freed here by its length, its
+            // block went to a smaller pool for good, and the bigger pool
+            // took new memory each time: a merge sort pushing its runs from
+            // [] needed 2.6 times the memory with pools 16 bytes apart)
+            let descp = b.build_struct_gep(vt, v, 4, "").s()?;
+            let desc = b.build_load(self.ptr, descp, "desc").s()?.into_pointer_value();
+            let plain = b.build_is_null(desc, "").s()?;
+            let numfit = b.build_and(b.build_and(num, fits, "").s()?, plain, "").s()?;
             let heap_bb = self.ctx.append_basic_block(f, "heap");
             b.build_conditional_branch(numfit, heap_bb, slow).s()?;
             b.position_at_end(heap_bb);
@@ -2648,7 +2988,7 @@ impl<'ctx> Cg<'ctx, '_> {
             } else {
                 b.build_call(self.rt("mim_heap"), &[], "heap").s()?.try_as_basic_value().basic().unwrap().into_pointer_value()
             };
-            // c < 3 is checked before the free-list length is read
+            // c < INLINE_CLASSES is checked before the free-list length is read
             let c_safe = b.build_select(fits, c, i64t.const_zero(), "").s()?.into_int_value();
             let lenp = unsafe { b.build_in_bounds_gep(ht, h, &[zero, i32t.const_int(1, false), c_safe], "").s()? };
             let fl = b.build_load(i32t, lenp, "").s()?.into_int_value();
@@ -2735,7 +3075,7 @@ impl<'ctx> Cg<'ctx, '_> {
             // its neighbour)
             let bytes = b.build_int_mul(len, i64t.const_int(self.size.get_bit_width() as u64 / 8, false), "").s()?;
             let c = self.size_class_of(&b, bytes)?;
-            let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(3, false), "").s()?;
+            let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(INLINE_CLASSES, false), "").s()?;
             let go = b.build_and(is_rows, fits, "").s()?;
             b.build_conditional_branch(go, rows_bb, slow).s()?;
             b.position_at_end(rows_bb);
@@ -3167,6 +3507,12 @@ impl<'ctx> Cg<'ctx, '_> {
         if t == Ty::F32 || t.int_k().is_some() {
             return self.narrow_to(v, t, what);
         }
+        // an f32 where an f64 is wanted (`fn wide(x: f32) -> f64 { x }`):
+        // widened, exactly (it went to the runtime as a handle, and a
+        // function returning it gave a pointer where a double was declared)
+        if t == Ty::F64 && matches!(v, V::F32(_)) {
+            return Ok(V::F(self.to_f64(v)?));
+        }
         if t.is_complex() {
             let (re, im) = self.cplx_parts(v)?;
             self.drop_tmp(v)?;
@@ -3177,6 +3523,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let narrow = match t {
             Ty::Arr(El::F32, _) => Some(9),
             Ty::Arr(El::I32, _) => Some(10),
+            // (complex numbers of the type's width, a value made here: `let
+            // h: [c64] = [1j1 2j0]` held c128s, which a loop reading c64s
+            // reads wrong)
+            Ty::Arr(El::C128, _) if matches!(v, V::P(_, true)) => Some(11),
+            Ty::Arr(El::C64, _) if matches!(v, V::P(_, true)) => Some(12),
             // (the other sized types: only when not already such a list, a
             // test of its header)
             Ty::Arr(El::Int(k), _) => return self.list_as_int(v, k),
@@ -3738,6 +4089,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_pat_len" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_pat_at" | "mim_pat_rest" => ptr.fn_type(&[p, i64t], false),
             "mim_bytes_part" => ptr.fn_type(&[p, i64t, i64t], false),
+            "mim_list_part" => ptr.fn_type(&[p, i64t, i64t], false),
             "mim_each" | "mim_each_own" => ptr.fn_type(&[p, p, i32t], false),
             "mim_each_raw" => ptr.fn_type(&[p, p, i32t, i32t], false),
             "mim_each_memo" => ptr.fn_type(&[p, p, i32t, p], false),
@@ -3790,7 +4142,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_bounds_fail" => void.fn_type(&[i64t, i64t], false),
             "mim_sized_len" => void.fn_type(&[self.ptr.into(), i64t, self.ptr.into()], false),
             "mim_sort_i64_small" | "mim_sort_f64_small" => void.fn_type(&[p, i64t], false),
-            "mim_vec_as" => ptr.fn_type(&[p, i32t], false),
+            "mim_vec_as" | "mim_vec_as_memo" => ptr.fn_type(&[p, i32t], false),
             "mim_list_as" => ptr.fn_type(&[p, i32t, i32t, p], false),
             "mim_call" => ptr.fn_type(&[p, i32t, p], false),
             "mim_spawn" => ptr.fn_type(&[p, i32t, p], false),
@@ -3842,7 +4194,9 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_route_int" => self.ctx.i64_type().fn_type(&[p, p, i64t], false),
             "mim_route_float" => self.ctx.f64_type().fn_type(&[p, p, i64t], false),
             "mim_std_bytes_from_lists" | "mim_std_sort" | "mim_std_chars" => ptr.fn_type(&[p], false),
-            "mim_std_bytes_from_each" => ptr.fn_type(&[p, p], false),
+            "mim_std_bytes_from_each" | "mim_take_reshape" => ptr.fn_type(&[p, p], false),
+            "mim_shape_like" => ptr.fn_type(&[p, p, i64t], false),
+            "mim_same_shape2" => void.fn_type(&[p, i64t, p, i64t], false),
             "mim_str" | "mim_text_of_bytes" => ptr.fn_type(&[p, i64t], false),
             other => panic!("unknown runtime function {other}"),
         };
@@ -4409,6 +4763,14 @@ impl<'ctx> Cg<'ctx, '_> {
         if matches!((tail, spec.ret), (Some(Ty::Arr(El::U8 | El::I32 | El::Int(_), _)), Ty::Arr(El::I64 | El::F64, _)) | (Some(Ty::Arr(El::I64 | El::Bool | El::I32 | El::Int(_), _)), Ty::Arr(El::U8, _))) {
             self.ret_floats = true;
         }
+        // (`-> [u8]` giving a list of a kind not known: made and checked as
+        // it is returned, as a `let` makes it)
+        if let Some(t) = tail
+            && dynish(t)
+            && list_conv(t, spec.ret).is_some()
+        {
+            self.ret_floats = true;
+        }
         self.native_frame = false;
         self.lazy_deep = None;
         self.cur_kind = kind;
@@ -4970,12 +5332,174 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(f)
     }
 
+    /// A boxed entry for the version `k` of a function whose parameters
+    /// are all declared (`declared_key`): each argument, of any kind,
+    /// converted to its declared type as a call from dynamic code does
+    /// (a list of another kind copied and released after the call, a
+    /// wrong value an error naming the argument), then the call.
+    fn declared_thunk(&mut self, k: &Key, kind: Kind) -> R<FunctionValue<'ctx>> {
+        if let Some(f) = self.thunks.get(&(k.clone(), kind)) {
+            return Ok(*f);
+        }
+        let target = self.request(k, kind)?;
+        let spec = self.spec(k)?;
+        let n = spec.params.len();
+        let name = format!("{}$decl", target.get_name().to_str().unwrap());
+        let ps: Vec<BasicMetadataTypeEnum> = (0..n).map(|_| self.ptr.into()).collect();
+        let f = self.module.add_function(&name, self.ptr.fn_type(&ps, false), Some(Linkage::Internal));
+        self.thunks.insert((k.clone(), kind), f);
+        let consumed = self.consumed(k);
+        let path = self.p.fn_path(k.0).join("::");
+        let pnames: Vec<String> = match &self.p.fns[k.0].kind {
+            FnKind::User(d) => d.params.iter().map(|p| p.name.clone()).collect(),
+            _ => vec![],
+        };
+        self.in_new_fn(f, |cg| {
+            let mut args = Vec::new();
+            let mut copies = Vec::new();
+            for (i, pname) in pnames.iter().enumerate().take(n) {
+                let p = f.get_nth_param(i as u32).unwrap().into_pointer_value();
+                let what = format!("argument `{pname}` of `{path}`");
+                let v = if consumed.get(i).copied().unwrap_or(false) {
+                    let v = cg.convert_slot(V::P(p, false), Ty::Dyn, spec.params[i], &what)?;
+                    cg.hand_over(v)?
+                } else {
+                    let (v, copy) = cg.convert_arg(V::P(p, false), spec.params[i], &what)?;
+                    copies.extend(copy);
+                    v
+                };
+                args.push(cg.basic(v).into());
+            }
+            if kind.has_depth() {
+                args.push(cg.ctx.i32_type().const_zero().into()); // a fresh native stack
+            }
+            let r = cg.b.build_call(target, &args, "").s()?.try_as_basic_value().basic().unwrap();
+            for (p, copied) in copies {
+                let free = cg.ctx.append_basic_block(f, "conv_free");
+                let after = cg.ctx.append_basic_block(f, "conv_after");
+                cg.b.build_conditional_branch(copied, free, after).s()?;
+                cg.b.position_at_end(free);
+                cg.release(p)?;
+                cg.b.build_unconditional_branch(after).s()?;
+                cg.b.position_at_end(after);
+            }
+            let v = cg.val_of(r, spec.ret, true);
+            let b = cg.boxed(v)?;
+            let bv = cg.basic(b);
+            cg.b.build_return(Some(&bv)).s()?;
+            Ok(())
+        })?;
+        Ok(f)
+    }
+
+    /// The native-table entry of a net definition without a dynamic version:
+    /// each typed version (but the last) whose parameters' kinds a test can
+    /// tell (numbers, truth values, text, lists of numbers, truth values or
+    /// bytes) is called when the arguments are of those kinds; the last is
+    /// called with its arguments converted ([`Self::declared_thunk`]), which
+    /// stops the program naming the argument if one cannot be.
+    fn typed_dispatch(&mut self, fid: usize, kind: Kind) -> R<FunctionValue<'ctx>> {
+        let n = self.p.fns[fid].arity();
+        let mut typed: Vec<Key> = self.specs.keys().filter(|k| k.0 == fid && !k.1.contains(&Ty::Dyn)).cloned().collect();
+        typed.sort_by_key(|k| ty_suffix(&k.1));
+        let last = typed.pop().ok_or("internal compiler error: a net definition no typed code calls")?;
+        // (a number or truth value: the runtime's test, as `dispatch_thunk`'s;
+        // a list: its element kind and rank 1 exactly, as `convert_arg` reads
+        // them, negative codes here)
+        let code = |t: &Ty| match t {
+            Ty::Arr(El::I64, 0) => Some(-1),
+            Ty::Arr(El::F64, 0) => Some(-2),
+            Ty::Arr(El::Bool, 0) => Some(-3),
+            Ty::Arr(El::U8, 0) => Some(-9),
+            Ty::I64 | Ty::F64 | Ty::Bool => Some(type_code(*t)),
+            _ => None,
+        };
+        let tested: Vec<(Key, Vec<i32>)> = typed.into_iter().filter_map(|k| Some((k.clone(), k.1.iter().map(code).collect::<Option<Vec<i32>>>()?))).collect();
+        let fallback = self.declared_thunk(&last, kind)?;
+        if tested.is_empty() {
+            return Ok(fallback);
+        }
+        let mut thunks = Vec::new();
+        for (k, _) in &tested {
+            thunks.push(self.thunk(k, kind)?);
+        }
+        let name = format!("{}$typed", self.p.fns[fid].symbol);
+        let ps: Vec<BasicMetadataTypeEnum> = (0..n).map(|_| self.ptr.into()).collect();
+        let f = self.module.add_function(&name, self.ptr.fn_type(&ps, false), Some(Linkage::Internal));
+        self.in_new_fn(f, |cg| {
+            let args: Vec<BasicMetadataValueEnum> = (0..n).map(|i| f.get_nth_param(i as u32).unwrap().into()).collect();
+            for ((_, codes), t) in tested.iter().zip(&thunks) {
+                let mut ok = cg.ctx.bool_type().const_int(1, false);
+                for (i, c) in codes.iter().enumerate() {
+                    let p = f.get_nth_param(i as u32).unwrap();
+                    let b = if *c > 0 {
+                        let r = cg.call_rt("mim_is_type", &[p.into(), cg.i32c(*c)])?.unwrap().into_int_value();
+                        cg.b.build_int_compare(IntPredicate::NE, r, cg.ctx.i32_type().const_zero(), "").s()?
+                    } else {
+                        cg.list_kind_is(p.into_pointer_value(), (-c - 1) as u64, f)?
+                    };
+                    ok = cg.b.build_and(ok, b, "").s()?;
+                }
+                let yes = cg.ctx.append_basic_block(f, "typed");
+                let no = cg.ctx.append_basic_block(f, "next");
+                cg.b.build_conditional_branch(ok, yes, no).s()?;
+                cg.b.position_at_end(yes);
+                let r = cg.b.build_call(*t, &args, "").s()?.try_as_basic_value().basic().unwrap();
+                cg.b.build_return(Some(&r)).s()?;
+                cg.b.position_at_end(no);
+            }
+            let r = cg.b.build_call(fallback, &args, "").s()?.try_as_basic_value().basic().unwrap();
+            cg.b.build_return(Some(&r)).s()?;
+            Ok(())
+        })?;
+        Ok(f)
+    }
+
+    /// Whether `p` (a value of any type, not null-checked by the caller) is
+    /// a list of rank 1 whose elements are of kind `dt`: its kind and rank
+    /// read as one word, as [`Self::convert_arg`] reads them.
+    fn list_kind_is(&mut self, p: PointerValue<'ctx>, dt: u64, f: FunctionValue<'ctx>) -> R<IntValue<'ctx>> {
+        let i64t = self.ctx.i64_type();
+        let i32t = self.ctx.i32_type();
+        let pre = self.b.get_insert_block().unwrap();
+        let check = self.ctx.append_basic_block(f, "kind_check");
+        let done = self.ctx.append_basic_block(f, "kind_done");
+        let null = self.b.build_is_null(p, "").s()?;
+        self.b.build_conditional_branch(null, done, check).s()?;
+        self.b.position_at_end(check);
+        let hdr = self.ctx.struct_type(&[i64t.into(), i32t.into(), i32t.into(), i64t.into(), self.ptr.into()], false);
+        let kind_p = self.b.build_struct_gep(hdr, p, 1, "").s()?;
+        let kind = self.b.build_load(i64t, kind_p, "kind").s()?.into_int_value();
+        let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+        let want = if little { (1u64 << 32) | dt } else { (dt << 32) | 1 };
+        let ok = self.b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
+        let check_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(done).s()?;
+        self.b.position_at_end(done);
+        let phi = self.b.build_phi(self.ctx.bool_type(), "is_list").s()?;
+        phi.add_incoming(&[(&self.ctx.bool_type().const_zero(), pre), (&ok, check_end)]);
+        Ok(phi.as_basic_value().into_int_value())
+    }
+
     /// The native-table entry for a net definition: dispatch to the typed
     /// specialisation when the run-time arguments fit it, else the dynamic one.
     fn dispatch_thunk(&mut self, fid: usize) -> R<FunctionValue<'ctx>> {
         let n = self.p.fns[fid].arity();
         let dyn_key: Key = (fid, vec![Ty::Dyn; n]);
         let kind = if self.plan.entered.contains(&fid) { Kind::Native } else { Kind::Plain };
+        // every parameter declared: no dynamic version, the declared one
+        // called with the arguments converted (as a call of unknown types)
+        if let Some(dk) = declared_key(self.p, fid)
+            && self.specs.contains_key(&dk)
+        {
+            return self.declared_thunk(&dk, kind);
+        }
+        // no dynamic version (no dynamic code calls it): the versions typed
+        // code made, the first whose kinds the arguments have, else the
+        // last with its arguments converted
+        if !self.specs.contains_key(&dyn_key) {
+            return self.typed_dispatch(fid, kind);
+        }
         // the preferred typed specialisation: all-unboxed parameters, deterministic choice
         let mut typed: Vec<&Key> = self.specs.keys().filter(|k| k.0 == fid && !k.1.is_empty() && k.1.iter().all(|t| t.is_unboxed())).collect();
         typed.sort_by_key(|k| ty_suffix(&k.1));
@@ -5102,7 +5626,10 @@ impl<'ctx> Cg<'ctx, '_> {
         defs.sort();
         for (fid, def) in defs {
             let n = self.p.fns[fid].arity();
-            if n <= 6 {
+            // (none for a function no typed code calls: only the dynamic
+            // way would reach it, and the net then reduces it itself)
+            let typed_use = self.specs.keys().any(|k| k.0 == fid && !k.1.contains(&Ty::Dyn));
+            if n <= 6 && typed_use {
                 let f = self.dispatch_thunk(fid)?;
                 fptrs[def as usize] = self.fn_addr(f);
                 arity[def as usize] = n as u64;
@@ -5408,7 +5935,10 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             // an array `let` used only inside other array expressions is fused
             // into those uses rather than materialised
+            // (not a list of bytes, `[u8]` from the byte-list facts, made
+            // where it is bound: the fused loops write numbers of eight bytes)
             if let Stmt::Let { name, mutable: false, ty: None, value, .. } = s
+                && !matches!(self.cur_spec.as_ref().and_then(|sp| sp.lets.get(&id(s)).copied()), Some(Ty::Arr(El::U8, _)))
                 && self.lazy_candidate(name, value, &b.stmts[i + 1..], b.tail.as_deref())
             {
                 self.lazies.push((name.clone(), value as *const Expr));
@@ -5898,6 +6428,13 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             Stmt::Return(e, _) => {
                 let v = match e {
+                    // (a list of a kind not known returned where a list of
+                    // numbers is declared: made and checked here)
+                    Some(e) if dynish(self.ty_of(e)) && list_conv(self.ty_of(e), self.cur_ret).is_some() => {
+                        let v = self.expr(e)?;
+                        let (t, w) = (self.cur_ret, self.ret_what.clone());
+                        self.convert_slot(v, Ty::Dyn, t, &w)?
+                    }
                     Some(e) => self.expr(e)?,
                     None => self.null(),
                 };
@@ -5912,6 +6449,9 @@ impl<'ctx> Cg<'ctx, '_> {
                 let ExprKind::Tuple(xs) = &value.kind else { unreachable!() };
                 let mut parts = Vec::new();
                 for (i, x) in xs.iter().enumerate() {
+                    // (a list's numbers' range, a record field's: kept by
+                    // the name it is bound to, as a `let`'s)
+                    let er = self.elems_of(x);
                     let v = self.expr(x)?;
                     if names[i] == "_" {
                         self.drop_tmp(v)?;
@@ -5921,12 +6461,17 @@ impl<'ctx> Cg<'ctx, '_> {
                     let t = self.cur_spec.as_ref().and_then(|sp| sp.tuple_lets.get(&(id(s), i)).copied()).unwrap_or(Ty::Dyn);
                     let fv = self.as_ty(v, t, &format!("`{}`", names[i]))?;
                     let fv = self.own(fv)?;
-                    parts.push(Some((fv, t)));
+                    parts.push(Some((fv, t, er)));
                 }
                 for (n, p) in names.iter().zip(parts) {
-                    let Some((fv, t)) = p else { continue };
+                    let Some((fv, t, er)) = p else { continue };
                     let slot = self.entry_alloca(t, n)?;
                     self.b.build_store(slot, self.basic(fv)).s()?;
+                    if let Some(r) = er
+                        && matches!(t, Ty::Arr(El::I64, _))
+                    {
+                        self.elem_slots.insert(slot, r);
+                    }
                     let owned = matches!(fv, V::P(..));
                     let moves = owned && self.tuple_moves.contains(n);
                     self.scopes.last_mut().unwrap().push(Local { name: n.clone(), slot, ty: t, owned, mutable: false, moves, range: None });
@@ -6246,6 +6791,45 @@ impl<'ctx> Cg<'ctx, '_> {
         (self.iota_param, self.rt_caps, self.hdr_pre) = rt_facts;
         r?;
         Ok((f, pts, rt))
+    }
+
+    /// `x => T { … }` making records of type `tid` stored flat: a version
+    /// writing each field into the record's place among them, `void
+    /// (params…, captures…, ptr place)` (`place`: where a record's header
+    /// would be before its fields), no record made, copied and freed.
+    pub(crate) fn lambda_into(&mut self, e: &Expr, caps: &[(String, Ty)], tid: usize) -> R<Option<FunctionValue<'ctx>>> {
+        let ExprKind::Lambda { params, body } = &e.kind else { return Ok(None) };
+        let ExprKind::Record { path, .. } = &body.kind else { return Ok(None) };
+        if !matches!(self.p.resolve(self.cur_mod, path), Ok(Resolved::Type(t)) if t == tid) || self.flat(self.ty_of(body)).is_some() {
+            return Ok(None);
+        }
+        let Some((pts, _)) = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(e)).cloned()) else { return Ok(None) };
+        if pts.len() != params.len() || pts.iter().chain(caps.iter().map(|(_, t)| t)).any(|t| matches!(t, Ty::Dyn | Ty::Never)) {
+            return Ok(None);
+        }
+        let names: Vec<(String, Ty)> = params.iter().cloned().zip(pts.iter().copied()).chain(caps.iter().cloned()).collect();
+        let mut sig: Vec<BasicMetadataTypeEnum> = names.iter().map(|(_, t)| self.repr(*t).into()).collect();
+        sig.push(self.ptr.into());
+        self.lambdas += 1;
+        let f = self.module.add_function(&format!("_mimic_into_{}", self.lambdas), self.ctx.void_type().fn_type(&sig, false), Some(Linkage::Internal));
+        let body_id = id(body.as_ref());
+        self.in_new_fn(f, |cg| {
+            let mut locals = Vec::new();
+            for (i, (name, t)) in names.iter().enumerate() {
+                let slot = cg.entry_alloca(*t, name)?;
+                cg.b.build_store(slot, f.get_nth_param(i as u32).unwrap()).s()?;
+                locals.push(Local { name: name.clone(), slot, ty: *t, owned: false, mutable: false, moves: false, range: None });
+            }
+            cg.scopes = vec![locals];
+            let dst = f.get_nth_param(names.len() as u32).unwrap().into_pointer_value();
+            let saved = cg.record_into.replace((body_id, dst));
+            let r = cg.expr(body);
+            cg.record_into = saved;
+            r?;
+            cg.b.build_return(None).s()?;
+            Ok(())
+        })?;
+        Ok(Some(f))
     }
 
     fn lambda_fn(&mut self, e: &Expr) -> R<(FunctionValue<'ctx>, Vec<Ty>, Ty)> {
@@ -6897,6 +7481,109 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             _ => None,
         };
+        // records stored flat in, or wanted out (fuse.rs): each element made
+        // a record for the stages, and theirs stored flat
+        let recs_in = match &base.kind {
+            ExprKind::Path(p) if p.len() == 1 => self.lookup(&p[0]).filter(|l| self.recs_slots.contains_key(&l.slot)).map(|l| (l.slot, l.owned && self.move_at.contains(&id(base)))),
+            _ => None,
+        };
+        let recs_out = match ty {
+            Ty::Arr(El::Obj(oid), _) if self.recs_out == Some(id(e)) && raw_first.is_none() => self.recs_fields(types::obj_tid(oid)).map(|_| self.desc(types::obj_tid(oid), None)),
+            _ => None,
+        };
+        if raw_first.is_none() && (recs_in.is_some() || recs_out.is_some()) {
+            let (a, handed) = match recs_in {
+                Some((slot, moved)) => {
+                    let a = self.b.build_load(self.ptr, slot, "recs").s()?.into_pointer_value();
+                    // (handed over: the variable left empty)
+                    if moved {
+                        self.b.build_store(slot, self.ptr.const_null()).s()?;
+                    }
+                    (a, moved)
+                }
+                None => {
+                    let a = self.expr(base)?;
+                    let a = self.own(self.boxed(a)?)?;
+                    (self.basic(a).into_pointer_value(), true)
+                }
+            };
+            // (the list's own reference for the call, which lets it go)
+            if !handed {
+                self.own(V::P(a, false))?;
+            }
+            let mut own = false;
+            if let ExprKind::Path(path) = &stages[0].1.kind {
+                let fid = self.resolve_fn(path)?;
+                let k = self.cur_spec.as_ref().and_then(|sp| sp.calls.get(&id(stages[0].0)).cloned()).ok_or("internal error: untyped ¨ stage")?;
+                if self.consumed(&k) == [true] {
+                    let kind = if self.plan.entered.contains(&fid) { Kind::Native } else { Kind::Plain };
+                    thunks[0] = (self.thunk_with(&k, kind, true)?, true);
+                    own = true;
+                }
+            }
+            let comp = self.chain_comp(&thunks, None)?;
+            // flat records handed over into flat records of the same kind,
+            // each taken over by the stages: changed in place by a loop of
+            // our own while the list is held once (fuse.rs recs_chain)
+            if let (Some((_, true)), Some(od), true, Ty::Arr(El::Obj(oid), _)) = (recs_in, recs_out, own, ty)
+                && let Some(nf) = self.recs_fields(types::obj_tid(oid))
+                && self.recs_slots.get(&recs_in.unwrap().0) == Some(&types::obj_tid(oid))
+            {
+                let i64t = self.ctx.i64_type();
+                let hdr = self.val_ty();
+                let rc = self.b.build_load(i64t, self.b.build_struct_gep(hdr, a, 0, "").s()?, "rc").s()?;
+                inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
+                let once = self.b.build_int_compare(IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
+                let f = self.cur_fn.ok_or("internal compiler error: outside a function")?;
+                let (here, rt_bb, join) = (self.ctx.append_basic_block(f, "recs_here"), self.ctx.append_basic_block(f, "recs_rt"), self.ctx.append_basic_block(f, "recs_join"));
+                self.b.build_conditional_branch(once, here, rt_bb).s()?;
+                self.b.position_at_end(here);
+                let len = self.b.build_load(i64t, self.b.build_struct_gep(hdr, a, 3, "").s()?, "len").s()?.into_int_value();
+                let n = self.b.build_int_unsigned_div(len, i64t.const_int(nf, false), "").s()?;
+                // (stages that only change number fields from the fields:
+                // each given the fields where they are, no record)
+                let mut field_stages = Vec::new();
+                for (se, sf) in stages.iter() {
+                    let ExprKind::Path(_) = &sf.kind else { break };
+                    let Some(k) = self.cur_spec.as_ref().and_then(|sp| sp.calls.get(&id(*se)).cloned()) else { break };
+                    match self.recs_field_stage(&k, types::obj_tid(oid))? {
+                        Some(g) => field_stages.push(g),
+                        None => break,
+                    }
+                }
+                if field_stages.len() == stages.len() {
+                    self.recs_chain_fields(a, n, nf, &field_stages)?;
+                } else {
+                    self.recs_chain(a, n, nf, od, comp)?;
+                }
+                let here_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(join).s()?;
+                self.b.position_at_end(rt_bb);
+                let ef = self.module.get_function("mim_each_recs").unwrap_or_else(|| {
+                    let i32t = self.ctx.i32_type();
+                    self.module.add_function("mim_each_recs", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), i32t.into(), i32t.into(), self.ptr.into()], false), Some(Linkage::External))
+                });
+                let r = self.b.build_call(ef, &[a.into(), self.fn_addr(comp).into(), self.i32c(1), self.i32c(1), od.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                let rt_end = self.b.get_insert_block().unwrap();
+                self.b.build_unconditional_branch(join).s()?;
+                self.b.position_at_end(join);
+                let phi = self.b.build_phi(self.ptr, "recs").s()?;
+                phi.add_incoming(&[(&a, here_end), (&r, rt_end)]);
+                self.recs_made = true;
+                return Ok(Some(V::P(phi.as_basic_value().into_pointer_value(), true)));
+            }
+            let od = recs_out.unwrap_or(self.ptr.const_null());
+            let f = self.module.get_function("mim_each_recs").unwrap_or_else(|| {
+                let i32t = self.ctx.i32_type();
+                self.module.add_function("mim_each_recs", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into(), i32t.into(), i32t.into(), self.ptr.into()], false), Some(Linkage::External))
+            });
+            let r = self.b.build_call(f, &[a.into(), self.fn_addr(comp).into(), self.i32c(1), self.i32c(own as i32), od.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+            if recs_out.is_some() {
+                self.recs_made = true;
+                return Ok(Some(V::P(r, true)));
+            }
+            return Ok(Some(self.as_ty(V::P(r, true), ty, "primitive result")?));
+        }
         let a = self.expr(base)?;
         let a = self.boxed(a)?;
         // a list of our own into a first stage that consumes: its elements
@@ -6918,6 +7605,25 @@ impl<'ctx> Cg<'ctx, '_> {
             Some((target, et, rt, depth, _)) => Some(self.raw_thunk(target, et, rt, depth)?),
             None => None,
         };
+        let comp = self.chain_comp(&thunks, first_raw)?;
+        let r = match raw_first {
+            Some((_, _, _, _, el)) => {
+                let dt = if el == El::F64 { 1 } else { 0 };
+                self.call_rt_ptr("mim_each_raw", &[self.basic(a).into(), self.fn_addr(comp).into(), self.i32c(dt), self.i32c(1)])?
+            }
+            None if own_first => {
+                let r = self.call_rt_ptr("mim_each_own", &[self.basic(a).into(), self.fn_addr(comp).into(), self.i32c(1)])?;
+                return Ok(Some(self.as_ty(r, ty, "primitive result")?)); // (the list was handed over)
+            }
+            None => self.call_rt_ptr("mim_each", &[self.basic(a).into(), self.fn_addr(comp).into(), self.i32c(1)])?,
+        };
+        self.drop_tmp(a)?;
+        Ok(Some(self.as_ty(r, ty, "primitive result")?))
+    }
+
+    /// The function applying a chain's stages one after another (the first
+    /// one `first_raw` when it takes a number's bits).
+    fn chain_comp(&mut self, thunks: &[(FunctionValue<'ctx>, bool)], first_raw: Option<FunctionValue<'ctx>>) -> R<FunctionValue<'ctx>> {
         self.lambdas += 1;
         let pt: BasicMetadataTypeEnum = if first_raw.is_some() { self.ctx.i64_type().into() } else { self.ptr.into() };
         let comp = self.module.add_function(&format!("_mimic_chain_{}", self.lambdas), self.ptr.fn_type(&[pt], false), Some(Linkage::Internal));
@@ -6936,19 +7642,7 @@ impl<'ctx> Cg<'ctx, '_> {
             cg.b.build_return(Some(&v)).s()?;
             Ok(())
         })?;
-        let r = match raw_first {
-            Some((_, _, _, _, el)) => {
-                let dt = if el == El::F64 { 1 } else { 0 };
-                self.call_rt_ptr("mim_each_raw", &[self.basic(a).into(), self.fn_addr(comp).into(), self.i32c(dt), self.i32c(1)])?
-            }
-            None if own_first => {
-                let r = self.call_rt_ptr("mim_each_own", &[self.basic(a).into(), self.fn_addr(comp).into(), self.i32c(1)])?;
-                return Ok(Some(self.as_ty(r, ty, "primitive result")?)); // (the list was handed over)
-            }
-            None => self.call_rt_ptr("mim_each", &[self.basic(a).into(), self.fn_addr(comp).into(), self.i32c(1)])?,
-        };
-        self.drop_tmp(a)?;
-        Ok(Some(self.as_ty(r, ty, "primitive result")?))
+        Ok(comp)
     }
 
     /// A list of screen parts (`[ui::Node[M]]`): what `xs ¨ row` makes in
@@ -7122,15 +7816,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let room_p = room.into_pointer_value();
         let room = self.b.build_ptr_to_int(room_p, i64t, "").s()?;
         // (none recorded: a text in a pool block, whose size its length
-        // gives, as the runtime's text_room reads it: pools of 16, 64 and
-        // 256 payload bytes, the NUL counted. pieces' `body + frags[k]`
-        // called the runtime for every piece)
+        // gives, as the runtime's text_room reads it: text_pool_room, the
+        // NUL counted. pieces' `body + frags[k]` called the runtime for
+        // every piece)
         let used = self.b.build_int_add(la, i64t.const_int(1, false), "used").s()?;
-        let mut pool = i64t.const_zero();
-        for cap in [256u64, 64, 16] {
-            let fits = self.b.build_int_compare(IntPredicate::ULE, used, i64t.const_int(cap, false), "").s()?;
-            pool = self.b.build_select(fits, i64t.const_int(cap, false), pool, "").s()?.into_int_value();
-        }
+        let pool = self.text_pool_room(used)?;
         let none = self.b.build_is_null(room_p, "").s()?;
         let room = self.b.build_select(none, pool, room, "room").s()?.into_int_value();
         // a text: dtype MIM_CHAR (3), rank 1
@@ -9064,7 +9754,9 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.build_conditional_branch(ok, done, slow).s()?;
         self.b.position_at_end(slow);
         self.check_shape(p, to, what, true)?;
-        let r = self.call_rt_ptr("mim_vec_as", &[p.into(), self.i32c(dt as i32)])?;
+        // (the same list handed again: its converted copy again, not a new
+        // one each call, mim_vec_as_memo)
+        let r = self.call_rt_ptr("mim_vec_as_memo", &[p.into(), self.i32c(dt as i32)])?;
         let r = self.basic(r).into_pointer_value();
         let slow_end = self.b.get_insert_block().unwrap();
         self.b.build_unconditional_branch(done).s()?;
@@ -9794,7 +10486,7 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         let want = self.kind_want(el);
         let b = &self.b;
-        let ok_k = b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()?;
+        let ok_k = if kind_checks() || self.opt_level == 0 { b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()? } else { self.ctx.bool_type().const_int(1, false) };
         // one unsigned compare checks 0 <= i < len
         let ok_i = b.build_int_compare(IntPredicate::ULT, i, len, "").s()?;
         let go = b.build_and(ok_k, ok_i, "").s()?;
@@ -9986,6 +10678,14 @@ impl<'ctx> Cg<'ctx, '_> {
         if self.dual_mentions(e) {
             return self.dual_expr(e);
         }
+        // elementwise operations on matrices, and reductions of their
+        // rows: one loop (fuse.rs)
+        if (matches!(e.kind, ExprKind::Binary { .. } | ExprKind::Unary { .. }) && matches!(self.ty_of(e), Ty::Shaped(_))
+            || matches!(&e.kind, ExprKind::Prim { prim: Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum, args } if args.len() == 1 && matches!(self.ty_of(&args[0]), Ty::Shaped(_))))
+            && let Some(v) = self.fused_matrix(e)?
+        {
+            return Ok(v);
+        }
         self.dbg_at(e.span);
         // `m[k]` where `m[k] = …` keeps its place (map_cells)
         if let Some((_, c, vk)) = self.map_cells.iter().rev().find(|c| c.0.contains(&id(e))) {
@@ -10016,6 +10716,24 @@ impl<'ctx> Cg<'ctx, '_> {
             && let Some(v) = self.chars_view_prim(e, self.ty_of(e))?
         {
             return Ok(v);
+        }
+        // a variable holding records stored flat (fuse.rs), read other than
+        // by a fused loop: a list of records made from them
+        if let ExprKind::Path(p) = &e.kind
+            && p.len() == 1
+            && let Some(l) = self.lookup(&p[0])
+            && self.recs_slots.contains_key(&l.slot)
+        {
+            let (slot, owned) = (l.slot, l.owned);
+            let v = self.b.build_load(self.ptr, slot, &p[0]).s()?.into_pointer_value();
+            let f = self.module.get_function("mim_recs_box").unwrap_or_else(|| self.module.add_function("mim_recs_box", self.ptr.fn_type(&[self.ptr.into()], false), Some(inkwell::module::Linkage::External)));
+            let r = self.b.build_call(f, &[v.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+            // (its last use, moving it: the flat ones let go here)
+            if owned && self.move_at.contains(&id(e)) {
+                self.release(v)?;
+                self.b.build_store(slot, self.ptr.const_null()).s()?;
+            }
+            return Ok(V::P(r, true));
         }
         // a `let` computed where it is read (see sink_candidate)
         if let ExprKind::Path(p) = &e.kind
@@ -10169,7 +10887,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 let r = self.count_each(e)?.ok_or("internal compiler error: counts")?;
                 return self.as_ty(r, self.ty_of(e), "counts");
             }
-            _ if self.fusible_root(e) => return self.fused_map(e),
+            _ if self.fusible_root(e) || self.cplx_map(e) => return self.fused_map(e),
             // numbers into records: one fused pass
             ExprKind::Prim { prim: Prim::Each, .. } if self.each_obj_fusible(e) && !self.heavy_text_each(e) => return self.fused_each_obj(e),
             _ => {}
@@ -10309,6 +11027,11 @@ impl<'ctx> Cg<'ctx, '_> {
                 let r = self.call_rt_ptr("mim_array_lit", &[i64t.const_int(n as u64, false).into(), arr.into()])?;
                 for v in vals {
                     self.drop_tmp(v)?;
+                }
+                // (numbers typed bytes by the code generator, a byte slot's
+                // `ByteSlots::literals`: made a list of bytes, each checked)
+                if let (Ty::Arr(El::U8, _), V::P(p, _)) = (ty, r) {
+                    return Ok(V::P(self.rt_list_fn("mim_own_u8", &[p.into()])?, true));
                 }
                 Ok(r)
             }
@@ -10874,6 +11597,24 @@ impl<'ctx> Cg<'ctx, '_> {
                         });
                         let r = self.b.build_call(f, &[(*list).into(), (*x).into()], "").s()?.try_as_basic_value().basic().unwrap();
                         return self.as_ty(V::P(r.into_pointer_value(), true), ty, "result of `push`");
+                    }
+                    // `concat` of a list of i64 and one of bytes typed bytes
+                    // (the code generator's proven bytes, ByteSlots::concats):
+                    // made bytes, each number checked
+                    if m.name == "prelude"
+                        && decl.name == "concat"
+                        && matches!(ty, Ty::Arr(El::U8, _))
+                        && vals.len() == 2
+                        && args.iter().any(|a| matches!(self.ty_of(a), Ty::Arr(El::I64, _)))
+                    {
+                        let xb = self.own(self.boxed(vals[0])?)?;
+                        let yb = self.boxed(vals[1])?;
+                        let f = self.module.get_function("mim_concat_bytes_own").unwrap_or_else(|| {
+                            self.module.add_function("mim_concat_bytes_own", self.ptr.fn_type(&[self.ptr.into(), self.ptr.into()], false), Some(Linkage::External))
+                        });
+                        let r = self.b.build_call(f, &[self.basic(xb).into(), self.basic(yb).into()], "").s()?.try_as_basic_value().basic().unwrap();
+                        self.drop_tmp(yb)?;
+                        return self.as_ty(V::P(r.into_pointer_value(), true), ty, "result of `concat`");
                     }
                     // `concat(xs, ys)` with ys a list of numbers of our own
                     // (a temporary): handed over, xs put in front of it in
@@ -11527,6 +12268,23 @@ impl<'ctx> Cg<'ctx, '_> {
                     return self.narrow_binary(*op, a, ta, b, tb, ty);
                 }
                 if Self::is_unboxed(&a) && Self::is_unboxed(&b) && ty.is_unboxed() {
+                    // (both in 32 bits by their ranges, range.rs `fits32`: a
+                    // 32-bit division, whose high multiply by a constant
+                    // vector units have; one of 64 bits in each lane is
+                    // emulated: `traffic`'s `% road()` +12–13% on x86 so)
+                    if matches!(op, BinOp::IntDiv | BinOp::Mod)
+                        && ta == Ty::I64
+                        && tb == Ty::I64
+                        && let (Some(x), Some(y)) = (self.range_of(lhs), self.range_of(rhs))
+                        && range::fits32(x, y)
+                    {
+                        let (x, y) = (self.to_i64(a)?, self.to_i64(b)?);
+                        let i32t = self.ctx.i32_type();
+                        let (x, y) = (self.b.build_int_truncate(x, i32t, "").s()?, self.b.build_int_truncate(y, i32t, "").s()?);
+                        let r = if *op == BinOp::IntDiv { self.b.build_int_unsigned_div(x, y, "").s()? } else { self.b.build_int_unsigned_rem(x, y, "").s()? };
+                        let r = self.b.build_int_z_extend(r, self.ctx.i64_type(), "").s()?;
+                        return self.as_ty(V::I(r), ty, "operator result");
+                    }
                     let known = if matches!(op, BinOp::IntDiv | BinOp::Mod) && ta == Ty::I64 && tb == Ty::I64 { self.div_known(lhs, rhs)? } else { None };
                     return self.scalar_binary_known(*op, a, b, known);
                 }
@@ -11722,6 +12480,17 @@ impl<'ctx> Cg<'ctx, '_> {
                     return Ok(r);
                 }
                 let a = self.boxed(a)?;
+                // `a ⥊ dims` of a list or array this code owns (made here,
+                // or a variable at its last use): handed over, its storage
+                // given the new shape where it is held once and the sizes
+                // agree, nothing copied (mim_take_reshape)
+                if *prim == Prim::Reshape && args.len() == 2 && matches!(a, V::P(_, true)) && reshape_in_place() {
+                    let b = self.expr(&args[1])?;
+                    let b = self.boxed(b)?;
+                    let r = self.call_rt_ptr("mim_take_reshape", &[self.basic(a).into(), self.basic(b).into()])?;
+                    self.drop_tmp(b)?;
+                    return self.as_ty(r, ty, "primitive result");
+                }
                 // +/ ×/ ⌈/ ⌊/ of a list of integers or truth values to an
                 // integer: in a register, not boxed (`all(mask)` of a few)
                 if matches!(prim, Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum)
@@ -11886,6 +12655,23 @@ impl<'ctx> Cg<'ctx, '_> {
                     slots[i] = Some(self.convert_slot(v, self.ty_of(x), ftys[i], &format!("field `{n}`"))?);
                 }
                 let vals: Vec<V> = slots.into_iter().map(|s| s.ok_or("missing field")).collect::<Result<_, _>>()?;
+                // written into its place among records stored flat (see
+                // `lambda_into`): each field there, numbers raw, handles ours
+                if let Some((rid, dst)) = self.record_into
+                    && rid == id(e)
+                {
+                    for (k, v) in vals.into_iter().enumerate() {
+                        let fp = self.slot_ptr(dst, k)?;
+                        match self.raw_field(t, None, k) {
+                            Some(el) => self.store_raw(fp, v, el)?,
+                            None => {
+                                let v = self.own(self.boxed(v)?)?;
+                                self.b.build_store(fp, self.basic(v)).s()?;
+                            }
+                        }
+                    }
+                    return Ok(V::I(self.ctx.i64_type().const_zero()));
+                }
                 // a flat record: built in registers
                 if let Some(fs) = self.flat(ty) {
                     let st = self.repr(ty).into_struct_type();
@@ -13418,6 +14204,8 @@ impl<'ctx> Cg<'ctx, '_> {
         let (dt, short): (u64, Option<u32>) = match rt {
             Ty::Arr(El::I64, 0) => (0, None),
             Ty::Arr(El::F64, 0) => (1, None),
+            // (of bytes: the code generator's, pieces of bytes appended)
+            Ty::Arr(El::U8, 0) => (crate::fuse::dtype_of(El::U8) as u64, None),
             Ty::Arr(El::Str | El::Obj(_) | El::Rows(_), 0) => (4, None),
             _ => match fixed(rt) {
                 Some((El::I64, k)) => (0, Some(k)),
@@ -13985,6 +14773,13 @@ pub(crate) fn dynish(t: Ty) -> bool {
         Ty::Arr(El::Rows(r), _) => dynish(types::rows_of(r)),
         _ => false,
     }
+}
+
+/// Whether `a ⥊ dims` of a list the code owns reuses its storage
+/// (`MIMIC_RESHAPE_TAKE=0`: copied, to compare).
+fn reshape_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_RESHAPE_TAKE").as_deref() != Ok("0"))
 }
 
 #[cfg(test)]
