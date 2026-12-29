@@ -726,6 +726,15 @@ pub struct ByteSlots {
     /// lists of whole numbers written out (by expression) that are all a
     /// byte slot is handed where they cross into it: made as bytes
     pub literals: HashSet<usize>,
+    /// indexed assignments (by statement) whose value was proven a byte
+    /// (or a list of bytes): taken by a list of bytes as they are
+    pub stores: HashSet<usize>,
+    /// `let`s (by statement) typed a list of i64 before any slot: one the
+    /// slots' bytes reach (`let mut m = xs`, `xs` a slot) stays a list of
+    /// i64 when an indexed assignment writes into it what is not proven a
+    /// byte, as the program meant; a list the program itself made bytes
+    /// keeps them, and stops at a number that is not one
+    pub wide: HashSet<usize>,
 }
 
 impl ByteSlots {
@@ -743,6 +752,33 @@ pub fn infer_with_bytes(p: &Program, roots: &[Key], slots: ByteSlots) -> TypeInf
     BYTE_SLOTS.with(|b| *b.borrow_mut() = None);
     BYTE_FIELDS.with(|b| *b.borrow_mut() = before);
     r
+}
+
+/// A number written from 0 to 255, or one masked to a byte (`x & 255`,
+/// `(v >>> 8) & 0xFF`): a byte whatever `x` is.
+fn byte_valued(e: &Expr) -> bool {
+    let small = |x: &Expr| matches!(x.kind, ExprKind::Int(v) if (0..=255).contains(&v));
+    match &e.kind {
+        ExprKind::Int(_) => small(e),
+        ExprKind::Binary { op: BinOp::BitAnd, lhs, rhs } => small(lhs) || small(rhs),
+        _ => false,
+    }
+}
+
+/// Whether the `let` `key` was a list of i64 before the second inference's
+/// slots (see [`ByteSlots::wide`]): bytes they give it may widen back.
+fn slot_widened(key: usize) -> bool {
+    BYTE_SLOTS.with(|b| b.borrow().as_ref().is_some_and(|sl| sl.wide.contains(&key)))
+}
+
+/// Whether the second inference's slots made the `let` `key` (a list of
+/// i64 before them) a list of bytes that the indexed assignment `s` of
+/// `value` writes what is not proven a byte into: it stays a list of i64.
+fn slot_store_widens(key: usize, s: &Stmt, value: &Expr, v: Ty) -> bool {
+    BYTE_SLOTS.with(|b| match b.borrow().as_ref() {
+        Some(sl) => sl.wide.contains(&key) && !sl.stores.contains(&id(s)) && !matches!(v, Ty::Arr(El::U8, _) | Ty::Int(Ik::U8) | Ty::Bool | Ty::Never) && !byte_valued(value),
+        None => false,
+    })
 }
 
 /// `t` as bytes when the slot `pick` names is a byte slot and `t` a list of
@@ -2173,7 +2209,10 @@ impl Walk<'_, '_> {
                     if let Some(prev) = self.out.lets.get(&key)
                         && (*mutable || !matches!(prev, Ty::Dyn | Ty::Arr(El::Dyn, _)))
                     {
-                        t = t.join(*prev);
+                        // (bytes the slots gave a variable an indexed
+                        // assignment made a list of i64: converted where it
+                        // is bound, `slot_store_widens`)
+                        t = if *mutable && matches!((t, prev), (Ty::Arr(El::U8, _), Ty::Arr(El::I64, _))) && slot_widened(key) { *prev } else { t.join(*prev) };
                     }
                     self.out.lets.insert(key, t);
                     self.scopes.last_mut().unwrap().insert(name.clone(), (key, t));
@@ -2191,6 +2230,10 @@ impl Walk<'_, '_> {
                     let it = index.as_ref().map(|i| self.expr(i));
                     if let Some((key, cur)) = self.lookup(name) {
                         let nt = match index {
+                            // (a list the slots made bytes given a list of
+                            // i64, `m = push(m, 300)`: a list of i64, as the
+                            // program meant, not one of unknown kind)
+                            None if matches!((cur, v), (Ty::Arr(El::U8, _), Ty::Arr(El::I64, _))) && slot_widened(key) => Ty::Arr(El::I64, 0),
                             None => cur.join(v),
                             // `m[k] = v` on a typed map: the key and the value
                             // of its types (or one they become)
@@ -2207,6 +2250,9 @@ impl Walk<'_, '_> {
                                     map_ty(mk.join(kt), mv.join(v))
                                 }
                             }
+                            // a list the slots made bytes, written what is not
+                            // proven a byte: a list of i64, as the program meant
+                            Some(_) if matches!(cur, Ty::Arr(El::U8, _)) && slot_store_widens(key, s, value, v) => Ty::Arr(El::I64, 0),
                             // `xs[is] = vs` (or one value for them all): a scatter
                             Some(_) if it.is_some_and(is_index_list) && matches!(cur, Ty::Arr(e, _) if e != El::Char) => {
                                 let Ty::Arr(e, _) = cur else { unreachable!() };
@@ -2677,16 +2723,6 @@ impl Walk<'_, '_> {
         let m = &p.mods[p.fns[f].module];
         if p.fns[f].name != "push" || m.name != "prelude" || m.package != "std" || argt.len() != 2 {
             return None;
-        }
-        // (a number written from 0 to 255, or one masked to a byte, `x &
-        // 255`, `(v >>> 8) & 0xFF`: a byte whatever `x` is)
-        fn byte_valued(e: &Expr) -> bool {
-            let small = |x: &Expr| matches!(x.kind, ExprKind::Int(v) if (0..=255).contains(&v));
-            match &e.kind {
-                ExprKind::Int(_) => small(e),
-                ExprKind::Binary { op: BinOp::BitAnd, lhs, rhs } => small(lhs) || small(rhs),
-                _ => false,
-            }
         }
         let byte_lit = args.get(1).is_some_and(byte_valued);
         match (argt[0], argt[1]) {
