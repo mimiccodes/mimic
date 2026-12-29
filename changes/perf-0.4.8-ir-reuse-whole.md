@@ -1,5 +1,0 @@
-Changed
-- A `match` arm that reads the matched node whole in one branch and builds it again in another (`Node(l, v, r) => if k < v { Node(insert(l, k), v, r) } else { t }`, the match the function's value, `t` its parameter) reuses the node: `t` there is the same value as `Node(l, v, r)` and is read as that, so the parameter is taken over and each build writes into the matched node held once, as when `Node(l, v, r)` is written. A node held elsewhere too is copied, the other left as it was. 200,000 inserts into a search tree written with `else { t }`: 965 M → 208 M instructions (`tests/fixtures/run/match_whole_reuse.mim`).
-
-Gaps
-- set gaps | A `match` arm that reads the matched node whole inside a branch | 0.4.8; ✅ the node read whole in an arm that builds its variant again is that build, so it is reused (965 M → 208 M instructions on 200,000 inserts; `tests/fixtures/run/match_whole_reuse.mim`). Left: a node rebuilt through a helper (`balance(c, insert(l, k), v, r)`) and a reuse token (another variant of the same size made where the node is freed)

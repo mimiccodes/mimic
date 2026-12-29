@@ -1,5 +1,0 @@
-Changed
-- Records stored flat are made and changed where they are: a map whose function writes a record out (`i => P { id: i, name: "p", … }`) puts each field straight into the record's place (no record made, copied and given back), and a chain of steps that each only change number fields from the record's fields (`{ p with x: p.x + p.v, v: p.v * 0.5 }`) changes them in place, every new value computed from the old ones, the fields staying in registers from step to step (no record lent, no count checked). A step that changes anything else runs as before (`tests/fixtures/run/records_flat_fields.mim`, checked against Python; `bench/records`: 148 → 57 M instructions, M3, C about 62 M).
-
-Gaps
-- add gaps | Found by reviews of compiler changes | `bench/records` at 142 M instructions against C's 62 M (M3) with records stored flat: each record was made on the heap and copied into its place, and each step of a chain copied the record into a spare and back with an atomic count check per step. Found 2026-12-28 | none needed (speed only) | ✅ 0.4.8: records written and changed in place (`run/records_flat_fields`)

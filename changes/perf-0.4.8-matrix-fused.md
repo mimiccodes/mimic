@@ -1,5 +1,0 @@
-Changed
-- Elementwise operations on matrices of numbers (`((w + w0 + gw) % 5.0 + 5.0) % 5.0 - 2.0`, `-a / 2.0 + b ⌊ 3.0`, each a `[f64 × _ × _]` or `[i64 × _ × _]`, with numbers) are one fused loop, split over the cores when large, its result of the first matrix's shape; the runtime's operator made a matrix for every operation. Matrices of different shapes stop the program as before ("shape mismatch"). `backprop` 2,014 M → 1,335 M instructions (one core); a training step's proxy (a product, an activation, an error and an update, 200 steps) 189 M → 116 M. A fused loop may contract a multiply and an add (FMA), as other fused loops do. `MIMIC_MATRIX_FUSION=0` gives the runtime's way, to compare (`tests/fixtures/run/matrix_fused.mim`, `tests/fixtures/fail/matrix_shape_mismatch.mim`).
-
-Gaps
-- set gaps | Matrix operations inside a function (`m[i, j]`, `⊠`, `⍉`, elementwise operations on `[f64 × _ × _]`) are left to the old code generator | ✅ 0.4.8: such functions go through the Mimic IR, their matrix operations embedded; ✅ elementwise operations on matrices fused into one loop (`backprop` 2,014 M → 1,335 M instructions; `tests/fixtures/run/matrix_fused.mim`)

@@ -1,5 +1,0 @@
-Changed
-- `ui::diff` of two keyed lists of rows of the same length reads the keys only of the rows that are not the very rows of the last screen (kept rows have the same keys), where it read every row's key on both sides at every frame. `bench/ui` (10,000 rows, one changed a frame, 20 frames): 555 → 327 million instructions, 0.26 → 0.10 s on one core (M3 Pro). The patches are the same (`tests/fixtures/run/ui_diff_keys.mim`: a label changed, a key changed, rows swapped, a row replaced, a row made again equal, each against screens made anew).
-
-Gaps
-- set gaps | A screen built anew each frame makes all its nodes again | ✅ 0.4.8: rows are kept between frames (`xs ¨ row` building screen parts reuses the row of an element that is the same value, and `ui::diff` skips identical rows); measured 2026-12-27 (one core, M3 Pro), a later `view` costs 1.4 M instructions where the first costs about 150 M, and `ui::diff` no longer reads the keys of kept rows: about 8 M instructions a frame for 10,000 rows with one changed, where it was 16 M
