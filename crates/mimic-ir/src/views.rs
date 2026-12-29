@@ -30,15 +30,43 @@ fn is(e: &Expr, name: &str) -> bool {
     matches!(&e.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == name)
 }
 
+/// Which elements of a list a slice keeps.
+#[derive(Clone, Copy)]
+pub enum Cut<'a> {
+    /// `x[lo ‥ hi]`
+    Range(&'a Expr, &'a Expr),
+    /// `x ↑ n`: the first `n` (the last `-n` when negative), at most all
+    Take(&'a Expr),
+    /// `x ↓ n`: all but the first `n` (the last `-n` when negative)
+    Drop(&'a Expr),
+}
+
+impl<'a> Cut<'a> {
+    /// The numbers it is computed from, in order.
+    pub fn exprs(&self) -> Vec<&'a Expr> {
+        match *self {
+            Cut::Range(lo, hi) => vec![lo, hi],
+            Cut::Take(n) | Cut::Drop(n) => vec![n],
+        }
+    }
+}
+
 /// `__bytes_slice(x, lo, hi)` (`x[lo ‥ hi]` of bytes, as the checker writes
-/// it), or `x[lo ‥ hi]` of a list of other numbers (see [`list_slice`]):
-/// `x`, `lo` and `hi`.
-pub fn slice_parts(e: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
-    let ExprKind::Call { callee, args } = &e.kind else { return list_slice(e) };
+/// it), `x[lo ‥ hi]` of a list of other numbers (see [`list_slice`]), or
+/// `x ↑ n` / `x ↓ n` (`MIMIC_LIST_VIEWS=0`: not these): `x` and what it
+/// keeps.
+pub fn slice_parts(e: &Expr) -> Option<(&Expr, Cut<'_>)> {
+    if let ExprKind::Prim { prim: p @ (Prim::Take | Prim::Drop), args } = &e.kind
+        && let [x, n] = args.as_slice()
+        && crate::list_views_on()
+    {
+        return Some((x, if *p == Prim::Take { Cut::Take(n) } else { Cut::Drop(n) }));
+    }
+    let ExprKind::Call { callee, args } = &e.kind else { return list_slice(e).map(|(x, lo, hi)| (x, Cut::Range(lo, hi))) };
     if !matches!(&callee.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == "__bytes_slice") || args.len() != 3 {
         return None;
     }
-    Some((&args[0], &args[1], &args[2]))
+    Some((&args[0], Cut::Range(&args[1], &args[2])))
 }
 
 /// `x[lo ‥ hi]` of a list other than bytes, as the checker writes it: `{
@@ -126,6 +154,11 @@ impl Uses<'_> {
         (!lp).then_some(1)
     }
 
+    /// The uses in what a slice keeps.
+    fn cut(&mut self, c: Cut<'_>, lp: bool) -> Option<u32> {
+        c.exprs().into_iter().try_fold(0, |n, x| Some(n + self.expr(x, lp)?))
+    }
+
     fn expr(&mut self, e: &Expr, lp: bool) -> Option<u32> {
         let name = self.name;
         match &e.kind {
@@ -133,20 +166,20 @@ impl Uses<'_> {
             ExprKind::Path(_) | ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::OpRef(_) | ExprKind::TypeArg(_) => Some(0),
             ExprKind::Prim { prim: Prim::Len, args } if args.len() == 1 && is(&args[0], name) => Some(0),
             ExprKind::Index { base, index } if is(base, name) && !matches!(index.kind, ExprKind::Prim { prim: Prim::Range, .. }) => self.expr(index, lp),
-            _ if let Some((x, lo, hi)) = slice_parts(e)
+            _ if let Some((x, c)) = slice_parts(e)
                 && is(x, name) =>
             {
-                add(self.expr(lo, lp), self.expr(hi, lp))
+                self.cut(c, lp)
             }
             ExprKind::Call { callee, args } => {
                 let mut n = self.expr(callee, lp);
                 for (j, a) in args.iter().enumerate() {
                     let c = if is(a, name) && (self.ok)(e, j) {
                         Some(0)
-                    } else if let Some((x, lo, hi)) = slice_parts(a)
+                    } else if let Some((x, c)) = slice_parts(a)
                         && is(x, name)
                     {
-                        add(self.expr(lo, lp), self.expr(hi, lp))
+                        self.cut(c, lp)
                     } else {
                         self.expr(a, lp)
                     };
@@ -212,8 +245,8 @@ impl Uses<'_> {
             match s {
                 // a name for it, or for a slice of it
                 Stmt::Let { name: t, mutable: false, ty: None, value, .. } if is(value, name) || slice_parts(value).is_some_and(|(x, ..)| is(x, name)) => {
-                    if let Some((_, lo, hi)) = slice_parts(value) {
-                        n += add(self.expr(lo, lp), self.expr(hi, lp))?;
+                    if let Some((_, c)) = slice_parts(value) {
+                        n += self.cut(c, lp)?;
                     } else {
                         // (a name for all of it: its own uses count as this
                         // one's; more than one copy, one at the `let`)
