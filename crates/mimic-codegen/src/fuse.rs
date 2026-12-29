@@ -1560,7 +1560,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let mut i = b.get_first_instruction();
             while let Some(x) = i {
                 // (intrinsics, and the failures that end the program, aside)
-                let callee = x.get_operand(x.get_num_operands() - 1).and_then(|o| o.value()).filter(|v| v.is_pointer_value()).map(|v| v.into_pointer_value().get_name().to_bytes().to_vec());
+                let callee = x.get_num_operands().checked_sub(1).and_then(|k| x.get_operand(k)).and_then(|o| o.value()).filter(|v| v.is_pointer_value()).map(|v| v.into_pointer_value().get_name().to_bytes().to_vec());
                 let quiet = callee.as_deref().is_some_and(|n| n.starts_with(b"llvm.") || n.ends_with(b"_fail") || n == b"mim_panic");
                 if x.get_opcode() == inkwell::values::InstructionOpcode::Call && !quiet {
                     return true;
