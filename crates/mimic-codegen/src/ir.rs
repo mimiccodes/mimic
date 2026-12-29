@@ -638,6 +638,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let saved_dual = (std::mem::take(&mut self.ir_dual), self.dual.take());
         self.ir_dual = self.ir_dual_vals(f);
         let saved_regs = (std::mem::take(&mut self.reg_lists), std::mem::take(&mut self.regs_vals), self.regs_param.take());
+        let saved_unmade = (std::mem::take(&mut self.ir_seeds), std::mem::take(&mut self.ir_unmade));
         let saved_inl = std::mem::replace(&mut self.ir_inlined, f.inlined.clone());
         let saved_loops = std::mem::take(&mut self.ir_loops);
         // a list parameter kept in registers through calls of itself (regs.rs)
@@ -657,6 +658,7 @@ impl<'ctx> Cg<'ctx, '_> {
             self.ir_body_in(f)
         })();
         (self.reg_lists, self.regs_vals, self.regs_param) = saved_regs;
+        (self.ir_seeds, self.ir_unmade) = saved_unmade;
         self.ir_inlined = saved_inl;
         self.ir_loops = saved_loops;
         (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0, self.ir_chars) = saved;
@@ -1266,7 +1268,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let from = self.reg_recs[&init.0].clone();
                     let ex = extra.iter().map(|x| get(vals, *x)).collect::<R<Vec<_>>>()?;
                     let count = count.map(|c| get(vals, c)).transpose()?;
-                    let (v, rr) = self.ir_loop_rec(f, t as usize, kinds, V::P(from.shell, true), Some(from), &ex, *var, count, done.as_ref(), step, vals)?;
+                    let (v, rr) = self.ir_loop_rec(f, t as usize, kinds, V::P(from.shell, true), Some(from), None, None, &ex, *var, count, done.as_ref(), step, vals)?;
                     self.reg_recs.insert(i.dst.0, rr);
                     self.loop_close();
                     v
@@ -1561,11 +1563,25 @@ impl<'ctx> Cg<'ctx, '_> {
                             })
                         })
                         .collect::<R<Vec<_>>>()?;
-                    self.construct(*tid, var.map(|v| v as usize), vs)?
+                    // (only starting a loop that keeps it in registers: not
+                    // made, the loop starts from these values)
+                    if var.is_none() && self.seed_unmade(r, i) && vs.iter().zip(fields).all(|(x, v)| !matches!(def_in(&f.body, *v).map(|d| d.ty), Some(mimic_ir::Ty::List(_))) || matches!(x, V::P(..))) {
+                        self.ir_seeds.insert(i.dst.0, vs);
+                        self.null()
+                    } else {
+                        self.construct(*tid, var.map(|v| v as usize), vs)?
+                    }
                 }
                 // a field read in place: a number stored raw loaded, else
                 // borrowed from a borrowed record, its own reference from an
                 // owned one (released after its last use, as any)
+                // a field of a loop's last record not made: from its
+                // registers (a list borrowed, or a reference of its own)
+                Op::Field { base: b, k, borrow, .. } if self.ir_unmade.contains_key(&b.0) => match self.ir_unmade[&b.0].fields[*k as usize] {
+                    RegField::Num(x, t) => self.val_of(x, t, false),
+                    RegField::List(p, ..) if *borrow => V::P(p, false),
+                    RegField::List(p, ..) => self.own(V::P(p, false))?,
+                },
                 Op::Field { base: b, k, .. } if self.reg_recs.contains_key(&b.0) => match self.reg_recs[&b.0].fields[*k as usize] {
                     RegField::Num(x, t) => self.val_of(x, t, false),
                     // (a list of bytes: read as any list, its length written
@@ -2270,6 +2286,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 // an owned list's last use is past: released now
                 // a list read off a record kept in registers: the record keeps it
                 Op::Drop(v) if self.reg_lists.contains_key(&v.0) => self.null(),
+                // (a loop's last record not made: its lists released)
+                Op::Drop(v) if self.ir_unmade.contains_key(&v.0) => {
+                    for fl in self.ir_unmade[&v.0].fields.clone() {
+                        if let RegField::List(p, ..) = fl {
+                            self.drop_tmp(V::P(p, true))?;
+                        }
+                    }
+                    self.null()
+                }
                 Op::Drop(v) => {
                     let x = get(vals, *v)?;
                     // a list of lists of numbers: its rows and itself given
@@ -3874,7 +3899,22 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         let v = if let Some(kinds) = rec {
             let mimic_ir::Ty::Rec(Ty::Obj(t)) = i.ty else { unreachable!() };
-            self.ir_loop_rec(f, mimic_check::types::obj_tid(t), kinds, init, None, &ex, *var, count, done.as_ref(), step, vals)?.0
+            // (its first list in a stack block of its own when the loop's
+            // record stays in the function, escape.rs)
+            let stack = match self.stack_of(f, i.dst) {
+                Some(cap) => Some((self.block_of(f, i.dst, cap)?, cap)),
+                None => None,
+            };
+            // (started from a record not made: the last one not made either)
+            let seed = self.ir_seeds.remove(&init_v.0);
+            let unmade = seed.is_some();
+            let (v, last) = self.ir_loop_rec(f, mimic_check::types::obj_tid(t), kinds, init, None, seed, stack, &ex, *var, count, done.as_ref(), step, vals)?;
+            if unmade {
+                self.ir_unmade.insert(i.dst.0, last);
+                self.null()
+            } else {
+                v
+            }
         } else if !extra.is_empty() {
             return Err("internal compiler error: a loop carrying numbers not kept in registers".into());
         } else if self.in_place_ok() && mimic_ir::reg_loops().0 && mimic_ir::list_in_registers(*var, i.ty, done.as_ref(), step) {
@@ -4136,7 +4176,7 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         let (x0, len0, room0) = match (from, stack, extra) {
             (Some(t), _, _) => t,
-            (None, Some((buf, cap)), Some(extra)) => self.loop_regs_start(init, buf, cap, extra)?,
+            (None, Some((buf, cap)), Some(extra)) => self.loop_regs_start(init, buf, cap, extra, false)?,
             (None, _, _) => self.reg_bytes_if(bytes, |cg| cg.loop_regs_heap(init, extra))?,
         };
         let count_flag = self.count_loop()?;
@@ -4278,9 +4318,27 @@ impl<'ctx> Cg<'ctx, '_> {
     /// of a count known only when running) goes to the heap as any push
     /// past a list's room: the block's count is immortal, so its first
     /// push past it copies.
-    fn loop_regs_start(&mut self, init: V<'ctx>, buf: PointerValue<'ctx>, cap: u64, extra: IntValue<'ctx>) -> R<RegList<'ctx>> {
+    /// `checked`: the list may be any list of i64 (a record's field): one
+    /// held as i64 elements in one dimension is copied in, else (none, of
+    /// other numbers, of rows) it goes to the heap.
+    fn loop_regs_start(&mut self, init: V<'ctx>, buf: PointerValue<'ctx>, cap: u64, extra: IntValue<'ctx>, checked: bool) -> R<RegList<'ctx>> {
         let i64t = self.ctx.i64_type();
         let fun = self.cur_fn.ok_or("internal compiler error: a loop outside a function")?;
+        let (here, heap, done) = (self.ctx.append_basic_block(fun, "loop_stack"), self.ctx.append_basic_block(fun, "loop_heap"), self.ctx.append_basic_block(fun, "loop_start"));
+        if checked && let V::P(p, _) = init {
+            let (some, chk) = (self.ctx.append_basic_block(fun, "loop_stack_some"), self.ctx.append_basic_block(fun, "loop_stack_check"));
+            let none = self.b.build_is_null(p, "").s()?;
+            self.b.build_conditional_branch(none, heap, some).s()?;
+            self.b.position_at_end(some);
+            let i32t = self.ctx.i32_type();
+            let dt = self.b.build_load(i32t, self.b.build_struct_gep(self.val_ty(), p, 1, "").s()?, "dtype").s()?.into_int_value();
+            let rank = self.b.build_load(i32t, self.b.build_struct_gep(self.val_ty(), p, 2, "").s()?, "rank").s()?.into_int_value();
+            let is_i64 = self.b.build_int_compare(inkwell::IntPredicate::EQ, dt, i32t.const_zero(), "").s()?;
+            let one = self.b.build_int_compare(inkwell::IntPredicate::EQ, rank, i32t.const_int(1, false), "").s()?;
+            let ok = self.b.build_and(is_i64, one, "").s()?;
+            self.b.build_conditional_branch(ok, chk, heap).s()?;
+            self.b.position_at_end(chk);
+        }
         let len0 = match init {
             V::A(a, _) => i64t.const_int(a.get_type().len() as u64, false),
             V::P(p, _) => {
@@ -4292,7 +4350,6 @@ impl<'ctx> Cg<'ctx, '_> {
         };
         let need = self.b.build_int_add(len0, extra, "").s()?;
         let fits = self.b.build_int_compare(inkwell::IntPredicate::ULE, need, i64t.const_int(cap, false), "fits").s()?;
-        let (here, heap, done) = (self.ctx.append_basic_block(fun, "loop_stack"), self.ctx.append_basic_block(fun, "loop_heap"), self.ctx.append_basic_block(fun, "loop_start"));
         self.b.build_conditional_branch(fits, here, heap).s()?;
         self.b.position_at_end(here);
         self.stack_header(&self.b, buf, 0, len0)?;
@@ -4362,11 +4419,17 @@ impl<'ctx> Cg<'ctx, '_> {
     /// function calling itself, in a step keeping it so): its fields the
     /// start, the loop's last ones given back in registers. `extra`: the
     /// numbers such a loop carries, as fields after the record's own.
-    fn ir_loop_rec(&mut self, f: &Function, tid: usize, kinds: Vec<RegKind>, init: V<'ctx>, from: Option<RegRec<'ctx>>, extra: &[V<'ctx>], var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<(V<'ctx>, RegRec<'ctx>)> {
+    /// `seed`: the fields of a record not made (`Cg::seed_unmade`), to
+    /// start from instead of `init`: no record is made, at the start or
+    /// the end (each list's length is written into its header).
+    /// `stack`: a block for its first list of i64 (escape.rs: the record
+    /// stays in the function), the list copied in when it fits.
+    fn ir_loop_rec(&mut self, f: &Function, tid: usize, kinds: Vec<RegKind>, init: V<'ctx>, from: Option<RegRec<'ctx>>, seed: Option<Vec<V<'ctx>>>, mut stack: Option<(PointerValue<'ctx>, u64)>, extra: &[V<'ctx>], var: mimic_ir::Val, count: Option<V<'ctx>>, done: Option<&Region>, step: &Region, vals: &mut Vec<Option<V<'ctx>>>) -> R<(V<'ctx>, RegRec<'ctx>)> {
         let i64t = self.ctx.i64_type();
         let own_n = kinds.len();
         let (shell, mut start) = match &from {
             Some(rr) => (rr.shell, rr.fields[..own_n].to_vec()),
+            None if seed.is_some() => (self.ptr.const_null(), Vec::new()),
             None => {
                 let V::P(x0, _) = self.boxed(init)? else { return Err("internal compiler error: a record loop's state not on the heap".into()) };
                 let V::P(shell, _) = self.call_rt_ptr("mim_obj_unique", &[x0.into()])? else { return Err("internal compiler error: a record not on the heap".into()) };
@@ -4387,19 +4450,36 @@ impl<'ctx> Cg<'ctx, '_> {
             let fp = self.slot_ptr(shell, k)?;
             start.push(match *kind {
                 RegKind::Num(el, t) => {
-                    let x = self.load_raw(fp, el)?;
+                    let x = match &seed {
+                        Some(vs) => vs[k],
+                        None => self.load_raw(fp, el)?,
+                    };
                     let x = self.as_ty(x, t, "field")?;
                     RegField::Num(self.basic(x), t)
                 }
                 RegKind::List => {
-                    let l = self.b.build_load(self.ptr, fp, "field").s()?.into_pointer_value();
-                    self.b.build_store(fp, self.ptr.const_null()).s()?;
+                    // (the list held: taken from the record, its slot
+                    // emptied, or the value given, a reference of its own)
+                    let l = match &seed {
+                        Some(vs) => match self.own(vs[k])? {
+                            V::P(p, _) => p,
+                            _ => return Err("internal compiler error: a record's list not on the heap".into()),
+                        },
+                        None => {
+                            let l = self.b.build_load(self.ptr, fp, "field").s()?.into_pointer_value();
+                            self.b.build_store(fp, self.ptr.const_null()).s()?;
+                            l
+                        }
+                    };
                     let bytes = self.field_is_bytes(tid, k);
-                    let (l, n, room) = self.reg_bytes_if(bytes, |cg| {
-                        let l = cg.rt_list_fn(if bytes { "mim_own_u8" } else { "mim_own_i64" }, &[l.into()])?;
-                        let (n, room) = cg.reg_header(l)?;
-                        Ok((l, n, room))
-                    })?;
+                    let (l, n, room) = match stack.take_if(|_| !bytes) {
+                        Some((buf, cap)) => self.loop_regs_start(V::P(l, true), buf, cap, i64t.const_zero(), true)?,
+                        None => self.reg_bytes_if(bytes, |cg| {
+                            let l = cg.rt_list_fn(if bytes { "mim_own_u8" } else { "mim_own_i64" }, &[l.into()])?;
+                            let (n, room) = cg.reg_header(l)?;
+                            Ok((l, n, room))
+                        })?,
+                    };
                     RegField::List(l, n, room)
                 }
             });
@@ -4497,13 +4577,74 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(out);
         // (the numbers carried are the loop's alone)
         let last = RegRec { shell, tid, fields: cur[..own_n].to_vec() };
-        // put back together (else given on in registers)
-        if from.is_none() {
+        // put back together (else given on in registers; or, the record
+        // not made, each list's length written)
+        if seed.is_some() {
+            for fl in &last.fields {
+                if let RegField::List(p, n, _) = *fl {
+                    self.reg_sync(p, n)?;
+                }
+            }
+        } else if from.is_none() {
             self.reg_store(&last)?;
         }
         self.reg_recs.retain(|k, _| before.contains(k));
         self.reg_lists.retain(|k, _| before_lists.contains(k));
         Ok((V::P(shell, true), last))
+    }
+
+    /// Whether the record instruction `i` makes in `r` only starts a loop
+    /// keeping it in registers (handed over), whose last record is only
+    /// read by field and dropped, at the top of `r`, and whose regions
+    /// never need it put together (no expression left to the old path
+    /// reads a record there, no loop of a function calling itself): then
+    /// neither record is made, the loop starting from the fields' values
+    /// and its fields read from its registers after.
+    fn seed_unmade(&mut self, r: &Region, i: &mimic_ir::Inst) -> bool {
+        let Op::Record { tid, .. } = &i.op else { return false };
+        let d = i.dst;
+        if r.result == Some(d) || !self.in_place_ok() || !mimic_ir::reg_loops().1 {
+            return false;
+        }
+        let mut lp = None;
+        for x in &r.insts {
+            if !(x.op.operands().contains(&d) || x.op.regions().iter().any(|g| g.mentions(d))) {
+                continue;
+            }
+            match &x.op {
+                Op::Loop { init, var, count, done, step, moved: true, extra, .. }
+                    if *init == d
+                        && lp.is_none()
+                        && *count != Some(d)
+                        && extra.is_empty()
+                        && !step.mentions(d)
+                        && !done.as_ref().is_some_and(|g| g.mentions(d))
+                        && matches!(x.ty, mimic_ir::Ty::Rec(Ty::Obj(t)) if mimic_check::types::obj_tid(t) == *tid)
+                        && mimic_ir::record_in_registers(*var, x.ty, done.as_ref(), step) =>
+                {
+                    lp = Some(x)
+                }
+                _ => return false,
+            }
+        }
+        let Some(l) = lp else { return false };
+        let Op::Loop { done, step, .. } = &l.op else { return false };
+        fn apart(g: &Region) -> bool {
+            g.insts.iter().all(|x| match &x.op {
+                Op::Embed { uses, .. } => !uses.iter().any(|u| matches!(u.2, mimic_ir::Ty::Rec(_))),
+                Op::Loop { extra, .. } if !extra.is_empty() => false,
+                op => op.regions().into_iter().all(apart),
+            })
+        }
+        if self.reg_fields(*tid).is_none() || !done.as_ref().is_none_or(apart) || !apart(step) {
+            return false;
+        }
+        let e = l.dst;
+        r.result != Some(e)
+            && r.insts.iter().all(|x| match &x.op {
+                Op::Field { base, .. } | Op::Drop(base) if *base == e => true,
+                op => !op.operands().contains(&e) && !op.regions().iter().any(|g| g.mentions(e)),
+            })
     }
 
     /// A list kept in registers that other code has seen: as it is while
