@@ -337,9 +337,9 @@ mim_val *mim_shrink_own(mim_val *xs, int64_t k, int32_t drop) {
             }
             if (from) memmove(xs->data, (char *)xs->data + from * es, (size_t)keep * es);
             /* a pooled block into a smaller pool's length: its own pool's
-             * room recorded, so it goes back there when freed (numbers of
-             * 8 bytes are freed by the compiled code, by length: as before) */
-            if (c_new < c_old && c_old < SIZE_CLASSES && !xs->desc && dt != MIM_I64 && dt != MIM_F64) xs->desc = (const mim_desc *)(uintptr_t)class_bytes[c_old];
+             * room recorded, so it goes back there when freed (the compiled
+             * code's release leaves a list with a room to the runtime) */
+            if (c_new < c_old && c_old < SIZE_CLASSES && !xs->desc) xs->desc = (const mim_desc *)(uintptr_t)class_bytes[c_old];
             xs->len = keep;
             if (es == 1) ((char *)xs->data)[keep] = 0;
             return xs;

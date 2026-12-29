@@ -1,0 +1,73 @@
+module main
+
+// A recursive merge sort whose merge pushes one element at a time onto a
+// list built from [], its halves taken by ↑ and ↓, the rest joined by
+// concat. Lists grown into a bigger block than their length's (or shrunk
+// in place) are freed by the block they have, not their length: freed by
+// length, every block moved to a smaller pool and the bigger pools took
+// new memory for each run (2.6 times the memory with pools 16 bytes
+// apart). The output is the same either way; the debug leak check frees
+// each list once.
+fn step(x: i64) -> i64 {
+    let a = x ^ ((x << 13) & 4294967295)
+    let b = a ^ (a >> 17)
+    (b ^ ((b << 5) & 4294967295)) & 4294967295
+}
+
+fn fill(n: i64, x: i64, acc: [i64]) -> [i64] {
+    if n == 0 { acc } else { fill(n - 1, step(x), push(acc, x % 777777)) }
+}
+
+fn join2(a: [i64], b: [i64], i: i64, j: i64, out: [i64]) -> [i64] {
+    if i == ≢ a {
+        concat(out, b ↓ j)
+    } else if j == ≢ b {
+        concat(out, a ↓ i)
+    } else if b[j] < a[i] {
+        join2(a, b, i, j + 1, push(out, b[j]))
+    } else {
+        join2(a, b, i + 1, j, push(out, a[i]))
+    }
+}
+
+fn sort_rec(xs: [i64]) -> [i64] {
+    if ≢ xs < 2 {
+        xs
+    } else {
+        let h = ≢ xs div 2
+        join2(sort_rec(xs ↑ h), sort_rec(xs ↓ h), 0, 0, [])
+    }
+}
+
+fn join_f(a: [f64], b: [f64], i: i64, j: i64, out: [f64]) -> [f64] {
+    if i == ≢ a {
+        concat(out, b ↓ j)
+    } else if j == ≢ b {
+        concat(out, a ↓ i)
+    } else if b[j] < a[i] {
+        join_f(a, b, i, j + 1, push(out, b[j]))
+    } else {
+        join_f(a, b, i + 1, j, push(out, a[i]))
+    }
+}
+
+fn sort_f(xs: [f64]) -> [f64] {
+    if ≢ xs < 2 {
+        xs
+    } else {
+        let h = ≢ xs div 2
+        join_f(sort_f(xs ↑ h), sort_f(xs ↓ h), 0, 0, [])
+    }
+}
+
+fn main() {
+    let xs = fill(5000, 2463534242, [])
+    let s = sort_rec(xs)
+    print("{s[0]} {s[2500]} {s[4999]} {+/ (s ↑ 1000)}")
+    let n = ≢ s
+    print(all((s ↑ (n - 1)) <= (s ↓ 1)))
+    // floats too, shrunk in place by ↓ at their last use
+    let fs = xs ¨ (x => x / 7.0)
+    let t = sort_f(fs)
+    print("{t[0]} {t[4999]} {≢ t}")
+}
