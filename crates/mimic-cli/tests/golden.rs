@@ -100,15 +100,20 @@ fn run_fixtures() {
 /// function (kept whole by MIMIC_LLVM_KEEP, every specialisation of it)
 /// whose code must be moves between registers only: no call, load, store,
 /// stack slot or branch, so no check either (swizzles, 0.4.7). The
-/// program's output is its `.out`, as for run/.
+/// program's output is its `.out`, as for run/. A `// llvm-has: f | text`
+/// line wants `text` in the code of some function `f` or one of its kernels
+/// (`urem <16 x i32>`: a remainder on 16 lanes); such a line stands alone
+/// when the file has no `llvm-moves` line.
 #[test]
 fn llvm_fixtures() {
     let mut failures = Vec::new();
     for f in shard(fixtures("llvm")) {
         let src = std::fs::read_to_string(&f).unwrap();
         let names: Vec<&str> = src.lines().filter_map(|l| l.strip_prefix("// llvm-moves: ")).map(str::trim).collect();
-        assert!(!names.is_empty(), "{}: no `// llvm-moves: f` line", f.display());
-        let out = mimic().args(["build", "--release", "--emit-ir"]).arg(&f).env("MIMIC_LLVM_KEEP", names.join(",")).output().unwrap();
+        let has: Vec<(&str, &str)> = src.lines().filter_map(|l| l.strip_prefix("// llvm-has: ")).filter_map(|l| l.split_once('|')).map(|(a, b)| (a.trim(), b.trim())).collect();
+        assert!(!names.is_empty() || !has.is_empty(), "{}: no `// llvm-moves: f` or `// llvm-has: f | text` line", f.display());
+        let keep: Vec<&str> = names.iter().copied().chain(has.iter().map(|h| h.0)).collect();
+        let out = mimic().args(["build", "--release", "--emit-ir"]).arg(&f).env("MIMIC_LLVM_KEEP", keep.join(",")).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
         let Some(exe) = text.lines().find_map(|l| l.split_once("Finished executable → ").map(|(_, p)| PathBuf::from(p.trim()))) else {
             failures.push(format!("{}: no executable\n{text}", f.display()));
@@ -136,6 +141,24 @@ fn llvm_fixtures() {
             }
             if found == 0 {
                 failures.push(format!("{}: no function `{name}` in the LLVM code ({})", f.display(), exe.with_extension("ll").display()));
+            }
+        }
+        for (name, text) in &has {
+            // the defines whose symbol (before its first `$`) ends in the name, with their kernels
+            let mut seen = false;
+            let mut cur = false;
+            for l in ll.lines() {
+                if let Some(at) = l.strip_prefix("define ").and_then(|d| d.split_once('@')).map(|(_, r)| r.trim_start_matches('"')) {
+                    let sym = at.split('$').next().unwrap_or("");
+                    cur = sym == *name || sym.ends_with(&format!(".{name}")) || sym.ends_with(&format!("_{name}"));
+                } else if l == "}" {
+                    cur = false;
+                } else if cur && l.contains(text) {
+                    seen = true;
+                }
+            }
+            if !seen {
+                failures.push(format!("{}: no `{text}` in `{name}`'s LLVM code ({})", f.display(), exe.with_extension("ll").display()));
             }
         }
         let run = std::process::Command::new(&exe).output().unwrap();

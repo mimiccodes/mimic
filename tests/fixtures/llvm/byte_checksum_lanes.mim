@@ -1,0 +1,17 @@
+module main
+
+// A checksum over bytes weighs each by `i % 251 + 1`: built as a release,
+// the optimised LLVM code (`--emit-ir`) of `weigh` holds the remainder on 16
+// lanes of 32 bits, not one i64 remainder an element.
+// llvm-has: weigh | urem <16 x i32>
+
+fn weigh(img: [u8]) -> i64 {
+    let n = ≢ img
+    ⍳ n ¨ (i => img[i] * (i % 251 + 1)) ▷ +/
+}
+
+fn main() {
+    let n = parse_int("100000") else { 0 }
+    let img = bytes::from(⍳ n ¨ (i => i * 7 % 256))
+    print(weigh(img))
+}
