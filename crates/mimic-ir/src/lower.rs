@@ -425,6 +425,24 @@ fn function_with(
         let len = l.emit(&mut body, Ty::I64, Op::Param(n + 2 * q + 1), decl.span);
         let bt = l.types[base.0 as usize];
         q += 1;
+        // (`--verify-opt`: the view handed here lies inside its list, as
+        // the caller's choice to hand a view rather than a list assumes)
+        if crate::verify_opt() {
+            let s = decl.span;
+            let (zero, whole) = (l.emit(&mut body, Ty::I64, Op::Int(0), s), l.emit(&mut body, Ty::I64, Op::Len(base), s));
+            let end = l.emit(&mut body, Ty::I64, Op::Bin(BinOp::Add, off, len), s);
+            let parts = [Op::Bin(BinOp::Lt, off, zero), Op::Bin(BinOp::Lt, len, zero), Op::Bin(BinOp::Gt, end, whole)];
+            let mut bad = None;
+            for op in parts {
+                let b = l.emit(&mut body, Ty::Bool, op, s);
+                bad = Some(match bad {
+                    Some(a) => l.emit(&mut body, Ty::Bool, Op::Bin(BinOp::Or, a, b), s),
+                    None => b,
+                });
+            }
+            let msg = format!("--verify-opt: views: the slice handed to `{}` as `{}` (read in place, not copied) lies outside its list (at line {}:{})", p.fn_path(fid).join("::"), params[i].0, s.line, s.col);
+            l.emit(&mut body, Ty::Unit, Op::Check(bad.unwrap(), Box::leak(msg.into_boxed_str())), s);
+        }
         if deny.contains(&i) {
             // (read whole in a loop: made a list once, here)
             let c = l.emit(&mut body, bt, Op::Join(vec![crate::Piece::Part(base, off, len)]), decl.span);
@@ -2582,12 +2600,26 @@ impl Lower<'_> {
             return self.embed_as(r, e, ty);
         }
         let (mark, env_mark) = (r.insts.len(), self.env.len());
-        if let Some(v) = self.lower(r, e) {
-            return Some(v);
+        let v = match self.lower(r, e) {
+            Some(v) => v,
+            None => {
+                r.insts.truncate(mark);
+                self.env.truncate(env_mark);
+                self.embed(r, e)?
+            }
+        };
+        // (`--verify-opt`: a number proven a byte where it is written into
+        // a list, checked to be one)
+        if crate::verify_opt() && self.types.get(v.0 as usize) == Some(&Ty::I64) && self.hints.verify_byte(e) {
+            let s = e.span;
+            let (zero, top) = (self.emit(r, Ty::I64, Op::Int(0), s), self.emit(r, Ty::I64, Op::Int(255), s));
+            let below = self.emit(r, Ty::Bool, Op::Bin(BinOp::Lt, v, zero), s);
+            let above = self.emit(r, Ty::Bool, Op::Bin(BinOp::Gt, v, top), s);
+            let bad = self.emit(r, Ty::Bool, Op::Bin(BinOp::Or, below, above), s);
+            let msg = format!("--verify-opt: byte narrowing: a number the compiler proved a byte (0 … 255), written into a list, is not one (in `{}` at line {}:{})", self.p.fn_path(self.fid).join("::"), s.line, s.col);
+            self.emit(r, Ty::Unit, Op::Check(bad, Box::leak(msg.into_boxed_str())), s);
         }
-        r.insts.truncate(mark);
-        self.env.truncate(env_mark);
-        self.embed(r, e)
+        Some(v)
     }
 
     /// Whether `let name = value` is lazy (see [`crate::Hints::lazy`]); if

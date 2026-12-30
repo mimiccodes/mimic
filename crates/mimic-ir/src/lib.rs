@@ -213,6 +213,13 @@ pub trait Hints {
     fn pure_fn(&mut self, _f: mimic_check::FnId) -> bool {
         false
     }
+
+    /// `--verify-opt` ([`verify_opt`]): whether `e` is a number the code
+    /// generator's facts prove a byte where it is written into a list
+    /// (checked there to be one). No by default.
+    fn verify_byte(&mut self, _e: &mimic_syntax::ast::Expr) -> bool {
+        false
+    }
     fn pure_expr(&mut self, _at: mimic_check::FnId, _spec: &std::rc::Rc<mimic_check::types::Spec>, _e: &mimic_syntax::ast::Expr) -> bool {
         false
     }
@@ -326,6 +333,23 @@ pub fn worth_as(f: &Function, all: bool) -> bool {
 pub fn embed_all() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("MIMIC_IR_EMBED_ALL").as_deref() != Ok("0"))
+}
+
+/// `mimic build --verify-opt` (MIMIC_VERIFY_OPT=1): a release build whose
+/// optimisations, the same decisions, each check what they assume where
+/// that is cheap (a number proven a byte is checked to be one, a view
+/// handed to a function to lie inside its list), stopping the program with
+/// the optimisation and the place named. For CI and the random programs,
+/// not everyday builds.
+pub fn verify_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_VERIFY_OPT").as_deref() == Ok("1"))
+}
+
+/// MIMIC_DEBUG_BREAK=bytes (a comma-separated list): a wrong optimisation
+/// made on purpose, for the tests that show `--verify-opt` catches it.
+pub fn debug_break(what: &str) -> bool {
+    std::env::var("MIMIC_DEBUG_BREAK").is_ok_and(|v| v.split(',').any(|x| x.trim() == what))
 }
 
 pub mod append;
