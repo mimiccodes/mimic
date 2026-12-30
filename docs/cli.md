@@ -53,7 +53,7 @@ In a folder whose `mim.mim` declares `workspace { members = [...] }` and no proj
 ## Profiles
 
 * **Builds that change nothing are skipped.** A build records what its output depends on (every source file, the C declarations imported from headers, C sources, flags, target, the compiler itself) in `<name>.stamp` next to it; when all of that is unchanged, `mimic build` and `mimic run` reuse the program as it is (about 0.2 s). Otherwise large programs get their machine code generated on several threads at once (the optimised module split into parts, one object each).
-* **`mimic build` produces the fastest binary by default** (the release profile). It uses `opt = 3`, the host CPU's full instruction set for both the program and the runtime, and interaction nets for parallelism. Pass `--debug` for a debug build, which also carries debug information (DWARF) for debuggers such as lldb and gdb: breakpoints on `.mim` lines, stepping, numeric parameters and `let`s, backtraces with file and line.
+* **`mimic build` produces the fastest binary by default** (the release profile). It uses `opt = 3`, the host CPU's full instruction set for both the program and the runtime, the runtime optimised together with the program (its LLVM bitcode linked in first: only what the program reaches is kept, and its small functions inline into the program's code), and interaction nets for parallelism. Pass `--debug` for a debug build, which also carries debug information (DWARF) for debuggers such as lldb and gdb: breakpoints on `.mim` lines, stepping, numeric parameters and `let`s, backtraces with file and line.
 * **`mimic run` defaults to `--debug`**, for fast compiles, the memory check (a freed value used again stops the program) and the leak check at exit. Pass `--release` to run the fast build.
 * **`--debug`** builds at `opt = 0`, includes debug info, and checks for leaks at exit.
 * **`--release`** builds at `opt = 3`.
@@ -78,6 +78,7 @@ LLVM generates the code for that triple. If `mimic` has a C library for the targ
 | Variable | Effect |
 |---|---|
 | `MIMIC_HOME` | Overrides `~/.mimic`, which holds the libraries, the runtime cache and the build directories for single-file runs. |
+| `MIMIC_RT_BITCODE` | `0` links the runtime into an executable's release build as a separate object file, as before 0.4.9, instead of optimising it with the program (its LLVM bitcode, made once per runtime and target in `~/.mimic/cache/runtime`, linked into the program's code first). Debug builds and `mimic run` always link the object file, which is quicker to build. |
 | `MIMIC_THREADS` | **Runtime:** the number of worker threads (default: all CPUs; `1` runs sequentially). |
 | `MIMIC_PAR_GRAIN` | **Runtime:** the number of elements per parallel chunk (default 16384). |
 | `MIMIC_GPU` | **Runtime:** `0` (or `off`) never uses the GPU; `1` (or `on`) runs every map of 65,536 elements or more that the GPU can compute there; `always` every such map whatever its size (for testing); unset or `auto`: only maps with a lot of work (macOS). Any other value stops the program with a message. `MIMIC_GPU_DEBUG=1` reports each GPU kernel, `2` also prints its Metal source. |

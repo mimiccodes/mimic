@@ -1,0 +1,24 @@
+module main
+
+// The runtime's small functions are inlined into the program's code
+// (0.4.9): their LLVM bitcode is linked into the program before it is
+// optimised. `count` reads each node's variant; the runtime's
+// `mim_obj_tag`, which reads it, is inlined, not called.
+// llvm-lacks: count | @mim_obj_tag(
+
+type Tree = Leaf | Node(Tree, Tree)
+
+fn make(d: i64) -> Tree {
+    if d == 0 { Leaf } else { Node(make(d - 1), make(d - 1)) }
+}
+
+fn count(t: Tree) -> i64 {
+    match t {
+        Leaf => 1,
+        Node(l, r) => 1 + count(l) + count(r),
+    }
+}
+
+fn main() {
+    print(count(make(10)))
+}
