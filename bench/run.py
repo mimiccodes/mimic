@@ -764,7 +764,7 @@ def perf_usable() -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     got = perf_parse(p.stderr)
-    return p.returncode == 0 and got.get("instructions", 0) > 0 and got.get("cycles", 0) > 0
+    return p.returncode == 0 and (got.get("instructions", 0) > 0 or got.get("cycles", 0) > 0)
 
 
 def perf_counters(exe: Path, env: dict, times: int = 2) -> dict | None:
@@ -777,7 +777,7 @@ def perf_counters(exe: Path, env: dict, times: int = 2) -> dict | None:
         except (OSError, subprocess.SubprocessError):
             return None
         got = perf_parse(p.stderr)
-        if "instructions" not in got or "cycles" not in got:
+        if "instructions" not in got and "cycles" not in got:
             return None
         for k, v in got.items():
             best[k] = min(best.get(k, v), v)
