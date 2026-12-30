@@ -12,6 +12,7 @@ pub mod format;
 pub mod glyphs;
 pub mod lexer;
 pub mod parser;
+pub mod store;
 
 use std::fmt::Write as _;
 use std::path::Path;

@@ -257,7 +257,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 if path.len() == 1 && self.bound(&path[0], env).is_some_and(|(b, _)| !matches!(b, Bind::Barrier)) {
                     return None;
                 }
-                let Ok(mimic_check::Resolved::Fn(f)) = self.p.resolve(m, path) else { return None };
+                let Some(mimic_check::Resolved::Fn(f)) = self.p.lookup(m, path) else { return None };
                 let FnKind::User(d) = &self.p.fns[f].kind else { return None };
                 // (numbers of i64 in and out, so nothing wraps as a narrower
                 // type would; lists for the lists it reads)

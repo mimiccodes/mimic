@@ -22,6 +22,15 @@ fn main() {
     println!("cargo:rustc-env=MIMIC_COMMIT={commit}");
     println!("cargo:rustc-env=MIMIC_LLVM_VERSION={llvm}");
     manual(root);
+    // macOS: `mimic` exports `main` and nothing else. Exported, the LLVM
+    // inside it (some 58,000 symbols, thousands of them weak C++ definitions)
+    // had the loader look each weak one up in every library at every start:
+    // 265 M instructions before `main`, 58 M without (about 0.1 s of every
+    // command)
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos") {
+        println!("cargo:rustc-link-arg-bin=mimic=-Wl,-exported_symbol,_main");
+        println!("cargo:rustc-link-arg-bin=mimic=-Wl,-exported_symbol,__mh_execute_header");
+    }
 }
 
 /// The manual inside `mimic` (`mimic man`): every Markdown page under docs/

@@ -233,6 +233,8 @@ struct Lookups {
     on: bool,
     /// hash of (module, path) → the paths with that hash and their answers
     seen: std::sync::RwLock<HashMap<u64, Vec<(ModId, Vec<String>, Option<Resolved>)>>>,
+    /// the same for paths that do not resolve, with their explanation
+    failed: std::sync::RwLock<HashMap<u64, Vec<(ModId, Vec<String>, ResolveError)>>>,
 }
 
 fn lookup_key(from: ModId, path: &[String]) -> u64 {
@@ -269,8 +271,11 @@ impl Program {
                     id
                 }
             };
-            let decl = p.files[fi].ast.module.clone();
+            // (taken out while it is registered, and put back: not copied)
+            let empty = ModuleDecl { name: String::new(), is_pub: false, items: Vec::new(), span: Span::default(), full: Span::default() };
+            let decl = std::mem::replace(&mut p.files[fi].ast.module, empty);
             p.register_module(&decl, root, fi, true, &mut diags);
+            p.files[fi].ast.module = decl;
         }
         // the module tree is complete: lookups can be remembered from here on
         // (rewriting function bodies changes no module)
@@ -566,7 +571,23 @@ impl Program {
         {
             return Ok(r);
         }
-        self.resolve_depth(from, path, 0, false)
+        if !self.lookups.on {
+            return self.resolve_depth(from, path, 0, false);
+        }
+        // a failure is explained once: analyses ask about the same local
+        // variables over and over, and the "did you mean" search over every
+        // visible name took seconds over the prelude's bodies
+        let key = lookup_key(from, path);
+        if let Some(hits) = self.lookups.failed.read().unwrap().get(&key)
+            && let Some((.., e)) = hits.iter().find(|(m, p, _)| *m == from && p.as_slice() == path)
+        {
+            return Err(e.clone());
+        }
+        let r = self.resolve_depth(from, path, 0, false);
+        if let Err(e) = &r {
+            self.lookups.failed.write().unwrap().entry(key).or_default().push((from, path.to_vec(), e.clone()));
+        }
+        r
     }
 
     /// `resolve` without the error details (no "did you mean" search): for
@@ -791,10 +812,11 @@ pub struct Options {
 }
 
 pub fn check(p: &Program, opts: &Options) -> Vec<FileDiag> {
-    let mut diags = data_function_errors(p);
+    // (one analysis for both questions)
+    let pu = Purity::analyze(p);
+    let mut diags = data_function_errors_with(p, &pu);
     // E0606: a constant's value is pure
     {
-        let pu = Purity::analyze(p);
         for (fid, f) in p.fns.iter().enumerate() {
             if let FnKind::User(d) = &f.kind
                 && d.is_const
@@ -2182,7 +2204,7 @@ impl Norm<'_> {
     fn expr(&mut self, e: &mut Expr) {
         // a constant's name (`width`, `geo::width`): a call of it
         if let ExprKind::Path(path) = &e.kind
-            && let Ok(Resolved::Fn(f)) = self.p.resolve(self.module, path)
+            && let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path)
             && matches!(&self.p.fns[f].kind, FnKind::User(d) if d.is_const)
         {
             let callee = Expr { kind: e.kind.clone(), span: e.span };
@@ -2436,7 +2458,10 @@ fn fn_param_uses(p: &Program) -> Vec<Vec<bool>> {
 /// because code that takes them out treats calling them as free of effects.
 /// A parameter that ends up inside a value passes the duty to every caller.
 pub fn data_function_errors(p: &Program) -> Vec<FileDiag> {
-    let pu = Purity::analyze(p);
+    data_function_errors_with(p, &Purity::analyze(p))
+}
+
+fn data_function_errors_with(p: &Program, pu: &Purity) -> Vec<FileDiag> {
     let mut must: Vec<Vec<bool>> = p.fns.iter().map(|f| vec![false; f.arity()]).collect();
     let mut diags = loop {
         let mut changed = false;
