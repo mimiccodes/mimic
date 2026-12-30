@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 pub static MUSL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/musl.tar.gz"));
 /// compiler-rt's builtins (`builtins/…`): integer, float and atomic helpers.
 pub static COMPILER_RT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/compiler-rt.tar.gz"));
+/// compiler-rt's profile runtime (`profile/lib/…`, `profile/include/profile/…`):
+/// what a program built for `mimic build --profile` writes its counts with.
+pub static PROFILE_RT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/profile-rt.tar.gz"));
 /// wasi-libc from wasi-sdk 34 (`wasi-sysroot/{include,lib}/wasm32-wasip1…`).
 pub static WASI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wasi.tar.gz"));
 /// mingw-w64 from llvm-mingw (`mingw-sysroot/{include,lib/<arch>-w64-mingw32}`):

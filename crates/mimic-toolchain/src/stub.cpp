@@ -30,3 +30,17 @@ extern "C" void mimic_llvm_triple(const char *in, char *out, unsigned long outle
 }
 extern "C" int mimic_cpu_valid(const char *, const char *) { return -1; }
 extern "C" int mimic_split_codegen(void *, void *, int, const char **, char *, unsigned long) { return 1; }
+extern "C" int mimic_run_passes_pgo(void *, void *, const char *, int, const char *, char *err, unsigned long errlen) {
+    const char *m = "this mimic was built without the embedded LLVM passes for profiles (run tools/deps.sh and rebuild)";
+    unsigned long i = 0;
+    for (; m[i] && i + 1 < errlen; i++) err[i] = m[i];
+    err[i] = 0;
+    return -1;
+}
+extern "C" int mimic_profdata_merge(int, const char **, const char *, char *err, unsigned long errlen) {
+    const char *m = "this mimic was built without the embedded profile tools (run tools/deps.sh and rebuild)";
+    unsigned long i = 0;
+    for (; m[i] && i + 1 < errlen; i++) err[i] = m[i];
+    err[i] = 0;
+    return 1;
+}

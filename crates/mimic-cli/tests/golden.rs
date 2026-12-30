@@ -2977,3 +2977,51 @@ fn check_copies() {
     assert_eq!(v["count"], 1, "{v}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `mimic build --profile`: the program run once on sample input (its
+/// arguments and standard input), the counts kept beside it in
+/// profile/<stem>.profdata; the profiled build prints what the plain one
+/// does, the stored profile makes the build repeatable (the same bytes
+/// twice), and a change to the code since makes it say the profile is out
+/// of date.
+#[test]
+fn profile_guided_build() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-pgo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("pgo.mim");
+    let src = "module main\n\nfn collatz(n: i64) -> i64 {\n    let mut x = n\n    let mut k = 0\n    while x != 1 {\n        x = if x % 2 == 0 { x / 2 } else { 3 * x + 1 }\n        k += 1\n    }\n    k\n}\n\nfn main() {\n    let n = if os::args().len() > 0 { 30000 } else { 10 }\n    let line = io::read_line() else { \"\" }\n    print(\"{line}: {⍳ n + 1 ▷ (i => collatz(i + 1)) ▷ +/}\")\n}\n";
+    std::fs::write(&f, src).unwrap();
+    std::fs::write(dir.join("in.txt"), "sample\n").unwrap();
+    let exe_of = |out: &std::process::Output| -> PathBuf {
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        PathBuf::from(v["artifacts"][0]["path"].as_str().unwrap())
+    };
+    let run = |exe: &Path| -> String {
+        let mut c = Command::new(exe);
+        c.arg("go").stdin(std::fs::File::open(dir.join("in.txt")).unwrap());
+        String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
+    };
+    let plain = exe_of(&mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap());
+    let want = run(&plain);
+    assert!(want.starts_with("sample: "), "{want}");
+    let out = mimic().args(["build", "--emit-json", "--profile", "--input"]).arg(dir.join("in.txt")).arg(&f).args(["--", "go"]).output().unwrap();
+    let guided = exe_of(&out);
+    let stored = dir.join("profile").join("pgo.profdata");
+    assert!(stored.is_file(), "no profile at {}", stored.display());
+    assert_eq!(run(&guided), want);
+    let first = std::fs::read(&guided).unwrap();
+    // built again from nothing with the stored profile: the same bytes
+    std::fs::remove_dir_all(guided.parent().unwrap()).unwrap();
+    let out = mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("out of date"), "{}", String::from_utf8_lossy(&out.stderr));
+    let again = exe_of(&out);
+    assert!(std::fs::read(&again).unwrap() == first, "a build with the same profile differs");
+    // the code changed since: the build says so, and still works
+    std::fs::write(&f, src.replace("3 * x + 1", "x * 3 + 1 + 0 * k")).unwrap();
+    let out = mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("out of date"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(run(&exe_of(&out)), want);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

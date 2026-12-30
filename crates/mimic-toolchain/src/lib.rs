@@ -16,6 +16,8 @@ use std::ffi::{CString, c_char, c_int};
 
 unsafe extern "C" {
     fn mimic_split_codegen(module: *mut std::ffi::c_void, tm: *mut std::ffi::c_void, n: c_int, paths: *const *const c_char, err: *mut c_char, errlen: usize) -> c_int;
+    fn mimic_run_passes_pgo(module: *mut std::ffi::c_void, tm: *mut std::ffi::c_void, passes: *const c_char, use_profile: c_int, profile: *const c_char, err: *mut c_char, errlen: usize) -> c_int;
+    fn mimic_profdata_merge(n: c_int, inputs: *const *const c_char, out: *const c_char, err: *mut c_char, errlen: usize) -> c_int;
     fn mimic_lld_main(argc: c_int, argv: *const *const c_char) -> c_int;
     fn mimic_lld_link(argc: c_int, argv: *const *const c_char, msg: *mut *mut c_char) -> c_int;
     fn free(p: *mut std::ffi::c_void);
@@ -201,6 +203,42 @@ pub fn cpu_valid(triple: &str, cpu: &str) -> Option<bool> {
         -1 => None,
         v => Some(v == 1),
     }
+}
+
+/// Run the optimisation pipeline `passes` on a module with profile-guided
+/// optimisation (see mimic_run_passes_pgo in shim.cpp): `profile` `None`
+/// instruments it to count what runs, `Some(file)` optimises it with the
+/// counts in that indexed profile. Returns how many functions of the
+/// profile no longer match the code (it was made before they changed).
+///
+/// # Safety
+/// `module` must be a live LLVMModuleRef and `tm` a live
+/// LLVMTargetMachineRef, neither used elsewhere during the call.
+pub unsafe fn run_passes_pgo(module: *mut std::ffi::c_void, tm: *mut std::ffi::c_void, passes: &str, profile: Option<&std::path::Path>) -> Result<usize, String> {
+    let p = CString::new(passes).map_err(|e| e.to_string())?;
+    let f = CString::new(profile.map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()).map_err(|e| e.to_string())?;
+    let mut err = vec![0 as c_char; 2048];
+    let r = unsafe { mimic_run_passes_pgo(module, tm, p.as_ptr(), c_int::from(profile.is_some()), f.as_ptr(), err.as_mut_ptr(), err.len()) };
+    if r < 0 {
+        let msg = unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
+        return Err(msg);
+    }
+    Ok(r as usize)
+}
+
+/// Merge raw profiles (.profraw, as a profiled run writes them) into one
+/// indexed profile (.profdata), as `llvm-profdata merge` does.
+pub fn profdata_merge(inputs: &[std::path::PathBuf], out: &std::path::Path) -> Result<(), String> {
+    let cs: Vec<CString> = inputs.iter().map(|p| CString::new(p.to_string_lossy().as_bytes()).unwrap()).collect();
+    let ptrs: Vec<*const c_char> = cs.iter().map(|c| c.as_ptr()).collect();
+    let o = CString::new(out.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+    let mut err = vec![0 as c_char; 2048];
+    let r = unsafe { mimic_profdata_merge(ptrs.len() as c_int, ptrs.as_ptr(), o.as_ptr(), err.as_mut_ptr(), err.len()) };
+    if r != 0 {
+        let msg = unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
+        return Err(format!("merging the profile: {msg}"));
+    }
+    Ok(())
 }
 
 /// Machine code for an optimised LLVM module in parts at once, one object

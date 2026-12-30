@@ -61,6 +61,7 @@ impl Input {
     }
 }
 
+#[derive(Clone)]
 pub struct Profile {
     pub release: bool,
     /// `--strict-math`: no fused multiply-adds (bit-identical on every CPU).
@@ -85,6 +86,12 @@ pub struct Profile {
     pub frame_pointers: bool,
     /// `mimic test --coverage`: count each line that runs (Settings::coverage).
     pub coverage: bool,
+    /// `mimic build --profile`, its first build: the program instrumented
+    /// to count its branches, loops and calls (target/instrumented/).
+    pub instrument: bool,
+    /// Build without the profile stored in the project (`--no-profile`):
+    /// a release build otherwise uses it (see pgo.rs).
+    pub no_stored_profile: bool,
 }
 
 /// `MIMIC_DEBUG_DISABLE=optimizer` (a comma-separated list): turn a part of
@@ -103,11 +110,13 @@ impl Profile {
         // a real slowdown on purpose, to show the speed gate catches one
         // (bench/run.py --gate); part of the build's cache key like any opt
         let opt = if debug_disabled("optimizer") { 0 } else { p.opt };
-        Profile { release, net: true, opt, leak_check: p.leak_check, cpu: None, emit_header: false, strict_math: p.strict_math, fast_math: false, tests: false, shared: false, frame_pointers: false, coverage: false }
+        Profile { release, net: true, opt, leak_check: p.leak_check, cpu: None, emit_header: false, strict_math: p.strict_math, fast_math: false, tests: false, shared: false, frame_pointers: false, coverage: false, instrument: false, no_stored_profile: false }
     }
     pub fn name(&self) -> &'static str {
         if self.coverage {
             "coverage"
+        } else if self.instrument {
+            "instrumented"
         } else if self.frame_pointers {
             "profiling"
         } else if self.release {
@@ -1515,6 +1524,7 @@ pub fn plan(input: &Input, program: &Program) -> Result<Vec<mimic_codegen::Decis
             tests: false,
             split: None,
             runtime_bc: None,
+            pgo: None,
         },
     )
 }
@@ -2268,7 +2278,14 @@ fn codegen_and_link(
         dir.join(format!("lib{name}.a"))
     };
     let stamp = dir.join(format!("{name}.stamp"));
-    let key = build_key(input, program, profile, target, &cpu, &features, &abi);
+    // profile-guided optimisation: the program instrumented to count what
+    // runs, or optimised with the counts stored in the project (pgo.rs)
+    let pgo_use = if is_exe && !profile.tests { crate::pgo::to_use(input, profile, target) } else { None };
+    let mut key = build_key(input, program, profile, target, &cpu, &features, &abi);
+    if let Some((f, bytes)) = &pgo_use {
+        // (the counts are an input like the sources: a new profile, a new build)
+        key.push_str(&format!("|pgo={}:{:016x}", f.display(), mimic_syntax::fnv1a(bytes)));
+    }
     let header_ok = !profile.emit_header || dir.join(format!("{name}.h")).exists();
     // (not while `mimic check --copies` collects its notes: they come from
     // compiling, and a build reused said "none left", reported by a user)
@@ -2289,6 +2306,7 @@ fn codegen_and_link(
         _ => None,
     };
     clock.mark("runtime");
+    let stale = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let objs = mimic_codegen::compile(
         program,
         &mimic_codegen::Settings {
@@ -2312,12 +2330,20 @@ fn codegen_and_link(
             // machine code in parts at once (native builds: linked here)
             split: if target.name.is_none() { Some(mimic_toolchain::split_codegen) } else { None },
             runtime_bc: runtime_bc.clone(),
+            pgo: (profile.instrument || pgo_use.is_some()).then(|| mimic_codegen::Pgo {
+                profile: pgo_use.as_ref().map(|(f, _)| f.clone()),
+                run: mimic_toolchain::run_passes_pgo,
+                stale: stale.clone(),
+            }),
         },
         &obj,
         emit_ir.then_some(ir.as_path()),
         emit_net.then_some(net.as_path()),
     )?;
     clock.mark("code generation");
+    if let Some((f, _)) = &pgo_use {
+        crate::pgo::warn_stale(f, stale.load(std::sync::atomic::Ordering::Relaxed));
+    }
     let obj = objs[0].clone();
     let parts: Vec<PathBuf> = objs[1..].to_vec();
     if profile.emit_header {
@@ -2348,6 +2374,10 @@ fn codegen_and_link(
         objects.extend(parts);
         objects.extend(c_objects);
         objects.extend(toolchain::static_tls(&tc).map(|t| t.lib));
+        // (an instrumented program: the profile runtime that writes its counts)
+        if profile.instrument {
+            objects.extend(crate::pgo::profile_runtime(&tc, target)?);
+        }
         let mut job = LinkJob { objects: &objects, output: &exe, search: Vec::new(), libs: Vec::new(), debug: !profile.release };
         if let Input::Project(p) = input {
             job.search = p.manifest.ffi_search.iter().map(|s| p.root.join(s)).collect();
@@ -2435,7 +2465,7 @@ fn build_key(input: &Input, p: &Program, profile: &Profile, target: &Target, cpu
     let exe = std::env::current_exe().ok().and_then(|e| fs::metadata(e).ok());
     let compiler = exe.map(|m| format!("{}:{:?}", m.len(), m.modified().ok())).unwrap_or_default();
     text.push_str(&format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}",
         profile.release,
         profile.net,
         profile.opt,
@@ -2447,6 +2477,7 @@ fn build_key(input: &Input, p: &Program, profile: &Profile, target: &Target, cpu
         profile.emit_header,
         profile.frame_pointers,
         profile.coverage,
+        profile.instrument,
         target.name(),
         target.llvm,
         cpu,

@@ -192,6 +192,37 @@ with where the compiler runs each function (`∥ parallel`, `⇶ fused`,
 place to look; `mimic why` tells why it runs there. `mimic man profile`
 explains every part of the report.
 
+### Builds guided by a profile
+
+`mimic build --profile` lets the compiler see a run of the program
+before it compiles it for good. It builds the program with counters on
+every branch, loop and call, runs it once on sample input, and builds it
+again knowing which branches are taken, which loops run long and which
+calls are worth inlining (in the runtime's code too):
+
+```sh
+mimic build --profile -- data/sample.csv     # the program's arguments
+mimic build --profile --input data/big.txt   # its standard input
+```
+
+or, so that a plain `mimic build --profile` knows, in `build.mim`:
+
+```
+sample {
+    args = ["data/sample.csv"]
+    input = "data/big.txt"
+}
+```
+
+The counts are kept in `profile/<name>.profdata` (beside a single file:
+`profile/<stem>.profdata`). Commit it with the sources: every later
+`mimic build` uses it, and the same sources with the same profile give
+the same binary. Pick sample input like the real work: the build is
+fastest for what the sample did. After you change the code, the build
+warns that the profile is out of date; run `mimic build --profile` again.
+`--no-profile` builds without it. Many programs gain little or nothing;
+measure before keeping one.
+
 ## Trying things out
 
 `mimic repl` reads Mimic a line at a time and shows each value:
@@ -406,6 +437,8 @@ mimic glyphs                # glyph ↔ word ↔ ASCII digraph for everything
 | `--no-net` | Compile everything as plain native code |
 | `--strict-math` | No fused multiply-add (see below) |
 | `--fast-math` | Faster floats: sums may be regrouped and vectorised (see below) |
+| `--profile` | Run the program once on sample input, then build it knowing what ran (see [above](#builds-guided-by-a-profile)) |
+| `--no-profile` | Leave out the profile stored in the project |
 
 ### Floating point: fused multiply-add
 

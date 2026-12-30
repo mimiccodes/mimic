@@ -5,6 +5,7 @@ myproject/
 ├── mim.mim        project manifest (you edit)
 ├── build.mim      build settings (you edit)
 ├── mod.mim        module index + dependency lock (generated; commit it)
+├── profile/       <name>.profdata: counts of a sample run (mimic build --profile; commit it)
 ├── src/
 │   ├── main.mim   entry point of a binary  (module main, fn main)
 │   ├── lib.mim    entry point of a library (module lib)
@@ -94,6 +95,8 @@ profile debug   { opt = 0, debug = true,  leak_check = true }
 profile release { opt = 3, debug = false, leak_check = false }
 
 targets = ["x86_64-linux-musl", "aarch64-linux", "x86_64-apple-macosx"]   // mimic build --all-targets
+
+sample { args = ["data/sample.csv"], input = "data/sample.txt" }   // mimic build --profile
 ```
 
 * **`opt`** is the LLVM optimisation level, 0 to 3.
@@ -101,6 +104,7 @@ targets = ["x86_64-linux-musl", "aarch64-linux", "x86_64-apple-macosx"]   // mim
 * **`strict_math`** (`true` or `false`) computes floating point exactly as written, with no fused multiply-add: the same results on every CPU and on the GPU, as `--strict-math` does (`--fast-math` overrides it).
 * Any other setting is an error, with the nearest known name: a misspelt one is never silently ignored.
 * **`targets`** are LLVM target triples (vendor optional). Every architecture with an LLVM backend can be used; see [targets.md](targets.md).
+* **`sample`** is how `mimic build --profile` runs the program to count what runs: `args`, its arguments, and `input`, a file (relative to the project) its standard input reads. Arguments after `--` or `--input` on the command line replace it. The counts go to `profile/<name>.profdata`, which every later release build for this machine uses; see [cli.md](cli.md).
 
 ## mod.mim (generated)
 
