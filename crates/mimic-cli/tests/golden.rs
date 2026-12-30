@@ -606,6 +606,67 @@ fn pure_functions_of_small_arguments_remembered() {
 /// functions) and a program the same output, with the cache and without it
 /// (`MIMIC_PRELUDE_CACHE=0`), from a fresh cache and from one written
 /// before; a damaged cache file is parsed again, not believed.
+/// A program of `lines` lines (about) made of the corpus's programs, each in a
+/// module of its own (the same program again under another name once they
+/// run out), and a `main` calling each one's.
+fn corpus_program(lines: usize) -> String {
+    let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench");
+    let mut progs: Vec<(String, String)> = Vec::new();
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&bench).unwrap().map(|e| e.unwrap().path()).collect();
+    dirs.sort();
+    for d in dirs {
+        let name = d.file_name().unwrap().to_string_lossy().to_string();
+        let Ok(src) = std::fs::read_to_string(d.join("main.mim")) else { continue };
+        // (the held-out programs are never used; programs naming other modules or C cannot be moved)
+        if name == "heldout" || src.lines().any(|l| l.starts_with("use ") || l.starts_with("extern ") || l.starts_with("trusted ")) {
+            continue;
+        }
+        let body = src.split_once('\n').map_or("", |(_, b)| b).replace("\nfn main()", "\npub fn main()");
+        progs.push((name, body));
+    }
+    let mut out = String::from("module main\n\n");
+    let (mut n, mut k, mut mains) = (2, 0, Vec::new());
+    while n < lines {
+        let (name, body) = &progs[k % progs.len()];
+        let m = format!("{name}_{}", k / progs.len());
+        out.push_str(&format!("module {m} {{\n{body}\n}}\n"));
+        n += body.lines().count() + 2;
+        mains.push(m);
+        k += 1;
+    }
+    out.push_str("fn main() {\n");
+    for m in mains {
+        out.push_str(&format!("    {m}::main()\n"));
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Checking time grows about as the program does: a program of 10,000
+/// lines checks in at most 12 times the time of one of 1,000 (the fastest
+/// of three runs each; about 5 times when this was written, 10 before type
+/// inference stopped walking every function in each of its rounds).
+#[test]
+fn check_time_grows_linearly() {
+    let dir = std::env::temp_dir().join(format!("mimic-scaling-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let time = |lines: usize| {
+        let f = dir.join(format!("p{lines}.mim"));
+        std::fs::write(&f, corpus_program(lines)).unwrap();
+        (0..3)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                let out = mimic().arg("check").arg(&f).output().unwrap();
+                assert!(out.status.success(), "{lines} lines: {}", String::from_utf8_lossy(&out.stderr));
+                t.elapsed().as_secs_f64()
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let (small, large) = (time(1_000), time(10_000));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(large <= 12.0 * small, "10,000 lines took {large:.2} s, {:.1} times the {small:.2} s of 1,000 (at most 12)", large / small);
+}
+
 #[test]
 fn prelude_cache_changes_nothing() {
     let dir = std::env::temp_dir().join(format!("mimic-prelude-cache-{}", std::process::id()));

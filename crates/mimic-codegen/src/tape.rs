@@ -543,7 +543,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     b.position_before(i);
                     // SAFETY: the marker's index and value operands
                     let (ix, x) = unsafe { (IntValue::new(operand(*i, 1)), BasicValueEnum::new(operand(*i, 2))) };
-                    b.build_store(elem(&b, ix)?, x).s()?;
+                    let st = b.build_store(elem(&b, ix)?, x).s()?;
+                    self.tape_tag(st)?;
                     dead.push(*i);
                 }
                 (InstructionOpcode::Call, Some(false)) if base_mine => {
@@ -551,6 +552,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     // SAFETY: the marker's index operand
                     let ix = unsafe { IntValue::new(operand(*i, 1)) };
                     let x = b.build_load(el, elem(&b, ix)?, "").s()?;
+                    self.tape_tag(x)?;
                     // SAFETY: values of the same type
                     unsafe { llc::LLVMReplaceAllUsesWith(v, x.as_value_ref()) };
                     dead.push(*i);
@@ -561,7 +563,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     let k = unsafe { *llc::LLVMGetIndices(v) };
                     // SAFETY: its value operand
                     let x = unsafe { BasicValueEnum::new(operand(*i, 1)) };
-                    b.build_store(elem(&b, ci(k))?, x).s()?;
+                    let st = b.build_store(elem(&b, ci(k))?, x).s()?;
+                    self.tape_tag(st)?;
                     dead.push(*i);
                 }
                 (InstructionOpcode::ExtractValue, _) if base_mine => {
@@ -569,6 +572,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let k = unsafe { *llc::LLVMGetIndices(v) };
                     b.position_before(i);
                     let x = b.build_load(el, elem(&b, ci(k))?, "").s()?;
+                    self.tape_tag(x)?;
                     // SAFETY: values of the same type
                     unsafe { llc::LLVMReplaceAllUsesWith(v, x.as_value_ref()) };
                     dead.push(*i);
@@ -612,6 +616,18 @@ impl<'ctx> Cg<'ctx, '_> {
             i.erase_from_basic_block();
         }
         Ok(true)
+    }
+
+    /// A number of a list's stack slot read or written: marked "tape"
+    /// (TBAA), memory no value on the heap shares, so a loop writing its
+    /// tape still keeps the headers of the lists it reads in registers.
+    /// Only these reads and writes are marked: the slot's whole loads and
+    /// stores are not, and an unmarked access may touch anything.
+    fn tape_tag<T: AsValueRef + Copy>(&self, v: T) -> R<()> {
+        if facts_on("tape") {
+            self.tbaa(v, "tape")?;
+        }
+        Ok(())
     }
 
     /// The markers left in `f`, as the selects they stand for (a read of a
