@@ -72,7 +72,9 @@ fn run_fixtures() {
         type Run<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)]);
         let runs: [Run; 5] = [
             (&["--debug"], &[]),
-            (&["--release"], &[]),
+            // (the Mimic IR verified after each of its passes: a pass that
+            // leaves it ill-formed stops the build, naming the pass)
+            (&["--release"], &[("MIMIC_IR_VERIFY", "1")]),
             (&["--debug"], &[("MIMIC_THREADS", "8"), ("MIMIC_PAR_GRAIN", "1")]),
             // (and every map the GPU can do on the GPU, where there is one)
             (&["--release"], &[("MIMIC_THREADS", "1"), ("MIMIC_GPU", "always")]),
@@ -273,6 +275,58 @@ fn fail_fixtures() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `--verify-opt`: the run fixtures of bytes, views, slices and narrow
+/// numbers print the same in a release build whose optimisations check
+/// what they assume (none of them is wrong there).
+#[test]
+fn verify_opt_fixtures() {
+    let mut failures = Vec::new();
+    for f in shard(fixtures("run")) {
+        let name = f.file_stem().unwrap().to_string_lossy().to_string();
+        if !["byte", "view", "slice", "narrow", "sized"].iter().any(|k| name.contains(k)) {
+            continue;
+        }
+        let out = mimic().arg("run").arg(&f).arg("--verify-opt").output().unwrap();
+        let want = std::fs::read_to_string(f.with_extension("out")).unwrap();
+        let got = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() || got != want {
+            failures.push(format!("{} --verify-opt\n--- want\n{want}--- got\n{got}--- stderr\n{}", f.display(), String::from_utf8_lossy(&out.stderr)));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `--verify-opt` catches a wrong decision: with every map writing bytes
+/// taken as proven on purpose (MIMIC_DEBUG_BREAK=bytes), a release build
+/// stores 299 as 43 and prints a wrong sum; `--verify-opt` stops at the
+/// first number that is not a byte, naming the optimisation and the line.
+#[test]
+fn verify_opt_names_a_wrong_narrowing() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-verify-opt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("main.mim");
+    std::fs::write(&f, "module main\n\nfn main() {\n    let n = parse_int(\"40\") else { 0 }\n    let b: [u8] = ⍳ n ¨ (i => i * 13 % 300)\n    print(+/ b)\n}\n").unwrap();
+    let right = mimic().arg("run").arg(&f).arg("--release").output().unwrap();
+    assert!(!right.status.success() && String::from_utf8_lossy(&right.stderr).contains("byte"), "a number that is not a byte stops the program: {}", String::from_utf8_lossy(&right.stderr));
+    let broken = mimic().arg("run").arg(&f).arg("--verify-opt").env("MIMIC_DEBUG_BREAK", "bytes").output().unwrap();
+    let err = String::from_utf8_lossy(&broken.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!broken.status.success() && err.contains("--verify-opt: byte narrowing") && err.contains("main::main`") && err.contains("line 5"), "{err}");
+}
+
+/// `xs[k ‥ k + 3]` is `xs[(k ‥ k) + 3]`, an empty slice: a warning where
+/// it is written (E0215), none for the bound or the range in parentheses
+/// (tests/fixtures/run/slice_range_sum.mim runs all three).
+#[test]
+fn slice_range_sum_warns() {
+    let f = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run/slice_range_sum.mim");
+    let out = mimic().arg("check").arg(&f).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err.matches("warning[E0215]").count(), 1, "one warning, at `xs[k ‥ k + 3]`: {err}");
+    assert!(err.contains("a ‥ (b + c)") && err.contains(":13:"), "{err}");
 }
 
 /// `mimic check --fix` applies machine-applicable fixes and leaves the rest.
