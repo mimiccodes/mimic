@@ -1,0 +1,1 @@
+Read in: crates/mimic-cli/src/toolchain.rs (0: macOS links name `-lSystem` and LLD reads the SDK's stubs of libSystem; by default a stub of it with only the symbols the program uses is written next to the output)

@@ -213,6 +213,13 @@ pub trait Hints {
     fn pure_fn(&mut self, _f: mimic_check::FnId) -> bool {
         false
     }
+
+    /// `--verify-opt` ([`verify_opt`]): whether `e` is a number the code
+    /// generator's facts prove a byte where it is written into a list
+    /// (checked there to be one). No by default.
+    fn verify_byte(&mut self, _e: &mimic_syntax::ast::Expr) -> bool {
+        false
+    }
     fn pure_expr(&mut self, _at: mimic_check::FnId, _spec: &std::rc::Rc<mimic_check::types::Spec>, _e: &mimic_syntax::ast::Expr) -> bool {
         false
     }
@@ -327,6 +334,166 @@ pub fn embed_all() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("MIMIC_IR_EMBED_ALL").as_deref() != Ok("0"))
 }
+
+/// `mimic build --verify-opt` (MIMIC_VERIFY_OPT=1): a release build whose
+/// optimisations, the same decisions, each check what they assume where
+/// that is cheap (a number proven a byte is checked to be one, a view
+/// handed to a function to lie inside its list), stopping the program with
+/// the optimisation and the place named. For CI and the random programs,
+/// not everyday builds.
+pub fn verify_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_VERIFY_OPT").as_deref() == Ok("1"))
+}
+
+/// MIMIC_DEBUG_BREAK=bytes (a comma-separated list): a wrong optimisation
+/// made on purpose, for the tests that show `--verify-opt` catches it.
+pub fn debug_break(what: &str) -> bool {
+    std::env::var("MIMIC_DEBUG_BREAK").is_ok_and(|v| v.split(',').any(|x| x.trim() == what))
+}
+
+/// The passes [`lower`] runs over each function after lowering it, in
+/// order, by the names MIMIC_IR_SKIP takes.
+pub const PASSES: &[&str] = &["fuse", "append", "sink", "reuse", "fold", "join", "own", "escape"];
+
+/// MIMIC_IR_SKIP=sink,fold: these passes of [`PASSES`] left out, each of
+/// which the function is right without (`own` left out keeps every value
+/// till the end of the program: right, but a debug build's leak check
+/// fails). tools/fuzz.py builds a program the ways disagree on once with
+/// each pass left out, to name the one the difference comes from.
+pub fn skipped(pass: &str) -> bool {
+    static SKIP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    SKIP.get_or_init(|| std::env::var("MIMIC_IR_SKIP").map(|v| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default())
+        .iter()
+        .any(|x| x == pass)
+}
+
+/// Whether the IR is verified after every pass ([`verify`], and after
+/// `own` [`verify_owned`]): MIMIC_IR_VERIFY=1 (`mimic build --verify-opt`
+/// sets it), or a debug build of the compiler itself. With the switch, a
+/// function that fails stops the build (the compiler's own mistake, named
+/// with its pass); in a debug build of the compiler without it, the
+/// function is compiled without the IR and the reason printed.
+pub fn verify_each() -> (bool, bool) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let strict = *ON.get_or_init(|| std::env::var("MIMIC_IR_VERIFY").as_deref() == Ok("1"));
+    (strict || cfg!(debug_assertions), strict)
+}
+
+/// Runs the pass `name` of [`PASSES`] over `f` (unless [`skipped`]) and,
+/// when [`verify_each`], verifies the function after it.
+pub fn run_pass(f: &mut Function, name: &'static str, pass: impl FnOnce(&mut Function)) -> Result<(), String> {
+    if !skipped(name) {
+        pass(f);
+    }
+    if verify_each().0 {
+        verify(f).map_err(|e| format!("after the IR pass `{name}`: {e}"))?;
+        // (drops and moves are placed by `own`: checked from it on)
+        let at = PASSES.iter().position(|p| *p == name).unwrap_or(0);
+        if at >= PASSES.iter().position(|p| *p == "own").unwrap_or(usize::MAX) && !skipped("own") {
+            verify_owned(f).map_err(|e| format!("after the IR pass `{name}`: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Ownership as [`own`] leaves it, where it can be checked: in each region
+/// a value released (`drop`) or handed over (a move into a call, a record,
+/// a `with`, a put, push or concat, a loop's start) is not read again
+/// there, nor released or handed over twice; and a loop's step or `until`
+/// releases or hands over nothing defined outside the loop (it runs again).
+pub fn verify_owned(f: &Function) -> Result<(), String> {
+    owned_region(f, &f.body)
+}
+
+/// The values `op` releases or hands over.
+fn ends(op: &Op) -> Vec<Val> {
+    let pick = |vs: &[Val], ms: &[bool]| vs.iter().zip(ms).filter(|(_, m)| **m).map(|(v, _)| *v).collect::<Vec<Val>>();
+    match op {
+        Op::Drop(v) => vec![*v],
+        Op::Call { args, moves, .. } => pick(args, moves),
+        Op::Record { fields, moves, .. } | Op::Pack { parts: fields, moves } => pick(fields, moves),
+        Op::With { base, fields, moved, moves, .. } => {
+            let fs: Vec<Val> = fields.iter().map(|f| f.1).collect();
+            let mut out = pick(&fs, moves);
+            if *moved {
+                out.push(*base);
+            }
+            out
+        }
+        Op::Put { list, moved: true, .. } | Op::Push { list, moved: true, .. } | Op::Concat { list, moved: true, .. } | Op::MapCell { map: list, moved: true, .. } => vec![*list],
+        Op::Loop { init, moved: true, .. } => vec![*init],
+        Op::Embed { uses, moves, .. } => uses.iter().zip(moves).filter(|(_, m)| **m).map(|(u, _)| u.1).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn owned_region(f: &Function, r: &Region) -> Result<(), String> {
+    let mut ended: Vec<Val> = Vec::new();
+    for i in &r.insts {
+        for v in i.op.operands() {
+            if ended.contains(&v) {
+                return Err(format!("{}: {} reads {v} after it was released or handed over", f.name, i.dst));
+            }
+        }
+        for g in i.op.regions() {
+            if let Some(v) = ended.iter().find(|v| g.mentions(**v)) {
+                return Err(format!("{}: {} reads {v} inside after it was released or handed over", f.name, i.dst));
+            }
+            owned_region(f, g)?;
+        }
+        if let Op::Loop { var, index, done, step, .. } = &i.op {
+            // (what the loop defines: its state, its index and its regions' values)
+            let mut inside: Vec<Val> = vec![*var];
+            inside.extend(*index);
+            fn defs(r: &Region, out: &mut Vec<Val>) {
+                for i in &r.insts {
+                    out.push(i.dst);
+                    for g in i.op.regions() {
+                        defs(g, out);
+                    }
+                    if let Op::Loop { var, index, .. } = &i.op {
+                        out.push(*var);
+                        out.extend(*index);
+                    }
+                }
+            }
+            fn outer_end(r: &Region, inside: &[Val]) -> Option<Val> {
+                for i in &r.insts {
+                    if let Some(v) = ends(&i.op).into_iter().find(|v| !inside.contains(v)) {
+                        return Some(v);
+                    }
+                    if let Some(v) = i.op.regions().into_iter().find_map(|g| outer_end(g, inside)) {
+                        return Some(v);
+                    }
+                }
+                None
+            }
+            for g in done.iter().chain(std::iter::once(step)) {
+                defs(g, &mut inside);
+            }
+            if let Some(v) = done.iter().chain(std::iter::once(step)).find_map(|g| outer_end(g, &inside)) {
+                return Err(format!("{}: the loop {} releases or hands over {v}, defined outside it, at every step", f.name, i.dst));
+            }
+        }
+        for v in ends(&i.op) {
+            if ended.contains(&v) {
+                return Err(format!("{}: {} releases or hands over {v} a second time", f.name, i.dst));
+            }
+            ended.push(v);
+        }
+    }
+    if let Some(v) = r.result
+        && ended.contains(&v)
+    {
+        return Err(format!("{}: the region yields {v} after it was released or handed over", f.name));
+    }
+    Ok(())
+}
+
+/// What stops `xs ↑ n` and `xs ↓ n` when `n` is the smallest i64, whose
+/// absolute value does not fit (the runtime's `count_size` says the same).
+pub const COUNT_MIN: &str = "take/drop: a count of -9223372036854775808 (the smallest i64) has no size: its absolute value does not fit in an i64";
 
 pub mod append;
 pub mod assoc;
@@ -2310,5 +2477,44 @@ mod tests {
         let els = Region { insts: vec![], result: Some(Val(0)) };
         let f = func(vec![inst(0, Ty::I64, Op::Param(0)), inst(1, Ty::I64, Op::If { cond: Val(0), then, els })], 1, 2);
         assert!(verify(&f).unwrap_err().contains("truth value"));
+    }
+
+    fn list() -> Ty {
+        Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0))
+    }
+
+    #[test]
+    fn verify_owned_accepts_a_list_released_after_its_last_read() {
+        let f = func(vec![inst(0, list(), Op::Null), inst(1, Ty::I64, Op::Len(Val(0))), inst(2, Ty::Unit, Op::Drop(Val(0)))], 1, 3);
+        assert_eq!(verify_owned(&f), Ok(()));
+    }
+
+    #[test]
+    fn verify_owned_rejects_a_read_after_a_release() {
+        let f = func(vec![inst(0, list(), Op::Null), inst(1, Ty::Unit, Op::Drop(Val(0))), inst(2, Ty::I64, Op::Len(Val(0)))], 2, 3);
+        assert!(verify_owned(&f).unwrap_err().contains("after it was released"));
+    }
+
+    #[test]
+    fn verify_owned_rejects_a_list_handed_over_twice() {
+        let push = |dst: u32, l: u32| inst(dst, list(), Op::Push { list: Val(l), value: Val(1), moved: true });
+        let f = func(vec![inst(0, list(), Op::Null), inst(1, Ty::I64, Op::Int(3)), push(2, 0), inst(3, Ty::Unit, Op::Drop(Val(0))), inst(4, Ty::I64, Op::Len(Val(2)))], 4, 5);
+        // (the drop reads it after the push took it)
+        assert!(verify_owned(&f).unwrap_err().contains("%3 reads %0 after it was released or handed over"));
+    }
+
+    #[test]
+    fn verify_owned_rejects_a_loop_releasing_what_it_did_not_make() {
+        // %0 made before the loop, released by its step: at every step
+        let step = Region { insts: vec![inst(4, Ty::Unit, Op::Drop(Val(0))), inst(5, Ty::I64, Op::Bin(BinOp::Add, Val(2), Val(1)))], result: Some(Val(5)) };
+        let lp = Op::Loop { init: Val(1), var: Val(2), count: Some(Val(1)), index: Some(Val(3)), done: None, step, moved: false, extra: Vec::new() };
+        let f = func(vec![inst(0, list(), Op::Null), inst(1, Ty::I64, Op::Int(3)), inst(6, Ty::I64, lp)], 6, 7);
+        assert_eq!(verify(&f), Ok(()));
+        assert!(verify_owned(&f).unwrap_err().contains("at every step"));
+    }
+
+    #[test]
+    fn passes_named_for_skipping_are_the_passes() {
+        assert!(PASSES.contains(&"own") && PASSES.contains(&"escape") && !skipped("own"));
     }
 }

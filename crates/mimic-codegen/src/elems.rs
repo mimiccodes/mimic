@@ -83,6 +83,11 @@ pub(crate) struct Elems {
     /// (or a list of bytes): the only writes a list stored as bytes for
     /// these facts' sake takes as it is (see `ByteSlots::stores`)
     pub(crate) stores: HashSet<usize>,
+    /// numbers (by expression) written into a list by an indexed
+    /// assignment or a `push` that these facts prove a byte: checked where
+    /// they are written under `--verify-opt`, a wrong proof stopping the
+    /// program there, named
+    pub(crate) proven: HashSet<usize>,
 }
 
 impl Elems {
@@ -198,6 +203,8 @@ struct Walk<'a> {
     concats: HashSet<usize>,
     /// indexed assignments of a byte (by statement): `Elems::stores`
     stores: HashSet<usize>,
+    /// numbers proven a byte where they are written: `Elems::proven`
+    proven: HashSet<usize>,
 }
 
 const DEPTH: u32 = 4;
@@ -437,7 +444,7 @@ impl Walk<'_> {
     }
 
     fn shallow(&self) -> Walk<'_> {
-        Walk { p: self.p, old: self.old, new: HashMap::new(), open_fns: self.open_fns, open_types: self.open_types, fid: self.fid, module: self.module, spec: self.spec, specs: self.specs, writers: HashMap::new(), concats: HashSet::new(), stores: HashSet::new() }
+        Walk { p: self.p, old: self.old, new: HashMap::new(), open_fns: self.open_fns, open_types: self.open_types, fid: self.fid, module: self.module, spec: self.spec, specs: self.specs, writers: HashMap::new(), concats: HashSet::new(), stores: HashSet::new(), proven: HashSet::new() }
     }
 
     /// What the parameter of `xs ¨ (x => …)` takes: `⍳ n`'s numbers, or a
@@ -732,6 +739,9 @@ impl Walk<'_> {
                     };
                     if matches!(r, E::R(lo, hi) if lo >= 0 && hi <= 255) {
                         self.stores.insert(id(s));
+                        if t == Ty::I64 {
+                            self.proven.insert(id(value));
+                        }
                     }
                 }
             }
@@ -778,6 +788,9 @@ impl Walk<'_> {
                     && matches!(self.list(e, env, DEPTH), E::R(lo, hi) if lo >= 0 && hi <= 255)
                 {
                     self.concats.insert(id(e));
+                    if self.ty(&args[1]) == Ty::I64 {
+                        self.proven.insert(id(&args[1]));
+                    }
                 }
                 if let Some(f) = self.callee(callee, env) {
                     if let Some(k) = self.spec.calls.get(&id(e)) {
@@ -1184,6 +1197,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
     let mut writers: HashMap<FKey, HashSet<FnId>> = HashMap::new();
     let mut concats: HashSet<usize> = HashSet::new();
     let mut stores: HashSet<usize> = HashSet::new();
+    let mut proven: HashSet<usize> = HashSet::new();
     // (how often each fact was widened to a function's number: a few
     // times, then to the fixed bounds only, so the rounds stay few)
     let mut tried: HashMap<FKey, u32> = HashMap::new();
@@ -1196,7 +1210,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
         for k in &keys {
             let FnKind::User(d) = &p.fns[k.0].kind else { continue };
             let spec = &specs[*k];
-            let mut w = Walk { p, old: &facts, new: std::mem::take(&mut new), open_fns: &open_fns, open_types: &open_types, fid: k.0, module: p.fns[k.0].module, spec, specs, writers: std::mem::take(&mut writers), concats: std::mem::take(&mut concats), stores: std::mem::take(&mut stores) };
+            let mut w = Walk { p, old: &facts, new: std::mem::take(&mut new), open_fns: &open_fns, open_types: &open_types, fid: k.0, module: p.fns[k.0].module, spec, specs, writers: std::mem::take(&mut writers), concats: std::mem::take(&mut concats), stores: std::mem::take(&mut stores), proven: std::mem::take(&mut proven) };
             let mut env: Vec<(String, Bind)> = Vec::new();
             for (i, prm) in d.params.iter().enumerate() {
                 let t = spec.params.get(i).copied().unwrap_or(Ty::Dyn);
@@ -1231,6 +1245,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
             writers = w.writers;
             concats = w.concats;
             stores = w.stores;
+            proven = w.proven;
         }
         for t in &open_types {
             for k in 0..64 {
@@ -1286,6 +1301,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
         // (each round's own: the last round's are of the facts settled)
         concats.clear();
         stores.clear();
+        proven.clear();
     }
     if !settled {
         return Elems::default();
@@ -1332,7 +1348,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
             });
         }
     }
-    Elems { facts, concats, literal_lets, stores }
+    Elems { facts, concats, literal_lets, stores, proven }
 }
 
 /// Where a list leaves a slot for a place that holds numbers of eight
