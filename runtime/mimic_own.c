@@ -318,7 +318,7 @@ static void mim_crash_handlers(void) {}
 mim_val *mim_shrink_own(mim_val *xs, int64_t k, int32_t drop) {
     if (xs && xs->rank == 1 && xs->dtype != MIM_MAP && xs->dtype != MIM_OBJ && xs->dtype != MIM_FN &&
         __atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) == 1) {
-        int64_t len = xs->len, n = k < 0 ? -k : k;
+        int64_t len = xs->len, n = count_size(k);
         if (n > len) n = len;
         int64_t keep = drop ? len - n : n;
         /* the first element kept */
@@ -357,7 +357,7 @@ mim_val *mim_shrink_own(mim_val *xs, int64_t k, int32_t drop) {
 mim_val *mim_take_drop_i(mim_val *a, int64_t n, int32_t drop) {
     need(a, "primitive");
     if (a->rank == 0) mim_panic("take/drop expects a vector on the left");
-    int64_t len = dim_of(a, 0), k = n < 0 ? -n : n;
+    int64_t len = dim_of(a, 0), k = count_size(n);
     if (k > len) k = len;
     if (a->rank >= 2) {
         if (!drop) return n >= 0 ? slice_rows(a, 0, k) : slice_rows(a, len - k, k);

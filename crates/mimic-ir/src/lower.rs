@@ -476,13 +476,10 @@ fn function_with(
         {
             body.result = Some(r);
             let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined, stack: Vec::new(), ret_block: None };
-            crate::fuse::function(&mut f);
-            crate::append::function(&mut f);
-            crate::sink::function(&mut f);
-            crate::reuse::function(&mut f, &mut |g| l.hints.pure_fn(g));
-            crate::fold::function(&mut f);
-            crate::own::function(&mut f);
-            escape(&mut f, fid, spec.clone(), l.hints);
+            if let Err(e) = passes(&mut f, false, fid, &spec, l.hints) {
+                miss(&e);
+                return Err(());
+            }
             if !crate::tail_loops_ok(&f, &mut |tid| l.hints.reg_record(tid)) {
                 return Err(());
             }
@@ -541,14 +538,9 @@ fn function_with(
     }
     body.result = Some(r);
     let mut f = Function { name: p.fn_path(fid).join("::"), params, ret, body, values: l.next, inlined: l.inlined, stack: Vec::new(), ret_block: None };
-    crate::fuse::function(&mut f);
-    crate::append::function(&mut f);
-    crate::sink::function(&mut f);
-    crate::reuse::function(&mut f, &mut |g| l.hints.pure_fn(g));
-    crate::fold::function(&mut f);
-    crate::join::function(&mut f);
-    crate::own::function(&mut f);
-    escape(&mut f, fid, spec.clone(), l.hints);
+    if let Err(e) = passes(&mut f, true, fid, &spec, l.hints) {
+        return Ok(miss(&e));
+    }
     if tail_loops && !crate::tail_loops_ok(&f, &mut |tid| l.hints.reg_record(tid)) {
         return Err(());
     }
@@ -625,6 +617,37 @@ fn union_args(a: Ty, b: Ty, either: bool) -> bool {
         (Ty::Rec(C::Obj(x)), Ty::Rec(C::Obj(y))) | (Ty::List(C::Arr(El::Obj(x), 0)), Ty::List(C::Arr(El::Obj(y), 0))) => same(x, y),
         _ => false,
     }
+}
+
+/// The passes over a function just lowered ([`crate::PASSES`]; `join`
+/// only where `joins`), each left out when MIMIC_IR_SKIP names it and the
+/// function verified after each when [`crate::verify_each`]. `Err`: what
+/// failed, after which pass (with MIMIC_IR_VERIFY=1 the build stops there:
+/// the compiler's own mistake).
+fn passes(f: &mut Function, joins: bool, fid: FnId, spec: &std::rc::Rc<Spec>, hints: &mut dyn crate::Hints) -> Result<(), String> {
+    let run = |f: &mut Function, hints: &mut dyn crate::Hints| -> Result<(), String> {
+        if crate::verify_each().0 {
+            crate::verify(f).map_err(|e| format!("as lowered: {e}"))?;
+        }
+        crate::run_pass(f, "fuse", crate::fuse::function)?;
+        crate::run_pass(f, "append", crate::append::function)?;
+        crate::run_pass(f, "sink", crate::sink::function)?;
+        crate::run_pass(f, "reuse", |f| crate::reuse::function(f, &mut |g| hints.pure_fn(g)))?;
+        crate::run_pass(f, "fold", crate::fold::function)?;
+        if joins {
+            crate::run_pass(f, "join", crate::join::function)?;
+        }
+        crate::run_pass(f, "own", crate::own::function)?;
+        crate::run_pass(f, "escape", |f| escape(f, fid, spec.clone(), hints))
+    };
+    run(f, hints).map_err(|e| {
+        let e = format!("the IR check failed {e}");
+        if crate::verify_each().1 {
+            panic!("internal compiler error: {e}");
+        }
+        eprintln!("mimic: {e}; compiling `{}` without the IR", f.name);
+        e
+    })
 }
 
 /// The lists of `f` (function `fid`) that live on its stack
@@ -2703,6 +2726,11 @@ impl Lower<'_> {
             // `↑ k` / `↓ k`: |k| at most the length, from the start, or from
             // the end when k is negative (never outside the list)
             let x = lo;
+            // (the smallest i64 has no absolute value: stopped, as the
+            // runtime stops it)
+            let min = self.emit(r, Ty::I64, Op::Int(i64::MIN), s);
+            let is_min = self.emit(r, Ty::Bool, Op::Bin(BinOp::Eq, x, min), s);
+            self.emit(r, Ty::Unit, Op::Check(is_min, crate::COUNT_MIN), s);
             let minus = self.emit(r, Ty::I64, Op::Bin(BinOp::Sub, zero, x), s);
             let abs = self.emit(r, Ty::I64, Op::Bin(BinOp::Max, x, minus), s);
             let k = self.emit(r, Ty::I64, Op::Bin(BinOp::Min, abs, n), s);

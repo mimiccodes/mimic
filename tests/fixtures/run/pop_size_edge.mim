@@ -1,0 +1,50 @@
+module main
+
+// A stack of i64 or f64 held once, cut by its last element in place
+// (`xs ↓ ¯1`, `xs ↑ (≢ xs - 1)`) back and forth across the edges of the
+// size classes: the block records its pool's room, as a list of references
+// does, so it goes back to the pool it came from when freed, not to a
+// smaller one. Every value is the same either way; the debug leak check
+// frees each block once.
+fn grow(xs: [i64], n: i64) -> [i64] {
+    if n == 0 { xs } else { grow(push(xs, n * 3), n - 1) }
+}
+
+fn drops(xs: [i64], k: i64) -> [i64] {
+    if k == 0 { xs } else { drops(xs ↓ ¯1, k - 1) }
+}
+
+fn takes(xs: [i64], k: i64) -> [i64] {
+    if k == 0 { xs } else { takes(xs ↑ (≢ xs - 1), k - 1) }
+}
+
+fn grow_f(xs: [f64], n: i64) -> [f64] {
+    if n == 0 { xs } else { grow_f(push(xs, n / 4.0), n - 1) }
+}
+
+fn drops_f(xs: [f64], k: i64) -> [f64] {
+    if k == 0 { xs } else { drops_f(xs ↓ ¯1, k - 1) }
+}
+
+fn takes_f(xs: [f64], k: i64) -> [f64] {
+    if k == 0 { xs } else { takes_f(xs ↑ (≢ xs - 1), k - 1) }
+}
+
+// up by `up`, down by `down`, `rounds` times: over the same edges again and
+// again, the stack's block reused
+fn seesaw(xs: [i64], up: i64, down: i64, rounds: i64) -> [i64] {
+    if rounds == 0 { xs } else { seesaw(takes(drops(grow(xs, up), down - 1), 1), up, down, rounds - 1) }
+}
+
+fn main() {
+    for n in [15 16 17 31 32 33 128 129 130 257] {
+        let a = drops(grow([], n), n - 1)
+        let b = takes(grow([], n), n - 2)
+        print("{n}: {≢ a} {+/ a} {≢ b} {+/ b}")
+    }
+    let fs = drops_f(grow_f([], 129), 1)
+    let gs = takes_f(fs, 100)
+    print("{≢ fs} {+/ fs} {≢ gs} {+/ gs}")
+    let s = seesaw([], 7, 5, 300)
+    print("{≢ s} {+/ s} {s[0]} {s[≢ s - 1]}")
+}

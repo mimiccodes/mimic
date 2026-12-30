@@ -855,6 +855,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 // count takes (drops) from the end
                 let c = self.expr(&args[1])?;
                 let c = self.to_i64(c)?;
+                // (the smallest i64 has no absolute value: stopped, as the
+                // runtime stops it)
+                if c.get_sign_extended_constant().is_none_or(|v| v == i64::MIN) {
+                    let min = self.b.build_int_compare(IntPredicate::EQ, c, i64t.const_int(i64::MIN as u64, false), "").s()?;
+                    self.panic_if(min, mimic_ir::COUNT_MIN)?;
+                }
                 let neg = self.b.build_int_compare(IntPredicate::SLT, c, zero, "").s()?;
                 let mc = self.b.build_int_neg(c, "").s()?;
                 let k = self.b.build_select(neg, mc, c, "").s()?.into_int_value();
