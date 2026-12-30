@@ -301,7 +301,7 @@ and runs its examples straight away (`mimic man mcp`).
 source files, the C headers it imports, the flags and the compiler. When
 none of that changed, they reuse the program they built last time instead
 of compiling it again, which takes a fraction of a second. A debug build
-(`mimic run`'s default) of a small program takes a quarter of a second;
+(`mimic run`'s default) of a small program takes a fifth of a second;
 a release build optimises more and takes a few.
 
 `mimic run --watch` builds and runs the program, then waits: each time you

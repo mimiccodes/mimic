@@ -30,6 +30,18 @@ unsafe extern "C" {
     fn mimic_llvm_triple(input: *const c_char, out: *mut c_char, outlen: usize);
     fn mimic_cpu_valid(triple: *const c_char, cpu: *const c_char) -> c_int;
     fn mimic_clang_main(argc: c_int, argv: *const *mut c_char, self_path: *const c_char) -> c_int;
+    fn mimic_sha256(data: *const u8, n: usize, out: *mut u8) -> c_int;
+    fn mimic_tbd_exports(
+        path: *const c_char,
+        sdk: *const c_char,
+        arch: *const c_char,
+        cb: extern "C" fn(*const c_char, c_int, *mut std::ffi::c_void),
+        ud: *mut std::ffi::c_void,
+        info: *mut c_char,
+        infolen: usize,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
 }
 
 /// The LLVM install the compiler was built against (until its files are bundled).
@@ -123,6 +135,45 @@ pub fn write_archive(out: &std::path::Path, kind: ArchiveKind, members: &[std::p
         let msg = unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
         Err(format!("cannot write {}: {msg}", out.display()))
     }
+}
+
+/// SHA-256 of `data` (LLVM's); `None` in a build without the real tools.
+pub fn sha256(data: &[u8]) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    (unsafe { mimic_sha256(data.as_ptr(), data.len(), out.as_mut_ptr()) } == 0).then_some(out)
+}
+
+/// What a dylib's text stub (`.tbd`) exports for one architecture.
+pub struct TbdExports {
+    /// The dylib's install name, current and compatibility versions.
+    pub install_name: String,
+    pub current_version: String,
+    pub compatibility_version: String,
+    /// Each symbol (as the linker names it, `_printf`) and its kind: 0
+    /// plain, 1 weak, 2 thread-local.
+    pub symbols: Vec<(String, u8)>,
+}
+
+/// What the text stub at `path` exports for `arch` (`arm64`, `x86_64`),
+/// with the libraries it re-exports (found inlined in it, or in `sdk`).
+pub fn tbd_exports(path: &std::path::Path, sdk: &std::path::Path, arch: &str) -> Result<TbdExports, String> {
+    extern "C" fn push(name: *const c_char, kind: c_int, ud: *mut std::ffi::c_void) {
+        let v = unsafe { &mut *(ud as *mut Vec<(String, u8)>) };
+        v.push((unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned(), kind as u8));
+    }
+    let c = |p: &str| CString::new(p).map_err(|e| e.to_string());
+    let (p, d, a) = (c(&path.to_string_lossy())?, c(&sdk.to_string_lossy())?, c(arch)?);
+    let mut symbols: Vec<(String, u8)> = Vec::new();
+    let mut info = vec![0 as c_char; 1024];
+    let mut err = vec![0 as c_char; 1024];
+    let rc = unsafe { mimic_tbd_exports(p.as_ptr(), d.as_ptr(), a.as_ptr(), push, &mut symbols as *mut _ as *mut std::ffi::c_void, info.as_mut_ptr(), info.len(), err.as_mut_ptr(), err.len()) };
+    if rc != 0 {
+        return Err(unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned());
+    }
+    let info = unsafe { std::ffi::CStr::from_ptr(info.as_ptr()) }.to_string_lossy().into_owned();
+    let mut parts = info.split('\t').map(String::from);
+    let (install_name, current_version, compatibility_version) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    Ok(TbdExports { install_name, current_version, compatibility_version, symbols })
 }
 
 /// CPU models (`features = false`) or (feature, description) pairs that LLVM
