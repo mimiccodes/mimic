@@ -1,6 +1,8 @@
 //! Lexer. Glyphs and words lex to the same tokens, so the parser never sees
 //! the difference between `⍳ 10 ▷ +/` and `iota 10 |> sum`.
 
+use std::borrow::Cow;
+
 use crate::glyphs::{self, Prim};
 use crate::codes as C;
 use crate::{Diag, Span};
@@ -12,11 +14,13 @@ pub enum StrPart {
     Code(String),
 }
 
+/// A token. Names and plain strings point into the source (nothing is
+/// copied while lexing); a string with escapes holds its own text.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Tok {
+pub enum Tok<'a> {
     /// a string literal containing `{…}` expressions
     Interp(Vec<StrPart>),
-    Ident(String),
+    Ident(&'a str),
     Int(i64),
     Float(f64),
     /// a complex number, `3j4` (real part 3, imaginary part 4)
@@ -24,7 +28,7 @@ pub enum Tok {
     /// a color, `#ff8800` (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`): its red,
     /// green, blue and alpha bytes, alpha `ff` when not written
     Color([u8; 4]),
-    Str(String),
+    Str(Cow<'a, str>),
     Prim(Prim),
     // keywords
     Module,
@@ -102,7 +106,7 @@ pub enum Tok {
     Eof,
 }
 
-impl Tok {
+impl Tok<'_> {
     pub fn describe(&self) -> String {
         match self {
             Tok::Ident(s) => format!("identifier `{s}`"),
@@ -190,17 +194,18 @@ fn tok_text(t: &Tok) -> &'static str {
 }
 
 #[derive(Clone, Debug)]
-pub struct Token {
-    pub tok: Tok,
+pub struct Token<'a> {
+    pub tok: Tok<'a>,
     pub span: Span,
     /// Raw source text of the token (used by the config parser for keys).
-    pub text: String,
+    pub text: &'a str,
     /// Whether whitespace precedes this token. `f(x)` is a call, `f (x)` is not.
     pub space_before: bool,
 }
 
-pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
-    Lexer { src, pos: 0, line: 1, col: 1, out: Vec::new(), delims: Vec::new(), braces: Vec::new(), bits: Vec::new() }.run()
+pub fn lex(src: &str) -> Result<Vec<Token<'_>>, Diag> {
+    // (about one token for every five bytes of source)
+    Lexer { src, pos: 0, line: 1, col: 1, out: Vec::with_capacity(src.len() / 5 + 1), delims: Vec::new(), braces: Vec::new(), bits: Vec::new() }.run()
 }
 
 struct Lexer<'a> {
@@ -208,7 +213,7 @@ struct Lexer<'a> {
     pos: usize,
     line: u32,
     col: u32,
-    out: Vec<Token>,
+    out: Vec<Token<'a>>,
     /// The brackets open here, innermost last: true for a list written out
     /// (`[1 -1]`), false for an index, parentheses and braces
     delims: Vec<bool>,
@@ -220,7 +225,7 @@ struct Lexer<'a> {
     bits: Vec<(usize, bool)>,
 }
 
-pub(crate) fn keyword(w: &str) -> Option<Tok> {
+pub(crate) fn keyword(w: &str) -> Option<Tok<'static>> {
     Some(match w {
         "module" => Tok::Module,
         "fn" => Tok::Fn,
@@ -283,14 +288,14 @@ impl<'a> Lexer<'a> {
         })
     }
 
-    fn open_bits(&mut self, ascii: bool) -> Tok {
+    fn open_bits(&mut self, ascii: bool) -> Tok<'a> {
         self.delims.push(false);
         self.braces.push(false);
         self.bits.push((self.delims.len(), ascii));
         Tok::BitsOpen
     }
 
-    fn close_bits(&mut self) -> Tok {
+    fn close_bits(&mut self) -> Tok<'a> {
         self.bits.pop();
         self.delims.pop();
         self.braces.pop();
@@ -319,7 +324,7 @@ impl<'a> Lexer<'a> {
         Span { start: self.pos, end: self.pos, line: self.line, col: self.col }
     }
 
-    fn run(mut self) -> Result<Vec<Token>, Diag> {
+    fn run(mut self) -> Result<Vec<Token<'a>>, Diag> {
         let mut space = true;
         loop {
             // whitespace and comments
@@ -346,7 +351,7 @@ impl<'a> Lexer<'a> {
             let tok = self.token(start)?;
             let mut span = start;
             span.end = self.pos;
-            let text = self.src[start.start..self.pos].to_string();
+            let text = &self.src[start.start..self.pos];
             // Collapse runs of newlines into one token.
             if tok == Tok::Newline && matches!(self.out.last(), Some(t) if t.tok == Tok::Newline) {
                 space = true;
@@ -357,7 +362,7 @@ impl<'a> Lexer<'a> {
             space = is_nl;
         }
         let end = self.here();
-        self.out.push(Token { tok: Tok::Eof, span: end, text: String::new(), space_before: true });
+        self.out.push(Token { tok: Tok::Eof, span: end, text: "", space_before: true });
         Ok(self.out)
     }
 
@@ -370,7 +375,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn token(&mut self, start: Span) -> Result<Tok, Diag> {
+    fn token(&mut self, start: Span) -> Result<Tok<'a>, Diag> {
         let c = self.bump().unwrap();
         let next = self.peek();
         let t = match c {
@@ -525,7 +530,7 @@ impl<'a> Lexer<'a> {
             // (`same ▷ ∧/`: are all of these true?)
             '∧' | '∨' if self.peek() == Some('/') => {
                 self.bump();
-                Tok::Ident(if c == '∧' { "all" } else { "any" }.into())
+                Tok::Ident(if c == '∧' { "all" } else { "any" })
             }
             '∧' => Tok::And,
             '∨' => Tok::Or,
@@ -537,7 +542,7 @@ impl<'a> Lexer<'a> {
             '↩' => Tok::Reassign,
             '§' => Tok::Module,
             // `⍬`, the empty list (`⍬[f64]`: of f64); the parser reads it
-            '⍬' => Tok::Ident("⍬".into()),
+            '⍬' => Tok::Ident("⍬"),
             'ƒ' => Tok::Fn,
             // every keyword has a glyph (glyphs::SYNTAX_GLYPHS)
             '⇑' => Tok::Pub,
@@ -557,13 +562,13 @@ impl<'a> Lexer<'a> {
             '○' => Tok::False,
             // words the parser reads in their place: a test block, a property
             // test's inputs (`⊢ "…" ∀ x: i64 { … }`), a C header
-            '⊢' => Tok::Ident("test".into()),
-            '∀' => Tok::Ident("for".into()),
+            '⊢' => Tok::Ident("test"),
+            '∀' => Tok::Ident("for"),
             // loops (`⟳ i < n { … }`, `↯`)
-            '⟳' => Tok::Ident("while".into()),
-            '≝' => Tok::Ident("const".into()),
-            '↯' => Tok::Ident("break".into()),
-            '⎘' => Tok::Ident("include".into()),
+            '⟳' => Tok::Ident("while"),
+            '≝' => Tok::Ident("const"),
+            '↯' => Tok::Ident("break"),
+            '⎘' => Tok::Ident("include"),
             '⌈' | '⌊' => {
                 if self.peek() == Some('/') {
                     self.bump();
@@ -641,15 +646,15 @@ impl<'a> Lexer<'a> {
             '"' => self.string(start)?,
             // 'raw text': no interpolation, no escapes (JSON, regexes, Windows paths)
             '\'' => {
-                let mut s = String::new();
+                let from = self.pos;
                 loop {
                     match self.bump() {
                         None | Some('\n') => return Err(Diag::new(&C::UNTERMINATED_STRING, "unterminated raw string ('…')", start)),
                         Some('\'') => break,
-                        Some(c) => s.push(c),
+                        Some(_) => {}
                     }
                 }
-                Tok::Str(s)
+                Tok::Str(Cow::Borrowed(&self.src[from..self.pos - 1]))
             }
             '\\' => {
                 let d = self.bump().ok_or_else(|| Diag::new(&C::UNKNOWN_DIGRAPH, "dangling `\\`", start))?;
@@ -698,13 +703,13 @@ impl<'a> Lexer<'a> {
                 let name_only = matches!(self.out.last().map(|t| &t.tok), Some(Tok::PathSep | Tok::Dot | Tok::Fn))
                     || (rest.starts_with(':') && !rest.starts_with("::") && !matches!(w, "true" | "false"));
                 if name_only {
-                    Tok::Ident(w.to_string())
+                    Tok::Ident(w)
                 } else if let Some(k) = keyword(w) {
                     k
                 } else if let Some(p) = Prim::from_word(w) {
                     Tok::Prim(p)
                 } else {
-                    Tok::Ident(w.to_string())
+                    Tok::Ident(w)
                 }
             }
             '⋔' => Tok::Arms,
@@ -724,7 +729,7 @@ impl<'a> Lexer<'a> {
         Ok(t)
     }
 
-    fn number(&mut self, start: Span, negative: bool) -> Result<Tok, Diag> {
+    fn number(&mut self, start: Span, negative: bool) -> Result<Tok<'a>, Diag> {
         // 0xFF, 0b1010, 0o17 (underscores allowed); the full 64-bit pattern is
         // accepted, so 0xFFFF_FFFF_FFFF_FFFF is -1
         if self.peek() == Some('0')
@@ -841,7 +846,17 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn string(&mut self, start: Span) -> Result<Tok, Diag> {
+    fn string(&mut self, start: Span) -> Result<Tok<'a>, Diag> {
+        // a string without escapes or `{…}` is its source text
+        let rest = &self.src[self.pos..];
+        if let Some(n) = rest.find(['"', '\\', '{', '\n'])
+            && rest.as_bytes()[n] == b'"'
+        {
+            let text = &rest[..n];
+            self.pos += n + 1;
+            self.col += text.chars().count() as u32 + 1;
+            return Ok(Tok::Str(Cow::Borrowed(text)));
+        }
         let mut s = String::new();
         let mut parts: Vec<StrPart> = Vec::new();
         loop {
@@ -929,7 +944,7 @@ impl<'a> Lexer<'a> {
             }
         }
         if parts.is_empty() {
-            return Ok(Tok::Str(s));
+            return Ok(Tok::Str(Cow::Owned(s)));
         }
         if !s.is_empty() {
             parts.push(StrPart::Text(s));
@@ -942,7 +957,7 @@ impl<'a> Lexer<'a> {
 mod tests {
     use super::*;
 
-    fn toks(s: &str) -> Vec<Tok> {
+    fn toks(s: &str) -> Vec<Tok<'_>> {
         lex(s).unwrap().into_iter().map(|t| t.tok).collect()
     }
 
@@ -1057,7 +1072,7 @@ mod tests {
         assert!(lex("#ff88").is_ok() && lex("#ff888").is_err() && lex("#ff880g").is_err() && lex("#12345678a").is_err());
         assert_eq!(toks("180deg"), vec![Tok::Float(std::f64::consts::PI), Tok::Eof]);
         // `j` not followed by a number is a name after a number, as before
-        assert_eq!(toks("3 j"), vec![Tok::Int(3), Tok::Ident("j".into()), Tok::Eof]);
+        assert_eq!(toks("3 j"), vec![Tok::Int(3), Tok::Ident("j"), Tok::Eof]);
         assert!(lex("3j4s").is_err());
         assert!(lex("3j0x10").is_err());
     }
@@ -1082,16 +1097,16 @@ mod tests {
         assert_eq!(
             toks("a & b | c ^ ~d << e >> f >>> g"),
             vec![
-                Tok::Ident("a".into()), Tok::Amp, Tok::Ident("b".into()), Tok::Bar, Tok::Ident("c".into()), Tok::Caret,
-                Tok::Tilde, Tok::Ident("d".into()), Tok::Shl, Tok::Ident("e".into()), Tok::Shr, Tok::Ident("f".into()),
-                Tok::UShr, Tok::Ident("g".into()), Tok::Eof
+                Tok::Ident("a"), Tok::Amp, Tok::Ident("b"), Tok::Bar, Tok::Ident("c"), Tok::Caret,
+                Tok::Tilde, Tok::Ident("d"), Tok::Shl, Tok::Ident("e"), Tok::Shr, Tok::Ident("f"),
+                Tok::UShr, Tok::Ident("g"), Tok::Eof
             ]
         );
-        assert_eq!(toks("a <= b >= c"), vec![Tok::Ident("a".into()), Tok::Le, Tok::Ident("b".into()), Tok::Ge, Tok::Ident("c".into()), Tok::Eof]);
+        assert_eq!(toks("a <= b >= c"), vec![Tok::Ident("a"), Tok::Le, Tok::Ident("b"), Tok::Ge, Tok::Ident("c"), Tok::Eof]);
     }
 
     #[test]
     fn comments_and_newlines() {
-        assert_eq!(toks("a // c\n\n⍝ x\nb"), vec![Tok::Ident("a".into()), Tok::Newline, Tok::Ident("b".into()), Tok::Eof]);
+        assert_eq!(toks("a // c\n\n⍝ x\nb"), vec![Tok::Ident("a"), Tok::Newline, Tok::Ident("b"), Tok::Eof]);
     }
 }

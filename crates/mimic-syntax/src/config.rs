@@ -106,13 +106,13 @@ pub fn parse(src: &str) -> Result<ConfigFile, Diag> {
     Ok(ConfigFile { header, root })
 }
 
-struct CP {
-    toks: Vec<Token>,
+struct CP<'a> {
+    toks: Vec<Token<'a>>,
     pos: usize,
 }
 
-impl CP {
-    fn peek(&self) -> &Token {
+impl<'a> CP<'a> {
+    fn peek(&self) -> &Token<'a> {
         &self.toks[self.pos]
     }
     fn skip_nl(&mut self) {
@@ -127,11 +127,11 @@ impl CP {
         match t.tok {
             Tok::Str(s) => {
                 self.pos += 1;
-                Ok((s, t.span))
+                Ok((s.into_owned(), t.span))
             }
             _ if is_word => {
                 self.pos += 1;
-                Ok((t.text, t.span))
+                Ok((t.text.to_string(), t.span))
             }
             other => Err(Diag::new(&C::UNEXPECTED_TOKEN, format!("expected a key, found {}", other.describe()), t.span)),
         }
@@ -170,7 +170,7 @@ impl CP {
         let t = self.toks[self.pos].clone();
         self.pos += 1;
         Ok(match t.tok {
-            Tok::Str(s) => Value::Str(s),
+            Tok::Str(s) => Value::Str(s.into_owned()),
             Tok::Int(i) => Value::Int(i),
             Tok::Float(f) => Value::Float(f),
             Tok::True => Value::Bool(true),
@@ -197,7 +197,7 @@ impl CP {
                 self.pos += 1; // `}`
                 Value::Table(tbl)
             }
-            _ if t.text.chars().all(|c| c.is_alphanumeric() || c == '_') && !t.text.is_empty() => Value::Ident(t.text),
+            _ if t.text.chars().all(|c| c.is_alphanumeric() || c == '_') && !t.text.is_empty() => Value::Ident(t.text.to_string()),
             other => return Err(Diag::new(&C::UNEXPECTED_TOKEN, format!("expected a value, found {}", other.describe()), t.span)),
         })
     }
