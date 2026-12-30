@@ -217,8 +217,10 @@ sample {
 The counts are kept in `profile/<name>.profdata` (beside a single file:
 `profile/<stem>.profdata`). Commit it with the sources: every later
 `mimic build` uses it, and the same sources with the same profile give
-the same binary. Pick sample input like the real work: the build is
-fastest for what the sample did. After you change the code, the build
+the same binary. Pick sample input like the real work, and run it as
+the program will run (`MIMIC_THREADS=1` for a program kept to one
+core): the build is fastest for what the sample did, and code the sample
+never ran is compiled as rarely used. After you change the code, the build
 warns that the profile is out of date; run `mimic build --profile` again.
 `--no-profile` builds without it. Many programs gain little or nothing;
 measure before keeping one.

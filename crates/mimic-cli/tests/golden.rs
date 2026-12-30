@@ -2990,7 +2990,7 @@ fn profile_guided_build() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("pgo.mim");
-    let src = "module main\n\nfn collatz(n: i64) -> i64 {\n    let mut x = n\n    let mut k = 0\n    while x != 1 {\n        x = if x % 2 == 0 { x / 2 } else { 3 * x + 1 }\n        k += 1\n    }\n    k\n}\n\nfn main() {\n    let n = if os::args().len() > 0 { 30000 } else { 10 }\n    let line = io::read_line() else { \"\" }\n    print(\"{line}: {⍳ n + 1 ▷ (i => collatz(i + 1)) ▷ +/}\")\n}\n";
+    let src = "module main\n\nfn collatz(n: i64) -> i64 {\n    let mut x = n\n    let mut k = 0\n    while x != 1 {\n        x = if x % 2 == 0 { x / 2 } else { 3 * x + 1 }\n        k += 1\n    }\n    k\n}\n\nfn main() {\n    let n = if len(os::args()) > 0 { 30000 } else { 10 }\n    let line = io::read_line() else { \"\" }\n    let mut total = 0\n    for i in 1 ‥ n {\n        total += collatz(i)\n    }\n    print(\"{line}: {total}\")\n}\n";
     std::fs::write(&f, src).unwrap();
     std::fs::write(dir.join("in.txt"), "sample\n").unwrap();
     let exe_of = |out: &std::process::Output| -> PathBuf {
@@ -3005,7 +3005,7 @@ fn profile_guided_build() {
     };
     let plain = exe_of(&mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap());
     let want = run(&plain);
-    assert!(want.starts_with("sample: "), "{want}");
+    assert_eq!(want, "sample: 2864133\n");
     let out = mimic().args(["build", "--emit-json", "--profile", "--input"]).arg(dir.join("in.txt")).arg(&f).args(["--", "go"]).output().unwrap();
     let guided = exe_of(&out);
     let stored = dir.join("profile").join("pgo.profdata");
@@ -3018,10 +3018,10 @@ fn profile_guided_build() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains("out of date"), "{}", String::from_utf8_lossy(&out.stderr));
     let again = exe_of(&out);
     assert!(std::fs::read(&again).unwrap() == first, "a build with the same profile differs");
-    // the code changed since: the build says so, and still works
-    std::fs::write(&f, src.replace("3 * x + 1", "x * 3 + 1 + 0 * k")).unwrap();
+    // the code changed since (a branch more): the build says so, and works
+    std::fs::write(&f, src.replace("        k += 1", "        if x % 3 == 0 { k += 2 } else { k += 1 }")).unwrap();
     let out = mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("out of date"), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(run(&exe_of(&out)), want);
+    assert_eq!(run(&exe_of(&out)), "sample: 2874124\n");
     std::fs::remove_dir_all(&dir).unwrap();
 }
