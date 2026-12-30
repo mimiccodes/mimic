@@ -25,6 +25,7 @@ mod report;
 mod targets;
 mod toolchain;
 mod upgrade;
+mod watch;
 mod web;
 
 use clap::{Args, Parser, Subcommand};
@@ -189,6 +190,11 @@ enum Cmd {
         /// Show a `ui` program in a native window instead of the browser
         #[arg(long, conflicts_with = "web")]
         window: bool,
+        /// Build and run again each time a source file (or mim.mim,
+        /// build.mim) changes, stopping the run before; the compiler stays
+        /// loaded between builds, so each takes a fraction of a cold one
+        #[arg(long, conflicts_with = "web")]
+        watch: bool,
         /// Arguments passed to the program (after `--`)
         #[arg(last = true)]
         args: Vec<String>,
@@ -819,7 +825,24 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
         }
         Cmd::Targets { cpus, features, check, json } => targets_cmd(cpus.as_deref(), features.as_deref(), check.as_deref(), json),
-        Cmd::Run { file, profile, emit_json, web, port, terminal, window, args } => {
+        Cmd::Run { file, profile, watch: true, terminal, window, args, .. } => {
+            let ui = if terminal { Some("terminal") } else if window { Some("window") } else { None };
+            watch::run(watch::Watch {
+                file: file.as_deref(),
+                input: &|| driver::input_for_run(file.as_deref()),
+                build: &|input| {
+                    if !input.is_bin() {
+                        return Err(Report::plain(&mimic_syntax::codes::ENTRY_MODULE, "this is a library project; there is nothing to run (add `bin` to `kind` in mim.mim)"));
+                    }
+                    let prof = profile_of(input, profile.clone(), false);
+                    driver::build(input, &prof, &Target::host(), false, false)
+                },
+                args,
+                env: ui.map(|u| ("MIMIC_UI".to_string(), u.to_string())).into_iter().collect(),
+                shown: &|p| shown(p),
+            })
+        }
+        Cmd::Run { file, profile, emit_json, web, port, terminal, window, args, .. } => {
             let built = (|| -> Result<driver::Artifact, Report> {
                 let input = driver::input_for_run(file.as_deref())?;
                 if !input.is_bin() {
