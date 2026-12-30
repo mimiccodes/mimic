@@ -36,7 +36,7 @@ pub fn stored(input: &Input) -> PathBuf {
 }
 
 /// `MIMIC_PGO=0`: release builds ignore the profile stored in the project.
-fn stored_on() -> bool {
+pub fn stored_on() -> bool {
     !std::env::var("MIMIC_PGO").is_ok_and(|v| v == "0")
 }
 
@@ -47,9 +47,10 @@ pub fn to_use(input: &Input, profile: &Profile, target: &Target) -> Option<(Path
     if !profile.release || profile.opt == 0 || profile.instrument || profile.coverage || profile.no_stored_profile || target.name.is_some() || !stored_on() {
         return None;
     }
+    // (its real path: `pgo.mim` and `./pgo.mim` are one build)
     let f = stored(input);
     let bytes = fs::read(&f).ok()?;
-    Some((f, bytes))
+    Some((fs::canonicalize(&f).unwrap_or(f), bytes))
 }
 
 /// Say once that the stored profile no longer matches the code.
@@ -69,7 +70,10 @@ pub fn warn_stale(profile: &Path, n: usize) {
 /// archive, so the part that registers the writer is always in.
 pub fn profile_runtime(tc: &Toolchain, target: &Target) -> Result<Vec<PathBuf>, String> {
     let cache = packages::cache_dir();
-    let src = mimic_toolchain::bundle::unpack(mimic_toolchain::bundle::PROFILE_RT, &cache.join("src").join("profile-rt"))?.join("profile");
+    // (the sources' own hash in the path: after an LLVM upgrade the raw
+    // counts must be written as the new reader reads them)
+    let version = &blake3::hash(mimic_toolchain::bundle::PROFILE_RT).to_hex()[..16];
+    let src = mimic_toolchain::bundle::unpack(mimic_toolchain::bundle::PROFILE_RT, &cache.join("src").join(format!("profile-rt-{version}")))?.join("profile");
     let windows = target.os.starts_with("windows") || target.os == "mingw32" || (target.name.is_none() && cfg!(windows));
     let mut flags: Vec<String> = ["-c", "-O2", "-w", "-fPIC", "-DCOMPILER_RT_HAS_ATOMICS=1"].map(String::from).to_vec();
     if !windows {
@@ -101,7 +105,7 @@ pub fn profile_runtime(tc: &Toolchain, target: &Target) -> Result<Vec<PathBuf>, 
     }
     let base = toolchain::cc(tc, target);
     let base_args: Vec<String> = base.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-    let key = mimic_syntax::fnv1a(format!("{}{}{base_args:?}{flags:?}{files:?}", mimic_toolchain::bundle::PROFILE_RT.len(), target.name()).as_bytes());
+    let key = mimic_syntax::fnv1a(format!("{version}{}{base_args:?}{flags:?}{files:?}", target.name()).as_bytes());
     let dir = cache.join("profile-rt").join(format!("{}-{key:016x}", target.name()));
     let objects = |d: &Path| -> Vec<PathBuf> { files.iter().map(|f| d.join(Path::new(f).with_extension("o"))).collect() };
     const MARKER: &str = ".complete";
@@ -128,23 +132,27 @@ pub fn profile_runtime(tc: &Toolchain, target: &Target) -> Result<Vec<PathBuf>, 
     Ok(objects(&dir))
 }
 
-/// How the sample run is made: the program's arguments and the file its
-/// standard input reads (none: empty input).
+/// How the sample run is made: the program's arguments, the file its
+/// standard input reads (none: empty input), and the folder it runs in
+/// (none: the current one).
 pub struct Sample {
     pub args: Vec<String>,
     pub input: Option<PathBuf>,
+    pub dir: Option<PathBuf>,
 }
 
 /// The sample run of build.mim (`sample { args = [...] input = "..." }`),
-/// unless the command line gives one.
+/// unless the command line gives one. build.mim's runs in the project's
+/// folder, so its paths are the project's, wherever `mimic` is run from;
+/// the command line's runs in the current folder, as its paths were typed.
 pub fn sample_of(input: &Input, args: Vec<String>, stdin: Option<PathBuf>) -> Sample {
     if let Input::Project(p) = input
         && args.is_empty()
         && stdin.is_none()
     {
-        return Sample { args: p.build.sample_args.clone(), input: p.build.sample_input.as_ref().map(|f| p.root.join(f)) };
+        return Sample { args: p.build.sample_args.clone(), input: p.build.sample_input.as_ref().map(|f| p.root.join(f)), dir: Some(p.root.clone()) };
     }
-    Sample { args, input: stdin }
+    Sample { args, input: stdin, dir: None }
 }
 
 /// `mimic build --profile`: build the program instrumented, run it on the
@@ -161,13 +169,17 @@ pub fn make(input: &Input, release: &Profile, target: &Target, sample: &Sample, 
     if !input.is_bin() {
         return Err(fail("--profile runs the program: a library has no program to run".into()));
     }
+    if !stored_on() {
+        return Err(fail("MIMIC_PGO=0 is set: builds would ignore the profile --profile makes".into()));
+    }
     let mut prof = release.clone();
     prof.instrument = true;
     if !quiet {
         crate::status("Compiling", format!("{} (instrumented, to count what runs)", input.name()));
     }
     let a = driver::build(input, &prof, target, false, false)?;
-    let raw = a.path.parent().unwrap_or(Path::new(".")).join("raw");
+    // (a folder of this run's own: two runs at once never share one)
+    let raw = a.path.parent().unwrap_or(Path::new(".")).join(format!("raw-{}", std::process::id()));
     let _ = fs::remove_dir_all(&raw);
     fs::create_dir_all(&raw).map_err(|e| fail(format!("cannot create {}: {e}", raw.display())))?;
     if !quiet {
@@ -179,7 +191,11 @@ pub fn make(input: &Input, release: &Profile, target: &Target, sample: &Sample, 
         Some(f) => Stdio::from(fs::File::open(f).map_err(|e| fail(format!("cannot read the sample input {}: {e}", f.display())))?),
         None => Stdio::null(),
     };
-    let mut child = Command::new(&a.path)
+    let mut cmd = Command::new(&a.path);
+    if let Some(d) = &sample.dir {
+        cmd.current_dir(d);
+    }
+    let mut child = cmd
         .args(&sample.args)
         .env("LLVM_PROFILE_FILE", raw.join("run-%p.profraw"))
         .stdin(stdin)
@@ -189,16 +205,22 @@ pub fn make(input: &Input, release: &Profile, target: &Target, sample: &Sample, 
         .map_err(|e| fail(format!("cannot run {}: {e}", a.path.display())))?;
     // the program's own errors shown; not the profile runtime's notes that
     // it kept no more targets of a call (the rest are still counted)
-    if let Some(err) = child.stderr.take() {
-        use std::io::BufRead;
-        for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
-            if !line.starts_with("LLVM Profile Warning: Unable to track new values") {
+    // (read to the end as bytes: a line that is not UTF-8 is shown as it
+    // can be, and the pipe stays open until the program ends)
+    if let Some(mut err) = child.stderr.take() {
+        use std::io::Read;
+        let mut text = Vec::new();
+        let _ = err.read_to_end(&mut text);
+        for line in text.split(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(line);
+            if !line.is_empty() && !line.starts_with("LLVM Profile Warning: Unable to track new values") {
                 eprintln!("{line}");
             }
         }
     }
     let status = child.wait().map_err(|e| fail(format!("cannot run {}: {e}", a.path.display())))?;
     if !status.success() {
+        let _ = fs::remove_dir_all(&raw);
         return Err(fail(format!("the sample run failed ({status}); a profile is made from a run that succeeds")));
     }
     let mut runs: Vec<PathBuf> = fs::read_dir(&raw)
@@ -209,6 +231,7 @@ pub fn make(input: &Input, release: &Profile, target: &Target, sample: &Sample, 
         .collect();
     runs.sort();
     if runs.is_empty() {
+        let _ = fs::remove_dir_all(&raw);
         return Err(fail("the sample run wrote no counts (did the program end by itself?)".into()));
     }
     let out = stored(input);
@@ -216,9 +239,12 @@ pub fn make(input: &Input, release: &Profile, target: &Target, sample: &Sample, 
         fs::create_dir_all(d).map_err(|e| fail(format!("cannot create {}: {e}", d.display())))?;
     }
     let tmp = mimic_toolchain::jobs::temp_beside(&out);
-    mimic_toolchain::profdata_merge(&runs, &tmp).map_err(fail)?;
-    fs::rename(&tmp, &out).map_err(|e| fail(format!("cannot write {}: {e}", out.display())))?;
+    let merged = mimic_toolchain::profdata_merge(&runs, &tmp).and_then(|()| fs::rename(&tmp, &out).map_err(|e| format!("cannot write {}: {e}", out.display())));
     let _ = fs::remove_dir_all(&raw);
+    if let Err(e) = merged {
+        let _ = fs::remove_file(&tmp);
+        return Err(fail(e));
+    }
     if !quiet {
         crate::status("Profile", format!("→ {} (keep it with the sources: builds use it)", crate::shown(&out)));
     }
@@ -231,16 +257,17 @@ pub fn make(input: &Input, release: &Profile, target: &Target, sample: &Sample, 
 /// `--emit-json` was given) is passed on as it is, and this process ends
 /// with its exit status.
 pub fn build_again() -> Result<std::convert::Infallible, Report> {
-    let mut args: Vec<String> = Vec::new();
-    let mut it = std::env::args().skip(1);
+    // (as the system gave them: an argument need not be UTF-8)
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    let mut it = std::env::args_os().skip(1);
     while let Some(a) = it.next() {
-        match a.as_str() {
-            "--profile" => {}
-            "--input" => {
+        match a.to_str() {
+            Some("--profile") => {}
+            Some("--input") => {
                 it.next();
             }
-            "--" => break,
-            _ if a.starts_with("--input=") => {}
+            Some("--") => break,
+            Some(s) if s.starts_with("--input=") => {}
             _ => args.push(a),
         }
     }

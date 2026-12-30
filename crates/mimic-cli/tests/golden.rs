@@ -3116,6 +3116,13 @@ fn profile_guided_build() {
     let out = mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("out of date"), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(run(&exe_of(&out)), "sample: 2874124\n");
+    // a build reused says it again
+    let out = mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("out of date"), "reused: {}", String::from_utf8_lossy(&out.stderr));
+    // with stored profiles turned off, --profile refuses rather than make
+    // one no build would use
+    let out = mimic().args(["build", "--profile"]).arg(&f).env("MIMIC_PGO", "0").output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("MIMIC_PGO=0"), "{}", String::from_utf8_lossy(&out.stderr));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

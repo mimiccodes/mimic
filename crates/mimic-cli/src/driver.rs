@@ -2293,6 +2293,10 @@ fn codegen_and_link(
     // compiling, and a build reused said "none left", reported by a user)
     if !emit_ir && !emit_net && !mimic_ir::copies::active() && header_ok && out.exists() && obj.exists() && fs::read_to_string(&stamp).is_ok_and(|k| k == key) {
         let kind = if is_exe { ArtifactKind::Executable } else if profile.shared { ArtifactKind::SharedLibrary } else { ArtifactKind::StaticLibrary };
+        // (a build reused says again that its profile is out of date)
+        if let Some((f, _)) = &pgo_use {
+            crate::pgo::warn_stale(f, fs::read_to_string(dir.join(format!("{name}.stale"))).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0));
+        }
         return Ok(Artifact { path: out, kind, note: None });
     }
     let _ = fs::remove_file(&stamp);
@@ -2344,7 +2348,10 @@ fn codegen_and_link(
     )?;
     clock.mark("code generation");
     if let Some((f, _)) = &pgo_use {
-        crate::pgo::warn_stale(f, stale.load(std::sync::atomic::Ordering::Relaxed));
+        let n = stale.load(std::sync::atomic::Ordering::Relaxed);
+        crate::pgo::warn_stale(f, n);
+        // (kept for the builds that reuse this one)
+        let _ = mimic_toolchain::jobs::write_atomic(&dir.join(format!("{name}.stale")), n.to_string().as_bytes());
     }
     let obj = objs[0].clone();
     let parts: Vec<PathBuf> = objs[1..].to_vec();

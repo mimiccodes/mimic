@@ -442,6 +442,16 @@ extern "C" int mimic_profdata_merge(int n, const char **inputs, const char *out,
     }
     if (auto E = W.write(os)) {
         std::snprintf(err, errlen, "%s", llvm::toString(std::move(E)).c_str());
+        os.close();
+        os.clear_error();
+        return 1;
+    }
+    // (a write that failed, the disk full, said here: left to the stream's
+    // destructor it would stop the whole process)
+    os.close();
+    if (os.has_error()) {
+        std::snprintf(err, errlen, "%s: %s", out, os.error().message().c_str());
+        os.clear_error();
         return 1;
     }
     return 0;

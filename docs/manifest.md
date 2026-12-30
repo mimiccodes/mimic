@@ -104,7 +104,7 @@ sample { args = ["data/sample.csv"], input = "data/sample.txt" }   // mimic buil
 * **`strict_math`** (`true` or `false`) computes floating point exactly as written, with no fused multiply-add: the same results on every CPU and on the GPU, as `--strict-math` does (`--fast-math` overrides it).
 * Any other setting is an error, with the nearest known name: a misspelt one is never silently ignored.
 * **`targets`** are LLVM target triples (vendor optional). Every architecture with an LLVM backend can be used; see [targets.md](targets.md).
-* **`sample`** is how `mimic build --profile` runs the program to count what runs: `args`, its arguments, and `input`, a file (relative to the project) its standard input reads. Arguments after `--` or `--input` on the command line replace it. The counts go to `profile/<name>.profdata`, which every later release build for this machine uses; see [cli.md](cli.md).
+* **`sample`** is how `mimic build --profile` runs the program to count what runs: `args`, its arguments, and `input`, a file (relative to the project) its standard input reads. It runs in the project's folder, wherever `mimic` is started, so relative paths in `args` are the project's. Arguments after `--` or `--input` on the command line replace it. The counts go to `profile/<name>.profdata`, which every later release build for this machine uses; see [cli.md](cli.md).
 
 ## mod.mim (generated)
 

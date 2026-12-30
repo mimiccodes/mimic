@@ -205,7 +205,8 @@ mimic build --profile -- data/sample.csv     # the program's arguments
 mimic build --profile --input data/big.txt   # its standard input
 ```
 
-or, so that a plain `mimic build --profile` knows, in `build.mim`:
+or, so that a plain `mimic build --profile` knows, in `build.mim` (this
+sample runs in the project's folder, so its paths are the project's):
 
 ```
 sample {
