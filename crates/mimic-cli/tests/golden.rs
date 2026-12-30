@@ -72,7 +72,9 @@ fn run_fixtures() {
         type Run<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)]);
         let runs: [Run; 5] = [
             (&["--debug"], &[]),
-            (&["--release"], &[]),
+            // (the Mimic IR verified after each of its passes: a pass that
+            // leaves it ill-formed stops the build, naming the pass)
+            (&["--release"], &[("MIMIC_IR_VERIFY", "1")]),
             (&["--debug"], &[("MIMIC_THREADS", "8"), ("MIMIC_PAR_GRAIN", "1")]),
             // (and every map the GPU can do on the GPU, where there is one)
             (&["--release"], &[("MIMIC_THREADS", "1"), ("MIMIC_GPU", "always")]),

@@ -15,8 +15,13 @@ nonzero constant, so a correct compiler runs every program to the end.
 
 A program whose outputs disagree, that a build rejects, or that crashes is
 kept in the output directory (default fuzz-found/) with each way's output:
-a new fixture to add once the cause is fixed. Exit status 1 when any was
-kept.
+a new fixture to add once the cause is fixed. Each way that differs from
+the debug build is then built again with one optimisation turned off at a
+time: each pass of the Mimic IR (MIMIC_IR_SKIP=<pass>), then the code
+generator's own decisions (bytes, views, loops in registers, inlining, the
+IR as a whole); those that make it print what the debug build prints are
+written to culprits.txt and printed, naming where the difference comes
+from. Exit status 1 when any was kept.
 
   tools/fuzz.py --mimic target/release/mimic --count 200 --seed 1
 """
@@ -36,6 +41,18 @@ WAYS = [
     ("release-no-ir", ["--release"], {"MIMIC_IR": "0"}),
     ("release-1-thread", ["--release"], {"MIMIC_THREADS": "1"}),
     ("debug-8-threads", ["--debug"], {"MIMIC_THREADS": "8", "MIMIC_PAR_GRAIN": "1"}),
+]
+
+# One optimisation off at a time, to name the one a disagreement comes from:
+# the Mimic IR's passes (mimic_ir::PASSES), then the code generator's
+# decisions each switch turns off.
+KNOBS = [(f"pass {p}", {"MIMIC_IR_SKIP": p}) for p in ["fuse", "append", "sink", "reuse", "fold", "join", "own", "escape"]] + [
+    ("byte lists", {"MIMIC_BYTE_LISTS": "0"}),
+    ("byte views", {"MIMIC_BYTE_VIEWS": "0"}),
+    ("list views", {"MIMIC_LIST_VIEWS": "0"}),
+    ("loops in registers", {"MIMIC_REG_LOOPS": "0"}),
+    ("inlining", {"MIMIC_INLINE": "0"}),
+    ("the Mimic IR", {"MIMIC_IR": "0"}),
 ]
 
 
@@ -230,6 +247,26 @@ def run(mimic: str, path: Path, args: list, env: dict, timeout: int):
     return p.returncode, p.stdout, p.stderr
 
 
+def culprits(mimic: str, path: Path, results: list, timeout: int) -> list:
+    """The optimisations whose absence makes each way that differs from the
+    debug build print what it prints: (way, knob) pairs."""
+    ref = dict(results).get("debug")
+    if ref is None or len(ref) != 3 or ref[0] != 0:
+        return []
+    found = []
+    for name, args, env in WAYS:
+        r = dict(results)[name]
+        if name == "debug" or (len(r) == 3 and r[0] == 0 and r[1] == ref[1]):
+            continue
+        for knob, kenv in KNOBS:
+            e = dict(env)
+            e.update(kenv)
+            k = run(mimic, path, args, e, timeout)
+            if len(k) == 3 and k[0] == 0 and k[1] == ref[1]:
+                found.append((name, knob))
+    return found
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mimic", default="target/release/mimic")
@@ -280,6 +317,11 @@ def main():
             print(f"  program {i}: the ways disagree or one failed: kept in {keep}")
             for name, r in results:
                 print(f"    {name}: " + ("timed out" if len(r) != 3 else f"exit {r[0]}, {len(r[1].splitlines())} lines"))
+            found_in = culprits(mimic, f, results, a.timeout)
+            lines = [f"{way}: right with {knob} turned off" for way, knob in found_in]
+            (keep / "culprits.txt").write_text("\n".join(lines or ["no single optimisation turned off makes it right"]) + "\n")
+            for line in lines or ["no single optimisation turned off makes it right"]:
+                print(f"    {line}")
         if (i + 1) % 25 == 0:
             print(f"  {i + 1} programs, {found} kept")
     shutil.rmtree(work, ignore_errors=True)
