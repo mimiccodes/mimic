@@ -103,6 +103,12 @@ extern "C" int mimic_write_archive(const char *out, int kind, int n, const char 
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/TargetParser/Triple.h"
 #include <mutex>
+#include <functional>
+#include <map>
+#include <set>
+#include "llvm/TextAPI/InterfaceFile.h"
+#include "llvm/TextAPI/TextAPIReader.h"
+#include "llvm/Support/SHA256.h"
 
 // Register every target once. LLVM's registry is a plain linked list: two
 // threads registering at once can link a target to itself, and every later
@@ -272,4 +278,95 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
         }
     // (fewer parts than asked: the rest are empty objects nobody links)
     return -(int)parts.size();
+}
+
+// What a dylib's text stub (`.tbd`, as Apple's SDKs ship) exports for one
+// architecture (`arm64` takes `arm64e`'s symbols, `x86_64` `x86_64h`'s):
+// its own symbols and those of the libraries it re-exports, from the
+// documents inlined in the file or else from `<sdk><install name>.tbd`.
+// `cb` gets each symbol's name and kind (0 plain, 1 weak, 2 thread-local);
+// `info` gets "install name\tcurrent version\tcompatibility version" of
+// the stub itself. 0 on success, else 1 with a message in `err`.
+extern "C" int mimic_tbd_exports(const char *path, const char *sdk, const char *arch, void (*cb)(const char *, int, void *), void *ud, char *info, size_t infolen, char *err, size_t errlen) {
+    using namespace llvm::MachO;
+    Architecture want = getArchitectureFromName(arch);
+    auto fits = [&](const Symbol *s) {
+        for (const Target &t : s->targets())
+            if (t.Arch == want || (want == AK_arm64 && t.Arch == AK_arm64e) || (want == AK_x86_64 && t.Arch == AK_x86_64h))
+                return true;
+        return false;
+    };
+    auto read = [&](const std::string &file) -> std::unique_ptr<InterfaceFile> {
+        auto buf = llvm::MemoryBuffer::getFile(file);
+        if (!buf) {
+            std::snprintf(err, errlen, "cannot read %s: %s", file.c_str(), buf.getError().message().c_str());
+            return nullptr;
+        }
+        auto f = TextAPIReader::get((*buf)->getMemBufferRef());
+        if (!f) {
+            std::snprintf(err, errlen, "%s: %s", file.c_str(), llvm::toString(f.takeError()).c_str());
+            return nullptr;
+        }
+        return std::move(*f);
+    };
+    std::unique_ptr<InterfaceFile> top = read(path);
+    if (!top)
+        return 1;
+    std::map<std::string, const InterfaceFile *> inlined;
+    for (const auto &d : top->documents())
+        inlined[std::string(d->getInstallName())] = d.get();
+    std::set<std::string> seen;
+    std::vector<std::unique_ptr<InterfaceFile>> loaded;
+    bool ok = true;
+    std::function<void(const InterfaceFile &)> visit = [&](const InterfaceFile &f) {
+        if (!ok || !seen.insert(std::string(f.getInstallName())).second)
+            return;
+        // (its own symbols, and those it re-exports by name: libSystem_c's
+        // `memcpy`, which libsystem_platform defines)
+        for (auto range : {f.exports(), f.reexports()})
+            for (const Symbol *s : range) {
+                if (s->getKind() != EncodeKind::GlobalSymbol || !fits(s))
+                    continue;
+                std::string name(s->getName());
+                cb(name.c_str(), s->isThreadLocalValue() ? 2 : s->isWeakDefined() ? 1 : 0, ud);
+            }
+        for (const InterfaceFileRef &r : f.reexportedLibraries()) {
+            std::string lib(r.getInstallName());
+            if (seen.count(lib))
+                continue;
+            auto in = inlined.find(lib);
+            if (in != inlined.end()) {
+                visit(*in->second);
+                continue;
+            }
+            std::string file = std::string(sdk) + lib;
+            if (file.size() > 6 && file.compare(file.size() - 6, 6, ".dylib") == 0)
+                file = file.substr(0, file.size() - 6) + ".tbd";
+            auto g = read(file);
+            if (!g) {
+                ok = false;
+                return;
+            }
+            loaded.push_back(std::move(g));
+            visit(*loaded.back());
+        }
+    };
+    visit(*top);
+    if (!ok)
+        return 1;
+    std::string cur, compat;
+    llvm::raw_string_ostream c1(cur), c2(compat);
+    c1 << top->getCurrentVersion();
+    c2 << top->getCompatibilityVersion();
+    c1.flush();
+    c2.flush();
+    std::snprintf(info, infolen, "%s\t%s\t%s", std::string(top->getInstallName()).c_str(), cur.c_str(), compat.c_str());
+    return 0;
+}
+
+// SHA-256 of `n` bytes into `out` (32 bytes). 0 on success.
+extern "C" int mimic_sha256(const uint8_t *data, size_t n, uint8_t *out) {
+    auto h = llvm::SHA256::hash(llvm::ArrayRef<uint8_t>(data, n));
+    std::memcpy(out, h.data(), h.size());
+    return 0;
 }
