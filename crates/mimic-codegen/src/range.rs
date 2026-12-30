@@ -201,7 +201,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 if path.len() == 1 && (env.iter().any(|(n, _)| *n == path[0]) || self.lookup(&path[0]).is_some()) {
                     return None;
                 }
-                let Ok(mimic_check::Resolved::Fn(f)) = self.p.resolve(self.cur_mod, path) else { return None };
+                let Some(mimic_check::Resolved::Fn(f)) = self.p.lookup(self.cur_mod, path) else { return None };
                 // inside a function followed into (no types there), calls
                 // whose arguments are numbers by their form (`is_num`) or
                 // its `[u8]` parameters; elsewhere numbers and lists of
@@ -844,7 +844,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 if path.len() == 1 && env.iter().any(|(n, _)| *n == path[0]) {
                     return false;
                 }
-                let Ok(mimic_check::Resolved::Fn(f)) = self.p.resolve(self.cur_mod, path) else { return false };
+                let Some(mimic_check::Resolved::Fn(f)) = self.p.lookup(self.cur_mod, path) else { return false };
                 let mimic_check::FnKind::User(d) = &self.p.fns[f].kind else { return false };
                 if d.params.len() != args.len() || !d.type_params.is_empty() {
                     return false;

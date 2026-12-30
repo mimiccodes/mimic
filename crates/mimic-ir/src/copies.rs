@@ -189,7 +189,7 @@ fn reuse_site(p: &Program, f: FnId, k: usize, depth: usize) -> Option<(FnId, u32
                 if matches!(word, "push" | "put" | "concat") && q.len() == 1 && args.first().is_some_and(|a| rooted(a, name)) {
                     here = Some(e.span);
                 } else if let Some(i) = args.iter().position(|a| rooted(a, name))
-                    && let Ok(mimic_check::Resolved::Fn(g)) = p.resolve(p.fns[f].module, q)
+                    && let Some(mimic_check::Resolved::Fn(g)) = p.lookup(p.fns[f].module, q)
                     && g != f
                 {
                     calls.push((g, i));

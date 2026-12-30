@@ -274,8 +274,8 @@ impl Walk<'_> {
         if path.len() == 1 && Self::lookup(env, &path[0]).is_some() {
             return None;
         }
-        match self.p.resolve(self.module, path) {
-            Ok(Resolved::Fn(f)) => Some(f),
+        match self.p.lookup(self.module, path) {
+            Some(Resolved::Fn(f)) => Some(f),
             _ => None,
         }
     }
@@ -814,8 +814,8 @@ impl Walk<'_> {
                 // field unknown in every record type that has one so named
                 let tid = match (self.ty(e), &e.kind) {
                     (Ty::Obj(t), _) => Some(obj_tid(t) as u32),
-                    (_, ExprKind::Record { path, .. }) => match self.p.resolve(self.module, path) {
-                        Ok(Resolved::Type(t)) => Some(t as u32),
+                    (_, ExprKind::Record { path, .. }) => match self.p.lookup(self.module, path) {
+                        Some(Resolved::Type(t)) => Some(t as u32),
                         _ => None,
                     },
                     _ => None,
@@ -1107,7 +1107,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
             let mut paths = Vec::new();
             named_as_values(&b, &mut paths);
             for path in paths {
-                if let Ok(Resolved::Fn(g)) = p.resolve(f.module, &path) {
+                if let Some(Resolved::Fn(g)) = p.lookup(f.module, &path) {
                     open_fns.insert(g);
                 }
             }
@@ -1117,7 +1117,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
             // parameter `S` of another module is not this program's `S`)
             for name in targs {
                 let path: Vec<String> = name.split("::").map(str::to_string).collect();
-                if let Ok(Resolved::Type(t)) = p.resolve(f.module, &path) {
+                if let Some(Resolved::Type(t)) = p.lookup(f.module, &path) {
                     open_types.insert(t as u32);
                 }
             }
@@ -1143,7 +1143,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
         }
         for name in names {
             let path: Vec<String> = name.split("::").map(str::to_string).collect();
-            if let Ok(Resolved::Type(t)) = p.resolve(f.module, &path) {
+            if let Some(Resolved::Type(t)) = p.lookup(f.module, &path) {
                 open_types.insert(t as u32);
             }
         }
@@ -1464,8 +1464,8 @@ pub(crate) fn crossings(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Vec<(Cro
                 ExprKind::Record { fields, .. } | ExprKind::With { fields, .. } => {
                     let tid = match (s.exprs.get(&id(e)), &e.kind) {
                         (Some(Ty::Obj(t)), _) => Some(obj_tid(*t)),
-                        (_, ExprKind::Record { path, .. }) => match p.resolve(p.fns[k.0].module, path) {
-                            Ok(Resolved::Type(t)) => Some(t),
+                        (_, ExprKind::Record { path, .. }) => match p.lookup(p.fns[k.0].module, path) {
+                            Some(Resolved::Type(t)) => Some(t),
                             _ => None,
                         },
                         _ => None,
