@@ -11,10 +11,18 @@
 //! the optimizer sees every caller (inlines, drops arguments, removes what
 //! nothing calls). Kept as they are: what the runtime's assembly names
 //! (the coroutine switch calls `mim_co_entry`), what WebAssembly exports to
-//! JavaScript, and weak definitions. What the program's declaration of a
-//! runtime function promises (`memory(none)` for `mim_heap`, a result no
-//! other pointer aliases) moves onto its calls, as the definition that
-//! replaces the declaration does not say it. The runtime's functions follow
+//! JavaScript, and weak definitions. What the code generator's declarations
+//! of runtime functions promise about memory is not kept on their calls
+//! (the rest is, `keep_call_promises`): some promise to
+//! touch only memory the program cannot see (`mim_loop_open`: a count of the
+//! runtime's), which stops being true once the runtime is in the module (the
+//! loops' spare lists were lost, `levenshtein` +41% instructions). The
+//! definitions' own attributes, inferred by LLVM, replace them, but for
+//! what it declares pure (`mim_heap`, this thread's heap): those stay calls,
+//! pure where they are made, fetched once and lifted out of loops as before
+//! (inlined, `mim_heap`'s first-use registration made it a thread-local
+//! lookup in every step of `utf8`'s loop). The
+//! runtime's functions follow
 //! the program's CPU and features (its target machine), not the ones the C
 //! compiler wrote into them, so nothing stops a call into them inlining.
 
@@ -98,8 +106,12 @@ pub fn link(module: &Module, bc: &Path) -> Result<(), String> {
         };
         let fn_index = inkwell::llvm_sys::LLVMAttributeFunctionIndex;
         let mut taken: HashSet<String> = HashSet::new();
+        let mut from_rt: HashSet<String> = HashSet::new();
         let mut f = llc::LLVMGetFirstFunction(rt);
         while !f.is_null() {
+            if llc::LLVMIsDeclaration(f) == 0 {
+                from_rt.insert(name_of(f));
+            }
             for attr in ["target-cpu", "target-features", "tune-cpu"] {
                 llc::LLVMRemoveStringAttributeAtIndex(f, fn_index, attr.as_ptr() as *const _, attr.len() as u32);
             }
@@ -120,11 +132,23 @@ pub fn link(module: &Module, bc: &Path) -> Result<(), String> {
         }
         keep_call_promises(dest, rt);
         allocas_first(dest);
+        let pure = pure_calls(dest, &taken);
         if inkwell::llvm_sys::linker::LLVMLinkModules2(dest, rt) != 0 {
             return Err("linking the runtime's bitcode into the program failed".into());
         }
+        keep_pure(dest, &pure);
         // what the linker took: internal, seen whole by the optimizer
-        for g in globals(dest) {
+        internalize(dest, &taken);
+        slots_out_of_line(dest, &from_rt);
+    }
+    Ok(())
+}
+
+/// What the linker took from the runtime (`taken`): internal.
+fn internalize(m: LLVMModuleRef, taken: &HashSet<String>) {
+    // SAFETY: changing the linkage of a live module's globals
+    unsafe {
+        for g in globals(m) {
             if llc::LLVMIsDeclaration(g) == 0 && llc::LLVMGetLinkage(g) == LLVMLinkage::LLVMLinkOnceODRLinkage && taken.contains(&name_of(g)) {
                 llc::LLVMSetLinkage(g, LLVMLinkage::LLVMInternalLinkage);
                 llc::LLVMSetVisibility(g, LLVMVisibility::LLVMDefaultVisibility);
@@ -132,59 +156,42 @@ pub fn link(module: &Module, bc: &Path) -> Result<(), String> {
             }
         }
     }
-    Ok(())
 }
 
-/// The attributes of the program's declarations of what the runtime
-/// defines, copied onto each call of them: the linker replaces a
-/// declaration by the definition, with the definition's attributes, and the
-/// promises the code generator made about the call (what it reads and
-/// writes, a fresh result) would be lost where the call is not inlined.
-/// (On the calls only: on the definition they would bind its body too.)
-unsafe fn keep_call_promises(dest: LLVMModuleRef, rt: LLVMModuleRef) {
-    use inkwell::llvm_sys::LLVMAttributeFunctionIndex as FN;
-    // SAFETY: walking and changing live modules' functions and calls
+/// A runtime function (`from_rt`, by name) with stack slots of its own (a
+/// buffer for an error's message, a value whose address it hands on) kept
+/// from inlining: inlined into a function that calls itself last, its
+/// slots stop that call from becoming a jump, and the recursion runs out
+/// of stack (`tail_loops` without the IR, on Linux's 8 MB stack). The
+/// runtime's fast paths have none; their error paths are functions of
+/// their own (`obj_check`), so the fast path still inlines.
+fn slots_out_of_line(m: LLVMModuleRef, from_rt: &HashSet<String>) {
+    // SAFETY: adding an attribute to a live module's functions
     unsafe {
-        let defined: HashSet<String> = globals(rt).into_iter().filter(|&g| !llc::LLVMIsAFunction(g).is_null() && llc::LLVMIsDeclaration(g) == 0).map(name_of).collect();
-        let mut f = llc::LLVMGetFirstFunction(dest);
+        let ctx = llc::LLVMGetModuleContext(m);
+        let noinline = llc::LLVMCreateEnumAttribute(ctx, llc::LLVMGetEnumAttributeKindForName(c"noinline".as_ptr(), 8), 0);
+        let mut f = llc::LLVMGetFirstFunction(m);
         while !f.is_null() {
-            let next = llc::LLVMGetNextFunction(f);
-            if llc::LLVMIsDeclaration(f) != 0 && defined.contains(&name_of(f)) {
-                let params = llc::LLVMCountParams(f);
-                let mut attrs = Vec::new();
-                for idx in std::iter::once(FN).chain(0..=params) {
-                    let n = llc::LLVMGetAttributeCountAtIndex(f, idx) as usize;
-                    let mut list = vec![std::ptr::null_mut(); n];
-                    if n > 0 {
-                        llc::LLVMGetAttributesAtIndex(f, idx, list.as_mut_ptr());
-                    }
-                    for a in list {
-                        // (never a call kept from inlining; `speculatable` is for functions only)
-                        if llc::LLVMIsEnumAttribute(a) != 0 {
-                            let kind = llc::LLVMGetEnumAttributeKind(a);
-                            let skip = ["noinline", "alwaysinline", "optnone", "speculatable"].iter().any(|k| llc::LLVMGetEnumAttributeKindForName(k.as_ptr() as *const _, k.len()) == kind);
-                            if skip {
-                                continue;
-                            }
-                        }
-                        attrs.push((idx, a));
-                    }
-                }
-                if !attrs.is_empty() {
-                    let mut u = llc::LLVMGetFirstUse(f);
-                    while !u.is_null() {
-                        let user = llc::LLVMGetUser(u);
-                        if !llc::LLVMIsACallInst(user).is_null() && llc::LLVMGetCalledValue(user) == f {
-                            for &(idx, a) in &attrs {
-                                llc::LLVMAddCallSiteAttribute(user, idx, a);
-                            }
-                        }
-                        u = llc::LLVMGetNextUse(u);
-                    }
-                }
+            if llc::LLVMIsDeclaration(f) == 0 && from_rt.contains(&name_of(f)) && has_slots(f) {
+                llc::LLVMAddAttributeAtIndex(f, inkwell::llvm_sys::LLVMAttributeFunctionIndex, noinline);
             }
-            f = next;
+            f = llc::LLVMGetNextFunction(f);
         }
+    }
+}
+
+/// Whether a function's entry block makes a stack slot.
+unsafe fn has_slots(f: LLVMValueRef) -> bool {
+    // SAFETY: walking a live, defined function's entry block
+    unsafe {
+        let mut i = llc::LLVMGetFirstInstruction(llc::LLVMGetEntryBasicBlock(f));
+        while !i.is_null() {
+            if !llc::LLVMIsAAllocaInst(i).is_null() {
+                return true;
+            }
+            i = llc::LLVMGetNextInstruction(i);
+        }
+        false
     }
 }
 
@@ -228,3 +235,117 @@ unsafe fn allocas_first(m: LLVMModuleRef) {
         llc::LLVMDisposeBuilder(b);
     }
 }
+
+/// The runtime functions the program declares pure (`memory(none)`), with
+/// the attributes on their declarations, before the linker replaces them.
+unsafe fn pure_calls(m: LLVMModuleRef, taken: &HashSet<String>) -> Vec<(String, Vec<inkwell::llvm_sys::prelude::LLVMAttributeRef>)> {
+    use inkwell::llvm_sys::LLVMAttributeFunctionIndex as FN;
+    let mut out = Vec::new();
+    // SAFETY: reading a live module's declarations
+    unsafe {
+        let memory = llc::LLVMGetEnumAttributeKindForName(c"memory".as_ptr(), 6);
+        let mut f = llc::LLVMGetFirstFunction(m);
+        while !f.is_null() {
+            let name = name_of(f);
+            let a = llc::LLVMGetEnumAttributeAtIndex(f, FN, memory);
+            if llc::LLVMIsDeclaration(f) != 0 && taken.contains(&name) && !a.is_null() && llc::LLVMGetEnumAttributeValue(a) == 0 {
+                let mut attrs = Vec::new();
+                for k in ["memory", "nounwind", "willreturn", "nofree", "nosync"] {
+                    let a = llc::LLVMGetEnumAttributeAtIndex(f, FN, llc::LLVMGetEnumAttributeKindForName(k.as_ptr() as *const _, k.len()));
+                    if !a.is_null() {
+                        attrs.push(a);
+                    }
+                }
+                out.push((name, attrs));
+            }
+            f = llc::LLVMGetNextFunction(f);
+        }
+    }
+    out
+}
+
+/// After linking: each pure runtime function kept from inlining, and its
+/// calls given what its declaration promised.
+unsafe fn keep_pure(m: LLVMModuleRef, pure: &[(String, Vec<inkwell::llvm_sys::prelude::LLVMAttributeRef>)]) {
+    use inkwell::llvm_sys::LLVMAttributeFunctionIndex as FN;
+    // SAFETY: changing a live module's functions and their calls
+    unsafe {
+        let ctx = llc::LLVMGetModuleContext(m);
+        let noinline = llc::LLVMCreateEnumAttribute(ctx, llc::LLVMGetEnumAttributeKindForName(c"noinline".as_ptr(), 8), 0);
+        for (name, attrs) in pure {
+            let Ok(cname) = CString::new(name.as_str()) else { continue };
+            let f = llc::LLVMGetNamedFunction(m, cname.as_ptr());
+            if f.is_null() {
+                continue;
+            }
+            llc::LLVMAddAttributeAtIndex(f, FN, noinline);
+            let mut u = llc::LLVMGetFirstUse(f);
+            while !u.is_null() {
+                let user = llc::LLVMGetUser(u);
+                if !llc::LLVMIsACallInst(user).is_null() && llc::LLVMGetCalledValue(user) == f {
+                    for &a in attrs {
+                        llc::LLVMAddCallSiteAttribute(user, FN, a);
+                    }
+                }
+                u = llc::LLVMGetNextUse(u);
+            }
+        }
+    }
+}
+
+/// The attributes of the program's declarations of what the runtime
+/// defines, copied onto each call of them: the linker replaces a
+/// declaration by the definition, with the definition's attributes, and the
+/// promises the code generator made about a call (a fresh result no other
+/// pointer reaches, `mim_alloc_vec`'s; frees nothing) would be lost where
+/// the call is not inlined (`tree` +13% instructions without them). Not
+/// what it reads and writes (`memory`): see the module's comment. (On the
+/// calls only: on the definition they would bind its body too.)
+unsafe fn keep_call_promises(dest: LLVMModuleRef, rt: LLVMModuleRef) {
+    use inkwell::llvm_sys::LLVMAttributeFunctionIndex as FN;
+    // SAFETY: walking and changing live modules' functions and calls
+    unsafe {
+        let defined: HashSet<String> = globals(rt).into_iter().filter(|&g| !llc::LLVMIsAFunction(g).is_null() && llc::LLVMIsDeclaration(g) == 0).map(name_of).collect();
+        let mut f = llc::LLVMGetFirstFunction(dest);
+        while !f.is_null() {
+            let next = llc::LLVMGetNextFunction(f);
+            if llc::LLVMIsDeclaration(f) != 0 && defined.contains(&name_of(f)) {
+                let params = llc::LLVMCountParams(f);
+                let mut attrs = Vec::new();
+                for idx in std::iter::once(FN).chain(0..=params) {
+                    let n = llc::LLVMGetAttributeCountAtIndex(f, idx) as usize;
+                    let mut list = vec![std::ptr::null_mut(); n];
+                    if n > 0 {
+                        llc::LLVMGetAttributesAtIndex(f, idx, list.as_mut_ptr());
+                    }
+                    for a in list {
+                        // (never a call kept from inlining; `speculatable` is for
+                        // functions only; `memory` not kept)
+                        if llc::LLVMIsEnumAttribute(a) != 0 {
+                            let kind = llc::LLVMGetEnumAttributeKind(a);
+                            let skip = ["noinline", "alwaysinline", "optnone", "speculatable", "memory"].iter().any(|k| llc::LLVMGetEnumAttributeKindForName(k.as_ptr() as *const _, k.len()) == kind);
+                            if skip {
+                                continue;
+                            }
+                        }
+                        attrs.push((idx, a));
+                    }
+                }
+                if !attrs.is_empty() {
+                    let mut u = llc::LLVMGetFirstUse(f);
+                    while !u.is_null() {
+                        let user = llc::LLVMGetUser(u);
+                        if !llc::LLVMIsACallInst(user).is_null() && llc::LLVMGetCalledValue(user) == f {
+                            for &(idx, a) in &attrs {
+                                llc::LLVMAddCallSiteAttribute(user, idx, a);
+                            }
+                        }
+                        u = llc::LLVMGetNextUse(u);
+                    }
+                }
+            }
+            f = next;
+        }
+    }
+}
+

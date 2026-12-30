@@ -1540,9 +1540,11 @@ fn runtime_build(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&st
         flags.push("-falign-functions=64".into());
     }
     if bitcode {
-        // (the passes before linking only: the rest run over the program
-        // and the runtime together)
-        flags.extend(["-flto=full".into(), "-emit-llvm".into()]);
+        // (optimised whole first, as the object file is, so each runtime
+        // function is the one the object file has, its cold paths still
+        // out of line: the program's passes then only add what calls from
+        // the program make possible)
+        flags.push("-emit-llvm".into());
     }
     if !target.is_apple() {
         // a section per function, so the linker drops what a program does not
