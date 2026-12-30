@@ -5,8 +5,8 @@ Fixed
 - `MIMIC_LLVM_KEEP` naming a function that is a bare sum of a map (`+/ (xs ¨ f)`) no longer stops the compiler with E0905 (the function marked both `noinline` and `alwaysinline`): one kept whole is not marked to be inlined (`tests/fixtures/llvm/keep_sum_map.mim`).
 
 Gaps
-- set gaps | A list of `i64` or `f64` held once and cut by its last element in place | ✅ 0.4.9: the room recorded for lists of numbers too (`run/pop_size_edge`)
-- set gaps | `xs ↑ m` with `m` the smallest i64 | ✅ 0.4.9: a clear stop in every build (`fail/panic_take_count_min`)
-- set gaps | `xs[k ‥ k + 3]` is `xs[(k ‥ k) + 3]` | ✅ 0.4.9: a warning where it is written, E0215 (`run/slice_range_sum`)
-- set gaps | `MIMIC_LLVM_KEEP` on a program whose function is a bare sum of a map | ✅ 0.4.9: a function kept whole is not marked to be inlined (`llvm/keep_sum_map`)
+- set gaps | A list of `i64` or `f64` held once and cut by its last element in place | ✅ 0.4.9 (#611): the room recorded for lists of numbers too (`run/pop_size_edge`)
+- set gaps | `xs ↑ m` with `m` the smallest i64 | ✅ 0.4.9 (#611): a clear stop in every build (`fail/panic_take_count_min`)
+- set gaps | `xs[k ‥ k + 3]` is `xs[(k ‥ k) + 3]` | ✅ 0.4.9 (#611): a warning where it is written, E0215 (`run/slice_range_sum`)
+- set gaps | `MIMIC_LLVM_KEEP` on a program whose function is a bare sum of a map | ✅ 0.4.9 (#611): a function kept whole is not marked to be inlined (`llvm/keep_sum_map`)
 - add gaps | Found by reviews of compiler changes | Without the Mimic IR (`MIMIC_IR=0`), `let up = grow(10, xs)`, `let a = up ↓ ¯1`, `let b = a ↓ ¯1`, `let c = b ↑ (≢ b - 1)`, then `≢ c` crashes (SIGSEGV): `a` and `b` are fused into their uses, so `up` is read again in the count after it was handed over (its variable nulled). Builds through the IR (the default) are right. Found writing the fixture of 0.4.9's pop on a size-class edge, 2026-12-30; as old as 0.4.6 | the IR (the default), or bind the cut lists through calls | 0.4.10
