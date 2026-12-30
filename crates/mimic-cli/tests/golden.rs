@@ -786,6 +786,65 @@ fn prelude_cache_changes_nothing() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `mimic run --watch`: the program runs, an edit builds and runs it
+/// again (the run before stopped first), a compile error is shown and the
+/// watch goes on, and the fix after it runs.
+#[test]
+fn run_watch_rebuilds_on_change() {
+    use std::io::BufRead;
+    let dir = std::env::temp_dir().join(format!("mimic-golden-watch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("w.mim");
+    // the first run waits on its input, so it is still running at the edit
+    std::fs::write(&f, "module main\n\nfn main() {\n    print(\"first\")\n    io::flush()\n    print(io::read_line())\n}\n").unwrap();
+    let mut child = mimic()
+        .args(["run", "--watch"])
+        .arg(&f)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let err = std::io::BufReader::new(child.stderr.take().unwrap());
+    let _stdin = child.stdin.take();
+    let (child, done) = watchdog(child, 300);
+    // both streams as one list of lines, read on threads of their own
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let tx2 = tx.clone();
+    std::thread::spawn(move || out.lines().map_while(Result::ok).for_each(|l| drop(tx.send(format!("out: {l}")))));
+    std::thread::spawn(move || err.lines().map_while(Result::ok).for_each(|l| drop(tx2.send(format!("err: {l}")))));
+    // each step waits for all of its lines, in any order (the program's
+    // output and mimic's own come on two streams), after the step before
+    let mut seen: Vec<String> = Vec::new();
+    let mut from = 0;
+    let mut wait_for = |wants: &[&str]| {
+        loop {
+            if wants.iter().all(|w| seen[from..].iter().any(|l| l.contains(w))) {
+                from = seen.len();
+                return;
+            }
+            match rx.recv_timeout(std::time::Duration::from_secs(240)) {
+                Ok(l) => seen.push(l),
+                Err(_) => panic!("no {wants:?} from mimic run --watch; it printed:\n{}", seen.join("\n")),
+            }
+        }
+    };
+    wait_for(&["out: first", "Watching"]);
+    // (a different length: seen as a change even where file times are coarse)
+    std::fs::write(&f, "module main\n\nfn main() {\n    print(\"second run\")\n}\n").unwrap();
+    wait_for(&["Changed", "out: second run", "Watching"]);
+    std::fs::write(&f, "module main\n\nfn main() {\n    print(undefined_name)\n}\n").unwrap();
+    wait_for(&["error[", "Watching"]);
+    std::fs::write(&f, "module main\n\nfn main() {\n    print(\"fixed\")\n}\n").unwrap();
+    wait_for(&["out: fixed"]);
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = child.lock().unwrap().kill();
+    let _ = child.lock().unwrap().wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn copies_report_does_not_depend_on_the_cache() {
     // (field_take's `both` keeps one copy on purpose: bwt's `double`, which

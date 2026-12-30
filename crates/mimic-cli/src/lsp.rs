@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 const PROJECT_FILES: [&str; 3] = ["mim.mim", "build.mim", "mod.mim"];
 
 pub fn serve() -> Result<(), String> {
+    // the background compiler's state, kept for every check of the session:
+    // the prelude's parse read while the editor starts up
+    crate::watch::warm(true);
     let (conn, io) = Connection::stdio();
     let caps = ServerCapabilities {
         position_encoding: Some(PositionEncodingKind::UTF16),
