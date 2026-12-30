@@ -286,7 +286,20 @@ pub fn closest<'a>(wrong: &str, candidates: impl IntoIterator<Item = &'a str>) -
         .map(|(_, c)| c)
 }
 
-/// Stable 64-bit FNV-1a hash (used for mod.mim signature hashes and cache keys).
+/// A key for a cache kept on this machine, from the content it stands for:
+/// 128-bit xxh3, the same on every run, process and platform, and fast on
+/// long texts (FNV-1a reads one byte at a time). Written as 32 hex digits.
+pub fn cache_key(bytes: &[u8]) -> String {
+    format!("{:032x}", xxhash_rust::xxh3::xxh3_128(bytes))
+}
+
+/// A fast 64-bit hash of a text kept in memory (a parse kept for a file).
+pub fn quick_hash(bytes: &[u8]) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(bytes)
+}
+
+/// Stable 64-bit FNV-1a hash (mod.mim signature hashes, audit baselines and
+/// names made from a short text: their values are written down, so they stay).
 pub fn fnv1a(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in bytes {
@@ -294,4 +307,16 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+#[cfg(test)]
+mod key_tests {
+    /// Cache keys name files that outlive the process: the same on every
+    /// run and platform (xxh3's published values).
+    #[test]
+    fn cache_keys_are_stable() {
+        assert_eq!(super::cache_key(b""), "99aa06d3014798d86001c324468d497f");
+        assert_eq!(super::cache_key(b"mimic").len(), 32);
+        assert_eq!(super::quick_hash(b""), 0x2d06800538d394c2);
+    }
 }
