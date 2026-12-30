@@ -1,0 +1,65 @@
+module main
+
+// Typed reads trust a list's type for its kind (no kind test in an
+// optimised build): lists of every kind of number, handed through generic
+// functions, options, tuples, records, generic records, closures and
+// conversions, then read at indices in loops by functions declared for
+// that kind. Each read must see the numbers as they were made.
+
+type Box[T] = { items: [T], tag: i64 }
+type Mix = { ints: [i64], reals: [f64], bytes: [u8], flags: [bool], small: [i32], singles: [f32] }
+
+fn id[T](x: T) -> T { x }
+fn wrap[T](x: T) -> Option[T] { Some(x) }
+fn unwrap_or[T](o: Option[T], d: T) -> T { match o { Some(v) => v, None => d } }
+fn pair_of[T](x: T, n: i64) -> (T, i64) { (x, n) }
+
+fn sum_i(xs: [i64]) -> i64 { ⍳ ≢ xs ¨ (i => xs[i] * (i + 1)) ▷ +/ }
+fn sum_f(xs: [f64]) -> f64 { (0, 0.0) ▷ settle(s => (s.0 + 1, s.1 + xs[s.0] * 2.0), s => s.0 == ≢ xs) ▷ (s => s.1) }
+fn sum_b(xs: [u8]) -> i64 { ⍳ ≢ xs ¨ (i => xs[i] + 0) ▷ +/ }
+fn count_t(xs: [bool]) -> i64 { ⍳ ≢ xs ¨ (i => if xs[i] { 1 } else { 0 }) ▷ +/ }
+fn sum_32(xs: [i32]) -> i64 { ⍳ ≢ xs ¨ (i => xs[i] + 0) ▷ +/ }
+fn sum_f32(xs: [f32]) -> f64 { ⍳ ≢ xs ¨ (i => xs[i] + 0.0) ▷ +/ }
+// a read under a test, from a list made before the loop
+fn odd_at(xs: [i64], ys: [u8]) -> i64 {
+    (0, 0) ▷ settle(s => if xs[s.0] % 2 == 1 { (s.0 + 1, s.1 + ys[s.0]) } else { (s.0 + 1, s.1) }, s => s.0 == ≢ xs or s.0 == ≢ ys) ▷ (s => s.1)
+}
+
+fn main() {
+    let n = parse_int("40") else { 0 }
+    let ints = ⍳ n ¨ (i => i * 3 - 7)
+    let reals = ints ¨ (x => x * 0.5)
+    let bytes = bytes::from(ints ¨ (x => (x * 11) & 255))
+    let flags = ints ¨ (x => x % 2 == 0)
+    let small: [i32] = ints ¨ (x => x * 5)
+    let singles: [f32] = reals ¨ (x => x * 0.25)
+
+    print("{sum_i(ints)} {sum_f(reals)} {sum_b(bytes)} {count_t(flags)} {sum_32(small)} {sum_f32(singles)}")
+    // through generic functions
+    print("{sum_i(id(ints))} {sum_f(id(reals))} {sum_b(id(bytes))} {count_t(id(flags))} {sum_32(id(small))} {sum_f32(id(singles))}")
+    print("{sum_i(unwrap_or(wrap(ints), []))} {sum_b(unwrap_or(wrap(bytes), bytes::from([1])))} {sum_f(unwrap_or(None, reals))}")
+    let (pb, k) = pair_of(bytes, 2)
+    let (pf, _) = pair_of(reals, 3)
+    print("{sum_b(pb) * k} {sum_f(pf)}")
+    // records, generic records, rows
+    let m = Mix { ints: ints, reals: reals, bytes: bytes, flags: flags, small: small, singles: singles }
+    print("{sum_i(m.ints)} {sum_f(m.reals)} {sum_b(m.bytes)} {count_t(m.flags)} {sum_32(m.small)} {sum_f32(m.singles)}")
+    let bx = Box { items: bytes, tag: 1 }
+    let bi = Box { items: small, tag: 2 }
+    print("{sum_b(bx.items)} {sum_32(bi.items)} {sum_b(id(bx).items)}")
+    let rows: [[u8]] = ⍳ 3 ¨ (r => bytes::from(⍳ (r + 2) ¨ (c => r * 10 + c)))
+    print(rows ¨ (r => sum_b(r)))
+    // captured by a closure, and pushed onto an empty list
+    let f = (i: i64) => bytes[i % ≢ bytes] + small[i % ≢ small]
+    print(⍳ 7 ¨ f)
+    let grown: [f64] = (0, []) ▷ settle(s => (s.0 + 1, push(s.1, s.0 * 1.5)), s => s.0 == 9) ▷ (s => s.1)
+    print("{sum_f(grown)} {≢ grown}")
+    // lists of another kind bound to a declared one: converted where bound
+    let as_bytes: [u8] = concat(⍳ 3 ¨ (i => i + 250), bytes::from([1 2]))
+    let as_ints: [i64] = concat(⍳ 2 ¨ (i => i), [7 8])
+    print("{sum_b(as_bytes)} {sum_i(as_ints)} {odd_at(ints, bytes)}")
+    // empty lists of each kind: never read
+    let e: [u8] = bytes::from([])
+    let ef: [f64] = []
+    print("{sum_b(e)} {sum_f(ef)} {sum_i([])}")
+}
