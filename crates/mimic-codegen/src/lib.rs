@@ -64,6 +64,7 @@ mod hoist;
 mod guard;
 mod tape;
 mod memo;
+mod dispatch;
 pub mod tonet;
 
 pub struct Settings {
@@ -820,6 +821,27 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // reads and writes of lists in registers at running indices
         // (tape.rs): their lists in a stack slot where they can be
         cg.lower_tapes(true, "function(instcombine<no-verify-fixpoint>,simplifycfg)", &tm)?;
+        // an interpreter's `switch` on its next operation given a copy at
+        // the end of each arm (dispatch.rs), last: no pass after it merges
+        // the copies again
+        // (x86 and Arm only: elsewhere an indirect branch is a `switch`
+        // again (WebAssembly) or not known to pay)
+        let t = triple.as_str().to_string_lossy();
+        if dispatch::on() && (t.starts_with("x86_64") || t.starts_with("aarch64") || t.starts_with("arm64")) {
+            let mut any = false;
+            for f in cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0) {
+                if dispatch::thread(inkwell::values::AsValueRef::as_value_ref(&f)) {
+                    any = true;
+                    // (the values only the loop's exit reads, made in every
+                    // copy, and the phis made where copies meet simplified;
+                    // nothing that merges blocks)
+                    cg.run_on(f, "instcombine<no-verify-fixpoint>,adce", &tm)?;
+                }
+            }
+            if any {
+                cg.module.verify().map_err(|e| format!("internal compiler error: invalid LLVM IR after threaded dispatch:\n{}", e.to_string()))?;
+            }
+        }
     } else {
         // (every other function is left as written: `optnone`, which these
         // passes skip, so the debugger finds its variables where they are)

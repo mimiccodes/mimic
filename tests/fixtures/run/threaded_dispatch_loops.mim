@@ -1,0 +1,131 @@
+module main
+
+// Loops dispatching on the operation they read next, compiled as threaded
+// dispatch (each arm jumping to the next operation's arm itself): what
+// they compute is the same. Sparse operations (letters) with a default
+// arm doing work, a counter kept in the loop's test and read after it, an
+// arm leaving the loop by `return` and by `break`, a dispatch on a union's
+// variants, a dispatch loop called many times, and a program that never
+// runs an arm twice in a row.
+
+type Op = Push(i64) | Add | Mul | Dup | Swap | Dec | Jnz(i64) | Halt
+
+// Brainf**k on a tape of 16 cells, cells wrapping at 256; other letters
+// counted as comments
+fn bf(text: str) -> (i64, i64, i64) {
+    let prog = bytes::of_text(text) ¨ (b => b + 0)
+    let n = ≢ prog
+    let mut jump = ⍳ n ¨ (_ => 0)
+    let mut open: [i64] = []
+    for i in ⍳ n {
+        if prog[i] == 91 { open = push(open, i) }
+        else if prog[i] == 93 {
+            let j = open[≢ open - 1]
+            open = open ↓ ¯1
+            jump[i] = j
+            jump[j] = i
+        }
+    }
+    let mut tape: [i64 × 16] = [0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0]
+    let mut ptr = 0
+    let mut pc = 0
+    let mut steps = 0
+    let mut notes = 0
+    while pc < n {
+        steps += 1
+        match prog[pc] {
+            43 => { tape[ptr] = (tape[ptr] + 1) % 256; pc += 1 },
+            45 => { tape[ptr] = (tape[ptr] + 255) % 256; pc += 1 },
+            62 => { ptr += 1; pc += 1 },
+            60 => { ptr -= 1; pc += 1 },
+            91 => { pc = if tape[ptr] == 0 { jump[pc] + 1 } else { pc + 1 } },
+            93 => { pc = if tape[ptr] != 0 { jump[pc] + 1 } else { pc + 1 } },
+            _ => { notes += 1; pc += 1 },
+        }
+    }
+    (steps, notes, +/ (⍳ 16 ¨ (i => (i + 1) * tape[i])))
+}
+
+// the first operation out of range: its place (`return` from the loop)
+fn first_bad(code: [i64]) -> i64 {
+    let mut pc = 0
+    let mut acc = 0
+    while pc < ≢ code {
+        match code[pc] {
+            0 => { acc += 1; pc += 1 },
+            1 => { acc *= 2; pc += 1 },
+            2 => { acc -= 3; pc += 1 },
+            3 => { acc = acc % 7; pc += 1 },
+            4 => { pc += 2 },
+            _ => { return pc * 1000 + acc },
+        }
+    }
+    ¯1
+}
+
+// steps until the operation 9 (`break`), and what was added up
+fn until_stop(code: [i64]) -> (i64, i64) {
+    let mut pc = 0
+    let mut total = 0
+    let mut steps = 0
+    while true {
+        steps += 1
+        let c = code[pc % ≢ code]
+        match c {
+            1 => { total += 1 },
+            2 => { total += 10 },
+            3 => { total += 100 },
+            5 => { total -= 1 },
+            9 => { break },
+            _ => { total += c },
+        }
+        pc += 1
+    }
+    (steps, total)
+}
+
+// a stack machine on a union's variants
+fn machine(prog: [Op]) -> (i64, i64) {
+    let mut st: [i64 × 8] = [0 0 0 0 0 0 0 0]
+    let mut sp = 0
+    let mut pc = 0
+    let mut steps = 0
+    while pc >= 0 {
+        steps += 1
+        match prog[pc] {
+            Push(x) => { st[sp] = x; sp += 1; pc += 1 },
+            Add => { st[sp - 2] = st[sp - 2] + st[sp - 1]; sp -= 1; pc += 1 },
+            Mul => { st[sp - 2] = st[sp - 2] * st[sp - 1] % 1000003; sp -= 1; pc += 1 },
+            Dup => { st[sp] = st[sp - 1]; sp += 1; pc += 1 },
+            Swap => {
+                let t = st[sp - 1]
+                st[sp - 1] = st[sp - 2]
+                st[sp - 2] = t
+                pc += 1
+            },
+            Dec => { st[sp - 1] = st[sp - 1] - 1; pc += 1 },
+            Jnz(to) => { sp -= 1; pc = if st[sp] != 0 { to } else { pc + 1 } },
+            Halt => { pc = ¯1 },
+        }
+    }
+    (st[0], steps)
+}
+
+fn main() {
+    let r = repeat("+", 12) + "[>" + repeat("+", 9) + "[>+>+<<-]<-] done: two loops."
+    print(bf(r))
+    print(bf(""))
+    print(bf("hello"))
+    print(first_bad([0 0 1 1 2 3 4 7 0 1 8 0]))
+    print(first_bad([0 1 0 1 4 9 3]))
+    print(first_bad([]))
+    print(until_stop([1 2 3 5 7 1 2 3 9 4]))
+    print(until_stop([9]))
+    let n = parse_int("2000") else { 0 }
+    let prog = [Push(1), Push(n), Swap, Push(3), Mul, Push(1), Add, Swap, Dec, Dup, Jnz(2), Halt]
+    print(machine(prog))
+    // called many times, each run short
+    print(+/ (⍳ 300 ¨ (k => machine([Push(k), Push(k % 5 + 1), Swap, Push(3), Mul, Push(1), Add, Swap, Dec, Dup, Jnz(2), Halt]).0)))
+    // no arm twice in a row
+    print(machine([Push(2), Push(3), Add, Dup, Mul, Halt]))
+}
