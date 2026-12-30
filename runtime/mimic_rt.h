@@ -7,7 +7,7 @@
  * The compiler inserts mim_retain/mim_release, so there is no GC and no
  * use-after-free. `mut` writes are copy-on-write (in place when rc == 1).
  *
- * Refcounts are plain while one thread runs, atomic while others do (see
+ * Retains are plain while one thread runs, atomic while others do (see
  * g_rc_mt in mimic_rt.c), and bulk kernels run on a thread pool
  * (MIMIC_THREADS, MIMIC_PAR_GRAIN). The interaction-net layer holds ARR
  * handles as opaque nodes: DUP = retain, ERA = release.

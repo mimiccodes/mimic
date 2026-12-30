@@ -328,17 +328,22 @@ int64_t mim_threads = 1;
 static _Thread_local int t_in_parallel = 0;
 extern int32_t mim_fj_open;
 
-/* Reference counts are plain while one thread alone can touch them, atomic
- * otherwise. Nonzero here: other threads run Mimic code now: a parallel pass
- * or fork-join region of the pool (1 each, from before its job is published
- * until every worker has left it: the pool's lock orders both ends), or a
- * thread or task started for good (RC_SHARED_FOR_GOOD: futures, detached
- * work, the event loop, a server's connections, an interrupt handler), set
- * before that thread starts and never cleared. Between passes only the
- * thread that ran them is left, and the lock it took to see the workers
- * leave makes their last counts visible to it. (A count updated plainly on
- * two threads at once would lose one: a value freed while held, or never
- * freed.) A retain was a locked add on x86 and an atomic add on Arm. */
+/* A retain is a plain load and store while one thread alone can touch
+ * counts, an atomic add otherwise. Nonzero here: other threads run Mimic
+ * code now: a parallel pass or fork-join region of the pool (1 each, from
+ * before its job is published until every worker has left it: the pool's
+ * lock orders both ends), a future's thread (until it is awaited), or a
+ * thread or task started for good (RC_SHARED_FOR_GOOD: detached work, the
+ * event loop, a server's connections, an interrupt handler), set before
+ * that thread starts and never cleared. Between passes only the thread that
+ * ran them is left, and the lock it took to see the workers leave makes
+ * their last counts visible to it. (A count updated plainly on two threads
+ * at once would lose one: a value freed while held, or never freed.)
+ * Releases stay atomic above a count of 1 (a value held once is freed with
+ * no update, as before): a plain decrement there made `tree` 13% slower in
+ * cycles, with the same instructions, on Apple M3 and 6-7% on x86 (the
+ * release walk's loop), while a plain retain made `trie` 8% and `lru` 6%
+ * faster on M3. */
 static int32_t g_rc_mt = 0;
 #define RC_SHARED_FOR_GOOD (1 << 24)
 #if MIM_THREADS
@@ -1946,27 +1951,15 @@ static void rc_report(void) {
 #define RC_COUNT(c) ((void)0)
 #endif
 
-/* Drop a counted reference to v (not null): 1 when it was the last. Held
- * once: no other thread can see it, nothing to update. Held more often,
- * one thread alone running (RC_PLAIN): a plain store, which never reaches 0. */
-static inline int drop_ref_counted(mim_val *v) {
-    int64_t rc = __atomic_load_n(&v->rc, __ATOMIC_ACQUIRE);
-    if (rc == 1) return 1;
-    if (rc >= MIM_IMMORTAL) return 0;
-    if (RC_PLAIN()) {
-        __atomic_store_n(&v->rc, rc - 1, __ATOMIC_RELAXED);
-        return 0;
-    }
-    return __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0;
-}
-
 /* Drop one reference (h: this thread's heap). The only reference: no other
  * thread can see the value, so no atomic update. */
 static inline void release_in(heap_state *h, mim_val *v) {
     if (!v) return;
     MEMCHECK(v, "released");
     RC_COUNT(g_rc_releases);
-    if (drop_ref_counted(v)) dealloc_in(h, v);
+    int64_t rc = __atomic_load_n(&v->rc, __ATOMIC_ACQUIRE);
+    if (rc == 1) dealloc_in(h, v);
+    else if (rc < MIM_IMMORTAL && __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0) dealloc_in(h, v);
 }
 
 static inline int holds_values(int dt) { return dt == MIM_BOXED || dt == MIM_OBJ || dt == MIM_FN || dt == MIM_MAP || dt == MIM_RECS; }
@@ -1976,7 +1969,8 @@ static inline int drop_ref(mim_val *v) {
     if (!v) return 0;
     MEMCHECK(v, "released");
     RC_COUNT(g_rc_releases);
-    return drop_ref_counted(v);
+    int64_t rc = __atomic_load_n(&v->rc, __ATOMIC_ACQUIRE);
+    return rc == 1 || (rc < MIM_IMMORTAL && __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0);
 }
 
 /* Give one value's block back (what it holds is released already). Never
@@ -2202,7 +2196,8 @@ void mim_release(mim_val *v) {
     if (!v) return;
     MEMCHECK(v, "released");
     RC_COUNT(g_rc_releases);
-    if (drop_ref_counted(v)) dealloc_in(&t_heap, v);
+    int64_t rc = __atomic_load_n(&v->rc, __ATOMIC_ACQUIRE);
+    if (rc == 1 || (rc < MIM_IMMORTAL && __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0)) dealloc_in(&t_heap, v);
 }
 
 /* Immortal values are never counted, refcounted or freed. */
