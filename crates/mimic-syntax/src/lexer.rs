@@ -719,8 +719,8 @@ impl<'a> Lexer<'a> {
                 Tok::Prim(Prim::Outer)
             }
             other => {
-                if let Some(p) = glyphs::PRIMS.iter().find(|p| p.glyph.chars().count() == 1 && p.glyph.starts_with(other)) {
-                    Tok::Prim(p.prim)
+                if let Some(p) = Prim::from_glyph(other) {
+                    Tok::Prim(p)
                 } else {
                     return Err(Diag::new(&C::UNEXPECTED_CHAR, format!("unexpected character `{other}`"), start));
                 }
