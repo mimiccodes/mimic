@@ -1,0 +1,2 @@
+Changed
+- On Linux and macOS the `mimic` compiler's mimalloc also stands in for `malloc` itself, so the allocations made by LLVM and the linker inside the compiler are served by it too, not only the compiler's own. A release build of 11 programs (hello and ten of `bench/`) on GitHub's standard runners, user CPU, median of 5, the same source built with and without: Linux x86-64 2.50 s → 2.39 s (4% less), macOS arm64 2.26 s → 2.14 s (5% less). The programs it builds are the same.

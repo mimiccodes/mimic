@@ -23,6 +23,7 @@ fn main() {
     println!("cargo:rustc-env=MIMIC_LLVM_VERSION={llvm}");
     manual(root);
     runtime_hash(root);
+    switches();
     // macOS: `mimic` exports `main` and nothing else. Exported, the LLVM
     // inside it (some 58,000 symbols, thousands of them weak C++ definitions)
     // had the loader look each weak one up in every library at every start:
@@ -77,4 +78,17 @@ fn runtime_hash(root: &str) {
         }
     }
     println!("cargo:rustc-env=MIMIC_RUNTIME_HASH={h:016x}");
+}
+
+/// The switches that change the code made, one file each in `switches/`
+/// (named after the variable): `CODE_SWITCHES`, sorted. A pull request that
+/// adds a switch adds a file and edits no list, so two never conflict.
+fn switches() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("switches");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut names: Vec<String> = std::fs::read_dir(&dir).expect("crates/mimic-cli/switches").flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("MIMIC_")).collect();
+    names.sort();
+    let list: String = names.iter().map(|n| format!("    {n:?},\n")).collect();
+    let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("code_switches.rs");
+    std::fs::write(out, format!("const CODE_SWITCHES: &[&str] = &[\n{list}];\n")).unwrap();
 }
