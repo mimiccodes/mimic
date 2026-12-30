@@ -1,0 +1,1 @@
+Read in: crates/mimic-cli/src/driver.rs (0: the runtime's small functions are not inlined from their bitcode; every call into the runtime stays a call)

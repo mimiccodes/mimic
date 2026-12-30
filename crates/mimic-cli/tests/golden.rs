@@ -103,16 +103,20 @@ fn run_fixtures() {
 /// program's output is its `.out`, as for run/. A `// llvm-has: f | text`
 /// line wants `text` in the code of some function `f` or one of its kernels
 /// (`urem <16 x i32>`: a remainder on 16 lanes); such a line stands alone
-/// when the file has no `llvm-moves` line.
+/// when the file has no `llvm-moves` line. A `// llvm-lacks: f | text` line
+/// wants `text` in none of them (a call of the runtime inlined away).
 #[test]
 fn llvm_fixtures() {
     let mut failures = Vec::new();
     for f in shard(fixtures("llvm")) {
         let src = std::fs::read_to_string(&f).unwrap();
         let names: Vec<&str> = src.lines().filter_map(|l| l.strip_prefix("// llvm-moves: ")).map(str::trim).collect();
-        let has: Vec<(&str, &str)> = src.lines().filter_map(|l| l.strip_prefix("// llvm-has: ")).filter_map(|l| l.split_once('|')).map(|(a, b)| (a.trim(), b.trim())).collect();
-        assert!(!names.is_empty() || !has.is_empty(), "{}: no `// llvm-moves: f` or `// llvm-has: f | text` line", f.display());
-        let keep: Vec<&str> = names.iter().copied().chain(has.iter().map(|h| h.0)).collect();
+        let pairs = |prefix: &str| -> Vec<(String, String)> {
+            src.lines().filter_map(|l| l.strip_prefix(prefix)).filter_map(|l| l.split_once('|')).map(|(a, b)| (a.trim().to_string(), b.trim().to_string())).collect()
+        };
+        let (has, lacks) = (pairs("// llvm-has: "), pairs("// llvm-lacks: "));
+        assert!(!names.is_empty() || !has.is_empty() || !lacks.is_empty(), "{}: no `// llvm-moves: f`, `// llvm-has: f | text` or `// llvm-lacks: f | text` line", f.display());
+        let keep: Vec<&str> = names.iter().copied().chain(has.iter().chain(&lacks).map(|h| h.0.as_str())).collect();
         let out = mimic().args(["build", "--release", "--emit-ir"]).arg(&f).env("MIMIC_LLVM_KEEP", keep.join(",")).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
         let Some(exe) = text.lines().find_map(|l| l.split_once("Finished executable → ").map(|(_, p)| PathBuf::from(p.trim()))) else {
@@ -143,22 +147,28 @@ fn llvm_fixtures() {
                 failures.push(format!("{}: no function `{name}` in the LLVM code ({})", f.display(), exe.with_extension("ll").display()));
             }
         }
-        for (name, text) in &has {
+        for (want, (name, text)) in has.iter().map(|h| (true, h)).chain(lacks.iter().map(|h| (false, h))) {
             // the defines whose symbol (before its first `$`) ends in the name, with their kernels
             let mut seen = false;
+            let mut found = false;
             let mut cur = false;
             for l in ll.lines() {
                 if let Some(at) = l.strip_prefix("define ").and_then(|d| d.split_once('@')).map(|(_, r)| r.trim_start_matches('"')) {
                     let sym = at.split('$').next().unwrap_or("");
-                    cur = sym == *name || sym.ends_with(&format!(".{name}")) || sym.ends_with(&format!("_{name}"));
+                    cur = sym == name || sym.ends_with(&format!(".{name}")) || sym.ends_with(&format!("_{name}"));
+                    found |= cur;
                 } else if l == "}" {
                     cur = false;
-                } else if cur && l.contains(text) {
+                } else if cur && l.contains(text.as_str()) {
                     seen = true;
                 }
             }
-            if !seen {
+            if !found {
+                failures.push(format!("{}: no function `{name}` in the LLVM code ({})", f.display(), exe.with_extension("ll").display()));
+            } else if want && !seen {
                 failures.push(format!("{}: no `{text}` in `{name}`'s LLVM code ({})", f.display(), exe.with_extension("ll").display()));
+            } else if !want && seen {
+                failures.push(format!("{}: `{text}` still in `{name}`'s LLVM code ({})", f.display(), exe.with_extension("ll").display()));
             }
         }
         let run = std::process::Command::new(&exe).output().unwrap();
