@@ -497,6 +497,9 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
             // (Windows' default is 1 MB): deep recursion the net cannot take
             // over (a function giving back a list) runs on it
             c.arg("ld.lld").args(["-m", m.emulation()]).args(["--subsystem", "console", "--stack", "536870912"]).arg("--gc-sections");
+            // no link time in the header: the same inputs, the same bytes
+            // (a build with a stored profile is repeatable: pgo.rs)
+            c.arg("--no-insert-timestamp");
             // release: no debug sections (MinGW's libraries carry DWARF,
             // 236 KB of a 372 KB hello world; Linux and macOS release
             // binaries never had it). The symbols stay: `mimic profile`
