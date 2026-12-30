@@ -1105,10 +1105,53 @@ pub fn prelude_file() -> SourceFile {
     if let Some(sf) = sources::parsed(&key, PRELUDE, "std", "<prelude>") {
         return sf;
     }
-    let ast = parse_file(PRELUDE).expect("the prelude parses");
+    let ast = prelude_ast();
     let sf = SourceFile { path: key, display: "<prelude>".into(), src: PRELUDE.into(), ast, package: "std".into() };
     sources::remember(&sf);
     sf
+}
+
+/// The prelude's parse: read from the cache this compiler made at its first
+/// build (`MIMIC_PRELUDE_CACHE=0`: parsed every time). It depends on the
+/// compiler alone (the prelude is inside it), so it is made once per
+/// compiler version; builds running at once each read a whole file or
+/// none, as the file is written under another name and renamed into place.
+fn prelude_ast() -> mimic_syntax::ast::File {
+    let parse = || parse_file(PRELUDE).expect("the prelude parses");
+    if std::env::var("MIMIC_PRELUDE_CACHE").is_ok_and(|v| v == "0") {
+        return parse();
+    }
+    let Some(path) = prelude_cache_path() else { return parse() };
+    if let Ok(bytes) = fs::read(&path)
+        && let Some(ast) = mimic_syntax::store::decode(&bytes)
+    {
+        return ast;
+    }
+    let ast = parse();
+    let dir = path.parent().unwrap_or(Path::new("."));
+    if fs::create_dir_all(dir).is_ok() {
+        // the parses of other compilers (older builds of it) go
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 86_400);
+                if old && e.path() != path {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+        let _ = mimic_toolchain::jobs::write_atomic(&path, &mimic_syntax::store::encode(&ast));
+    }
+    ast
+}
+
+/// The prelude's parse for this compiler: named by its version, its own
+/// executable (a compiler built again is another compiler) and the text.
+fn prelude_cache_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok().and_then(|e| fs::metadata(e).ok())?;
+    let id = format!("{}|{}|{}|{:?}|", env!("CARGO_PKG_VERSION"), env!("MIMIC_COMMIT"), exe.len(), exe.modified().ok());
+    let mut bytes = id.into_bytes();
+    bytes.extend_from_slice(PRELUDE.as_bytes());
+    Some(packages::cache_dir().join("prelude").join(format!("{:016x}.ast", mimic_syntax::fnv1a(&bytes))))
 }
 
 /// Where source text comes from, and parses worth keeping. A command run
@@ -2142,7 +2185,12 @@ pub fn build(input: &Input, profile: &Profile, target: &Target, emit_ir: bool, e
     let mut clock = Phases::new();
     program.specialise_across_modules();
     clock.mark("copies");
-    codegen_and_link(input, &program, profile, target, emit_ir, emit_net).map_err(|e| Report::from_text(&C::BUILD, &e))
+    let out = codegen_and_link(input, &program, profile, target, emit_ir, emit_net).map_err(|e| Report::from_text(&C::BUILD, &e));
+    // the program's tree is let go of beside what comes next (a command
+    // that ends here does not wait for it: freeing it took 10% of building
+    // a one-line program)
+    let _ = std::thread::Builder::new().spawn(move || drop(program));
+    out
 }
 
 fn codegen_and_link(
@@ -2385,6 +2433,7 @@ const CODE_SWITCHES: &[&str] = &[
     "MIMIC_DEBUG_CPU",
     "MIMIC_DEBUG_DISABLE",
     "MIMIC_LLVM_KEEP",
+    "MIMIC_PRELUDE_CACHE",
 ];
 
 /// What a build's output depends on, as one key: every source file, the C
@@ -2682,6 +2731,14 @@ mod std_tests {
     }
 
     use super::*;
+
+    /// The prelude's parse kept on disk reads back as the parse itself.
+    #[test]
+    fn the_prelude_reads_back_as_parsed() {
+        let ast = parse_file(PRELUDE).unwrap();
+        let back = mimic_syntax::store::decode(&mimic_syntax::store::encode(&ast)).expect("the prelude's bytes decode");
+        assert!(format!("{ast:?}") == format!("{back:?}"), "the prelude read back differs from its parse");
+    }
 
     /// Programs skip checking the standard library's own function bodies;
     /// this checks all of them (names, types of every annotated function).

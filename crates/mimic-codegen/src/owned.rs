@@ -1081,8 +1081,8 @@ pub(crate) fn reuse_arm(p: &Program, module: ModId, arm: &Arm) -> Option<(TypeId
     }
     let ExprKind::Call { callee, args: made } = &arm.body.kind else { return None };
     let ExprKind::Path(cpath) = &callee.kind else { return None };
-    let Ok(Resolved::Variant(t, v)) = p.resolve(module, path) else { return None };
-    let Ok(Resolved::Variant(t2, v2)) = p.resolve(module, cpath) else { return None };
+    let Some(Resolved::Variant(t, v)) = p.lookup(module, path) else { return None };
+    let Some(Resolved::Variant(t2, v2)) = p.lookup(module, cpath) else { return None };
     (t == t2 && v == v2 && made.len() == args.len()).then_some((t, v))
 }
 
@@ -1095,13 +1095,13 @@ fn rebuilds(p: &Program, module: ModId, arm: &Arm) -> bool {
         return true;
     }
     let Pattern::Variant { path, args, .. } = &arm.pat else { return false };
-    let Ok(Resolved::Variant(t, v)) = p.resolve(module, path) else { return false };
+    let Some(Resolved::Variant(t, v)) = p.lookup(module, path) else { return false };
     let mut tails = Vec::new();
     mimic_ir::tail_exprs(&arm.body, &mut tails);
     !args.is_empty()
         && tails.iter().any(|x| {
             matches!(&x.kind, ExprKind::Call { callee, args: made } if made.len() == args.len()
-                && matches!(&callee.kind, ExprKind::Path(q) if p.resolve(module, q).is_ok_and(|r| matches!(r, Resolved::Variant(t2, v2) if (t2, v2) == (t, v)))))
+                && matches!(&callee.kind, ExprKind::Path(q) if p.lookup(module, q).is_some_and(|r| matches!(r, Resolved::Variant(t2, v2) if (t2, v2) == (t, v)))))
         })
 }
 

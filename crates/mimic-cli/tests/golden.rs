@@ -601,6 +601,54 @@ fn pure_functions_of_small_arguments_remembered() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The prelude's parse, kept on disk once per compiler, changes nothing: a
+/// check gives the same errors (also those about the prelude's own
+/// functions) and a program the same output, with the cache and without it
+/// (`MIMIC_PRELUDE_CACHE=0`), from a fresh cache and from one written
+/// before; a damaged cache file is parsed again, not believed.
+#[test]
+fn prelude_cache_changes_nothing() {
+    let dir = std::env::temp_dir().join(format!("mimic-prelude-cache-{}", std::process::id()));
+    let home = dir.join("home");
+    std::fs::create_dir_all(&dir).unwrap();
+    // a prelude function's argument left out; one misspelled (a "did you
+    // mean" found among the prelude's names); a wrong type given to one
+    let bad = [
+        "fn main() {\n    let o: Option[i64] = Some(1)\n    print(unwrap_or(o))\n}\n",
+        "fn main() {\n    print(sortt([2, 1]))\n}\n",
+        "fn main() {\n    let s: str = len([1, 2])\n    print(s)\n}\n",
+    ];
+    let good = dir.join("good.mim");
+    std::fs::write(&good, "module main\n\nfn main() {\n    print(sort([3, 1, 2]))\n    print(join([\"a\", \"b\"], \"-\"))\n    print(unwrap_or(None, 7))\n}\n").unwrap();
+    let run = |cache: &str, cmd: &str, f: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_mimic")).env("MIMIC_HOME", &home).env("MIMIC_PRELUDE_CACHE", cache).arg(cmd).arg(f).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let cached = || -> Vec<PathBuf> { std::fs::read_dir(home.join("cache/prelude")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default() };
+    for (i, text) in bad.iter().enumerate() {
+        let f = dir.join(format!("bad{i}.mim"));
+        std::fs::write(&f, format!("module main\n\n{text}")).unwrap();
+        let _ = std::fs::remove_dir_all(home.join("cache/prelude"));
+        let plain = run("0", "check", &f);
+        assert_ne!(plain.0, Some(0), "the program has errors:\n{}", plain.2);
+        assert!(plain.2.contains("error["), "{}", plain.2);
+        assert!(cached().is_empty(), "MIMIC_PRELUDE_CACHE=0 wrote the cache");
+        let first = run("1", "check", &f);
+        assert_eq!(cached().len(), 1, "the first build keeps the prelude's parse");
+        let second = run("1", "check", &f);
+        assert_eq!(plain, first, "a check that wrote the cache said something else");
+        assert_eq!(plain, second, "a check that read the cache said something else");
+        let file = cached().remove(0);
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+        assert_eq!(plain, run("1", "check", &f), "a damaged cache file changed the check");
+    }
+    let ran = run("0", "run", &good);
+    assert_eq!(ran.0, Some(0), "{}", ran.2);
+    assert_eq!(ran.1, run("1", "run", &good).1, "the program's output changed with the cache");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn copies_report_does_not_depend_on_the_cache() {
     // (field_take's `both` keeps one copy on purpose: bwt's `double`, which

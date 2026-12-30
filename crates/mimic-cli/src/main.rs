@@ -3,6 +3,9 @@
 // Diagnostics are rich (labels, fixes) and only built on the error path.
 #![allow(clippy::result_large_err)]
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod audit;
 mod cc;
 mod cimport;
