@@ -1825,6 +1825,20 @@ const LEND_SHORT: u64 = 64;
 /// without the check (tape.rs), but dropping it changes which loops LLVM
 /// unswitches: `regex`'s state loop keeps a test it hoisted out with the
 /// check (+6% instructions, +5% on Linux).
+/// Whether LLVM is told a fact the compiler has proved about lists:
+/// "range", a length's range (`len_ranges`); "header", a new list's kind
+/// and length (`known_header`); "tape", a stack slot of a list in
+/// registers apart from the heap (tape.rs). `MIMIC_LLVM_FACTS=0`: none,
+/// to compare; a list of names (`range,tape`): only those.
+pub(crate) fn facts_on(name: &str) -> bool {
+    static ON: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let on = ON.get_or_init(|| std::env::var("MIMIC_LLVM_FACTS").ok().map(|v| v.split(',').map(str::to_string).collect()));
+    on.as_ref().is_none_or(|l| l.iter().any(|x| x == name))
+}
+
+/// Every length is below this: it counts elements, each at least a byte.
+const LEN_LIMIT: i64 = 1 << 48;
+
 fn kind_checks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("MIMIC_KIND_CHECK").as_deref() != Ok("0"))
@@ -2273,14 +2287,45 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// A fresh vector of `n` elements of `dtype` (uninitialised elements).
     fn alloc_vec(&self, dtype: i32, n: IntValue<'ctx>) -> R<V<'ctx>> {
-        match self.heap()? {
+        let v = match self.heap()? {
             Some(h) => {
                 let f = self.alloc_vec_fn();
                 let r = self.b.build_call(f, &[h.into(), self.i32c(dtype), n.into()], "").s()?;
-                Ok(V::P(r.try_as_basic_value().basic().unwrap().into_pointer_value(), true))
+                V::P(r.try_as_basic_value().basic().unwrap().into_pointer_value(), true)
             }
-            None => self.call_rt_ptr("mim_alloc_vec", &[self.i32c(dtype), n.into()]),
+            None => self.call_rt_ptr("mim_alloc_vec", &[self.i32c(dtype), n.into()])?,
+        };
+        if let V::P(p, _) = v {
+            self.known_header(p, dtype, n)?;
         }
+        Ok(v)
+    }
+
+    /// The kind word of a vector of `dtype` (its dtype and rank 1, as one
+    /// i64 read them, kind_want).
+    pub(crate) fn kind_word(&self, dtype: i32) -> u64 {
+        let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+        if little { (1u64 << 32) | dtype as u32 as u64 } else { ((dtype as u32 as u64) << 32) | 1 }
+    }
+
+    /// A vector just made by a call (`_mimic_alloc_vec`, `_mimic_stack_vec`,
+    /// the runtime's `mim_alloc_vec`): its kind and length, which the call
+    /// wrote, written again here as the same words, so LLVM knows them. A
+    /// call kept apart is opaque: a loop reading the list under a test
+    /// (`vm`'s `arg[v.pc]` after `code[v.pc]`) loaded its kind and length
+    /// at every step, a load LLVM may not move above the test; now each
+    /// read takes the stored words, the length a number in a register and
+    /// the kind's test known to pass.
+    pub(crate) fn known_header(&self, p: PointerValue<'ctx>, dtype: i32, n: IntValue<'ctx>) -> R<()> {
+        if !facts_on("header") {
+            return Ok(());
+        }
+        let (i64t, vt) = (self.ctx.i64_type(), self.val_ty());
+        let k = self.b.build_store(self.b.build_struct_gep(vt, p, 1, "").s()?, i64t.const_int(self.kind_word(dtype), false)).s()?;
+        self.tbaa(k, "header")?;
+        let l = self.b.build_store(self.b.build_struct_gep(vt, p, 3, "").s()?, n).s()?;
+        self.tbaa(l, "header")?;
+        Ok(())
     }
 
     /// Whether this build allocates and frees inline: optimised builds, on
@@ -2502,6 +2547,50 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         for i in found {
             self.tbaa(i, "header")?;
+        }
+        if facts_on("range") {
+            self.len_ranges()?;
+        }
+        Ok(())
+    }
+
+    /// Every load of a value's length (a header's field 3, as i64) told
+    /// its range, `0 ≤ len < 2^48`: a length counts elements, each at
+    /// least a byte of memory. With it LLVM knows `len - 1` does not wrap
+    /// and an index tested `0 ≤ i < len` signed is the same as unsigned.
+    fn len_ranges(&self) -> R<()> {
+        use inkwell::values::{AsValueRef, BasicValue, InstructionOpcode};
+        let vt = self.val_ty();
+        let kind = self.ctx.get_kind_id("range");
+        let mut found = Vec::new();
+        for f in self.module.get_functions() {
+            for bb in f.get_basic_blocks() {
+                let mut at = bb.get_first_instruction();
+                while let Some(i) = at {
+                    at = i.get_next_instruction();
+                    if i.get_opcode() != InstructionOpcode::Load || i.get_metadata(kind).is_some() || !i.get_type().is_int_type() || i.get_type().into_int_type().get_bit_width() != 64 {
+                        continue;
+                    }
+                    let Some(gep) = i.get_operand(0).and_then(|o| o.value()).and_then(|o| o.as_instruction_value()) else { continue };
+                    if gep.get_opcode() != InstructionOpcode::GetElementPtr || gep.get_num_operands() != 3 {
+                        continue;
+                    }
+                    // SAFETY: a GEP instruction of this module
+                    let src = unsafe { inkwell::llvm_sys::core::LLVMGetGEPSourceElementType(gep.as_value_ref()) };
+                    if src != inkwell::types::AsTypeRef::as_type_ref(&vt) {
+                        continue;
+                    }
+                    let idx = |k: u32| gep.get_operand(k).and_then(|o| o.value()).filter(|v| v.is_int_value()).and_then(|v| v.into_int_value().get_zero_extended_constant());
+                    if idx(1) == Some(0) && idx(2) == Some(3) {
+                        found.push(i);
+                    }
+                }
+            }
+        }
+        for i in found {
+            // SAFETY: a load of this module
+            let v = unsafe { BasicValueEnum::new(i.as_value_ref()) };
+            self.range_md(v, (0, LEN_LIMIT - 1))?;
         }
         Ok(())
     }

@@ -1,0 +1,27 @@
+module main
+
+// What the compiler knows about lists, told to LLVM: built as a release,
+// the optimised LLVM code (`--emit-ir`) of `run` writes the kind of the
+// list it makes again once it is filled, so the loop's read of `arg`
+// under a test loads neither its kind nor its length at each step; and
+// `last`'s read of a length carries its range (`!range`: 0 to 2^48).
+// llvm-has: run | store i64 4294967296
+// llvm-has: last | !range !
+
+fn run(code: [i64], n: i64) -> i64 {
+    let arg = code ¨ (c => c * 3 + n)
+    let (_, acc) = (0, 0) ▷ settle(s => if code[s.0] % 2 == 0 { (s.0 + 1, s.1 + arg[s.0]) } else { (s.0 + 1, s.1 - 1) }, s => s.0 == ≢ code)
+    acc
+}
+
+fn last(xs: [i64]) -> i64 {
+    let n = ≢ xs
+    if n > 0 { xs[n - 1] } else { 0 }
+}
+
+fn main() {
+    let n = parse_int("1000") else { 0 }
+    let code = ⍳ n ¨ (i => i * 7 % 13)
+    print(run(code, n))
+    print(last(code))
+}
