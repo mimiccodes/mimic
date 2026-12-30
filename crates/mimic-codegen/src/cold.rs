@@ -14,18 +14,18 @@
 //!   can be called from outside the module;
 //! - it is called, anywhere, from a function that runs many times.
 //!
-//! One of the runtime's (optimised already by the C compiler, as one unit)
-//! is hot when the program calls it from a loop or from a function that
-//! runs many times, or from a hot function when it has a loop of its own
-//! (the program's arguments, known there, can specialise it), and so is
-//! everything of the runtime's it calls, which may then inline into it.
-//! `main` stays hot (what LLVM proves of the whole program starts there).
+//! The runtime's functions (optimised already by the C compiler, as one
+//! unit) are not hot for their own loops; but everything a hot function
+//! calls, directly or not, the program's or the runtime's, is hot too: it
+//! may inline into it, and a hot function's code is then the one the full
+//! pipeline always made of it. `main` stays hot (what LLVM proves of the
+//! whole program starts there).
 //!
-//! Every other function is cold, as is one LLVM marks `cold`. A cold
-//! function sits out the full pipeline (`optnone`, and `noinline`, which
-//! `optnone` needs: nothing is inlined into it, nor it into its callers),
-//! then gets a light one of its own (LIGHT) and full machine code. The
-//! program's calls to it run once each, outside its loops.
+//! Every other function is cold: what only code that runs once and loops
+//! nowhere reaches (start-up, exit and error paths, a one-line program's
+//! printing). A cold function sits out the full pipeline (`optnone`, and
+//! `noinline`, which `optnone` needs), then gets a light one of its own
+//! (LIGHT) and full machine code.
 
 use inkwell::llvm_sys::core as llc;
 use inkwell::llvm_sys::prelude::{LLVMModuleRef, LLVMValueRef};
@@ -64,7 +64,7 @@ unsafe fn has(f: LLVMValueRef, k: u32) -> bool {
 /// The module's cold functions (see the module's comment). `runtime`: the
 /// names of the functions the runtime's bitcode defined.
 pub(crate) fn cold(m: LLVMModuleRef, runtime: &HashSet<String>) -> Vec<LLVMValueRef> {
-    let (k_cold, k_always) = (kind("cold"), kind("alwaysinline"));
+    let k_always = kind("alwaysinline");
     // SAFETY: walking a live module that nothing changes meanwhile
     unsafe {
         let mut fns = Vec::new();
@@ -81,8 +81,9 @@ pub(crate) fn cold(m: LLVMModuleRef, runtime: &HashSet<String>) -> Vec<LLVMValue
         // calls between the program's own functions; calls from the
         // program's into the runtime's, with whether each is in a loop
         let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut into_rt: Vec<Vec<(usize, bool)>> = vec![Vec::new(); n];
+        let mut into_rt: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut rt_edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut rt_into: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut repeated = vec![false; n];
         let mut looped = vec![false; n];
         for (i, &f) in fns.iter().enumerate() {
@@ -140,10 +141,13 @@ pub(crate) fn cold(m: LLVMModuleRef, runtime: &HashSet<String>) -> Vec<LLVMValue
                                     repeated[j] = true;
                                 }
                             }
-                            (false, true) => into_rt[i].push((j, in_loop)),
+                            (false, true) => into_rt[i].push(j),
                             // (a call back into the program from the
                             // runtime's code: how often, unknown)
-                            (true, false) => repeated[j] = true,
+                            (true, false) => {
+                                repeated[j] = true;
+                                rt_into[i].push(j);
+                            }
                             (true, true) => rt_edges[i].push(j),
                         }
                     }
@@ -193,24 +197,17 @@ pub(crate) fn cold(m: LLVMModuleRef, runtime: &HashSet<String>) -> Vec<LLVMValue
                 }
             }
         }
-        // the program's hot functions; the runtime's that they call many
-        // times (in a loop, or from a function that runs many times), or
-        // that loop themselves, called from a hot function. The runtime's
-        // others keep the code the C compiler optimised
+        // the program's hot functions
         let mut hot: Vec<bool> = (0..n).map(|i| !rt[i] && (repeated[i] || looped[i])).collect();
-        for i in 0..n {
-            let caller_hot = hot[i];
-            for &(j, in_loop) in &into_rt[i] {
-                if in_loop || repeated[i] || (caller_hot && looped[j]) {
-                    hot[j] = true;
-                }
-            }
-        }
-        // and what those call of the runtime's, which may inline into them
-        // once the program's facts are known there
-        let mut work: Vec<usize> = (0..n).filter(|&i| rt[i] && hot[i]).collect();
+        // and everything a hot function calls, directly or not: it may
+        // inline into it, and a hot function's code (its loops) is then the
+        // one the full pipeline makes of it with every callee (held, a call
+        // made once in `vm`'s `main` cost its dispatch loop 9% more
+        // instructions on x86)
+        let mut work: Vec<usize> = (0..n).filter(|&i| hot[i]).collect();
         while let Some(i) = work.pop() {
-            for &j in &rt_edges[i] {
+            let next: Vec<usize> = edges[i].iter().copied().chain(into_rt[i].iter().copied()).chain(rt_edges[i].iter().copied()).chain(rt_into[i].iter().copied()).collect();
+            for j in next {
                 if !hot[j] {
                     hot[j] = true;
                     work.push(j);
@@ -224,7 +221,7 @@ pub(crate) fn cold(m: LLVMModuleRef, runtime: &HashSet<String>) -> Vec<LLVMValue
             if has(f, k_always) || name_of(f) == "main" {
                 continue;
             }
-            if !hot[i] || has(f, k_cold) {
+            if !hot[i] {
                 out.push(f);
             }
         }
