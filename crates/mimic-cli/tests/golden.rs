@@ -102,6 +102,7 @@ fn run_fixtures() {
 /// stack slot or branch, so no check either (swizzles, 0.4.7). The
 /// program's output is its `.out`, as for run/. A `// llvm-has: f | text`
 /// line wants `text` in the code of some function `f` or one of its kernels
+/// (or in the metadata that code names)
 /// (`urem <16 x i32>`: a remainder on 16 lanes); such a line stands alone
 /// when the file has no `llvm-moves` line. A `// llvm-lacks: f | text` line
 /// wants `text` in none of them (a call of the runtime inlined away).
@@ -149,9 +150,20 @@ fn llvm_fixtures() {
         }
         for (want, (name, text)) in has.iter().map(|h| (true, h)).chain(lacks.iter().map(|h| (false, h))) {
             // the defines whose symbol (before its first `$`) ends in the name, with their kernels
+            // (and the metadata those functions name, `!llvm.loop !20` and
+            // what `!20` names in turn: printed apart, after the functions)
             let mut seen = false;
             let mut found = false;
             let mut cur = false;
+            let mut refs: Vec<String> = Vec::new();
+            let md_refs = |l: &str, out: &mut Vec<String>| {
+                for (k, _) in l.match_indices('!') {
+                    let n: String = l[k + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if !n.is_empty() && !out.contains(&n) {
+                        out.push(n);
+                    }
+                }
+            };
             for l in ll.lines() {
                 if let Some(at) = l.strip_prefix("define ").and_then(|d| d.split_once('@')).map(|(_, r)| r.trim_start_matches('"')) {
                     let sym = at.split('$').next().unwrap_or("");
@@ -159,9 +171,19 @@ fn llvm_fixtures() {
                     found |= cur;
                 } else if l == "}" {
                     cur = false;
-                } else if cur && l.contains(text.as_str()) {
-                    seen = true;
+                } else if cur {
+                    seen |= l.contains(text.as_str());
+                    md_refs(l, &mut refs);
                 }
+            }
+            let defs: std::collections::HashMap<String, &str> = ll.lines().filter_map(|l| l.strip_prefix('!')).filter_map(|l| l.split_once(" = ").map(|(n, d)| (n.to_string(), d))).filter(|(n, _)| n.chars().all(|c| c.is_ascii_digit())).collect();
+            let mut k = 0;
+            while !seen && k < refs.len() {
+                if let Some(d) = defs.get(&refs[k]) {
+                    seen = d.contains(text.as_str());
+                    md_refs(d, &mut refs);
+                }
+                k += 1;
             }
             if !found {
                 failures.push(format!("{}: no function `{name}` in the LLVM code ({})", f.display(), exe.with_extension("ll").display()));
