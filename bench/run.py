@@ -784,7 +784,10 @@ def perf_counters(exe: Path, env: dict, times: int = 2) -> dict | None:
     return best
 
 
-VG_LIMIT = 240  # seconds a run under valgrind may take, else wall time decides
+# a wall-time slowdown this large counts whatever the counters say (it still
+# has to repeat in the retests)
+BIG = 0.30
+VG_LIMIT = 400  # seconds a run under valgrind may take, else wall time decides
 
 
 def valgrind_usable() -> bool:
@@ -792,19 +795,32 @@ def valgrind_usable() -> bool:
 
 
 def valgrind_instructions(exe: Path, env: dict) -> dict | None:
-    """The instructions a run executes, counted by cachegrind (Ir;
-    deterministic, so one run), or None when it fails or takes over
-    VG_LIMIT seconds (a program too slow under valgrind)."""
+    """What a run costs, counted by cachegrind with its cache and branch
+    simulation (deterministic, so one run): {"instructions": Ir, "cost": Ir
+    + 10 × L1 misses + 100 × last-level misses + 15 × branch mispredicts},
+    the weights of a CPU's rough cycle costs (an L1 miss that hits the
+    last level ~10 cycles, one that goes to memory ~100, a mispredict ~15).
+    The instructions alone miss a slowdown in memory layout or branches
+    (`bsearch` twice as slow with 2% more instructions). None when it fails
+    or takes over VG_LIMIT seconds (a program too slow under valgrind)."""
     try:
-        p = subprocess.run(["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null", str(exe)], capture_output=True, text=True, env={**os.environ, **env}, timeout=VG_LIMIT)
+        p = subprocess.run(["valgrind", "--tool=cachegrind", "--cache-sim=yes", "--branch-sim=yes", "--cachegrind-out-file=/dev/null", str(exe)], capture_output=True, text=True, env={**os.environ, **env}, timeout=VG_LIMIT)
     except (OSError, subprocess.SubprocessError):
         return None
+    got = {}
     for line in p.stderr.splitlines():
-        if " I   refs:" in line or " I refs:" in line:
-            digits = line.split(":", 1)[1].replace(",", "").strip()
-            if digits.isdigit():
-                return {"instructions": int(digits)}
-    return None
+        if ": " not in line:
+            continue
+        name, rest = line.split("==", 2)[-1].split(":", 1)
+        digits = rest.split()[0].replace(",", "") if rest.split() else ""
+        if digits.isdigit():
+            got[" ".join(name.split())] = int(digits)
+    ir = got.get("I refs")
+    if not ir:
+        return None
+    l1 = got.get("I1 misses", 0) + got.get("D1 misses", 0)
+    ll = got.get("LLi misses", 0) + got.get("LLd misses", 0)
+    return {"instructions": ir, "cost": ir + 10 * l1 + 100 * ll + 15 * got.get("Mispredicts", 0)}
 
 
 def counters_of(exe: Path, env: dict) -> dict | None:
@@ -828,7 +844,7 @@ def counter_view(name: str, key: str, tol: float) -> tuple[bool | None, str]:
         return None, ""
     ratios = {e: n / o for e, (o, n) in c.items() if o}
     text = ", ".join(f"{e.replace('instructions', 'instr').replace('cache-misses', 'misses')} {(r - 1) * 100:+.0f}%" for e, r in ratios.items())
-    return any(ratios.get(e, 0) > 1 + tol for e in ("instructions", "cycles")), text
+    return any(ratios.get(e, 0) > 1 + tol for e in ("instructions", "cycles", "cost")), text
 
 
 def build_with(compiler: Path, src: Path, env: dict, side: str) -> Path:
@@ -903,7 +919,7 @@ def gate(benches, old: Path, runs: int, inject: bool) -> int:
     PERF_OK = perf_usable()
     USE_PERF = PERF_OK or valgrind_usable()
     title = "the new side built without the optimizer" if inject else f"against {old}"
-    how = "wall time confirmed by perf counters (instructions or cycles over the tolerance)" if PERF_OK else "wall time confirmed by valgrind's instruction count (over the tolerance)" if USE_PERF else "wall time, confirmed again later (no perf counters or valgrind here)"
+    how = "wall time confirmed by perf counters (instructions or cycles over the tolerance)" if PERF_OK else f"wall time confirmed by valgrind's counts (instructions, or cost = instructions + 10 L1 misses + 100 last-level misses + 15 branch mispredicts, over the tolerance); a wall-time slowdown over {BIG * 100:.0f}% that repeats counts alone" if USE_PERF else "wall time, confirmed again later (no perf counters or valgrind here)"
     lines = [f"## Speed gate ({platform_id()}, {title})", "", f"Slower means: {how}.", "", "| Benchmark | | Before | After | Change | Tolerance | Counters | |", "|---|---|---|---|---|---|---|---|"]
 
     def measure(b: Path, key: str, tol: float, runs: int):
@@ -913,7 +929,7 @@ def gate(benches, old: Path, runs: int, inject: bool) -> int:
         o, n = pair(b, old, new, runs, inject)[key]
         over = n / o > 1 + tol
         counted, text = counter_view(b.name, key, tol)
-        return o, n, over and counted is not False, over, text
+        return o, n, over and (counted is not False or n / o > 1 + BIG), over, text
 
     failed, faster, suspects, noisy = [], [], [], []
     for b in benches:
@@ -935,7 +951,7 @@ def gate(benches, old: Path, runs: int, inject: bool) -> int:
             elif change > 1 + tol:
                 # measured twice more, with more runs: worse in 2 of 3 fails
                 again = [measure(b, key, tol, runs + 2) for _ in range(2)]
-                worse = (counted is not False) + sum(m[2] for m in again)
+                worse = (counted is not False or change > 1 + BIG) + sum(m[2] for m in again)
                 wall = 1 + sum(m[3] for m in again)
                 change = sorted([change, *(m[1] / m[0] for m in again)])[1]
                 if worse >= 2:
