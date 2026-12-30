@@ -218,6 +218,15 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
     llvm::TargetMachine *TM = reinterpret_cast<llvm::TargetMachine *>(tmref);
     std::vector<llvm::SmallString<0>> parts;
     llvm::SplitModule(M, (unsigned)n, [&](std::unique_ptr<llvm::Module> P) {
+        // a part declares every variable of the module; one it does not use
+        // goes, or an unused thread-local one made hidden by the split (the
+        // runtime's, linked in as bitcode) is written as a plain undefined
+        // symbol, which GNU ld refuses beside the part defining it as TLS
+        for (auto it = P->global_begin(); it != P->global_end();) {
+            llvm::GlobalVariable &G = *it++;
+            if (G.isDeclaration() && G.use_empty())
+                G.eraseFromParent();
+        }
         llvm::SmallString<0> bc;
         llvm::raw_svector_ostream os(bc);
         llvm::WriteBitcodeToFile(*P, os);
