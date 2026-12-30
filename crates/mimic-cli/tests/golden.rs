@@ -3006,6 +3006,10 @@ fn profile_guided_build() {
     let plain = exe_of(&mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap());
     let want = run(&plain);
     assert_eq!(want, "sample: 2864133\n");
+    // (a plain build made again from nothing, for comparison below)
+    let plain_bytes = std::fs::read(&plain).unwrap();
+    std::fs::remove_dir_all(plain.parent().unwrap()).unwrap();
+    let plain_again = std::fs::read(exe_of(&mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap())).unwrap();
     let out = mimic().args(["build", "--emit-json", "--profile", "--input"]).arg(dir.join("in.txt")).arg(&f).args(["--", "go"]).output().unwrap();
     let guided = exe_of(&out);
     let stored = dir.join("profile").join("pgo.profdata");
@@ -3018,8 +3022,19 @@ fn profile_guided_build() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains("out of date"), "{}", String::from_utf8_lossy(&out.stderr));
     let again = exe_of(&out);
     let second = std::fs::read(&again).unwrap();
+    std::fs::remove_dir_all(again.parent().unwrap()).unwrap();
+    let third = std::fs::read(exe_of(&mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap())).unwrap();
     let diff: Vec<usize> = (0..first.len().min(second.len())).filter(|&i| first[i] != second[i]).collect();
-    assert!(second == first, "a build with the same profile differs: {} and {} bytes, {} differ, first at {:?}", first.len(), second.len(), diff.len(), &diff[..diff.len().min(8)]);
+    assert!(
+        second == first && third == second,
+        "a build with the same profile differs: {} and {} bytes, {} differ, first at {:?}; a third build the same as the second: {}; a plain build the same twice: {}",
+        first.len(),
+        second.len(),
+        diff.len(),
+        &diff[..diff.len().min(8)],
+        third == second,
+        plain_bytes == plain_again
+    );
     // the code changed since (a branch more): the build says so, and works
     std::fs::write(&f, src.replace("        k += 1", "        if x % 3 == 0 { k += 2 } else { k += 1 }")).unwrap();
     let out = mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap();
