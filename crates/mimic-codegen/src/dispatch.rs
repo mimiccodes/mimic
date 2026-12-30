@@ -30,7 +30,8 @@
 //!
 //! Bounded: blocks of at most `CHAIN` instructions, at most `BUDGET`
 //! instructions copied in a function. `MIMIC_DISPATCH=0`: not, as before,
-//! to compare (`unaligned`: threaded, the arms not aligned).
+//! to compare (`unaligned`: threaded, the arms not aligned; `show`: the
+//! functions threaded named as they are compiled).
 
 use inkwell::llvm_sys::LLVMOpcode;
 use inkwell::llvm_sys::core as llc;
@@ -147,6 +148,31 @@ unsafe fn reaches(from: B, to: B) -> bool {
         }
     }
     false
+}
+
+/// Whether `v` comes from reading memory at an index known only when
+/// running (`code[pc]`, or a field of what `code[pc]` holds: a union's
+/// variant): the next operation of an interpreter. A `switch` on a length
+/// or a count (copying 1 to 4 bytes) is left as it is: its arms are short
+/// and one of them hot, which one compare predicts better than a table.
+unsafe fn read_at(v: V, depth: u32) -> bool {
+    use LLVMOpcode::*;
+    unsafe {
+        if depth == 0 || llc::LLVMIsAInstruction(v).is_null() {
+            return false;
+        }
+        match op(v) {
+            LLVMLoad => {
+                let p = llc::LLVMGetOperand(v, 0);
+                if llc::LLVMIsAInstruction(p).is_null() || op(p) != LLVMGetElementPtr {
+                    return false;
+                }
+                (1..llc::LLVMGetNumOperands(p)).any(|k| llc::LLVMIsAConstant(llc::LLVMGetOperand(p, k as u32)).is_null()) || read_at(llc::LLVMGetOperand(p, 0), depth - 1)
+            }
+            LLVMTrunc | LLVMZExt | LLVMSExt | LLVMAnd | LLVMOr | LLVMXor | LLVMAdd | LLVMSub | LLVMLShr | LLVMAShr | LLVMShl | LLVMFreeze => (0..llc::LLVMGetNumOperands(v)).any(|k| read_at(llc::LLVMGetOperand(v, k as u32), depth - 1)),
+            _ => false,
+        }
+    }
 }
 
 /// The chain ending in `d`: back from it through blocks of one predecessor
@@ -373,7 +399,7 @@ unsafe fn thread_in(f: V) -> bool {
             .into_iter()
             .filter(|&b| {
                 let t = llc::LLVMGetBasicBlockTerminator(b);
-                !t.is_null() && op(t) == LLVMOpcode::LLVMSwitch && distinct(&succs(b)).len() >= ARMS && reaches(b, b)
+                !t.is_null() && op(t) == LLVMOpcode::LLVMSwitch && distinct(&succs(b)).len() >= ARMS && reaches(b, b) && read_at(llc::LLVMGetOperand(t, 0), 6)
             })
             .collect();
         if cands.is_empty() {
@@ -600,6 +626,10 @@ unsafe fn thread_in(f: V) -> bool {
                 ssa.tidy();
             }
             todo.push(d);
+        }
+        if changed && std::env::var("MIMIC_DISPATCH").as_deref() == Ok("show") {
+            let mut n = 0usize;
+            eprintln!("threaded dispatch: {} ({} copies)", String::from_utf8_lossy(std::slice::from_raw_parts(llc::LLVMGetValueName2(f, &mut n) as *const u8, n)), threaded.len());
         }
         let mut tables: HashMap<(Vec<(i64, B)>, B), V> = HashMap::new();
         for d in threaded {
