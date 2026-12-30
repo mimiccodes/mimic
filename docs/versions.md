@@ -463,9 +463,11 @@ Found and fixed along the way: `∧/` and `∨/` on matrices and numbers (#501, 
 
 GPU code written once for every backend, then the first backend for every vendor.
 
+The layer talks to each API directly (Metal, Vulkan, then CUDA and HIP in 0.6), with kernels from LLVM, so every number type the hardware has is available; no portable graphics library such as wgpu is used, and the layer is rewritten in Mimic with the compiler at bootstrap (0.13). Approved by the owner (2026-12-30).
+
 | Version | Contents | Done when |
 |---|---|---|
-| **0.5.0** | **Device layer:**<ul><li>An interface in the runtime: devices, buffers, copies, kernel launch, wait. Metal moves onto it.</li><li>Kernels generated once as LLVM IR from the fused expressions. Metal keeps its source path.</li></ul> | Metal results and speed unchanged; GPU fixtures green |
+| **0.5.0** | **Device layer:**<ul><li>An interface in the runtime: devices, buffers, copies, kernel launch, wait. Metal moves onto it.</li><li>Kernels generated once as LLVM IR from the fused expressions. Metal keeps its source path.</li><li>Approved by the owner (2026-12-30): a validation layer in debug builds that checks every buffer's size against each launch's range, launches past the data, and buffers used after they are freed, stopping with the kernel and the Mimic line; off in release builds.</li></ul> | Metal results and speed unchanged; GPU fixtures green; a fixture for each validation error in debug builds, and release builds' speed unchanged by the layer |
 | **0.5.1** | **Vulkan:**<ul><li>SPIR-V kernels from LLVM's SPIR-V backend.</li><li>The Vulkan loader found at run time.</li><li>Maps and `¨` with pure numeric functions on NVIDIA, AMD and Intel GPUs.</li></ul> | GPU fixtures pass on Linux CI through Mesa's software Vulkan |
 | **0.5.2** | **More kernels on Vulkan:**<ul><li>Reductions and scans.</li><li>f64 kernels where the device supports them (otherwise on the CPU).</li><li>Exactly the `--strict-math` results, like Metal.</li></ul> | Reduction and scan fixtures pass on Vulkan |
 | **0.5.3** | **The `--gpu` choice:**<ul><li>`--gpu auto` (default) puts in every backend the target OS can use; the runtime picks the device present.</li><li>`--gpu vulkan,metal` includes only the backends named; `--gpu none` builds for the CPU only.</li><li>`mimic targets --gpu` lists the backends.</li></ul> | One binary runs its kernels on Metal on a Mac and on Vulkan on Linux |
@@ -495,7 +497,7 @@ Libraries for whole fields, built on the 0.4 vocabulary and the GPU stages.
 
 | Version | Contents | Done when |
 |---|---|---|
-| **0.7.0** | **`gfx::`:** vectors, matrices, transforms, colors and images; shaders written in Mimic, compiled for Metal and Vulkan. | A rendering example runs its shaders on Metal and Vulkan from one source |
+| **0.7.0** | **`gfx::`:** vectors, matrices, transforms, colors and images; shaders written in Mimic, compiled for Metal and Vulkan. Approved by the owner (2026-12-30), on the same device layer:<ul><li>Render pipelines and render passes: drawing, depth, blending, several passes.</li><li>Textures and samplers: images on the GPU, mipmaps, formats.</li><li>Windows and presentation: drawing to a window, frame pacing, resizing.</li><li>The `ui` module drawn on the GPU.</li><li>Validation of pipelines, textures and passes in debug builds, with the vendors' own validation layers (Vulkan's, Metal's) switched on there.</li><li>WebGPU for programs in the browser (WGSL from the same shaders), so the playground can use the GPU.</li></ul> | A rendering example runs its shaders on Metal and Vulkan from one source; a textured, depth-tested scene of several passes in a window at the display's rate; `ui` drawn on the GPU on macOS, Linux and Windows; a validation error of each kind reported in debug builds; the same example in the browser through WebGPU |
 | **0.7.1** | **`quantum::`:** qubit registers as state vectors, gates (H, X, CNOT, rotations), circuits as values, measurement; simulated on every core and on GPUs. | A 28-qubit circuit simulates at the speed of the best CPU and GPU simulators |
 | **0.7.2** | **Protocols:** DNS, TLS records, HTTP/2 frames, PNG and WAV written with bit syntax. | Each parses and builds its reference test vectors |
 
