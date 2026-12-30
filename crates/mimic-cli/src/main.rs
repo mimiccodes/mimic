@@ -707,6 +707,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 if make_profile {
                     let sample = pgo::sample_of(&input, args.clone(), sample_input.clone());
                     pgo::make(&input, &prof, &Target::host(), &sample, emit_json)?;
+                    // the build with it in a process of its own, as every
+                    // later one is: on Windows a build made in the process
+                    // that made the instrumented one came out different
+                    match pgo::build_again()? {}
                 }
                 let mut targets = vec![match &target {
                     _ if web => Target::parse("wasm32-wasi")?,

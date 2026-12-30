@@ -224,3 +224,27 @@ pub fn make(input: &Input, release: &Profile, target: &Target, sample: &Sample, 
     }
     Ok(out)
 }
+
+/// `mimic build` as this command was given, without `--profile`, its
+/// `--input` and the sample's arguments, in a new process: the build with
+/// the profile just stored. Its report (the artifacts' JSON, when
+/// `--emit-json` was given) is passed on as it is, and this process ends
+/// with its exit status.
+pub fn build_again() -> Result<std::convert::Infallible, Report> {
+    let mut args: Vec<String> = Vec::new();
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--profile" => {}
+            "--input" => {
+                it.next();
+            }
+            "--" => break,
+            _ if a.starts_with("--input=") => {}
+            _ => args.push(a),
+        }
+    }
+    let me = std::env::current_exe().map_err(|e| Report::plain(&C::BUILD, e.to_string()))?;
+    let status = Command::new(me).args(&args).status().map_err(|e| Report::plain(&C::BUILD, format!("cannot build again with the profile: {e}")))?;
+    std::process::exit(status.code().unwrap_or(1));
+}
