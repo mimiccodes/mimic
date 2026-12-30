@@ -41,6 +41,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 mod assoc;
+mod rtlink;
 mod forkjoin;
 mod ir;
 mod owned;
@@ -115,6 +116,10 @@ pub struct Settings {
     /// A test build: a `main` that lists and runs the program's tests
     /// (`test "…" { }`; see mim_test_main) instead of `main::main`.
     pub tests: bool,
+    /// The runtime's LLVM bitcode, linked into the program's module before
+    /// the optimisation passes (rtlink.rs); `None`: the runtime is linked
+    /// as an object file afterwards.
+    pub runtime_bc: Option<std::path::PathBuf>,
 }
 
 type R<T> = Result<T, String>;
@@ -763,6 +768,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     cg.inline_in_loops();
     cg.heap_once_in_loops()?;
     cg.tag_header_loads()?;
+    if let Some(bc) = &settings.runtime_bc {
+        rtlink::link(&cg.module, bc)?;
+    }
     cg.module.verify().map_err(|e| format!("internal compiler error: invalid LLVM IR:\n{}", e.to_string()))?;
     if settings.opt_level > 0 {
         cg.module

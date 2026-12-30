@@ -1471,6 +1471,7 @@ pub fn plan(input: &Input, program: &Program) -> Result<Vec<mimic_codegen::Decis
             coverage: false,
             tests: false,
             split: None,
+            runtime_bc: None,
         },
     )
 }
@@ -1508,6 +1509,20 @@ pub fn counting_rc() -> bool {
 
 /// Compile (and cache) the C runtime for a target.
 pub fn runtime_object(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&str>, frame_pointers: bool) -> Result<PathBuf, String> {
+    runtime_build(tc, target, release, cpu, frame_pointers, false)
+}
+
+/// Whether a build links the runtime's LLVM bitcode into the program's
+/// module, optimised with it (rtlink.rs in the code generator):
+/// `MIMIC_RT_BITCODE=0` links the runtime's object file afterwards instead,
+/// as before 0.4.9.
+pub fn runtime_bitcode_on() -> bool {
+    !std::env::var("MIMIC_RT_BITCODE").is_ok_and(|v| v == "0")
+}
+
+/// Compile (and cache) the C runtime for a target, as an object file or
+/// (`bitcode`) as LLVM bitcode to link into the program's module.
+fn runtime_build(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&str>, frame_pointers: bool, bitcode: bool) -> Result<PathBuf, String> {
     let portable = cpu == Some("portable");
     let resolved = if portable { portable_cpu(target) } else { cpu.map(String::from) };
     let cpu = resolved.as_deref().or(if portable { Some("") } else { None });
@@ -1523,6 +1538,11 @@ pub fn runtime_object(tc: &Toolchain, target: &Target, release: bool, cpu: Optio
     // machine after runtime changes they never ran: fib, vm, qoi)
     if !target.name().starts_with("wasm") {
         flags.push("-falign-functions=64".into());
+    }
+    if bitcode {
+        // (the passes before linking only: the rest run over the program
+        // and the runtime together)
+        flags.extend(["-flto=full".into(), "-emit-llvm".into()]);
     }
     if !target.is_apple() {
         // a section per function, so the linker drops what a program does not
@@ -1562,7 +1582,7 @@ pub fn runtime_object(tc: &Toolchain, target: &Target, release: bool, cpu: Optio
     let key = mimic_syntax::fnv1a(format!("{RUNTIME_C}{RUNTIME_H}{RUNTIME_NET_C}{RUNTIME_STD_C}{RUNTIME_SCHED_C}{RUNTIME_IO_C}{RUNTIME_UI_C}{RUNTIME_SOCKET_C}{RUNTIME_JSON_C}{RUNTIME_WINDOW_C}{RUNTIME_GPU_C}{RUNTIME_OWN_C}{RUNTIME_CPLX_C}{RUNTIME_DEFLATE_C}{RUNTIME_WEPOLL_C}{}{base_args:?}{flags:?}", target.name()).as_bytes());
     let dir = packages::cache_dir().join("runtime");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let obj = dir.join(format!("mimic_rt-{}-{key:016x}.o", target.name()));
+    let obj = dir.join(format!("mimic_rt-{}-{key:016x}.{}", target.name(), if bitcode { "bc" } else { "o" }));
     if obj.is_file() {
         return Ok(obj);
     }
@@ -2206,6 +2226,17 @@ fn codegen_and_link(
     }
     let _ = fs::remove_file(&stamp);
     let mut clock = Phases::new();
+    let tc = toolchain::select(target);
+    clock.mark("toolchain");
+    // an executable's release build: the runtime as bitcode, optimised with
+    // the program (libraries keep it whole, for the C code they link with)
+    let runtime_bc = match &tc {
+        Ok(tc) if is_exe && profile.release && profile.opt > 0 && !profile.coverage && runtime_bitcode_on() => {
+            Some(runtime_build(tc, target, profile.release, profile.cpu.as_deref(), profile.frame_pointers, true)?)
+        }
+        _ => None,
+    };
+    clock.mark("runtime");
     let objs = mimic_codegen::compile(
         program,
         &mimic_codegen::Settings {
@@ -2228,6 +2259,7 @@ fn codegen_and_link(
             tests: profile.tests,
             // machine code in parts at once (native builds: linked here)
             split: if target.name.is_none() { Some(mimic_toolchain::split_codegen) } else { None },
+            runtime_bc: runtime_bc.clone(),
         },
         &obj,
         emit_ir.then_some(ir.as_path()),
@@ -2240,7 +2272,7 @@ fn codegen_and_link(
         let h = dir.join(format!("{name}.h"));
         fs::write(&h, c_header(program, &name)).map_err(|e| format!("cannot write {}: {e}", h.display()))?;
     }
-    let tc = match toolchain::select(target) {
+    let tc = match tc {
         Ok(tc) => tc,
         // every target LLVM supports gets at least its object file
         Err(why) if target.name.is_some() => {
@@ -2249,14 +2281,18 @@ fn codegen_and_link(
         }
         Err(why) => return Err(why),
     };
-    clock.mark("toolchain");
-    let rt = runtime_object(&tc, target, profile.release, profile.cpu.as_deref(), profile.frame_pointers)?;
-    clock.mark("runtime");
+    // (the runtime is in the program's object already when it went in as bitcode)
+    let rt = match runtime_bc {
+        Some(_) => None,
+        None => Some(runtime_object(&tc, target, profile.release, profile.cpu.as_deref(), profile.frame_pointers)?),
+    };
+    clock.mark("runtime object");
     let c_objects = compile_c_sources(input, &program.c_sources, &header_dirs(input, None), &tc, target, profile, &dir)?;
     clock.mark("C sources");
     if is_exe {
         let exe = dir.join(format!("{name}{}", target.exe_suffix()));
-        let mut objects = vec![obj, rt];
+        let mut objects = vec![obj];
+        objects.extend(rt);
         objects.extend(parts);
         objects.extend(c_objects);
         objects.extend(toolchain::static_tls(&tc).map(|t| t.lib));
@@ -2271,7 +2307,8 @@ fn codegen_and_link(
         let _ = mimic_toolchain::jobs::write_atomic(&stamp, key.as_bytes());
         Ok(Artifact { path: exe, kind: ArtifactKind::Executable, note: None })
     } else {
-        let mut members = vec![obj, rt];
+        let mut members = vec![obj];
+        members.extend(rt);
         members.extend(parts);
         members.extend(c_objects);
         if profile.shared {
@@ -2342,6 +2379,7 @@ const CODE_SWITCHES: &[&str] = &[
     "MIMIC_BYTE_LISTS",
     "MIMIC_MEMO",
     "MIMIC_COUNT_RC",
+    "MIMIC_RT_BITCODE",
     "MIMIC_DEBUG_CPU",
     "MIMIC_DEBUG_DISABLE",
     "MIMIC_LLVM_KEEP",

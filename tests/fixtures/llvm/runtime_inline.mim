@@ -1,0 +1,20 @@
+module main
+
+// The runtime is optimised with the program (0.4.9): its LLVM bitcode is
+// linked into the program's code before the optimisation passes, so the
+// runtime's small functions inline into the program's own. `word` makes a
+// text from parts; the runtime's `mim_str`, which allocates the text, is
+// inlined, not called.
+// llvm-lacks: word | @mim_str(
+
+fn word(v: i64, cons: [str], vowels: [str]) -> str {
+    join(⍳ (1 + v % 4) ¨ (k => cons[(v >> (3 * k + 2)) % 4] + vowels[(v >> (3 * k + 7)) % 3]), "")
+}
+
+fn main() {
+    let cons = ["b" "d" "k" "t"]
+    let vowels = ["a" "e" "o"]
+    let ws = ⍳ 2000 ¨ (i => word(i * 7919 % 4093, cons, vowels))
+    print("{≢ ws} {ws[0]} {ws[1]} {ws[1999]}")
+    print(ws ¨ (w => ≢ w) ▷ +/)
+}
