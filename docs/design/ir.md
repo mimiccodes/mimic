@@ -61,6 +61,8 @@ Each operation and function carries one of today's effect levels: **pure**, **co
 
 Each pass can be printed (`mimic build --emit-mir`, per level) and the IR verified after each pass in debug builds of the compiler.
 
+As built (0.4.9), the passes over each function after lowering are `fuse`, `append`, `sink`, `reuse`, `fold`, `join`, `own` and `escape` (`mimic_ir::PASSES`). `MIMIC_IR_VERIFY=1` (and every debug build of the compiler) verifies the function after each: types of operands, each value defined once and before its use, and from `own` on, ownership where it can be checked (a value released or handed over is not read again in its region, nor released twice; a loop's step releases nothing made outside it). A failure names the pass after which it was found; with the switch the build stops there. `MIMIC_IR_SKIP=sink,fold` leaves passes out, each of which a function is right without (`own` left out leaks): when random programs disagree, `tools/fuzz.py` builds the program again with each pass left out in turn, and the code generator's own decisions turned off one at a time (bytes, views, loops in registers, inlining), and names those that make it right. The tests' release run of every golden program verifies the IR after each pass.
+
 ## Interaction nets
 
 Pure functions are translated to nets from the array level (today from the syntax tree); structured `if`/`match` map to net switches. The net runtime, `.mnet` files and `mimic net show`/`trace` do not change. Whether a function runs on nets is the placement pass's choice: recursive, irregular or lazy work, where nets are strongest.

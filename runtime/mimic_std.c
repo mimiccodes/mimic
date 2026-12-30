@@ -1460,7 +1460,7 @@ static int64_t join_len(const mim_piece *ps, int64_t np) {
         }
         mim_val *xs = ps[p].xs;
         if (!xs || xs->rank == 0) mim_panic(ps[p].kind ? "take/drop expects a vector on the left" : "concat expects lists");
-        int64_t len = dim_of(xs, 0), n = ps[p].n, k = n < 0 ? -n : n;
+        int64_t len = dim_of(xs, 0), n = ps[p].n, k = count_size(n);
         if (k > len) k = len;
         total += ps[p].kind == 0 ? len : ps[p].kind == 1 ? k : len - k;
     }
@@ -1480,7 +1480,7 @@ static void join_fill(mim_piece *ps, int64_t np, mim_val *r) {
             continue;
         }
         mim_val *xs = ps[p].xs;
-        int64_t len = dim_of(xs, 0), n = ps[p].n, k = n < 0 ? -n : n, lo = 0, m = len;
+        int64_t len = dim_of(xs, 0), n = ps[p].n, k = count_size(n), lo = 0, m = len;
         if (k > len) k = len;
         if (ps[p].kind == 1) {
             lo = n >= 0 ? 0 : len - k;

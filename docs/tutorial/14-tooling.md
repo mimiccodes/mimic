@@ -406,6 +406,7 @@ mimic glyphs                # glyph ↔ word ↔ ASCII digraph for everything
 | `--no-net` | Compile everything as plain native code |
 | `--strict-math` | No fused multiply-add (see below) |
 | `--fast-math` | Faster floats: sums may be regrouped and vectorised (see below) |
+| `--verify-opt` | A release build whose optimisations check what they assume (a number proven a byte is one, a slice read in place lies inside its list): a wrong decision stops the program naming the optimisation and the line. For CI and fuzzing |
 
 ### Floating point: fused multiply-add
 

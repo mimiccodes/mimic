@@ -1,0 +1,12 @@
+// expect-panic: the smallest i64
+module main
+
+// `xs ↑ n` with n the smallest i64: its absolute value does not fit, so
+// the program stops saying so (it stopped with "out of memory", or took
+// nothing)
+fn main() {
+    let m = parse_int("-9223372036854775808") else { 0 }
+    let xs = ⍳ 5 ¨ (i => i * 2)
+    print(≢ (xs ↓ 2))
+    print(xs ↑ m)
+}

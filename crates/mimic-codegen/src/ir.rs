@@ -136,6 +136,9 @@ fn const_bool(r: &Region) -> Option<bool> {
 /// What the IR's lowering asks: the old path's own answers, in a scope
 /// holding the IR's variables (read only for their types and mutability).
 impl mimic_ir::Hints for Cg<'_, '_> {
+    fn verify_byte(&mut self, e: &mimic_syntax::ast::Expr) -> bool {
+        self.vo_bytes.contains(&mimic_check::types::id(e))
+    }
     fn lazy(&mut self, name: &str, value: &mimic_syntax::ast::Expr, rest: &[mimic_syntax::ast::Stmt], tail: Option<&mimic_syntax::ast::Expr>, scope: &[(String, mimic_ir::Ty)], lazies: &[(String, *const mimic_syntax::ast::Expr)]) -> bool {
         let null = self.ptr.const_null();
         let locals = scope.iter().map(|(n, t)| crate::Local { name: n.clone(), slot: null, ty: checker_ty(*t), owned: false, mutable: false, moves: false, range: None }).collect();
