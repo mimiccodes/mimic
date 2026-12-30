@@ -327,20 +327,24 @@ impl<'a> Lexer<'a> {
     fn run(mut self) -> Result<Vec<Token<'a>>, Diag> {
         let mut space = true;
         loop {
-            // whitespace and comments
-            match self.peek() {
+            // whitespace and comments (on the bytes: none of them is part
+            // of a longer character)
+            let rest = &self.src.as_bytes()[self.pos..];
+            match rest.first() {
                 None => break,
-                Some(' ' | '\t' | '\r') => {
-                    self.bump();
+                Some(b' ' | b'\t' | b'\r') => {
+                    let n = rest.iter().take_while(|b| matches!(b, b' ' | b'\t' | b'\r')).count();
+                    self.pos += n;
+                    self.col += n as u32;
                     space = true;
                     continue;
                 }
-                Some('/') if self.peek2() == Some('/') => {
+                Some(b'/') if rest.get(1) == Some(&b'/') => {
                     self.skip_line();
                     space = true;
                     continue;
                 }
-                Some('⍝') => {
+                Some(_) if rest.starts_with("⍝".as_bytes()) => {
                     self.skip_line();
                     space = true;
                     continue;
@@ -366,13 +370,18 @@ impl<'a> Lexer<'a> {
         Ok(self.out)
     }
 
+    /// To the end of the line (not past it).
     fn skip_line(&mut self) {
-        while let Some(c) = self.peek() {
-            if c == '\n' {
-                break;
-            }
-            self.bump();
-        }
+        let rest = &self.src[self.pos..];
+        let n = memchr::memchr(b'\n', rest.as_bytes()).unwrap_or(rest.len());
+        self.skip(n);
+    }
+
+    /// Past the next `n` bytes, which hold no line break.
+    fn skip(&mut self, n: usize) {
+        let s = &self.src[self.pos..self.pos + n];
+        self.col += if s.is_ascii() { n } else { s.chars().count() } as u32;
+        self.pos += n;
     }
 
     fn token(&mut self, start: Span) -> Result<Tok<'a>, Diag> {
@@ -687,11 +696,17 @@ impl<'a> Lexer<'a> {
                 return self.number(start, false);
             }
             c if c.is_alphabetic() || c == '_' => {
-                while let Some(c) = self.peek() {
-                    if c.is_alphanumeric() || c == '_' {
-                        self.bump();
-                    } else {
-                        break;
+                // ASCII a byte at a time; another letter a character at a time
+                loop {
+                    let rest = &self.src.as_bytes()[self.pos..];
+                    let n = rest.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+                    self.pos += n;
+                    self.col += n as u32;
+                    match self.peek() {
+                        Some(c) if !c.is_ascii() && c.is_alphanumeric() => {
+                            self.bump();
+                        }
+                        _ => break,
                     }
                 }
                 let w = &self.src[start.start..self.pos];
@@ -849,12 +864,12 @@ impl<'a> Lexer<'a> {
     fn string(&mut self, start: Span) -> Result<Tok<'a>, Diag> {
         // a string without escapes or `{…}` is its source text
         let rest = &self.src[self.pos..];
-        if let Some(n) = rest.find(['"', '\\', '{', '\n'])
+        if let Some(n) = memchr::memchr3(b'"', b'\\', b'{', rest.as_bytes())
             && rest.as_bytes()[n] == b'"'
+            && memchr::memchr(b'\n', &rest.as_bytes()[..n]).is_none()
         {
             let text = &rest[..n];
-            self.pos += n + 1;
-            self.col += text.chars().count() as u32 + 1;
+            self.skip(n + 1);
             return Ok(Tok::Str(Cow::Borrowed(text)));
         }
         let mut s = String::new();
@@ -959,6 +974,19 @@ mod tests {
 
     fn toks(s: &str) -> Vec<Tok<'_>> {
         lex(s).unwrap().into_iter().map(|t| t.tok).collect()
+    }
+
+    #[test]
+    fn spans_count_characters() {
+        // the byte-at-a-time paths (spaces, comments, names, plain strings)
+        // keep lines and columns in characters, as the rest does
+        let src = "§ m ⍝ é ⍳\n  x ← \"é{a}\" + 'ü' ⍝ end\n\tnaïve_1 ← \"plain é\" // ü\ny\t\"\\\"\"";
+        for t in lex(src).unwrap() {
+            let line_start = src[..t.span.start].rfind('\n').map_or(0, |i| i + 1);
+            assert_eq!(t.span.line as usize, src[..t.span.start].matches('\n').count() + 1, "{t:?}");
+            assert_eq!(t.span.col as usize, src[line_start..t.span.start].chars().count() + 1, "{t:?}");
+        }
+        assert!(toks(src).contains(&Tok::Ident("naïve_1")));
     }
 
     #[test]

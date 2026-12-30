@@ -1052,6 +1052,9 @@ dependencies = [
 [[package]]
 name = "mimic-syntax"
 version = "0.4.9-dev"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "mimic-toolchain"
