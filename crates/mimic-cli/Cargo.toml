@@ -10,6 +10,9 @@ name = "mimic"
 path = "src/main.rs"
 
 [dependencies]
+# the compiler's own allocator (not the programs it builds): many small
+# short-lived allocations, so the system's malloc was most of a build's time
+mimalloc = { version = "0.1", default-features = false }
 mimic-syntax.workspace = true
 mimic-check.workspace = true
 mimic-codegen.workspace = true

@@ -1321,12 +1321,17 @@ fn specialise_fn_args(items: &mut Vec<Item>, counter: &mut usize) {
         }
     }
     for _ in 0..4 {
-        let fns: Vec<FnDecl> = items.iter().filter_map(|it| if let Item::Fn(f) = it { Some(f.clone()) } else { None }).collect();
-        let names: Vec<String> = fns.iter().map(|f| f.name.clone()).collect();
-        let cands: Vec<(String, Vec<usize>)> = fns.iter().map(|g| (g.name.clone(), fn_params_called(g))).filter(|(_, v)| !v.is_empty()).collect();
+        let names: Vec<String> = items.iter().filter_map(|it| if let Item::Fn(f) = it { Some(f.name.clone()) } else { None }).collect();
+        let cands: Vec<(String, Vec<usize>)> =
+            items.iter().filter_map(|it| if let Item::Fn(g) = it { Some((g.name.clone(), fn_params_called(g))) } else { None }).filter(|(_, v)| !v.is_empty()).collect();
         if cands.is_empty() {
             return;
         }
+        // (a copy of the functions that may be specialised, as they are
+        // before this round: the loop below changes the items; copying every
+        // function took most of the time desugaring a large file)
+        let fns: Vec<FnDecl> =
+            items.iter().filter_map(|it| if let Item::Fn(f) = it && cands.iter().any(|(n, _)| *n == f.name) { Some(f.clone()) } else { None }).collect();
         let mut new_fns: Vec<FnDecl> = Vec::new();
         for item in items.iter_mut() {
             let Item::Fn(f) = item else { continue };
