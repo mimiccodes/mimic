@@ -245,11 +245,10 @@ pub fn compile(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>, 
 }
 
 fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>, net_out: Option<&Path>, plan_only: bool) -> R<Vec<std::path::PathBuf>> {
-    // once per process: LLVM's target registry is not safe to fill from
-    // several threads at once
+    // once per process: LLVM's command line (its target registry, filled
+    // below, is not safe to fill from several threads at once)
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        Target::initialize_all(&InitializationConfig::default());
         // x86: keep `cmov` for a select on the loop's critical path, as
         // the data decides it (`⌊` of a dynamic-programming cell): LLVM's
         // converter turned levenshtein's into branches the data mispredicts
@@ -265,6 +264,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         Some(t) => TargetTriple::create(t),
         None => TargetMachine::get_default_triple(),
     };
+    init_target(&triple.as_str().to_string_lossy());
     let target = Target::from_triple(&triple).s()?;
     let (mut cpu, mut features) = if settings.native {
         (TargetMachine::get_host_cpu_name().to_string(), TargetMachine::get_host_cpu_features().to_string())
@@ -933,6 +933,36 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             Ok(vec![asm])
         }
     }
+}
+
+/// LLVM's target for `triple` registered, once per process: only that one
+/// (all of them took 1.4 ms of every build where one takes 0.2), or all
+/// for an architecture not named here.
+fn init_target(triple: &str) {
+    static DONE: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let arch = triple.split('-').next().unwrap_or("");
+    let family = match arch {
+        a if a.starts_with("aarch64") || a.starts_with("arm64") => "aarch64",
+        a if a.starts_with("x86_64") || (a.starts_with('i') && a.ends_with("86")) => "x86",
+        a if a.starts_with("arm") || a.starts_with("thumb") => "arm",
+        a if a.starts_with("riscv") => "riscv",
+        a if a.starts_with("wasm") => "wasm",
+        _ => "all",
+    };
+    let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    if done.contains(&family) || done.contains(&"all") {
+        return;
+    }
+    let c = InitializationConfig::default();
+    match family {
+        "aarch64" => Target::initialize_aarch64(&c),
+        "x86" => Target::initialize_x86(&c),
+        "arm" => Target::initialize_arm(&c),
+        "riscv" => Target::initialize_riscv(&c),
+        "wasm" => Target::initialize_webassembly(&c),
+        _ => Target::initialize_all(&c),
+    }
+    done.push(family);
 }
 
 /// Record a decision, when `plan` is listening.
