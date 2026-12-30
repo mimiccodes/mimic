@@ -134,13 +134,114 @@ pub const PRIMS: &[PrimInfo] = &[
 
 impl Prim {
     pub fn info(self) -> &'static PrimInfo {
-        PRIMS.iter().find(|p| p.prim == self).expect("prim in table")
+        // PRIMS is in the order of the discriminants (a test checks)
+        &PRIMS[self as usize]
     }
     pub fn arity(self) -> usize {
         self.info().arity
     }
+    /// The primitive a word names. A match on the bytes, not a search of
+    /// [`PRIMS`]: the lexer asks it of every name it reads (a test checks
+    /// it agrees with the table).
     pub fn from_word(w: &str) -> Option<Prim> {
-        PRIMS.iter().find(|p| p.word == w).map(|p| p.prim)
+        Some(match w {
+            "iota" => Prim::Iota,
+            "shape" => Prim::Shape,
+            "reverse" => Prim::Reverse,
+            "sum" => Prim::Sum,
+            "product" => Prim::Product,
+            "maximum" => Prim::Maximum,
+            "minimum" => Prim::Minimum,
+            "len" => Prim::Len,
+            "print" => Prim::Print,
+            "take" => Prim::Take,
+            "drop" => Prim::Drop,
+            "keep" => Prim::Keep,
+            "each" => Prim::Each,
+            "range" => Prim::Range,
+            "max" => Prim::Max,
+            "min" => Prim::Min,
+            "abs" => Prim::Abs,
+            "gather" => Prim::Gather,
+            "trail" => Prim::Trail,
+            "evolve" => Prim::Evolve,
+            "settle" => Prim::Settle,
+            "reshape" => Prim::Reshape,
+            "transpose" => Prim::Transpose,
+            "matmul" => Prim::MatMul,
+            "grade_up" => Prim::GradeUp,
+            "grade_down" => Prim::GradeDown,
+            "where" => Prim::Where,
+            "in" => Prim::In,
+            "occurs" => Prim::Find,
+            "index_of" => Prim::IndexOf,
+            "select_at" => Prim::Select,
+            "group" => Prim::Group,
+            "at_rank" => Prim::Rank,
+            "outer_product" => Prim::Outer,
+            "inner_product" => Prim::Inner,
+            "sliding" => Prim::Windows,
+            "stencil" => Prim::Stencil,
+            "shift_right" => Prim::ShiftRight,
+            "shift_left" => Prim::ShiftLeft,
+            "rotate" => Prim::Rotate,
+            "encode_base" => Prim::Encode,
+            "decode_base" => Prim::Decode,
+            "matdiv" => Prim::Solve,
+            "sqrt" => Prim::Sqrt,
+            "deep_equal" => Prim::DeepEqual,
+            "kron" => Prim::Kron,
+            "adjoint" => Prim::Adjoint,
+            _ => return None,
+        })
+    }
+    /// The primitive a glyph of one character stands for.
+    pub fn from_glyph(c: char) -> Option<Prim> {
+        Some(match c {
+            '⍳' => Prim::Iota,
+            '⍴' => Prim::Shape,
+            '⌽' => Prim::Reverse,
+            '≢' => Prim::Len,
+            '⎕' => Prim::Print,
+            '↑' => Prim::Take,
+            '↓' => Prim::Drop,
+            '⌿' => Prim::Keep,
+            '¨' => Prim::Each,
+            '‥' => Prim::Range,
+            '⌈' => Prim::Max,
+            '⌊' => Prim::Min,
+            '∣' => Prim::Abs,
+            '∕' => Prim::Gather,
+            '⍀' => Prim::Trail,
+            '⍣' => Prim::Evolve,
+            '⍥' => Prim::Settle,
+            '⥊' => Prim::Reshape,
+            '⍉' => Prim::Transpose,
+            '⊠' => Prim::MatMul,
+            '⍋' => Prim::GradeUp,
+            '⍒' => Prim::GradeDown,
+            '⍸' => Prim::Where,
+            '∊' => Prim::In,
+            '⍷' => Prim::Find,
+            '⊐' => Prim::IndexOf,
+            '⊇' => Prim::Select,
+            '⌸' => Prim::Group,
+            '⍤' => Prim::Rank,
+            '∙' => Prim::Inner,
+            '↕' => Prim::Windows,
+            '⌺' => Prim::Stencil,
+            '»' => Prim::ShiftRight,
+            '«' => Prim::ShiftLeft,
+            '⊖' => Prim::Rotate,
+            '⊤' => Prim::Encode,
+            '⊥' => Prim::Decode,
+            '⌹' => Prim::Solve,
+            '√' => Prim::Sqrt,
+            '≡' => Prim::DeepEqual,
+            '⊗' => Prim::Kron,
+            '†' => Prim::Adjoint,
+            _ => return None,
+        })
     }
 }
 
@@ -226,4 +327,29 @@ pub fn table() -> String {
         s += &format!("  {:<6} {:<9} {:<8} {}\n", g.glyph, g.word, g.digraph.unwrap_or(""), g.doc);
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookups_agree_with_the_table() {
+        for (i, p) in PRIMS.iter().enumerate() {
+            assert_eq!(p.prim as usize, i, "PRIMS in the order of the discriminants");
+            assert!(p.prim.info().prim == p.prim && p.prim.info().word == p.word);
+            assert_eq!(Prim::from_word(p.word), PRIMS.iter().find(|q| q.word == p.word).map(|q| q.prim), "{}", p.word);
+            let mut cs = p.glyph.chars();
+            if let (Some(c), None) = (cs.next(), cs.next()) {
+                assert_eq!(Prim::from_glyph(c), Some(p.prim), "{}", p.glyph);
+            }
+        }
+        // nothing else is a primitive
+        for w in ["", "x", "iota2", "Iota", "sums", "le", "test"] {
+            assert_eq!(Prim::from_word(w), None, "{w}");
+        }
+        for c in ['a', '+', '/', '×', '←', '⍝'] {
+            assert_eq!(Prim::from_glyph(c), PRIMS.iter().find(|p| p.glyph == c.to_string()).map(|p| p.prim), "{c}");
+        }
+    }
 }
