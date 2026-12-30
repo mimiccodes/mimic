@@ -2853,12 +2853,22 @@ impl<'ctx> Cg<'ctx, '_> {
             let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(INLINE_CLASSES, false), "").s()?;
             // (a profiling build counts every allocation: the runtime's path)
             let fits = if self.profiling { self.ctx.bool_type().const_zero() } else { fits };
+            // the free block is the likely way: the runtime's mim_alloc_vec,
+            // optimised with the program, stays out of line on the slow way
+            // (inlined there, this helper grew past inlining into its
+            // callers, and every allocation became a call: `tree`)
+            let expect = self.module.get_function("llvm.expect.i1").unwrap_or_else(|| {
+                let bt = self.ctx.bool_type();
+                self.module.add_function("llvm.expect.i1", bt.fn_type(&[bt.into(), bt.into()], false), None)
+            });
+            let likely = |c: IntValue<'ctx>| -> R<IntValue<'ctx>> { Ok(b.build_call(expect, &[c.into(), self.ctx.bool_type().const_int(1, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value()) };
+            let fits = if self.profiling { fits } else { likely(fits)? };
             b.build_conditional_branch(fits, pop, slow).s()?;
             b.position_at_end(pop);
             let zero = i32t.const_zero();
             let slot = unsafe { b.build_in_bounds_gep(ht, h, &[zero, zero, c], "").s()? };
             let v = b.build_load(self.ptr, slot, "v").s()?.into_pointer_value();
-            let some = b.build_is_not_null(v, "").s()?;
+            let some = likely(b.build_is_not_null(v, "").s()?)?;
             b.build_conditional_branch(some, take, slow).s()?;
             b.position_at_end(take);
             let next = b.build_load(self.ptr, v, "").s()?;
