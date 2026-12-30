@@ -110,6 +110,11 @@ impl Profile {
             "coverage"
         } else if self.frame_pointers {
             "profiling"
+        } else if mimic_ir::verify_opt() {
+            // (a directory of its own: the golden tests build the same
+            // file with and without `--verify-opt` at once, and one
+            // build's objects were linked with the other's)
+            if self.release { "release-verify" } else { "debug-verify" }
         } else if self.release {
             "release"
         } else {
