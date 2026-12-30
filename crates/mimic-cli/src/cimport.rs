@@ -121,11 +121,11 @@ pub fn import(header: &str, dirs: &[PathBuf], target: &Target) -> Result<Importe
         .and_then(|m| m.modified().ok())
         .map(|t| format!("{t:?}"))
         .unwrap_or_default();
-    let key = mimic_syntax::fnv1a(
-        format!("v19|{header}|{local:?}|{stamp}|{dirs:?}|{}|{:?}|{}", target.name(), target.llvm, toolchain::describe(&tc)).as_bytes(),
+    let key = mimic_syntax::cache_key(
+        format!("v20|{header}|{local:?}|{stamp}|{dirs:?}|{}|{:?}|{}", target.name(), target.llvm, toolchain::describe(&tc)).as_bytes(),
     );
     let cache = mimic_project::packages::cache_dir().join("cimport");
-    let cached = cache.join(format!("{key:016x}.json"));
+    let cached = cache.join(format!("{key}.json"));
     if let Ok(text) = std::fs::read_to_string(&cached)
         && let Ok(v) = serde_json::from_str::<Value>(&text)
     {
@@ -133,7 +133,7 @@ pub fn import(header: &str, dirs: &[PathBuf], target: &Target) -> Result<Importe
     }
 
     let _ = std::fs::create_dir_all(&cache);
-    let probe = cache.join(format!("probe-{key:016x}-{}.c", std::process::id()));
+    let probe = cache.join(format!("probe-{key}-{}.c", std::process::id()));
     let line = match &local {
         Some(p) => format!("#include \"{}\"\n", p.display()),
         None => format!("#include <{header}>\n"),
@@ -176,13 +176,13 @@ pub fn import(header: &str, dirs: &[PathBuf], target: &Target) -> Result<Importe
         c.args(["-fsyntax-only", "-ferror-limit=0", "-Wno-everything", "-Xclang", "-ast-dump=json"]).arg(probe);
         c.output().ok().map(|o| o.stdout)
     };
-    let probe2 = cache.join(format!("consts-{key:016x}-{}.c", std::process::id()));
+    let probe2 = cache.join(format!("consts-{key}-{}.c", std::process::id()));
     macro_constants(&String::from_utf8_lossy(&macros), line.trim(), &lenient, &probe2, &mut imported);
     let _ = std::fs::remove_file(&probe2);
     // every getter must compile (a macro may name something that is not a
     // value): compile them once, and leave out the lines Clang rejects
     if !imported.globals_c.is_empty() {
-        let probe3 = cache.join(format!("getters-{key:016x}-{}.c", std::process::id()));
+        let probe3 = cache.join(format!("getters-{key}-{}.c", std::process::id()));
         let _ = std::fs::write(&probe3, format!("{}\n{}", line.trim(), imported.globals_c));
         let mut c = toolchain::cc(&tc, target);
         for d in dirs.iter().filter(|d| !d.as_os_str().is_empty()) {

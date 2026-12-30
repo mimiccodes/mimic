@@ -1151,7 +1151,7 @@ fn prelude_cache_path() -> Option<PathBuf> {
     let id = format!("{}|{}|{}|{:?}|", env!("CARGO_PKG_VERSION"), env!("MIMIC_COMMIT"), exe.len(), exe.modified().ok());
     let mut bytes = id.into_bytes();
     bytes.extend_from_slice(PRELUDE.as_bytes());
-    Some(packages::cache_dir().join("prelude").join(format!("{:016x}.ast", mimic_syntax::fnv1a(&bytes))))
+    Some(packages::cache_dir().join("prelude").join(format!("{}.ast", mimic_syntax::cache_key(&bytes))))
 }
 
 /// Where source text comes from, and parses worth keeping. A command run
@@ -1217,7 +1217,7 @@ pub mod sources {
         if !KEEP.load(Ordering::Relaxed) {
             return None;
         }
-        let hash = mimic_syntax::fnv1a(src.as_bytes());
+        let hash = mimic_syntax::quick_hash(src.as_bytes());
         let kept = PARSED.lock().unwrap();
         let (h, sf) = kept.as_ref()?.get(path)?;
         // (the parse depends on whether contracts are compiled in)
@@ -1227,7 +1227,7 @@ pub mod sources {
     /// Keep a fresh parse (before C headers are imported into it).
     pub fn remember(sf: &SourceFile) {
         if KEEP.load(Ordering::Relaxed) {
-            let hash = mimic_syntax::fnv1a(sf.src.as_bytes()) ^ contracts() as u64;
+            let hash = mimic_syntax::quick_hash(sf.src.as_bytes()) ^ contracts() as u64;
             PARSED.lock().unwrap().get_or_insert_with(HashMap::new).insert(sf.path.clone(), (hash, sf.clone()));
         }
     }
@@ -1451,7 +1451,7 @@ pub fn load_with(input: &Input, target: &Target, tests: bool) -> Result<Program,
         // one C file with every struct wrapper, named by its content
         let text = wrappers.join("\n");
         let dir = packages::cache_dir().join("cimport");
-        let path = dir.join(format!("wrap-{:016x}.c", mimic_syntax::fnv1a(text.as_bytes())));
+        let path = dir.join(format!("wrap-{}.c", mimic_syntax::cache_key(text.as_bytes())));
         if !path.is_file() {
             let _ = fs::create_dir_all(&dir);
             mimic_toolchain::jobs::write_atomic(&path, text.as_bytes()).map_err(|e| Report::plain(&C::CIMPORT, e))?;
@@ -1625,16 +1625,17 @@ fn runtime_build(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&st
     }
     let base = toolchain::cc(tc, target);
     let base_args: Vec<String> = base.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-    // (the sources' own hash made when the compiler was built: build.rs)
-    let key = mimic_syntax::fnv1a(format!("{}{}{base_args:?}{flags:?}", env!("MIMIC_RUNTIME_HASH"), target.name()).as_bytes());
+    // (the sources' own hash made when the compiler was built: build.rs);
+    // BLAKE3, as a runtime made on one machine may one day serve another
+    let key = blake3_key(format!("{}{}{base_args:?}{flags:?}", env!("MIMIC_RUNTIME_HASH"), target.name()).as_bytes());
     let dir = packages::cache_dir().join("runtime");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let obj = dir.join(format!("mimic_rt-{}-{key:016x}.{}", target.name(), if bitcode { "bc" } else { "o" }));
+    let obj = dir.join(format!("mimic_rt-{}-{key}.{}", target.name(), if bitcode { "bc" } else { "o" }));
     if obj.is_file() {
         return Ok(obj);
     }
     // each runtime version gets its own directory: mimic_rt.c #includes mimic_net.c
-    let src_dir = runtime_sources(&dir, key)?;
+    let src_dir = runtime_sources(&dir, &key)?;
     let src = src_dir.join("mimic_rt.c");
     let tmp = mimic_toolchain::jobs::temp_beside(&obj);
     let mut c = toolchain::cc(tc, target);
@@ -1653,9 +1654,9 @@ fn runtime_build(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&st
 /// into place whole; a build that finds the shared one complete uses it,
 /// and one that cannot move its own there (another build was first, or the
 /// shared one lost files to a cleaner) compiles from its own.
-fn runtime_sources(dir: &Path, key: u64) -> Result<PathBuf, String> {
+fn runtime_sources(dir: &Path, key: &str) -> Result<PathBuf, String> {
     const MARKER: &str = ".complete";
-    let shared = dir.join(format!("sources-{key:016x}"));
+    let shared = dir.join(format!("sources-{key}"));
     if mimic_toolchain::jobs::intact(&shared, MARKER) {
         return Ok(shared);
     }
@@ -1857,7 +1858,7 @@ fn hand_header(b: &mut mimic_syntax::ast::ExternBlock) -> Result<String, (String
     }
     let dir = mimic_project::packages::cache_dir().join("cimport").join("hand");
     std::fs::create_dir_all(&dir).map_err(|e| (e.to_string(), b.span))?;
-    let path = dir.join(format!("hand-{:016x}.h", mimic_syntax::fnv1a(h.as_bytes())));
+    let path = dir.join(format!("hand-{}.h", mimic_syntax::cache_key(h.as_bytes())));
     if !path.is_file() {
         std::fs::write(&path, &h).map_err(|e| (e.to_string(), b.span))?;
     }
@@ -2407,23 +2408,32 @@ include!(concat!(env!("OUT_DIR"), "/code_switches.rs"));
 /// What a build's output depends on, as one key: every source file, the C
 /// declarations imported from headers, the C sources compiled with it, the
 /// profile, the target and CPU, the project's link settings, and this
-/// compiler (its runtime is inside it).
+/// compiler (its runtime is inside it). BLAKE3, read as the sources go by
+/// (no copy of them all into one text): a build made on one machine may one
+/// day serve another, where a key two programs share must be infeasible to
+/// make; every part goes in with its length, so no two splits of the same
+/// bytes give one key.
 fn build_key(input: &Input, p: &Program, profile: &Profile, target: &Target, cpu: &Option<String>, features: &Option<String>, abi: &Option<String>) -> String {
-    let mut text = String::new();
+    let mut h = blake3::Hasher::new();
+    let mut part = |bytes: &[u8]| {
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    // (a key made another way is another key: caches made before it miss)
+    part(b"build-key-v2");
     for f in &p.files {
-        text.push_str(&f.path.to_string_lossy());
-        text.push('\0');
-        text.push_str(&f.src);
-        text.push('\0');
+        part(f.path.to_string_lossy().as_bytes());
+        part(f.src.as_bytes());
     }
+    let mut text = String::new();
     for f in &p.fns {
         if let mimic_check::FnKind::Extern { decl, trusted } = &f.kind {
             text.push_str(&format!("{decl:?}{trusted}\0"));
         }
     }
     for c in &p.c_sources {
-        text.push_str(&c.to_string_lossy());
-        text.push_str(&fs::read_to_string(c).unwrap_or_default());
+        part(c.to_string_lossy().as_bytes());
+        part(&fs::read(c).unwrap_or_default());
     }
     if let Input::Project(pr) = input {
         text.push_str(&format!("{:?}{:?}", pr.manifest.ffi_link, pr.manifest.ffi_search));
@@ -2455,7 +2465,14 @@ fn build_key(input: &Input, p: &Program, profile: &Profile, target: &Target, cpu
         compiler,
         env!("CARGO_PKG_VERSION")
     ));
-    format!("{:016x}-{}", mimic_syntax::fnv1a(text.as_bytes()), text.len())
+    part(text.as_bytes());
+    h.finalize().to_hex()[..32].to_string()
+}
+
+/// A key for a cache that may one day be shared between machines: BLAKE3,
+/// 128 of its bits as 32 hex digits.
+fn blake3_key(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex()[..32].to_string()
 }
 
 /// A C header declaring every `extern "C" fn` of the program.
@@ -2524,7 +2541,7 @@ fn compile_c_sources(
     let mut flags: Vec<String> = vec![if profile.release { "-O2".into() } else { "-O0".into() }, "-g".into()];
     flags.extend(include_dirs.iter().filter(|d| !d.as_os_str().is_empty()).map(|d| format!("-I{}", d.display())));
     flags.extend(cflags);
-    let stamp = format!("{:016x}", mimic_syntax::fnv1a(format!("{flags:?}{:?}", target.llvm).as_bytes()));
+    let stamp = mimic_syntax::cache_key(format!("{flags:?}{:?}", target.llvm).as_bytes());
     let jobs: Vec<(PathBuf, PathBuf)> = sources
         .into_iter()
         .map(|(s, src)| {
