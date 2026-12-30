@@ -328,6 +328,10 @@ pub fn embed_all() -> bool {
     *ON.get_or_init(|| std::env::var("MIMIC_IR_EMBED_ALL").as_deref() != Ok("0"))
 }
 
+/// What stops `xs ↑ n` and `xs ↓ n` when `n` is the smallest i64, whose
+/// absolute value does not fit (the runtime's `count_size` says the same).
+pub const COUNT_MIN: &str = "take/drop: a count of -9223372036854775808 (the smallest i64) has no size: its absolute value does not fit in an i64";
+
 pub mod append;
 pub mod assoc;
 pub mod copies;

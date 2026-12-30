@@ -2671,6 +2671,11 @@ impl Lower<'_> {
             // `↑ k` / `↓ k`: |k| at most the length, from the start, or from
             // the end when k is negative (never outside the list)
             let x = lo;
+            // (the smallest i64 has no absolute value: stopped, as the
+            // runtime stops it)
+            let min = self.emit(r, Ty::I64, Op::Int(i64::MIN), s);
+            let is_min = self.emit(r, Ty::Bool, Op::Bin(BinOp::Eq, x, min), s);
+            self.emit(r, Ty::Unit, Op::Check(is_min, crate::COUNT_MIN), s);
             let minus = self.emit(r, Ty::I64, Op::Bin(BinOp::Sub, zero, x), s);
             let abs = self.emit(r, Ty::I64, Op::Bin(BinOp::Max, x, minus), s);
             let k = self.emit(r, Ty::I64, Op::Bin(BinOp::Min, abs, n), s);

@@ -1759,7 +1759,8 @@ fn infer_long(p: &Program, roots: &[Key]) -> TypeInfo {
     let mut errors: Vec<FileDiag> = inf.errors.into_iter().filter(|e| seen.insert((e.file, e.diag.span.start, e.diag.msg.clone()))).collect();
     errors.extend(shaped_as_list(p, &inf.specs));
     let mut seen = std::collections::HashSet::new();
-    let warnings = inf.ui_warnings.into_iter().filter(|w| seen.insert((w.file, w.diag.span.start))).collect();
+    let mut warnings: Vec<FileDiag> = inf.ui_warnings.into_iter().filter(|w| seen.insert((w.file, w.diag.span.start))).collect();
+    warnings.extend(range_sums(p));
     TypeInfo { specs: inf.specs, errors, warnings, ui_args: inf.ui_args, colors: inf.colors }
 }
 
@@ -1861,6 +1862,45 @@ fn shaped_as_list(p: &Program, specs: &HashMap<Key, Spec>) -> Vec<FileDiag> {
             }
             i += 1;
         }
+    }
+    out
+}
+
+/// Warnings for an index that is a range with arithmetic written after its
+/// end, `xs[k ‥ k + 3]`: a glyph takes the operand right after it, so
+/// that is `xs[(k ‥ k) + 3]`, an empty slice, where `xs[k ‥ (k + 3)]` was
+/// most likely meant. A range in parentheses, `xs[(0 ‥ n) + k]`, is
+/// written as meant and left alone.
+fn range_sums(p: &Program) -> Vec<FileDiag> {
+    let mut out = Vec::new();
+    for f in &p.fns {
+        let FnKind::User(d) = &f.kind else { continue };
+        if p.mods[f.module].package == "std" && p.root_package != "std" {
+            continue;
+        }
+        d.body.walk(&mut |e| {
+            let ExprKind::Index { index, .. } = &e.kind else { return };
+            let ExprKind::Binary { op, lhs, .. } = &index.kind else { return };
+            let ExprKind::Prim { prim: Prim::Range, args } = &lhs.kind else { return };
+            let [_, hi] = args.as_slice() else { return };
+            // (in parentheses, the range's span reaches past its end's)
+            if lhs.span.end != hi.span.end || !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::IntDiv | BinOp::Mod) {
+                return;
+            }
+            let sign = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "×",
+                BinOp::Div => "÷",
+                BinOp::IntDiv => "div",
+                _ => "%",
+            };
+            let mut diag = Diag::new(&C::PRIM_USAGE, format!("this index is `(a ‥ b) {sign} c`: the range ends at `b`, not at `b {sign} c`"), index.span)
+                .note(format!("a glyph takes the operand right after it, so `a ‥ b {sign} c` is `(a ‥ b) {sign} c`"))
+                .help(format!("write `a ‥ (b {sign} c)` for the range up to `b {sign} c`, or `(a ‥ b) {sign} c` if that is what you meant"));
+            diag.severity = mimic_syntax::Severity::Warning;
+            out.push(FileDiag { file: f.file, diag });
+        });
     }
     out
 }

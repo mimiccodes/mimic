@@ -5182,6 +5182,9 @@ impl<'ctx> Cg<'ctx, '_> {
             && decl.body.stmts.is_empty()
             && let Some(ExprKind::Prim { prim: Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum | Prim::Gather, args }) = decl.body.tail.as_deref().map(|t| &t.kind)
             && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Prim { prim: Prim::Each, .. }))
+            // (not one MIMIC_LLVM_KEEP keeps whole, `noinline`: both would
+            // make the module invalid, E0905)
+            && fv.get_enum_attribute(inkwell::attributes::AttributeLoc::Function, inkwell::attributes::Attribute::get_named_enum_kind_id("noinline")).is_none()
         {
             fv.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0));
         }

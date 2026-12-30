@@ -253,6 +253,19 @@ fn fail_fixtures() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// `xs[k ‥ k + 3]` is `xs[(k ‥ k) + 3]`, an empty slice: a warning where
+/// it is written (E0215), none for the bound or the range in parentheses
+/// (tests/fixtures/run/slice_range_sum.mim runs all three).
+#[test]
+fn slice_range_sum_warns() {
+    let f = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run/slice_range_sum.mim");
+    let out = mimic().arg("check").arg(&f).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err.matches("warning[E0215]").count(), 1, "one warning, at `xs[k ‥ k + 3]`: {err}");
+    assert!(err.contains("a ‥ (b + c)") && err.contains(":13:"), "{err}");
+}
+
 /// `mimic check --fix` applies machine-applicable fixes and leaves the rest.
 #[test]
 fn check_fix() {
