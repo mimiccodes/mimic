@@ -1077,7 +1077,11 @@ void *mim_spawn(mim_val *f, int32_t n, mim_val **args) {
     pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, (size_t)32 << 20);
     fu->started = 1; /* read by the thread: set before it starts */
-    if (pthread_create(&fu->th, &a, future_main, fu) != 0) fu->started = 0;
+    rc_shared(1); /* (counts atomic until it is awaited) */
+    if (pthread_create(&fu->th, &a, future_main, fu) != 0) {
+        fu->started = 0;
+        rc_shared(-1);
+    }
     pthread_attr_destroy(&a);
 #endif
     if (!fu->started) { /* no threads (WASI) or none left: defer it */
@@ -1096,7 +1100,10 @@ mim_val *mim_await(void *h) {
     else
 #endif
 #if MIM_THREADS
-    if (fu->started) pthread_join(fu->th, NULL);
+    if (fu->started) {
+        pthread_join(fu->th, NULL);
+        rc_shared(-1);
+    }
 #endif
     if (!fu->started && !fu->done) {
         lazy_unlink(fu);
@@ -1135,6 +1142,7 @@ static void *detach_thread(void *p) {
 mim_val *mim_std_ui_detach(mim_val *f) {
     if (!f || f->dtype != MIM_FN) mim_panic("ui::detach: expected a function");
     mim_retain(f);
+    rc_shared_for_good(); /* (a task nobody waits for) */
     __atomic_fetch_add(&g_detached_running, 1, __ATOMIC_ACQ_REL);
 #if MIM_GREEN
     if (green_on()) {
@@ -2266,6 +2274,7 @@ static void *intr_watch(void *p) {
 mim_val *mim_std_os_on_interrupt(mim_val *handler) {
     if (!handler || handler->dtype != MIM_FN) mim_panic("os::on_interrupt: expected a function");
     mim_retain(handler);
+    rc_shared_for_good(); /* (the handler runs on a thread of its own) */
     mim_val *old = intr_fn;
     intr_fn = handler;
     if (old) return NULL; /* already installed: the new handler takes over */

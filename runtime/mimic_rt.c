@@ -328,6 +328,30 @@ int64_t mim_threads = 1;
 static _Thread_local int t_in_parallel = 0;
 extern int32_t mim_fj_open;
 
+/* Reference counts are plain while one thread alone can touch them, atomic
+ * otherwise. Nonzero here: other threads run Mimic code now: a parallel pass
+ * or fork-join region of the pool (1 each, from before its job is published
+ * until every worker has left it: the pool's lock orders both ends), or a
+ * thread or task started for good (RC_SHARED_FOR_GOOD: futures, detached
+ * work, the event loop, a server's connections, an interrupt handler), set
+ * before that thread starts and never cleared. Between passes only the
+ * thread that ran them is left, and the lock it took to see the workers
+ * leave makes their last counts visible to it. (A count updated plainly on
+ * two threads at once would lose one: a value freed while held, or never
+ * freed.) A retain was a locked add on x86 and an atomic add on Arm. */
+static int32_t g_rc_mt = 0;
+#define RC_SHARED_FOR_GOOD (1 << 24)
+#if MIM_THREADS
+#define RC_PLAIN() __builtin_expect(__atomic_load_n(&g_rc_mt, __ATOMIC_RELAXED) == 0, 1)
+#else
+#define RC_PLAIN() 1
+#endif
+static __attribute__((unused)) void rc_shared(int32_t d) { __atomic_add_fetch(&g_rc_mt, d, __ATOMIC_SEQ_CST); }
+/* other threads may hold values from now on (once is enough) */
+static __attribute__((unused)) void rc_shared_for_good(void) {
+    if (__atomic_load_n(&g_rc_mt, __ATOMIC_RELAXED) < RC_SHARED_FOR_GOOD) __atomic_fetch_or(&g_rc_mt, RC_SHARED_FOR_GOOD, __ATOMIC_SEQ_CST);
+}
+
 static void conv_memo_clear(void); /* (declared for every build: the shutdown calls it, threads or not) */
 #if MIM_THREADS
 #ifdef _WIN32
@@ -512,6 +536,7 @@ static void parallel_for_grain(int64_t n, int64_t grain, mim_task fn, void *ctx)
         prof_job();
         mutex_lock(&g_mu);
         __atomic_store_n(&mim_fj_open, 0, __ATOMIC_RELAXED); /* no regions inside */
+        rc_shared(1); /* (counts atomic until every worker has left) */
         g_job = &j;
         g_gen++;
         /* as many workers woken as there are chunks besides the one this
@@ -530,6 +555,7 @@ static void parallel_for_grain(int64_t n, int64_t grain, mim_task fn, void *ctx)
         while (__atomic_load_n(&j.remaining, __ATOMIC_ACQUIRE) > 0) cond_wait(&g_done, &g_mu);
         g_job = NULL; /* no new worker may attach */
         while (j.active > 0) cond_wait(&g_done, &g_mu);
+        rc_shared(-1);
         PROF_IDLE(0);
         __atomic_store_n(&mim_fj_open, 1, __ATOMIC_RELAXED);
         mutex_unlock(&g_mu);
@@ -842,6 +868,7 @@ int32_t mim_fj_enter(void) {
     mim_job j = {fj_worker, NULL, w, w, 1, 0, w, 0};
     prof_job();
     g_fj_job = j;
+    rc_shared(1); /* (counts atomic until every worker has left) */
     g_job = &g_fj_job;
     g_gen++;
     cond_broadcast(&g_work);
@@ -863,6 +890,7 @@ void mim_fj_leave(void) {
     while (__atomic_load_n(&g_fj_job.remaining, __ATOMIC_ACQUIRE) > 0) cond_wait(&g_done, &g_mu);
     g_job = NULL;
     while (g_fj_job.active > 0) cond_wait(&g_done, &g_mu);
+    rc_shared(-1);
     mutex_unlock(&g_mu);
     t_fj_q = NULL;
     t_in_parallel = 0;
@@ -1918,15 +1946,27 @@ static void rc_report(void) {
 #define RC_COUNT(c) ((void)0)
 #endif
 
+/* Drop a counted reference to v (not null): 1 when it was the last. Held
+ * once: no other thread can see it, nothing to update. Held more often,
+ * one thread alone running (RC_PLAIN): a plain store, which never reaches 0. */
+static inline int drop_ref_counted(mim_val *v) {
+    int64_t rc = __atomic_load_n(&v->rc, __ATOMIC_ACQUIRE);
+    if (rc == 1) return 1;
+    if (rc >= MIM_IMMORTAL) return 0;
+    if (RC_PLAIN()) {
+        __atomic_store_n(&v->rc, rc - 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    return __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0;
+}
+
 /* Drop one reference (h: this thread's heap). The only reference: no other
  * thread can see the value, so no atomic update. */
 static inline void release_in(heap_state *h, mim_val *v) {
     if (!v) return;
     MEMCHECK(v, "released");
     RC_COUNT(g_rc_releases);
-    int64_t rc = __atomic_load_n(&v->rc, __ATOMIC_ACQUIRE);
-    if (rc == 1) dealloc_in(h, v);
-    else if (rc < MIM_IMMORTAL && __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0) dealloc_in(h, v);
+    if (drop_ref_counted(v)) dealloc_in(h, v);
 }
 
 static inline int holds_values(int dt) { return dt == MIM_BOXED || dt == MIM_OBJ || dt == MIM_FN || dt == MIM_MAP || dt == MIM_RECS; }
@@ -1936,8 +1976,7 @@ static inline int drop_ref(mim_val *v) {
     if (!v) return 0;
     MEMCHECK(v, "released");
     RC_COUNT(g_rc_releases);
-    int64_t rc = __atomic_load_n(&v->rc, __ATOMIC_ACQUIRE);
-    return rc == 1 || (rc < MIM_IMMORTAL && __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0);
+    return drop_ref_counted(v);
 }
 
 /* Give one value's block back (what it holds is released already). Never
@@ -2152,15 +2191,18 @@ mim_val *mim_fill(int32_t dtype, int64_t n, int64_t bits) {
 void mim_retain(mim_val *v) {
     MEMCHECK(v, "retained");
     if (v) RC_COUNT(g_rc_retains);
-    if (v && __atomic_load_n(&v->rc, __ATOMIC_RELAXED) < MIM_IMMORTAL) __atomic_fetch_add(&v->rc, 1, __ATOMIC_RELAXED);
+    if (!v) return;
+    int64_t rc = __atomic_load_n(&v->rc, __ATOMIC_RELAXED);
+    if (rc >= MIM_IMMORTAL) return;
+    if (RC_PLAIN()) __atomic_store_n(&v->rc, rc + 1, __ATOMIC_RELAXED);
+    else __atomic_fetch_add(&v->rc, 1, __ATOMIC_RELAXED);
 }
 
 void mim_release(mim_val *v) {
     if (!v) return;
     MEMCHECK(v, "released");
     RC_COUNT(g_rc_releases);
-    int64_t rc = __atomic_load_n(&v->rc, __ATOMIC_ACQUIRE);
-    if (rc == 1 || (rc < MIM_IMMORTAL && __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == 0)) dealloc_in(&t_heap, v);
+    if (drop_ref_counted(v)) dealloc_in(&t_heap, v);
 }
 
 /* Immortal values are never counted, refcounted or freed. */
@@ -2328,6 +2370,10 @@ void mim_rt_init(int32_t argc, char **argv) {
     const char *g = getenv("MIMIC_PAR_GRAIN");
     const char *prof = getenv("MIMIC_PROFILE");
     if (prof && *prof) prof_start(prof);
+    /* MIMIC_ATOMIC_RC=1: every count atomic, as before plain counts (to
+     * compare the two with one program) */
+    const char *arc = getenv("MIMIC_ATOMIC_RC");
+    if (arc && *arc == '1') rc_shared_for_good();
     if (g && atoll(g) > 0) {
         g_grain = atoll(g);
         mim_grain = g_grain;

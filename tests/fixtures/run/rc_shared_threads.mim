@@ -1,0 +1,78 @@
+module main
+
+// Values held on many threads at once: texts, records, a list and a
+// function made before a parallel map, taken into the lists each element
+// makes, kept in its results, and counted again on one thread after it,
+// then shared with a parallel recursion and a task. Counts are plain while
+// one thread runs and atomic while others do: a count lost on either side
+// frees a value still held (a crash or wrong text) or keeps one at exit
+// (the debug build's leak check).
+
+type P = { name: str, tags: [str], n: i64 }
+
+type Tree = Leaf | Node(Tree, Tree)
+
+fn people(words: [str]) -> [P] {
+    ⍳ 64 ¨ (i => P { name: words[i % ≢ words], tags: [words[(i + 1) % ≢ words], words[(i + 2) % ≢ words]], n: i })
+}
+
+// each element: lists of the shared values, made and dropped on its thread
+fn touch(ps: [P], words: [str], f: fn(str) -> i64, i: i64) -> i64 {
+    let p = ps[i % ≢ ps]
+    let pair = [p, ps[(i × 7) % ≢ ps], p]
+    let ws = [words[i % ≢ words], p.name, p.tags[0], p.tags[1]]
+    let k = pair ¨ (q => f(q.name) + ≢ q.tags) ▷ +/
+    k + (ws ¨ (w => f(w)) ▷ +/)
+}
+
+// what each element keeps: shared values in a new record
+fn held(ps: [P], i: i64) -> P {
+    let p = ps[(i × 13) % ≢ ps]
+    P { name: p.name, tags: [p.tags[1], p.name, p.tags[0]], n: p.n + i }
+}
+
+// a parallel recursion holding the shared list on every branch
+fn walk(ps: [P], d: i64) -> i64 {
+    if d == 0 { ≢ ps[d % ≢ ps].tags } else {
+        let a = walk(ps, d - 1)
+        let b = walk([ps[d % ≢ ps], ps[(d + 1) % ≢ ps]], d - 1)
+        a + b
+    }
+}
+
+fn kept_names(ps: [P]) -> i64 {
+    let ks = ⍳ 5000 ¨ (i => held(ps, i))
+    ks ¨ (q => ≢ q.tags[1]) ▷ +/
+}
+
+fn count(words: [str], ps: [P]) -> i64 {
+    ⍳ 20000 ¨ (i => ≢ words[i % ≢ words] + ≢ ps[i % ≢ ps].tags) ▷ +/
+}
+
+// a task (it sleeps: started at once, awaited at its first use)
+fn slow_count(words: [str], ps: [P]) -> i64 {
+    time::sleep(1ms)
+    count(words, ps)
+}
+
+fn main() {
+    let words = ⍳ 50 ¨ (i => "word" + string(i × 37))
+    let ps = people(words)
+    let f = (w: str) => ≢ w
+    for round in 0 ‥ 6 {
+        let total = ⍳ 40000 ¨ (i => touch(ps, words, f, i)) ▷ +/
+        let kept = ⍳ 30000 ¨ (i => held(ps, i))
+        // the kept values, made on other threads, held again here
+        let again = kept ¨ (q => [q, q]) ¨ (two => two[0].tags[1])
+        let names = kept ¨ (q => ≢ q.name + ≢ q.tags[2]) ▷ +/
+        print("{round} {total} {≢ kept} {kept[29999].name} {again[12345]} {names} {walk(ps, 12)}")
+    }
+    // tasks holding the shared values while this thread holds them too,
+    // then this thread alone again
+    for round in 0 ‥ 3 {
+        let later = slow_count(words, ps)
+        let here = count(words, ps)
+        let after = kept_names(ps)
+        print("{round} {later} {here} {after} {ps[63].tags[1]}")
+    }
+}

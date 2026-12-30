@@ -761,6 +761,7 @@ static void *poller_main(void *p) {
 }
 
 static void start_thread(void *(*fn)(void *), void *arg) {
+    rc_shared_for_good(); /* (the event loop's threads run tasks) */
     pthread_t t;
     pthread_attr_t a;
     pthread_attr_init(&a);
@@ -900,6 +901,7 @@ static int green_on(void) {
 /* start fn(arg) as a coroutine; a detached one cleans up after itself,
  * any other must be joined (co_join) */
 static mim_co *co_spawn(void (*fn)(void *), void *arg, int detached) {
+    rc_shared_for_good(); /* (a task may run on any of the event loop's threads) */
     mim_co *co = (mim_co *)calloc(1, sizeof(mim_co));
     if (!co) mim_panic("out of memory");
     co->fn = fn;

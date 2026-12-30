@@ -2974,6 +2974,7 @@ static mim_val *serve_loop_ex(mim_val *port, mim_val *handler, int64_t limit, co
             pthread_attr_t a;
             pthread_attr_init(&a);
             pthread_attr_setstacksize(&a, (size_t)32 << 20);
+            rc_shared_for_good(); /* (each connection on a thread of its own) */
             if (pthread_create(&t, &a, conn_main, j) != 0) {
                 conn_main(j);
             } else if (threads) {
