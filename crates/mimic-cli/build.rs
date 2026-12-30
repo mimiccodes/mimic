@@ -65,19 +65,21 @@ fn manual(root: &str) {
 fn runtime_hash(root: &str) {
     let dir = std::path::Path::new(root).join("runtime");
     println!("cargo:rerun-if-changed={}", dir.display());
-    let mut h: u64 = 0xcbf29ce484222325;
+    // BLAKE3: part of the runtime's cache key, which may one day be shared
+    let mut h = blake3::Hasher::new();
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "c" || e == "h")).collect();
     files.push(dir.join("third_party").join("wepoll.c"));
     files.sort();
     for f in files {
         println!("cargo:rerun-if-changed={}", f.display());
         let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        for b in name.bytes().chain(std::fs::read(&f).unwrap_or_default()) {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
+        let text = std::fs::read(&f).unwrap_or_default();
+        for part in [name.as_bytes(), &text] {
+            h.update(&(part.len() as u64).to_le_bytes());
+            h.update(part);
         }
     }
-    println!("cargo:rustc-env=MIMIC_RUNTIME_HASH={h:016x}");
+    println!("cargo:rustc-env=MIMIC_RUNTIME_HASH={}", &h.finalize().to_hex()[..32]);
 }
 
 /// The switches that change the code made, one file each in `switches/`
