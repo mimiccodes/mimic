@@ -1,42 +1,56 @@
-//! The runtime inside the optimizer: the C runtime's LLVM bitcode linked
-//! into the program's module before the optimisation passes, so the
-//! runtime's small functions (allocation and other fast paths) inline into
-//! the program's code that calls them, and only what the program reaches
-//! is compiled at all.
+//! The runtime inside the optimizer: the runtime's small functions
+//! (allocation, a text made from parts, the fast paths of a release) linked
+//! into the program's module as LLVM bitcode before the optimisation
+//! passes, so they inline into the program's code that calls them.
 //!
-//! The bitcode is read lazily (a function's body only when the program
-//! reaches it). Before linking, every runtime definition the program could
-//! do without becomes `linkonce_odr`, which the linker takes only when
-//! something refers to it; after linking, those taken are made internal, so
-//! the optimizer sees every caller (inlines, drops arguments, removes what
-//! nothing calls). Kept as they are: what the runtime's assembly names
-//! (the coroutine switch calls `mim_co_entry`), what WebAssembly exports to
-//! JavaScript, and weak definitions. What the code generator's declarations
-//! of runtime functions promise about memory is not kept on their calls
-//! (the rest is, `keep_call_promises`): some promise to
-//! touch only memory the program cannot see (`mim_loop_open`: a count of the
-//! runtime's), which stops being true once the runtime is in the module (the
-//! loops' spare lists were lost, `levenshtein` +41% instructions). The
-//! definitions' own attributes, inferred by LLVM, replace them, but for
-//! what it declares pure (`mim_heap`, this thread's heap): those stay calls,
-//! pure where they are made, fetched once and lifted out of loops as before
-//! (inlined, `mim_heap`'s first-use registration made it a thread-local
-//! lookup in every step of `utf8`'s loop). The
-//! runtime's functions follow
-//! the program's CPU and features (its target machine), not the ones the C
-//! compiler wrote into them, so nothing stops a call into them inlining.
+//! Prepared once per runtime (compiler version, target, flags), by
+//! [`prepare`]: the runtime's bitcode, its `static` functions and variables
+//! made hidden external symbols (`__mimrt_…`), is compiled into the
+//! runtime's object file, linked as before; and from it an import module
+//! is cut: the small functions without stack slots of their own, as
+//! `available_externally` (their bodies for inlining only, never emitted),
+//! the rest declarations. A build ([`link`]) reads only that small module,
+//! the linker takes from it what the program calls, and what is not
+//! inlined stays a call into the object file: a build optimises and
+//! compiles nothing of the runtime it does not inline (linking the whole
+//! runtime cost a one-line program 4% and `json` 14% more instructions to
+//! build).
+//!
+//! What the code generator's declarations of runtime functions promise
+//! about memory is not kept on their calls (the rest is,
+//! `keep_call_promises`): some promise to touch only memory the program
+//! cannot see (`mim_loop_open`: a count of the runtime's), which stops
+//! being true once the body is in the module (the loops' spare lists were
+//! lost, `levenshtein` +41% instructions). What it declares pure
+//! (`mim_heap`) stays a call, pure as declared, lifted out of loops
+//! (inlined, its first-use registration made it a thread-local lookup in
+//! every step of `utf8`'s loop). A function with stack slots of its own is
+//! not imported: inlined into a function that calls itself last, its slots
+//! stop that call from becoming a jump (`tail_loops` without the IR ran
+//! out of Linux's stack). The imported functions follow the program's CPU
+//! and features (its target machine), not the ones the C compiler wrote
+//! into them, so nothing stops a call into them inlining.
 
 use inkwell::llvm_sys::core as llc;
 use inkwell::llvm_sys::prelude::{LLVMModuleRef, LLVMValueRef};
-use inkwell::llvm_sys::{LLVMLinkage, LLVMVisibility, LLVMDLLStorageClass};
+use inkwell::llvm_sys::{LLVMLinkage, LLVMVisibility};
 use inkwell::module::Module;
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::path::Path;
 
+/// The most instructions an imported function has: about what LLVM's
+/// inliner takes at -O3 (a cost of 225), so what is imported is what can
+/// be inlined, and nothing more is read or optimised.
+const IMPORT_MAX: usize = 30;
+
+/// The import's format and choices: part of its file's name, so a cached
+/// one made by other rules is never read.
+pub const IMPORT_VERSION: &str = "i2-30";
+
 fn name_of(v: LLVMValueRef) -> String {
     let mut len = 0usize;
-    // SAFETY: `v` is a live global value; the name is copied at once
+    // SAFETY: `v` is a live value; the name is copied at once
     unsafe {
         let p = llc::LLVMGetValueName2(v, &mut len);
         if p.is_null() {
@@ -65,16 +79,12 @@ fn globals(m: LLVMModuleRef) -> Vec<LLVMValueRef> {
     out
 }
 
-/// Link the runtime's bitcode (`bc`) into `module`, keeping only what the
-/// program reaches. The runtime takes the module's target triple and data
-/// layout (the same target, as the C compiler names it).
-pub fn link(module: &Module, bc: &Path) -> Result<(), String> {
-    let dest = module.as_mut_ptr();
+/// A module read from a bitcode file into `ctx`; `lazy`: bodies read when
+/// first needed.
+unsafe fn read(ctx: inkwell::llvm_sys::prelude::LLVMContextRef, bc: &Path, lazy: bool) -> Result<LLVMModuleRef, String> {
     let path = CString::new(bc.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-    // SAFETY: plain LLVM C API calls on live objects; the runtime module is
-    // handed to the linker, which frees it, and never used after
+    // SAFETY: plain LLVM C API calls; the module owns the buffer after
     unsafe {
-        let ctx = llc::LLVMGetModuleContext(dest);
         let mut buf = std::ptr::null_mut();
         let mut msg = std::ptr::null_mut();
         if llc::LLVMCreateMemoryBufferWithContentsOfFile(path.as_ptr(), &mut buf, &mut msg) != 0 {
@@ -82,103 +92,312 @@ pub fn link(module: &Module, bc: &Path) -> Result<(), String> {
             llc::LLVMDisposeMessage(msg);
             return Err(format!("cannot read the runtime's bitcode {}: {why}", bc.display()));
         }
-        // (lazily: a body is read only when the linker takes its function;
-        // the module owns the buffer from here on)
-        let mut rt = std::ptr::null_mut();
-        if inkwell::llvm_sys::bit_reader::LLVMGetBitcodeModuleInContext2(ctx, buf, &mut rt) != 0 {
+        let mut m = std::ptr::null_mut();
+        let failed = if lazy {
+            inkwell::llvm_sys::bit_reader::LLVMGetBitcodeModuleInContext2(ctx, buf, &mut m)
+        } else {
+            let r = inkwell::llvm_sys::bit_reader::LLVMParseBitcodeInContext2(ctx, buf, &mut m);
+            llc::LLVMDisposeMemoryBuffer(buf);
+            r
+        };
+        if failed != 0 {
             return Err(format!("the runtime's bitcode {} cannot be read (built by another LLVM?)", bc.display()));
         }
-        // the program's target, so the two modules agree
-        llc::LLVMSetTarget(rt, llc::LLVMGetTarget(dest));
-        llc::LLVMSetDataLayout(rt, llc::LLVMGetDataLayoutStr(dest));
-        let mut asm_len = 0usize;
-        let asm_ptr = llc::LLVMGetModuleInlineAsm(rt, &mut asm_len);
-        let asm = if asm_ptr.is_null() { String::new() } else { String::from_utf8_lossy(std::slice::from_raw_parts(asm_ptr as *const u8, asm_len)).into_owned() };
-        let named_in_asm = |n: &str| {
-            asm.match_indices(n).any(|(k, _)| {
-                let after = asm[k + n.len()..].chars().next();
-                // (`_name` on Apple targets and 32-bit Windows)
-                let start = if asm[..k].ends_with('_') { k - 1 } else { k };
-                let before = asm[..start].chars().next_back();
-                let ident = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-                !ident(before) && !ident(after)
-            })
-        };
-        let fn_index = inkwell::llvm_sys::LLVMAttributeFunctionIndex;
-        let mut taken: HashSet<String> = HashSet::new();
-        let mut from_rt: HashSet<String> = HashSet::new();
-        let mut f = llc::LLVMGetFirstFunction(rt);
-        while !f.is_null() {
-            if llc::LLVMIsDeclaration(f) == 0 {
-                from_rt.insert(name_of(f));
-            }
-            for attr in ["target-cpu", "target-features", "tune-cpu"] {
-                llc::LLVMRemoveStringAttributeAtIndex(f, fn_index, attr.as_ptr() as *const _, attr.len() as u32);
-            }
-            f = llc::LLVMGetNextFunction(f);
-        }
-        for g in globals(rt) {
-            if llc::LLVMIsDeclaration(g) != 0 || llc::LLVMGetLinkage(g) != LLVMLinkage::LLVMExternalLinkage {
+        Ok(m)
+    }
+}
+
+/// From the runtime's bitcode as the C compiler wrote it (`raw`): the
+/// whole runtime with its `static`s made hidden external symbols
+/// (`promoted`, to compile into the runtime's object file) and the import
+/// module (`import`). Once per runtime; the driver caches the three.
+pub fn prepare(raw: &Path, promoted: &Path, import: &Path) -> Result<(), String> {
+    let fn_index = inkwell::llvm_sys::LLVMAttributeFunctionIndex;
+    // SAFETY: LLVM C API calls on a module of this function's own context
+    unsafe {
+        let ctx = llc::LLVMContextCreate();
+        let m = read(ctx, raw, false)?;
+        // `static`s: hidden external symbols, so an inlined body reaches
+        // the object file's own (one heap, one count), not a copy
+        for g in globals(m) {
+            let local = matches!(llc::LLVMGetLinkage(g), LLVMLinkage::LLVMInternalLinkage | LLVMLinkage::LLVMPrivateLinkage);
+            let is_fn = !llc::LLVMIsAFunction(g).is_null();
+            if !local || llc::LLVMIsDeclaration(g) != 0 || (!is_fn && llc::LLVMIsGlobalConstant(g) != 0) {
                 continue;
             }
             let name = name_of(g);
-            let export = "wasm-export-name";
-            let wasm_export = !llc::LLVMIsAFunction(g).is_null() && !llc::LLVMGetStringAttributeAtIndex(g, fn_index, export.as_ptr() as *const _, export.len() as u32).is_null();
-            if name.is_empty() || name.starts_with("llvm.") || wasm_export || named_in_asm(&name) {
+            if name.starts_with("llvm.") {
                 continue;
             }
-            llc::LLVMSetLinkage(g, LLVMLinkage::LLVMLinkOnceODRLinkage);
-            taken.insert(name);
+            let new = CString::new(format!("__mimrt_{}", if name.is_empty() { "anon" } else { &name })).map_err(|e| e.to_string())?;
+            llc::LLVMSetValueName2(g, new.as_ptr(), new.as_bytes().len());
+            llc::LLVMSetLinkage(g, LLVMLinkage::LLVMExternalLinkage);
+            llc::LLVMSetVisibility(g, LLVMVisibility::LLVMHiddenVisibility);
         }
-        keep_call_promises(dest, rt);
-        helpers_call_out(dest, &taken);
-        allocas_first(dest);
-        let pure = pure_calls(dest, &taken);
-        if inkwell::llvm_sys::linker::LLVMLinkModules2(dest, rt) != 0 {
-            return Err("linking the runtime's bitcode into the program failed".into());
+        let p = CString::new(promoted.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+        if inkwell::llvm_sys::bit_writer::LLVMWriteBitcodeToFile(m, p.as_ptr()) != 0 {
+            return Err(format!("cannot write {}", promoted.display()));
         }
-        keep_pure(dest, &pure);
-        // what the linker took: internal, seen whole by the optimizer
-        internalize(dest, &taken);
-        slots_out_of_line(dest, &from_rt);
+        // the import module: no assembly, constructors or kept lists (the
+        // object file has them), small functions as bodies to inline, the
+        // rest declarations
+        llc::LLVMSetModuleInlineAsm2(m, c"".as_ptr(), 0);
+        for name in [c"llvm.global_ctors", c"llvm.global_dtors", c"llvm.used", c"llvm.compiler.used"] {
+            let g = llc::LLVMGetNamedGlobal(m, name.as_ptr());
+            if !g.is_null() {
+                llc::LLVMDeleteGlobal(g);
+            }
+        }
+        let export = "wasm-export-name";
+        let mut f = llc::LLVMGetFirstFunction(m);
+        while !f.is_null() {
+            let next = llc::LLVMGetNextFunction(f);
+            if llc::LLVMIsDeclaration(f) == 0 {
+                let small = instructions(f) <= IMPORT_MAX;
+                let wasm_export = !llc::LLVMGetStringAttributeAtIndex(f, fn_index, export.as_ptr() as *const _, export.len() as u32).is_null();
+                let external = llc::LLVMGetLinkage(f) == LLVMLinkage::LLVMExternalLinkage;
+                if small && external && !wasm_export && !has_slots(f) && name_of(f) != "main" {
+                    for attr in ["target-cpu", "target-features", "tune-cpu"] {
+                        llc::LLVMRemoveStringAttributeAtIndex(f, fn_index, attr.as_ptr() as *const _, attr.len() as u32);
+                    }
+                    llc::LLVMSetLinkage(f, LLVMLinkage::LLVMAvailableExternallyLinkage);
+                } else {
+                    declaration_of(f);
+                }
+            }
+            f = next;
+        }
+        for g in globals(m) {
+            if llc::LLVMIsAGlobalVariable(g).is_null() || llc::LLVMIsDeclaration(g) != 0 {
+                continue;
+            }
+            match llc::LLVMGetLinkage(g) {
+                // (a variable: the object file's; a constant: its value, to fold)
+                LLVMLinkage::LLVMExternalLinkage if llc::LLVMIsGlobalConstant(g) == 0 => llc::LLVMSetInitializer(g, std::ptr::null_mut()),
+                LLVMLinkage::LLVMExternalLinkage => llc::LLVMSetLinkage(g, LLVMLinkage::LLVMAvailableExternallyLinkage),
+                _ => {}
+            }
+        }
+        prune(m);
+        // one small module for each function the program can call: it and
+        // the imported functions it calls, so a build reads only the ones
+        // it calls (the whole import module, read at every build, cost a
+        // one-line program 5% more instructions to build)
+        let roots: Vec<String> = globals(m).into_iter().filter(|&g| !llc::LLVMIsAFunction(g).is_null() && llc::LLVMGetLinkage(g) == LLVMLinkage::LLVMAvailableExternallyLinkage).map(name_of).filter(|n| n.starts_with("mim_")).collect();
+        let mut pack: Vec<(String, Vec<u8>)> = Vec::new();
+        for root in roots {
+            let c = llc::LLVMCloneModule(m);
+            let keep = closure(c, &root);
+            let mut f = llc::LLVMGetFirstFunction(c);
+            while !f.is_null() {
+                let next = llc::LLVMGetNextFunction(f);
+                if llc::LLVMGetLinkage(f) == LLVMLinkage::LLVMAvailableExternallyLinkage && !keep.contains(&name_of(f)) {
+                    declaration_of(f);
+                }
+                f = next;
+            }
+            prune(c);
+            let buf = inkwell::llvm_sys::bit_writer::LLVMWriteBitcodeToMemoryBuffer(c);
+            let bytes = std::slice::from_raw_parts(llc::LLVMGetBufferStart(buf) as *const u8, llc::LLVMGetBufferSize(buf)).to_vec();
+            llc::LLVMDisposeMemoryBuffer(buf);
+            llc::LLVMDisposeModule(c);
+            pack.push((root, bytes));
+        }
+        llc::LLVMDisposeModule(m);
+        llc::LLVMContextDispose(ctx);
+        // the pack: a count, then name, offset and length of each, then the modules
+        let mut head = Vec::new();
+        head.extend_from_slice(PACK_MAGIC);
+        head.extend_from_slice(&(pack.len() as u32).to_le_bytes());
+        let index_len: usize = pack.iter().map(|(n, _)| 4 + n.len() + 16).sum();
+        let mut off = (head.len() + index_len) as u64;
+        for (n, b) in &pack {
+            head.extend_from_slice(&(n.len() as u32).to_le_bytes());
+            head.extend_from_slice(n.as_bytes());
+            head.extend_from_slice(&off.to_le_bytes());
+            head.extend_from_slice(&(b.len() as u64).to_le_bytes());
+            off += b.len() as u64;
+        }
+        for (_, b) in &pack {
+            head.extend_from_slice(b);
+        }
+        std::fs::write(import, head).map_err(|e| format!("cannot write {}: {e}", import.display()))?;
     }
     Ok(())
 }
 
-/// What the linker took from the runtime (`taken`): internal.
-fn internalize(m: LLVMModuleRef, taken: &HashSet<String>) {
-    // SAFETY: changing the linkage of a live module's globals
+const PACK_MAGIC: &[u8] = b"MIMRTIX1";
+
+/// What nothing in a module uses, gone (declarations, local symbols, and
+/// imported functions not named `mim_`, which the program never calls).
+unsafe fn prune(m: LLVMModuleRef) {
+    // SAFETY: deleting unused globals of a live module
     unsafe {
-        for g in globals(m) {
-            if llc::LLVMIsDeclaration(g) == 0 && llc::LLVMGetLinkage(g) == LLVMLinkage::LLVMLinkOnceODRLinkage && taken.contains(&name_of(g)) {
-                llc::LLVMSetLinkage(g, LLVMLinkage::LLVMInternalLinkage);
-                llc::LLVMSetVisibility(g, LLVMVisibility::LLVMDefaultVisibility);
-                llc::LLVMSetDLLStorageClass(g, LLVMDLLStorageClass::LLVMDefaultStorageClass);
+        loop {
+            let mut gone = false;
+            for g in globals(m) {
+                let linkage = llc::LLVMGetLinkage(g);
+                let local = matches!(linkage, LLVMLinkage::LLVMInternalLinkage | LLVMLinkage::LLVMPrivateLinkage);
+                let inner = linkage == LLVMLinkage::LLVMAvailableExternallyLinkage && !name_of(g).starts_with("mim_");
+                if llc::LLVMGetFirstUse(g).is_null() && (llc::LLVMIsDeclaration(g) != 0 || local || inner) {
+                    if llc::LLVMIsAFunction(g).is_null() {
+                        llc::LLVMDeleteGlobal(g);
+                    } else {
+                        llc::LLVMDeleteFunction(g);
+                    }
+                    gone = true;
+                }
+            }
+            if !gone {
+                break;
             }
         }
     }
 }
 
-/// A runtime function (`from_rt`, by name) with stack slots of its own (a
-/// buffer for an error's message, a value whose address it hands on) kept
-/// from inlining: inlined into a function that calls itself last, its
-/// slots stop that call from becoming a jump, and the recursion runs out
-/// of stack (`tail_loops` without the IR, on Linux's 8 MB stack). The
-/// runtime's fast paths have none; their error paths are functions of
-/// their own (`obj_check`), so the fast path still inlines.
-fn slots_out_of_line(m: LLVMModuleRef, from_rt: &HashSet<String>) {
-    // SAFETY: adding an attribute to a live module's functions
+/// The imported functions `root` calls, itself included, all the way down.
+unsafe fn closure(m: LLVMModuleRef, root: &str) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    let mut todo = vec![root.to_string()];
+    // SAFETY: walking a live module's functions
     unsafe {
-        let ctx = llc::LLVMGetModuleContext(m);
-        let noinline = llc::LLVMCreateEnumAttribute(ctx, llc::LLVMGetEnumAttributeKindForName(c"noinline".as_ptr(), 8), 0);
-        let mut f = llc::LLVMGetFirstFunction(m);
+        while let Some(n) = todo.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            let Ok(cn) = CString::new(n) else { continue };
+            let f = llc::LLVMGetNamedFunction(m, cn.as_ptr());
+            if f.is_null() || llc::LLVMIsDeclaration(f) != 0 {
+                continue;
+            }
+            let mut bb = llc::LLVMGetFirstBasicBlock(f);
+            while !bb.is_null() {
+                let mut i = llc::LLVMGetFirstInstruction(bb);
+                while !i.is_null() {
+                    for k in 0..llc::LLVMGetNumOperands(i).max(0) as u32 {
+                        let o = llc::LLVMGetOperand(i, k);
+                        if !o.is_null() && !llc::LLVMIsAFunction(o).is_null() && llc::LLVMGetLinkage(o) == LLVMLinkage::LLVMAvailableExternallyLinkage {
+                            todo.push(name_of(o));
+                        }
+                    }
+                    i = llc::LLVMGetNextInstruction(i);
+                }
+                bb = llc::LLVMGetNextBasicBlock(bb);
+            }
+        }
+    }
+    seen
+}
+
+/// A function's instructions, all its blocks.
+unsafe fn instructions(f: LLVMValueRef) -> usize {
+    let mut n = 0;
+    // SAFETY: walking a live, defined function
+    unsafe {
+        let mut bb = llc::LLVMGetFirstBasicBlock(f);
+        while !bb.is_null() {
+            let mut i = llc::LLVMGetFirstInstruction(bb);
+            while !i.is_null() {
+                n += 1;
+                i = llc::LLVMGetNextInstruction(i);
+            }
+            bb = llc::LLVMGetNextBasicBlock(bb);
+        }
+    }
+    n
+}
+
+/// `f` made a declaration: a new function of its type and attributes takes
+/// its uses and name, and `f` goes.
+unsafe fn declaration_of(f: LLVMValueRef) {
+    use inkwell::llvm_sys::LLVMAttributeFunctionIndex as FN;
+    // SAFETY: replacing a live function of a live module
+    unsafe {
+        let m = llc::LLVMGetGlobalParent(f);
+        let name = CString::new(name_of(f)).unwrap_or_default();
+        let ty = llc::LLVMGlobalGetValueType(f);
+        let d = llc::LLVMAddFunction(m, c"".as_ptr(), ty);
+        for idx in std::iter::once(FN).chain(0..=llc::LLVMCountParams(f)) {
+            let n = llc::LLVMGetAttributeCountAtIndex(f, idx) as usize;
+            let mut list = vec![std::ptr::null_mut(); n];
+            if n > 0 {
+                llc::LLVMGetAttributesAtIndex(f, idx, list.as_mut_ptr());
+            }
+            for a in list {
+                llc::LLVMAddAttributeAtIndex(d, idx, a);
+            }
+        }
+        llc::LLVMSetFunctionCallConv(d, llc::LLVMGetFunctionCallConv(f));
+        llc::LLVMSetVisibility(d, llc::LLVMGetVisibility(f));
+        llc::LLVMReplaceAllUsesWith(f, d);
+        llc::LLVMDeleteFunction(f);
+        llc::LLVMSetValueName2(d, name.as_ptr(), name.as_bytes().len());
+    }
+}
+
+/// Link the runtime's import module (`bc`, from [`prepare`]) into
+/// `module`: the linker takes the bodies the program calls, for inlining.
+/// The runtime takes the module's target triple and data layout (the same
+/// target, as the C compiler names it).
+pub fn link(module: &Module, bc: &Path) -> Result<(), String> {
+    let pack = std::fs::read(bc).map_err(|e| format!("cannot read the runtime's import {}: {e}", bc.display()))?;
+    let bad = || format!("the runtime's import {} is damaged", bc.display());
+    if !pack.starts_with(PACK_MAGIC) {
+        return Err(bad());
+    }
+    let u32_at = |o: usize| pack.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    let u64_at = |o: usize| pack.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize);
+    let mut index: std::collections::HashMap<&str, (usize, usize)> = std::collections::HashMap::new();
+    let mut at = PACK_MAGIC.len();
+    let count = u32_at(at).ok_or_else(bad)?;
+    at += 4;
+    for _ in 0..count {
+        let n = u32_at(at).ok_or_else(bad)?;
+        let name = pack.get(at + 4..at + 4 + n).and_then(|b| std::str::from_utf8(b).ok()).ok_or_else(bad)?;
+        let (off, len) = (u64_at(at + 4 + n).ok_or_else(bad)?, u64_at(at + 12 + n).ok_or_else(bad)?);
+        if off + len > pack.len() {
+            return Err(bad());
+        }
+        index.insert(name, (off, len));
+        at += 20 + n;
+    }
+    let dest = module.as_mut_ptr();
+    // SAFETY: plain LLVM C API calls on live objects; each runtime module is
+    // handed to the linker, which frees it, and never used after
+    unsafe {
+        // the runtime functions the program declares that can be imported
+        let mut wanted = Vec::new();
+        let mut f = llc::LLVMGetFirstFunction(dest);
         while !f.is_null() {
-            if llc::LLVMIsDeclaration(f) == 0 && from_rt.contains(&name_of(f)) && has_slots(f) {
-                llc::LLVMAddAttributeAtIndex(f, inkwell::llvm_sys::LLVMAttributeFunctionIndex, noinline);
+            if llc::LLVMIsDeclaration(f) != 0 && let Some(&(off, len)) = index.get(name_of(f).as_str()) {
+                wanted.push((name_of(f), off, len));
             }
             f = llc::LLVMGetNextFunction(f);
         }
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let taken: HashSet<String> = wanted.iter().map(|w| w.0.clone()).collect();
+        keep_call_promises(dest, &taken);
+        helpers_call_out(dest, &taken);
+        allocas_first(dest);
+        let pure = pure_calls(dest, &taken);
+        let ctx = llc::LLVMGetModuleContext(dest);
+        for (_, off, len) in wanted {
+            let buf = llc::LLVMCreateMemoryBufferWithMemoryRangeCopy(pack[off..].as_ptr() as *const _, len, c"mimrt".as_ptr());
+            let mut rt = std::ptr::null_mut();
+            if inkwell::llvm_sys::bit_reader::LLVMGetBitcodeModuleInContext2(ctx, buf, &mut rt) != 0 {
+                return Err(bad());
+            }
+            llc::LLVMSetTarget(rt, llc::LLVMGetTarget(dest));
+            llc::LLVMSetDataLayout(rt, llc::LLVMGetDataLayoutStr(dest));
+            if inkwell::llvm_sys::linker::LLVMLinkModules2(dest, rt) != 0 {
+                return Err("linking the runtime's bitcode into the program failed".into());
+            }
+        }
+        keep_pure(dest, &pure);
     }
+    Ok(())
 }
 
 /// Whether a function's entry block makes a stack slot.
@@ -302,11 +521,10 @@ unsafe fn keep_pure(m: LLVMModuleRef, pure: &[(String, Vec<inkwell::llvm_sys::pr
 /// the call is not inlined (`tree` +13% instructions without them). Not
 /// what it reads and writes (`memory`): see the module's comment. (On the
 /// calls only: on the definition they would bind its body too.)
-unsafe fn keep_call_promises(dest: LLVMModuleRef, rt: LLVMModuleRef) {
+unsafe fn keep_call_promises(dest: LLVMModuleRef, defined: &HashSet<String>) {
     use inkwell::llvm_sys::LLVMAttributeFunctionIndex as FN;
     // SAFETY: walking and changing live modules' functions and calls
     unsafe {
-        let defined: HashSet<String> = globals(rt).into_iter().filter(|&g| !llc::LLVMIsAFunction(g).is_null() && llc::LLVMIsDeclaration(g) == 0).map(name_of).collect();
         let mut f = llc::LLVMGetFirstFunction(dest);
         while !f.is_null() {
             let next = llc::LLVMGetNextFunction(f);

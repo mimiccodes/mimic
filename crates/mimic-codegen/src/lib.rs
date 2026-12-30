@@ -41,7 +41,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 mod assoc;
-mod rtlink;
+pub mod rtlink;
 mod forkjoin;
 mod ir;
 mod owned;

@@ -22,6 +22,7 @@ fn main() {
     println!("cargo:rustc-env=MIMIC_COMMIT={commit}");
     println!("cargo:rustc-env=MIMIC_LLVM_VERSION={llvm}");
     manual(root);
+    runtime_hash(root);
     // macOS: `mimic` exports `main` and nothing else. Exported, the LLVM
     // inside it (some 58,000 symbols, thousands of them weak C++ definitions)
     // had the loader look each weak one up in every library at every start:
@@ -54,4 +55,26 @@ fn manual(root: &str) {
     let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("manual.rs");
     let code = format!("/// (path under docs/, text)\npub const PAGES: &[(&str, &str)] = &[\n{}];\n", pages.concat());
     std::fs::write(out, code).unwrap();
+}
+
+/// The runtime's sources (the files the driver embeds), hashed once here:
+/// part of the key of the runtime cached for each target and set of flags.
+/// Hashed at every build instead, they cost about 10 ms of a one-line
+/// program's 0.3 s.
+fn runtime_hash(root: &str) {
+    let dir = std::path::Path::new(root).join("runtime");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "c" || e == "h")).collect();
+    files.push(dir.join("third_party").join("wepoll.c"));
+    files.sort();
+    for f in files {
+        println!("cargo:rerun-if-changed={}", f.display());
+        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        for b in name.bytes().chain(std::fs::read(&f).unwrap_or_default()) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    println!("cargo:rustc-env=MIMIC_RUNTIME_HASH={h:016x}");
 }
