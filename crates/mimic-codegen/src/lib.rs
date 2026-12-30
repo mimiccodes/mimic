@@ -63,6 +63,7 @@ mod regs;
 mod hoist;
 mod guard;
 mod tape;
+mod bases;
 mod memo;
 pub mod tonet;
 
@@ -827,6 +828,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // reads and writes of lists in registers at running indices
         // (tape.rs): their lists in a stack slot where they can be
         cg.lower_tapes(true, "function(instcombine<no-verify-fixpoint>,simplifycfg)", &tm)?;
+        // the first elements' addresses of lists read in loops, as values
+        // of their own for the code generator (bases.rs)
+        cg.opaque_list_bases()?;
     } else {
         // (every other function is left as written: `optnone`, which these
         // passes skip, so the debugger finds its variables where they are)
@@ -1829,7 +1833,9 @@ const LEND_SHORT: u64 = 64;
 /// Whether LLVM is told a fact the compiler has proved about lists:
 /// "range", a length's range (`len_ranges`); "header", a new list's kind
 /// and length (`known_header`); "tape", a stack slot of a list in
-/// registers apart from the heap (tape.rs). `MIMIC_LLVM_FACTS=0`: none,
+/// registers apart from the heap (tape.rs); "bases", a list's first
+/// element's address read in a loop as a value of its own (bases.rs).
+/// `MIMIC_LLVM_FACTS=0`: none,
 /// to compare; a list of names (`range,tape`): only those.
 pub(crate) fn facts_on(name: &str) -> bool {
     static ON: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
