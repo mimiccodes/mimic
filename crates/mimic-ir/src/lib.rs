@@ -467,6 +467,10 @@ fn owned_region(f: &Function, r: &Region) -> Result<(), String> {
     Ok(())
 }
 
+/// What stops `xs ↑ n` and `xs ↓ n` when `n` is the smallest i64, whose
+/// absolute value does not fit (the runtime's `count_size` says the same).
+pub const COUNT_MIN: &str = "take/drop: a count of -9223372036854775808 (the smallest i64) has no size: its absolute value does not fit in an i64";
+
 pub mod append;
 pub mod assoc;
 pub mod copies;

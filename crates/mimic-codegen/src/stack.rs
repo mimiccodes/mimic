@@ -270,15 +270,16 @@ impl<'ctx> Cg<'ctx, '_> {
         // runtime's own condition)
         let nonempty = self.b.build_int_compare(IntPredicate::SGE, last, i64t.const_zero(), "").s()?;
         let kept_side = self.b.build_int_compare(IntPredicate::NE, len, i64t.const_int(129, false), "").s()?;
-        // (a list of references into a smaller pool (pool_room), once: the
-        // runtime records its pool's room, so the block goes back to that
-        // pool when freed, not to the smaller one)
+        // (a list of eight-byte elements, references or numbers, into a
+        // smaller pool (pool_room), once: the runtime records its pool's
+        // room, so the block goes back to that pool when freed, not to the
+        // smaller one)
         let desc = self.header(xs, 4, self.ptr.into(), "room")?.into_pointer_value();
         let known = self.b.build_is_not_null(desc, "").s()?;
         let had = self.pool_room(self.b.build_int_mul(len, i64t.const_int(8, false), "").s()?)?;
         let has = self.pool_room(self.b.build_int_mul(last, i64t.const_int(8, false), "").s()?)?;
         let edge = self.b.build_int_compare(IntPredicate::NE, had, has, "").s()?;
-        let edge = self.b.build_and(self.b.build_and(edge, handles, "").s()?, self.b.build_not(known, "").s()?, "").s()?;
+        let edge = self.b.build_and(edge, self.b.build_not(known, "").s()?, "").s()?;
         let kept_side = self.b.build_and(kept_side, self.b.build_not(edge, "").s()?, "").s()?;
         let go = self.b.build_and(self.b.build_and(one_off, eight, "").s()?, self.b.build_and(nonempty, kept_side, "").s()?, "").s()?;
         self.b.build_conditional_branch(go, fast, slow).s()?;
