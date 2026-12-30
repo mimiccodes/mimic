@@ -45,7 +45,10 @@ The gate: each benchmark is built with both compilers and timed with
 each in turn (old, new, old, new, …), on one core and on all, so both
 meet the same machine and the same moment. A new time worse than the old
 by more than the benchmark's tolerance is measured twice more and fails
-if it is worse in 2 of the 3. The tolerance is twice the noise measured
+if it is worse in 2 of the 3, and again later in the run. On Linux, where
+`perf stat` counts, "worse" also needs the instructions or the cycles
+over the tolerance (wall time alone is reported as "noise?" and does not
+fail); on macOS and Windows, which have no perf, the retests are the check. The tolerance is twice the noise measured
 for the benchmark on this platform (bench/noise/), at least 5% and at
 most 25%. Comparing with numbers recorded on another run does not work on
 shared machines: a CI job gets a different machine each time. --inject
@@ -737,6 +740,69 @@ def lowest(key: str) -> float:
     return 0.15 if key == "mimic-all" and platform_id() == "macos-arm64" else LOWEST
 
 
+PERF_EVENTS = ("instructions", "cycles", "cache-misses")
+
+
+def perf_parse(text: str) -> dict:
+    """{event: count} from `perf stat -x,` output; an event that was not
+    counted is left out."""
+    out = {}
+    for line in text.splitlines():
+        f = line.split(",")
+        if len(f) > 2 and f[0].strip().isdigit():
+            out[f[2].split(":")[0]] = int(f[0])
+    return out
+
+
+def perf_usable() -> bool:
+    """Whether `perf stat` counts hardware events here (Linux with perf
+    installed and permitted; many virtual machines have no counters)."""
+    if not sys.platform.startswith("linux") or not shutil.which("perf"):
+        return False
+    try:
+        p = subprocess.run(["perf", "stat", "-x,", "-e", "instructions,cycles", "--", "true"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    got = perf_parse(p.stderr)
+    return p.returncode == 0 and got.get("instructions", 0) > 0 and got.get("cycles", 0) > 0
+
+
+def perf_counters(exe: Path, env: dict, times: int = 2) -> dict | None:
+    """The least of each counter over `times` runs of `exe`, or None when
+    perf cannot count here."""
+    best: dict = {}
+    for _ in range(times):
+        try:
+            p = subprocess.run(["perf", "stat", "-x,", "-e", ",".join(PERF_EVENTS), "--", str(exe)], capture_output=True, text=True, env={**os.environ, **env}, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        got = perf_parse(p.stderr)
+        if "instructions" not in got or "cycles" not in got:
+            return None
+        for k, v in got.items():
+            best[k] = min(best.get(k, v), v)
+    return best
+
+
+# On Linux with working counters the gate flags a benchmark only when the
+# instructions or the cycles are over its tolerance too (wall time alone is
+# runner noise). Set by gate(); the counters of the latest pair() for each
+# (benchmark, key): {"instructions": (old, new), ...}.
+USE_PERF = False
+COUNTERS: dict = {}
+
+
+def counter_view(name: str, key: str, tol: float) -> tuple[bool | None, str]:
+    """Whether the latest measurement's counters show a slowdown beyond
+    `tol` (None: not measured), and a short text of them."""
+    c = COUNTERS.get((name, key))
+    if not c:
+        return None, ""
+    ratios = {e: n / o for e, (o, n) in c.items() if o}
+    text = ", ".join(f"{e.replace('instructions', 'instr').replace('cache-misses', 'misses')} {(r - 1) * 100:+.0f}%" for e, r in ratios.items())
+    return any(ratios.get(e, 0) > 1 + tol for e in ("instructions", "cycles")), text
+
+
 def build_with(compiler: Path, src: Path, env: dict, side: str) -> Path:
     """The program built by `compiler`, copied to its own name (both
     compilers build to the same place)."""
@@ -785,53 +851,82 @@ def pair(b: Path, old: Path, new: Path, runs: int, inject: bool) -> dict:
                 # SPAN seconds: the best of 3 runs of 50 ms still moved 20%
                 want = max(runs, min(MOST_RUNS, math.ceil(SPAN / max(min(best), 1e-3))))
         out[key] = tuple(best)
+        COUNTERS.pop((b.name, key), None)
+        if USE_PERF and not load and best[0] < float("inf") and best[1] > (1 + tolerance(b.name, key)[0]) * best[0]:
+            # wall time says slower: what do the counters say?
+            old_c, new_c = perf_counters(exes[0], env), perf_counters(exes[1], env)
+            if old_c and new_c:
+                COUNTERS[(b.name, key)] = {e: (old_c[e], new_c[e]) for e in new_c if e in old_c}
     return out
 
 
 def gate(benches, old: Path, runs: int, inject: bool) -> int:
     """Mimic as built here against the mimic at `old`, benchmark by
     benchmark on this machine; slower beyond the tolerance in 2 of 3
-    measurements, and again in 2 of 3 at the end of the run, fails. Writes bench/gate.md; returns the exit code."""
+    measurements, and again in 2 of 3 at the end of the run, fails. Where
+    perf counts (Linux), a measurement is slower only if the instructions or
+    the cycles are over the tolerance too; wall time alone is "noise?".
+    Writes bench/gate.md; returns the exit code."""
+    global USE_PERF
     new = Path(mimic_exe())
     if not old.exists():
         print(f"error: no mimic at {old}", file=sys.stderr)
         return 2
+    USE_PERF = perf_usable()
     title = "the new side built without the optimizer" if inject else f"against {old}"
-    lines = [f"## Speed gate ({platform_id()}, {title})", "", "| Benchmark | | Before | After | Change | Tolerance | |", "|---|---|---|---|---|---|---|"]
-    failed, faster, suspects = [], [], []
+    how = "wall time confirmed by perf counters (instructions or cycles over the tolerance)" if USE_PERF else "wall time, confirmed again later (no perf counters here)"
+    lines = [f"## Speed gate ({platform_id()}, {title})", "", f"Slower means: {how}.", "", "| Benchmark | | Before | After | Change | Tolerance | Counters | |", "|---|---|---|---|---|---|---|---|"]
+
+    def measure(b: Path, key: str, tol: float, runs: int):
+        """(old, new, slower): slower is wall time over the tolerance and,
+        when the counters were measured, they too (None: wall time alone,
+        the counters unmeasured)."""
+        o, n = pair(b, old, new, runs, inject)[key]
+        over = n / o > 1 + tol
+        counted, text = counter_view(b.name, key, tol)
+        return o, n, over and counted is not False, over, text
+
+    failed, faster, suspects, noisy = [], [], [], []
     for b in benches:
         if not (b / "main.mim").exists():
             continue
         print(f"  {b.name}", flush=True)
         got = pair(b, old, new, runs, inject)
         if isinstance(got, str):
-            lines.append(f"| {b.name} | | | | | | {got} |")
+            lines.append(f"| {b.name} | | | | | | | {got} |")
             continue
         for key, (t_old, t_new) in got.items():
             where = "1 core" if key == "mimic" else "all cores"
             tol, gated = tolerance(b.name, key)
             change = t_new / t_old
+            counted, text = counter_view(b.name, key, tol)
             verdict = "ok"
             if change > 1 + tol and not gated:
                 verdict = "too noisy to gate here"
             elif change > 1 + tol:
                 # measured twice more, with more runs: worse in 2 of 3 fails
-                again = [pair(b, old, new, runs + 2, inject)[key] for _ in range(2)]
-                worse = 1 + sum(n / o > 1 + tol for o, n in again)
-                change = sorted([change, *(n / o for o, n in again)])[1]
-                verdict = "**slower**" if worse >= 2 else "ok (noise)"
+                again = [measure(b, key, tol, runs + 2) for _ in range(2)]
+                worse = (counted is not False) + sum(m[2] for m in again)
+                wall = 1 + sum(m[3] for m in again)
+                change = sorted([change, *(m[1] / m[0] for m in again)])[1]
                 if worse >= 2:
+                    verdict = "**slower**"
                     # confirmed at the end of the run, minutes later
                     suspects.append((b, key, tol, where, len(lines)))
+                elif wall >= 2:
+                    verdict = "noise? (wall time only, counters within tolerance)"
+                    noisy.append(f"{b.name} ({where})")
+                else:
+                    verdict = "ok (noise)"
             elif change < 1 - tol:
                 verdict = "faster"
                 faster.append(f"{b.name} ({where})")
             limit = f"{tol * 100:.0f}%" if gated else "not gated"
             if t_old == float("inf"):
                 cap = max(OLD_CAP, OLD_TIMES * t_new)
-                lines.append(f"| {b.name} | {where} | over {cap:.0f} s | {t_new:.3f} s | over {cap / t_new:.0f}× faster | {limit} | {verdict} |")
+                lines.append(f"| {b.name} | {where} | over {cap:.0f} s | {t_new:.3f} s | over {cap / t_new:.0f}× faster | {limit} | | {verdict} |")
                 continue
-            lines.append(f"| {b.name} | {where} | {t_old:.3f} s | {t_new:.3f} s | {(change - 1) * 100:+.0f}% | {limit} | {verdict} |")
+            lines.append(f"| {b.name} | {where} | {t_old:.3f} s | {t_new:.3f} s | {(change - 1) * 100:+.0f}% | {limit} | {text} | {verdict} |")
     # A benchmark slower here is measured 3 times more once every other has
     # run, minutes later: it fails only if slower in 2 of those 3 too. The
     # shared machines (macOS above all) slow down for a while now and then,
@@ -844,20 +939,23 @@ def gate(benches, old: Path, runs: int, inject: bool) -> int:
             failed.append(f"{b.name} ({where})")
             continue
         print(f"  {b.name} ({where}) again", flush=True)
-        later = [pair(b, old, new, runs + 2, inject)[key] for _ in range(3)]
-        worse = sum(n / o > 1 + tol for o, n in later)
-        mid = sorted(n / o for o, n in later)[1]
+        later = [measure(b, key, tol, runs + 2) for _ in range(3)]
+        worse = sum(m[2] for m in later)
+        mid = sorted(m[1] / m[0] for m in later)[1]
         if worse >= 2:
             failed.append(f"{b.name} ({where})")
             lines[at] = lines[at].replace("| **slower** |", f"| **slower** (again later: {(mid - 1) * 100:+.0f}%) |")
         else:
+            noisy.append(f"{b.name} ({where})")
             lines[at] = lines[at].replace("| **slower** |", f"| ok (noise: {(mid - 1) * 100:+.0f}% later) |")
     lines.append("")
     if failed:
         lines.append(f"**Slower:** {', '.join(failed)}.")
+    if noisy:
+        lines.append(f"Noise? (over the tolerance in wall time only, not failing): {', '.join(noisy)}.")
     if faster:
         lines.append(f"Faster: {', '.join(faster)}.")
-    if not failed and not faster:
+    if not failed and not faster and not noisy:
         lines.append("Every benchmark is within its tolerance.")
     (HERE / "gate.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n" + "\n".join(lines))
