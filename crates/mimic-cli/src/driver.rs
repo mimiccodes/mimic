@@ -1555,10 +1555,11 @@ pub fn runtime_object(tc: &Toolchain, target: &Target, release: bool, cpu: Optio
     runtime_build(tc, target, release, cpu, frame_pointers, false)
 }
 
-/// Whether a build links the runtime's small functions, as LLVM bitcode,
-/// into the program's module to inline them (rtlink.rs in the code
-/// generator): `MIMIC_RT_BITCODE=0` leaves every call into the runtime a
-/// call, as before 0.4.9.
+/// Whether a release build links the runtime's LLVM bitcode into the
+/// program's module, optimised with it (rtlink.rs in the code generator):
+/// `MIMIC_RT_BITCODE=0` links the runtime's object file afterwards instead,
+/// as before 0.4.9. Debug builds and `mimic run` (which builds for debug)
+/// always link the object file: they are built for speed of building.
 pub fn runtime_bitcode_on() -> bool {
     !std::env::var("MIMIC_RT_BITCODE").is_ok_and(|v| v == "0")
 }
@@ -1629,45 +1630,18 @@ fn runtime_build(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&st
     let dir = packages::cache_dir().join("runtime");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let obj = dir.join(format!("mimic_rt-{}-{key:016x}.{}", target.name(), if bitcode { "bc" } else { "o" }));
-    let import = obj.with_extension(format!("{}.import.bc", mimic_codegen::rtlink::IMPORT_VERSION));
-    if bitcode && import.is_file() && prepared_object(&import).is_file() {
-        return Ok(import);
-    }
-    if !obj.is_file() {
-        // each runtime version gets its own directory: mimic_rt.c #includes mimic_net.c
-        let src_dir = runtime_sources(&dir, key)?;
-        let src = src_dir.join("mimic_rt.c");
-        let tmp = mimic_toolchain::jobs::temp_beside(&obj);
-        let mut c = toolchain::cc(tc, target);
-        c.args(&flags).arg(&src).arg("-o").arg(&tmp);
-        run_tool(c, "compiling the mimic runtime")?;
-        fs::rename(&tmp, &obj).map_err(|e| e.to_string())?;
-    }
-    if !bitcode {
+    if obj.is_file() {
         return Ok(obj);
     }
-    // once per runtime: its `static`s made hidden symbols, compiled into
-    // the object file the program links, and the small functions cut out
-    // for inlining (rtlink.rs in the code generator)
-    let promoted = mimic_toolchain::jobs::temp_beside(&obj.with_extension("promoted.bc"));
-    let import_tmp = mimic_toolchain::jobs::temp_beside(&import);
-    mimic_codegen::rtlink::prepare(&obj, &promoted, &import_tmp)?;
-    let rt_obj = prepared_object(&import);
-    let tmp = mimic_toolchain::jobs::temp_beside(&rt_obj);
+    // each runtime version gets its own directory: mimic_rt.c #includes mimic_net.c
+    let src_dir = runtime_sources(&dir, key)?;
+    let src = src_dir.join("mimic_rt.c");
+    let tmp = mimic_toolchain::jobs::temp_beside(&obj);
     let mut c = toolchain::cc(tc, target);
-    // (the C compiler's flags but those for C sources)
-    c.args(flags.iter().filter(|f| *f != "-emit-llvm" && !f.starts_with("-D") && !f.starts_with("-I"))).arg("-x").arg("ir").arg(&promoted).arg("-o").arg(&tmp);
+    c.args(&flags).arg(&src).arg("-o").arg(&tmp);
     run_tool(c, "compiling the mimic runtime")?;
-    let _ = fs::remove_file(&promoted);
-    fs::rename(&tmp, &rt_obj).map_err(|e| e.to_string())?;
-    fs::rename(&import_tmp, &import).map_err(|e| e.to_string())?;
-    Ok(import)
-}
-
-/// The runtime's object file prepared with an import module (`import`).
-fn prepared_object(import: &Path) -> PathBuf {
-    // (`….<version>.import.bc` → `….rt.o`)
-    import.with_extension("").with_extension("").with_extension("rt.o")
+    fs::rename(&tmp, &obj).map_err(|e| e.to_string())?;
+    Ok(obj)
 }
 
 /// The runtime's sources for one version, written once. A finished
@@ -2306,8 +2280,8 @@ fn codegen_and_link(
     let mut clock = Phases::new();
     let tc = toolchain::select(target);
     clock.mark("toolchain");
-    // an executable's release build: the runtime's small functions as
-    // bitcode, to inline (rtlink.rs; libraries link the runtime as before)
+    // an executable's release build: the whole runtime as bitcode, optimised
+    // with the program (libraries and debug builds link its object file)
     let runtime_bc = match &tc {
         Ok(tc) if is_exe && profile.release && profile.opt > 0 && !profile.coverage && runtime_bitcode_on() => {
             Some(runtime_build(tc, target, profile.release, profile.cpu.as_deref(), profile.frame_pointers, true)?)
@@ -2359,17 +2333,18 @@ fn codegen_and_link(
         }
         Err(why) => return Err(why),
     };
-    // (with an import module: the object file prepared with it)
-    let rt = match &runtime_bc {
-        Some(import) => prepared_object(import),
-        None => runtime_object(&tc, target, profile.release, profile.cpu.as_deref(), profile.frame_pointers)?,
+    // (the runtime is in the program's object already when it went in as bitcode)
+    let rt = match runtime_bc {
+        Some(_) => None,
+        None => Some(runtime_object(&tc, target, profile.release, profile.cpu.as_deref(), profile.frame_pointers)?),
     };
     clock.mark("runtime object");
     let c_objects = compile_c_sources(input, &program.c_sources, &header_dirs(input, None), &tc, target, profile, &dir)?;
     clock.mark("C sources");
     if is_exe {
         let exe = dir.join(format!("{name}{}", target.exe_suffix()));
-        let mut objects = vec![obj, rt];
+        let mut objects = vec![obj];
+        objects.extend(rt);
         objects.extend(parts);
         objects.extend(c_objects);
         objects.extend(toolchain::static_tls(&tc).map(|t| t.lib));
@@ -2384,7 +2359,8 @@ fn codegen_and_link(
         let _ = mimic_toolchain::jobs::write_atomic(&stamp, key.as_bytes());
         Ok(Artifact { path: exe, kind: ArtifactKind::Executable, note: None })
     } else {
-        let mut members = vec![obj, rt];
+        let mut members = vec![obj];
+        members.extend(rt);
         members.extend(parts);
         members.extend(c_objects);
         if profile.shared {
