@@ -668,6 +668,8 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
             // (Windows' default is 1 MB): deep recursion the net cannot take
             // over (a function giving back a list) runs on it
             c.arg("ld.lld").args(["-m", m.emulation()]).args(["--subsystem", "console", "--stack", "536870912"]).arg("--gc-sections");
+            // no link time in the header: the same program, the same bytes
+            c.arg("--no-insert-timestamp");
             // release: no debug sections (MinGW's libraries carry DWARF,
             // 236 KB of a 372 KB hello world; Linux and macOS release
             // binaries never had it). The symbols stay: `mimic profile`
@@ -754,7 +756,7 @@ pub fn link_shared(tc: &Toolchain, target: &Target, job: &LinkJob, exports: &[St
             let implib = job.output.with_file_name(format!("lib{stem}.dll.a"));
             let lib = m.lib();
             let mut c = Command::new(self_exe());
-            c.arg("ld.lld").args(["-m", m.emulation()]).arg("--shared").args(["--subsystem", "console"]).arg("--gc-sections");
+            c.arg("ld.lld").args(["-m", m.emulation()]).arg("--shared").args(["--subsystem", "console"]).arg("--gc-sections").arg("--no-insert-timestamp");
             c.arg("-o").arg(job.output).arg(format!("--out-implib={}", implib.display()));
             c.arg(lib.join("dllcrt2.o")).arg(lib.join("crtbegin.o")).args(job.objects).arg(def);
             c.arg(format!("-L{}", lib.display()));

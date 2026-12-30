@@ -1,0 +1,1 @@
+Read in: crates/mimic-toolchain/src/lib.rs (a number: how many threads write a build's machine code, its parts compiled at once; 1: one after the other; unset: one per core. The objects are the same whatever it is)
