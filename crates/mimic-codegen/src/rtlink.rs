@@ -131,6 +131,7 @@ pub fn link(module: &Module, bc: &Path) -> Result<(), String> {
             taken.insert(name);
         }
         keep_call_promises(dest, rt);
+        helpers_call_out(dest, &taken);
         allocas_first(dest);
         let pure = pure_calls(dest, &taken);
         if inkwell::llvm_sys::linker::LLVMLinkModules2(dest, rt) != 0 {
@@ -349,3 +350,40 @@ unsafe fn keep_call_promises(dest: LLVMModuleRef, rt: LLVMModuleRef) {
     }
 }
 
+/// The code generator's own fast paths, each a small function inlined
+/// where it is used, which hands what it does not do itself to the runtime.
+const HELPERS: &[&str] = &["_mimic_alloc_vec", "_mimic_release", "_mimic_release_h", "_mimic_release_bytes", "_mimic_release_bytes_h", "_mimic_release_rows", "_mimic_release_rows_h", "_mimic_stack_vec", "_mimic_stack_vec_h"];
+
+/// In those fast paths, the calls into the runtime stay calls: inlined, the
+/// runtime's slow way made the helper too big to inline where it is used,
+/// and the fast path a call (every node of `tree` allocated through one,
+/// +13% instructions); a larger release everywhere had made x86 text loops
+/// 5-10% slower before (code generator, `release_rows_fn`).
+unsafe fn helpers_call_out(m: LLVMModuleRef, taken: &HashSet<String>) {
+    // SAFETY: walking a live module's helper functions and marking calls
+    unsafe {
+        let ctx = llc::LLVMGetModuleContext(m);
+        let noinline = llc::LLVMCreateEnumAttribute(ctx, llc::LLVMGetEnumAttributeKindForName(c"noinline".as_ptr(), 8), 0);
+        for name in HELPERS {
+            let Ok(cname) = CString::new(*name) else { continue };
+            let f = llc::LLVMGetNamedFunction(m, cname.as_ptr());
+            if f.is_null() || llc::LLVMIsDeclaration(f) != 0 {
+                continue;
+            }
+            let mut bb = llc::LLVMGetFirstBasicBlock(f);
+            while !bb.is_null() {
+                let mut i = llc::LLVMGetFirstInstruction(bb);
+                while !i.is_null() {
+                    if !llc::LLVMIsACallInst(i).is_null() {
+                        let callee = llc::LLVMGetCalledValue(i);
+                        if !llc::LLVMIsAFunction(callee).is_null() && taken.contains(&name_of(callee)) {
+                            llc::LLVMAddCallSiteAttribute(i, inkwell::llvm_sys::LLVMAttributeFunctionIndex, noinline);
+                        }
+                    }
+                    i = llc::LLVMGetNextInstruction(i);
+                }
+                bb = llc::LLVMGetNextBasicBlock(bb);
+            }
+        }
+    }
+}
