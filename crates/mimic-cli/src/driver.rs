@@ -2355,46 +2355,13 @@ fn codegen_and_link(
     }
 }
 
-/// The variables the compiler reads that change the code it makes: each is
-/// part of a build's key, so a build with another value is made anew, never
-/// taken from the cache. Every `MIMIC_…` variable the compiler's crates read
-/// must be here (`code_switches_complete` checks).
-const CODE_SWITCHES: &[&str] = &[
-    "MIMIC_IR",
-    "MIMIC_IR_ONLY",
-    "MIMIC_IR_UNIONS",
-    "MIMIC_IR_STD_UNIONS",
-    "MIMIC_IR_RECSHAPE",
-    "MIMIC_IR_EMBED_ALL",
-    "MIMIC_KIND_CHECK",
-    "MIMIC_TAPE_EDGES",
-    "MIMIC_COMPLEX_MAPS",
-    "MIMIC_MATRIX_FUSION",
-    "MIMIC_IR_SIZED_MAPS",
-    "MIMIC_RESHAPE_TAKE",
-    "MIMIC_U64_KERNELS",
-    "MIMIC_IR_TEXT_VIEWS",
-    "MIMIC_IR_F32",
-    "MIMIC_IR_COMPLEX",
-    "MIMIC_IR_DYN",
-    "MIMIC_IR_BRANCH_PARTS",
-    "MIMIC_INLINE",
-    "MIMIC_INLINE_STEPS",
-    "MIMIC_PARTS_STATES",
-    "MIMIC_REG_LOOPS",
-    "MIMIC_STOP_BRANCHES",
-    "MIMIC_BYTE_VIEWS",
-    "MIMIC_LIST_VIEWS",
-    "MIMIC_ASSOC",
-    "MIMIC_ELEMS",
-    "MIMIC_BYTE_LISTS",
-    "MIMIC_MEMO",
-    "MIMIC_COUNT_RC",
-    "MIMIC_DEBUG_CPU",
-    "MIMIC_DEBUG_DISABLE",
-    "MIMIC_LLVM_KEEP",
-    "MIMIC_PRELUDE_CACHE",
-];
+// The variables the compiler reads that change the code it makes: each is
+// part of a build's key, so a build with another value is made anew, never
+// taken from the cache. Every `MIMIC_…` variable the compiler's crates read
+// must have a file in `crates/mimic-cli/switches/` (named after it, one
+// line saying what it does; `build.rs` gathers them, `code_switches_complete`
+// checks).
+include!(concat!(env!("OUT_DIR"), "/code_switches.rs"));
 
 /// What a build's output depends on, as one key: every source file, the C
 /// declarations imported from headers, the C sources compiled with it, the
@@ -2682,7 +2649,7 @@ mod std_tests {
                     let name: String = src[k + 2..].chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect();
                     let call = &src.as_bytes()[k.saturating_sub(8)..k];
                     if (call.ends_with(b"var") || call.ends_with(b"var_os")) && !super::CODE_SWITCHES.contains(&name.as_str()) {
-                        missing.push(format!("{name} ({})", f.path().display()));
+                        missing.push(format!("{name} ({}): add the file crates/mimic-cli/switches/{name}", f.path().display()));
                     }
                 }
             }

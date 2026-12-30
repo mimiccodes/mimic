@@ -170,11 +170,11 @@ pub fn respell_code(code: &str, glyphs: bool) -> String {
 
 /// A change to the text: the bytes `start..end` written as `new` (the
 /// token's kind, for the spacing between words).
-type Edit = (usize, usize, String, Tok);
+type Edit<'a> = (usize, usize, String, Tok<'a>);
 
 /// `src` with `edits` (in order, not overlapping), words kept apart from
 /// their neighbours.
-fn apply(src: &str, edits: &[Edit], glyphs: bool) -> String {
+fn apply(src: &str, edits: &[Edit<'_>], glyphs: bool) -> String {
     let mut out = String::with_capacity(src.len());
     let mut at = 0;
     for (start, end, new, tok) in edits {
@@ -198,9 +198,9 @@ fn apply(src: &str, edits: &[Edit], glyphs: bool) -> String {
 
 /// The same program: the same tokens, whatever their spelling (`let x =`
 /// and `x ←` are one binding, `=` and `↩` one reassignment).
-fn same(a: &[Token], b: &[Token]) -> bool {
-    let canon = |ts: &[Token]| {
-        let mut out: Vec<Tok> = Vec::with_capacity(ts.len());
+fn same(a: &[Token<'_>], b: &[Token<'_>]) -> bool {
+    fn canon<'a>(ts: &[Token<'a>]) -> Vec<Tok<'a>> {
+        let mut out: Vec<Tok<'a>> = Vec::with_capacity(ts.len());
         let mut i = 0;
         while i < ts.len() {
             let t = &ts[i].tok;
@@ -224,7 +224,7 @@ fn same(a: &[Token], b: &[Token]) -> bool {
             i += 1;
         }
         out
-    };
+    }
     canon(a) == canon(b)
 }
 
@@ -233,7 +233,7 @@ fn same(a: &[Token], b: &[Token]) -> bool {
 /// in words the other way. A `let` with a type, a tuple or an `else` keeps
 /// its `let`; the `=` of a `let`, a `const`, a `type`, a default value or
 /// `if let` stays `=`.
-fn statements(toks: &[Token], glyphs: bool, edits: &mut Vec<Edit>) {
+fn statements<'a>(toks: &[Token<'a>], glyphs: bool, edits: &mut Vec<Edit<'a>>) {
     // per open bracket: whether it is a block (statements inside), and the
     // statement now read in it: its first token
     struct Frame {
@@ -241,7 +241,7 @@ fn statements(toks: &[Token], glyphs: bool, edits: &mut Vec<Edit>) {
         first: Option<usize>,
     }
     let mut frames = vec![Frame { block: false, first: None }];
-    let toks: Vec<&Token> = toks.iter().filter(|t| t.tok != Tok::Eof).collect();
+    let toks: Vec<&Token<'a>> = toks.iter().filter(|t| t.tok != Tok::Eof).collect();
     // the end of the statement starting at `i` in its frame: whether an
     // `else` is in it (`let x = f() else { … }` keeps its `let`)
     let has_else = |i: usize| {
@@ -323,7 +323,7 @@ fn statements(toks: &[Token], glyphs: bool, edits: &mut Vec<Edit>) {
             }
             // a reassignment's `=` → `↩`
             Tok::Assign if glyphs => {
-                let declares = matches!(starts, Tok::Let | Tok::Mut | Tok::Type | Tok::Pub) || matches!(&starts, Tok::Ident(w) if w == "const");
+                let declares = matches!(starts, Tok::Let | Tok::Mut | Tok::Type | Tok::Pub) || matches!(&starts, Tok::Ident("const"));
                 let lets = toks[first..i].iter().any(|t| t.tok == Tok::Let);
                 if !declares && !lets {
                     edits.push((t.span.start, t.span.end, "↩".into(), Tok::Reassign));
@@ -337,7 +337,7 @@ fn statements(toks: &[Token], glyphs: bool, edits: &mut Vec<Edit>) {
 /// The comments in `gap` (text between two tokens, starting at byte `base`
 /// of the file) respelled: `//` ↔ `⍝`, and the code between backticks in
 /// words or glyphs.
-fn comments(gap: &str, base: usize, glyphs: bool, edits: &mut Vec<Edit>) {
+fn comments(gap: &str, base: usize, glyphs: bool, edits: &mut Vec<Edit<'_>>) {
     let mut k = 0;
     while k < gap.len() {
         let rest = &gap[k..];
@@ -379,8 +379,8 @@ fn format_as(src: &str, glyphs: bool, code: bool) -> Result<String, Diag> {
     let out = format_bits(src, glyphs, code, false)?;
     // `⟪…⟫` written `<<…>>` must still lex to the same tokens
     if !glyphs && src.contains('⟪') {
-        let kinds = |s: &str| lex(s).map(|t| t.into_iter().map(|t| t.tok).collect::<Vec<_>>());
-        if kinds(&out)? != kinds(src)? {
+        let (a, b) = (lex(&out)?, lex(src)?);
+        if !a.iter().map(|t| &t.tok).eq(b.iter().map(|t| &t.tok)) {
             return format_bits(src, glyphs, code, true);
         }
     }

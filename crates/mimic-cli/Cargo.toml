@@ -30,3 +30,8 @@ ropey.workspace = true
 unicode-width.workspace = true
 lsp-server.workspace = true
 lsp-types.workspace = true
+
+# on Unix mimalloc also stands in for malloc itself, so the allocations of the
+# LLVM and linker code inside the compiler are served by it too
+[target.'cfg(unix)'.dependencies]
+mimalloc = { version = "0.1", default-features = false, features = ["override"] }
