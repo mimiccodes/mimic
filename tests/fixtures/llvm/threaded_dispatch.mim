@@ -1,0 +1,50 @@
+module main
+
+// An interpreter's loop, a `match` on the operation it reads next, is
+// compiled as threaded dispatch: built as a release, the optimised LLVM
+// code (`--emit-ir`) of `run` jumps to the next operation's arm through a
+// table (`indirectbr`), a copy of that jump at the end of each arm, each
+// arm's loop asking to start a 64-byte line (`llvm.loop.align`).
+// llvm-has: run | indirectbr
+// llvm-has: run | llvm.loop.align
+
+// operations: 0 push x, 1 add, 2 mul, 3 dup, 4 swap, 5 jump-if-not-zero
+// back to x (popping), 6 decrement, 7 halt; [acc, counter] on a stack
+fn run(code: [i64], arg: [i64]) -> (i64, i64) {
+    let mut stack: [i64 × 8] = [0 0 0 0 0 0 0 0]
+    let mut sp = 0
+    let mut pc = 0
+    let mut steps = 0
+    while pc >= 0 {
+        let x = arg[pc]
+        steps += 1
+        match code[pc] {
+            0 => { stack[sp] = x; sp += 1; pc += 1 },
+            1 => { stack[sp - 2] = stack[sp - 2] + stack[sp - 1]; sp -= 1; pc += 1 },
+            2 => { stack[sp - 2] = stack[sp - 2] * stack[sp - 1] % 1000003; sp -= 1; pc += 1 },
+            3 => { stack[sp] = stack[sp - 1]; sp += 1; pc += 1 },
+            4 => {
+                let t = stack[sp - 1]
+                stack[sp - 1] = stack[sp - 2]
+                stack[sp - 2] = t
+                pc += 1
+            },
+            5 => { sp -= 1; pc = if stack[sp] != 0 { x } else { pc + 1 } },
+            6 => { stack[sp - 1] = stack[sp - 1] - 1; pc += 1 },
+            _ => { pc = ¯1 },
+        }
+    }
+    (stack[0], steps)
+}
+
+fn main() {
+    let n = parse_int("100000") else { 0 }
+    // acc = 1; i = n; while i != 0 { acc = (acc × 3 + 1) mod 1000003; i -= 1 }
+    let prog = [
+        [0, 1] [0, n]
+        [4, 0] [0, 3] [2, 0] [0, 1] [1, 0] [4, 0] [6, 0] [3, 0] [5, 2]
+        [7, 0]
+    ]
+    let (acc, steps) = run(prog ¨ (p => p[0]), prog ¨ (p => p[1]))
+    print("{acc} {steps}")
+}
