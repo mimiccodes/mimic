@@ -301,8 +301,22 @@ and runs its examples straight away (`mimic man mcp`).
 source files, the C headers it imports, the flags and the compiler. When
 none of that changed, they reuse the program they built last time instead
 of compiling it again, which takes a fraction of a second. A debug build
-(`mimic run`'s default) of a small program takes about a second; a
-release build optimises more and takes a few.
+(`mimic run`'s default) of a small program takes a quarter of a second;
+a release build optimises more and takes a few.
+
+`mimic run --watch` builds and runs the program, then waits: each time you
+save one of its files, it stops the program if it is still running, builds
+it again and runs it again. A compile error is shown and the watch goes on,
+so the next save that fixes it runs the program. The compiler stays loaded
+between builds, which makes each one quicker than starting `mimic run`
+again. Arguments after `--` go to the program each time; Ctrl-C stops it.
+
+```sh
+mimic run --watch                 # the project here
+mimic run --watch game.mim -- 3   # a file, with an argument
+```
+
+`mimic lsp` keeps the same things loaded for the checks it runs as you type.
 
 ## Debugging
 

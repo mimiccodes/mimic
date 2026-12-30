@@ -402,7 +402,13 @@ pub fn mac_main_stack(tc: &Toolchain, exe: &Path) -> Result<(), String> {
         // LC_MAIN: cmd, cmdsize, entryoff (u64), stacksize (u64)
         if cmd == 0x8000_0028 && size >= 24 && off + 24 <= b.len() {
             b[off + 16..off + 24].copy_from_slice(&MAC_STACK.to_le_bytes());
+            // the linker's signature, its hash of the changed page made
+            // again here (running `codesign` took ~45 ms of every build)
+            let signed = resign_page(&mut b, off + 16);
             std::fs::write(exe, &b).map_err(|e| format!("cannot write {}: {e}", exe.display()))?;
+            if signed {
+                return Ok(());
+            }
             let out = Command::new("/usr/bin/codesign").args(["--force", "--sign", "-"]).arg(exe).output().map_err(|e| format!("cannot run codesign: {e}"))?;
             if !out.status.success() {
                 return Err(format!("signing {} failed: {}", exe.display(), String::from_utf8_lossy(&out.stderr)));
@@ -412,6 +418,55 @@ pub fn mac_main_stack(tc: &Toolchain, exe: &Path) -> Result<(), String> {
         off += size.max(8);
     }
     Ok(())
+}
+
+/// After a change at byte `at` of a Mach-O executable the linker signed
+/// (ad hoc, SHA-256 page hashes): the hash of the page holding it made
+/// again, so the signature is whole. `false` if there is no such
+/// signature to update (then `codesign` signs it).
+fn resign_page(b: &mut [u8], at: usize) -> bool {
+    use sha2::Digest;
+    let le = |b: &[u8], o: usize| b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()) as usize);
+    let be = |b: &[u8], o: usize| b.get(o..o + 4).map(|s| u32::from_be_bytes(s.try_into().unwrap()) as usize);
+    // LC_CODE_SIGNATURE: where the signature is
+    let Some(ncmds) = le(b, 16) else { return false };
+    let mut off = 32;
+    let mut sig = None;
+    for _ in 0..ncmds {
+        let (Some(cmd), Some(size)) = (le(b, off), le(b, off + 4)) else { return false };
+        if cmd == 0x1d {
+            sig = le(b, off + 8);
+        }
+        off += size.max(8);
+    }
+    let Some(sig) = sig else { return false };
+    // the super blob's code directory
+    if be(b, sig) != Some(0xfade_0cc0) {
+        return false;
+    }
+    let Some(count) = be(b, sig + 8) else { return false };
+    let Some(cd) = (0..count).find_map(|i| {
+        let (ty, o) = (be(b, sig + 12 + i * 8)?, be(b, sig + 16 + i * 8)?);
+        (ty == 0 && be(b, sig + o) == Some(0xfade_0c02)).then_some(sig + o)
+    }) else {
+        return false;
+    };
+    let (Some(hash_off), Some(code_limit)) = (be(b, cd + 16), be(b, cd + 32)) else { return false };
+    let (Some(&hash_size), Some(&hash_type), Some(&page_log)) = (b.get(cd + 36), b.get(cd + 37), b.get(cd + 39)) else { return false };
+    // SHA-256 hashes of pages
+    if hash_type != 2 || hash_size != 32 || page_log == 0 || at >= code_limit {
+        return false;
+    }
+    let page = 1usize << page_log;
+    let i = at / page;
+    let (start, end) = (i * page, ((i + 1) * page).min(code_limit));
+    let slot = cd + hash_off + i * 32;
+    if end > b.len() || slot + 32 > b.len() {
+        return false;
+    }
+    let h = sha2::Sha256::digest(&b[start..end]);
+    b[slot..slot + 32].copy_from_slice(&h);
+    true
 }
 
 /// What to link into an executable.

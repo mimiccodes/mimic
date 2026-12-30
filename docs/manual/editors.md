@@ -7,7 +7,7 @@ description: Mimic in VS Code, Neovim, Helix, Emacs, Sublime Text and Zed: the l
 
 `mimic lsp` is Mimic's language server. Any editor that speaks the Language Server Protocol gets, from the same `mimic` you build with:
 
-* **Errors as you type**, with the compiler's fixes as quick fixes ("make `y` mutable").
+* **Errors as you type**, with the compiler's fixes as quick fixes ("make `y` mutable"). The server keeps the standard library's parse and every unchanged file's loaded between checks, as `mimic run --watch` does between builds.
 * **Hover:** a function's signature, comment and effects (`pure`, `concurrent`, …); for a function from C, the header it came from; for a glyph or its word, what it does and how to type it.
 * **Go to definition and find references**, also into the standard library.
 * **Glyph input:** type `\` and a letter, and completion offers the glyph (`\i` becomes `⍳`, `\k` becomes `⌿`); `mimic glyphs` lists them all.
