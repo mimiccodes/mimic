@@ -42,6 +42,7 @@ use std::rc::Rc;
 
 mod assoc;
 mod rtlink;
+mod cold;
 mod forkjoin;
 mod ir;
 mod owned;
@@ -769,11 +770,18 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     cg.inline_in_loops();
     cg.heap_once_in_loops()?;
     cg.tag_header_loads()?;
-    if let Some(bc) = &settings.runtime_bc {
-        rtlink::link(&cg.module, bc)?;
-    }
+    let runtime_fns = match &settings.runtime_bc {
+        Some(bc) => rtlink::link(&cg.module, bc)?,
+        None => HashSet::new(),
+    };
     cg.module.verify().map_err(|e| format!("internal compiler error: invalid LLVM IR:\n{}", e.to_string()))?;
     if settings.opt_level > 0 {
+        // functions that run once (cold.rs) kept out of the full pipeline,
+        // a light one of their own after it
+        if settings.opt_level >= 2 && std::env::var("MIMIC_COLD_LIGHT").map_or(true, |v| v != "0") {
+            let cold = cold::cold(cg.module.as_mut_ptr(), &runtime_fns);
+            cold::hold(cg.module.as_mut_ptr(), &cold);
+        }
         cg.module
             .run_passes(&format!("default<O{}>", settings.opt_level.min(3)), &tm, PassBuilderOptions::create())
             .s()?;
@@ -829,6 +837,12 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // reads and writes of lists in registers at running indices
         // (tape.rs): their lists in a stack slot where they can be
         cg.lower_tapes(true, "function(instcombine<no-verify-fixpoint>,simplifycfg)", &tm)?;
+        for f in cold::release(cg.module.as_mut_ptr()) {
+            // SAFETY: a live function of the module
+            if let Some(f) = unsafe { FunctionValue::new(f) } {
+                cg.run_on(f, cold::LIGHT, &tm)?;
+            }
+        }
         // an interpreter's `switch` on its next operation given a copy at
         // the end of each arm (dispatch.rs), last: no pass after it merges
         // the copies again
