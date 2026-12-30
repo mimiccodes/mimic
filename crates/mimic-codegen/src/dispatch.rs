@@ -548,8 +548,11 @@ unsafe fn thread_in(f: V) -> bool {
                 todo.push(last);
             }
             // the head's phis without the arms now going to their copies
+            // (all made before any old one is erased: an address freed is
+            // soon an address again, and the maps below are by address)
             let mut renamed: HashMap<V, V> = HashMap::new();
-            for p in insts(head).into_iter().filter(|&i| is_phi(i)) {
+            let olds: Vec<V> = insts(head).into_iter().filter(|&i| is_phi(i)).collect();
+            for &p in &olds {
                 llc::LLVMPositionBuilderBefore(builder, p);
                 let np = llc::LLVMBuildPhi(builder, llc::LLVMTypeOf(p), c"".as_ptr());
                 for j in 0..llc::LLVMCountIncoming(p) {
@@ -560,22 +563,18 @@ unsafe fn thread_in(f: V) -> bool {
                     let mut v = llc::LLVMGetIncomingValue(p, j);
                     llc::LLVMAddIncoming(np, &mut v, &mut bb, 1);
                 }
-                llc::LLVMReplaceAllUsesWith(p, np);
-                llc::LLVMInstructionEraseFromParent(p);
                 renamed.insert(p, np);
             }
-            for c in copies.iter_mut() {
-                for (old, new) in &renamed {
-                    if let Some(v) = c.vals.remove(old) {
-                        c.vals.insert(*new, v);
-                    }
-                }
+            for &p in &olds {
+                llc::LLVMReplaceAllUsesWith(p, renamed[&p]);
             }
-            let mut def_at = def_at;
-            for (old, new) in &renamed {
-                if let Some(k) = def_at.remove(old) {
-                    def_at.insert(*new, k);
-                }
+            let fresh = |v: V| renamed.get(&v).copied().unwrap_or(v);
+            for c in copies.iter_mut() {
+                c.vals = c.vals.iter().map(|(&k, &v)| (fresh(k), fresh(v))).collect();
+            }
+            let def_at: HashMap<V, usize> = def_at.into_iter().map(|(k, v)| (fresh(k), v)).collect();
+            for &p in &olds {
+                llc::LLVMInstructionEraseFromParent(p);
             }
             // the values the chain defines, used past it: a phi where
             // copies meet
@@ -591,7 +590,7 @@ unsafe fn thread_in(f: V) -> bool {
             }
             let vs: Vec<V> = chain.iter().flat_map(|&b| insts(b)).filter(|&i| llc::LLVMGetTypeKind(llc::LLVMTypeOf(i)) != inkwell::llvm_sys::LLVMTypeKind::LLVMVoidTypeKind).collect();
             for v in vs {
-                let k = def_at[&v];
+                let Some(&k) = def_at.get(&v) else { continue };
                 let mut ssa = Ssa { v, def: k, copies: &copies, place: &place, preds: &pr, live: HashMap::new(), made: Vec::new(), builder };
                 // (users first: the phis made below use it too)
                 let mut users = Vec::new();
