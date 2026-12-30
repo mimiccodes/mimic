@@ -58,6 +58,18 @@ KNOBS = [(f"pass {p}", {"MIMIC_IR_SKIP": p}) for p in ["fuse", "append", "sink",
     ("the Mimic IR", {"MIMIC_IR": "0"}),
 ]
 
+# One optimisation off at a time, to name the one a disagreement comes from:
+# the Mimic IR's passes (mimic_ir::PASSES), then the code generator's
+# decisions each switch turns off.
+KNOBS = [(f"pass {p}", {"MIMIC_IR_SKIP": p}) for p in ["fuse", "append", "sink", "reuse", "fold", "join", "own", "escape"]] + [
+    ("byte lists", {"MIMIC_BYTE_LISTS": "0"}),
+    ("byte views", {"MIMIC_BYTE_VIEWS": "0"}),
+    ("list views", {"MIMIC_LIST_VIEWS": "0"}),
+    ("loops in registers", {"MIMIC_REG_LOOPS": "0"}),
+    ("inlining", {"MIMIC_INLINE": "0"}),
+    ("the Mimic IR", {"MIMIC_IR": "0"}),
+]
+
 
 class Gen:
     """One random program. Variables are typed: 'i' (i64) or 'l' ([i64])."""
