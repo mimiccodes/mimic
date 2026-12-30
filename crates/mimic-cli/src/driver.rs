@@ -2355,12 +2355,12 @@ fn codegen_and_link(
     }
 }
 
-/// The variables the compiler reads that change the code it makes: each is
-/// part of a build's key, so a build with another value is made anew, never
-/// taken from the cache. Every `MIMIC_…` variable the compiler's crates read
-/// must have a file in `crates/mimic-cli/switches/` (named after it, one
-/// line saying what it does; `build.rs` gathers them, `code_switches_complete`
-/// checks).
+// The variables the compiler reads that change the code it makes: each is
+// part of a build's key, so a build with another value is made anew, never
+// taken from the cache. Every `MIMIC_…` variable the compiler's crates read
+// must have a file in `crates/mimic-cli/switches/` (named after it, one
+// line saying what it does; `build.rs` gathers them, `code_switches_complete`
+// checks).
 include!(concat!(env!("OUT_DIR"), "/code_switches.rs"));
 
 /// What a build's output depends on, as one key: every source file, the C
