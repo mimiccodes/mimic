@@ -1732,7 +1732,18 @@ fn regs_only_spec(s: &mut Spec) {
 }
 
 fn infer_long(p: &Program, roots: &[Key]) -> TypeInfo {
-    let mut inf = Infer { p, specs: HashMap::new(), order: Vec::new(), errors: Vec::new(), report: false, ui_args: HashMap::new(), ui_warnings: Vec::new(), colors: HashMap::new(), float4_lets: HashMap::new() };
+    let mut inf = Infer {
+        p,
+        specs: HashMap::new(),
+        order: Vec::new(),
+        errors: Vec::new(),
+        report: false,
+        ui_args: HashMap::new(),
+        ui_warnings: Vec::new(),
+        colors: HashMap::new(),
+        float4_lets: HashMap::new(),
+        seen: Seen::default(),
+    };
     for r in roots {
         inf.ensure(r.clone());
     }
@@ -1914,14 +1925,53 @@ struct Infer<'p> {
     /// `let`s declared as four floats (by statement: true for f64), for a
     /// color assigned to one later
     float4_lets: HashMap<usize, bool>,
+    /// What [`Infer::pass`] needs to leave out a specialisation whose walk
+    /// would give what it gave last time (by its index in `order`)
+    seen: Seen,
+}
+
+/// A specialisation's walk depends only on its own previous answer and on
+/// the results of the specialisations it calls. One whose last walk changed
+/// nothing, and none of whose callees has changed since that walk began,
+/// would give the same answer again: a pass leaves it out. Passes then cost
+/// what changes, not the whole program each time (a pass over everything,
+/// up to 64 of them, made checking grow faster than the program).
+#[derive(Default)]
+struct Seen {
+    index: HashMap<Key, usize>,
+    /// a counter of changes; when each one last changed; when each one's
+    /// last walk began
+    clock: u64,
+    changed_at: Vec<u64>,
+    walked_at: Vec<Option<u64>>,
+    /// its last walk gave what the walk before it had given
+    settled: Vec<bool>,
+    /// the specialisations each one's last walk read the result of
+    reads: Vec<Vec<usize>>,
+    /// those being read by the walk under way
+    reading: Vec<usize>,
 }
 
 impl Infer<'_> {
     fn ensure(&mut self, k: Key) {
         if !self.specs.contains_key(&k) {
             self.specs.insert(k.clone(), Spec { params: k.1.clone(), ret: Ty::Never, ..Default::default() });
+            let s = &mut self.seen;
+            s.index.insert(k.clone(), self.order.len());
+            s.changed_at.push(0);
+            s.walked_at.push(None);
+            s.settled.push(false);
+            s.reads.push(Vec::new());
             self.order.push(k);
         }
+    }
+
+    /// The result of specialisation `k` (made if new), noted as read by the
+    /// walk under way.
+    fn ret_of(&mut self, k: &Key) -> Ty {
+        self.ensure(k.clone());
+        self.seen.reading.push(self.seen.index[k]);
+        self.specs[k].ret
     }
 
     /// One pass over every known specialisation. Returns whether anything changed.
@@ -1929,11 +1979,19 @@ impl Infer<'_> {
         let mut changed = false;
         let mut i = 0;
         while i < self.order.len() {
-            let k = self.order[i].clone();
+            let at = i;
             i += 1;
+            // (the pass that reports walks everything)
+            let s = &self.seen;
+            if !self.report && s.settled[at] && s.walked_at[at].is_some_and(|w| s.reads[at].iter().all(|&r| s.changed_at[r] <= w)) {
+                continue;
+            }
+            let k = self.order[at].clone();
             // walk the Program's own AST: expression ids are node addresses
             let p = self.p;
             let FnKind::User(d) = &p.fns[k.0].kind else { continue };
+            self.seen.walked_at[at] = Some(self.seen.clock);
+            self.seen.reading.clear();
             let prev = self.specs[&k].clone();
             let (module, file) = (self.p.fns[k.0].module, self.p.fns[k.0].file);
             // (a copy desugar made for a function argument, `apply·spec3`,
@@ -2095,9 +2153,17 @@ impl Infer<'_> {
             }
             w.out.ret = ret;
             let out = std::mem::take(&mut w.out);
-            if out != prev {
+            let same = out == prev;
+            if !same {
                 changed = true;
+                self.seen.clock += 1;
+                self.seen.changed_at[at] = self.seen.clock;
             }
+            self.seen.settled[at] = same;
+            let mut reads = std::mem::take(&mut self.seen.reading);
+            reads.sort_unstable();
+            reads.dedup();
+            self.seen.reads[at] = reads;
             self.specs.insert(k, out);
         }
         changed
@@ -2689,9 +2755,8 @@ impl Walk<'_, '_> {
         // that length was checked against the parameter's at the call)
         // (nor on the names of the caller's dimensions: the callee's are its own)
         let k: Key = (fid, args.into_iter().map(regs_only).map(unnamed).collect());
-        self.inf.ensure(k.clone());
         self.out.calls.insert(at, k.clone());
-        rename_dims(self.inf.specs[&k].ret, fid, &binds)
+        rename_dims(self.inf.ret_of(&k), fid, &binds)
     }
 
     /// A lambda applied to arguments of types `args`. The enclosing scopes stay
