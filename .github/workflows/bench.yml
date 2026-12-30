@@ -239,6 +239,24 @@ jobs:
           chmod +x "$RUNNER_TEMP/before/$exe"
           echo "BEFORE=$RUNNER_TEMP/before/$exe" >> "$GITHUB_ENV"
 
+      # hardware counters for the gate (Linux): perf and a permissive
+      # paranoid level; where the virtual machine has no counters the gate
+      # says so and falls back to wall time with its later retest
+      - name: perf counters
+        if: ${{ matrix.platform == 'linux-x86_64' && !(inputs.noise > 0) }}
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -q linux-tools-generic || true
+          sudo sysctl -w kernel.perf_event_paranoid=1 || true
+          # no hardware counters on GitHub's virtual machines: valgrind counts instructions
+          sudo apt-get update -q && sudo apt-get install -y -q valgrind || true
+          perf stat -x, -e instructions,cycles,cache-misses -- true 2>&1 | head -5 || true
+          if perf stat -x, -e instructions,cycles,cache-misses -- true 2> perf.txt; then
+            echo "- perf counters: $(tr '\n' ' ' < perf.txt | cut -c1-200)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- perf counters: unavailable ($(head -c 200 perf.txt))" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: The speed gate
         id: gate
         if: ${{ !(inputs.noise > 0) }}
