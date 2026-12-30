@@ -784,11 +784,39 @@ def perf_counters(exe: Path, env: dict, times: int = 2) -> dict | None:
     return best
 
 
+VG_LIMIT = 240  # seconds a run under valgrind may take, else wall time decides
+
+
+def valgrind_usable() -> bool:
+    return sys.platform.startswith("linux") and shutil.which("valgrind") is not None
+
+
+def valgrind_instructions(exe: Path, env: dict) -> dict | None:
+    """The instructions a run executes, counted by cachegrind (Ir;
+    deterministic, so one run), or None when it fails or takes over
+    VG_LIMIT seconds (a program too slow under valgrind)."""
+    try:
+        p = subprocess.run(["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null", str(exe)], capture_output=True, text=True, env={**os.environ, **env}, timeout=VG_LIMIT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in p.stderr.splitlines():
+        if " I   refs:" in line or " I refs:" in line:
+            digits = line.split(":", 1)[1].replace(",", "").strip()
+            if digits.isdigit():
+                return {"instructions": int(digits)}
+    return None
+
+
+def counters_of(exe: Path, env: dict) -> dict | None:
+    return perf_counters(exe, env) if PERF_OK else valgrind_instructions(exe, env)
+
+
 # On Linux with working counters the gate flags a benchmark only when the
 # instructions or the cycles are over its tolerance too (wall time alone is
 # runner noise). Set by gate(); the counters of the latest pair() for each
 # (benchmark, key): {"instructions": (old, new), ...}.
 USE_PERF = False
+PERF_OK = False
 COUNTERS: dict = {}
 
 
@@ -854,7 +882,7 @@ def pair(b: Path, old: Path, new: Path, runs: int, inject: bool) -> dict:
         COUNTERS.pop((b.name, key), None)
         if USE_PERF and not load and best[0] < float("inf") and best[1] > (1 + tolerance(b.name, key)[0]) * best[0]:
             # wall time says slower: what do the counters say?
-            old_c, new_c = perf_counters(exes[0], env), perf_counters(exes[1], env)
+            old_c, new_c = counters_of(exes[0], env), counters_of(exes[1], env)
             if old_c and new_c:
                 COUNTERS[(b.name, key)] = {e: (old_c[e], new_c[e]) for e in new_c if e in old_c}
     return out
@@ -867,14 +895,15 @@ def gate(benches, old: Path, runs: int, inject: bool) -> int:
     perf counts (Linux), a measurement is slower only if the instructions or
     the cycles are over the tolerance too; wall time alone is "noise?".
     Writes bench/gate.md; returns the exit code."""
-    global USE_PERF
+    global USE_PERF, PERF_OK
     new = Path(mimic_exe())
     if not old.exists():
         print(f"error: no mimic at {old}", file=sys.stderr)
         return 2
-    USE_PERF = perf_usable()
+    PERF_OK = perf_usable()
+    USE_PERF = PERF_OK or valgrind_usable()
     title = "the new side built without the optimizer" if inject else f"against {old}"
-    how = "wall time confirmed by perf counters (instructions or cycles over the tolerance)" if USE_PERF else "wall time, confirmed again later (no perf counters here)"
+    how = "wall time confirmed by perf counters (instructions or cycles over the tolerance)" if PERF_OK else "wall time confirmed by valgrind's instruction count (over the tolerance)" if USE_PERF else "wall time, confirmed again later (no perf counters or valgrind here)"
     lines = [f"## Speed gate ({platform_id()}, {title})", "", f"Slower means: {how}.", "", "| Benchmark | | Before | After | Change | Tolerance | Counters | |", "|---|---|---|---|---|---|---|---|"]
 
     def measure(b: Path, key: str, tol: float, runs: int):
