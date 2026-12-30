@@ -1,9 +1,13 @@
 module main
 
 // A checksum over bytes weighs each by `i % 251 + 1`: built as a release,
-// the optimised LLVM code (`--emit-ir`) of `weigh` holds the remainder on 16
-// lanes of 32 bits, not one i64 remainder an element.
-// llvm-has: weigh | urem <16 x i32>
+// the optimised LLVM code (`--emit-ir`) of `weigh` holds the remainder on
+// lanes of 32 bits (a vector `urem` of i32), not one i64 remainder an
+// element. How many lanes depends on the CPU the build is for (16 with
+// AVX-512, 8 with AVX2, 4 on NEON), so only the vector and its width are
+// checked.
+// llvm-has: weigh | urem <
+// llvm-has: weigh | x i32>
 
 fn weigh(img: [u8]) -> i64 {
     let n = ≢ img
