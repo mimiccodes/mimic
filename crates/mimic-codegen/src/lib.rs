@@ -1819,12 +1819,6 @@ const DYN_IN_MEMORY: u32 = 8;
 /// keep it (`lend_on_stack`): a longer one is made on the heap.
 const LEND_SHORT: u64 = 64;
 
-/// Whether typed reads check their list's kind (`MIMIC_KIND_CHECK=0`: not,
-/// in an optimised build, to measure). Every list of numbers is the kind
-/// its type says (#542, #544), and `vm`'s stack keeps its stack slot
-/// without the check (tape.rs), but dropping it changes which loops LLVM
-/// unswitches: `regex`'s state loop keeps a test it hoisted out with the
-/// check (+6% instructions, +5% on Linux).
 /// Whether LLVM is told a fact the compiler has proved about lists:
 /// "range", a length's range (`len_ranges`); "header", a new list's kind
 /// and length (`known_header`); "tape", a stack slot of a list in
@@ -1839,9 +1833,20 @@ pub(crate) fn facts_on(name: &str) -> bool {
 /// Every length is below this: it counts elements, each at least a byte.
 const LEN_LIMIT: i64 = 1 << 48;
 
+/// Whether typed reads check their list's kind in an optimised build
+/// (`MIMIC_KIND_CHECK=1`: they do, to compare). Every list of numbers is
+/// the kind its type says: a list of a kind not known is converted and
+/// checked where it is bound to a declared type (#521, #544), and a list
+/// inside a result where it is made (#542). So a read of `xs: [u8]` needs
+/// only its bounds: the length bounds it whatever the kind, and an empty
+/// list is never read. Debug builds keep the check, as a test of that.
+/// It is dropped from every typed read at once (the index's own check,
+/// the checks made before a loop, a kernel's and `put`'s): dropped from
+/// the index's own check only, LLVM unswitched loops on the kinds still
+/// tested before them (`tokenize` +7%, `kmp` +7% instructions).
 fn kind_checks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MIMIC_KIND_CHECK").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("MIMIC_KIND_CHECK").as_deref() == Ok("1"))
 }
 
 fn fixed(t: Ty) -> Option<(El, u32)> {
@@ -10494,6 +10499,16 @@ impl<'ctx> Cg<'ctx, '_> {
         if little { (1u64 << 32) | want } else { (want << 32) | 1 }
     }
 
+    /// Whether the kind word `kind` (dtype and rank, as one i64) is that
+    /// of a vector of `el`, for a typed read: true, not tested, where reads
+    /// trust their types (`kind_checks`).
+    pub(crate) fn kind_is(&self, kind: IntValue<'ctx>, el: El) -> R<IntValue<'ctx>> {
+        if !kind_checks() && self.opt_level > 0 {
+            return Ok(self.ctx.bool_type().const_int(1, false));
+        }
+        self.b.build_int_compare(IntPredicate::EQ, kind, self.ctx.i64_type().const_int(self.kind_want(el), false), "").s()
+    }
+
     /// The list `p`, read by a kernel's every element (`⍳ (≢ xs) ¨ (c =>
     /// … xs[c] …)`), checked once before it to be a vector of `el`: else
     /// the program stops as its first read would (an empty one is never
@@ -10510,7 +10525,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let lp = self.b.build_struct_gep(hdr, p, 3, "").s()?;
         let len = self.b.build_load(i64t, lp, "len").s()?;
         self.tbaa(len, "header")?;
-        let ok_k = self.b.build_int_compare(IntPredicate::EQ, kind.into_int_value(), i64t.const_int(self.kind_want(el), false), "").s()?;
+        let ok_k = self.kind_is(kind.into_int_value(), el)?;
         let empty = self.b.build_int_compare(IntPredicate::EQ, len.into_int_value(), i64t.const_zero(), "").s()?;
         self.b.build_or(ok_k, empty, "").s()
     }
@@ -10573,9 +10588,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 (kind.into_int_value(), field(self, 3, i64t.into())?.into_int_value())
             }
         };
-        let want = self.kind_want(el);
+        let ok_k = self.kind_is(kind, el)?;
         let b = &self.b;
-        let ok_k = if kind_checks() || self.opt_level == 0 { b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()? } else { self.ctx.bool_type().const_int(1, false) };
         // one unsigned compare checks 0 <= i < len
         let ok_i = b.build_int_compare(IntPredicate::ULT, i, len, "").s()?;
         let go = b.build_and(ok_k, ok_i, "").s()?;
