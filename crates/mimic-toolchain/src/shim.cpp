@@ -16,6 +16,8 @@
 
 #include <vector>
 #include <thread>
+#include <atomic>
+#include <algorithm>
 #include <string>
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
@@ -209,15 +211,60 @@ extern "C" int mimic_cpu_valid(const char *triple, const char *cpu) {
     return sti && sti->isCPUStringValid(cpu) ? 1 : 0;
 }
 
-// Machine code for an optimised module in `n` parts at once (one object file
-// per part, in `paths`): the module is split (llvm::SplitModule), each part
-// written as bitcode, then read into a context of its own and compiled on a
-// thread of its own with a copy of the target machine. 0 on success.
-extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref, int n, const char **paths, char *err, size_t errlen) {
+// How much machine code a module needs, in instructions: a function left
+// unoptimised (`optnone`, debug builds) counts a quarter, as LLVM's fast
+// instruction selection compiles it.
+static uint64_t codegen_weight(const llvm::Module &M) {
+    uint64_t w = 0;
+    for (const llvm::Function &F : M) {
+        if (F.isDeclaration())
+            continue;
+        uint64_t n = F.getInstructionCount();
+        w += F.hasOptNone() ? n / 4 : n;
+    }
+    return w;
+}
+
+// Instructions per part: below this a part's own costs (its bitcode written
+// and read, a target machine made, the passes set up) outweigh what running
+// it beside the others saves.
+static const uint64_t PART_WEIGHT = 1500;
+
+// Machine code for an optimised module in parts at once (one object file per
+// part, in `paths`, at most `n`): the module is split (llvm::SplitModule),
+// each part written as bitcode, then read into a context of its own and
+// compiled with a copy of the target machine, on up to `threads` threads
+// (0: one per core). How many parts there are depends on the module alone,
+// never on the threads, and each part's object on its part alone, so the
+// same module gives the same objects on any machine. A module too small to
+// gain is written as one object, by the target machine given. Returns
+// minus the number of objects written, or 1 with a message in `err`.
+extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref, int n, int threads, const char **paths, char *err, size_t errlen) {
     llvm::Module &M = *llvm::unwrap(mod);
     llvm::TargetMachine *TM = reinterpret_cast<llvm::TargetMachine *>(tmref);
+    auto emit = [](llvm::TargetMachine &T, llvm::Module &P, const char *path) -> std::string {
+        std::error_code EC;
+        llvm::raw_fd_ostream out(path, EC, llvm::sys::fs::OF_None);
+        if (EC)
+            return EC.message();
+        llvm::legacy::PassManager PM;
+        if (T.addPassesToEmitFile(PM, out, nullptr, llvm::CodeGenFileType::ObjectFile))
+            return "the target cannot write object files";
+        PM.run(P);
+        return "";
+    };
+    uint64_t want = (codegen_weight(M) + PART_WEIGHT - 1) / PART_WEIGHT;
+    int count = (int)std::min<uint64_t>(std::max<uint64_t>(want, 1), (uint64_t)std::max(n, 1));
+    if (count == 1) {
+        std::string e = emit(*TM, M, paths[0]);
+        if (!e.empty()) {
+            std::snprintf(err, errlen, "%s", e.c_str());
+            return 1;
+        }
+        return -1;
+    }
     std::vector<llvm::SmallString<0>> parts;
-    llvm::SplitModule(M, (unsigned)n, [&](std::unique_ptr<llvm::Module> P) {
+    llvm::SplitModule(M, (unsigned)count, [&](std::unique_ptr<llvm::Module> P) {
         // a part declares every variable of the module; one it does not use
         // goes, or an unused thread-local one made hidden by the split (the
         // runtime's, linked in as bitcode) is written as a plain undefined
@@ -232,39 +279,34 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
         llvm::WriteBitcodeToFile(*P, os);
         parts.push_back(std::move(bc));
     }, /*PreserveLocals=*/false);
-    if ((int)parts.size() > n) {
-        std::snprintf(err, errlen, "split into %d parts, expected %d", (int)parts.size(), n);
+    if ((int)parts.size() > count) {
+        std::snprintf(err, errlen, "split into %d parts, expected %d", (int)parts.size(), count);
         return 1;
     }
     std::vector<std::string> errors(parts.size());
-    std::vector<std::thread> threads;
-    for (size_t k = 0; k < parts.size(); k++) {
-        threads.emplace_back([&, k]() {
+    std::atomic<size_t> next{0};
+    auto work = [&]() {
+        for (size_t k; (k = next.fetch_add(1)) < parts.size();) {
             llvm::LLVMContext C;
             auto buf = llvm::MemoryBufferRef(llvm::StringRef(parts[k].data(), parts[k].size()), "part");
             auto MOrErr = llvm::parseBitcodeFile(buf, C);
             if (!MOrErr) {
                 errors[k] = llvm::toString(MOrErr.takeError());
-                return;
+                continue;
             }
             std::unique_ptr<llvm::TargetMachine> T(TM->getTarget().createTargetMachine(
                 TM->getTargetTriple(), TM->getTargetCPU(), TM->getTargetFeatureString(), TM->Options,
                 TM->getRelocationModel(), TM->getCodeModel(), TM->getOptLevel()));
-            std::error_code EC;
-            llvm::raw_fd_ostream out(paths[k], EC, llvm::sys::fs::OF_None);
-            if (EC) {
-                errors[k] = EC.message();
-                return;
-            }
-            llvm::legacy::PassManager PM;
-            if (T->addPassesToEmitFile(PM, out, nullptr, llvm::CodeGenFileType::ObjectFile)) {
-                errors[k] = "the target cannot write object files";
-                return;
-            }
-            PM.run(**MOrErr);
-        });
-    }
-    for (auto &t : threads) t.join();
+            errors[k] = emit(*T, **MOrErr, paths[k]);
+        }
+    };
+    unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+    size_t nthreads = std::min<size_t>(parts.size(), threads > 0 ? (size_t)threads : cores);
+    std::vector<std::thread> pool;
+    for (size_t t = 1; t < nthreads; t++)
+        pool.emplace_back(work);
+    work();
+    for (auto &t : pool) t.join();
     for (auto &e : errors)
         if (!e.empty()) {
             std::snprintf(err, errlen, "%s", e.c_str());

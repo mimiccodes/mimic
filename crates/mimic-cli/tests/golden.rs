@@ -2977,3 +2977,28 @@ fn check_copies() {
     assert_eq!(v["count"], 1, "{v}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Machine code written in parts at once gives the same executable whatever
+/// the number of threads: the parts depend on the module alone (shim.cpp's
+/// mimic_split_codegen), each built in its own LLVM context, and linked in
+/// one order. A corpus program, large enough to split, in both profiles.
+#[test]
+fn parallel_code_generation_is_deterministic() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("mimic-parts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("json.mim");
+    let src = std::fs::read_to_string(root.join("bench/json/main.mim")).unwrap();
+    std::fs::write(&f, format!("{src}\n// {}\n", std::process::id())).unwrap();
+    for profile in ["--release", "--debug"] {
+        let mut exes = Vec::new();
+        for threads in ["1", "3", "8"] {
+            let out = mimic().args(["build", profile, "--emit-json"]).arg(&f).env("MIMIC_CODEGEN_THREADS", threads).output().unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+            let exe = v["artifacts"][0]["path"].as_str().unwrap().to_string();
+            exes.push(std::fs::read(&exe).unwrap());
+        }
+        assert!(exes.windows(2).all(|w| w[0] == w[1]), "{profile}: the executable changes with the number of threads");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
