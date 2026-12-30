@@ -926,7 +926,10 @@ def counter_selfcheck(new: Path) -> bool:
     build. A counter that measures something else (a run that died at its
     start, a launcher) would let every slowdown through, so the gate fails
     instead."""
-    src = HERE / "bsearch" / "main.mim"
+    # (a copy: nothing keyed to the benchmark's own path may touch it)
+    src = OUT / "selfcheck" / "main.mim"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HERE / "bsearch" / "main.mim", src)
     extra = () if PERF_OK else ("--cpu", VG_CPU)
     try:
         fast = counters_of(build_with(new, src, {}, "check-fast", extra), {"MIMIC_THREADS": "1"})
