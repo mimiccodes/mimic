@@ -380,8 +380,9 @@ pub const MAC_STACK: u64 = 0x2000_0000;
 
 /// After linking with the embedded LLD (which does not implement
 /// `-stack_size`): `LC_MAIN`'s stack size set in the executable, which is
-/// then signed again (Apple's arm64 code must be; `codesign` is part of
-/// macOS). Not on other hosts, nor when the executable is not a plain
+/// then signed again (Apple's arm64 code must be): the changed page's hash
+/// in LLD's signature made again, or else by `codesign`, part of macOS
+/// (an x86-64 executable, unsigned). Not on other hosts, nor when the executable is not a plain
 /// 64-bit Mach-O one: it keeps the default 8 MB.
 pub fn mac_main_stack(tc: &Toolchain, exe: &Path) -> Result<(), String> {
     let Toolchain::Embedded(Sysroot::Darwin { platform: "macos", .. }) = tc else { return Ok(()) };
@@ -402,6 +403,12 @@ pub fn mac_main_stack(tc: &Toolchain, exe: &Path) -> Result<(), String> {
         // LC_MAIN: cmd, cmdsize, entryoff (u64), stacksize (u64)
         if cmd == 0x8000_0028 && size >= 24 && off + 24 <= b.len() {
             b[off + 16..off + 24].copy_from_slice(&MAC_STACK.to_le_bytes());
+            // the page changed hashed again in LLD's signature, in place
+            // (`codesign`, a process of its own, took 50–70 ms of a build)
+            if resign_page(&mut b, off + 16) {
+                std::fs::write(exe, &b).map_err(|e| format!("cannot write {}: {e}", exe.display()))?;
+                return Ok(());
+            }
             std::fs::write(exe, &b).map_err(|e| format!("cannot write {}: {e}", exe.display()))?;
             let out = Command::new("/usr/bin/codesign").args(["--force", "--sign", "-"]).arg(exe).output().map_err(|e| format!("cannot run codesign: {e}"))?;
             if !out.status.success() {
@@ -412,6 +419,167 @@ pub fn mac_main_stack(tc: &Toolchain, exe: &Path) -> Result<(), String> {
         off += size.max(8);
     }
     Ok(())
+}
+
+/// macOS: a stub of libSystem with only the symbols the objects use, in
+/// place of `-lSystem`, whose stubs in the SDK (40 libraries' worth of
+/// text) took LLD most of a link to read (`json`: 60 of 67 ms). libSystem's
+/// exports are read once per SDK and architecture and kept in the cache
+/// (`libc/macos-stubs`); the stub, written next to the output, names the
+/// same library and versions, so the executable is the one `-lSystem`
+/// gives. Not when the objects are not all Mach-O object files (an archive
+/// may use anything), with libraries of the project's own to link, or with
+/// `MIMIC_LIBSYSTEM_STUB=0`; nor when anything fails: `-lSystem` then.
+fn system_stub(sdk: &Path, platform: &str, arch: &str, job: &LinkJob) -> Option<PathBuf> {
+    if platform != "macos" || !job.libs.is_empty() || !job.search.is_empty() || std::env::var("MIMIC_LIBSYSTEM_STUB").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    let (mut undefined, mut defined) = (std::collections::BTreeSet::new(), std::collections::HashSet::new());
+    for o in job.objects {
+        macho_symbols(o, &mut undefined, &mut defined)?;
+    }
+    let tbd = sdk.join("usr/lib/libSystem.tbd");
+    let meta = std::fs::metadata(&tbd).ok()?;
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (sdk, meta.len(), meta.modified().ok(), arch).hash(&mut h);
+        h.finish()
+    };
+    let cache = libc_cache().join("macos-stubs").join(format!("libSystem-{arch}-{key:016x}.txt"));
+    let text = match std::fs::read_to_string(&cache) {
+        Ok(t) => t,
+        Err(_) => {
+            let e = mimic_toolchain::tbd_exports(&tbd, sdk, arch).ok()?;
+            let mut t = format!("{}\t{}\t{}\n", e.install_name, e.current_version, e.compatibility_version);
+            for (name, kind) in &e.symbols {
+                t.push_str(&format!("{kind} {name}\n"));
+            }
+            let _ = std::fs::create_dir_all(cache.parent()?);
+            let _ = mimic_toolchain::jobs::write_atomic(&cache, t.as_bytes());
+            t
+        }
+    };
+    let mut lines = text.lines();
+    let mut head = lines.next()?.split('\t');
+    let (install, current, compat) = (head.next()?, head.next()?, head.next()?);
+    if install.is_empty() {
+        return None;
+    }
+    let mut kinds: std::collections::HashMap<&str, u8> = std::collections::HashMap::new();
+    for l in lines {
+        let (k, name) = l.split_once(' ')?;
+        kinds.insert(name, k.parse().ok()?);
+    }
+    // what the objects take from libSystem (and the binder dyld's lazy
+    // stubs call, which LLD always wants)
+    let mut lists: [Vec<&str>; 3] = Default::default();
+    for name in undefined.iter().map(String::as_str).filter(|n| !defined.contains(*n)).chain(["dyld_stub_binder"]) {
+        if let Some(&k) = kinds.get(name)
+            && !lists[k as usize].contains(&name)
+        {
+            lists[k as usize].push(name);
+        }
+    }
+    let quote = |v: &[&str]| v.iter().map(|n| format!("'{}'", n.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
+    let target = format!("{arch}-macos");
+    let mut stub = format!("--- !tapi-tbd\ntbd-version:     4\ntargets:         [ {target} ]\ninstall-name:    '{install}'\ncurrent-version: {current}\ncompatibility-version: {compat}\nexports:\n  - targets:         [ {target} ]\n");
+    for (key, list) in ["symbols", "weak-symbols", "thread-local-symbols"].iter().zip(&lists) {
+        if !list.is_empty() {
+            stub.push_str(&format!("    {key}: [ {} ]\n", quote(list)));
+        }
+    }
+    stub.push_str("...\n");
+    let path = job.output.with_file_name("libSystem.tbd");
+    std::fs::write(&path, stub).ok()?;
+    Some(path)
+}
+
+/// The external symbols a 64-bit Mach-O object file defines and those it
+/// needs; `None` when it is not one.
+fn macho_symbols(path: &Path, undefined: &mut std::collections::BTreeSet<String>, defined: &mut std::collections::HashSet<String>) -> Option<()> {
+    let b = std::fs::read(path).ok()?;
+    let u32_at = |o: usize| b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()));
+    // MH_MAGIC_64, MH_OBJECT
+    if u32_at(0)? != 0xfeed_facf || u32_at(12)? != 1 {
+        return None;
+    }
+    let (ncmds, mut off) = (u32_at(16)? as usize, 32usize);
+    for _ in 0..ncmds {
+        let (cmd, size) = (u32_at(off)?, u32_at(off + 4)? as usize);
+        // LC_SYMTAB: symbols at symoff, nsyms of them; their names at stroff
+        if cmd == 2 {
+            let (symoff, nsyms, stroff) = (u32_at(off + 8)? as usize, u32_at(off + 12)? as usize, u32_at(off + 16)? as usize);
+            for k in 0..nsyms {
+                let e = symoff + 16 * k;
+                let (strx, ty) = (u32_at(e)? as usize, *b.get(e + 4)?);
+                let value = u64::from_le_bytes(b.get(e + 8..e + 16)?.try_into().ok()?);
+                // debugging entries; symbols not external
+                if ty & 0xe0 != 0 || ty & 0x01 == 0 {
+                    continue;
+                }
+                let start = stroff + strx;
+                let end = start + b.get(start..)?.iter().position(|&c| c == 0)?;
+                let name = String::from_utf8_lossy(&b[start..end]).into_owned();
+                // undefined (N_UNDF, and not a common symbol)
+                if ty & 0x0e == 0 && value == 0 {
+                    undefined.insert(name);
+                } else {
+                    defined.insert(name);
+                }
+            }
+        }
+        off += size.max(8);
+    }
+    Some(())
+}
+
+/// In the ad hoc signature LLD wrote into the Mach-O executable `b`: the
+/// hash of the page holding byte `at` made again, after a change there.
+/// False (nothing changed) unless the signature is the one plain
+/// SHA-256 code directory this expects.
+fn resign_page(b: &mut [u8], at: usize) -> bool {
+    let le = |b: &[u8], o: usize| b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()) as usize);
+    let be = |b: &[u8], o: usize| b.get(o..o + 4).map(|s| u32::from_be_bytes(s.try_into().unwrap()) as usize);
+    let Some(ncmds) = le(b, 16) else { return false };
+    let mut off = 32;
+    let mut sig = None;
+    for _ in 0..ncmds {
+        let (Some(cmd), Some(size)) = (le(b, off), le(b, off + 4)) else { return false };
+        // LC_CODE_SIGNATURE: dataoff, datasize
+        if cmd == 0x1d {
+            sig = le(b, off + 8);
+        }
+        off += size.max(8);
+    }
+    let Some(sig) = sig else { return false };
+    // a SuperBlob (0xfade0cc0) whose first entry is the CodeDirectory
+    // (0xfade0c02): code slot k, the hash of page k, at hashOffset + k ×
+    // hashSize; SHA-256 (hash type 2, 32 bytes) only
+    if be(b, sig) != Some(0xfade_0cc0) || be(b, sig + 8).is_none_or(|n| n == 0) || be(b, sig + 12) != Some(0) {
+        return false;
+    }
+    let Some(cd) = be(b, sig + 16).map(|o| sig + o) else { return false };
+    if be(b, cd) != Some(0xfade_0c02) {
+        return false;
+    }
+    let (Some(hash_off), Some(slots), Some(limit)) = (be(b, cd + 16), be(b, cd + 28), be(b, cd + 32)) else { return false };
+    let (Some(&hash_size), Some(&hash_type), Some(&page_shift)) = (b.get(cd + 36), b.get(cd + 37), b.get(cd + 39)) else { return false };
+    let page = 1usize << page_shift;
+    let k = at / page;
+    if hash_size != 32 || hash_type != 2 || page_shift == 0 || k >= slots || at >= limit {
+        return false;
+    }
+    let end = ((k + 1) * page).min(limit);
+    let Some(h) = mimic_toolchain::sha256(&b[k * page..end]) else { return false };
+    let slot = cd + hash_off + k * 32;
+    match b.get_mut(slot..slot + 32) {
+        Some(s) => {
+            s.copy_from_slice(&h);
+            true
+        }
+        None => false,
+    }
 }
 
 /// What to link into an executable.
@@ -454,7 +622,10 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
             for l in &job.libs {
                 c.arg(format!("-l{l}"));
             }
-            c.arg("-lSystem");
+            match system_stub(sdk, platform, arch, job) {
+                Some(stub) => c.arg(stub),
+                None => c.arg("-lSystem"),
+            };
             c
         }
         Toolchain::Embedded(Sysroot::Musl { root, compiler_rt, .. }) => {
@@ -497,8 +668,8 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
             // (Windows' default is 1 MB): deep recursion the net cannot take
             // over (a function giving back a list) runs on it
             c.arg("ld.lld").args(["-m", m.emulation()]).args(["--subsystem", "console", "--stack", "536870912"]).arg("--gc-sections");
-            // no link time in the header: the same inputs, the same bytes
-            // (a build with a stored profile is repeatable: pgo.rs)
+            // no link time in the header: the same program, the same bytes
+            // (a build with a stored profile is repeatable too: pgo.rs)
             c.arg("--no-insert-timestamp");
             // release: no debug sections (MinGW's libraries carry DWARF,
             // 236 KB of a 372 KB hello world; Linux and macOS release
@@ -586,7 +757,7 @@ pub fn link_shared(tc: &Toolchain, target: &Target, job: &LinkJob, exports: &[St
             let implib = job.output.with_file_name(format!("lib{stem}.dll.a"));
             let lib = m.lib();
             let mut c = Command::new(self_exe());
-            c.arg("ld.lld").args(["-m", m.emulation()]).arg("--shared").args(["--subsystem", "console"]).arg("--gc-sections");
+            c.arg("ld.lld").args(["-m", m.emulation()]).arg("--shared").args(["--subsystem", "console"]).arg("--gc-sections").arg("--no-insert-timestamp");
             c.arg("-o").arg(job.output).arg(format!("--out-implib={}", implib.display()));
             c.arg(lib.join("dllcrt2.o")).arg(lib.join("crtbegin.o")).args(job.objects).arg(def);
             c.arg(format!("-L{}", lib.display()));

@@ -16,6 +16,8 @@
 
 #include <vector>
 #include <thread>
+#include <atomic>
+#include <algorithm>
 #include <string>
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
@@ -111,6 +113,12 @@ extern "C" int mimic_write_archive(const char *out, int kind, int n, const char 
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/TargetParser/Triple.h"
 #include <mutex>
+#include <functional>
+#include <map>
+#include <set>
+#include "llvm/TextAPI/InterfaceFile.h"
+#include "llvm/TextAPI/TextAPIReader.h"
+#include "llvm/Support/SHA256.h"
 
 // Register every target once. LLVM's registry is a plain linked list: two
 // threads registering at once can link a target to itself, and every later
@@ -217,15 +225,60 @@ extern "C" int mimic_cpu_valid(const char *triple, const char *cpu) {
     return sti && sti->isCPUStringValid(cpu) ? 1 : 0;
 }
 
-// Machine code for an optimised module in `n` parts at once (one object file
-// per part, in `paths`): the module is split (llvm::SplitModule), each part
-// written as bitcode, then read into a context of its own and compiled on a
-// thread of its own with a copy of the target machine. 0 on success.
-extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref, int n, const char **paths, char *err, size_t errlen) {
+// How much machine code a module needs, in instructions: a function left
+// unoptimised (`optnone`, debug builds) counts a quarter, as LLVM's fast
+// instruction selection compiles it.
+static uint64_t codegen_weight(const llvm::Module &M) {
+    uint64_t w = 0;
+    for (const llvm::Function &F : M) {
+        if (F.isDeclaration())
+            continue;
+        uint64_t n = F.getInstructionCount();
+        w += F.hasOptNone() ? n / 4 : n;
+    }
+    return w;
+}
+
+// Instructions per part: below this a part's own costs (its bitcode written
+// and read, a target machine made, the passes set up) outweigh what running
+// it beside the others saves.
+static const uint64_t PART_WEIGHT = 1500;
+
+// Machine code for an optimised module in parts at once (one object file per
+// part, in `paths`, at most `n`): the module is split (llvm::SplitModule),
+// each part written as bitcode, then read into a context of its own and
+// compiled with a copy of the target machine, on up to `threads` threads
+// (0: one per core). How many parts there are depends on the module alone,
+// never on the threads, and each part's object on its part alone, so the
+// same module gives the same objects on any machine. A module too small to
+// gain is written as one object, by the target machine given. Returns
+// minus the number of objects written, or 1 with a message in `err`.
+extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref, int n, int threads, const char **paths, char *err, size_t errlen) {
     llvm::Module &M = *llvm::unwrap(mod);
     llvm::TargetMachine *TM = reinterpret_cast<llvm::TargetMachine *>(tmref);
+    auto emit = [](llvm::TargetMachine &T, llvm::Module &P, const char *path) -> std::string {
+        std::error_code EC;
+        llvm::raw_fd_ostream out(path, EC, llvm::sys::fs::OF_None);
+        if (EC)
+            return EC.message();
+        llvm::legacy::PassManager PM;
+        if (T.addPassesToEmitFile(PM, out, nullptr, llvm::CodeGenFileType::ObjectFile))
+            return "the target cannot write object files";
+        PM.run(P);
+        return "";
+    };
+    uint64_t want = (codegen_weight(M) + PART_WEIGHT - 1) / PART_WEIGHT;
+    int count = (int)std::min<uint64_t>(std::max<uint64_t>(want, 1), (uint64_t)std::max(n, 1));
+    if (count == 1) {
+        std::string e = emit(*TM, M, paths[0]);
+        if (!e.empty()) {
+            std::snprintf(err, errlen, "%s", e.c_str());
+            return 1;
+        }
+        return -1;
+    }
     std::vector<llvm::SmallString<0>> parts;
-    llvm::SplitModule(M, (unsigned)n, [&](std::unique_ptr<llvm::Module> P) {
+    llvm::SplitModule(M, (unsigned)count, [&](std::unique_ptr<llvm::Module> P) {
         // a part declares every variable of the module; one it does not use
         // goes, or an unused thread-local one made hidden by the split (the
         // runtime's, linked in as bitcode) is written as a plain undefined
@@ -240,39 +293,34 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
         llvm::WriteBitcodeToFile(*P, os);
         parts.push_back(std::move(bc));
     }, /*PreserveLocals=*/false);
-    if ((int)parts.size() > n) {
-        std::snprintf(err, errlen, "split into %d parts, expected %d", (int)parts.size(), n);
+    if ((int)parts.size() > count) {
+        std::snprintf(err, errlen, "split into %d parts, expected %d", (int)parts.size(), count);
         return 1;
     }
     std::vector<std::string> errors(parts.size());
-    std::vector<std::thread> threads;
-    for (size_t k = 0; k < parts.size(); k++) {
-        threads.emplace_back([&, k]() {
+    std::atomic<size_t> next{0};
+    auto work = [&]() {
+        for (size_t k; (k = next.fetch_add(1)) < parts.size();) {
             llvm::LLVMContext C;
             auto buf = llvm::MemoryBufferRef(llvm::StringRef(parts[k].data(), parts[k].size()), "part");
             auto MOrErr = llvm::parseBitcodeFile(buf, C);
             if (!MOrErr) {
                 errors[k] = llvm::toString(MOrErr.takeError());
-                return;
+                continue;
             }
             std::unique_ptr<llvm::TargetMachine> T(TM->getTarget().createTargetMachine(
                 TM->getTargetTriple(), TM->getTargetCPU(), TM->getTargetFeatureString(), TM->Options,
                 TM->getRelocationModel(), TM->getCodeModel(), TM->getOptLevel()));
-            std::error_code EC;
-            llvm::raw_fd_ostream out(paths[k], EC, llvm::sys::fs::OF_None);
-            if (EC) {
-                errors[k] = EC.message();
-                return;
-            }
-            llvm::legacy::PassManager PM;
-            if (T->addPassesToEmitFile(PM, out, nullptr, llvm::CodeGenFileType::ObjectFile)) {
-                errors[k] = "the target cannot write object files";
-                return;
-            }
-            PM.run(**MOrErr);
-        });
-    }
-    for (auto &t : threads) t.join();
+            errors[k] = emit(*T, **MOrErr, paths[k]);
+        }
+    };
+    unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+    size_t nthreads = std::min<size_t>(parts.size(), threads > 0 ? (size_t)threads : cores);
+    std::vector<std::thread> pool;
+    for (size_t t = 1; t < nthreads; t++)
+        pool.emplace_back(work);
+    work();
+    for (auto &t : pool) t.join();
     for (auto &e : errors)
         if (!e.empty()) {
             std::snprintf(err, errlen, "%s", e.c_str());
@@ -396,5 +444,96 @@ extern "C" int mimic_profdata_merge(int n, const char **inputs, const char *out,
         std::snprintf(err, errlen, "%s", llvm::toString(std::move(E)).c_str());
         return 1;
     }
+    return 0;
+}
+
+// What a dylib's text stub (`.tbd`, as Apple's SDKs ship) exports for one
+// architecture (`arm64` takes `arm64e`'s symbols, `x86_64` `x86_64h`'s):
+// its own symbols and those of the libraries it re-exports, from the
+// documents inlined in the file or else from `<sdk><install name>.tbd`.
+// `cb` gets each symbol's name and kind (0 plain, 1 weak, 2 thread-local);
+// `info` gets "install name\tcurrent version\tcompatibility version" of
+// the stub itself. 0 on success, else 1 with a message in `err`.
+extern "C" int mimic_tbd_exports(const char *path, const char *sdk, const char *arch, void (*cb)(const char *, int, void *), void *ud, char *info, size_t infolen, char *err, size_t errlen) {
+    using namespace llvm::MachO;
+    Architecture want = getArchitectureFromName(arch);
+    auto fits = [&](const Symbol *s) {
+        for (const Target &t : s->targets())
+            if (t.Arch == want || (want == AK_arm64 && t.Arch == AK_arm64e) || (want == AK_x86_64 && t.Arch == AK_x86_64h))
+                return true;
+        return false;
+    };
+    auto read = [&](const std::string &file) -> std::unique_ptr<InterfaceFile> {
+        auto buf = llvm::MemoryBuffer::getFile(file);
+        if (!buf) {
+            std::snprintf(err, errlen, "cannot read %s: %s", file.c_str(), buf.getError().message().c_str());
+            return nullptr;
+        }
+        auto f = TextAPIReader::get((*buf)->getMemBufferRef());
+        if (!f) {
+            std::snprintf(err, errlen, "%s: %s", file.c_str(), llvm::toString(f.takeError()).c_str());
+            return nullptr;
+        }
+        return std::move(*f);
+    };
+    std::unique_ptr<InterfaceFile> top = read(path);
+    if (!top)
+        return 1;
+    std::map<std::string, const InterfaceFile *> inlined;
+    for (const auto &d : top->documents())
+        inlined[std::string(d->getInstallName())] = d.get();
+    std::set<std::string> seen;
+    std::vector<std::unique_ptr<InterfaceFile>> loaded;
+    bool ok = true;
+    std::function<void(const InterfaceFile &)> visit = [&](const InterfaceFile &f) {
+        if (!ok || !seen.insert(std::string(f.getInstallName())).second)
+            return;
+        // (its own symbols, and those it re-exports by name: libSystem_c's
+        // `memcpy`, which libsystem_platform defines)
+        for (auto range : {f.exports(), f.reexports()})
+            for (const Symbol *s : range) {
+                if (s->getKind() != EncodeKind::GlobalSymbol || !fits(s))
+                    continue;
+                std::string name(s->getName());
+                cb(name.c_str(), s->isThreadLocalValue() ? 2 : s->isWeakDefined() ? 1 : 0, ud);
+            }
+        for (const InterfaceFileRef &r : f.reexportedLibraries()) {
+            std::string lib(r.getInstallName());
+            if (seen.count(lib))
+                continue;
+            auto in = inlined.find(lib);
+            if (in != inlined.end()) {
+                visit(*in->second);
+                continue;
+            }
+            std::string file = std::string(sdk) + lib;
+            if (file.size() > 6 && file.compare(file.size() - 6, 6, ".dylib") == 0)
+                file = file.substr(0, file.size() - 6) + ".tbd";
+            auto g = read(file);
+            if (!g) {
+                ok = false;
+                return;
+            }
+            loaded.push_back(std::move(g));
+            visit(*loaded.back());
+        }
+    };
+    visit(*top);
+    if (!ok)
+        return 1;
+    std::string cur, compat;
+    llvm::raw_string_ostream c1(cur), c2(compat);
+    c1 << top->getCurrentVersion();
+    c2 << top->getCompatibilityVersion();
+    c1.flush();
+    c2.flush();
+    std::snprintf(info, infolen, "%s\t%s\t%s", std::string(top->getInstallName()).c_str(), cur.c_str(), compat.c_str());
+    return 0;
+}
+
+// SHA-256 of `n` bytes into `out` (32 bytes). 0 on success.
+extern "C" int mimic_sha256(const uint8_t *data, size_t n, uint8_t *out) {
+    auto h = llvm::SHA256::hash(llvm::ArrayRef<uint8_t>(data, n));
+    std::memcpy(out, h.data(), h.size());
     return 0;
 }

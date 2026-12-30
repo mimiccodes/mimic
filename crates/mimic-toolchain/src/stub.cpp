@@ -29,7 +29,9 @@ extern "C" void mimic_llvm_triple(const char *in, char *out, unsigned long outle
     out[i] = 0;
 }
 extern "C" int mimic_cpu_valid(const char *, const char *) { return -1; }
-extern "C" int mimic_split_codegen(void *, void *, int, const char **, char *, unsigned long) { return 1; }
+extern "C" int mimic_split_codegen(void *, void *, int, int, const char **, char *, unsigned long) { return 1; }
+extern "C" int mimic_tbd_exports(const char *, const char *, const char *, void (*)(const char *, int, void *), void *, char *, unsigned long, char *, unsigned long) { return 1; }
+extern "C" int mimic_sha256(const unsigned char *, unsigned long, unsigned char *) { return 1; }
 extern "C" int mimic_run_passes_pgo(void *, void *, const char *, int, const char *, char *err, unsigned long errlen) {
     const char *m = "this mimic was built without the embedded LLVM passes for profiles (run tools/deps.sh and rebuild)";
     unsigned long i = 0;

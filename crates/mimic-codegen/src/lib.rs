@@ -265,11 +265,11 @@ pub fn compile(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>, 
 }
 
 fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>, net_out: Option<&Path>, plan_only: bool) -> R<Vec<std::path::PathBuf>> {
-    // once per process: LLVM's target registry is not safe to fill from
-    // several threads at once
+    let mut clock = Clock::new();
+    // once per process: LLVM's command line (its target registry, filled
+    // below, is not safe to fill from several threads at once)
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        Target::initialize_all(&InitializationConfig::default());
         // x86: keep `cmov` for a select on the loop's critical path, as
         // the data decides it (`⌊` of a dynamic-programming cell): LLVM's
         // converter turned levenshtein's into branches the data mispredicts
@@ -285,6 +285,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         Some(t) => TargetTriple::create(t),
         None => TargetMachine::get_default_triple(),
     };
+    init_target(&triple.as_str().to_string_lossy());
     let target = Target::from_triple(&triple).s()?;
     let (mut cpu, mut features) = if settings.native {
         (TargetMachine::get_host_cpu_name().to_string(), TargetMachine::get_host_cpu_features().to_string())
@@ -328,6 +329,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     module.set_triple(&triple);
     module.set_data_layout(&tm.get_target_data().get_data_layout());
 
+    clock.mark("llvm set up");
     let purity = mimic_check::Purity::analyze(p);
     let plan = if settings.use_net { tonet::plan(p, &purity) } else { tonet::NetPlan::default() };
     if let Some(path) = net_out {
@@ -800,8 +802,10 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     cg.inline_in_loops();
     cg.heap_once_in_loops()?;
     cg.tag_header_loads()?;
+    clock.mark("llvm ir");
     if let Some(bc) = &settings.runtime_bc {
         rtlink::link(&cg.module, bc)?;
+        clock.mark("runtime linked");
     }
     cg.module.verify().map_err(|e| format!("internal compiler error: invalid LLVM IR:\n{}", e.to_string()))?;
     if settings.opt_level > 0 {
@@ -817,6 +821,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             }
             None => cg.module.run_passes(&pipeline, &tm, PassBuilderOptions::create()).s()?,
         }
+        clock.mark("llvm passes");
         if cg.hoist_rows()? {
             cg.module.run_passes("function(instcombine<no-verify-fixpoint>,gvn,loop-mssa(licm),early-cse,simplifycfg,instcombine<no-verify-fixpoint>)", &tm, PassBuilderOptions::create()).s()?;
         }
@@ -920,6 +925,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // release of a value moved before the call folds away)
         cg.module.run_passes("function(mem2reg,instsimplify,simplifycfg,jump-threading,simplifycfg,tailcallelim)", &tm, PassBuilderOptions::create()).s()?;
     }
+    clock.mark("llvm late passes");
     // every function of the program at a 64-byte boundary too, as the
     // runtime's (driver.rs): where the runtime's code falls no longer moves
     // a program's own hot functions within a cache line (fib's recursion,
@@ -939,23 +945,28 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         tm.write_to_file(&cg.module, FileType::Assembly, &asm).s()?;
         return Ok(vec![asm]);
     }
-    // a large module: machine code for its parts at once, on several threads
+    // machine code for the module's parts at once, on several threads (as
+    // many parts as its size calls for, at most MAX_PARTS, the same on
+    // every machine: the objects do not depend on the threads). Not for a
+    // module of fewer than 64 functions: split, its variables are no longer
+    // the module's own, so LLVM no longer merges them into one block, and
+    // the runtime's thread pool, its variables laid out apart, ran
+    // `prefix_sum` 1.5 times slower on three cores (the same instructions)
     let defined = cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0).count();
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     // (not an instrumented one: the table of its functions' names, kept
     // only by `llvm.used`, lost that mark in the part it went to, and the
     // linker dropped it: a profile of nameless counts)
     let instrumented = settings.pgo.as_ref().is_some_and(|p| p.profile.is_none());
     if let Some(split) = settings.split
         && defined >= 64
-        && threads > 1
         && !instrumented
     {
         let stem = obj.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let paths: Vec<std::path::PathBuf> = (0..threads).map(|k| if k == 0 { obj.to_path_buf() } else { obj.with_file_name(format!("{stem}.part{k}.o")) }).collect();
+        let paths: Vec<std::path::PathBuf> = (0..MAX_PARTS).map(|k| if k == 0 { obj.to_path_buf() } else { obj.with_file_name(format!("{stem}.part{k}.o")) }).collect();
         // SAFETY: the module and target machine are live LLVM objects owned
         // by this function for the whole call
         let n = unsafe { split(cg.module.as_mut_ptr() as *mut std::ffi::c_void, tm.as_mut_ptr() as *mut std::ffi::c_void, &paths)? };
+        clock.mark("machine code");
         return Ok(paths[..n.max(1)].to_vec());
     }
     match tm.write_to_file(&cg.module, FileType::Object, obj) {
@@ -967,6 +978,60 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             Ok(vec![asm])
         }
     }
+}
+
+/// The most parts a module's machine code is split into (Settings::split).
+const MAX_PARTS: usize = 8;
+
+/// `MIMIC_DEBUG_PHASES=1`: how long each step of code generation takes
+/// (the driver's phases, in more detail).
+struct Clock {
+    on: bool,
+    last: std::time::Instant,
+}
+
+impl Clock {
+    fn new() -> Self {
+        Clock { on: std::env::var_os("MIMIC_DEBUG_PHASES").is_some(), last: std::time::Instant::now() }
+    }
+
+    fn mark(&mut self, what: &str) {
+        if self.on {
+            let now = std::time::Instant::now();
+            eprintln!("mimic:   {what:<16} {:>8.2} ms", (now - self.last).as_secs_f64() * 1e3);
+            self.last = now;
+        }
+    }
+}
+
+/// LLVM's target for `triple` registered, once per process: only that one
+/// (all of them took 1.4 ms of every build where one takes 0.2), or all
+/// for an architecture not named here.
+fn init_target(triple: &str) {
+    static DONE: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let arch = triple.split('-').next().unwrap_or("");
+    let family = match arch {
+        a if a.starts_with("aarch64") || a.starts_with("arm64") => "aarch64",
+        a if a.starts_with("x86_64") || (a.starts_with('i') && a.ends_with("86")) => "x86",
+        a if a.starts_with("arm") || a.starts_with("thumb") => "arm",
+        a if a.starts_with("riscv") => "riscv",
+        a if a.starts_with("wasm") => "wasm",
+        _ => "all",
+    };
+    let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    if done.contains(&family) || done.contains(&"all") {
+        return;
+    }
+    let c = InitializationConfig::default();
+    match family {
+        "aarch64" => Target::initialize_aarch64(&c),
+        "x86" => Target::initialize_x86(&c),
+        "arm" => Target::initialize_arm(&c),
+        "riscv" => Target::initialize_riscv(&c),
+        "wasm" => Target::initialize_webassembly(&c),
+        _ => Target::initialize_all(&c),
+    }
+    done.push(family);
 }
 
 /// Record a decision, when `plan` is listening.

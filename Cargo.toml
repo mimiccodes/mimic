@@ -20,6 +20,11 @@ serde_json = "1"
 serde = "1"
 # byte searches in the lexer (line ends, the end of a string)
 memchr = "2"
+# cache keys: xxh3 for the caches kept on this machine (fast, 128 bits),
+# BLAKE3 for what may one day be shared between machines (a build's key,
+# the runtime's), where a collision must be infeasible to make
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+blake3 = "1"
 # the terminal editor (`mimic edit`)
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "underline-color"] }
 crossterm = "0.29"
