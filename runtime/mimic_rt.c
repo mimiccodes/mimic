@@ -341,9 +341,8 @@ extern int32_t mim_fj_open;
  * at once would lose one: a value freed while held, or never freed.)
  * Releases stay atomic above a count of 1 (a value held once is freed with
  * no update, as before): a plain decrement there made `tree` 13% slower in
- * cycles, with the same instructions, on Apple M3 and 6-7% on x86 (the
- * release walk's loop), while a plain retain made `trie` 8% and `lru` 6%
- * faster on M3. */
+ * cycles, with the same instructions, on Apple M3 and 6-8% on x86 (its
+ * release walk's loop); plain retains alone did not. */
 static int32_t g_rc_mt = 0;
 #define RC_SHARED_FOR_GOOD (1 << 24)
 #if MIM_THREADS
