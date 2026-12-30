@@ -908,8 +908,15 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     }
     // machine code for the module's parts at once, on several threads (as
     // many parts as its size calls for, at most MAX_PARTS, the same on
-    // every machine: the objects do not depend on the threads)
-    if let Some(split) = settings.split {
+    // every machine: the objects do not depend on the threads). Not for a
+    // module of fewer than 64 functions: split, its variables are no longer
+    // the module's own, so LLVM no longer merges them into one block, and
+    // the runtime's thread pool, its variables laid out apart, ran
+    // `prefix_sum` 1.5 times slower on three cores (the same instructions)
+    let defined = cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0).count();
+    if let Some(split) = settings.split
+        && defined >= 64
+    {
         let stem = obj.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let paths: Vec<std::path::PathBuf> = (0..MAX_PARTS).map(|k| if k == 0 { obj.to_path_buf() } else { obj.with_file_name(format!("{stem}.part{k}.o")) }).collect();
         // SAFETY: the module and target machine are live LLVM objects owned

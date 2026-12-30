@@ -373,18 +373,11 @@ typedef struct {
 } run_slot;
 static _Thread_local run_slot t_run;
 
-/* (the pool's shared state each on a cache line of its own, as are the
- * other variables threads write while others read them: where the linker
- * puts them changes with how the program's code is split into parts for
- * code generation, and two of them on one line are written by one core
- * while another reads; `prefix_sum` on three cores moved 25% with it) */
-#define MIM_OWN_LINE _Alignas(64)
-static MIM_OWN_LINE mim_mutex g_mu;
-static MIM_OWN_LINE mim_cond g_work;
-static MIM_OWN_LINE mim_cond g_done;
-static MIM_OWN_LINE mim_job *g_job = NULL;
-static MIM_OWN_LINE uint64_t g_gen = 0;
-static MIM_OWN_LINE int g_started = 0;
+static mim_mutex g_mu;
+static mim_cond g_work, g_done;
+static mim_job *g_job = NULL;
+static uint64_t g_gen = 0;
+static int g_started = 0;
 
 static void run_chunks(mim_job *j, run_slot *slot) {
     slot->job = j;
@@ -418,8 +411,8 @@ static void run_chunks(mim_job *j, run_slot *slot) {
  * core from reaching the stop too, and the runtime holds no lock while it
  * stops. (Fork-join's chunks are its workers, not elements in order: a
  * stop there reports at once.) */
-static MIM_OWN_LINE int64_t g_stop_chunk = INT64_MAX; /* atomic: the lowest chunk stopped */
-static MIM_OWN_LINE int64_t g_stop_parked = 0;        /* atomic: chunks stopped, waiting here */
+static int64_t g_stop_chunk = INT64_MAX; /* atomic: the lowest chunk stopped */
+static int64_t g_stop_parked = 0;        /* atomic: chunks stopped, waiting here */
 static void fj_worker(void *ctx, int64_t lo, int64_t hi);
 
 static void stop_in_order(void) {
@@ -670,8 +663,8 @@ typedef struct {
     char pad[64];
 } fj_deque;
 
-static MIM_OWN_LINE fj_deque *g_fjq = NULL;
-static MIM_OWN_LINE int32_t g_fj_done = 0;
+static fj_deque *g_fjq = NULL;
+static int32_t g_fj_done = 0;
 static _Thread_local fj_deque *t_fj_q = NULL;
 static _Thread_local int t_fj_nest = 0;
 /* tiny regions are not worth opening: after one, skip the next few */
@@ -820,7 +813,7 @@ static void fj_worker(void *ctx, int64_t lo, int64_t hi) {
     t_fj_q = NULL;
 }
 
-static MIM_OWN_LINE mim_job g_fj_job;
+static mim_job g_fj_job;
 static struct timespec g_fj_start;
 #endif
 
@@ -915,7 +908,7 @@ static inline size_t elsize(int dt) { return g_elsize[dt & 31]; }
 
 /* per-thread counters, padded to 128-byte lines (Apple Silicon) */
 typedef struct { int64_t n; int64_t nodes; int64_t itrs; int64_t bytes; int64_t allocs; char pad[88]; } padded_count;
-static MIM_OWN_LINE padded_count g_live_slots[MAX_SLOTS];
+static padded_count g_live_slots[MAX_SLOTS];
 static int g_next_slot = 0;
 /* Everything the allocator keeps per thread, in one place: one thread-local
  * lookup per allocation (each lookup is a call on some systems). Blocks are
@@ -1398,7 +1391,7 @@ typedef struct {
     mim_val *head;
     char pad[104];
 } block_pool;
-static MIM_OWN_LINE block_pool g_pool[SIZE_CLASSES];
+static block_pool g_pool[SIZE_CLASSES];
 
 static inline void pool_lock(block_pool *p) {
     while (__atomic_exchange_n(&p->lock, 1, __ATOMIC_ACQUIRE)) {
