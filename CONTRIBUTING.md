@@ -34,6 +34,7 @@ Every change:
 * **New library features** go in a module (`fs::`, `http::`, …), not in the global namespace.
 * **Parallel by default.** Mimic has no annotations for parallelism; the compiler decides. A change that needs one is a design question: open an issue first.
 * **Tables once per release.** A change records the gap and audit rows it closes, moves or adds in its fragment (a `Gaps` block, [changes/README.md](changes/README.md)), not in `docs/gaps.md` or `docs/versions.md`: those tables are written when the fragments are gathered, so pull requests never conflict in them.
+* **One file per `MIMIC_*` switch.** A switch the compiler reads that changes the code it makes is part of a build's key: add a file named after it in `crates/mimic-cli/switches/` (one line saying what it does), not an entry in a list; `build.rs` gathers the files, and the test `driver::std_tests::code_switches_complete` fails for a switch read in code without one.
 * **Reported problems stay fixed.** A bug a user reports becomes a check in `tools/gaps.sh` ([docs/gaps.md](docs/gaps.md)) the day it is reported, and a golden program once fixed.
 
 Versions, branches, channels and what each release must pass are in [docs/versions.md](docs/versions.md).

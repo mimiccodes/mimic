@@ -1840,10 +1840,10 @@ fn highlight(text: &str) -> std::collections::HashMap<usize, Style> {
                     Tok::Prim(_) => Style::default().fg(BRIGHT),
                     Tok::True | Tok::False => Style::default().fg(NUMBER),
                     Tok::Ident(w) if w.starts_with(char::is_uppercase) => Style::default().fg(TYPE),
-                    Tok::Ident(w) if (w == "c" || w == "cpp") && matches!(toks.get(k + 1).map(|x| &x.tok), Some(Tok::PathSep)) => Style::default().fg(FOREIGN),
+                    Tok::Ident("c" | "cpp") if matches!(toks.get(k + 1).map(|x| &x.tok), Some(Tok::PathSep)) => Style::default().fg(FOREIGN),
                     // the name after `c::`
-                    Tok::Ident(_) if k >= 2 && matches!(toks[k - 1].tok, Tok::PathSep) && matches!(&toks[k - 2].tok, Tok::Ident(w) if w == "c" || w == "cpp") => Style::default().fg(FOREIGN),
-                    Tok::Ident(w) if w == "test" || w == "requires" || w == "ensures" => Style::default().fg(ORANGE).add_modifier(Modifier::BOLD),
+                    Tok::Ident(_) if k >= 2 && matches!(toks[k - 1].tok, Tok::PathSep) && matches!(&toks[k - 2].tok, Tok::Ident("c" | "cpp")) => Style::default().fg(FOREIGN),
+                    Tok::Ident("test" | "requires" | "ensures") => Style::default().fg(ORANGE).add_modifier(Modifier::BOLD),
                     Tok::Ident(_) => Style::default().fg(INK),
                     Tok::Newline | Tok::Eof => continue,
                     _ => {
