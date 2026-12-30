@@ -1,7 +1,8 @@
 # Differential testing with random programs (tools/fuzz.py): each night,
-# random valid programs are written and run in five ways (release, debug,
+# random valid programs are written and run in six ways (release, debug,
 # release without the Mimic IR, release on one thread, debug on 8 threads
-# with one element per chunk); every way must print the same. A program
+# with one element per chunk, release with --verify-opt, where each
+# optimisation checks what it assumes); every way must print the same. A program
 # where they disagree, or one fails, is uploaded (fuzz-found) with each
 # way's output, to be added as a fixture once its cause is fixed. Each night
 # takes a new seed (the date); a seed can be given to run one again.
@@ -82,7 +83,7 @@ jobs:
       - name: Build
         run: cargo build --release
 
-      - name: Random programs, five ways each
+      - name: Random programs, six ways each
         env:
           COUNT: ${{ github.event_name == 'pull_request' && '50' || inputs.count || '300' }}
           SEED: ${{ github.event_name == 'pull_request' && github.run_id || inputs.seed }}

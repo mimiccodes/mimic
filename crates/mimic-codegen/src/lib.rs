@@ -64,6 +64,7 @@ mod regs;
 mod hoist;
 mod guard;
 mod tape;
+mod bases;
 mod memo;
 mod dispatch;
 pub mod tonet;
@@ -387,6 +388,10 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     }
     let mut specs: HashMap<Key, Rc<Spec>> = tinfo.specs.into_iter().map(|(k, s)| (k, Rc::new(s))).collect();
     let mut elems = if settings.opt_level >= 2 { elems::analyse(p, &specs) } else { elems::Elems::default() };
+    // (`--verify-opt`: the numbers these facts prove bytes where they are
+    // written, checked there; the first analysis's, which the second
+    // inference's byte lists rest on)
+    let mut vo_bytes: HashSet<usize> = if mimic_ir::verify_opt() { elems.proven.clone() } else { HashSet::new() };
     // (record fields stored as bytes, below: for this compile only)
     let _byte_fields = ByteFieldsOff(p);
     // lists of whole numbers proven to hold bytes only: typed `[u8]` for
@@ -535,6 +540,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         }
     }
 
+    if mimic_ir::verify_opt() {
+        vo_bytes.extend(elems.proven.iter().copied());
+    }
     let main_file = p.files.iter().find(|f| f.package == p.root_package).map(|f| f.path.clone()).unwrap_or_else(|| "main.mim".into());
     let dbg = settings.debug_info.then(|| dbg::Dbg::new(&module, &ctx, &main_file, settings.opt_level >= 2));
     let mut cg = Cg {
@@ -616,6 +624,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         rt_skip: false,
         narrow_bytes: false,
         bytes_known: false,
+        vo_bytes,
+        vo_at: std::cell::Cell::new(mimic_syntax::Span::default()),
+        vo_fn: String::new(),
         pending_split: None,
         split: None,
         split_ij: None,
@@ -839,20 +850,27 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                 // one copy without them, as above)
                 if cg.merge_checks(f, 1)? {
                     cg.run_on(f, KERNEL_SPLIT, &tm)?;
-                    // (its selects kept as selects on arm64: with the tests
-                    // gone, the select optimisation of generic and Neoverse
-                    // models made `ising`'s Metropolis test, random, a
-                    // branch, 2.7× slower; off for the whole program, it
-                    // cost `hull` 46%, whose branches it predicts)
-                    if triple.as_str().to_string_lossy().starts_with("aarch64") || triple.as_str().to_string_lossy().starts_with("arm64") {
-                        let old = f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, "target-features");
-                        let feats = match old.as_ref().map(|a| a.get_string_value().to_string_lossy().into_owned()) {
-                            Some(o) if !o.is_empty() => format!("{o},-enable-select-opt"),
-                            _ => "-enable-select-opt".to_string(),
-                        };
-                        f.add_attribute(inkwell::attributes::AttributeLoc::Function, cg.ctx.create_string_attribute("target-features", &feats));
-                    }
                 }
+            }
+        }
+        // (a kernel's selects kept as selects on arm64: with its tests gone
+        // (merged out of its loop, split off, or unswitched by LLVM), the
+        // select optimisation of generic and Neoverse models made
+        // `ising`'s Metropolis test, random, a branch, 2.7× slower; off
+        // for the whole program, it cost `hull` 46%, whose branches it
+        // predicts. Once only for the loops whose tests were merged out:
+        // with typed reads checking no kind, LLVM unswitches `ising`'s
+        // loop itself, nothing is left to merge, and it was 3× slower)
+        if triple.as_str().to_string_lossy().starts_with("aarch64") || triple.as_str().to_string_lossy().starts_with("arm64") {
+            for k in &cg.kernels {
+                let Some(f) = cg.module.get_function(k) else { continue };
+                let old = f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, "target-features");
+                let feats = match old.as_ref().map(|a| a.get_string_value().to_string_lossy().into_owned()) {
+                    Some(o) if o.contains("-enable-select-opt") => continue,
+                    Some(o) if !o.is_empty() => format!("{o},-enable-select-opt"),
+                    _ => "-enable-select-opt".to_string(),
+                };
+                f.add_attribute(inkwell::attributes::AttributeLoc::Function, cg.ctx.create_string_attribute("target-features", &feats));
             }
         }
         // reads and writes of lists in registers at running indices
@@ -879,6 +897,10 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                 cg.module.verify().map_err(|e| format!("internal compiler error: invalid LLVM IR after threaded dispatch:\n{}", e.to_string()))?;
             }
         }
+        // the first elements' addresses of lists read in loops, as values
+        // of their own for the code generator (bases.rs), after the threaded
+        // dispatch: it only adds an empty piece of assembly after an address
+        cg.opaque_list_bases()?;
     } else {
         // (every other function is left as written: `optnone`, which these
         // passes skip, so the debugger finds its variables where they are)
@@ -1373,6 +1395,15 @@ struct Cg<'ctx, 'p> {
     /// the range of the numbers each list holds, for the whole program
     /// (elems.rs)
     elems: elems::Elems,
+    /// `--verify-opt` (mimic_ir::verify_opt): the numbers (by expression)
+    /// proven bytes where a list is written (`Elems::proven`), each checked
+    /// there
+    vo_bytes: HashSet<usize>,
+    /// `--verify-opt`: where the code being made comes from (the last
+    /// place `dbg_at` was given) and the function's path, for the message
+    /// of a check that fails
+    vo_at: std::cell::Cell<mimic_syntax::Span>,
+    vo_fn: String,
     /// a list variable's slot → the range of its numbers
     elem_slots: HashMap<PointerValue<'ctx>, range::Range>,
     /// an IR list value → the range of its numbers
@@ -1883,16 +1914,12 @@ const DYN_IN_MEMORY: u32 = 8;
 /// keep it (`lend_on_stack`): a longer one is made on the heap.
 const LEND_SHORT: u64 = 64;
 
-/// Whether typed reads check their list's kind (`MIMIC_KIND_CHECK=0`: not,
-/// in an optimised build, to measure). Every list of numbers is the kind
-/// its type says (#542, #544), and `vm`'s stack keeps its stack slot
-/// without the check (tape.rs), but dropping it changes which loops LLVM
-/// unswitches: `regex`'s state loop keeps a test it hoisted out with the
-/// check (+6% instructions, +5% on Linux).
 /// Whether LLVM is told a fact the compiler has proved about lists:
 /// "range", a length's range (`len_ranges`); "header", a new list's kind
 /// and length (`known_header`); "tape", a stack slot of a list in
-/// registers apart from the heap (tape.rs). `MIMIC_LLVM_FACTS=0`: none,
+/// registers apart from the heap (tape.rs); "bases", a list's first
+/// element's address read in a loop as a value of its own (bases.rs).
+/// `MIMIC_LLVM_FACTS=0`: none,
 /// to compare; a list of names (`range,tape`): only those.
 pub(crate) fn facts_on(name: &str) -> bool {
     static ON: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
@@ -1903,9 +1930,20 @@ pub(crate) fn facts_on(name: &str) -> bool {
 /// Every length is below this: it counts elements, each at least a byte.
 const LEN_LIMIT: i64 = 1 << 48;
 
+/// Whether typed reads check their list's kind in an optimised build
+/// (`MIMIC_KIND_CHECK=1`: they do, to compare). Every list of numbers is
+/// the kind its type says: a list of a kind not known is converted and
+/// checked where it is bound to a declared type (#521, #544), and a list
+/// inside a result where it is made (#542). So a read of `xs: [u8]` needs
+/// only its bounds: the length bounds it whatever the kind, and an empty
+/// list is never read. Debug builds keep the check, as a test of that.
+/// It is dropped from every typed read at once (the index's own check,
+/// the checks made before a loop, a kernel's and `put`'s): dropped from
+/// the index's own check only, LLVM unswitched loops on the kinds still
+/// tested before them (`tokenize` +7%, `kmp` +7% instructions).
 fn kind_checks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MIMIC_KIND_CHECK").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("MIMIC_KIND_CHECK").as_deref() == Ok("1"))
 }
 
 fn fixed(t: Ty) -> Option<(El, u32)> {
@@ -4524,6 +4562,14 @@ impl<'ctx> Cg<'ctx, '_> {
         i.get_declaration(&self.module, &[self.ctx.f64_type().into()]).ok_or_else(|| format!("cannot declare {name}"))
     }
 
+    /// `--verify-opt`: stops the program when `cond` holds, naming the
+    /// optimisation whose assumption it broke (`what`) and where.
+    pub(crate) fn verify_fail_if(&self, cond: IntValue<'ctx>, what: &str) -> R<()> {
+        let at = self.vo_at.get();
+        let place = if at.line > 0 { format!(" at line {}:{}", at.line, at.col) } else { String::new() };
+        self.panic_if(cond, &format!("--verify-opt: {what} (in `{}`{place})", self.vo_fn))
+    }
+
     /// Branch to a panic when `cond` holds; continue in a fresh block otherwise.
     fn panic_if(&self, cond: IntValue<'ctx>, msg: &str) -> R<()> {
         let f = self.cur_fn.unwrap();
@@ -4918,6 +4964,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         self.cur_ret = spec.ret;
         self.ret_what = format!("return value of `{path}`");
+        self.vo_fn = path.clone();
         // (and `-> [f64 × _ × _]`: integers made floats, as for `let`)
         self.ret_floats = mimic_check::types::long_floats(decl.ret.as_ref()) || matches!(decl.ret, Some(mimic_syntax::ast::Type::Shaped(..)));
         // (`-> [i64]` giving bytes or sized numbers, `-> [u8]` giving other
@@ -5238,6 +5285,9 @@ impl<'ctx> Cg<'ctx, '_> {
             && decl.body.stmts.is_empty()
             && let Some(ExprKind::Prim { prim: Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum | Prim::Gather, args }) = decl.body.tail.as_deref().map(|t| &t.kind)
             && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Prim { prim: Prim::Each, .. }))
+            // (not one MIMIC_LLVM_KEEP keeps whole, `noinline`: both would
+            // make the module invalid, E0905)
+            && fv.get_enum_attribute(inkwell::attributes::AttributeLoc::Function, inkwell::attributes::Attribute::get_named_enum_kind_id("noinline")).is_none()
         {
             fv.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0));
         }
@@ -10568,6 +10618,16 @@ impl<'ctx> Cg<'ctx, '_> {
         if little { (1u64 << 32) | want } else { (want << 32) | 1 }
     }
 
+    /// Whether the kind word `kind` (dtype and rank, as one i64) is that
+    /// of a vector of `el`, for a typed read: true, not tested, where reads
+    /// trust their types (`kind_checks`).
+    pub(crate) fn kind_is(&self, kind: IntValue<'ctx>, el: El) -> R<IntValue<'ctx>> {
+        if !kind_checks() && self.opt_level > 0 {
+            return Ok(self.ctx.bool_type().const_int(1, false));
+        }
+        self.b.build_int_compare(IntPredicate::EQ, kind, self.ctx.i64_type().const_int(self.kind_want(el), false), "").s()
+    }
+
     /// The list `p`, read by a kernel's every element (`⍳ (≢ xs) ¨ (c =>
     /// … xs[c] …)`), checked once before it to be a vector of `el`: else
     /// the program stops as its first read would (an empty one is never
@@ -10584,7 +10644,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let lp = self.b.build_struct_gep(hdr, p, 3, "").s()?;
         let len = self.b.build_load(i64t, lp, "len").s()?;
         self.tbaa(len, "header")?;
-        let ok_k = self.b.build_int_compare(IntPredicate::EQ, kind.into_int_value(), i64t.const_int(self.kind_want(el), false), "").s()?;
+        let ok_k = self.kind_is(kind.into_int_value(), el)?;
         let empty = self.b.build_int_compare(IntPredicate::EQ, len.into_int_value(), i64t.const_zero(), "").s()?;
         self.b.build_or(ok_k, empty, "").s()
     }
@@ -10647,9 +10707,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 (kind.into_int_value(), field(self, 3, i64t.into())?.into_int_value())
             }
         };
-        let want = self.kind_want(el);
+        let ok_k = self.kind_is(kind, el)?;
         let b = &self.b;
-        let ok_k = if kind_checks() || self.opt_level == 0 { b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()? } else { self.ctx.bool_type().const_int(1, false) };
         // one unsigned compare checks 0 <= i < len
         let ok_i = b.build_int_compare(IntPredicate::ULT, i, len, "").s()?;
         let go = b.build_and(ok_k, ok_i, "").s()?;
@@ -10836,6 +10895,22 @@ impl<'ctx> Cg<'ctx, '_> {
     /// An expression's value, in the form its type asks for: a list of known
     /// length in registers (V::A), any other list as a pointer.
     fn expr(&mut self, e: &Expr) -> R<V<'ctx>> {
+        let v = self.expr_go(e)?;
+        // (`--verify-opt`: a number proven a byte where it is written into
+        // a list, checked to be one)
+        if !self.vo_bytes.is_empty() && self.vo_bytes.contains(&id(e)) && self.cur_fn.is_some() {
+            self.vo_at.set(e.span);
+            if let V::I(n) = v
+                && n.get_type().get_bit_width() == 64
+            {
+                let bad = self.b.build_int_compare(IntPredicate::UGT, n, self.ctx.i64_type().const_int(255, false), "").s()?;
+                self.verify_fail_if(bad, "byte narrowing: a number the compiler proved a byte (0 … 255), written into a list, is not one")?;
+            }
+        }
+        Ok(v)
+    }
+
+    fn expr_go(&mut self, e: &Expr) -> R<V<'ctx>> {
         // (reading a chars variable not known to be text or list: made for
         // each, chars.rs)
         if self.dual_mentions(e) {

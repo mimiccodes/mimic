@@ -72,7 +72,9 @@ fn run_fixtures() {
         type Run<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)]);
         let runs: [Run; 5] = [
             (&["--debug"], &[]),
-            (&["--release"], &[]),
+            // (the Mimic IR verified after each of its passes: a pass that
+            // leaves it ill-formed stops the build, naming the pass)
+            (&["--release"], &[("MIMIC_IR_VERIFY", "1")]),
             (&["--debug"], &[("MIMIC_THREADS", "8"), ("MIMIC_PAR_GRAIN", "1")]),
             // (and every map the GPU can do on the GPU, where there is one)
             (&["--release"], &[("MIMIC_THREADS", "1"), ("MIMIC_GPU", "always")]),
@@ -102,6 +104,7 @@ fn run_fixtures() {
 /// stack slot or branch, so no check either (swizzles, 0.4.7). The
 /// program's output is its `.out`, as for run/. A `// llvm-has: f | text`
 /// line wants `text` in the code of some function `f` or one of its kernels
+/// (or in the metadata that code names)
 /// (`urem <16 x i32>`: a remainder on 16 lanes); such a line stands alone
 /// when the file has no `llvm-moves` line. A `// llvm-lacks: f | text` line
 /// wants `text` in none of them (a call of the runtime inlined away).
@@ -149,9 +152,20 @@ fn llvm_fixtures() {
         }
         for (want, (name, text)) in has.iter().map(|h| (true, h)).chain(lacks.iter().map(|h| (false, h))) {
             // the defines whose symbol (before its first `$`) ends in the name, with their kernels
+            // (and the metadata those functions name, `!llvm.loop !20` and
+            // what `!20` names in turn: printed apart, after the functions)
             let mut seen = false;
             let mut found = false;
             let mut cur = false;
+            let mut refs: Vec<String> = Vec::new();
+            let md_refs = |l: &str, out: &mut Vec<String>| {
+                for (k, _) in l.match_indices('!') {
+                    let n: String = l[k + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if !n.is_empty() && !out.contains(&n) {
+                        out.push(n);
+                    }
+                }
+            };
             for l in ll.lines() {
                 if let Some(at) = l.strip_prefix("define ").and_then(|d| d.split_once('@')).map(|(_, r)| r.trim_start_matches('"')) {
                     let sym = at.split('$').next().unwrap_or("");
@@ -159,9 +173,19 @@ fn llvm_fixtures() {
                     found |= cur;
                 } else if l == "}" {
                     cur = false;
-                } else if cur && l.contains(text.as_str()) {
-                    seen = true;
+                } else if cur {
+                    seen |= l.contains(text.as_str());
+                    md_refs(l, &mut refs);
                 }
+            }
+            let defs: std::collections::HashMap<String, &str> = ll.lines().filter_map(|l| l.strip_prefix('!')).filter_map(|l| l.split_once(" = ").map(|(n, d)| (n.to_string(), d))).filter(|(n, _)| n.chars().all(|c| c.is_ascii_digit())).collect();
+            let mut k = 0;
+            while !seen && k < refs.len() {
+                if let Some(d) = defs.get(&refs[k]) {
+                    seen = d.contains(text.as_str());
+                    md_refs(d, &mut refs);
+                }
+                k += 1;
             }
             if !found {
                 failures.push(format!("{}: no function `{name}` in the LLVM code ({})", f.display(), exe.with_extension("ll").display()));
@@ -251,6 +275,58 @@ fn fail_fixtures() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `--verify-opt`: the run fixtures of bytes, views, slices and narrow
+/// numbers print the same in a release build whose optimisations check
+/// what they assume (none of them is wrong there).
+#[test]
+fn verify_opt_fixtures() {
+    let mut failures = Vec::new();
+    for f in shard(fixtures("run")) {
+        let name = f.file_stem().unwrap().to_string_lossy().to_string();
+        if !["byte", "view", "slice", "narrow", "sized"].iter().any(|k| name.contains(k)) {
+            continue;
+        }
+        let out = mimic().arg("run").arg(&f).arg("--verify-opt").output().unwrap();
+        let want = std::fs::read_to_string(f.with_extension("out")).unwrap();
+        let got = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() || got != want {
+            failures.push(format!("{} --verify-opt\n--- want\n{want}--- got\n{got}--- stderr\n{}", f.display(), String::from_utf8_lossy(&out.stderr)));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `--verify-opt` catches a wrong decision: with every map writing bytes
+/// taken as proven on purpose (MIMIC_DEBUG_BREAK=bytes), a release build
+/// stores 299 as 43 and prints a wrong sum; `--verify-opt` stops at the
+/// first number that is not a byte, naming the optimisation and the line.
+#[test]
+fn verify_opt_names_a_wrong_narrowing() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-verify-opt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("main.mim");
+    std::fs::write(&f, "module main\n\nfn main() {\n    let n = parse_int(\"40\") else { 0 }\n    let b: [u8] = ⍳ n ¨ (i => i * 13 % 300)\n    print(+/ b)\n}\n").unwrap();
+    let right = mimic().arg("run").arg(&f).arg("--release").output().unwrap();
+    assert!(!right.status.success() && String::from_utf8_lossy(&right.stderr).contains("byte"), "a number that is not a byte stops the program: {}", String::from_utf8_lossy(&right.stderr));
+    let broken = mimic().arg("run").arg(&f).arg("--verify-opt").env("MIMIC_DEBUG_BREAK", "bytes").output().unwrap();
+    let err = String::from_utf8_lossy(&broken.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!broken.status.success() && err.contains("--verify-opt: byte narrowing") && err.contains("main::main`") && err.contains("line 5"), "{err}");
+}
+
+/// `xs[k ‥ k + 3]` is `xs[(k ‥ k) + 3]`, an empty slice: a warning where
+/// it is written (E0215), none for the bound or the range in parentheses
+/// (tests/fixtures/run/slice_range_sum.mim runs all three).
+#[test]
+fn slice_range_sum_warns() {
+    let f = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run/slice_range_sum.mim");
+    let out = mimic().arg("check").arg(&f).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err.matches("warning[E0215]").count(), 1, "one warning, at `xs[k ‥ k + 3]`: {err}");
+    assert!(err.contains("a ‥ (b + c)") && err.contains(":13:"), "{err}");
 }
 
 /// `mimic check --fix` applies machine-applicable fixes and leaves the rest.

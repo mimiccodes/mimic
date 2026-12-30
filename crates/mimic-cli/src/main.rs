@@ -81,6 +81,13 @@ struct ProfileArgs {
     /// approximated. Results can change in the last bits
     #[arg(long, conflicts_with = "strict_math")]
     fast_math: bool,
+    /// A release build whose optimisations each check what they assume
+    /// where it is cheap (a number proven a byte is one, a slice read in
+    /// place lies inside its list) and the IR verified after each pass: a
+    /// wrong decision stops the program naming the optimisation and the
+    /// line. For CI and fuzzing; also MIMIC_VERIFY_OPT=1
+    #[arg(long, conflicts_with = "debug")]
+    verify_opt: bool,
 }
 
 /// `default_release`: `build` produces the fastest binary unless told otherwise;
@@ -108,7 +115,17 @@ fn copies_report(file: Option<&std::path::Path>, emit_json: bool) -> Result<Exit
 }
 
 fn profile_of(input: &Input, args: ProfileArgs, default_release: bool) -> Profile {
-    let release = args.release || (default_release && !args.debug);
+    // (--verify-opt: the release build's decisions, each checked, read by
+    // the code generator as MIMIC_VERIFY_OPT, with the IR verified after
+    // each pass, MIMIC_IR_VERIFY; both part of the build's key)
+    if args.verify_opt {
+        // SAFETY: set before any thread of the compiler starts
+        unsafe {
+            std::env::set_var("MIMIC_VERIFY_OPT", "1");
+            std::env::set_var("MIMIC_IR_VERIFY", "1");
+        }
+    }
+    let release = args.release || args.verify_opt || (default_release && !args.debug);
     let mut p = Profile::for_input(input, release);
     p.net = !args.no_net;
     p.cpu = args.cpu;

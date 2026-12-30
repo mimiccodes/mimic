@@ -441,6 +441,7 @@ mimic glyphs                # glyph ↔ word ↔ ASCII digraph for everything
 | `--fast-math` | Faster floats: sums may be regrouped and vectorised (see below) |
 | `--profile` | Run the program once on sample input, then build it knowing what ran (see [above](#builds-guided-by-a-profile)) |
 | `--no-profile` | Leave out the profile stored in the project |
+| `--verify-opt` | A release build whose optimisations check what they assume (a number proven a byte is one, a slice read in place lies inside its list): a wrong decision stops the program naming the optimisation and the line. For CI and fuzzing |
 
 ### Floating point: fused multiply-add
 

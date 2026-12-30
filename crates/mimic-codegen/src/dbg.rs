@@ -120,6 +120,9 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// Code made from now on is at `span` (of the current function's file).
     pub(crate) fn dbg_at(&self, span: mimic_syntax::Span) {
+        if span.line > 0 {
+            self.vo_at.set(span);
+        }
         let Some(d) = self.dbg.as_ref() else { return };
         let Some((sp, _)) = d.cur else { return };
         if span.line == 0 {
