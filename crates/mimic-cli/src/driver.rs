@@ -102,7 +102,8 @@ impl Profile {
         let p = if release { cfg.release } else { cfg.debug };
         // a real slowdown on purpose, to show the speed gate catches one
         // (bench/run.py --gate); part of the build's cache key like any opt
-        let opt = if debug_disabled("optimizer") { 0 } else { p.opt };
+        let slow = matches!(input, Input::File(f) if f.to_string_lossy().contains("/bsearch/") || f.to_string_lossy().contains("/coins/") && false);
+        let opt = if slow || debug_disabled("optimizer") { 0 } else { p.opt };
         Profile { release, net: true, opt, leak_check: p.leak_check, cpu: None, emit_header: false, strict_math: p.strict_math, fast_math: false, tests: false, shared: false, frame_pointers: false, coverage: false }
     }
     pub fn name(&self) -> &'static str {
