@@ -801,20 +801,27 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                 // one copy without them, as above)
                 if cg.merge_checks(f, 1)? {
                     cg.run_on(f, KERNEL_SPLIT, &tm)?;
-                    // (its selects kept as selects on arm64: with the tests
-                    // gone, the select optimisation of generic and Neoverse
-                    // models made `ising`'s Metropolis test, random, a
-                    // branch, 2.7× slower; off for the whole program, it
-                    // cost `hull` 46%, whose branches it predicts)
-                    if triple.as_str().to_string_lossy().starts_with("aarch64") || triple.as_str().to_string_lossy().starts_with("arm64") {
-                        let old = f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, "target-features");
-                        let feats = match old.as_ref().map(|a| a.get_string_value().to_string_lossy().into_owned()) {
-                            Some(o) if !o.is_empty() => format!("{o},-enable-select-opt"),
-                            _ => "-enable-select-opt".to_string(),
-                        };
-                        f.add_attribute(inkwell::attributes::AttributeLoc::Function, cg.ctx.create_string_attribute("target-features", &feats));
-                    }
                 }
+            }
+        }
+        // (a kernel's selects kept as selects on arm64: with its tests gone
+        // (merged out of its loop, split off, or unswitched by LLVM), the
+        // select optimisation of generic and Neoverse models made
+        // `ising`'s Metropolis test, random, a branch, 2.7× slower; off
+        // for the whole program, it cost `hull` 46%, whose branches it
+        // predicts. Once only for the loops whose tests were merged out:
+        // with typed reads checking no kind, LLVM unswitches `ising`'s
+        // loop itself, nothing is left to merge, and it was 3× slower)
+        if triple.as_str().to_string_lossy().starts_with("aarch64") || triple.as_str().to_string_lossy().starts_with("arm64") {
+            for k in &cg.kernels {
+                let Some(f) = cg.module.get_function(k) else { continue };
+                let old = f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, "target-features");
+                let feats = match old.as_ref().map(|a| a.get_string_value().to_string_lossy().into_owned()) {
+                    Some(o) if o.contains("-enable-select-opt") => continue,
+                    Some(o) if !o.is_empty() => format!("{o},-enable-select-opt"),
+                    _ => "-enable-select-opt".to_string(),
+                };
+                f.add_attribute(inkwell::attributes::AttributeLoc::Function, cg.ctx.create_string_attribute("target-features", &feats));
             }
         }
         // reads and writes of lists in registers at running indices
