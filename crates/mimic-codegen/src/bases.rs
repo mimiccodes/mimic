@@ -11,8 +11,8 @@
 //! Passed through an empty piece of assembly (which reads and writes no
 //! memory) after LLVM's passes, the address is a register the counter
 //! indexes from 0, as C's `xs[s]` is (on one core, Apple M3 Pro: `regex`
-//! −5.7% instructions, `histeq` −3.3%, `segments` and `sudoku` −2%, the
-//! rest of 30 programs within ±0.5%). Only the addresses read with a
+//! −5% instructions, `matmul` −4%, `histeq` −3.2%, `sudoku` −2%, the rest
+//! of 30 programs within ±0.8%). Only the addresses read with a
 //! running index in a loop that the address itself is outside of;
 //! `MIMIC_LLVM_FACTS` without `bases` (or `=0`) leaves them as they are.
 
@@ -22,6 +22,11 @@ use std::collections::HashMap;
 
 /// The offset of a value's elements from its start: the header (mim_val).
 const DATA: u64 = 32;
+
+fn operand_value(i: InstructionValue<'_>, k: u32) -> inkwell::llvm_sys::prelude::LLVMValueRef {
+    // SAFETY: an instruction of this module, k below its operand count
+    unsafe { inkwell::llvm_sys::core::LLVMGetOperand(i.as_value_ref(), k) }
+}
 
 fn insts(b: BasicBlock<'_>) -> Vec<InstructionValue<'_>> {
     let mut out = vec![];
@@ -121,7 +126,33 @@ impl<'ctx> Cg<'ctx, '_> {
                             }
                         }
                     }
-                    if in_loop {
+                    // (only where the list itself is read in no loop the
+                    // address is outside of: the address then takes the
+                    // list's register. Where the list is still read there
+                    // (a header, a call), both stay live, where x86 folds
+                    // the 32 into each access for nothing: `segments`'
+                    // kernel spilled more, +6–8%)
+                    let list = operand_value(i, 0);
+                    let mut list_in_loop = || -> bool {
+                        // SAFETY: walking the uses of a value of this module
+                        unsafe {
+                            let mut u = llc::LLVMGetFirstUse(list);
+                            while !u.is_null() {
+                                let user = llc::LLVMGetUser(u);
+                                u = llc::LLVMGetNextUse(u);
+                                if user == i.as_value_ref() || llc::LLVMIsAInstruction(user).is_null() {
+                                    continue;
+                                }
+                                let Some(ub) = InstructionValue::new(user).get_parent() else { continue };
+                                let ubi = at[&(ub.as_mut_ptr() as usize)];
+                                if ubi != bi && loops_without(ubi, bi) {
+                                    return true;
+                                }
+                            }
+                        }
+                        false
+                    };
+                    if in_loop && !list_in_loop() {
                         found.push((i, uses));
                     }
                 }
