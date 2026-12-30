@@ -3017,7 +3017,9 @@ fn profile_guided_build() {
     let out = mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap();
     assert!(!String::from_utf8_lossy(&out.stderr).contains("out of date"), "{}", String::from_utf8_lossy(&out.stderr));
     let again = exe_of(&out);
-    assert!(std::fs::read(&again).unwrap() == first, "a build with the same profile differs");
+    let second = std::fs::read(&again).unwrap();
+    let diff: Vec<usize> = (0..first.len().min(second.len())).filter(|&i| first[i] != second[i]).collect();
+    assert!(second == first, "a build with the same profile differs: {} and {} bytes, {} differ, first at {:?}", first.len(), second.len(), diff.len(), &diff[..diff.len().min(8)]);
     // the code changed since (a branch more): the build says so, and works
     std::fs::write(&f, src.replace("        k += 1", "        if x % 3 == 0 { k += 2 } else { k += 1 }")).unwrap();
     let out = mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap();
