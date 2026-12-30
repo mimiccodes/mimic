@@ -246,11 +246,10 @@ pub fn compile(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>, 
 
 fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>, net_out: Option<&Path>, plan_only: bool) -> R<Vec<std::path::PathBuf>> {
     let mut clock = Clock::new();
-    // once per process: LLVM's target registry is not safe to fill from
-    // several threads at once
+    // once per process: LLVM's command line (its target registry, filled
+    // below, is not safe to fill from several threads at once)
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        Target::initialize_all(&InitializationConfig::default());
         // x86: keep `cmov` for a select on the loop's critical path, as
         // the data decides it (`⌊` of a dynamic-programming cell): LLVM's
         // converter turned levenshtein's into branches the data mispredicts
@@ -266,6 +265,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         Some(t) => TargetTriple::create(t),
         None => TargetMachine::get_default_triple(),
     };
+    init_target(&triple.as_str().to_string_lossy());
     let target = Target::from_triple(&triple).s()?;
     let (mut cpu, mut features) = if settings.native {
         (TargetMachine::get_host_cpu_name().to_string(), TargetMachine::get_host_cpu_features().to_string())
@@ -370,6 +370,10 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     }
     let mut specs: HashMap<Key, Rc<Spec>> = tinfo.specs.into_iter().map(|(k, s)| (k, Rc::new(s))).collect();
     let mut elems = if settings.opt_level >= 2 { elems::analyse(p, &specs) } else { elems::Elems::default() };
+    // (`--verify-opt`: the numbers these facts prove bytes where they are
+    // written, checked there; the first analysis's, which the second
+    // inference's byte lists rest on)
+    let mut vo_bytes: HashSet<usize> = if mimic_ir::verify_opt() { elems.proven.clone() } else { HashSet::new() };
     // (record fields stored as bytes, below: for this compile only)
     let _byte_fields = ByteFieldsOff(p);
     // lists of whole numbers proven to hold bytes only: typed `[u8]` for
@@ -518,6 +522,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         }
     }
 
+    if mimic_ir::verify_opt() {
+        vo_bytes.extend(elems.proven.iter().copied());
+    }
     let main_file = p.files.iter().find(|f| f.package == p.root_package).map(|f| f.path.clone()).unwrap_or_else(|| "main.mim".into());
     let dbg = settings.debug_info.then(|| dbg::Dbg::new(&module, &ctx, &main_file, settings.opt_level >= 2));
     let mut cg = Cg {
@@ -599,6 +606,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         rt_skip: false,
         narrow_bytes: false,
         bytes_known: false,
+        vo_bytes,
+        vo_at: std::cell::Cell::new(mimic_syntax::Span::default()),
+        vo_fn: String::new(),
         pending_split: None,
         split: None,
         split_ij: None,
@@ -958,6 +968,36 @@ impl Clock {
             self.last = now;
         }
     }
+}
+
+/// LLVM's target for `triple` registered, once per process: only that one
+/// (all of them took 1.4 ms of every build where one takes 0.2), or all
+/// for an architecture not named here.
+fn init_target(triple: &str) {
+    static DONE: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let arch = triple.split('-').next().unwrap_or("");
+    let family = match arch {
+        a if a.starts_with("aarch64") || a.starts_with("arm64") => "aarch64",
+        a if a.starts_with("x86_64") || (a.starts_with('i') && a.ends_with("86")) => "x86",
+        a if a.starts_with("arm") || a.starts_with("thumb") => "arm",
+        a if a.starts_with("riscv") => "riscv",
+        a if a.starts_with("wasm") => "wasm",
+        _ => "all",
+    };
+    let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    if done.contains(&family) || done.contains(&"all") {
+        return;
+    }
+    let c = InitializationConfig::default();
+    match family {
+        "aarch64" => Target::initialize_aarch64(&c),
+        "x86" => Target::initialize_x86(&c),
+        "arm" => Target::initialize_arm(&c),
+        "riscv" => Target::initialize_riscv(&c),
+        "wasm" => Target::initialize_webassembly(&c),
+        _ => Target::initialize_all(&c),
+    }
+    done.push(family);
 }
 
 /// Record a decision, when `plan` is listening.
@@ -1386,6 +1426,15 @@ struct Cg<'ctx, 'p> {
     /// the range of the numbers each list holds, for the whole program
     /// (elems.rs)
     elems: elems::Elems,
+    /// `--verify-opt` (mimic_ir::verify_opt): the numbers (by expression)
+    /// proven bytes where a list is written (`Elems::proven`), each checked
+    /// there
+    vo_bytes: HashSet<usize>,
+    /// `--verify-opt`: where the code being made comes from (the last
+    /// place `dbg_at` was given) and the function's path, for the message
+    /// of a check that fails
+    vo_at: std::cell::Cell<mimic_syntax::Span>,
+    vo_fn: String,
     /// a list variable's slot → the range of its numbers
     elem_slots: HashMap<PointerValue<'ctx>, range::Range>,
     /// an IR list value → the range of its numbers
@@ -4544,6 +4593,14 @@ impl<'ctx> Cg<'ctx, '_> {
         i.get_declaration(&self.module, &[self.ctx.f64_type().into()]).ok_or_else(|| format!("cannot declare {name}"))
     }
 
+    /// `--verify-opt`: stops the program when `cond` holds, naming the
+    /// optimisation whose assumption it broke (`what`) and where.
+    pub(crate) fn verify_fail_if(&self, cond: IntValue<'ctx>, what: &str) -> R<()> {
+        let at = self.vo_at.get();
+        let place = if at.line > 0 { format!(" at line {}:{}", at.line, at.col) } else { String::new() };
+        self.panic_if(cond, &format!("--verify-opt: {what} (in `{}`{place})", self.vo_fn))
+    }
+
     /// Branch to a panic when `cond` holds; continue in a fresh block otherwise.
     fn panic_if(&self, cond: IntValue<'ctx>, msg: &str) -> R<()> {
         let f = self.cur_fn.unwrap();
@@ -4938,6 +4995,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         self.cur_ret = spec.ret;
         self.ret_what = format!("return value of `{path}`");
+        self.vo_fn = path.clone();
         // (and `-> [f64 × _ × _]`: integers made floats, as for `let`)
         self.ret_floats = mimic_check::types::long_floats(decl.ret.as_ref()) || matches!(decl.ret, Some(mimic_syntax::ast::Type::Shaped(..)));
         // (`-> [i64]` giving bytes or sized numbers, `-> [u8]` giving other
@@ -5258,6 +5316,9 @@ impl<'ctx> Cg<'ctx, '_> {
             && decl.body.stmts.is_empty()
             && let Some(ExprKind::Prim { prim: Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum | Prim::Gather, args }) = decl.body.tail.as_deref().map(|t| &t.kind)
             && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Prim { prim: Prim::Each, .. }))
+            // (not one MIMIC_LLVM_KEEP keeps whole, `noinline`: both would
+            // make the module invalid, E0905)
+            && fv.get_enum_attribute(inkwell::attributes::AttributeLoc::Function, inkwell::attributes::Attribute::get_named_enum_kind_id("noinline")).is_none()
         {
             fv.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0));
         }
@@ -10865,6 +10926,22 @@ impl<'ctx> Cg<'ctx, '_> {
     /// An expression's value, in the form its type asks for: a list of known
     /// length in registers (V::A), any other list as a pointer.
     fn expr(&mut self, e: &Expr) -> R<V<'ctx>> {
+        let v = self.expr_go(e)?;
+        // (`--verify-opt`: a number proven a byte where it is written into
+        // a list, checked to be one)
+        if !self.vo_bytes.is_empty() && self.vo_bytes.contains(&id(e)) && self.cur_fn.is_some() {
+            self.vo_at.set(e.span);
+            if let V::I(n) = v
+                && n.get_type().get_bit_width() == 64
+            {
+                let bad = self.b.build_int_compare(IntPredicate::UGT, n, self.ctx.i64_type().const_int(255, false), "").s()?;
+                self.verify_fail_if(bad, "byte narrowing: a number the compiler proved a byte (0 … 255), written into a list, is not one")?;
+            }
+        }
+        Ok(v)
+    }
+
+    fn expr_go(&mut self, e: &Expr) -> R<V<'ctx>> {
         // (reading a chars variable not known to be text or list: made for
         // each, chars.rs)
         if self.dual_mentions(e) {

@@ -14,7 +14,7 @@ fn report(d: [u8], n: i64) -> i64 {
 }
 
 fn local(b: [u8], n: i64) -> i64 {
-    let s = b[3 ‥ ≢ b - 3]
+    let s = b[3 ‥ (≢ b - 3)]
     let mut t = 0
     for i in 0 ‥ n {
         let line = "{s[i % ≢ s]}/{≢ s}"

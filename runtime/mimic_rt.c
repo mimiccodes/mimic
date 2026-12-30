@@ -217,6 +217,14 @@ void mim_panic(const char *msg) {
     exit(101);
 }
 
+/* The size of a count given to take or drop (`xs ↑ n`, `xs ↓ n`): its
+ * absolute value. The smallest i64 has none (it was taken as itself, a
+ * negative size, and the copy asked for more memory than there is). */
+static int64_t count_size(int64_t n) {
+    if (n == INT64_MIN) mim_panic("take/drop: a count of -9223372036854775808 (the smallest i64) has no size: its absolute value does not fit in an i64");
+    return n < 0 ? -n : n;
+}
+
 /* ==== profiler (`mimic profile`) =========================================
  * With MIMIC_PROFILE=<file>, a sampler thread interrupts every registered
  * thread (the main thread, the pool's workers, task threads) about
@@ -4477,7 +4485,7 @@ mim_val *mim_prim2(int32_t prim, mim_val *a, mim_val *b) {
         if (b->rank != 0 || IS_FLOAT(b->dtype) || IS_HANDLES(b)) mim_panic("take/drop: the count must be an integer");
         if (a->rank == 0) mim_panic("take/drop expects a vector on the left");
         int64_t n = geti(b, 0), len = dim_of(a, 0);
-        int64_t k = n < 0 ? -n : n;
+        int64_t k = count_size(n);
         if (k > len) k = len;
         if (a->rank >= 2) { /* rows */
             if (prim == P_TAKE) return n >= 0 ? slice_rows(a, 0, k) : slice_rows(a, len - k, k);
