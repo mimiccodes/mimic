@@ -387,13 +387,16 @@ struct Copy {
 
 /// Give each `switch` of `f` that dispatches in a loop a copy of itself at
 /// the end of each arm. Whether it changed anything.
-pub(crate) fn thread(f: V) -> bool {
+/// (`align`: whether the target takes blocks aligned inside a function;
+/// not Windows on Arm, whose unwind tables need each function's length
+/// when assembling, which padding inside it is not.)
+pub(crate) fn thread(f: V, align: bool) -> bool {
     // SAFETY: `f` is a defined function of a live module; every block and
     // instruction handled is of it
-    unsafe { thread_in(f) }
+    unsafe { thread_in(f, align) }
 }
 
-unsafe fn thread_in(f: V) -> bool {
+unsafe fn thread_in(f: V, align: bool) -> bool {
     unsafe {
         let cands: Vec<B> = blocks(f)
             .into_iter()
@@ -632,7 +635,7 @@ unsafe fn thread_in(f: V) -> bool {
         }
         let mut tables: HashMap<(Vec<(i64, B)>, B), V> = HashMap::new();
         for d in threaded {
-            indirect(f, d, builder, &mut tables);
+            indirect(f, d, builder, &mut tables, align);
         }
         llc::LLVMDisposeBuilder(builder);
         changed
@@ -738,7 +741,7 @@ impl Ssa<'_> {
 /// rewrites, adding work on every way out of it; an indirect branch is one
 /// jump, and the loops it closes are left as they are. Only for cases
 /// spanning at most `SPAN` values.
-unsafe fn indirect(f: V, d: B, builder: LLVMBuilderRef, tables: &mut HashMap<(Vec<(i64, B)>, B), V>) {
+unsafe fn indirect(f: V, d: B, builder: LLVMBuilderRef, tables: &mut HashMap<(Vec<(i64, B)>, B), V>, align: bool) {
     const SPAN: i64 = 256;
     unsafe {
         let sw = llc::LLVMGetBasicBlockTerminator(d);
@@ -794,7 +797,7 @@ unsafe fn indirect(f: V, d: B, builder: LLVMBuilderRef, tables: &mut HashMap<(Ve
         for &b in &dests {
             llc::LLVMAddDestination(ib, b);
         }
-        if aligned() {
+        if align && aligned() {
             // (the loop it closes, an arm and its copy of the dispatch,
             // starts a 64-byte line)
             let kind = llc::LLVMGetMDKindIDInContext(ctx, c"llvm.loop".as_ptr(), 9);

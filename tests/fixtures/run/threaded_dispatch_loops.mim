@@ -34,8 +34,14 @@ fn bf(text: str) -> (i64, i64, i64) {
     while pc < n {
         steps += 1
         match prog[pc] {
-            43 => { tape[ptr] = (tape[ptr] + 1) % 256; pc += 1 },
-            45 => { tape[ptr] = (tape[ptr] + 255) % 256; pc += 1 },
+            43 => {
+                tape[ptr] = (tape[ptr] + 1) % 256
+                pc += 1
+            },
+            45 => {
+                tape[ptr] = (tape[ptr] + 255) % 256
+                pc += 1
+            },
             62 => { ptr += 1; pc += 1 },
             60 => { ptr -= 1; pc += 1 },
             91 => { pc = if tape[ptr] == 0 { jump[pc] + 1 } else { pc + 1 } },
@@ -93,17 +99,36 @@ fn machine(prog: [Op]) -> (i64, i64) {
     while pc >= 0 {
         steps += 1
         match prog[pc] {
-            Push(x) => { st[sp] = x; sp += 1; pc += 1 },
-            Add => { st[sp - 2] = st[sp - 2] + st[sp - 1]; sp -= 1; pc += 1 },
-            Mul => { st[sp - 2] = st[sp - 2] * st[sp - 1] % 1000003; sp -= 1; pc += 1 },
-            Dup => { st[sp] = st[sp - 1]; sp += 1; pc += 1 },
+            Push(x) => {
+                st[sp] = x
+                sp += 1
+                pc += 1
+            },
+            Add => {
+                st[sp - 2] = st[sp - 2] + st[sp - 1]
+                sp -= 1
+                pc += 1
+            },
+            Mul => {
+                st[sp - 2] = st[sp - 2] * st[sp - 1] % 1000003
+                sp -= 1
+                pc += 1
+            },
+            Dup => {
+                st[sp] = st[sp - 1]
+                sp += 1
+                pc += 1
+            },
             Swap => {
                 let t = st[sp - 1]
                 st[sp - 1] = st[sp - 2]
                 st[sp - 2] = t
                 pc += 1
             },
-            Dec => { st[sp - 1] = st[sp - 1] - 1; pc += 1 },
+            Dec => {
+                st[sp - 1] = st[sp - 1] - 1
+                pc += 1
+            },
             Jnz(to) => { sp -= 1; pc = if st[sp] != 0 { to } else { pc + 1 } },
             Halt => { pc = ¯1 },
         }

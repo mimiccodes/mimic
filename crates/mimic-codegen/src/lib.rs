@@ -830,7 +830,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         if dispatch::on() && (t.starts_with("x86_64") || t.starts_with("aarch64") || t.starts_with("arm64")) {
             let mut any = false;
             for f in cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0) {
-                if dispatch::thread(inkwell::values::AsValueRef::as_value_ref(&f)) {
+                if dispatch::thread(inkwell::values::AsValueRef::as_value_ref(&f), !(t.contains("windows") && !t.starts_with("x86_64"))) {
                     any = true;
                     // (the values only the loop's exit reads, made in every
                     // copy, and the phis made where copies meet simplified;
