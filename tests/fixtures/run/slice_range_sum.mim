@@ -1,0 +1,14 @@
+module main
+
+// `xs[k ‥ k + 3]` is `xs[(k ‥ k) + 3]`: a glyph takes the operand right
+// after it, so the range ends at `k` and the slice is empty. `mimic check`
+// and every build warn where it is written (E0215); the bound in
+// parentheses is the range up to `k + 3`, and a range in parentheses
+// shifted on purpose is left alone.
+fn main() {
+    let xs = ⍳ 10 ¨ (i => i * i)
+    let k = parse_int("2") else { 0 }
+    print(xs[k ‥ (k + 3)])
+    print(xs[(0 ‥ 3) + k])
+    print(≢ xs[k ‥ k + 3])
+}
