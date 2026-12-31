@@ -977,8 +977,12 @@ def pair(b: Path, old: Path, new: Path, runs: int, inject: bool) -> dict:
 # one core over COUNT_TOL fails the gate by itself, whatever the wall time
 # says: valgrind's counts of a program on one core are deterministic, so a
 # change too small for wall time on a shared machine (1%) still shows. The
-# threshold is above the counts' measured run-to-run spread (see
-# COUNT_SPREAD) and below the 1% the self-check injects.
+# threshold is far above the counts' measured run-to-run spread (the gate
+# of #623, both compilers making the same code: 135 of 136 benchmarks the
+# same to the instruction, the other 0.00006% apart; bsearch counted twice,
+# 0.00006%) and below the 1% the self-check injects. The cost moved up to
+# 1.6% between the same programs (its cache simulation sees where memory
+# lands), so only the instructions fail by themselves.
 COUNT_TOL = 0.005
 ONE_CORE = {"MIMIC_THREADS": "1", "TOKIO_WORKER_THREADS": "1"}
 
