@@ -46,6 +46,41 @@ fn cold(mut b: BasicBlock<'_>) -> bool {
     false
 }
 
+/// The way a two-way branch expects to go, by its weights (`!prof`): an
+/// index's fast path is expected (`llvm.expect`), and LLVM keeps the
+/// weights when it turns a test around (`50000 < len`, `len` known over
+/// 49,999, became `len == 50000` with its ways swapped: the first way was
+/// then the exact check, and `bellman`'s copy never ran). None: no
+/// weights, or even.
+fn expected_way(t: InstructionValue<'_>) -> Option<usize> {
+    // SAFETY: a branch of this module; its metadata read, not changed
+    unsafe {
+        let v = t.as_value_ref();
+        let ctx = llc::LLVMGetTypeContext(llc::LLVMTypeOf(v));
+        let kind = llc::LLVMGetMDKindIDInContext(ctx, c"prof".as_ptr(), 4);
+        let md = llc::LLVMGetMetadata(v, kind);
+        if md.is_null() {
+            return None;
+        }
+        // each operand read by its index (`branch_weights`, an optional
+        // `expected`, then the weights as integers); the names are not
+        // integers and are left out
+        let n = llc::LLVMGetMDNodeNumOperands(md);
+        let mut w: Vec<u64> = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let o = llc::LLVMGetOperand(md, i);
+            if !o.is_null() && !llc::LLVMIsAConstantInt(o).is_null() {
+                w.push(llc::LLVMConstIntGetZExtValue(o));
+            }
+        }
+        match w[..] {
+            [a, b] if a > b => Some(0),
+            [a, b] if b > a => Some(1),
+            _ => None,
+        }
+    }
+}
+
 fn insts(b: BasicBlock<'_>) -> Vec<InstructionValue<'_>> {
     let mut out = vec![];
     let mut i = b.get_first_instruction();
@@ -138,8 +173,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     continue;
                 }
                 let way = match (cold(ss[0]), cold(ss[1])) {
-                    (false, true) | (false, false) => 0,
+                    (false, true) => 0,
                     (true, false) => 1,
+                    // (both go on: the way the branch expects, else the
+                    // first)
+                    (false, false) => expected_way(t).unwrap_or(0),
                     (true, true) => continue,
                 };
                 tests.push((t, c.into_int_value(), way));
