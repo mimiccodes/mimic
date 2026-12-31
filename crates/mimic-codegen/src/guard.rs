@@ -46,6 +46,34 @@ fn cold(mut b: BasicBlock<'_>) -> bool {
     false
 }
 
+/// The way a two-way branch expects to go, by its weights (`!prof`): an
+/// index's fast path is expected (`llvm.expect`), and LLVM keeps the
+/// weights when it turns a test around (`50000 < len`, `len` known over
+/// 49,999, became `len == 50000` with its ways swapped: the first way was
+/// then the exact check, and `bellman`'s copy never ran). None: no
+/// weights, or even.
+fn expected_way(t: InstructionValue<'_>) -> Option<usize> {
+    // SAFETY: a branch of this module; its metadata read, not changed
+    unsafe {
+        let v = t.as_value_ref();
+        let ctx = llc::LLVMGetTypeContext(llc::LLVMTypeOf(v));
+        let kind = llc::LLVMGetMDKindIDInContext(ctx, c"prof".as_ptr(), 4);
+        let md = llc::LLVMGetMetadata(v, kind);
+        if md.is_null() {
+            return None;
+        }
+        let n = llc::LLVMGetMDNodeNumOperands(md) as usize;
+        let mut ops = vec![std::ptr::null_mut(); n];
+        llc::LLVMGetMDNodeOperands(md, ops.as_mut_ptr());
+        let w: Vec<u64> = ops.into_iter().filter(|o| !o.is_null() && !llc::LLVMIsAConstantInt(*o).is_null()).map(|o| llc::LLVMConstIntGetZExtValue(o)).collect();
+        match w[..] {
+            [a, b] if a > b => Some(0),
+            [a, b] if b > a => Some(1),
+            _ => None,
+        }
+    }
+}
+
 fn insts(b: BasicBlock<'_>) -> Vec<InstructionValue<'_>> {
     let mut out = vec![];
     let mut i = b.get_first_instruction();
@@ -138,8 +166,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     continue;
                 }
                 let way = match (cold(ss[0]), cold(ss[1])) {
-                    (false, true) | (false, false) => 0,
+                    (false, true) => 0,
                     (true, false) => 1,
+                    // (both go on: the way the branch expects, else the
+                    // first)
+                    (false, false) => expected_way(t).unwrap_or(0),
                     (true, true) => continue,
                 };
                 tests.push((t, c.into_int_value(), way));
