@@ -5981,12 +5981,39 @@ impl<'ctx> Cg<'ctx, '_> {
         let argc = main.get_nth_param(0).unwrap();
         let argv = main.get_nth_param(1).unwrap();
         self.call_rt("mim_rt_init", &[argc.into(), argv.into()])?;
+        self.debug_pad(main)?;
         let r = self.b.build_call(entry, &[], "").s()?.try_as_basic_value().basic().unwrap();
         if r.is_pointer_value() {
             self.call_rt("mim_release", &[r.into()])?;
         }
         let code = self.call_rt("mim_rt_shutdown", &[self.i32c(leak_check as i32)])?.unwrap();
         self.b.build_return(Some(&code)).s()?;
+        Ok(())
+    }
+
+    /// MIMIC_DEBUG_PAD=N: N turns of an empty loop the optimizer must keep
+    /// (an `asm sideeffect` in it) before the program starts, a known
+    /// amount of extra work on purpose: the speed gate's self-check shows a
+    /// 1% rise in instructions fails it (bench/run.py --inject-pad).
+    fn debug_pad(&mut self, f: FunctionValue<'ctx>) -> R<()> {
+        let Some(n) = std::env::var("MIMIC_DEBUG_PAD").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| *n > 0) else {
+            return Ok(());
+        };
+        let i64t = self.ctx.i64_type();
+        let pre = self.b.get_insert_block().unwrap();
+        let body = self.ctx.append_basic_block(f, "pad");
+        let done = self.ctx.append_basic_block(f, "pad.done");
+        self.b.build_unconditional_branch(body).s()?;
+        self.b.position_at_end(body);
+        let i = self.b.build_phi(i64t, "pad.i").s()?;
+        let void_fn = self.ctx.void_type().fn_type(&[], false);
+        let asm = self.ctx.create_inline_asm(void_fn, String::new(), String::new(), true, false, None, false);
+        self.b.build_indirect_call(void_fn, asm, &[], "").s()?;
+        let next = self.b.build_int_add(i.as_basic_value().into_int_value(), i64t.const_int(1, false), "pad.next").s()?;
+        let more = self.b.build_int_compare(inkwell::IntPredicate::ULT, next, i64t.const_int(n, false), "pad.more").s()?;
+        i.add_incoming(&[(&i64t.const_zero(), pre), (&next, body)]);
+        self.b.build_conditional_branch(more, body, done).s()?;
+        self.b.position_at_end(done);
         Ok(())
     }
 

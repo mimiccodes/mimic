@@ -37,6 +37,9 @@ and writes results.md with each time as a ratio to C.
                                  # compiler, against the baseline
     bench/run.py --heldout --runs 10 --span 5 --most-runs 60
                                  # a release measurement (aws-heldout.yml)
+    bench/run.py --verify-opt    # every Mimic version built with
+                                 # --verify-opt, its output checked on one
+                                 # core and on all (CI; nothing timed)
     bench/run.py --gate OLD      # the speed gate: Mimic as built here
                                  # against the mimic at OLD (the code it
                                  # changes), on this machine, in turns
@@ -48,7 +51,12 @@ by more than the benchmark's tolerance is measured twice more and fails
 if it is worse in 2 of the 3, and again later in the run. On Linux, where
 `perf stat` counts, "worse" also needs the instructions or the cycles
 over the tolerance (wall time alone is reported as "noise?" and does not
-fail); on macOS and Windows, which have no perf, the retests are the check. The tolerance is twice the noise measured
+fail); on macOS and Windows, which have no perf, the retests are the check.
+Where valgrind counts instead of perf (GitHub's Linux machines), every
+benchmark's instructions on one core are counted on both sides too, and a
+rise over COUNT_TOL (0.5%) fails by itself: the counts are deterministic,
+so a 1% rise wall time cannot see on a shared machine still fails (the
+self-check injects one, MIMIC_DEBUG_PAD, and must see it fail). The tolerance is twice the noise measured
 for the benchmark on this platform (bench/noise/), at least 5% and at
 most 25%. Comparing with numbers recorded on another run does not work on
 shared machines: a CI job gets a different machine each time. --inject
@@ -410,6 +418,7 @@ def main() -> int:
     ap.add_argument("--heldout", action="store_true", help="the held-out set (bench/heldout/) instead of the corpus: never used for tuning, measured at every 0.4 release")
     ap.add_argument("--system-cc", action="store_true", help="with --heldout: also build C with the system's compiler ($CC, cc, gcc or clang) and report Mimic against it")
     ap.add_argument("--span", type=float, default=0.0, metavar="S", help=f"time each benchmark in turns until each side has run S seconds (default {SPAN:g}); a release measurement uses more")
+    ap.add_argument("--verify-opt", action="store_true", help="build each Mimic version with `mimic build --verify-opt` and check its output on one core and on all (nothing timed)")
     ap.add_argument("--most-runs", type=int, default=0, metavar="N", help=f"at most N rounds per benchmark (default {MOST_RUNS})")
     a = ap.parse_args()
     SPAN = a.span or SPAN
@@ -433,6 +442,8 @@ def main() -> int:
         i, n = map(int, a.shard.split("/"))
         benches = benches[i::n]
         print(f"shard {i}/{n}: {' '.join(b.name for b in benches)}")
+    if a.verify_opt:
+        return verify_opt(benches)
     if a.noise:
         return noise(benches, a.runs, a.noise)
     if a.gate:
@@ -536,6 +547,48 @@ def measure(benches, runs: int, failures: list | None = None, rounds: dict | Non
             print(f"  {b.name:<16} " + ", ".join(f"{k} {t:.3f} s" for k, t in got.items()))
         rows.append((b.name, times))
     return rows
+
+
+def verify_opt(benches) -> int:
+    """`--verify-opt`: every benchmark's Mimic version built with `mimic
+    build --verify-opt` (each optimisation checking what it assumes, the IR
+    verified after every pass) and run once on one core and once on all,
+    its output checked (a server's through its load generator, which checks
+    every response). Nothing is timed. Lists what failed; returns the exit
+    code."""
+    failed, done = [], 0
+    for b in benches:
+        src = b / "main.mim"
+        if not src.exists():
+            continue
+        expected = (b / "expected.txt").read_text(encoding="utf-8").strip()
+        t0 = time.perf_counter()
+        try:
+            r = run([mimic_exe(), "build", "--verify-opt", str(src), "--emit-json"], timeout=900)
+            exe = Path(json.loads(r.stdout)["artifacts"][0]["path"])
+            if (b / "load").is_dir():
+                if not shutil.which("rustc"):
+                    print(f"  {b.name:<16} skipped (the load generator needs Rust)", flush=True)
+                    continue
+                load = OUT / f"{b.name}-load{EXE}"
+                if not load.exists():
+                    run(["rustc", "-C", "opt-level=3", "--edition", "2024", str(b / "load" / "main.rs"), "-o", str(load)])
+                time_server(exe, load, {}, 1, expected, 300)
+            else:
+                for env in ({"MIMIC_THREADS": "1", "TOKIO_WORKER_THREADS": "1"}, {}):
+                    if not check_run(exe, env, expected, 300):
+                        raise RuntimeError(f"a run took over 300 s ({'one core' if env else 'all cores'})")
+        except (RuntimeError, subprocess.SubprocessError, ValueError, KeyError, IndexError) as e:
+            text = str(e).strip()
+            print(f"  {b.name:<16} FAILED\n{text[-3000:]}", flush=True)
+            failed.append((b.name, text.splitlines()[-1][:300] if text else "?"))
+            continue
+        done += 1
+        print(f"  {b.name:<16} ok ({time.perf_counter() - t0:.1f} s)", flush=True)
+    print(f"\n--verify-opt: {done} benchmark(s) built and run with their output checked, {len(failed)} failed")
+    for n, why in failed:
+        print(f"  {n}: {why}")
+    return 1 if failed else 0
 
 
 def machine() -> tuple[str, float]:
@@ -920,25 +973,109 @@ def pair(b: Path, old: Path, new: Path, runs: int, inject: bool) -> dict:
     return out
 
 
+# On Linux, where valgrind counts, a rise in a benchmark's instructions on
+# one core over COUNT_TOL fails the gate by itself, whatever the wall time
+# says: valgrind's counts of a program on one core are deterministic, so a
+# change too small for wall time on a shared machine (1%) still shows. The
+# threshold is far above the counts' measured run-to-run spread (the gate
+# of #623, both compilers making the same code: 135 of 136 benchmarks the
+# same to the instruction, the other 0.00006% apart; bsearch counted twice,
+# 0.00006%) and below the 1% the self-check injects. The cost moved up to
+# 1.6% between the same programs (its cache simulation sees where memory
+# lands), so only the instructions fail by themselves.
+COUNT_TOL = 0.005
+ONE_CORE = {"MIMIC_THREADS": "1", "TOKIO_WORKER_THREADS": "1"}
+
+
+def count_verdict(old_c: dict, new_c: dict) -> tuple[bool, float, float]:
+    """(slower, instructions ratio, cost ratio) of two valgrind counts of
+    one benchmark: slower when the instructions rose over COUNT_TOL."""
+    ri = new_c["instructions"] / old_c["instructions"]
+    rc = new_c["cost"] / old_c["cost"] if old_c.get("cost") else 1.0
+    return ri > 1 + COUNT_TOL, ri, rc
+
+
+def count_pair(b: Path, old: Path, new: Path, inject: bool):
+    """valgrind's counts of one benchmark built by each compiler for VG_CPU
+    and run on one core: (old, new), or the reason there are none."""
+    if (b / "load").is_dir():
+        return "a server (not counted)"
+    src = b / "main.mim"
+    try:
+        o = build_with(old, src, {}, "old-count", ("--cpu", VG_CPU))
+    except RuntimeError:
+        return "the old compiler cannot build it"
+    n = build_with(new, src, {"MIMIC_DEBUG_DISABLE": "optimizer"} if inject else {}, "new-count", ("--cpu", VG_CPU))
+    oc, nc = valgrind_instructions(o, ONE_CORE), valgrind_instructions(n, ONE_CORE)
+    if not oc or not nc:
+        return f"not counted (a run failed or took over {VG_LIMIT} s under valgrind)"
+    return oc, nc
+
+
+def count_all(benches, old: Path, new: Path, inject: bool) -> dict:
+    """count_pair for every benchmark, several at once (the counts do not
+    depend on the machine's load; run after the timing): {name: result}."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(b):
+        try:
+            return b.name, count_pair(b, old, new, inject)
+        except RuntimeError as e:
+            return b.name, f"not counted: {str(e).strip().splitlines()[0][:200]}"
+
+    todo = [b for b in benches if (b / "main.mim").exists()]
+    with ThreadPoolExecutor(max(1, os.cpu_count() or 1)) as pool:
+        out = {}
+        for name, got in pool.map(one, todo):
+            out[name] = got
+            print(f"  counted {name}: {got}", flush=True)
+    return out
+
+
 def counter_selfcheck(new: Path) -> bool:
     """The counters must see a slowdown: `bsearch` built without LLVM's
     optimizer must count at least twice the instructions of the normal
     build. A counter that measures something else (a run that died at its
     start, a launcher) would let every slowdown through, so the gate fails
-    instead."""
+    instead. Where valgrind counts, also the smallest slowdown the gate
+    must catch: the same build with about 1% more instructions
+    (MIMIC_DEBUG_PAD, an empty loop the compiler keeps, its length from a
+    first padded build) must count 0.8 to 1.2% more and fail count_verdict,
+    and the normal build counted twice must count the same."""
     # (a copy: nothing keyed to the benchmark's own path may touch it)
     src = OUT / "selfcheck" / "main.mim"
     src.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(HERE / "bsearch" / "main.mim", src)
     extra = () if PERF_OK else ("--cpu", VG_CPU)
     try:
-        fast = counters_of(build_with(new, src, {}, "check-fast", extra), {"MIMIC_THREADS": "1"})
+        fast_exe = build_with(new, src, {}, "check-fast", extra)
+        fast = counters_of(fast_exe, {"MIMIC_THREADS": "1"})
         slow = counters_of(build_with(new, src, {"MIMIC_DEBUG_DISABLE": "optimizer"}, "check-slow", extra), {"MIMIC_THREADS": "1"})
     except RuntimeError as e:
         print(f"counter self-check: {e}", flush=True)
         return False
     ok = bool(fast and slow and fast["instructions"] > 100_000 and slow["instructions"] >= 2 * fast["instructions"])
     print(f"counter self-check: bsearch {fast} -> without the optimizer {slow}: {'ok' if ok else 'FAILED, the counters do not see a slowdown'}", flush=True)
+    if not ok or PERF_OK:
+        return ok
+    # the injected 1%
+    try:
+        again = counters_of(fast_exe, ONE_CORE)
+        probe_turns = 1_000_000
+        probe = counters_of(build_with(new, src, {"MIMIC_DEBUG_PAD": str(probe_turns)}, "check-probe", extra), ONE_CORE)
+        per_turn = (probe["instructions"] - fast["instructions"]) / probe_turns
+        turns = round(0.01 * fast["instructions"] / per_turn)
+        padded = counters_of(build_with(new, src, {"MIMIC_DEBUG_PAD": str(turns)}, "check-pad", extra), ONE_CORE)
+    except (RuntimeError, TypeError, KeyError, ZeroDivisionError) as e:
+        print(f"counter self-check (1%): {e}", flush=True)
+        return False
+    if not again or not padded:
+        print("counter self-check (1%): a run was not counted", flush=True)
+        return False
+    flagged, ri, rc = count_verdict(fast, padded)
+    same = again["instructions"] == fast["instructions"]
+    ok = flagged and 1.008 <= ri <= 1.012
+    print(f"counter self-check (1%): {per_turn:.2f} instructions per turn of the pad, {turns} turns: instructions {(ri - 1) * 100:+.3f}%, cost {(rc - 1) * 100:+.3f}%: {'flagged, ok' if ok else 'FAILED, the gate does not fail a 1% rise'}; the normal build counted twice: {fast['instructions']} and {again['instructions']}{'' if same else ' (they differ)'}", flush=True)
     return ok
 
 
@@ -948,6 +1085,9 @@ def gate(benches, old: Path, runs: int, inject: bool) -> int:
     measurements, and again in 2 of 3 at the end of the run, fails. Where
     perf counts (Linux), a measurement is slower only if the instructions or
     the cycles are over the tolerance too; wall time alone is "noise?".
+    Where valgrind counts instead (GitHub's Linux machines), every
+    benchmark's instructions on one core are also counted, and a rise over
+    COUNT_TOL fails by itself, whatever the wall time.
     Writes bench/gate.md; returns the exit code."""
     global USE_PERF, PERF_OK
     new = Path(mimic_exe())
@@ -959,7 +1099,7 @@ def gate(benches, old: Path, runs: int, inject: bool) -> int:
     if USE_PERF and not counter_selfcheck(new):
         return 1
     title = "the new side built without the optimizer" if inject else f"against {old}"
-    how = "wall time confirmed by perf counters (instructions or cycles over the tolerance)" if PERF_OK else f"wall time confirmed by valgrind's counts (instructions, or cost = instructions + 10 L1 misses + 100 last-level misses + 15 branch mispredicts, over the tolerance); a wall-time slowdown over {BIG * 100:.0f}% that repeats counts alone" if USE_PERF else "wall time, confirmed again later (no perf counters or valgrind here)"
+    how = "wall time confirmed by perf counters (instructions or cycles over the tolerance)" if PERF_OK else f"wall time confirmed by valgrind's counts (instructions, or cost = instructions + 10 L1 misses + 100 last-level misses + 15 branch mispredicts, over the tolerance); a wall-time slowdown over {BIG * 100:.0f}% that repeats counts alone; and, by itself, instructions on one core over {COUNT_TOL * 100:g}%" if USE_PERF else "wall time, confirmed again later (no perf counters or valgrind here)"
     lines = [f"## Speed gate ({platform_id()}, {title})", "", f"Slower means: {how}.", "", "| Benchmark | | Before | After | Change | Tolerance | Counters | |", "|---|---|---|---|---|---|---|---|"]
 
     def measure(b: Path, key: str, tol: float, runs: int):
@@ -1033,6 +1173,34 @@ def gate(benches, old: Path, runs: int, inject: bool) -> int:
         else:
             noisy.append(f"{b.name} ({where})")
             lines[at] = lines[at].replace("| **slower** |", f"| ok (noise: {(mid - 1) * 100:+.0f}% later) |")
+    # every benchmark's instructions on one core, counted (Linux, valgrind):
+    # a rise over COUNT_TOL fails by itself (not with --inject, which wall
+    # time fails already: builds without the optimizer under valgrind take
+    # long)
+    if USE_PERF and not PERF_OK and not inject:
+        print("  counting instructions (valgrind, one core)", flush=True)
+        counted = count_all(benches, old, new, inject)
+        rows, ratios, skipped = [], [], []
+        for name, got in counted.items():
+            if isinstance(got, str):
+                skipped.append(f"{name} ({got})")
+                continue
+            slower, ri, rc = count_verdict(*got)
+            ratios.append((ri, name))
+            if slower:
+                failed.append(f"{name} (instructions {(ri - 1) * 100:+.2f}%)")
+            if slower or abs(ri - 1) >= 0.001 or abs(rc - 1) >= 0.01:
+                rows.append(f"| {name} | {got[0]['instructions']:,} | {got[1]['instructions']:,} | {(ri - 1) * 100:+.3f}% | {(rc - 1) * 100:+.2f}% | {'**slower**' if slower else 'faster' if ri < 1 - COUNT_TOL else 'ok'} |")
+        lines += ["", f"### Instructions counted (valgrind, one core, {VG_CPU} builds)", "", f"A rise over {COUNT_TOL * 100:g}% fails by itself. {len(ratios)} benchmarks counted"]
+        if ratios:
+            same = sum(1 for r, _ in ratios if r == 1)
+            hi, lo = max(ratios), min(ratios)
+            lines[-1] += f": {same} the same to the instruction, the largest rise {(hi[0] - 1) * 100:+.3f}% ({hi[1]}), the largest fall {(lo[0] - 1) * 100:+.3f}% ({lo[1]})"
+        lines[-1] += "."
+        if rows:
+            lines += ["", "| Benchmark | Before | After | Instructions | Cost | |", "|---|---|---|---|---|---|", *rows]
+        if skipped:
+            lines += ["", f"Not counted: {', '.join(skipped)}."]
     lines.append("")
     if failed:
         lines.append(f"**Slower:** {', '.join(failed)}.")
