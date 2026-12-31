@@ -1,2 +1,0 @@
-Changed
-- The `mimic` compiler uses mimalloc for its own memory instead of the system's allocator, which was most of a build's time (millions of small, short-lived allocations in the checker and the code generator). A release build with a cold cache, one core, Apple M3, median of 5: a one-line program 6.66 s → 3.28 s of CPU time, and ten programs of `bench/` 87.2 s → 41.6 s in all (each 1.9 to 2.1 times as fast). The programs it builds are the same: only the compiler's process changes.

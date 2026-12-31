@@ -1,2 +1,0 @@
-Changed
-- The lexer skips spaces, comments and plain strings and reads names a byte at a time, searching for a line's end or a string's end with vector instructions (`memchr`), where it decoded one character at a time. On a generated program of 19,000 lines, lexing takes 68 M instructions where it took 91 M (30 ms where it took 35 ms, Apple M3 Pro under load; 213 M and 74 ms before the 0.4.9 lexer changes).
