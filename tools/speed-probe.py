@@ -44,12 +44,15 @@ def best(exe, env, runs=5):
     return min(out)
 
 
-def mimic_build(mimic, src, out_dir, tag="mim", home=None, must=True):
+def mimic_build(mimic, src, out_dir, tag="mim", home=None, must=True, pgo=False):
     env = {**os.environ, "MIMIC_DEBUG_CPU": "1"}
     # (a compiler of its own: a cache of its own)
     if home:
         env["MIMIC_HOME"] = str(home)
-    r = subprocess.run([mimic, "build", str(src), "--emit-json"], capture_output=True, text=True, env=env)
+    # (--profile: a profile-guided build, the program run once on its own
+    # input to count what runs)
+    extra = ["--profile"] if pgo else []
+    r = subprocess.run([mimic, "build", str(src), "--emit-json"] + extra, capture_output=True, text=True, env=env)
     if r.returncode != 0:
         if not must:
             return None, None
@@ -78,6 +81,7 @@ def main():
     ap.add_argument("benches", nargs="*", default=["fib", "mandelbrot", "prefix_sum", "sum_of_squares"])
     ap.add_argument("--mimic", default=str(ROOT / "target" / "release" / ("mimic" + EXE)))
     ap.add_argument("--base", help="another compiler to compare with, on one thread and on all")
+    ap.add_argument("--profile-new", action="store_true", help="build the benchmarks with `mimic build --profile` (profile-guided: run once on their own input first)")
     a = ap.parse_args()
     nproc = os.cpu_count() or 1
     print(f"{sys.platform}, {nproc} logical CPUs")
@@ -89,7 +93,7 @@ def main():
         rows = []
         for name in ["empty"] + a.benches:
             src = d / "empty" if name == "empty" else ROOT / "bench" / name
-            mexe, cpu = mimic_build(a.mimic, src / "main.mim", d)
+            mexe, cpu = mimic_build(a.mimic, src / "main.mim", d, pgo=a.profile_new and name != "empty")
             # (a held-out program, `heldout/caesar`: its name made flat)
             cexe = d / (name.replace("/", "_") + "_c" + EXE)
             # (libm named for the C programs using it, `fft`'s sin and cos:

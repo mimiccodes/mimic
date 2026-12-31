@@ -1,0 +1,1 @@
+Read in: crates/mimic-cli/src/pgo.rs (0: release builds ignore the profile stored in the project, profile/<name>.profdata, as `--no-profile` does)

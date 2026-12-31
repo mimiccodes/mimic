@@ -67,6 +67,11 @@ pub struct BuildConfig {
     pub release: Profile,
     /// Default cross targets (LLVM triples) built by `mimic build --all-targets`.
     pub targets: Vec<String>,
+    /// `sample { args = [...] input = "..." }`: how `mimic build --profile`
+    /// runs the program (its arguments, and the file its standard input
+    /// reads, relative to the project).
+    pub sample_args: Vec<String>,
+    pub sample_input: Option<String>,
 }
 
 impl Default for BuildConfig {
@@ -75,6 +80,8 @@ impl Default for BuildConfig {
             debug: Profile { opt: 0, debug: true, leak_check: true, strict_math: false },
             release: Profile { opt: 3, debug: false, leak_check: false, strict_math: false },
             targets: Vec::new(),
+            sample_args: Vec::new(),
+            sample_input: None,
         }
     }
 }
@@ -233,9 +240,20 @@ pub fn parse_build(path: &Path) -> Result<BuildConfig, String> {
             }
         }
     }
+    if let Some(t) = cfg.root.table("sample") {
+        for (key, val, _) in &t.entries {
+            match (key.as_str(), val) {
+                ("args", Value::List(_)) => b.sample_args = strings(Some(val)),
+                ("input", Value::Str(f)) => b.sample_input = Some(f.clone()),
+                ("args", _) => return Err(format!("{}: sample: `args` is a list of texts", path.display())),
+                ("input", _) => return Err(format!("{}: sample: `input` is a file name, as a text", path.display())),
+                (other, _) => return Err(unknown_field(path, "sample", other, &["args", "input"])),
+            }
+        }
+    }
     for (key, _, _) in &cfg.root.entries {
-        if !matches!(key.as_str(), "profile" | "targets") {
-            return Err(unknown_field(path, "build.mim", key, &["profile", "targets"]));
+        if !matches!(key.as_str(), "profile" | "targets" | "sample") {
+            return Err(unknown_field(path, "build.mim", key, &["profile", "targets", "sample"]));
         }
     }
     b.targets = strings(cfg.root.get("targets"));

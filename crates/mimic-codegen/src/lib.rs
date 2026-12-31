@@ -123,6 +123,26 @@ pub struct Settings {
     /// the optimisation passes (rtlink.rs); `None`: the runtime is linked
     /// as an object file afterwards.
     pub runtime_bc: Option<std::path::PathBuf>,
+    /// Profile-guided optimisation (`mimic build --profile`): the module
+    /// instrumented to count what runs, or optimised with those counts.
+    pub pgo: Option<Pgo>,
+}
+
+/// Run the optimisation pipeline (as `LLVMModuleRef`, `LLVMTargetMachineRef`,
+/// the pipeline) instrumenting the module (`None`) or with the counts of an
+/// indexed profile (`Some`); how many of its functions no longer match.
+pub type PgoFn = unsafe fn(*mut std::ffi::c_void, *mut std::ffi::c_void, &str, Option<&std::path::Path>) -> Result<usize, String>;
+
+/// Profile-guided optimisation of a release build (Settings::pgo).
+pub struct Pgo {
+    /// The counts (an indexed .profdata); `None`: instrument the program
+    /// to write them.
+    pub profile: Option<std::path::PathBuf>,
+    /// The toolchain's pipeline with profiles (run_passes_pgo).
+    pub run: PgoFn,
+    /// Set by the build: functions whose counts no longer match the code
+    /// (the profile made before they changed; their counts are ignored).
+    pub stale: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 type R<T> = Result<T, String>;
@@ -800,9 +820,18 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             let cold = cold::cold(cg.module.as_mut_ptr(), &runtime_fns);
             cold::hold(cg.module.as_mut_ptr(), &cold);
         }
-        cg.module
-            .run_passes(&format!("default<O{}>", settings.opt_level.min(3)), &tm, PassBuilderOptions::create())
-            .s()?;
+        let pipeline = format!("default<O{}>", settings.opt_level.min(3));
+        match &settings.pgo {
+            // the same pipeline, instrumented or with the profile's counts
+            // (the runtime's bitcode, linked in above, with them)
+            Some(pgo) => {
+                // SAFETY: the module and target machine are live LLVM
+                // objects owned by this function for the whole call
+                let stale = unsafe { (pgo.run)(cg.module.as_mut_ptr() as *mut std::ffi::c_void, tm.as_mut_ptr() as *mut std::ffi::c_void, &pipeline, pgo.profile.as_deref())? };
+                pgo.stale.store(stale, std::sync::atomic::Ordering::Relaxed);
+            }
+            None => cg.module.run_passes(&pipeline, &tm, PassBuilderOptions::create()).s()?,
+        }
         clock.mark("llvm passes");
         if cg.hoist_rows()? {
             cg.module.run_passes("function(instcombine<no-verify-fixpoint>,gvn,loop-mssa(licm),early-cse,simplifycfg,instcombine<no-verify-fixpoint>)", &tm, PassBuilderOptions::create()).s()?;
@@ -941,8 +970,13 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     // the runtime's thread pool, its variables laid out apart, ran
     // `prefix_sum` 1.5 times slower on three cores (the same instructions)
     let defined = cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0).count();
+    // (not an instrumented one: the table of its functions' names, kept
+    // only by `llvm.used`, lost that mark in the part it went to, and the
+    // linker dropped it: a profile of nameless counts)
+    let instrumented = settings.pgo.as_ref().is_some_and(|p| p.profile.is_none());
     if let Some(split) = settings.split
         && defined >= 64
+        && !instrumented
     {
         let stem = obj.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let paths: Vec<std::path::PathBuf> = (0..MAX_PARTS).map(|k| if k == 0 { obj.to_path_buf() } else { obj.with_file_name(format!("{stem}.part{k}.o")) }).collect();

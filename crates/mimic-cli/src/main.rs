@@ -16,6 +16,7 @@ mod dap;
 mod engine;
 mod lsp;
 mod man;
+mod pgo;
 mod mcp;
 mod modfile;
 mod nettools;
@@ -278,6 +279,22 @@ enum Cmd {
         /// Print the result as JSON on stdout (see docs/diagnostics.md)
         #[arg(long)]
         emit_json: bool,
+        /// Profile-guided build: build the program instrumented, run it once
+        /// on sample input (`--input`, the arguments after `--`, or build.mim's
+        /// `sample`), keep the counts in profile/<name>.profdata, and build
+        /// it again knowing its hot branches, long loops and calls worth
+        /// inlining. Later release builds use the stored profile
+        #[arg(long = "profile", conflicts_with_all = ["web", "target", "all_targets", "no_profile"])]
+        make_profile: bool,
+        /// With --profile: the file the sample run reads as standard input
+        #[arg(long, value_name = "FILE", requires = "make_profile")]
+        input: Option<PathBuf>,
+        /// Ignore the profile stored in the project (profile/<name>.profdata)
+        #[arg(long)]
+        no_profile: bool,
+        /// With --profile: the arguments of the sample run (after `--`)
+        #[arg(last = true, requires = "make_profile")]
+        args: Vec<String>,
     },
     /// Check the project (or a file) for errors without compiling
     Check {
@@ -701,12 +718,23 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
         }
-        Cmd::Build { file, profile, web, target, all_targets, emit_ir, emit_net, emit_header, shared, emit_json } => {
+        Cmd::Build { file, profile, web, target, all_targets, emit_ir, emit_net, emit_header, shared, emit_json, make_profile, input: sample_input, no_profile, args } => {
             let built = (|| -> Result<Vec<serde_json::Value>, Report> {
                 let input = driver::input_from(file.as_deref())?;
                 let mut prof = profile_of(&input, profile.clone(), true);
                 prof.emit_header = emit_header;
                 prof.shared = shared;
+                prof.no_stored_profile = no_profile;
+                // --profile: the counts of a sample run first, stored in the
+                // project; the build below uses them (pgo.rs)
+                if make_profile {
+                    let sample = pgo::sample_of(&input, args.clone(), sample_input.clone());
+                    pgo::make(&input, &prof, &Target::host(), &sample, emit_json)?;
+                    // the build with it in a process of its own, as every
+                    // later one is: on Windows a build made in the process
+                    // that made the instrumented one came out different
+                    match pgo::build_again()? {}
+                }
                 let mut targets = vec![match &target {
                     _ if web => Target::parse("wasm32-wasi")?,
                     Some(t) => Target::parse(t)?,

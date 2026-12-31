@@ -28,6 +28,14 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Utils/SplitModule.h"
+#include "llvm/IR/DiagnosticInfo.h"
+#include "llvm/IR/DiagnosticPrinter.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Passes/StandardInstrumentations.h"
+#include "llvm/ProfileData/InstrProfReader.h"
+#include "llvm/ProfileData/InstrProfWriter.h"
+#include "llvm/Support/PGOOptions.h"
+#include "llvm/Support/VirtualFileSystem.h"
 #include "llvm-c/Core.h"
 #include "llvm-c/TargetMachine.h"
 
@@ -320,6 +328,133 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
         }
     // (fewer parts than asked: the rest are empty objects nobody links)
     return -(int)parts.size();
+}
+
+// The optimisation pipeline `passes` (as LLVMRunPasses runs it, with the
+// default tuning) with profile-guided optimisation (`mimic build
+// --profile`): `use` 0 instruments the module to count its branches,
+// calls and loops (the counts written by compiler-rt's profile runtime when
+// the program ends), 1 optimises it with the counts in `profile` (an indexed
+// .profdata). Returns -1 on an error (in `err`), else how many functions
+// the profile had counts for that no longer match the code (changed since
+// it was made: LLVM ignores their counts).
+extern "C" int mimic_run_passes_pgo(LLVMModuleRef mod, LLVMTargetMachineRef tmref, const char *passes, int use, const char *profile, char *err, size_t errlen) {
+    llvm::Module &M = *llvm::unwrap(mod);
+    llvm::TargetMachine *TM = reinterpret_cast<llvm::TargetMachine *>(tmref);
+    auto FS = llvm::vfs::getRealFileSystem();
+    llvm::PGOOptions pgo(use ? profile : "", "", "", "", use ? llvm::PGOOptions::IRUse : llvm::PGOOptions::IRInstr);
+    // (the profile's warnings counted, not printed: the caller says once
+    // that the profile is out of date)
+    struct Count : llvm::DiagnosticHandler {
+        int stale = 0;
+        std::string error;
+        bool handleDiagnostics(const llvm::DiagnosticInfo &DI) override {
+            if (DI.getKind() != llvm::DK_PGOProfile)
+                return false;
+            std::string s;
+            llvm::raw_string_ostream os(s);
+            llvm::DiagnosticPrinterRawOStream dp(os);
+            DI.print(dp);
+            if (DI.getSeverity() == llvm::DS_Error)
+                error = s;
+            else if (s.find("mismatch") != std::string::npos || s.find("Inconsistent") != std::string::npos)
+                stale++;
+            return true;
+        }
+    };
+    llvm::LLVMContext &C = M.getContext();
+    auto old = C.getDiagnosticHandler();
+    auto counter = std::make_unique<Count>();
+    Count *cnt = counter.get();
+    C.setDiagnosticHandler(std::move(counter));
+    llvm::PassInstrumentationCallbacks PIC;
+    llvm::PipelineTuningOptions PTO;
+    llvm::PassBuilder PB(TM, PTO, pgo, &PIC, FS);
+    llvm::LoopAnalysisManager LAM;
+    llvm::FunctionAnalysisManager FAM;
+    llvm::CGSCCAnalysisManager CGAM;
+    llvm::ModuleAnalysisManager MAM;
+    PB.registerLoopAnalyses(LAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerModuleAnalyses(MAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+    llvm::StandardInstrumentations SI(C, false, false);
+    SI.registerCallbacks(PIC, &MAM);
+    llvm::ModulePassManager MPM;
+    int rc = 0;
+    if (auto E = PB.parsePassPipeline(MPM, passes)) {
+        std::snprintf(err, errlen, "%s", llvm::toString(std::move(E)).c_str());
+        rc = -1;
+    } else {
+        MPM.run(M, MAM);
+        if (!cnt->error.empty()) {
+            std::snprintf(err, errlen, "%s", cnt->error.c_str());
+            rc = -1;
+        } else {
+            rc = cnt->stale;
+        }
+    }
+    C.setDiagnosticHandler(std::move(old));
+    return rc;
+}
+
+// Merge the raw profiles a profiled run wrote (`inputs`, .profraw) into one
+// indexed profile (`out`, .profdata), as `llvm-profdata merge` does
+// (uncompressed: this needs no zlib). 0 on success.
+extern "C" int mimic_profdata_merge(int n, const char **inputs, const char *out, char *err, size_t errlen) {
+    auto FS = llvm::vfs::getRealFileSystem();
+    llvm::InstrProfWriter W;
+    std::string warn;
+    for (int i = 0; i < n; i++) {
+        auto R = llvm::InstrProfReader::create(inputs[i], *FS);
+        if (!R) {
+            std::snprintf(err, errlen, "%s: %s", inputs[i], llvm::toString(R.takeError()).c_str());
+            return 1;
+        }
+        auto &reader = *R;
+        if (auto E = W.mergeProfileKind(reader->getProfileKind())) {
+            std::snprintf(err, errlen, "%s: %s", inputs[i], llvm::toString(std::move(E)).c_str());
+            return 1;
+        }
+        for (auto &rec : *reader) {
+            // (counts with no name match no function: a profile of them
+            // would only mark every function cold)
+            if (rec.Name.empty()) {
+                std::snprintf(err, errlen, "%s: counts without the names of their functions", inputs[i]);
+                return 1;
+            }
+            W.addRecord(std::move(rec), 1, [&](llvm::Error E) { warn = llvm::toString(std::move(E)); });
+        }
+        if (reader->hasError()) {
+            llvm::Error E = reader->getError();
+            if (E) {
+                std::snprintf(err, errlen, "%s: %s", inputs[i], llvm::toString(std::move(E)).c_str());
+                return 1;
+            }
+        }
+    }
+    std::error_code EC;
+    llvm::raw_fd_ostream os(out, EC, llvm::sys::fs::OF_None);
+    if (EC) {
+        std::snprintf(err, errlen, "%s: %s", out, EC.message().c_str());
+        return 1;
+    }
+    if (auto E = W.write(os)) {
+        std::snprintf(err, errlen, "%s", llvm::toString(std::move(E)).c_str());
+        os.close();
+        os.clear_error();
+        return 1;
+    }
+    // (a write that failed, the disk full, said here: left to the stream's
+    // destructor it would stop the whole process)
+    os.close();
+    if (os.has_error()) {
+        std::snprintf(err, errlen, "%s: %s", out, os.error().message().c_str());
+        os.clear_error();
+        return 1;
+    }
+    return 0;
 }
 
 // What a dylib's text stub (`.tbd`, as Apple's SDKs ship) exports for one
