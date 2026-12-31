@@ -1,0 +1,4 @@
+Changed
+- CI builds every program of the benchmark corpus with `mimic build --verify-opt` and runs it on one core and on all, on Linux, macOS and Windows, its output checked (`bench/run.py --verify-opt`, part of the `test (...)` checks).
+- The speed gate on Linux counts every benchmark's instructions on one core with valgrind on both sides, and a rise of more than 0.5% fails it by itself, whatever the wall time says (before, the counts only confirmed a benchmark already slower in wall time than its tolerance, so a 1% rise passed). Its self-check at the start of each run injects 1% more instructions into a benchmark (`MIMIC_DEBUG_PAD=N`, an empty loop of N turns the compiler keeps) and fails unless the gate flags it. macOS and Windows stay on wall time.
+- `tools/changelog.py --check` refuses two fragments that set the same row of `docs/gaps.md` or `docs/versions.md` (whichever was gathered last would undo the other); `tools/test_changelog.py` tests it.
