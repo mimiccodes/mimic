@@ -67,8 +67,9 @@ fn globals(m: LLVMModuleRef) -> Vec<LLVMValueRef> {
 
 /// Link the runtime's bitcode (`bc`) into `module`, keeping only what the
 /// program reaches. The runtime takes the module's target triple and data
-/// layout (the same target, as the C compiler names it).
-pub fn link(module: &Module, bc: &Path) -> Result<(), String> {
+/// layout (the same target, as the C compiler names it). Returns the names
+/// of the functions the runtime defines.
+pub fn link(module: &Module, bc: &Path) -> Result<HashSet<String>, String> {
     let dest = module.as_mut_ptr();
     let path = CString::new(bc.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
     // SAFETY: plain LLVM C API calls on live objects; the runtime module is
@@ -141,8 +142,8 @@ pub fn link(module: &Module, bc: &Path) -> Result<(), String> {
         // what the linker took: internal, seen whole by the optimizer
         internalize(dest, &taken);
         slots_out_of_line(dest, &from_rt);
+        Ok(from_rt)
     }
-    Ok(())
 }
 
 /// What the linker took from the runtime (`taken`): internal.
