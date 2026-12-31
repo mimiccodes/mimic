@@ -31,7 +31,8 @@ are written once, at the release, and pull requests never meet in them:
     - add versions | heading of the table | cell | cell
 
 `set` replaces the last cell of the one table row (of docs/<file>.md) that
-contains the text; `add` appends a row to the first table under the heading
+contains the text (two fragments setting one row are refused: one of them
+would undo the other); `add` appends a row to the first table under the heading
 that starts with the given words. Cells are separated by ` | `.
 
     tools/changelog.py           # gather: into CHANGELOG.md, fragments removed
@@ -160,15 +161,40 @@ def fragments():
     return out, bad
 
 
+def row_set(texts, edit):
+    """The row a `set` edit changes, as (file, the row without its last
+    cell), the same before and after any `set` of it; None for an `add` or
+    an edit that does not fit."""
+    verb, f, cells = edit
+    if verb != "set":
+        return None
+    hits = [l.rstrip() for l in texts[f].split("\n") if l.startswith("|") and cells[0] in l]
+    if len(hits) != 1:
+        return None
+    row = hits[0]
+    cut = row[:-1].rstrip().rfind("|") if row.endswith("|") else row.rfind("|")
+    return f, row[:cut]
+
+
 def tables(frags):
-    """The tables' texts with every fragment's edits applied, and the errors."""
+    """The tables' texts with every fragment's edits applied, and the errors.
+    Two fragments that set the same row are refused: each pull request
+    would write the row's status without the other's, and whichever is
+    gathered last wins; one fragment says both."""
     texts = {f: (ROOT / "docs" / f"{f}.md").read_text(encoding="utf-8") for f in TABLE_FILES}
     bad = []
+    owner = {}
     for p, _, edits in frags:
+        rel = p.relative_to(ROOT)
         for e in edits:
+            row = row_set(texts, e)
+            if row and owner.get(row, rel) != rel:
+                bad.append(f"{rel}: sets the same row of docs/{e[1]}.md as {owner[row]} ({e[2][0]!r}): two fragments may not set one row; say both changes in one of them")
+            elif row:
+                owner[row] = rel
             err = apply_edit(texts, e)
             if err:
-                bad.append(f"{p.relative_to(ROOT)}: {err}")
+                bad.append(f"{rel}: {err}")
     return texts, bad
 
 

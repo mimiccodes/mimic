@@ -1,0 +1,17 @@
+module main
+
+// A function that is a bare sum of a map (`+/ (xs ¨ f)`) is marked to be
+// inlined into its callers; kept whole by MIMIC_LLVM_KEEP (as these tests
+// keep the functions they read) it is not, so the module stays valid
+// (it was marked both `noinline` and `alwaysinline`: E0905).
+// llvm-has: total | fadd
+
+fn total(xs: [f64]) -> f64 {
+    +/ (xs ¨ (x => x * x + 1.0))
+}
+
+fn main() {
+    let n = parse_int("1000") else { 0 }
+    let xs = ⍳ n ¨ (i => i / 8.0)
+    print(total(xs))
+}

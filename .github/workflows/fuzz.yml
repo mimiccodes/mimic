@@ -1,15 +1,26 @@
 # Differential testing with random programs (tools/fuzz.py): each night,
-# random valid programs are written and run in five ways (release, debug,
+# random valid programs are written and run in six ways (release, debug,
 # release without the Mimic IR, release on one thread, debug on 8 threads
-# with one element per chunk); every way must print the same. A program
+# with one element per chunk, release with --verify-opt, where each
+# optimisation checks what it assumes); every way must print the same. A program
 # where they disagree, or one fails, is uploaded (fuzz-found) with each
 # way's output, to be added as a fixture once its cause is fixed. Each night
 # takes a new seed (the date); a seed can be given to run one again.
+# A pull request that changes the compiler, the runtime or the fuzzer runs
+# 50 programs a system with a seed of its own (its run's id). A night that
+# finds a disagreement opens an issue (or comments on the open one) with
+# the seed and the smallest program found, so it is seen the next morning.
 name: fuzz
 
 on:
   schedule:
     - cron: "30 2 * * *"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "runtime/**"
+      - "tools/fuzz.py"
+      - ".github/workflows/fuzz.yml"
   workflow_dispatch:
     inputs:
       count:
@@ -21,6 +32,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: fuzz-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 env:
   LLVM_VERSION: 23.1.4
@@ -68,10 +83,10 @@ jobs:
       - name: Build
         run: cargo build --release
 
-      - name: Random programs, five ways each
+      - name: Random programs, six ways each
         env:
-          COUNT: ${{ inputs.count || '300' }}
-          SEED: ${{ inputs.seed }}
+          COUNT: ${{ github.event_name == 'pull_request' && '50' || inputs.count || '300' }}
+          SEED: ${{ github.event_name == 'pull_request' && github.run_id || inputs.seed }}
         run: |
           seed=${SEED:-$(date -u +%Y%m%d)}
           python3 tools/fuzz.py --mimic target/release/mimic --count "$COUNT" --seed "$seed" --out fuzz-found | tee -a "$GITHUB_STEP_SUMMARY"
@@ -82,3 +97,45 @@ jobs:
           name: fuzz-found-${{ matrix.platform }}
           path: fuzz-found
           retention-days: 30
+
+  report:
+    needs: fuzz
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: fuzz-found-*
+          path: found
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          seed=$(date -u +%Y%m%d)
+          small=$(find found -name main.mim -exec wc -l {} + 2>/dev/null | grep -v ' total$' | sort -n | head -1 | awk '{print $2}')
+          {
+            echo "The nightly random programs on \`dev\` disagreed (seed $seed): $RUN"
+            echo
+            echo "Programs kept: $(find found -name main.mim | wc -l | tr -d ' ') ($(ls found | tr '\n' ' '))"
+            if [ -n "$small" ]; then
+              echo
+              echo "Smallest, $(dirname "$small" | sed 's#^found/##'):"
+              echo
+              echo '```'
+              cat "$small"
+              echo '```'
+              for w in release debug; do
+                [ -f "$(dirname "$small")/$w.txt" ] && { echo; echo "$w:"; echo '```'; head -c 1500 "$(dirname "$small")/$w.txt"; echo '```'; }
+              done
+            fi
+          } > body.md
+          title="Nightly random programs disagree"
+          n=$(gh issue list --state open --search "in:title \"$title\"" --json number -q '.[0].number')
+          if [ -n "$n" ]; then gh issue comment "$n" --body-file body.md; else gh issue create --title "$title" --body-file body.md; fi

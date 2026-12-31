@@ -61,6 +61,7 @@ impl Input {
     }
 }
 
+#[derive(Clone)]
 pub struct Profile {
     pub release: bool,
     /// `--strict-math`: no fused multiply-adds (bit-identical on every CPU).
@@ -85,6 +86,12 @@ pub struct Profile {
     pub frame_pointers: bool,
     /// `mimic test --coverage`: count each line that runs (Settings::coverage).
     pub coverage: bool,
+    /// `mimic build --profile`, its first build: the program instrumented
+    /// to count its branches, loops and calls (target/instrumented/).
+    pub instrument: bool,
+    /// Build without the profile stored in the project (`--no-profile`):
+    /// a release build otherwise uses it (see pgo.rs).
+    pub no_stored_profile: bool,
 }
 
 /// `MIMIC_DEBUG_DISABLE=optimizer` (a comma-separated list): turn a part of
@@ -103,13 +110,20 @@ impl Profile {
         // a real slowdown on purpose, to show the speed gate catches one
         // (bench/run.py --gate); part of the build's cache key like any opt
         let opt = if debug_disabled("optimizer") { 0 } else { p.opt };
-        Profile { release, net: true, opt, leak_check: p.leak_check, cpu: None, emit_header: false, strict_math: p.strict_math, fast_math: false, tests: false, shared: false, frame_pointers: false, coverage: false }
+        Profile { release, net: true, opt, leak_check: p.leak_check, cpu: None, emit_header: false, strict_math: p.strict_math, fast_math: false, tests: false, shared: false, frame_pointers: false, coverage: false, instrument: false, no_stored_profile: false }
     }
     pub fn name(&self) -> &'static str {
         if self.coverage {
             "coverage"
+        } else if self.instrument {
+            "instrumented"
         } else if self.frame_pointers {
             "profiling"
+        } else if mimic_ir::verify_opt() {
+            // (a directory of its own: the golden tests build the same
+            // file with and without `--verify-opt` at once, and one
+            // build's objects were linked with the other's)
+            if self.release { "release-verify" } else { "debug-verify" }
         } else if self.release {
             "release"
         } else {
@@ -1105,10 +1119,53 @@ pub fn prelude_file() -> SourceFile {
     if let Some(sf) = sources::parsed(&key, PRELUDE, "std", "<prelude>") {
         return sf;
     }
-    let ast = parse_file(PRELUDE).expect("the prelude parses");
+    let ast = prelude_ast();
     let sf = SourceFile { path: key, display: "<prelude>".into(), src: PRELUDE.into(), ast, package: "std".into() };
     sources::remember(&sf);
     sf
+}
+
+/// The prelude's parse: read from the cache this compiler made at its first
+/// build (`MIMIC_PRELUDE_CACHE=0`: parsed every time). It depends on the
+/// compiler alone (the prelude is inside it), so it is made once per
+/// compiler version; builds running at once each read a whole file or
+/// none, as the file is written under another name and renamed into place.
+fn prelude_ast() -> mimic_syntax::ast::File {
+    let parse = || parse_file(PRELUDE).expect("the prelude parses");
+    if std::env::var("MIMIC_PRELUDE_CACHE").is_ok_and(|v| v == "0") {
+        return parse();
+    }
+    let Some(path) = prelude_cache_path() else { return parse() };
+    if let Ok(bytes) = fs::read(&path)
+        && let Some(ast) = mimic_syntax::store::decode(&bytes)
+    {
+        return ast;
+    }
+    let ast = parse();
+    let dir = path.parent().unwrap_or(Path::new("."));
+    if fs::create_dir_all(dir).is_ok() {
+        // the parses of other compilers (older builds of it) go
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 86_400);
+                if old && e.path() != path {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+        let _ = mimic_toolchain::jobs::write_atomic(&path, &mimic_syntax::store::encode(&ast));
+    }
+    ast
+}
+
+/// The prelude's parse for this compiler: named by its version, its own
+/// executable (a compiler built again is another compiler) and the text.
+fn prelude_cache_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok().and_then(|e| fs::metadata(e).ok())?;
+    let id = format!("{}|{}|{}|{:?}|", env!("CARGO_PKG_VERSION"), env!("MIMIC_COMMIT"), exe.len(), exe.modified().ok());
+    let mut bytes = id.into_bytes();
+    bytes.extend_from_slice(PRELUDE.as_bytes());
+    Some(packages::cache_dir().join("prelude").join(format!("{}.ast", mimic_syntax::cache_key(&bytes))))
 }
 
 /// Where source text comes from, and parses worth keeping. A command run
@@ -1174,7 +1231,7 @@ pub mod sources {
         if !KEEP.load(Ordering::Relaxed) {
             return None;
         }
-        let hash = mimic_syntax::fnv1a(src.as_bytes());
+        let hash = mimic_syntax::quick_hash(src.as_bytes());
         let kept = PARSED.lock().unwrap();
         let (h, sf) = kept.as_ref()?.get(path)?;
         // (the parse depends on whether contracts are compiled in)
@@ -1184,7 +1241,7 @@ pub mod sources {
     /// Keep a fresh parse (before C headers are imported into it).
     pub fn remember(sf: &SourceFile) {
         if KEEP.load(Ordering::Relaxed) {
-            let hash = mimic_syntax::fnv1a(sf.src.as_bytes()) ^ contracts() as u64;
+            let hash = mimic_syntax::quick_hash(sf.src.as_bytes()) ^ contracts() as u64;
             PARSED.lock().unwrap().get_or_insert_with(HashMap::new).insert(sf.path.clone(), (hash, sf.clone()));
         }
     }
@@ -1408,7 +1465,7 @@ pub fn load_with(input: &Input, target: &Target, tests: bool) -> Result<Program,
         // one C file with every struct wrapper, named by its content
         let text = wrappers.join("\n");
         let dir = packages::cache_dir().join("cimport");
-        let path = dir.join(format!("wrap-{:016x}.c", mimic_syntax::fnv1a(text.as_bytes())));
+        let path = dir.join(format!("wrap-{}.c", mimic_syntax::cache_key(text.as_bytes())));
         if !path.is_file() {
             let _ = fs::create_dir_all(&dir);
             mimic_toolchain::jobs::write_atomic(&path, text.as_bytes()).map_err(|e| Report::plain(&C::CIMPORT, e))?;
@@ -1471,6 +1528,8 @@ pub fn plan(input: &Input, program: &Program) -> Result<Vec<mimic_codegen::Decis
             coverage: false,
             tests: false,
             split: None,
+            runtime_bc: None,
+            pgo: None,
         },
     )
 }
@@ -1508,6 +1567,21 @@ pub fn counting_rc() -> bool {
 
 /// Compile (and cache) the C runtime for a target.
 pub fn runtime_object(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&str>, frame_pointers: bool) -> Result<PathBuf, String> {
+    runtime_build(tc, target, release, cpu, frame_pointers, false)
+}
+
+/// Whether a release build links the runtime's LLVM bitcode into the
+/// program's module, optimised with it (rtlink.rs in the code generator):
+/// `MIMIC_RT_BITCODE=0` links the runtime's object file afterwards instead,
+/// as before 0.4.9. Debug builds and `mimic run` (which builds for debug)
+/// always link the object file: they are built for speed of building.
+pub fn runtime_bitcode_on() -> bool {
+    !std::env::var("MIMIC_RT_BITCODE").is_ok_and(|v| v == "0")
+}
+
+/// Compile (and cache) the C runtime for a target, as an object file or
+/// (`bitcode`) as LLVM bitcode to link into the program's module.
+fn runtime_build(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&str>, frame_pointers: bool, bitcode: bool) -> Result<PathBuf, String> {
     let portable = cpu == Some("portable");
     let resolved = if portable { portable_cpu(target) } else { cpu.map(String::from) };
     let cpu = resolved.as_deref().or(if portable { Some("") } else { None });
@@ -1523,6 +1597,13 @@ pub fn runtime_object(tc: &Toolchain, target: &Target, release: bool, cpu: Optio
     // machine after runtime changes they never ran: fib, vm, qoi)
     if !target.name().starts_with("wasm") {
         flags.push("-falign-functions=64".into());
+    }
+    if bitcode {
+        // (optimised whole first, as the object file is, so each runtime
+        // function is the one the object file has, its cold paths still
+        // out of line: the program's passes then only add what calls from
+        // the program make possible)
+        flags.push("-emit-llvm".into());
     }
     if !target.is_apple() {
         // a section per function, so the linker drops what a program does not
@@ -1559,15 +1640,17 @@ pub fn runtime_object(tc: &Toolchain, target: &Target, release: bool, cpu: Optio
     }
     let base = toolchain::cc(tc, target);
     let base_args: Vec<String> = base.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-    let key = mimic_syntax::fnv1a(format!("{RUNTIME_C}{RUNTIME_H}{RUNTIME_NET_C}{RUNTIME_STD_C}{RUNTIME_SCHED_C}{RUNTIME_IO_C}{RUNTIME_UI_C}{RUNTIME_SOCKET_C}{RUNTIME_JSON_C}{RUNTIME_WINDOW_C}{RUNTIME_GPU_C}{RUNTIME_OWN_C}{RUNTIME_CPLX_C}{RUNTIME_DEFLATE_C}{RUNTIME_WEPOLL_C}{}{base_args:?}{flags:?}", target.name()).as_bytes());
+    // (the sources' own hash made when the compiler was built: build.rs);
+    // BLAKE3, as a runtime made on one machine may one day serve another
+    let key = blake3_key(format!("{}{}{base_args:?}{flags:?}", env!("MIMIC_RUNTIME_HASH"), target.name()).as_bytes());
     let dir = packages::cache_dir().join("runtime");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let obj = dir.join(format!("mimic_rt-{}-{key:016x}.o", target.name()));
+    let obj = dir.join(format!("mimic_rt-{}-{key}.{}", target.name(), if bitcode { "bc" } else { "o" }));
     if obj.is_file() {
         return Ok(obj);
     }
     // each runtime version gets its own directory: mimic_rt.c #includes mimic_net.c
-    let src_dir = runtime_sources(&dir, key)?;
+    let src_dir = runtime_sources(&dir, &key)?;
     let src = src_dir.join("mimic_rt.c");
     let tmp = mimic_toolchain::jobs::temp_beside(&obj);
     let mut c = toolchain::cc(tc, target);
@@ -1586,9 +1669,9 @@ pub fn runtime_object(tc: &Toolchain, target: &Target, release: bool, cpu: Optio
 /// into place whole; a build that finds the shared one complete uses it,
 /// and one that cannot move its own there (another build was first, or the
 /// shared one lost files to a cleaner) compiles from its own.
-fn runtime_sources(dir: &Path, key: u64) -> Result<PathBuf, String> {
+fn runtime_sources(dir: &Path, key: &str) -> Result<PathBuf, String> {
     const MARKER: &str = ".complete";
-    let shared = dir.join(format!("sources-{key:016x}"));
+    let shared = dir.join(format!("sources-{key}"));
     if mimic_toolchain::jobs::intact(&shared, MARKER) {
         return Ok(shared);
     }
@@ -1790,7 +1873,7 @@ fn hand_header(b: &mut mimic_syntax::ast::ExternBlock) -> Result<String, (String
     }
     let dir = mimic_project::packages::cache_dir().join("cimport").join("hand");
     std::fs::create_dir_all(&dir).map_err(|e| (e.to_string(), b.span))?;
-    let path = dir.join(format!("hand-{:016x}.h", mimic_syntax::fnv1a(h.as_bytes())));
+    let path = dir.join(format!("hand-{}.h", mimic_syntax::cache_key(h.as_bytes())));
     if !path.is_file() {
         std::fs::write(&path, &h).map_err(|e| (e.to_string(), b.span))?;
     }
@@ -2120,7 +2203,12 @@ pub fn build(input: &Input, profile: &Profile, target: &Target, emit_ir: bool, e
     let mut clock = Phases::new();
     program.specialise_across_modules();
     clock.mark("copies");
-    codegen_and_link(input, &program, profile, target, emit_ir, emit_net).map_err(|e| Report::from_text(&C::BUILD, &e))
+    let out = codegen_and_link(input, &program, profile, target, emit_ir, emit_net).map_err(|e| Report::from_text(&C::BUILD, &e));
+    // the program's tree is let go of beside what comes next (a command
+    // that ends here does not wait for it: freeing it took 10% of building
+    // a one-line program)
+    let _ = std::thread::Builder::new().spawn(move || drop(program));
+    out
 }
 
 fn codegen_and_link(
@@ -2196,16 +2284,35 @@ fn codegen_and_link(
         dir.join(format!("lib{name}.a"))
     };
     let stamp = dir.join(format!("{name}.stamp"));
-    let key = build_key(input, program, profile, target, &cpu, &features, &abi);
+    // profile-guided optimisation: the program instrumented to count what
+    // runs, or optimised with the counts stored in the project (pgo.rs)
+    let pgo_use = if is_exe && !profile.tests { crate::pgo::to_use(input, profile, target) } else { None };
+    let key = build_key(input, program, profile, target, &cpu, &features, &abi, pgo_use.as_ref());
     let header_ok = !profile.emit_header || dir.join(format!("{name}.h")).exists();
     // (not while `mimic check --copies` collects its notes: they come from
     // compiling, and a build reused said "none left", reported by a user)
     if !emit_ir && !emit_net && !mimic_ir::copies::active() && header_ok && out.exists() && obj.exists() && fs::read_to_string(&stamp).is_ok_and(|k| k == key) {
         let kind = if is_exe { ArtifactKind::Executable } else if profile.shared { ArtifactKind::SharedLibrary } else { ArtifactKind::StaticLibrary };
+        // (a build reused says again that its profile is out of date)
+        if let Some((f, _)) = &pgo_use {
+            crate::pgo::warn_stale(f, fs::read_to_string(dir.join(format!("{name}.stale"))).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0));
+        }
         return Ok(Artifact { path: out, kind, note: None });
     }
     let _ = fs::remove_file(&stamp);
     let mut clock = Phases::new();
+    let tc = toolchain::select(target);
+    clock.mark("toolchain");
+    // an executable's release build: the whole runtime as bitcode, optimised
+    // with the program (libraries and debug builds link its object file)
+    let runtime_bc = match &tc {
+        Ok(tc) if is_exe && profile.release && profile.opt > 0 && !profile.coverage && runtime_bitcode_on() => {
+            Some(runtime_build(tc, target, profile.release, profile.cpu.as_deref(), profile.frame_pointers, true)?)
+        }
+        _ => None,
+    };
+    clock.mark("runtime");
+    let stale = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let objs = mimic_codegen::compile(
         program,
         &mimic_codegen::Settings {
@@ -2228,19 +2335,31 @@ fn codegen_and_link(
             tests: profile.tests,
             // machine code in parts at once (native builds: linked here)
             split: if target.name.is_none() { Some(mimic_toolchain::split_codegen) } else { None },
+            runtime_bc: runtime_bc.clone(),
+            pgo: (profile.instrument || pgo_use.is_some()).then(|| mimic_codegen::Pgo {
+                profile: pgo_use.as_ref().map(|(f, _)| f.clone()),
+                run: mimic_toolchain::run_passes_pgo,
+                stale: stale.clone(),
+            }),
         },
         &obj,
         emit_ir.then_some(ir.as_path()),
         emit_net.then_some(net.as_path()),
     )?;
     clock.mark("code generation");
+    if let Some((f, _)) = &pgo_use {
+        let n = stale.load(std::sync::atomic::Ordering::Relaxed);
+        crate::pgo::warn_stale(f, n);
+        // (kept for the builds that reuse this one)
+        let _ = mimic_toolchain::jobs::write_atomic(&dir.join(format!("{name}.stale")), n.to_string().as_bytes());
+    }
     let obj = objs[0].clone();
     let parts: Vec<PathBuf> = objs[1..].to_vec();
     if profile.emit_header {
         let h = dir.join(format!("{name}.h"));
         fs::write(&h, c_header(program, &name)).map_err(|e| format!("cannot write {}: {e}", h.display()))?;
     }
-    let tc = match toolchain::select(target) {
+    let tc = match tc {
         Ok(tc) => tc,
         // every target LLVM supports gets at least its object file
         Err(why) if target.name.is_some() => {
@@ -2249,17 +2368,25 @@ fn codegen_and_link(
         }
         Err(why) => return Err(why),
     };
-    clock.mark("toolchain");
-    let rt = runtime_object(&tc, target, profile.release, profile.cpu.as_deref(), profile.frame_pointers)?;
-    clock.mark("runtime");
+    // (the runtime is in the program's object already when it went in as bitcode)
+    let rt = match runtime_bc {
+        Some(_) => None,
+        None => Some(runtime_object(&tc, target, profile.release, profile.cpu.as_deref(), profile.frame_pointers)?),
+    };
+    clock.mark("runtime object");
     let c_objects = compile_c_sources(input, &program.c_sources, &header_dirs(input, None), &tc, target, profile, &dir)?;
     clock.mark("C sources");
     if is_exe {
         let exe = dir.join(format!("{name}{}", target.exe_suffix()));
-        let mut objects = vec![obj, rt];
+        let mut objects = vec![obj];
+        objects.extend(rt);
         objects.extend(parts);
         objects.extend(c_objects);
         objects.extend(toolchain::static_tls(&tc).map(|t| t.lib));
+        // (an instrumented program: the profile runtime that writes its counts)
+        if profile.instrument {
+            objects.extend(crate::pgo::profile_runtime(&tc, target)?);
+        }
         let mut job = LinkJob { objects: &objects, output: &exe, search: Vec::new(), libs: Vec::new(), debug: !profile.release };
         if let Input::Project(p) = input {
             job.search = p.manifest.ffi_search.iter().map(|s| p.root.join(s)).collect();
@@ -2271,7 +2398,8 @@ fn codegen_and_link(
         let _ = mimic_toolchain::jobs::write_atomic(&stamp, key.as_bytes());
         Ok(Artifact { path: exe, kind: ArtifactKind::Executable, note: None })
     } else {
-        let mut members = vec![obj, rt];
+        let mut members = vec![obj];
+        members.extend(rt);
         members.extend(parts);
         members.extend(c_objects);
         if profile.shared {
@@ -2307,66 +2435,51 @@ fn codegen_and_link(
     }
 }
 
-/// The variables the compiler reads that change the code it makes: each is
-/// part of a build's key, so a build with another value is made anew, never
-/// taken from the cache. Every `MIMIC_…` variable the compiler's crates read
-/// must be here (`code_switches_complete` checks).
-const CODE_SWITCHES: &[&str] = &[
-    "MIMIC_IR",
-    "MIMIC_IR_ONLY",
-    "MIMIC_IR_UNIONS",
-    "MIMIC_IR_STD_UNIONS",
-    "MIMIC_IR_RECSHAPE",
-    "MIMIC_IR_EMBED_ALL",
-    "MIMIC_KIND_CHECK",
-    "MIMIC_TAPE_EDGES",
-    "MIMIC_COMPLEX_MAPS",
-    "MIMIC_MATRIX_FUSION",
-    "MIMIC_IR_SIZED_MAPS",
-    "MIMIC_RESHAPE_TAKE",
-    "MIMIC_U64_KERNELS",
-    "MIMIC_IR_TEXT_VIEWS",
-    "MIMIC_IR_F32",
-    "MIMIC_IR_COMPLEX",
-    "MIMIC_IR_DYN",
-    "MIMIC_IR_BRANCH_PARTS",
-    "MIMIC_INLINE",
-    "MIMIC_INLINE_STEPS",
-    "MIMIC_PARTS_STATES",
-    "MIMIC_REG_LOOPS",
-    "MIMIC_STOP_BRANCHES",
-    "MIMIC_BYTE_VIEWS",
-    "MIMIC_LIST_VIEWS",
-    "MIMIC_ASSOC",
-    "MIMIC_ELEMS",
-    "MIMIC_BYTE_LISTS",
-    "MIMIC_MEMO",
-    "MIMIC_COUNT_RC",
-    "MIMIC_DEBUG_CPU",
-    "MIMIC_DEBUG_DISABLE",
-    "MIMIC_LLVM_KEEP",
-];
+// The variables the compiler reads that change the code it makes: each is
+// part of a build's key, so a build with another value is made anew, never
+// taken from the cache. Every `MIMIC_…` variable the compiler's crates read
+// must have a file in `crates/mimic-cli/switches/` (named after it, one
+// line saying what it does; `build.rs` gathers them, `code_switches_complete`
+// checks).
+include!(concat!(env!("OUT_DIR"), "/code_switches.rs"));
 
 /// What a build's output depends on, as one key: every source file, the C
 /// declarations imported from headers, the C sources compiled with it, the
 /// profile, the target and CPU, the project's link settings, and this
-/// compiler (its runtime is inside it).
-fn build_key(input: &Input, p: &Program, profile: &Profile, target: &Target, cpu: &Option<String>, features: &Option<String>, abi: &Option<String>) -> String {
-    let mut text = String::new();
-    for f in &p.files {
-        text.push_str(&f.path.to_string_lossy());
-        text.push('\0');
-        text.push_str(&f.src);
-        text.push('\0');
+/// compiler (its runtime is inside it). BLAKE3, read as the sources go by
+/// (no copy of them all into one text): a build made on one machine may one
+/// day serve another, where a key two programs share must be infeasible to
+/// make; every part goes in with its length, so no two splits of the same
+/// bytes give one key.
+#[allow(clippy::too_many_arguments)]
+fn build_key(input: &Input, p: &Program, profile: &Profile, target: &Target, cpu: &Option<String>, features: &Option<String>, abi: &Option<String>, pgo: Option<&(PathBuf, Vec<u8>)>) -> String {
+    let mut h = blake3::Hasher::new();
+    let mut part = |bytes: &[u8]| {
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    // (a key made another way is another key: caches made before it miss)
+    part(b"build-key-v2");
+    // the stored profile's counts are an input like the sources: a new
+    // profile, a new build (pgo.rs)
+    if let Some((f, bytes)) = pgo {
+        part(b"pgo");
+        part(f.to_string_lossy().as_bytes());
+        part(bytes);
     }
+    for f in &p.files {
+        part(f.path.to_string_lossy().as_bytes());
+        part(f.src.as_bytes());
+    }
+    let mut text = String::new();
     for f in &p.fns {
         if let mimic_check::FnKind::Extern { decl, trusted } = &f.kind {
             text.push_str(&format!("{decl:?}{trusted}\0"));
         }
     }
     for c in &p.c_sources {
-        text.push_str(&c.to_string_lossy());
-        text.push_str(&fs::read_to_string(c).unwrap_or_default());
+        part(c.to_string_lossy().as_bytes());
+        part(&fs::read(c).unwrap_or_default());
     }
     if let Input::Project(pr) = input {
         text.push_str(&format!("{:?}{:?}", pr.manifest.ffi_link, pr.manifest.ffi_search));
@@ -2378,7 +2491,7 @@ fn build_key(input: &Input, p: &Program, profile: &Profile, target: &Target, cpu
     let exe = std::env::current_exe().ok().and_then(|e| fs::metadata(e).ok());
     let compiler = exe.map(|m| format!("{}:{:?}", m.len(), m.modified().ok())).unwrap_or_default();
     text.push_str(&format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}",
         profile.release,
         profile.net,
         profile.opt,
@@ -2390,6 +2503,7 @@ fn build_key(input: &Input, p: &Program, profile: &Profile, target: &Target, cpu
         profile.emit_header,
         profile.frame_pointers,
         profile.coverage,
+        profile.instrument,
         target.name(),
         target.llvm,
         cpu,
@@ -2398,7 +2512,14 @@ fn build_key(input: &Input, p: &Program, profile: &Profile, target: &Target, cpu
         compiler,
         env!("CARGO_PKG_VERSION")
     ));
-    format!("{:016x}-{}", mimic_syntax::fnv1a(text.as_bytes()), text.len())
+    part(text.as_bytes());
+    h.finalize().to_hex()[..32].to_string()
+}
+
+/// A key for a cache that may one day be shared between machines: BLAKE3,
+/// 128 of its bits as 32 hex digits.
+fn blake3_key(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex()[..32].to_string()
 }
 
 /// A C header declaring every `extern "C" fn` of the program.
@@ -2467,7 +2588,7 @@ fn compile_c_sources(
     let mut flags: Vec<String> = vec![if profile.release { "-O2".into() } else { "-O0".into() }, "-g".into()];
     flags.extend(include_dirs.iter().filter(|d| !d.as_os_str().is_empty()).map(|d| format!("-I{}", d.display())));
     flags.extend(cflags);
-    let stamp = format!("{:016x}", mimic_syntax::fnv1a(format!("{flags:?}{:?}", target.llvm).as_bytes()));
+    let stamp = mimic_syntax::cache_key(format!("{flags:?}{:?}", target.llvm).as_bytes());
     let jobs: Vec<(PathBuf, PathBuf)> = sources
         .into_iter()
         .map(|(s, src)| {
@@ -2633,7 +2754,7 @@ mod std_tests {
                     let name: String = src[k + 2..].chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect();
                     let call = &src.as_bytes()[k.saturating_sub(8)..k];
                     if (call.ends_with(b"var") || call.ends_with(b"var_os")) && !super::CODE_SWITCHES.contains(&name.as_str()) {
-                        missing.push(format!("{name} ({})", f.path().display()));
+                        missing.push(format!("{name} ({}): add the file crates/mimic-cli/switches/{name}", f.path().display()));
                     }
                 }
             }
@@ -2642,6 +2763,14 @@ mod std_tests {
     }
 
     use super::*;
+
+    /// The prelude's parse kept on disk reads back as the parse itself.
+    #[test]
+    fn the_prelude_reads_back_as_parsed() {
+        let ast = parse_file(PRELUDE).unwrap();
+        let back = mimic_syntax::store::decode(&mimic_syntax::store::encode(&ast)).expect("the prelude's bytes decode");
+        assert!(format!("{ast:?}") == format!("{back:?}"), "the prelude read back differs from its parse");
+    }
 
     /// Programs skip checking the standard library's own function bodies;
     /// this checks all of them (names, types of every annotated function).

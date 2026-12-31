@@ -4,7 +4,7 @@ description: The intermediate representation between the syntax tree and LLVM, t
 ---
 # Mimic IR design (stage 0.4)
 
-**Status: draft for review.** The plan for step 0.4.1 in [versions.md](../versions.md), and the base of steps 0.4.2 to 0.4.13.
+**Status: draft for review.** The plan for step 0.4.1 in [versions.md](../versions.md), and the base of steps 0.4.2 to 0.4.17.
 
 ## Why
 
@@ -53,13 +53,15 @@ Each operation and function carries one of today's effect levels: **pure**, **co
 3. **Specialisation** on types (as today) and on small constants where it pays (sizes known at compile time).
 4. **Ownership:** liveness, `dup`/`drop`, borrowing, reuse.
 5. **Fusion** of array operations (today's chains, plus the new vocabulary), across function boundaries once inlined.
-6. **Placement** (0.4.10): one cost model picks a fused kernel with SIMD, fork-join, interaction nets, a task, or (from 0.5) the GPU, from sizes, work per element and profiles.
+6. **Placement** (0.4.13): one cost model picks a fused kernel with SIMD, fork-join, interaction nets, a task, or (from 0.5) the GPU, from sizes, work per element and profiles.
 7. **Loop forming:** `evolve`, `settle` and tail recursion become loops; array operations become kernels.
 8. **Scalar replacement and escape analysis** (0.4.3): records, tuples and small lists that do not escape become registers or stack slots.
 9. **Range analysis** (0.4.4): bounds checks and floored-division corrections proved unneeded are removed; integers narrowed in machine code where results do not change.
 10. **Emission:** LLVM IR for the CPU; kernels for the GPU backends; nets for the net runtime.
 
 Each pass can be printed (`mimic build --emit-mir`, per level) and the IR verified after each pass in debug builds of the compiler.
+
+As built (0.4.9), the passes over each function after lowering are `fuse`, `append`, `sink`, `reuse`, `fold`, `join`, `own` and `escape` (`mimic_ir::PASSES`). `MIMIC_IR_VERIFY=1` (and every debug build of the compiler) verifies the function after each: types of operands, each value defined once and before its use, and from `own` on, ownership where it can be checked (a value released or handed over is not read again in its region, nor released twice; a loop's step releases nothing made outside it). A failure names the pass after which it was found; with the switch the build stops there. `MIMIC_IR_SKIP=sink,fold` leaves passes out, each of which a function is right without (`own` left out leaks): when random programs disagree, `tools/fuzz.py` builds the program again with each pass left out in turn, and the code generator's own decisions turned off one at a time (bytes, views, loops in registers, inlining), and names those that make it right. The tests' release run of every golden program verifies the IR after each pass.
 
 ## Interaction nets
 

@@ -136,6 +136,9 @@ fn const_bool(r: &Region) -> Option<bool> {
 /// What the IR's lowering asks: the old path's own answers, in a scope
 /// holding the IR's variables (read only for their types and mutability).
 impl mimic_ir::Hints for Cg<'_, '_> {
+    fn verify_byte(&mut self, e: &mimic_syntax::ast::Expr) -> bool {
+        self.vo_bytes.contains(&mimic_check::types::id(e))
+    }
     fn lazy(&mut self, name: &str, value: &mimic_syntax::ast::Expr, rest: &[mimic_syntax::ast::Stmt], tail: Option<&mimic_syntax::ast::Expr>, scope: &[(String, mimic_ir::Ty)], lazies: &[(String, *const mimic_syntax::ast::Expr)]) -> bool {
         let null = self.ptr.const_null();
         let locals = scope.iter().map(|(n, t)| crate::Local { name: n.clone(), slot: null, ty: checker_ty(*t), owned: false, mutable: false, moves: false, range: None }).collect();
@@ -2381,8 +2384,7 @@ impl<'ctx> Cg<'ctx, '_> {
                                 // read there, the index checked against it
                                 // here, no header read in the step)
                                 None if matches!(el, El::I64 | El::F64 | El::U8 | El::Bool) && let Some((kind, len)) = self.loop_hdr(*v, p, i.dst)? => {
-                                    let i64t = self.ctx.i64_type();
-                                    let ok_k = self.b.build_int_compare(inkwell::IntPredicate::EQ, kind, i64t.const_int(self.kind_want(*el), false), "").s()?;
+                                    let ok_k = self.kind_is(kind, *el)?;
                                     let ok_i = self.b.build_int_compare(inkwell::IntPredicate::ULT, ix, len, "").s()?;
                                     crate::range::Bound::Pre(self.b.build_and(ok_k, ok_i, "hdr_ok").s()?)
                                 }
@@ -3184,9 +3186,8 @@ impl<'ctx> Cg<'ctx, '_> {
         let len = len.into_int_value();
         let rc = self.b.build_load(i64t, self.b.build_struct_gep(hdr, list, 0, "").s()?, "rc").s()?;
         inkwell::values::BasicValue::as_instruction_value(&rc).unwrap().set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|e| e.to_string())?;
-        let want = self.kind_want(el); // its kind, one dimension
         let once = self.b.build_int_compare(inkwell::IntPredicate::EQ, rc.into_int_value(), i64t.const_int(1, false), "").s()?;
-        let ints = self.b.build_int_compare(inkwell::IntPredicate::EQ, kind.into_int_value(), i64t.const_int(want, false), "").s()?;
+        let ints = self.kind_is(kind.into_int_value(), el)?; // its kind, one dimension
         let inside = self.b.build_int_compare(inkwell::IntPredicate::ULT, i, len, "").s()?;
         let ok = self.b.build_and(self.b.build_and(once, ints, "").s()?, inside, "").s()?;
         let f = self.cur_fn.ok_or("internal compiler error: put outside a function")?;
@@ -5397,7 +5398,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.tbaa(kind, "header")?;
         let len = self.b.build_load(i64t, self.b.build_struct_gep(vt, p, 3, "").s()?, "len").s()?;
         self.tbaa(len, "header")?;
-        let ok_k = self.b.build_int_compare(inkwell::IntPredicate::EQ, kind.into_int_value(), i64t.const_int(want, false), "").s()?;
+        let ok_k = self.kind_is(kind.into_int_value(), el)?;
         let ok_h = self.b.build_int_compare(inkwell::IntPredicate::ULT, i64t.const_int(hi as u64, false), len.into_int_value(), "").s()?;
         let ok = self.b.build_and(ok_k, ok_h, "pre_ok").s()?;
         self.b.position_at_end(here);
@@ -5476,7 +5477,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 cg.tbaa(kind, "header")?;
                 let len = cg.b.build_load(i64t, cg.b.build_struct_gep(vt, p, 3, "").s()?, "len").s()?;
                 cg.tbaa(len, "header")?;
-                let ok_k = cg.b.build_int_compare(inkwell::IntPredicate::EQ, kind.into_int_value(), i64t.const_int(want, false), "").s()?;
+                let ok_k = cg.kind_is(kind.into_int_value(), el)?;
                 len_kind.set(Some(ok_k));
                 Ok(len.into_int_value())
             },

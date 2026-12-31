@@ -3,6 +3,9 @@
 // Diagnostics are rich (labels, fixes) and only built on the error path.
 #![allow(clippy::result_large_err)]
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod audit;
 mod cc;
 mod cimport;
@@ -13,6 +16,7 @@ mod dap;
 mod engine;
 mod lsp;
 mod man;
+mod pgo;
 mod mcp;
 mod modfile;
 mod nettools;
@@ -22,6 +26,7 @@ mod report;
 mod targets;
 mod toolchain;
 mod upgrade;
+mod watch;
 mod web;
 
 use clap::{Args, Parser, Subcommand};
@@ -77,6 +82,13 @@ struct ProfileArgs {
     /// approximated. Results can change in the last bits
     #[arg(long, conflicts_with = "strict_math")]
     fast_math: bool,
+    /// A release build whose optimisations each check what they assume
+    /// where it is cheap (a number proven a byte is one, a slice read in
+    /// place lies inside its list) and the IR verified after each pass: a
+    /// wrong decision stops the program naming the optimisation and the
+    /// line. For CI and fuzzing; also MIMIC_VERIFY_OPT=1
+    #[arg(long, conflicts_with = "debug")]
+    verify_opt: bool,
 }
 
 /// `default_release`: `build` produces the fastest binary unless told otherwise;
@@ -104,7 +116,17 @@ fn copies_report(file: Option<&std::path::Path>, emit_json: bool) -> Result<Exit
 }
 
 fn profile_of(input: &Input, args: ProfileArgs, default_release: bool) -> Profile {
-    let release = args.release || (default_release && !args.debug);
+    // (--verify-opt: the release build's decisions, each checked, read by
+    // the code generator as MIMIC_VERIFY_OPT, with the IR verified after
+    // each pass, MIMIC_IR_VERIFY; both part of the build's key)
+    if args.verify_opt {
+        // SAFETY: set before any thread of the compiler starts
+        unsafe {
+            std::env::set_var("MIMIC_VERIFY_OPT", "1");
+            std::env::set_var("MIMIC_IR_VERIFY", "1");
+        }
+    }
+    let release = args.release || args.verify_opt || (default_release && !args.debug);
     let mut p = Profile::for_input(input, release);
     p.net = !args.no_net;
     p.cpu = args.cpu;
@@ -169,6 +191,11 @@ enum Cmd {
         /// Show a `ui` program in a native window instead of the browser
         #[arg(long, conflicts_with = "web")]
         window: bool,
+        /// Build and run again each time a source file (or mim.mim,
+        /// build.mim) changes, stopping the run before; the compiler stays
+        /// loaded between builds, so each takes a fraction of a cold one
+        #[arg(long, conflicts_with = "web")]
+        watch: bool,
         /// Arguments passed to the program (after `--`)
         #[arg(last = true)]
         args: Vec<String>,
@@ -252,6 +279,22 @@ enum Cmd {
         /// Print the result as JSON on stdout (see docs/diagnostics.md)
         #[arg(long)]
         emit_json: bool,
+        /// Profile-guided build: build the program instrumented, run it once
+        /// on sample input (`--input`, the arguments after `--`, or build.mim's
+        /// `sample`), keep the counts in profile/<name>.profdata, and build
+        /// it again knowing its hot branches, long loops and calls worth
+        /// inlining. Later release builds use the stored profile
+        #[arg(long = "profile", conflicts_with_all = ["web", "target", "all_targets", "no_profile"])]
+        make_profile: bool,
+        /// With --profile: the file the sample run reads as standard input
+        #[arg(long, value_name = "FILE", requires = "make_profile")]
+        input: Option<PathBuf>,
+        /// Ignore the profile stored in the project (profile/<name>.profdata)
+        #[arg(long)]
+        no_profile: bool,
+        /// With --profile: the arguments of the sample run (after `--`)
+        #[arg(last = true, requires = "make_profile")]
+        args: Vec<String>,
     },
     /// Check the project (or a file) for errors without compiling
     Check {
@@ -675,12 +718,23 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
         }
-        Cmd::Build { file, profile, web, target, all_targets, emit_ir, emit_net, emit_header, shared, emit_json } => {
+        Cmd::Build { file, profile, web, target, all_targets, emit_ir, emit_net, emit_header, shared, emit_json, make_profile, input: sample_input, no_profile, args } => {
             let built = (|| -> Result<Vec<serde_json::Value>, Report> {
                 let input = driver::input_from(file.as_deref())?;
                 let mut prof = profile_of(&input, profile.clone(), true);
                 prof.emit_header = emit_header;
                 prof.shared = shared;
+                prof.no_stored_profile = no_profile;
+                // --profile: the counts of a sample run first, stored in the
+                // project; the build below uses them (pgo.rs)
+                if make_profile {
+                    let sample = pgo::sample_of(&input, args.clone(), sample_input.clone());
+                    pgo::make(&input, &prof, &Target::host(), &sample, emit_json)?;
+                    // the build with it in a process of its own, as every
+                    // later one is: on Windows a build made in the process
+                    // that made the instrumented one came out different
+                    match pgo::build_again()? {}
+                }
                 let mut targets = vec![match &target {
                     _ if web => Target::parse("wasm32-wasi")?,
                     Some(t) => Target::parse(t)?,
@@ -799,7 +853,24 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
         }
         Cmd::Targets { cpus, features, check, json } => targets_cmd(cpus.as_deref(), features.as_deref(), check.as_deref(), json),
-        Cmd::Run { file, profile, emit_json, web, port, terminal, window, args } => {
+        Cmd::Run { file, profile, watch: true, terminal, window, args, .. } => {
+            let ui = if terminal { Some("terminal") } else if window { Some("window") } else { None };
+            watch::run(watch::Watch {
+                file: file.as_deref(),
+                input: &|| driver::input_for_run(file.as_deref()),
+                build: &|input| {
+                    if !input.is_bin() {
+                        return Err(Report::plain(&mimic_syntax::codes::ENTRY_MODULE, "this is a library project; there is nothing to run (add `bin` to `kind` in mim.mim)"));
+                    }
+                    let prof = profile_of(input, profile.clone(), false);
+                    driver::build(input, &prof, &Target::host(), false, false)
+                },
+                args,
+                env: ui.map(|u| ("MIMIC_UI".to_string(), u.to_string())).into_iter().collect(),
+                shown: &|p| shown(p),
+            })
+        }
+        Cmd::Run { file, profile, emit_json, web, port, terminal, window, args, .. } => {
             let built = (|| -> Result<driver::Artifact, Report> {
                 let input = driver::input_for_run(file.as_deref())?;
                 if !input.is_bin() {

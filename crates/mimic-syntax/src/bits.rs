@@ -854,14 +854,14 @@ pub(crate) fn scan_records(toks: &[crate::lexer::Token]) -> Vec<(String, Vec<(St
                 match (toks.get(j).map(|t| &t.tok), toks.get(j + 1).map(|t| &t.tok), toks.get(j + 2).map(|t| &t.tok)) {
                     (Some(Tok::RBrace), ..) => break true,
                     (Some(Tok::Ident(f)), Some(Tok::Colon), Some(Tok::Ident(t))) => {
-                        fields.push((f.clone(), t.clone()));
+                        fields.push((f.to_string(), t.to_string()));
                         j += 3;
                     }
                     _ => break false,
                 }
             };
             if ok && !fields.is_empty() {
-                out.push((name.clone(), fields));
+                out.push((name.to_string(), fields));
             }
             i = j;
         }

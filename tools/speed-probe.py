@@ -44,12 +44,15 @@ def best(exe, env, runs=5):
     return min(out)
 
 
-def mimic_build(mimic, src, out_dir, tag="mim", home=None, must=True):
+def mimic_build(mimic, src, out_dir, tag="mim", home=None, must=True, pgo=False):
     env = {**os.environ, "MIMIC_DEBUG_CPU": "1"}
     # (a compiler of its own: a cache of its own)
     if home:
         env["MIMIC_HOME"] = str(home)
-    r = subprocess.run([mimic, "build", str(src), "--emit-json"], capture_output=True, text=True, env=env)
+    # (--profile: a profile-guided build, the program run once on its own
+    # input to count what runs)
+    extra = ["--profile"] if pgo else []
+    r = subprocess.run([mimic, "build", str(src), "--emit-json"] + extra, capture_output=True, text=True, env=env)
     if r.returncode != 0:
         if not must:
             return None, None
@@ -78,6 +81,7 @@ def main():
     ap.add_argument("benches", nargs="*", default=["fib", "mandelbrot", "prefix_sum", "sum_of_squares"])
     ap.add_argument("--mimic", default=str(ROOT / "target" / "release" / ("mimic" + EXE)))
     ap.add_argument("--base", help="another compiler to compare with, on one thread and on all")
+    ap.add_argument("--profile-new", action="store_true", help="build the benchmarks with `mimic build --profile` (profile-guided: run once on their own input first)")
     a = ap.parse_args()
     nproc = os.cpu_count() or 1
     print(f"{sys.platform}, {nproc} logical CPUs")
@@ -89,7 +93,7 @@ def main():
         rows = []
         for name in ["empty"] + a.benches:
             src = d / "empty" if name == "empty" else ROOT / "bench" / name
-            mexe, cpu = mimic_build(a.mimic, src / "main.mim", d)
+            mexe, cpu = mimic_build(a.mimic, src / "main.mim", d, pgo=a.profile_new and name != "empty")
             # (a held-out program, `heldout/caesar`: its name made flat)
             cexe = d / (name.replace("/", "_") + "_c" + EXE)
             # (libm named for the C programs using it, `fft`'s sin and cos:
@@ -132,6 +136,29 @@ def main():
                             bt.append(best(bexe, env, 1))
                     b, n = min(bt), min(nt)
                     print(f"{name:<15} {label:<7} base {b:.3f} s | new {n:.3f} s | {(n - b) / b * 100:+.0f}%", flush=True)
+        # how long each compiler takes to build them, a release and a debug
+        # build, in turns (a copy with a comment of its own each time, so no
+        # build is reused; each compiler with its runtime already cached)
+        if a.base:
+            print(f"\nbuild time against {a.base} (wall seconds, median of 5, in turns)")
+            for name in ["empty"] + a.benches:
+                src = d / "empty" if name == "empty" else ROOT / "bench" / name
+                text = (src / "main.mim").read_text(encoding="utf-8")
+                for profile in ("--release", "--debug"):
+                    times = {"base": [], "new": []}
+                    for k in range(5):
+                        for who in (("base", "new") if k % 2 == 0 else ("new", "base")):
+                            w = d / f"bt_{who}_{name.replace('/', '_')}"
+                            w.mkdir(exist_ok=True)
+                            (w / "main.mim").write_text(f"{text}\n// {k} {profile}\n", encoding="utf-8")
+                            env = {**os.environ}
+                            if who == "base":
+                                env["MIMIC_HOME"] = str(d / "home_base")
+                            t = time.perf_counter()
+                            r = subprocess.run([a.base if who == "base" else a.mimic, "build", profile, str(w / "main.mim")], capture_output=True, env=env)
+                            times[who].append(time.perf_counter() - t if r.returncode == 0 else float("nan"))
+                    b, n = sorted(times["base"])[2], sorted(times["new"])[2]
+                    print(f"{name:<15} {profile[2:]:<8} base {b:.3f} s | new {n:.3f} s | {(n - b) / b * 100:+.0f}%", flush=True)
         # prefix_sum's parts: chunk size, and the reduce pass alone
         if "prefix_sum" in a.benches:
             red = d / "reduce"

@@ -72,7 +72,9 @@ fn run_fixtures() {
         type Run<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)]);
         let runs: [Run; 5] = [
             (&["--debug"], &[]),
-            (&["--release"], &[]),
+            // (the Mimic IR verified after each of its passes: a pass that
+            // leaves it ill-formed stops the build, naming the pass)
+            (&["--release"], &[("MIMIC_IR_VERIFY", "1")]),
             (&["--debug"], &[("MIMIC_THREADS", "8"), ("MIMIC_PAR_GRAIN", "1")]),
             // (and every map the GPU can do on the GPU, where there is one)
             (&["--release"], &[("MIMIC_THREADS", "1"), ("MIMIC_GPU", "always")]),
@@ -102,17 +104,22 @@ fn run_fixtures() {
 /// stack slot or branch, so no check either (swizzles, 0.4.7). The
 /// program's output is its `.out`, as for run/. A `// llvm-has: f | text`
 /// line wants `text` in the code of some function `f` or one of its kernels
+/// (or in the metadata that code names)
 /// (`urem <16 x i32>`: a remainder on 16 lanes); such a line stands alone
-/// when the file has no `llvm-moves` line.
+/// when the file has no `llvm-moves` line. A `// llvm-lacks: f | text` line
+/// wants `text` in none of them (a call of the runtime inlined away).
 #[test]
 fn llvm_fixtures() {
     let mut failures = Vec::new();
     for f in shard(fixtures("llvm")) {
         let src = std::fs::read_to_string(&f).unwrap();
         let names: Vec<&str> = src.lines().filter_map(|l| l.strip_prefix("// llvm-moves: ")).map(str::trim).collect();
-        let has: Vec<(&str, &str)> = src.lines().filter_map(|l| l.strip_prefix("// llvm-has: ")).filter_map(|l| l.split_once('|')).map(|(a, b)| (a.trim(), b.trim())).collect();
-        assert!(!names.is_empty() || !has.is_empty(), "{}: no `// llvm-moves: f` or `// llvm-has: f | text` line", f.display());
-        let keep: Vec<&str> = names.iter().copied().chain(has.iter().map(|h| h.0)).collect();
+        let pairs = |prefix: &str| -> Vec<(String, String)> {
+            src.lines().filter_map(|l| l.strip_prefix(prefix)).filter_map(|l| l.split_once('|')).map(|(a, b)| (a.trim().to_string(), b.trim().to_string())).collect()
+        };
+        let (has, lacks) = (pairs("// llvm-has: "), pairs("// llvm-lacks: "));
+        assert!(!names.is_empty() || !has.is_empty() || !lacks.is_empty(), "{}: no `// llvm-moves: f`, `// llvm-has: f | text` or `// llvm-lacks: f | text` line", f.display());
+        let keep: Vec<&str> = names.iter().copied().chain(has.iter().chain(&lacks).map(|h| h.0.as_str())).collect();
         let out = mimic().args(["build", "--release", "--emit-ir"]).arg(&f).env("MIMIC_LLVM_KEEP", keep.join(",")).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
         let Some(exe) = text.lines().find_map(|l| l.split_once("Finished executable → ").map(|(_, p)| PathBuf::from(p.trim()))) else {
@@ -143,22 +150,49 @@ fn llvm_fixtures() {
                 failures.push(format!("{}: no function `{name}` in the LLVM code ({})", f.display(), exe.with_extension("ll").display()));
             }
         }
-        for (name, text) in &has {
+        for (want, (name, text)) in has.iter().map(|h| (true, h)).chain(lacks.iter().map(|h| (false, h))) {
             // the defines whose symbol (before its first `$`) ends in the name, with their kernels
+            // (and the metadata those functions name, `!llvm.loop !20` and
+            // what `!20` names in turn: printed apart, after the functions)
             let mut seen = false;
+            let mut found = false;
             let mut cur = false;
+            let mut refs: Vec<String> = Vec::new();
+            let md_refs = |l: &str, out: &mut Vec<String>| {
+                for (k, _) in l.match_indices('!') {
+                    let n: String = l[k + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if !n.is_empty() && !out.contains(&n) {
+                        out.push(n);
+                    }
+                }
+            };
             for l in ll.lines() {
                 if let Some(at) = l.strip_prefix("define ").and_then(|d| d.split_once('@')).map(|(_, r)| r.trim_start_matches('"')) {
                     let sym = at.split('$').next().unwrap_or("");
-                    cur = sym == *name || sym.ends_with(&format!(".{name}")) || sym.ends_with(&format!("_{name}"));
+                    cur = sym == name || sym.ends_with(&format!(".{name}")) || sym.ends_with(&format!("_{name}"));
+                    found |= cur;
                 } else if l == "}" {
                     cur = false;
-                } else if cur && l.contains(text) {
-                    seen = true;
+                } else if cur {
+                    seen |= l.contains(text.as_str());
+                    md_refs(l, &mut refs);
                 }
             }
-            if !seen {
+            let defs: std::collections::HashMap<String, &str> = ll.lines().filter_map(|l| l.strip_prefix('!')).filter_map(|l| l.split_once(" = ").map(|(n, d)| (n.to_string(), d))).filter(|(n, _)| n.chars().all(|c| c.is_ascii_digit())).collect();
+            let mut k = 0;
+            while !seen && k < refs.len() {
+                if let Some(d) = defs.get(&refs[k]) {
+                    seen = d.contains(text.as_str());
+                    md_refs(d, &mut refs);
+                }
+                k += 1;
+            }
+            if !found {
+                failures.push(format!("{}: no function `{name}` in the LLVM code ({})", f.display(), exe.with_extension("ll").display()));
+            } else if want && !seen {
                 failures.push(format!("{}: no `{text}` in `{name}`'s LLVM code ({})", f.display(), exe.with_extension("ll").display()));
+            } else if !want && seen {
+                failures.push(format!("{}: `{text}` still in `{name}`'s LLVM code ({})", f.display(), exe.with_extension("ll").display()));
             }
         }
         let run = std::process::Command::new(&exe).output().unwrap();
@@ -241,6 +275,58 @@ fn fail_fixtures() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `--verify-opt`: the run fixtures of bytes, views, slices and narrow
+/// numbers print the same in a release build whose optimisations check
+/// what they assume (none of them is wrong there).
+#[test]
+fn verify_opt_fixtures() {
+    let mut failures = Vec::new();
+    for f in shard(fixtures("run")) {
+        let name = f.file_stem().unwrap().to_string_lossy().to_string();
+        if !["byte", "view", "slice", "narrow", "sized"].iter().any(|k| name.contains(k)) {
+            continue;
+        }
+        let out = mimic().arg("run").arg(&f).arg("--verify-opt").output().unwrap();
+        let want = std::fs::read_to_string(f.with_extension("out")).unwrap();
+        let got = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() || got != want {
+            failures.push(format!("{} --verify-opt\n--- want\n{want}--- got\n{got}--- stderr\n{}", f.display(), String::from_utf8_lossy(&out.stderr)));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `--verify-opt` catches a wrong decision: with every map writing bytes
+/// taken as proven on purpose (MIMIC_DEBUG_BREAK=bytes), a release build
+/// stores 299 as 43 and prints a wrong sum; `--verify-opt` stops at the
+/// first number that is not a byte, naming the optimisation and the line.
+#[test]
+fn verify_opt_names_a_wrong_narrowing() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-verify-opt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("main.mim");
+    std::fs::write(&f, "module main\n\nfn main() {\n    let n = parse_int(\"40\") else { 0 }\n    let b: [u8] = ⍳ n ¨ (i => i * 13 % 300)\n    print(+/ b)\n}\n").unwrap();
+    let right = mimic().arg("run").arg(&f).arg("--release").output().unwrap();
+    assert!(!right.status.success() && String::from_utf8_lossy(&right.stderr).contains("byte"), "a number that is not a byte stops the program: {}", String::from_utf8_lossy(&right.stderr));
+    let broken = mimic().arg("run").arg(&f).arg("--verify-opt").env("MIMIC_DEBUG_BREAK", "bytes").output().unwrap();
+    let err = String::from_utf8_lossy(&broken.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!broken.status.success() && err.contains("--verify-opt: byte narrowing") && err.contains("main::main`") && err.contains("line 5"), "{err}");
+}
+
+/// `xs[k ‥ k + 3]` is `xs[(k ‥ k) + 3]`, an empty slice: a warning where
+/// it is written (E0215), none for the bound or the range in parentheses
+/// (tests/fixtures/run/slice_range_sum.mim runs all three).
+#[test]
+fn slice_range_sum_warns() {
+    let f = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run/slice_range_sum.mim");
+    let out = mimic().arg("check").arg(&f).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err.matches("warning[E0215]").count(), 1, "one warning, at `xs[k ‥ k + 3]`: {err}");
+    assert!(err.contains("a ‥ (b + c)") && err.contains(":13:"), "{err}");
 }
 
 /// `mimic check --fix` applies machine-applicable fixes and leaves the rest.
@@ -589,6 +675,174 @@ fn pure_functions_of_small_arguments_remembered() {
         assert!(!err.contains(&format!("::main::{name} [")), "{name} remembered:\n{err}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The prelude's parse, kept on disk once per compiler, changes nothing: a
+/// check gives the same errors (also those about the prelude's own
+/// functions) and a program the same output, with the cache and without it
+/// (`MIMIC_PRELUDE_CACHE=0`), from a fresh cache and from one written
+/// before; a damaged cache file is parsed again, not believed.
+/// A program of `lines` lines (about) made of the corpus's programs, each in a
+/// module of its own (the same program again under another name once they
+/// run out), and a `main` calling each one's.
+fn corpus_program(lines: usize) -> String {
+    let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench");
+    let mut progs: Vec<(String, String)> = Vec::new();
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&bench).unwrap().map(|e| e.unwrap().path()).collect();
+    dirs.sort();
+    for d in dirs {
+        let name = d.file_name().unwrap().to_string_lossy().to_string();
+        let Ok(src) = std::fs::read_to_string(d.join("main.mim")) else { continue };
+        // (the held-out programs are never used; programs naming other modules or C cannot be moved)
+        if name == "heldout" || src.lines().any(|l| l.starts_with("use ") || l.starts_with("extern ") || l.starts_with("trusted ")) {
+            continue;
+        }
+        let body = src.split_once('\n').map_or("", |(_, b)| b).replace("\nfn main()", "\npub fn main()");
+        progs.push((name, body));
+    }
+    let mut out = String::from("module main\n\n");
+    let (mut n, mut k, mut mains) = (2, 0, Vec::new());
+    while n < lines {
+        let (name, body) = &progs[k % progs.len()];
+        let m = format!("{name}_{}", k / progs.len());
+        out.push_str(&format!("module {m} {{\n{body}\n}}\n"));
+        n += body.lines().count() + 2;
+        mains.push(m);
+        k += 1;
+    }
+    out.push_str("fn main() {\n");
+    for m in mains {
+        out.push_str(&format!("    {m}::main()\n"));
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Checking time grows about as the program does: a program of 10,000
+/// lines checks in at most 12 times the time of one of 1,000 (the fastest
+/// of three runs each; about 5 times when this was written, 10 before type
+/// inference stopped walking every function in each of its rounds).
+#[test]
+fn check_time_grows_linearly() {
+    let dir = std::env::temp_dir().join(format!("mimic-scaling-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let time = |lines: usize| {
+        let f = dir.join(format!("p{lines}.mim"));
+        std::fs::write(&f, corpus_program(lines)).unwrap();
+        (0..3)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                let out = mimic().arg("check").arg(&f).output().unwrap();
+                assert!(out.status.success(), "{lines} lines: {}", String::from_utf8_lossy(&out.stderr));
+                t.elapsed().as_secs_f64()
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let (small, large) = (time(1_000), time(10_000));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(large <= 12.0 * small, "10,000 lines took {large:.2} s, {:.1} times the {small:.2} s of 1,000 (at most 12)", large / small);
+}
+
+#[test]
+fn prelude_cache_changes_nothing() {
+    let dir = std::env::temp_dir().join(format!("mimic-prelude-cache-{}", std::process::id()));
+    let home = dir.join("home");
+    std::fs::create_dir_all(&dir).unwrap();
+    // a prelude function's argument left out; one misspelled (a "did you
+    // mean" found among the prelude's names); a wrong type given to one
+    let bad = [
+        "fn main() {\n    let o: Option[i64] = Some(1)\n    print(unwrap_or(o))\n}\n",
+        "fn main() {\n    print(sortt([2, 1]))\n}\n",
+        "fn main() {\n    let s: str = len([1, 2])\n    print(s)\n}\n",
+    ];
+    let good = dir.join("good.mim");
+    std::fs::write(&good, "module main\n\nfn main() {\n    print(sort([3, 1, 2]))\n    print(join([\"a\", \"b\"], \"-\"))\n    print(unwrap_or(None, 7))\n}\n").unwrap();
+    let run = |cache: &str, cmd: &str, f: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_mimic")).env("MIMIC_HOME", &home).env("MIMIC_PRELUDE_CACHE", cache).arg(cmd).arg(f).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let cached = || -> Vec<PathBuf> { std::fs::read_dir(home.join("cache/prelude")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default() };
+    for (i, text) in bad.iter().enumerate() {
+        let f = dir.join(format!("bad{i}.mim"));
+        std::fs::write(&f, format!("module main\n\n{text}")).unwrap();
+        let _ = std::fs::remove_dir_all(home.join("cache/prelude"));
+        let plain = run("0", "check", &f);
+        assert_ne!(plain.0, Some(0), "the program has errors:\n{}", plain.2);
+        assert!(plain.2.contains("error["), "{}", plain.2);
+        assert!(cached().is_empty(), "MIMIC_PRELUDE_CACHE=0 wrote the cache");
+        let first = run("1", "check", &f);
+        assert_eq!(cached().len(), 1, "the first build keeps the prelude's parse");
+        let second = run("1", "check", &f);
+        assert_eq!(plain, first, "a check that wrote the cache said something else");
+        assert_eq!(plain, second, "a check that read the cache said something else");
+        let file = cached().remove(0);
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+        assert_eq!(plain, run("1", "check", &f), "a damaged cache file changed the check");
+    }
+    let ran = run("0", "run", &good);
+    assert_eq!(ran.0, Some(0), "{}", ran.2);
+    assert_eq!(ran.1, run("1", "run", &good).1, "the program's output changed with the cache");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `mimic run --watch`: the program runs, an edit builds and runs it
+/// again (the run before stopped first), a compile error is shown and the
+/// watch goes on, and the fix after it runs.
+#[test]
+fn run_watch_rebuilds_on_change() {
+    use std::io::BufRead;
+    let dir = std::env::temp_dir().join(format!("mimic-golden-watch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("w.mim");
+    // the first run waits on its input, so it is still running at the edit
+    std::fs::write(&f, "module main\n\nfn main() {\n    print(\"first\")\n    io::flush()\n    print(io::read_line())\n}\n").unwrap();
+    let mut child = mimic()
+        .args(["run", "--watch"])
+        .arg(&f)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let err = std::io::BufReader::new(child.stderr.take().unwrap());
+    let _stdin = child.stdin.take();
+    let (child, done) = watchdog(child, 300);
+    // both streams as one list of lines, read on threads of their own
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let tx2 = tx.clone();
+    std::thread::spawn(move || out.lines().map_while(Result::ok).for_each(|l| drop(tx.send(format!("out: {l}")))));
+    std::thread::spawn(move || err.lines().map_while(Result::ok).for_each(|l| drop(tx2.send(format!("err: {l}")))));
+    // each step waits for all of its lines, in any order (the program's
+    // output and mimic's own come on two streams), after the step before
+    let mut seen: Vec<String> = Vec::new();
+    let mut from = 0;
+    let mut wait_for = |wants: &[&str]| {
+        loop {
+            if wants.iter().all(|w| seen[from..].iter().any(|l| l.contains(w))) {
+                from = seen.len();
+                return;
+            }
+            match rx.recv_timeout(std::time::Duration::from_secs(240)) {
+                Ok(l) => seen.push(l),
+                Err(_) => panic!("no {wants:?} from mimic run --watch; it printed:\n{}", seen.join("\n")),
+            }
+        }
+    };
+    wait_for(&["out: first", "Watching"]);
+    // (a different length: seen as a change even where file times are coarse)
+    std::fs::write(&f, "module main\n\nfn main() {\n    print(\"second run\")\n}\n").unwrap();
+    wait_for(&["Changed", "out: second run", "Watching"]);
+    std::fs::write(&f, "module main\n\nfn main() {\n    print(undefined_name)\n}\n").unwrap();
+    wait_for(&["error[", "Watching"]);
+    std::fs::write(&f, "module main\n\nfn main() {\n    print(\"fixed\")\n}\n").unwrap();
+    wait_for(&["out: fixed"]);
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = child.lock().unwrap().kill();
+    let _ = child.lock().unwrap().wait();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1759,6 +2013,44 @@ fn c_sources_in_project() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A project's C source may define a function with the name of one of the
+/// runtime's own helpers (`static` there: `expand`, `geti`, `reduce`), used
+/// by its C code only (a name the program declares is told apart when the
+/// runtime's bitcode is linked in). A release build writes the module in
+/// parts, which makes those helpers global symbols (hidden): each gets a
+/// suffix of its own (shim.cpp's mimic_split_codegen), so they no longer
+/// clash with the C source's, which failed to link in release builds only.
+#[test]
+fn c_sources_share_names_with_the_runtime() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-csame-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(mimic().current_dir(&dir).args(["create", "same"]).status().unwrap().success());
+    let proj = dir.join("same");
+    std::fs::create_dir_all(proj.join("c")).unwrap();
+    std::fs::write(proj.join("c/same.h"), "long api(long x);\n").unwrap();
+    std::fs::write(
+        proj.join("c/same.c"),
+        "#include \"same.h\"\nlong expand(long x) { return x * 2; }\nlong geti(long x) { return x + 1; }\nlong reduce(long x) { return x - 1; }\nlong api(long x) { return expand(x) + geti(x) + reduce(x); }\n",
+    )
+    .unwrap();
+    let manifest = std::fs::read_to_string(proj.join("mim.mim")).unwrap();
+    std::fs::write(proj.join("mim.mim"), manifest.replace("link = []", "sources = [\"c/same.c\"]\n    include = [\"c\"]")).unwrap();
+    // (lists made and freed, texts, a map: the runtime's allocator and its
+    // helpers in the program, enough code for the module to be split)
+    std::fs::write(
+        proj.join("src/main.mim"),
+        "module main\n\ntrusted extern \"C\" include \"same.h\"\n\nfn main() {\n    let n = parse_int(\"20\") else { 0 }\n    let xs = ⍳ n ¨ (i => c::api(i))\n    let m: [str: i64] = [\"a\": +/ xs]\n    print(\"{+/ xs} {m}\")\n    print(join(xs ¨ (x => \"{x}\"), \",\"))\n}\n",
+    )
+    .unwrap();
+    let want = "760 [\"a\": 760]\n0,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76\n";
+    for profile in ["--release", "--debug"] {
+        let out = mimic().current_dir(&proj).args(["run", profile]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{profile}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// C structs by value, both ways, nested and anonymous-typedef'd: the
 /// importer turns them into records and generates wrappers Clang compiles.
 #[test]
@@ -2856,5 +3148,130 @@ fn check_copies() {
     assert_eq!(copies[0]["line"], 4, "{v}");
     assert!(copies[0]["message"].as_str().unwrap().contains("`xs` is used again after this (line 5)"), "{v}");
     assert_eq!(v["count"], 1, "{v}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `mimic build --profile`: the program run once on sample input (its
+/// arguments and standard input), the counts kept beside it in
+/// profile/<stem>.profdata; the profiled build prints what the plain one
+/// does, the stored profile makes the build repeatable (the same bytes
+/// twice), and a change to the code since makes it say the profile is out
+/// of date.
+#[test]
+fn profile_guided_build() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-pgo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("pgo.mim");
+    let src = "module main\n\nfn collatz(n: i64) -> i64 {\n    let mut x = n\n    let mut k = 0\n    while x != 1 {\n        x = if x % 2 == 0 { x / 2 } else { 3 * x + 1 }\n        k += 1\n    }\n    k\n}\n\nfn main() {\n    let n = if len(os::args()) > 0 { 30000 } else { 10 }\n    let line = io::read_line() else { \"\" }\n    let mut total = 0\n    for i in 1 ‥ n {\n        total += collatz(i)\n    }\n    print(\"{line}: {total}\")\n}\n";
+    std::fs::write(&f, src).unwrap();
+    std::fs::write(dir.join("in.txt"), "sample\n").unwrap();
+    let exe_of = |out: &std::process::Output| -> PathBuf {
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        PathBuf::from(v["artifacts"][0]["path"].as_str().unwrap())
+    };
+    let run = |exe: &Path| -> String {
+        let mut c = Command::new(exe);
+        c.arg("go").stdin(std::fs::File::open(dir.join("in.txt")).unwrap());
+        String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
+    };
+    let plain = exe_of(&mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap());
+    let want = run(&plain);
+    assert_eq!(want, "sample: 2864133\n");
+    // (a plain build made again from nothing, for comparison below)
+    let plain_bytes = std::fs::read(&plain).unwrap();
+    std::fs::remove_dir_all(plain.parent().unwrap()).unwrap();
+    let plain_again = std::fs::read(exe_of(&mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap())).unwrap();
+    let out = mimic().args(["build", "--emit-json", "--profile", "--input"]).arg(dir.join("in.txt")).arg(&f).args(["--", "go"]).output().unwrap();
+    let guided = exe_of(&out);
+    let stored = dir.join("profile").join("pgo.profdata");
+    assert!(stored.is_file(), "no profile at {}", stored.display());
+    assert_eq!(run(&guided), want);
+    let first = std::fs::read(&guided).unwrap();
+    // built again from nothing with the stored profile: the same bytes
+    std::fs::remove_dir_all(guided.parent().unwrap()).unwrap();
+    let out = mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("out of date"), "{}", String::from_utf8_lossy(&out.stderr));
+    let again = exe_of(&out);
+    let second = std::fs::read(&again).unwrap();
+    std::fs::remove_dir_all(again.parent().unwrap()).unwrap();
+    let third = std::fs::read(exe_of(&mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap())).unwrap();
+    let diff: Vec<usize> = (0..first.len().min(second.len())).filter(|&i| first[i] != second[i]).collect();
+    assert!(
+        second == first && third == second,
+        "a build with the same profile differs: {} and {} bytes, {} differ, first at {:?}; a third build the same as the second: {}; a plain build the same twice: {}",
+        first.len(),
+        second.len(),
+        diff.len(),
+        &diff[..diff.len().min(8)],
+        third == second,
+        plain_bytes == plain_again
+    );
+    // the code changed since (a branch more): the build says so, and works
+    std::fs::write(&f, src.replace("        k += 1", "        if x % 3 == 0 { k += 2 } else { k += 1 }")).unwrap();
+    let out = mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("out of date"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(run(&exe_of(&out)), "sample: 2874124\n");
+    // a build reused says it again
+    let out = mimic().args(["build", "--emit-json"]).arg(&f).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("out of date"), "reused: {}", String::from_utf8_lossy(&out.stderr));
+    // with stored profiles turned off, --profile refuses rather than make
+    // one no build would use
+    let out = mimic().args(["build", "--profile"]).arg(&f).env("MIMIC_PGO", "0").output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("MIMIC_PGO=0"), "{}", String::from_utf8_lossy(&out.stderr));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Machine code written in parts at once gives the same executable whatever
+/// the number of threads: the parts depend on the module alone (shim.cpp's
+/// mimic_split_codegen), each built in its own LLVM context, and linked in
+/// one order. A corpus program, large enough to split, in both profiles.
+#[test]
+fn parallel_code_generation_is_deterministic() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("mimic-parts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // (not `json.mim`: a file of that name hides the standard `json`)
+    let f = dir.join("parts.mim");
+    let src = std::fs::read_to_string(root.join("bench/json/main.mim")).unwrap();
+    std::fs::write(&f, format!("{src}\n// {}\n", std::process::id())).unwrap();
+    for profile in ["--release", "--debug"] {
+        let mut exes = Vec::new();
+        for threads in ["1", "3", "8"] {
+            let out = mimic().args(["build", profile, "--emit-json"]).arg(&f).env("MIMIC_CODEGEN_THREADS", threads).output().unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+            let exe = v["artifacts"][0]["path"].as_str().unwrap_or_else(|| panic!("{profile}, {threads} threads: no executable\n{}", String::from_utf8_lossy(&out.stdout))).to_string();
+            exes.push(std::fs::read(&exe).unwrap());
+        }
+        assert!(exes.windows(2).all(|w| w[0] == w[1]), "{profile}: the executable changes with the number of threads");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// macOS: linking against a stub of libSystem with only the symbols the
+/// objects use gives the executable `-lSystem` gives, byte for byte, and
+/// it runs (toolchain.rs, system_stub; the stack size set after linking
+/// re-signed in place). A C function of libSystem's called by the program
+/// too.
+#[cfg(target_os = "macos")]
+#[test]
+fn libsystem_stub_changes_nothing() {
+    let dir = std::env::temp_dir().join(format!("mimic-stub-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("stub.mim");
+    std::fs::write(&f, "module main\n\nextern \"C\" {\n    fn abs(x: i32) -> i32\n}\n\nfn main() {\n    let xs = ⍳ 10 ¨ (i => i * i)\n    print(\"{+/ xs} {unsafe { c::abs(-7) }}\")\n}\n").unwrap();
+    for profile in ["--release", "--debug"] {
+        let mut exes = Vec::new();
+        for stub in ["0", "1"] {
+            let out = mimic().args(["build", profile, "--emit-json"]).arg(&f).env("MIMIC_LIBSYSTEM_STUB", stub).output().unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+            let exe = v["artifacts"][0]["path"].as_str().unwrap_or_else(|| panic!("{profile}: no executable\n{}", String::from_utf8_lossy(&out.stdout))).to_string();
+            let run = Command::new(&exe).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&run.stdout), "285 7\n", "{profile}, stub {stub}: {}", String::from_utf8_lossy(&run.stderr));
+            exes.push(std::fs::read(&exe).unwrap());
+        }
+        assert!(exes[0] == exes[1], "{profile}: the stub of libSystem changes the executable");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }

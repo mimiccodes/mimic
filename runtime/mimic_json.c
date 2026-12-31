@@ -7,7 +7,11 @@
  *
  * `decode` receives a schema the compiler emits for T (see Cg::schema):
  *   kind 0 any, 1 int, 2 float, 3 bool, 4 str, 5 list, 7 record, 8 Option,
- *   9 tuple, 10 other union (not decodable yet). */
+ *   9 tuple, 10 other union (not decodable yet), 11 a sized whole number
+ *   (i8 … u64, `u4`: `n` is its dtype | its width << 8 | signed << 16),
+ *   12 f32, 13 map (items: key, value). A list of sized numbers is made
+ *   of that dtype (`[u8]` one byte each), as the code reading it expects,
+ *   and a number outside the type's range is a decode error. */
 
 typedef struct mim_schema {
     int32_t kind, n;
@@ -445,6 +449,62 @@ static const char *jtype_name(const jnode *j) {
     }
 }
 
+/* ---- sized numbers (schema kind 11 and 12) -------------------------------- */
+
+static int sz_dt(const mim_schema *s) { return s->n & 0xff; }
+
+/* its name, `u8`, `i16`, `u4`, with its article */
+static void sz_name(const mim_schema *s, char *b, size_t n) {
+    int sg = (s->n >> 16) & 1;
+    snprintf(b, n, "%s %c%d", sg ? "an" : "a", sg ? 'i' : 'u', (s->n >> 8) & 0xff);
+}
+
+/* The JSON number (is_int, inum, num as jnum reads it) as a value of the
+ * sized type `s`: 1 with it in *out (a u64 of 2^63 or more as its bits), 0
+ * when it is not a whole number the type holds. */
+static int sz_of(const mim_schema *s, int is_int, int64_t inum, double num, int64_t *out) {
+    int w = (s->n >> 8) & 0xff, sg = (s->n >> 16) & 1, big = 0;
+    int64_t x = inum;
+    if (!is_int) {
+        if (num != floor(num)) return 0; /* (a fraction, or not a number) */
+        if (num >= -9223372036854775808.0 && num < 9223372036854775808.0) x = (int64_t)num;
+        else if (num >= 0 && num < 18446744073709551616.0) {
+            x = (int64_t)(uint64_t)num;
+            big = 1;
+        } else return 0;
+    }
+    if (sg) {
+        if (big) return 0;
+        if (w < 64 && (x < -(INT64_C(1) << (w - 1)) || x > (INT64_C(1) << (w - 1)) - 1)) return 0;
+    } else {
+        if (!big && x < 0) return 0;
+        if (big && w < 64) return 0;
+        if (!big && w < 64 && (uint64_t)x > (UINT64_C(1) << w) - 1) return 0;
+    }
+    *out = x;
+    return 1;
+}
+
+/* A list of `n` decoded values whose items are sized numbers (`[u8]`,
+ * `[f32]`, `[i16]`): stored as their dtype, as a list of that type is; the
+ * values released. */
+static mim_val *sz_list(int64_t n, mim_val **xs, const mim_schema *item) {
+    int dt = item->kind == 12 ? MIM_F32 : sz_dt(item);
+    mim_val *r = alloc(dt, 1, n);
+    for (int64_t k = 0; k < n; k++) {
+        if (dt == MIM_F32) ((float *)r->data)[k] = ((float *)xs[k]->data)[0];
+        else seti(r, k, geti(xs[k], 0));
+        mim_release(xs[k]);
+    }
+    return r;
+}
+
+/* An empty list of the kind its items' schema says. */
+static mim_val *empty_of(const mim_schema *item) {
+    int k = item->kind;
+    return alloc(k == 1 ? MIM_I64 : k == 2 ? MIM_F64 : k == 11 ? sz_dt(item) : k == 12 ? MIM_F32 : MIM_BOXED, 1, 0);
+}
+
 /* NULL on error, with the message (and the path to the value) in err */
 static mim_val *to_typed(const jnode *j, const mim_schema *s, const char *where, char *err, size_t errn) {
     char here[256];
@@ -471,6 +531,21 @@ static mim_val *to_typed(const jnode *j, const mim_schema *s, const char *where,
     case 4:
         if (j->type != J_STR) WANT("a string");
         return mim_str(j->str, (int64_t)j->len);
+    case 11: {
+        char what[16];
+        sz_name(s, what, sizeof what);
+        if (j->type != J_NUM) WANT(what);
+        int64_t x;
+        if (!sz_of(s, j->is_int, j->inum, j->num, &x)) {
+            if (j->is_int) snprintf(err, errn, "json: expected %s at %s, found %lld", what, where[0] ? where : "the top", (long long)j->inum);
+            else snprintf(err, errn, "json: expected %s at %s, found %.17g", what, where[0] ? where : "the top", j->num);
+            return NULL;
+        }
+        return mim_intk(sz_dt(s), x);
+    }
+    case 12:
+        if (j->type != J_NUM) WANT("a number");
+        return mim_float32(j->num);
     case 5: {
         if (j->type != J_ARR) WANT("an array");
         mim_val **xs = (mim_val **)malloc(sizeof(mim_val *) * (size_t)(j->n ? j->n : 1));
@@ -483,9 +558,36 @@ static mim_val *to_typed(const jnode *j, const mim_schema *s, const char *where,
                 return NULL;
             }
         }
-        mim_val *l = j->n ? list_owned(j->n, xs) : alloc(s->items[0]->kind == 1 ? MIM_I64 : s->items[0]->kind == 2 ? MIM_F64 : MIM_BOXED, 1, 0);
+        int sized = s->items[0]->kind == 11 || s->items[0]->kind == 12;
+        mim_val *l = !j->n ? empty_of(s->items[0]) : sized ? sz_list(j->n, xs, s->items[0]) : list_owned(j->n, xs);
         free(xs);
         return l;
+    }
+    case 13: {
+        /* a map with text keys: each value as its type says (keys of
+         * another type, or values of a union: as before, plain values) */
+        if (s->items[0]->kind != 4 || s->items[1]->kind == 10) return to_plain(j);
+        if (j->type != J_OBJ) WANT("an object");
+        mim_val **ks = (mim_val **)malloc(sizeof(mim_val *) * (size_t)(j->n ? j->n : 1));
+        mim_val **vs = (mim_val **)malloc(sizeof(mim_val *) * (size_t)(j->n ? j->n : 1));
+        for (int64_t k = 0; k < j->n; k++) {
+            snprintf(here, sizeof here, "%s[\"%.*s\"]", where, (int)(j->key_lens[k] < 64 ? j->key_lens[k] : 64), j->keys[k]);
+            vs[k] = to_typed(j->kids[k], s->items[1], here, err, errn);
+            if (!vs[k]) {
+                for (int64_t q = 0; q < k; q++) {
+                    mim_release(ks[q]);
+                    mim_release(vs[q]);
+                }
+                free(ks);
+                free(vs);
+                return NULL;
+            }
+            ks[k] = mim_str(j->keys[k], (int64_t)j->key_lens[k]);
+        }
+        mim_val *m = map_from_pairs(j->n, ks, vs);
+        free(ks);
+        free(vs);
+        return m;
     }
     case 7: {
         if (j->type != J_OBJ) WANT("an object");
@@ -649,14 +751,30 @@ static mim_val *jdec(jparser *p, const mim_schema *s, int depth) {
         jfree(j);
         return v;
     }
+    case 13: {
+        /* (a map: read as a tree, then typed) */
+        jnode *j = jvalue(p, depth);
+        if (!j) return NULL;
+        char err[8];
+        mim_val *v = to_typed(j, s, "", err, sizeof err);
+        jfree(j);
+        return v;
+    }
     case 1:
-    case 2: {
+    case 2:
+    case 11:
+    case 12: {
         if (c != '-' && (c < '0' || c > '9')) return NULL;
         int is_int;
         int64_t inum = 0;
         double num;
         jnum(p, &is_int, &inum, &num);
         if (s->kind == 2) return mim_float(num);
+        if (s->kind == 12) return mim_float32(num);
+        if (s->kind == 11) {
+            int64_t x;
+            return sz_of(s, is_int, inum, num, &x) ? mim_intk(sz_dt(s), x) : NULL;
+        }
         if (is_int) return mim_int(inum);
         if (num != (double)(int64_t)num) return NULL;
         return mim_int((int64_t)num);
@@ -671,7 +789,8 @@ static mim_val *jdec(jparser *p, const mim_schema *s, int depth) {
         mim_val **xs;
         int64_t n = jdec_items(p, s->items[0], depth, &xs);
         if (n < 0) return NULL;
-        mim_val *l = n ? list_take(n, xs) : alloc(s->items[0]->kind == 1 ? MIM_I64 : s->items[0]->kind == 2 ? MIM_F64 : MIM_BOXED, 1, 0);
+        int sized = s->items[0]->kind == 11 || s->items[0]->kind == 12;
+        mim_val *l = !n ? empty_of(s->items[0]) : sized ? sz_list(n, xs, s->items[0]) : list_take(n, xs);
         free(xs);
         return l;
     }
@@ -917,7 +1036,7 @@ static void jenc_elems(sbuf *b, const mim_val *v, int64_t from, int64_t n, int i
         case MIM_BOXED: jenc(b, ((mim_val *const *)v->data)[i], indent, depth + 1); continue;
         case MIM_I64: sb_i64(b, geti(v, i)); continue;
         case MIM_F64: jenc_num(b, getf(v, i)); continue;
-        case MIM_I32: case MIM_I8: case MIM_I16: case MIM_U16: case MIM_U32: sb_i64(b, geti(v, i)); continue;
+        case MIM_I32: case MIM_I8: case MIM_I16: case MIM_U8: case MIM_U16: case MIM_U32: sb_i64(b, geti(v, i)); continue;
         case MIM_F32: { sbuf t = {0}; fmt_elem(&t, v, i); sb_put(b, t.p, t.n); free(t.p); continue; } /* shortest f32 text */
         case MIM_BOOL: sb_str(b, geti(v, i) ? "true" : "false"); continue;
         default: break;
@@ -1076,7 +1195,7 @@ static void jenc(sbuf *b, const mim_val *v, int indent, int depth) {
             return;
         }
         case MIM_F64: jenc_num(b, getf(v, 0)); return;
-        case MIM_I32: case MIM_I8: case MIM_I16: case MIM_U16: case MIM_U32: sb_i64(b, geti(v, 0)); return;
+        case MIM_I32: case MIM_I8: case MIM_I16: case MIM_U8: case MIM_U16: case MIM_U32: sb_i64(b, geti(v, 0)); return;
         case MIM_U64: { sbuf t = {0}; fmt_elem(&t, v, 0); sb_put(b, t.p, t.n); free(t.p); return; }
         case MIM_F32: { sbuf t = {0}; fmt_elem(&t, v, 0); sb_put(b, t.p, t.n); free(t.p); return; }
         case MIM_BOOL: sb_str(b, geti(v, 0) ? "true" : "false"); return;

@@ -23,6 +23,22 @@
 //! to 0.10 s), `roman` 1,881, now 1,728; the rest of the corpus that
 //! makes such reads (`filters`, `sha256`, `sudoku`, `xmltags`,
 //! `chacha20`) the same.
+//!
+//! A loop's state record can carry such a list in one of its fields
+//! (`vm`'s `stack` in `{ pc, sp, steps, stack, regs }`, the record handed
+//! whole to `binary(v, op)`, which LLVM inlines). Each field of a record
+//! holding a list of the web is then a value of the web too: read out
+//! (`extractvalue`), written (`insertvalue`), passed on while other
+//! fields change, and joined by phis, it is the list in the slot. Values
+//! that are one list (a field and the list written into it, two phis whose
+//! incoming values are one list on every edge) may be live at once; a
+//! record's field written over before it is read again is no value of the
+//! web. Before, the record took the whole list from the slot at each step
+//! and stored it back after each `binary`: 16 loads and 16 stores a step,
+//! placed by LLVM where its other choices put them (`vm` 287 M
+//! instructions with the typed reads' kind check, 418 M without it); now
+//! 206 M either way. A record given whole to something else (a call, a
+//! store) gets its field filled from the slot just before.
 
 use super::*;
 use inkwell::llvm_sys::core as llc;
@@ -95,6 +111,85 @@ fn type_of(v: LLVMValueRef) -> LLVMTypeRef {
     unsafe { llc::LLVMTypeOf(v) }
 }
 
+/// The key of field `k` of a record value `v` (a struct): the list a loop's
+/// state record carries there, as a value of its own in a web (pointers
+/// stay below 2^56).
+fn pk(v: LLVMValueRef, k: u32) -> K {
+    key(v) | ((k as usize + 1) << 56)
+}
+
+/// Whether `t` is a struct type, and its number of fields.
+fn fields(t: LLVMTypeRef) -> u32 {
+    // SAFETY: a type of this module
+    unsafe {
+        if llc::LLVMGetTypeKind(t) == inkwell::llvm_sys::LLVMTypeKind::LLVMStructTypeKind {
+            llc::LLVMCountStructElementTypes(t)
+        } else {
+            0
+        }
+    }
+}
+
+/// The type of field `k` of the struct type `t`.
+fn field_type(t: LLVMTypeRef, k: u32) -> LLVMTypeRef {
+    // SAFETY: a struct type of this module, k below its field count
+    unsafe { llc::LLVMStructGetTypeAtIndex(t, k) }
+}
+
+/// The one index of an `insertvalue` or `extractvalue` with one.
+fn one_index(i: InstructionValue<'_>) -> Option<u32> {
+    if !matches!(i.get_opcode(), InstructionOpcode::InsertValue | InstructionOpcode::ExtractValue) {
+        return None;
+    }
+    // SAFETY: an insertvalue or extractvalue of this module
+    unsafe { (llc::LLVMGetNumIndices(i.as_value_ref()) == 1).then(|| *llc::LLVMGetIndices(i.as_value_ref())) }
+}
+
+/// The web's values `i` reads (by their numbers in `num`): its operands
+/// that are lists of the web, and the fields of records it reads that
+/// carry one. Not a record's field it writes over (`insertvalue r, x, k`
+/// reads every field of `r` but `k`), nor one it does not read
+/// (`extractvalue r, j`, another field).
+fn web_uses(i: InstructionValue<'_>, num: &HashMap<K, usize>) -> Vec<(u32, usize, Option<u32>)> {
+    let mut out = Vec::new();
+    let idx = one_index(i);
+    for oi in 0..i.get_num_operands() {
+        let o = operand(i, oi);
+        if let Some(&u) = num.get(&key(o)) {
+            out.push((oi, u, None));
+        }
+        if !is_local(o) {
+            continue;
+        }
+        for k in 0..fields(type_of(o)) {
+            let Some(&u) = num.get(&pk(o, k)) else { continue };
+            match i.get_opcode() {
+                InstructionOpcode::InsertValue if oi == 0 && idx == Some(k) => {}
+                // (passed on to a record whose field is never read, or
+                // read out as a list never read: no use)
+                InstructionOpcode::InsertValue if oi == 0 && !num.contains_key(&pk(i.as_value_ref(), k)) => {}
+                InstructionOpcode::ExtractValue if idx.is_some() && idx != Some(k) => {}
+                InstructionOpcode::ExtractValue if idx == Some(k) && !num.contains_key(&key(i.as_value_ref())) => {}
+                _ => out.push((oi, u, Some(k))),
+            }
+        }
+    }
+    out
+}
+
+/// The web's values `i` defines: itself, a list; or, a record, the fields
+/// that carry one.
+fn web_defs(i: InstructionValue<'_>, num: &HashMap<K, usize>) -> Vec<usize> {
+    let v = i.as_value_ref();
+    let mut out: Vec<usize> = num.get(&key(v)).copied().into_iter().collect();
+    for k in 0..fields(type_of(v)) {
+        if let Some(&m) = num.get(&pk(v, k)) {
+            out.push(m);
+        }
+    }
+    out
+}
+
 /// Whether the field `ins` (an `insertvalue` into a record) sets is never
 /// read: the record goes on only through phis and other fields' writes,
 /// and is read only at other fields (as a loop's state record, its list
@@ -162,12 +257,6 @@ impl Set {
     }
     fn empty(&self) -> bool {
         self.0.iter().all(|w| *w == 0)
-    }
-    /// Empty but for `k`.
-    fn only(&self, k: usize) -> bool {
-        let mut c = self.clone();
-        c.del(k);
-        c.empty()
     }
 }
 
@@ -286,17 +375,68 @@ impl<'ctx> Cg<'ctx, '_> {
             }
         };
         let mut bad_sel: Vec<K> = Vec::new();
+        // a record's fields that hold such a list (a loop's state record
+        // and its tape): each a value of the web, carried by the record
+        let carried = |t: LLVMTypeRef| -> Vec<u32> { (0..fields(t)).filter(|k| types.contains(&(field_type(t, *k) as usize))).collect() };
         for p in f.get_param_iter() {
-            if listy(p.as_value_ref()) {
-                parent.entry(key(p.as_value_ref())).or_insert(key(p.as_value_ref()));
+            let pv = p.as_value_ref();
+            if listy(pv) {
+                parent.entry(key(pv)).or_insert(key(pv));
+            }
+            for k in carried(type_of(pv)) {
+                parent.entry(pk(pv, k)).or_insert(pk(pv, k));
             }
         }
         for (_, i) in &all {
             let v = i.as_value_ref();
+            let held = carried(type_of(v));
+            if !held.is_empty() {
+                for &k in &held {
+                    parent.entry(pk(v, k)).or_insert(pk(v, k));
+                }
+                match i.get_opcode() {
+                    // a record from others: each field from theirs
+                    InstructionOpcode::Phi => {
+                        for j in 0..i.get_num_operands() {
+                            let o = operand(*i, j);
+                            if is_local(o) {
+                                for &k in &held {
+                                    join(&mut parent, pk(v, k), pk(o, k));
+                                }
+                            }
+                        }
+                    }
+                    // a field written: that one is the list written, the
+                    // others the record's
+                    InstructionOpcode::InsertValue if let Some(at) = one_index(*i) => {
+                        let (o, x) = (operand(*i, 0), operand(*i, 1));
+                        for &k in &held {
+                            if k == at {
+                                if is_local(x) {
+                                    join(&mut parent, pk(v, k), key(x));
+                                }
+                            } else if is_local(o) {
+                                join(&mut parent, pk(v, k), pk(o, k));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if !listy(v) {
                 continue;
             }
             parent.entry(key(v)).or_insert(key(v));
+            // a list read from a record's field: that field's value
+            if let Some(k) = one_index(*i)
+                && i.get_opcode() == InstructionOpcode::ExtractValue
+                && is_local(operand(*i, 0))
+                && carried(type_of(operand(*i, 0))).contains(&k)
+            {
+                join(&mut parent, key(v), pk(operand(*i, 0), k));
+                continue;
+            }
             match i.get_opcode() {
                 InstructionOpcode::Phi => {
                     for k in 0..i.get_num_operands() {
@@ -362,12 +502,75 @@ impl<'ctx> Cg<'ctx, '_> {
     /// values are needed at once; whether it was.
     #[allow(clippy::too_many_lines)]
     fn demote_web(&self, f: FunctionValue<'ctx>, blocks: &[BasicBlock<'ctx>], all: &[(usize, InstructionValue<'ctx>)], members: &[K]) -> R<bool> {
+        // only the values whose list is read, then or later: a record's
+        // field written over before it is read again (a state record
+        // remade each step, its tape carried apart) is no version of the
+        // list, and kept would look like a second one live at once
+        let members: Vec<K> = {
+            let all_num: HashMap<K, usize> = members.iter().enumerate().map(|(j, k)| (*k, j)).collect();
+            // each value's sources: the values of the web it is made from
+            let mut from: Vec<Vec<usize>> = vec![Vec::new(); members.len()];
+            let mut useful = vec![false; members.len()];
+            let mut todo = Vec::new();
+            for (_, i) in all {
+                let defs = web_defs(*i, &all_num);
+                if i.get_opcode() == InstructionOpcode::Phi {
+                    let v = i.as_value_ref();
+                    for k in 0..i.get_num_operands() {
+                        let o = operand(*i, k);
+                        if let Some(&d) = all_num.get(&key(v))
+                            && let Some(&u) = all_num.get(&key(o))
+                        {
+                            from[d].push(u);
+                        }
+                        for fk in 0..fields(type_of(v)) {
+                            if let (Some(&d), Some(&u)) = (all_num.get(&pk(v, fk)), all_num.get(&pk(o, fk))) {
+                                from[d].push(u);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // a write making a new version, a field passed on or read
+                // out: the value made is from the one read; any other use
+                // reads it
+                let carries = !defs.is_empty() && (marker(*i) == Some(true) || matches!(i.get_opcode(), InstructionOpcode::InsertValue | InstructionOpcode::ExtractValue));
+                for (oi, u, _) in web_uses(*i, &all_num) {
+                    if carries && (oi == 0 || (i.get_opcode() == InstructionOpcode::InsertValue && oi == 1)) {
+                        for &d in &defs {
+                            from[d].push(u);
+                        }
+                    } else if !useful[u] {
+                        useful[u] = true;
+                        todo.push(u);
+                    }
+                }
+            }
+            while let Some(d) = todo.pop() {
+                for &u in &from[d] {
+                    if !useful[u] {
+                        useful[u] = true;
+                        todo.push(u);
+                    }
+                }
+            }
+            members.iter().enumerate().filter(|(j, _)| useful[*j]).map(|(_, k)| *k).collect()
+        };
+        let members = &members[..];
         let n = members.len();
         let num: HashMap<K, usize> = members.iter().enumerate().map(|(j, k)| (*k, j)).collect();
         let bidx: HashMap<usize, usize> = blocks.iter().enumerate().map(|(j, b)| (b.as_mut_ptr() as usize, j)).collect();
         let nb = blocks.len();
         // the parameters among them: defined at the top of the entry block
-        let params: Vec<usize> = f.get_param_iter().filter_map(|p| num.get(&key(p.as_value_ref())).copied()).collect();
+        let params: Vec<usize> = f
+            .get_param_iter()
+            .flat_map(|p| {
+                let pv = p.as_value_ref();
+                let mut out: Vec<usize> = num.get(&key(pv)).copied().into_iter().collect();
+                out.extend((0..fields(type_of(pv))).filter_map(|k| num.get(&pk(pv, k)).copied()));
+                out
+            })
+            .collect();
         if params.len() > 1 {
             return Ok(false);
         }
@@ -378,12 +581,17 @@ impl<'ctx> Cg<'ctx, '_> {
         let mut out_uses = vec![Set::new(n); nb];
         let mut phis: Vec<Vec<usize>> = vec![Vec::new(); nb];
         // a constant entering a web phi: stored at the end of that block
+        // (a record's: the list in its field)
         let mut const_in: Vec<(usize, LLVMValueRef)> = Vec::new();
+        // each phi's incoming, by block: a value of the web, or a constant
+        let mut phi_in: HashMap<usize, Vec<(usize, Result<usize, K>)>> = HashMap::new();
         for (b, i) in all {
             let v = i.as_value_ref();
-            let me = num.get(&key(v)).copied();
+            let defs = web_defs(*i, &num);
             if i.get_opcode() == InstructionOpcode::Phi {
-                if let Some(m) = me {
+                // (its own key, or one of its fields')
+                let mine: Vec<(usize, Option<u32>)> = num.get(&key(v)).map(|m| (*m, None)).into_iter().chain((0..fields(type_of(v))).filter_map(|k| num.get(&pk(v, k)).map(|m| (*m, Some(k))))).collect();
+                for (m, field) in mine {
                     phis[*b].push(m);
                     kill[*b].add(m);
                     let p = inkwell::values::PhiValue::try_from(*i).map_err(|_| "internal compiler error: a phi")?;
@@ -392,25 +600,42 @@ impl<'ctx> Cg<'ctx, '_> {
                         // SAFETY: a phi of this module
                         let from = unsafe { llc::LLVMGetIncomingBlock(v, k) };
                         let fb = bidx[&(from as usize)];
-                        match num.get(&key(o)) {
-                            Some(&u) => out_uses[fb].add(u),
+                        let ok = match field {
+                            None => key(o),
+                            Some(fk) => pk(o, fk),
+                        };
+                        match num.get(&ok) {
+                            Some(&u) => {
+                                out_uses[fb].add(u);
+                                phi_in.entry(m).or_default().push((fb, Ok(u)));
+                            }
                             // SAFETY: a value of this module
                             None if unsafe { llc::LLVMIsUndef(o) != 0 || !llc::LLVMIsAPoisonValue(o).is_null() } => {}
-                            None => const_in.push((fb, o)),
+                            None if is_local(o) => return Ok(false),
+                            None => {
+                                let c = match field {
+                                    None => o,
+                                    // SAFETY: a constant record of this module
+                                    Some(fk) => unsafe { llc::LLVMGetAggregateElement(o, fk) },
+                                };
+                                // SAFETY: a value of this module
+                                if c.is_null() || unsafe { llc::LLVMIsUndef(c) != 0 || !llc::LLVMIsAPoisonValue(c).is_null() } {
+                                    continue;
+                                }
+                                phi_in.entry(m).or_default().push((fb, Err(key(c))));
+                                const_in.push((fb, c));
+                            }
                         }
                     }
                 }
                 continue;
             }
-            for k in 0..i.get_num_operands() {
-                let o = operand(*i, k);
-                if let Some(&u) = num.get(&key(o))
-                    && !kill[*b].has(u)
-                {
+            for (_, u, _) in web_uses(*i, &num) {
+                if !kill[*b].has(u) {
                     gen_[*b].add(u);
                 }
             }
-            if let Some(m) = me {
+            for m in defs {
                 kill[*b].add(m);
                 // (a list made by an instruction that ends its block: not
                 // here)
@@ -436,9 +661,79 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         let mut stored = HashSet::new();
         const_in.retain(|(b, _)| stored.insert(*b));
-        if phis.iter().any(|p| p.len() > 1) {
-            return Ok(false);
+        // values that are one list (copies): a record's field and the list
+        // written into it or read out of it, a record remade with other
+        // fields, and phis of one block whose incoming values are one list
+        // on every edge (a loop's tape carried both alone and in its state
+        // record). Two of them may be live at once.
+        let mut cls: Vec<usize> = (0..n).collect();
+        fn root(c: &mut [usize], x: usize) -> usize {
+            let mut r = x;
+            while c[r] != r {
+                r = c[r];
+            }
+            c[x] = r;
+            r
         }
+        let unite = |c: &mut Vec<usize>, a: usize, b: usize| {
+            let (ra, rb) = (root(c, a), root(c, b));
+            c[ra] = rb;
+        };
+        for (_, i) in all {
+            let v = i.as_value_ref();
+            match i.get_opcode() {
+                InstructionOpcode::InsertValue => {
+                    for k in 0..fields(type_of(v)) {
+                        let Some(&d) = num.get(&pk(v, k)) else { continue };
+                        let src = if one_index(*i) == Some(k) { key(operand(*i, 1)) } else { pk(operand(*i, 0), k) };
+                        if let Some(&u) = num.get(&src) {
+                            unite(&mut cls, d, u);
+                        }
+                    }
+                }
+                InstructionOpcode::ExtractValue => {
+                    if let (Some(&d), Some(k)) = (num.get(&key(v)), one_index(*i))
+                        && let Some(&u) = num.get(&pk(operand(*i, 0), k))
+                    {
+                        unite(&mut cls, d, u);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for ps in &phis {
+            for w in ps.windows(2) {
+                unite(&mut cls, w[0], w[1]);
+            }
+        }
+        for ps in phis.iter().filter(|p| p.len() > 1) {
+            let edges = |m: usize| -> Vec<(usize, Result<usize, K>)> {
+                let mut e = phi_in.get(&m).cloned().unwrap_or_default();
+                e.sort_by_key(|x| x.0);
+                e
+            };
+            let first = edges(ps[0]);
+            for &q in &ps[1..] {
+                let other = edges(q);
+                if other.len() != first.len() {
+                    return Ok(false);
+                }
+                for ((b1, x1), (b2, x2)) in first.iter().zip(&other) {
+                    let same = b1 == b2
+                        && match (x1, x2) {
+                            (Ok(a), Ok(c)) => root(&mut cls, *a) == root(&mut cls, *c),
+                            (Err(a), Err(c)) => a == c,
+                            _ => false,
+                        };
+                    if !same {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        let cls: Vec<usize> = (0..n).map(|x| root(&mut cls, x)).collect();
+        // whether every value live in `l` is one list with `m`
+        let one = |l: &Set, m: usize| (0..n).all(|x| !l.has(x) || cls[x] == cls[m]);
         let succ: Vec<Vec<usize>> = blocks.iter().map(|b| b.get_terminator().map(|t| succs(t).iter().map(|s| bidx[&(s.as_mut_ptr() as usize)]).collect()).unwrap_or_default()).collect();
         // liveness, to a fixed point
         let mut live_in = vec![Set::new(n); nb];
@@ -470,20 +765,21 @@ impl<'ctx> Cg<'ctx, '_> {
                 if i.get_opcode() == InstructionOpcode::Phi {
                     continue;
                 }
-                if let Some(&m) = num.get(&key(i.as_value_ref())) {
-                    if !l.only(m) {
+                for m in web_defs(i, &num) {
+                    if !one(&l, m) {
                         return Ok(false);
                     }
                     l.del(m);
                 }
-                for k in 0..i.get_num_operands() {
-                    if let Some(&u) = num.get(&key(operand(i, k))) {
-                        l.add(u);
-                    }
+                for (_, u, _) in web_uses(i, &num) {
+                    l.add(u);
                 }
             }
             if let Some(&p) = phis[b].first() {
-                if !l.only(p) {
+                for &q in &phis[b] {
+                    l.del(q);
+                }
+                if !one(&l, p) {
                     return Ok(false);
                 }
                 l.del(p);
@@ -491,7 +787,7 @@ impl<'ctx> Cg<'ctx, '_> {
             if b == 0
                 && let Some(&a) = params.first()
             {
-                if !l.only(a) {
+                if !one(&l, a) {
                     return Ok(false);
                 }
                 l.del(a);
@@ -503,7 +799,8 @@ impl<'ctx> Cg<'ctx, '_> {
             }
         }
         // the slot, and each value's reads and writes through it
-        let first = *members.first().ok_or("internal compiler error: an empty web")? as LLVMValueRef;
+        // (a list of the web, not a record's field)
+        let first = *members.iter().find(|k| *k >> 56 == 0).ok_or("internal compiler error: a web of records only")? as LLVMValueRef;
         // SAFETY: a value of this module, of an array type
         let at = unsafe { inkwell::types::ArrayType::new(type_of(first)) };
         let el = at.get_element_type();
@@ -524,6 +821,13 @@ impl<'ctx> Cg<'ctx, '_> {
             if num.contains_key(&key(p.as_value_ref())) {
                 b.build_store(slot, p).s()?;
             }
+            let pv = p.as_value_ref();
+            for k in 0..fields(type_of(pv)) {
+                if num.contains_key(&pk(pv, k)) {
+                    let x = b.build_extract_value(p.into_struct_value(), k, "").s()?;
+                    b.build_store(slot, x).s()?;
+                }
+            }
         }
         for (blk, c) in &const_in {
             let t = blocks[*blk].get_terminator().ok_or("internal compiler error: a block without an end")?;
@@ -535,7 +839,73 @@ impl<'ctx> Cg<'ctx, '_> {
         let mut dead: Vec<InstructionValue<'ctx>> = Vec::new();
         for (_, i) in all {
             let v = i.as_value_ref();
+            // a record carrying the list: its field holds what the slot
+            // does. Given whole to something else (a call, a store, a
+            // return): the field filled from the slot before it
+            if i.get_opcode() != InstructionOpcode::Phi {
+                for (oi, _, field) in web_uses(*i, &num) {
+                    let Some(k) = field else { continue };
+                    let passes = match i.get_opcode() {
+                        InstructionOpcode::InsertValue => oi == 0,
+                        InstructionOpcode::ExtractValue => one_index(*i) == Some(k),
+                        _ => false,
+                    };
+                    if passes {
+                        continue;
+                    }
+                    b.position_before(i);
+                    let whole = b.build_load(at, slot, "").s()?;
+                    // SAFETY: a record of this module
+                    let r = unsafe { inkwell::values::StructValue::new(operand(*i, oi)) };
+                    let filled = b.build_insert_value(r, whole, k, "").s()?;
+                    i.set_operand(oi, filled.into_struct_value());
+                }
+            }
+            let fields_mine: Vec<u32> = (0..fields(type_of(v))).filter(|k| num.contains_key(&pk(v, *k))).collect();
+            if !fields_mine.is_empty() {
+                match i.get_opcode() {
+                    // (its fields come from the records it joins)
+                    InstructionOpcode::Phi => {}
+                    InstructionOpcode::InsertValue => {
+                        let at_k = one_index(*i);
+                        for &k in &fields_mine {
+                            if at_k != Some(k) {
+                                continue;
+                            }
+                            // the list written into the field: in the slot
+                            // already when it is the web's, else stored
+                            let x = operand(*i, 1);
+                            if num.contains_key(&key(x)) {
+                                i.set_operand(1, at.get_poison());
+                            } else {
+                                let next = i.get_next_instruction().ok_or("internal compiler error: a record at a block's end")?;
+                                b.position_before(&next);
+                                // SAFETY: a value of the list's type
+                                b.build_store(slot, unsafe { inkwell::values::ArrayValue::new(x) }).s()?;
+                            }
+                        }
+                    }
+                    // made some other way (a call's result, a load): its
+                    // field stored after it
+                    _ => {
+                        let next = i.get_next_instruction().ok_or("internal compiler error: a record at a block's end")?;
+                        b.position_before(&next);
+                        // SAFETY: an instruction of a struct type
+                        let r = unsafe { inkwell::values::StructValue::new(v) };
+                        for &k in &fields_mine {
+                            let x = b.build_extract_value(r, k, "").s()?;
+                            b.build_store(slot, x).s()?;
+                        }
+                    }
+                }
+                continue;
+            }
             let mine = num.contains_key(&key(v));
+            // (the list read out of a record's field: what the slot holds)
+            if mine && i.get_opcode() == InstructionOpcode::ExtractValue && fields(type_of(operand(*i, 0))) > 0 {
+                dead.push(*i);
+                continue;
+            }
             let base_mine = i.get_num_operands() > 0 && num.contains_key(&key(operand(*i, 0)));
             match (i.get_opcode(), marker(*i)) {
                 (InstructionOpcode::Phi, _) if mine => dead.push(*i),
@@ -543,7 +913,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     b.position_before(i);
                     // SAFETY: the marker's index and value operands
                     let (ix, x) = unsafe { (IntValue::new(operand(*i, 1)), BasicValueEnum::new(operand(*i, 2))) };
-                    b.build_store(elem(&b, ix)?, x).s()?;
+                    let st = b.build_store(elem(&b, ix)?, x).s()?;
+                    self.tape_tag(st)?;
                     dead.push(*i);
                 }
                 (InstructionOpcode::Call, Some(false)) if base_mine => {
@@ -551,6 +922,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     // SAFETY: the marker's index operand
                     let ix = unsafe { IntValue::new(operand(*i, 1)) };
                     let x = b.build_load(el, elem(&b, ix)?, "").s()?;
+                    self.tape_tag(x)?;
                     // SAFETY: values of the same type
                     unsafe { llc::LLVMReplaceAllUsesWith(v, x.as_value_ref()) };
                     dead.push(*i);
@@ -561,7 +933,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     let k = unsafe { *llc::LLVMGetIndices(v) };
                     // SAFETY: its value operand
                     let x = unsafe { BasicValueEnum::new(operand(*i, 1)) };
-                    b.build_store(elem(&b, ci(k))?, x).s()?;
+                    let st = b.build_store(elem(&b, ci(k))?, x).s()?;
+                    self.tape_tag(st)?;
                     dead.push(*i);
                 }
                 (InstructionOpcode::ExtractValue, _) if base_mine => {
@@ -569,6 +942,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let k = unsafe { *llc::LLVMGetIndices(v) };
                     b.position_before(i);
                     let x = b.build_load(el, elem(&b, ci(k))?, "").s()?;
+                    self.tape_tag(x)?;
                     // SAFETY: values of the same type
                     unsafe { llc::LLVMReplaceAllUsesWith(v, x.as_value_ref()) };
                     dead.push(*i);
@@ -586,8 +960,9 @@ impl<'ctx> Cg<'ctx, '_> {
                     if i.get_opcode() != InstructionOpcode::Phi {
                         for k in 0..i.get_num_operands() {
                             if num.contains_key(&key(operand(*i, k))) {
-                                // (a field of a record no one reads: none)
-                                if k == 1 && i.get_opcode() == InstructionOpcode::InsertValue && field_dead(v) {
+                                // (a field of a record no one reads: none;
+                                // nor one of a record the web carries)
+                                if k == 1 && i.get_opcode() == InstructionOpcode::InsertValue && (field_dead(v) || fields(type_of(v)) > 0 && one_index(*i).is_some_and(|fk| !num.contains_key(&pk(v, fk)))) {
                                     i.set_operand(k, at.get_poison());
                                     continue;
                                 }
@@ -612,6 +987,18 @@ impl<'ctx> Cg<'ctx, '_> {
             i.erase_from_basic_block();
         }
         Ok(true)
+    }
+
+    /// A number of a list's stack slot read or written: marked "tape"
+    /// (TBAA), memory no value on the heap shares, so a loop writing its
+    /// tape still keeps the headers of the lists it reads in registers.
+    /// Only these reads and writes are marked: the slot's whole loads and
+    /// stores are not, and an unmarked access may touch anything.
+    fn tape_tag<T: AsValueRef + Copy>(&self, v: T) -> R<()> {
+        if facts_on("tape") {
+            self.tbaa(v, "tape")?;
+        }
+        Ok(())
     }
 
     /// The markers left in `f`, as the selects they stand for (a read of a

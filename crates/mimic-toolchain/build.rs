@@ -153,6 +153,9 @@ fn bundle(deps: &Path, llvm: &Path) {
     let bytes = std::fs::read(&musl).unwrap_or_default();
     std::fs::write(out.join("musl.tar.gz"), bytes).unwrap();
     pack(&src.join("compiler-rt/lib/builtins"), "builtins", &out.join("compiler-rt.tar.gz"));
+    // compiler-rt's profile runtime and the format headers it includes
+    // (`mimic build --profile`: the instrumented program writes its counts)
+    pack_many(&[(&src.join("compiler-rt/lib/profile"), "profile/lib"), (&src.join("compiler-rt/include/profile"), "profile/include/profile")], &out.join("profile-rt.tar.gz"));
     // wasi-libc (wasm32-wasip1), trimmed by tools/deps.sh
     pack(&deps.join(format!("wasi-sysroot-{WASI_SDK}")), "wasi-sysroot", &out.join("wasi.tar.gz"));
     // mingw-w64 for Windows (x86_64, aarch64), trimmed by tools/deps.sh
@@ -161,6 +164,24 @@ fn bundle(deps: &Path, llvm: &Path) {
     pack(&deps.join(format!("mbedtls-{MBEDTLS}")), "mbedtls", &out.join("mbedtls.tar.gz"));
     let major = LLVM_VERSION.split('.').next().unwrap();
     pack(&llvm.join("lib/clang").join(major).join("include"), "include", &out.join("clang-include.tar.gz"));
+}
+
+/// Several directories in one blob, each under its own name; empty when
+/// one of them is missing.
+fn pack_many(dirs: &[(&Path, &str)], to: &Path) {
+    if dirs.iter().any(|(d, _)| !d.is_dir()) {
+        std::fs::write(to, b"").unwrap();
+        return;
+    }
+    let f = std::fs::File::create(to).unwrap();
+    let gz = flate2::write::GzEncoder::new(f, flate2::Compression::best());
+    let mut t = tar::Builder::new(gz);
+    t.mode(tar::HeaderMode::Deterministic);
+    t.follow_symlinks(true);
+    for (d, name) in dirs {
+        t.append_dir_all(name, d).unwrap();
+    }
+    t.into_inner().unwrap().finish().unwrap();
 }
 
 fn pack(dir: &Path, name: &str, to: &Path) {

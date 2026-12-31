@@ -382,8 +382,8 @@ fn upper_first(s: &str) -> String {
     }
 }
 
-pub(crate) struct Parser {
-    pub(crate) toks: Vec<Token>,
+pub(crate) struct Parser<'a> {
+    pub(crate) toks: Vec<Token<'a>>,
     pub(crate) pos: usize,
     /// >0 inside parens/brackets: newlines are insignificant.
     pub(crate) nl_ignore: usize,
@@ -403,10 +403,10 @@ pub(crate) struct Parser {
 
 type PResult<T> = Result<T, Diag>;
 
-impl Parser {
+impl<'a> Parser<'a> {
     // ---- token helpers -------------------------------------------------
 
-    pub(crate) fn peek_tok(&mut self) -> &Token {
+    pub(crate) fn peek_tok(&mut self) -> &Token<'a> {
         if self.nl_ignore > 0 {
             while self.toks[self.pos].tok == Tok::Newline {
                 self.pos += 1;
@@ -414,13 +414,13 @@ impl Parser {
         }
         &self.toks[self.pos]
     }
-    pub(crate) fn peek(&mut self) -> &Tok {
+    pub(crate) fn peek(&mut self) -> &Tok<'a> {
         &self.peek_tok().tok
     }
     pub(crate) fn span(&mut self) -> Span {
         self.peek_tok().span
     }
-    pub(crate) fn next(&mut self) -> Token {
+    pub(crate) fn next(&mut self) -> Token<'a> {
         let t = self.peek_tok().clone();
         if t.tok != Tok::Eof {
             self.pos += 1;
@@ -454,7 +454,7 @@ impl Parser {
     fn ident(&mut self) -> PResult<(String, Span)> {
         let t = self.next();
         match t.tok {
-            Tok::Ident(s) => Ok((s, t.span)),
+            Tok::Ident(s) => Ok((s.to_string(), t.span)),
             Tok::Prim(p) => Err(prim_as_name(
                 p.info().word,
                 format!("`{}` is a built-in primitive ({}) and cannot be used as a name", p.info().word, p.info().glyph),
@@ -619,7 +619,7 @@ impl Parser {
                 // `test "…" for x: i64, xs: [i64] { … }`: a property, run with
                 // generated inputs (see desugar::properties)
                 let mut params = Vec::new();
-                if matches!(self.peek(), Tok::Ident(w) if w == "for") {
+                if matches!(self.peek(), Tok::Ident("for")) {
                     self.next();
                     loop {
                         let (pn, ps) = self.ident()?;
@@ -655,7 +655,7 @@ impl Parser {
                 let trusted = self.eat(&Tok::Trusted);
                 self.expect(&Tok::Extern)?;
                 let abi = match self.next() {
-                    Token { tok: Tok::Str(s), .. } => s,
+                    Token { tok: Tok::Str(s), .. } => s.into_owned(),
                     t => return Err(Diag::new(&C::UNEXPECTED_TOKEN, "expected ABI string, e.g. extern \"C\"", t.span)),
                 };
                 let intrinsic = abi == "mimic";
@@ -666,9 +666,9 @@ impl Parser {
                 // returning a value. C functions without it are assumed to
                 // change shared state (`sync`); runtime intrinsics to be `pure`.
                 let effect = match self.peek().clone() {
-                    Tok::Ident(w) if Effect::from_word(&w).is_some() => {
+                    Tok::Ident(w) if Effect::from_word(w).is_some() => {
                         self.next();
-                        Effect::from_word(&w).unwrap()
+                        Effect::from_word(w).unwrap()
                     }
                     _ if intrinsic => Effect::Pure,
                     _ => Effect::Sync,
@@ -706,7 +706,7 @@ impl Parser {
                         continue;
                     }
                     // `struct pollfd { fd: i32, events: i16, revents: i16 }`
-                    if matches!(self.peek(), Tok::Ident(w) if w == "struct") {
+                    if matches!(self.peek(), Tok::Ident("struct")) {
                         let sstart = self.span();
                         self.next();
                         let (sname, _) = self.ident()?;
@@ -770,12 +770,12 @@ impl Parser {
 
     /// `include "header.h"` inside (or right after) `extern "C"`.
     fn include_directive(&mut self) -> PResult<Option<(String, Span)>> {
-        if !matches!(self.peek(), Tok::Ident(w) if w == "include") {
+        if !matches!(self.peek(), Tok::Ident("include")) {
             return Ok(None);
         }
         self.next();
         match self.next() {
-            Token { tok: Tok::Str(h), span, .. } => Ok(Some((h, span))),
+            Token { tok: Tok::Str(h), span, .. } => Ok(Some((h.into_owned(), span))),
             t => Err(Diag::new(&C::UNEXPECTED_TOKEN, "expected a header name in quotes, e.g. include \"math.h\"", t.span)),
         }
     }
@@ -916,8 +916,8 @@ impl Parser {
             let save = self.pos;
             self.skip_newlines();
             match &self.toks[self.pos].tok {
-                Tok::Ident(w) if w == "requires" || w == "ensures" => {
-                    let which = w.clone();
+                Tok::Ident(w @ ("requires" | "ensures")) => {
+                    let which = *w;
                     self.pos += 1;
                     let e = self.expr()?;
                     if which == "requires" { requires.push(e) } else { ensures.push(e) }
@@ -993,7 +993,7 @@ impl Parser {
                     match self.peek_tok().tok.clone() {
                         Tok::Int(n) if n >= 1 => dims.push(Dim::Size(n as u64)),
                         Tok::Int(_) => return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list holds at least one element", at)),
-                        Tok::Ident(u) if u == "_" => dims.push(Dim::Any),
+                        Tok::Ident("_") => dims.push(Dim::Any),
                         Tok::Ident(n) if n.starts_with(|c: char| c.is_ascii_lowercase()) && !n.contains("::") => {
                             if !dims_ok {
                                 return Err(Diag::new(
@@ -1002,7 +1002,7 @@ impl Parser {
                                     at,
                                 ));
                             }
-                            dims.push(Dim::Name(n))
+                            dims.push(Dim::Name(n.to_string()))
                         }
                         _ => return Err(Diag::new(&C::BAD_SIZED_LIST, "a sized list's length is a whole number: `[i64 × 9]` (an array's dimension also `_` or a name: `[f64 × _ × _]`, `[f64 × n × k]`)", at)),
                     }
@@ -1288,7 +1288,7 @@ impl Parser {
                 self.next();
                 self.next();
                 let value = self.expr()?;
-                Ok(Stmt::Let { name, mutable: false, ty: None, value, span: start })
+                Ok(Stmt::Let { name: name.to_string(), mutable: false, ty: None, value, span: start })
             }
             // `b: [i64] ← …`: a binding with its type, as `let b: [i64] = …`
             // (no statement starts with `name :` otherwise)
@@ -1792,14 +1792,14 @@ impl Parser {
         // `∧/ xs`, `∨/ xs`: the and and or reductions written as glyphs (the
         // lexer reads them as `all` and `any`), applied like `+/ xs`
         if let Tok::Ident(n) = self.peek().clone()
-            && matches!(n.as_str(), "all" | "any")
+            && matches!(n, "all" | "any")
             && start.end - start.start != n.len()
         {
             self.next();
             if !(self.at(&Tok::LParen) && self.adjacent()) {
                 let operand = self.prefix()?;
                 let span = start.to(operand.span);
-                let callee = Expr { kind: ExprKind::Path(vec![n]), span: start };
+                let callee = Expr { kind: ExprKind::Path(vec![n.to_string()]), span: start };
                 return Ok(Expr { kind: ExprKind::Call { callee: Box::new(callee), args: vec![operand] }, span });
             }
             self.pos -= 1;
@@ -1945,7 +1945,7 @@ impl Parser {
             }
             // `#ff8800`: a `[u8 × 4]` (mimic_syntax::ast::color_expr)
             Tok::Color(c) => return Ok(crate::ast::color_expr(c, span)),
-            Tok::Str(s) => ExprKind::Str(s),
+            Tok::Str(s) => ExprKind::Str(s.into_owned()),
             // `⟪a: 4, b: 4, rest: bytes⟫`: a list of bytes made
             Tok::BitsOpen => {
                 let pat = self.bits_body(false, span)?;
@@ -1956,7 +1956,7 @@ impl Parser {
             // `⍬`: an empty list of i64; `⍬[f64]`, `⍬[str]`, `⍬[Point]`: of
             // that element type. Written as `{ let __z: [T] = []; __z }`,
             // which every pass already types and compiles
-            Tok::Ident(name) if name == "⍬" => {
+            Tok::Ident("⍬") => {
                 let el = if self.at(&Tok::LBracket) && self.adjacent() {
                     self.next();
                     let t = self.ty()?;
@@ -1973,6 +1973,7 @@ impl Parser {
                 return Ok(Expr { kind: ExprKind::Block(Block { stmts: vec![bind], tail: Some(Box::new(tail)), span }), span });
             }
             Tok::Ident(name) => {
+                let name = name.to_string();
                 if self.at(&Tok::FatArrow) && !self.no_lambda {
                     self.next();
                     let body = self.expr()?;
@@ -2378,7 +2379,7 @@ impl Parser {
         let kind = match t.tok {
             Tok::Int(i) => ExprKind::Int(if neg { -i } else { i }),
             Tok::Float(f) => ExprKind::Float(if neg { -f } else { f }),
-            Tok::Str(s) if !neg => ExprKind::Str(s),
+            Tok::Str(s) if !neg => ExprKind::Str(s.into_owned()),
             Tok::True if !neg => ExprKind::Bool(true),
             Tok::False if !neg => ExprKind::Bool(false),
             other => return Err(Diag::new(&C::UNEXPECTED_TOKEN, format!("expected a literal in this pattern, found {}", other.describe()), t.span)),
@@ -2398,7 +2399,7 @@ impl Parser {
                 self.bit_pats.push((name.clone(), pat));
                 Ok(Pattern::Bind(name, t.span))
             }
-            Tok::Ident(n) if n == "_" => {
+            Tok::Ident("_") => {
                 self.next();
                 Ok(Pattern::Wild(t.span))
             }
@@ -2433,7 +2434,7 @@ impl Parser {
                             rest = Some(match self.peek().clone() {
                                 Tok::Ident(n) if n != "_" => {
                                     self.next();
-                                    Some(n)
+                                    Some(n.to_string())
                                 }
                                 Tok::Ident(_) => {
                                     self.next();
@@ -2500,7 +2501,7 @@ impl Parser {
             }
             Tok::Ident(n) => {
                 self.next();
-                let mut path = vec![n];
+                let mut path = vec![n.to_string()];
                 while self.eat(&Tok::PathSep) {
                     path.push(self.name_or_word()?.0);
                 }
@@ -2574,15 +2575,15 @@ impl Parser {
                 let val = if pattern {
                     let t = self.next();
                     match t.tok {
-                        Tok::Ident(n) if n == "_" => Val::Wild,
-                        Tok::Ident(n) if !is_upper(&n) => Val::Bind(n),
+                        Tok::Ident("_") => Val::Wild,
+                        Tok::Ident(n) if !is_upper(n) => Val::Bind(n.to_string()),
                         Tok::Int(i) => Val::Lit(i),
                         Tok::Minus => match self.next().tok {
                             Tok::Int(i) => Val::Lit(-i),
                             other => return Err(Diag::new(&C::BAD_BITS, format!("expected a number after `-`, found {}", other.describe()), t.span)),
                         },
                         Tok::Str(s) => {
-                            text = Some(s.into_bytes());
+                            text = Some(s.into_owned().into_bytes());
                             Val::Wild
                         }
                         other => {
@@ -2593,7 +2594,7 @@ impl Parser {
                     && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Comma | Tok::BitsClose))
                 {
                     self.next();
-                    text = Some(s.into_bytes());
+                    text = Some(s.into_owned().into_bytes());
                     Val::Wild
                 } else {
                     Val::Expr(self.expr()?)
@@ -2605,12 +2606,12 @@ impl Parser {
                     let t = self.next();
                     match t.tok {
                         // a record of the file: its fields in order
-                        Tok::Ident(n) if is_upper(&n) => {
+                        Tok::Ident(n) if is_upper(n) => {
                             record = Some((n, t.span));
                             Spec::Rest
                         }
                         Tok::Int(w) => Spec::Int { w: u32::try_from(w).unwrap_or(0), signed: false, le: false },
-                        Tok::Ident(n) if n == "bytes" => {
+                        Tok::Ident("bytes") => {
                             if self.at(&Tok::LParen) && self.adjacent() {
                                 self.next();
                                 let n = self.expr()?;
@@ -2620,7 +2621,7 @@ impl Parser {
                                 Spec::Rest
                             }
                         }
-                        Tok::Ident(n) => match bits::spec_of(&n) {
+                        Tok::Ident(n) => match bits::spec_of(n) {
                             Some(s) => s,
                             None => {
                                 return Err(Diag::new(&C::BAD_BITS, format!("`{n}` is not a segment type: a width in bits (`4`), `u16`, `i12`, `u32le`, `f32`, `f64`, `bytes(n)` or `bytes`"), t.span));
@@ -2643,7 +2644,7 @@ impl Parser {
                     let Some((_, fields)) = self.records.iter().find(|(n, _)| *n == rn).cloned() else {
                         return Err(Diag::new(&C::BAD_BITS, format!("`{rn}` is not a segment type: a record used as one is declared in this file, its fields whole numbers (`u4`, `u16`, `i12`) or floats"), rs));
                     };
-                    bits::record_segs(&rn, &fields, val, span, &mut segs, &mut post, &mut pre)?;
+                    bits::record_segs(rn, &fields, val, span, &mut segs, &mut post, &mut pre)?;
                 } else {
                     segs.push(bits::Seg { val, spec, span });
                 }

@@ -109,9 +109,12 @@ jobs:
           platform: linux-x86_64
 
       # each changelog fragment (changes/) names its section and has an entry,
-      # and the table rows it moves exist
+      # the table rows it moves exist, and no two set the same row (and the
+      # tool's own tests)
       - name: Changelog fragments
-        run: python3 tools/changelog.py --check
+        run: |
+          python3 tools/changelog.py --check
+          python3 tools/test_changelog.py
 
       # lints: a new clippy warning fails CI (clippy.toml has the settings)
       - name: Clippy
@@ -181,6 +184,49 @@ jobs:
             [ -f "$f" ] && { echo "== $f"; cat "$f"; echo; }
           done
           true
+
+  # Every program of the benchmark corpus built with `mimic build
+  # --verify-opt` (each optimisation checking what it assumes, the IR
+  # verified after every pass) and run on one core and on all, its output
+  # checked against expected.txt (bench/run.py --verify-opt), a third of
+  # the corpus on each of three machines per system.
+  verify-opt:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux-x86_64, macos-arm64, windows-x86_64]
+        shard: [0, 1, 2]
+        include:
+          - { platform: linux-x86_64, os: ubuntu-24.04 }
+          - { platform: macos-arm64, os: macos-15 }
+          - { platform: windows-x86_64, os: windows-2025 }
+    name: verify-opt (${{ matrix.platform }}, ${{ matrix.shard }}/3)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup
+        with:
+          platform: ${{ matrix.platform }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-${{ matrix.platform }}
+          path: dist
+
+      - name: Place the build
+        run: |
+          mkdir -p target/release
+          cp dist/* target/release/
+          chmod +x target/release/* || true
+
+      - name: The corpus with --verify-opt
+        run: '"$(command -v python3 || command -v python)" bench/run.py --verify-opt --shard ${{ matrix.shard }}/3'
 
   # The checks that are not golden tests, one job a system: the quality gate,
   # the VS Code extension, the tutorial, windows opened in a native window,
@@ -349,7 +395,7 @@ jobs:
   # list is read from the run, so a skipped job, one never started after the
   # build failed, counts against it.)
   test:
-    needs: [build, lint, golden, checks, native-fixtures]
+    needs: [build, lint, golden, checks, native-fixtures, verify-opt]
     if: ${{ always() }}
     strategy:
       matrix:
@@ -369,7 +415,7 @@ jobs:
           bad=0
           while IFS=$'\t' read -r name conclusion; do
             case "$name" in
-              "build ($PLATFORM)" | "golden ($PLATFORM, "* | "checks ($PLATFORM)" | "native fixtures ($PLATFORM, "*) ;;
+              "build ($PLATFORM)" | "golden ($PLATFORM, "* | "checks ($PLATFORM)" | "native fixtures ($PLATFORM, "* | "verify-opt ($PLATFORM, "*) ;;
               lint) [ "$PLATFORM" = linux-x86_64 ] || continue ;;
               *) continue ;;
             esac

@@ -242,7 +242,9 @@ fn node_range(n: &Node) -> Option<crate::range::Range> {
 /// (`node_range`: a function's result range.rs knows, `xs ¨ (b => b & 15)`
 /// over bytes, `(i + k) & 255`), so each is stored with no check.
 fn bytes_proven(root: &Node, mode: Mode) -> bool {
-    matches!(mode, Mode::Map(El::U8)) && (matches!(root, Node::Apply { bytes: true, .. }) || node_range(root).is_some_and(|(lo, hi)| lo >= 0 && hi <= 255))
+    // (MIMIC_DEBUG_BREAK=bytes: every map writing bytes taken as proven, a
+    // wrong decision on purpose, to show `--verify-opt` catches one)
+    matches!(mode, Mode::Map(El::U8)) && (matches!(root, Node::Apply { bytes: true, .. }) || node_range(root).is_some_and(|(lo, hi)| lo >= 0 && hi <= 255) || mimic_ir::debug_break("bytes"))
 }
 
 /// Does the computation call a function that can reach recursion?
@@ -853,6 +855,12 @@ impl<'ctx> Cg<'ctx, '_> {
                 // count takes (drops) from the end
                 let c = self.expr(&args[1])?;
                 let c = self.to_i64(c)?;
+                // (the smallest i64 has no absolute value: stopped, as the
+                // runtime stops it)
+                if c.get_sign_extended_constant().is_none_or(|v| v == i64::MIN) {
+                    let min = self.b.build_int_compare(IntPredicate::EQ, c, i64t.const_int(i64::MIN as u64, false), "").s()?;
+                    self.panic_if(min, mimic_ir::COUNT_MIN)?;
+                }
                 let neg = self.b.build_int_compare(IntPredicate::SLT, c, zero, "").s()?;
                 let mc = self.b.build_int_neg(c, "").s()?;
                 let k = self.b.build_select(neg, mc, c, "").s()?.into_int_value();
@@ -2192,6 +2200,9 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
             };
             self.release_plan(&plan)?;
+            if over.is_none() {
+                self.filled_header(out, el, n)?;
+            }
             return Ok(out);
         }
         // a result of known length: written to the stack, kept in registers
@@ -2220,7 +2231,22 @@ impl<'ctx> Cg<'ctx, '_> {
             Ok(None)
         })?;
         self.release_plan(&plan)?;
+        if over.is_none() {
+            self.filled_header(out, el, n)?;
+        }
         Ok(out)
+    }
+
+    /// A list just made and filled (not one written over in place): its
+    /// kind and length written again after the loop that filled it, whose
+    /// calls (the cores' kernel, the releases of what it read) LLVM must
+    /// take to change any memory, so the words written when it was made
+    /// no longer reach its reads (see `known_header`).
+    fn filled_header(&self, out: V<'ctx>, el: El, n: IntValue<'ctx>) -> R<()> {
+        if let V::P(p, _) = out {
+            self.known_header(p, dtype_of(el), n)?;
+        }
+        Ok(())
     }
 
     /// A list of `n` elements of `el` in the stack block `buf` (room for
@@ -2248,6 +2274,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     args.push(h.into());
                 }
                 let r = self.b.build_call(f, &args, "list").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                self.known_header(r, dt, n)?;
                 Ok(V::P(r, true))
             }
         }
@@ -2258,9 +2285,19 @@ impl<'ctx> Cg<'ctx, '_> {
     pub(crate) fn stack_header(&self, b: &inkwell::builder::Builder<'ctx>, buf: PointerValue<'ctx>, dt: i32, n: IntValue<'ctx>) -> R<()> {
         let (i64t, i32t, vt) = (self.ctx.i64_type(), self.ctx.i32_type(), self.val_ty());
         b.build_store(b.build_struct_gep(vt, buf, 0, "").s()?, i64t.const_int(1 << 62, false)).s()?; // MIM_IMMORTAL
-        b.build_store(b.build_struct_gep(vt, buf, 1, "").s()?, i32t.const_int(dt as u64, false)).s()?;
-        b.build_store(b.build_struct_gep(vt, buf, 2, "").s()?, i32t.const_int(1, false)).s()?;
-        b.build_store(b.build_struct_gep(vt, buf, 3, "").s()?, n).s()?;
+        // (dtype and rank as the one word a kind's read loads: LLVM takes
+        // a load's value from a store of the same width only)
+        if facts_on("header") {
+            let k = b.build_store(b.build_struct_gep(vt, buf, 1, "").s()?, i64t.const_int(self.kind_word(dt), false)).s()?;
+            self.tbaa(k, "header")?;
+        } else {
+            b.build_store(b.build_struct_gep(vt, buf, 1, "").s()?, i32t.const_int(dt as u64, false)).s()?;
+            b.build_store(b.build_struct_gep(vt, buf, 2, "").s()?, i32t.const_int(1, false)).s()?;
+        }
+        let l = b.build_store(b.build_struct_gep(vt, buf, 3, "").s()?, n).s()?;
+        if facts_on("header") {
+            self.tbaa(l, "header")?;
+        }
         b.build_store(b.build_struct_gep(vt, buf, 4, "").s()?, self.ptr.const_null()).s()?;
         Ok(())
     }
@@ -2723,6 +2760,7 @@ impl<'ctx> Cg<'ctx, '_> {
             })?;
         }
         self.release_plan(&plan)?;
+        self.filled_header(out, el, n)?;
         Ok(out)
     }
 
@@ -3101,8 +3139,18 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             // a byte (bytes::from): 0 … 255, else the program stops
             // (proven so: stored as it is)
+            El::U8 if self.bytes_known && !mimic_ir::verify_opt() => {
+                let n = self.to_i64(v)?;
+                let p = unsafe { self.b.build_in_bounds_gep(self.ctx.i8_type(), base, &[i], "").s()? };
+                let st = self.b.build_store(p, self.b.build_int_truncate(n, self.ctx.i8_type(), "").s()?).s()?;
+                self.tbaa(st, "elem")?;
+            }
+            // (`--verify-opt`: proven, and checked all the same, a wrong
+            // proof named where it fails)
             El::U8 if self.bytes_known => {
                 let n = self.to_i64(v)?;
+                let bad = self.b.build_int_compare(IntPredicate::UGT, n, i64t.const_int(255, false), "").s()?;
+                self.verify_fail_if(bad, "byte narrowing: a map's result the compiler proved a byte (0 … 255), stored as one, is not one")?;
                 let p = unsafe { self.b.build_in_bounds_gep(self.ctx.i8_type(), base, &[i], "").s()? };
                 let st = self.b.build_store(p, self.b.build_int_truncate(n, self.ctx.i8_type(), "").s()?).s()?;
                 self.tbaa(st, "elem")?;

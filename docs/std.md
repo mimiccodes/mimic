@@ -471,7 +471,7 @@ match v { json::Object(m) => …, json::List(xs) => …, _ => … }
 * **Missing fields** are `None` when their type is an `Option`, and an error otherwise.
 * **Integers** must be whole numbers.
 * **Errors name where the problem is:** `json: expected an integer at users[2].age, found a string` or `invalid JSON at line 3, column 7: expected ','`.
-* **What can be decoded:** records (generic ones too, like `Page[User]`), lists, maps (`[str: i64]`), `Option`, numbers, bools and strings. Unions other than `Option` cannot be decoded yet.
+* **What can be decoded:** records (generic ones too, like `Page[User]`), lists, maps (`[str: i64]`), `Option`, numbers, bools and strings. Sized numbers (`u8`, `i16`, `f32`, `[u8]`, …) are decoded as their type, and a number the type cannot hold is an error (`json: expected a u8 at bs[1], found 256`). Unions other than `Option` cannot be decoded yet.
 
 **Raw strings** make JSON literals easy: `'{"name": "Ada"}'` uses single quotes, has no interpolation and no escapes.
 

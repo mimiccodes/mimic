@@ -83,6 +83,11 @@ pub(crate) struct Elems {
     /// (or a list of bytes): the only writes a list stored as bytes for
     /// these facts' sake takes as it is (see `ByteSlots::stores`)
     pub(crate) stores: HashSet<usize>,
+    /// numbers (by expression) written into a list by an indexed
+    /// assignment or a `push` that these facts prove a byte: checked where
+    /// they are written under `--verify-opt`, a wrong proof stopping the
+    /// program there, named
+    pub(crate) proven: HashSet<usize>,
 }
 
 impl Elems {
@@ -198,6 +203,10 @@ struct Walk<'a> {
     concats: HashSet<usize>,
     /// indexed assignments of a byte (by statement): `Elems::stores`
     stores: HashSet<usize>,
+    /// numbers proven a byte where they are written: `Elems::proven`
+    proven: HashSet<usize>,
+    /// the `let`s of lists walked so far in this function (name, statement)
+    seen_lets: Vec<(String, usize)>,
 }
 
 const DEPTH: u32 = 4;
@@ -274,8 +283,8 @@ impl Walk<'_> {
         if path.len() == 1 && Self::lookup(env, &path[0]).is_some() {
             return None;
         }
-        match self.p.resolve(self.module, path) {
-            Ok(Resolved::Fn(f)) => Some(f),
+        match self.p.lookup(self.module, path) {
+            Some(Resolved::Fn(f)) => Some(f),
             _ => None,
         }
     }
@@ -437,7 +446,7 @@ impl Walk<'_> {
     }
 
     fn shallow(&self) -> Walk<'_> {
-        Walk { p: self.p, old: self.old, new: HashMap::new(), open_fns: self.open_fns, open_types: self.open_types, fid: self.fid, module: self.module, spec: self.spec, specs: self.specs, writers: HashMap::new(), concats: HashSet::new(), stores: HashSet::new() }
+        Walk { p: self.p, old: self.old, new: HashMap::new(), open_fns: self.open_fns, open_types: self.open_types, fid: self.fid, module: self.module, spec: self.spec, specs: self.specs, writers: HashMap::new(), concats: HashSet::new(), stores: HashSet::new(), proven: HashSet::new(), seen_lets: Vec::new() }
     }
 
     /// What the parameter of `xs ¨ (x => …)` takes: `⍳ n`'s numbers, or a
@@ -702,6 +711,26 @@ impl Walk<'_> {
                         eprintln!("mimic: elems: let {name} in {}: {e:?}", self.p.fn_path(self.fid).join("::"));
                     }
                     self.add(FKey::Let(id(s)), e);
+                    if let Stmt::Let { name, .. } = s
+                        && int_list(self.ty(value))
+                    {
+                        // a list copied into a `let mut` of unknown kind
+                        // before the slots (`let mut m = xs`, `m[k] = v` with
+                        // `v` of unknown type): no slot converts what reaches
+                        // it, so bytes there would stop at a number that is
+                        // not one; the list copied stays a list of i64
+                        if *mutable
+                            && let ExprKind::Path(p) = &value.kind
+                            && p.len() == 1
+                            && matches!(self.spec.lets.get(&id(s)), Some(Ty::Arr(El::Dyn, _)) | Some(Ty::Dyn))
+                        {
+                            let src: Vec<usize> = self.seen_lets.iter().filter(|(n, _)| *n == p[0]).map(|x| x.1).collect();
+                            for k in src {
+                                self.add(FKey::Let(k), E::Top);
+                            }
+                        }
+                        self.seen_lets.push((name.clone(), id(s)));
+                    }
                 }
                 if !self.bind(s, env, DEPTH) {
                     env.push((String::new(), Bind::Other));
@@ -732,6 +761,9 @@ impl Walk<'_> {
                     };
                     if matches!(r, E::R(lo, hi) if lo >= 0 && hi <= 255) {
                         self.stores.insert(id(s));
+                        if t == Ty::I64 {
+                            self.proven.insert(id(value));
+                        }
                     }
                 }
             }
@@ -778,6 +810,9 @@ impl Walk<'_> {
                     && matches!(self.list(e, env, DEPTH), E::R(lo, hi) if lo >= 0 && hi <= 255)
                 {
                     self.concats.insert(id(e));
+                    if self.ty(&args[1]) == Ty::I64 {
+                        self.proven.insert(id(&args[1]));
+                    }
                 }
                 if let Some(f) = self.callee(callee, env) {
                     if let Some(k) = self.spec.calls.get(&id(e)) {
@@ -814,8 +849,8 @@ impl Walk<'_> {
                 // field unknown in every record type that has one so named
                 let tid = match (self.ty(e), &e.kind) {
                     (Ty::Obj(t), _) => Some(obj_tid(t) as u32),
-                    (_, ExprKind::Record { path, .. }) => match self.p.resolve(self.module, path) {
-                        Ok(Resolved::Type(t)) => Some(t as u32),
+                    (_, ExprKind::Record { path, .. }) => match self.p.lookup(self.module, path) {
+                        Some(Resolved::Type(t)) => Some(t as u32),
                         _ => None,
                     },
                     _ => None,
@@ -1107,7 +1142,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
             let mut paths = Vec::new();
             named_as_values(&b, &mut paths);
             for path in paths {
-                if let Ok(Resolved::Fn(g)) = p.resolve(f.module, &path) {
+                if let Some(Resolved::Fn(g)) = p.lookup(f.module, &path) {
                     open_fns.insert(g);
                 }
             }
@@ -1117,7 +1152,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
             // parameter `S` of another module is not this program's `S`)
             for name in targs {
                 let path: Vec<String> = name.split("::").map(str::to_string).collect();
-                if let Ok(Resolved::Type(t)) = p.resolve(f.module, &path) {
+                if let Some(Resolved::Type(t)) = p.lookup(f.module, &path) {
                     open_types.insert(t as u32);
                 }
             }
@@ -1143,7 +1178,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
         }
         for name in names {
             let path: Vec<String> = name.split("::").map(str::to_string).collect();
-            if let Ok(Resolved::Type(t)) = p.resolve(f.module, &path) {
+            if let Some(Resolved::Type(t)) = p.lookup(f.module, &path) {
                 open_types.insert(t as u32);
             }
         }
@@ -1184,6 +1219,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
     let mut writers: HashMap<FKey, HashSet<FnId>> = HashMap::new();
     let mut concats: HashSet<usize> = HashSet::new();
     let mut stores: HashSet<usize> = HashSet::new();
+    let mut proven: HashSet<usize> = HashSet::new();
     // (how often each fact was widened to a function's number: a few
     // times, then to the fixed bounds only, so the rounds stay few)
     let mut tried: HashMap<FKey, u32> = HashMap::new();
@@ -1196,7 +1232,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
         for k in &keys {
             let FnKind::User(d) = &p.fns[k.0].kind else { continue };
             let spec = &specs[*k];
-            let mut w = Walk { p, old: &facts, new: std::mem::take(&mut new), open_fns: &open_fns, open_types: &open_types, fid: k.0, module: p.fns[k.0].module, spec, specs, writers: std::mem::take(&mut writers), concats: std::mem::take(&mut concats), stores: std::mem::take(&mut stores) };
+            let mut w = Walk { p, old: &facts, new: std::mem::take(&mut new), open_fns: &open_fns, open_types: &open_types, fid: k.0, module: p.fns[k.0].module, spec, specs, writers: std::mem::take(&mut writers), concats: std::mem::take(&mut concats), stores: std::mem::take(&mut stores), proven: std::mem::take(&mut proven), seen_lets: Vec::new() };
             let mut env: Vec<(String, Bind)> = Vec::new();
             for (i, prm) in d.params.iter().enumerate() {
                 let t = spec.params.get(i).copied().unwrap_or(Ty::Dyn);
@@ -1231,6 +1267,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
             writers = w.writers;
             concats = w.concats;
             stores = w.stores;
+            proven = w.proven;
         }
         for t in &open_types {
             for k in 0..64 {
@@ -1286,6 +1323,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
         // (each round's own: the last round's are of the facts settled)
         concats.clear();
         stores.clear();
+        proven.clear();
     }
     if !settled {
         return Elems::default();
@@ -1332,7 +1370,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
             });
         }
     }
-    Elems { facts, concats, literal_lets, stores }
+    Elems { facts, concats, literal_lets, stores, proven }
 }
 
 /// Where a list leaves a slot for a place that holds numbers of eight
@@ -1464,8 +1502,8 @@ pub(crate) fn crossings(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Vec<(Cro
                 ExprKind::Record { fields, .. } | ExprKind::With { fields, .. } => {
                     let tid = match (s.exprs.get(&id(e)), &e.kind) {
                         (Some(Ty::Obj(t)), _) => Some(obj_tid(*t)),
-                        (_, ExprKind::Record { path, .. }) => match p.resolve(p.fns[k.0].module, path) {
-                            Ok(Resolved::Type(t)) => Some(t),
+                        (_, ExprKind::Record { path, .. }) => match p.lookup(p.fns[k.0].module, path) {
+                            Some(Resolved::Type(t)) => Some(t),
                             _ => None,
                         },
                         _ => None,

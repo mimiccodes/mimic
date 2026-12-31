@@ -41,6 +41,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 mod assoc;
+mod rtlink;
+mod cold;
 mod forkjoin;
 mod ir;
 mod owned;
@@ -63,7 +65,9 @@ mod regs;
 mod hoist;
 mod guard;
 mod tape;
+mod bases;
 mod memo;
+mod dispatch;
 pub mod tonet;
 
 pub struct Settings {
@@ -115,6 +119,30 @@ pub struct Settings {
     /// A test build: a `main` that lists and runs the program's tests
     /// (`test "…" { }`; see mim_test_main) instead of `main::main`.
     pub tests: bool,
+    /// The runtime's LLVM bitcode, linked into the program's module before
+    /// the optimisation passes (rtlink.rs); `None`: the runtime is linked
+    /// as an object file afterwards.
+    pub runtime_bc: Option<std::path::PathBuf>,
+    /// Profile-guided optimisation (`mimic build --profile`): the module
+    /// instrumented to count what runs, or optimised with those counts.
+    pub pgo: Option<Pgo>,
+}
+
+/// Run the optimisation pipeline (as `LLVMModuleRef`, `LLVMTargetMachineRef`,
+/// the pipeline) instrumenting the module (`None`) or with the counts of an
+/// indexed profile (`Some`); how many of its functions no longer match.
+pub type PgoFn = unsafe fn(*mut std::ffi::c_void, *mut std::ffi::c_void, &str, Option<&std::path::Path>) -> Result<usize, String>;
+
+/// Profile-guided optimisation of a release build (Settings::pgo).
+pub struct Pgo {
+    /// The counts (an indexed .profdata); `None`: instrument the program
+    /// to write them.
+    pub profile: Option<std::path::PathBuf>,
+    /// The toolchain's pipeline with profiles (run_passes_pgo).
+    pub run: PgoFn,
+    /// Set by the build: functions whose counts no longer match the code
+    /// (the profile made before they changed; their counts are ignored).
+    pub stale: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 type R<T> = Result<T, String>;
@@ -195,7 +223,16 @@ pub fn nets(p: &Program) -> (mimic_net::Book, mimic_net::Book, Vec<(mimic_check:
 
 /// The function symbols of a built program (Mach-O, ELF or COFF), with
 /// their addresses, sorted: `mimic profile` names sampled addresses by them.
+/// (A local symbol made global when the module was written in parts
+/// carries the suffix the split gave it, `.mim.<16 hex digits>`, see
+/// shim.cpp's mimic_split_codegen: left out, so it is named as written.)
 pub fn symbols(path: &Path) -> R<Vec<(u64, String)>> {
+    fn unsplit(n: String) -> String {
+        match n.len().checked_sub(21) {
+            Some(at) if n.is_char_boundary(at) && n[at..].starts_with(".mim.") && n[at + 5..].bytes().all(|c| c.is_ascii_hexdigit()) => n[..at].to_string(),
+            _ => n,
+        }
+    }
     let buf = inkwell::memory_buffer::MemoryBuffer::create_from_file(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let bin = buf.create_binary_file(None).map_err(|e| format!("cannot read the symbols of {}: {e}", path.display()))?;
     let mut out = Vec::new();
@@ -204,7 +241,7 @@ pub fn symbols(path: &Path) -> R<Vec<(u64, String)>> {
             let Some(name) = sym.get_name() else { continue };
             let addr = sym.get_address();
             if addr != 0 {
-                out.push((addr, name.to_string_lossy().into_owned()));
+                out.push((addr, unsplit(name.to_string_lossy().into_owned())));
             }
         }
     }
@@ -238,11 +275,11 @@ pub fn compile(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>, 
 }
 
 fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>, net_out: Option<&Path>, plan_only: bool) -> R<Vec<std::path::PathBuf>> {
-    // once per process: LLVM's target registry is not safe to fill from
-    // several threads at once
+    let mut clock = Clock::new();
+    // once per process: LLVM's command line (its target registry, filled
+    // below, is not safe to fill from several threads at once)
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        Target::initialize_all(&InitializationConfig::default());
         // x86: keep `cmov` for a select on the loop's critical path, as
         // the data decides it (`⌊` of a dynamic-programming cell): LLVM's
         // converter turned levenshtein's into branches the data mispredicts
@@ -258,6 +295,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         Some(t) => TargetTriple::create(t),
         None => TargetMachine::get_default_triple(),
     };
+    init_target(&triple.as_str().to_string_lossy());
     let target = Target::from_triple(&triple).s()?;
     let (mut cpu, mut features) = if settings.native {
         (TargetMachine::get_host_cpu_name().to_string(), TargetMachine::get_host_cpu_features().to_string())
@@ -301,6 +339,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     module.set_triple(&triple);
     module.set_data_layout(&tm.get_target_data().get_data_layout());
 
+    clock.mark("llvm set up");
     let purity = mimic_check::Purity::analyze(p);
     let plan = if settings.use_net { tonet::plan(p, &purity) } else { tonet::NetPlan::default() };
     if let Some(path) = net_out {
@@ -361,6 +400,10 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     }
     let mut specs: HashMap<Key, Rc<Spec>> = tinfo.specs.into_iter().map(|(k, s)| (k, Rc::new(s))).collect();
     let mut elems = if settings.opt_level >= 2 { elems::analyse(p, &specs) } else { elems::Elems::default() };
+    // (`--verify-opt`: the numbers these facts prove bytes where they are
+    // written, checked there; the first analysis's, which the second
+    // inference's byte lists rest on)
+    let mut vo_bytes: HashSet<usize> = if mimic_ir::verify_opt() { elems.proven.clone() } else { HashSet::new() };
     // (record fields stored as bytes, below: for this compile only)
     let _byte_fields = ByteFieldsOff(p);
     // lists of whole numbers proven to hold bytes only: typed `[u8]` for
@@ -509,6 +552,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         }
     }
 
+    if mimic_ir::verify_opt() {
+        vo_bytes.extend(elems.proven.iter().copied());
+    }
     let main_file = p.files.iter().find(|f| f.package == p.root_package).map(|f| f.path.clone()).unwrap_or_else(|| "main.mim".into());
     let dbg = settings.debug_info.then(|| dbg::Dbg::new(&module, &ctx, &main_file, settings.opt_level >= 2));
     let mut cg = Cg {
@@ -590,6 +636,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         rt_skip: false,
         narrow_bytes: false,
         bytes_known: false,
+        vo_bytes,
+        vo_at: std::cell::Cell::new(mimic_syntax::Span::default()),
+        vo_fn: String::new(),
         pending_split: None,
         split: None,
         split_ij: None,
@@ -763,11 +812,36 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     cg.inline_in_loops();
     cg.heap_once_in_loops()?;
     cg.tag_header_loads()?;
+    clock.mark("llvm ir");
+    let runtime_fns = match &settings.runtime_bc {
+        Some(bc) => {
+            let names = rtlink::link(&cg.module, bc)?;
+            clock.mark("runtime linked");
+            names
+        }
+        None => HashSet::new(),
+    };
     cg.module.verify().map_err(|e| format!("internal compiler error: invalid LLVM IR:\n{}", e.to_string()))?;
     if settings.opt_level > 0 {
-        cg.module
-            .run_passes(&format!("default<O{}>", settings.opt_level.min(3)), &tm, PassBuilderOptions::create())
-            .s()?;
+        // functions that run once (cold.rs) kept out of the full pipeline,
+        // a light one of their own after it
+        if settings.opt_level >= 2 && std::env::var("MIMIC_COLD_LIGHT").map_or(true, |v| v != "0") {
+            let cold = cold::cold(cg.module.as_mut_ptr(), &runtime_fns);
+            cold::hold(cg.module.as_mut_ptr(), &cold);
+        }
+        let pipeline = format!("default<O{}>", settings.opt_level.min(3));
+        match &settings.pgo {
+            // the same pipeline, instrumented or with the profile's counts
+            // (the runtime's bitcode, linked in above, with them)
+            Some(pgo) => {
+                // SAFETY: the module and target machine are live LLVM
+                // objects owned by this function for the whole call
+                let stale = unsafe { (pgo.run)(cg.module.as_mut_ptr() as *mut std::ffi::c_void, tm.as_mut_ptr() as *mut std::ffi::c_void, &pipeline, pgo.profile.as_deref())? };
+                pgo.stale.store(stale, std::sync::atomic::Ordering::Relaxed);
+            }
+            None => cg.module.run_passes(&pipeline, &tm, PassBuilderOptions::create()).s()?,
+        }
+        clock.mark("llvm passes");
         if cg.hoist_rows()? {
             cg.module.run_passes("function(instcombine<no-verify-fixpoint>,gvn,loop-mssa(licm),early-cse,simplifycfg,instcombine<no-verify-fixpoint>)", &tm, PassBuilderOptions::create()).s()?;
         }
@@ -801,25 +875,63 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                 // one copy without them, as above)
                 if cg.merge_checks(f, 1)? {
                     cg.run_on(f, KERNEL_SPLIT, &tm)?;
-                    // (its selects kept as selects on arm64: with the tests
-                    // gone, the select optimisation of generic and Neoverse
-                    // models made `ising`'s Metropolis test, random, a
-                    // branch, 2.7× slower; off for the whole program, it
-                    // cost `hull` 46%, whose branches it predicts)
-                    if triple.as_str().to_string_lossy().starts_with("aarch64") || triple.as_str().to_string_lossy().starts_with("arm64") {
-                        let old = f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, "target-features");
-                        let feats = match old.as_ref().map(|a| a.get_string_value().to_string_lossy().into_owned()) {
-                            Some(o) if !o.is_empty() => format!("{o},-enable-select-opt"),
-                            _ => "-enable-select-opt".to_string(),
-                        };
-                        f.add_attribute(inkwell::attributes::AttributeLoc::Function, cg.ctx.create_string_attribute("target-features", &feats));
-                    }
                 }
+            }
+        }
+        // (a kernel's selects kept as selects on arm64: with its tests gone
+        // (merged out of its loop, split off, or unswitched by LLVM), the
+        // select optimisation of generic and Neoverse models made
+        // `ising`'s Metropolis test, random, a branch, 2.7× slower; off
+        // for the whole program, it cost `hull` 46%, whose branches it
+        // predicts. Once only for the loops whose tests were merged out:
+        // with typed reads checking no kind, LLVM unswitches `ising`'s
+        // loop itself, nothing is left to merge, and it was 3× slower)
+        if triple.as_str().to_string_lossy().starts_with("aarch64") || triple.as_str().to_string_lossy().starts_with("arm64") {
+            for k in &cg.kernels {
+                let Some(f) = cg.module.get_function(k) else { continue };
+                let old = f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, "target-features");
+                let feats = match old.as_ref().map(|a| a.get_string_value().to_string_lossy().into_owned()) {
+                    Some(o) if o.contains("-enable-select-opt") => continue,
+                    Some(o) if !o.is_empty() => format!("{o},-enable-select-opt"),
+                    _ => "-enable-select-opt".to_string(),
+                };
+                f.add_attribute(inkwell::attributes::AttributeLoc::Function, cg.ctx.create_string_attribute("target-features", &feats));
             }
         }
         // reads and writes of lists in registers at running indices
         // (tape.rs): their lists in a stack slot where they can be
         cg.lower_tapes(true, "function(instcombine<no-verify-fixpoint>,simplifycfg)", &tm)?;
+        for f in cold::release(cg.module.as_mut_ptr()) {
+            // SAFETY: a live function of the module
+            if let Some(f) = unsafe { FunctionValue::new(f) } {
+                cg.run_on(f, cold::LIGHT, &tm)?;
+            }
+        }
+        // an interpreter's `switch` on its next operation given a copy at
+        // the end of each arm (dispatch.rs), last: no pass after it merges
+        // the copies again
+        // (x86 and Arm only: elsewhere an indirect branch is a `switch`
+        // again (WebAssembly) or not known to pay)
+        let t = triple.as_str().to_string_lossy();
+        if dispatch::on() && (t.starts_with("x86_64") || t.starts_with("aarch64") || t.starts_with("arm64")) {
+            let mut any = false;
+            for f in cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0) {
+                if dispatch::thread(inkwell::values::AsValueRef::as_value_ref(&f), !(t.contains("windows") && !t.starts_with("x86_64"))) {
+                    any = true;
+                    // (the values only the loop's exit reads, made in every
+                    // copy, and the phis made where copies meet simplified;
+                    // nothing that merges blocks)
+                    cg.run_on(f, "instcombine<no-verify-fixpoint>,adce", &tm)?;
+                }
+            }
+            if any {
+                cg.module.verify().map_err(|e| format!("internal compiler error: invalid LLVM IR after threaded dispatch:\n{}", e.to_string()))?;
+            }
+        }
+        // the first elements' addresses of lists read in loops, as values
+        // of their own for the code generator (bases.rs), after the threaded
+        // dispatch: it only adds an empty piece of assembly after an address
+        cg.opaque_list_bases()?;
     } else {
         // (every other function is left as written: `optnone`, which these
         // passes skip, so the debugger finds its variables where they are)
@@ -839,6 +951,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // release of a value moved before the call folds away)
         cg.module.run_passes("function(mem2reg,instsimplify,simplifycfg,jump-threading,simplifycfg,tailcallelim)", &tm, PassBuilderOptions::create()).s()?;
     }
+    clock.mark("llvm late passes");
     // every function of the program at a 64-byte boundary too, as the
     // runtime's (driver.rs): where the runtime's code falls no longer moves
     // a program's own hot functions within a cache line (fib's recursion,
@@ -858,18 +971,28 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         tm.write_to_file(&cg.module, FileType::Assembly, &asm).s()?;
         return Ok(vec![asm]);
     }
-    // a large module: machine code for its parts at once, on several threads
+    // machine code for the module's parts at once, on several threads (as
+    // many parts as its size calls for, at most MAX_PARTS, the same on
+    // every machine: the objects do not depend on the threads). Not for a
+    // module of fewer than 64 functions: split, its variables are no longer
+    // the module's own, so LLVM no longer merges them into one block, and
+    // the runtime's thread pool, its variables laid out apart, ran
+    // `prefix_sum` 1.5 times slower on three cores (the same instructions)
     let defined = cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0).count();
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    // (not an instrumented one: the table of its functions' names, kept
+    // only by `llvm.used`, lost that mark in the part it went to, and the
+    // linker dropped it: a profile of nameless counts)
+    let instrumented = settings.pgo.as_ref().is_some_and(|p| p.profile.is_none());
     if let Some(split) = settings.split
         && defined >= 64
-        && threads > 1
+        && !instrumented
     {
         let stem = obj.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let paths: Vec<std::path::PathBuf> = (0..threads).map(|k| if k == 0 { obj.to_path_buf() } else { obj.with_file_name(format!("{stem}.part{k}.o")) }).collect();
+        let paths: Vec<std::path::PathBuf> = (0..MAX_PARTS).map(|k| if k == 0 { obj.to_path_buf() } else { obj.with_file_name(format!("{stem}.part{k}.o")) }).collect();
         // SAFETY: the module and target machine are live LLVM objects owned
         // by this function for the whole call
         let n = unsafe { split(cg.module.as_mut_ptr() as *mut std::ffi::c_void, tm.as_mut_ptr() as *mut std::ffi::c_void, &paths)? };
+        clock.mark("machine code");
         return Ok(paths[..n.max(1)].to_vec());
     }
     match tm.write_to_file(&cg.module, FileType::Object, obj) {
@@ -881,6 +1004,60 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             Ok(vec![asm])
         }
     }
+}
+
+/// The most parts a module's machine code is split into (Settings::split).
+const MAX_PARTS: usize = 8;
+
+/// `MIMIC_DEBUG_PHASES=1`: how long each step of code generation takes
+/// (the driver's phases, in more detail).
+struct Clock {
+    on: bool,
+    last: std::time::Instant,
+}
+
+impl Clock {
+    fn new() -> Self {
+        Clock { on: std::env::var_os("MIMIC_DEBUG_PHASES").is_some(), last: std::time::Instant::now() }
+    }
+
+    fn mark(&mut self, what: &str) {
+        if self.on {
+            let now = std::time::Instant::now();
+            eprintln!("mimic:   {what:<16} {:>8.2} ms", (now - self.last).as_secs_f64() * 1e3);
+            self.last = now;
+        }
+    }
+}
+
+/// LLVM's target for `triple` registered, once per process: only that one
+/// (all of them took 1.4 ms of every build where one takes 0.2), or all
+/// for an architecture not named here.
+fn init_target(triple: &str) {
+    static DONE: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let arch = triple.split('-').next().unwrap_or("");
+    let family = match arch {
+        a if a.starts_with("aarch64") || a.starts_with("arm64") => "aarch64",
+        a if a.starts_with("x86_64") || (a.starts_with('i') && a.ends_with("86")) => "x86",
+        a if a.starts_with("arm") || a.starts_with("thumb") => "arm",
+        a if a.starts_with("riscv") => "riscv",
+        a if a.starts_with("wasm") => "wasm",
+        _ => "all",
+    };
+    let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    if done.contains(&family) || done.contains(&"all") {
+        return;
+    }
+    let c = InitializationConfig::default();
+    match family {
+        "aarch64" => Target::initialize_aarch64(&c),
+        "x86" => Target::initialize_x86(&c),
+        "arm" => Target::initialize_arm(&c),
+        "riscv" => Target::initialize_riscv(&c),
+        "wasm" => Target::initialize_webassembly(&c),
+        _ => Target::initialize_all(&c),
+    }
+    done.push(family);
 }
 
 /// Record a decision, when `plan` is listening.
@@ -1309,6 +1486,15 @@ struct Cg<'ctx, 'p> {
     /// the range of the numbers each list holds, for the whole program
     /// (elems.rs)
     elems: elems::Elems,
+    /// `--verify-opt` (mimic_ir::verify_opt): the numbers (by expression)
+    /// proven bytes where a list is written (`Elems::proven`), each checked
+    /// there
+    vo_bytes: HashSet<usize>,
+    /// `--verify-opt`: where the code being made comes from (the last
+    /// place `dbg_at` was given) and the function's path, for the message
+    /// of a check that fails
+    vo_at: std::cell::Cell<mimic_syntax::Span>,
+    vo_fn: String,
     /// a list variable's slot → the range of its numbers
     elem_slots: HashMap<PointerValue<'ctx>, range::Range>,
     /// an IR list value → the range of its numbers
@@ -1819,15 +2005,36 @@ const DYN_IN_MEMORY: u32 = 8;
 /// keep it (`lend_on_stack`): a longer one is made on the heap.
 const LEND_SHORT: u64 = 64;
 
-/// Whether typed reads check their list's kind (`MIMIC_KIND_CHECK=0`: not,
-/// in an optimised build, to measure). Every list of numbers is the kind
-/// its type says (#542, #544), and `vm`'s stack keeps its stack slot
-/// without the check (tape.rs), but dropping it changes which loops LLVM
-/// unswitches: `regex`'s state loop keeps a test it hoisted out with the
-/// check (+6% instructions, +5% on Linux).
+/// Whether LLVM is told a fact the compiler has proved about lists:
+/// "range", a length's range (`len_ranges`); "header", a new list's kind
+/// and length (`known_header`); "tape", a stack slot of a list in
+/// registers apart from the heap (tape.rs); "bases", a list's first
+/// element's address read in a loop as a value of its own (bases.rs).
+/// `MIMIC_LLVM_FACTS=0`: none,
+/// to compare; a list of names (`range,tape`): only those.
+pub(crate) fn facts_on(name: &str) -> bool {
+    static ON: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let on = ON.get_or_init(|| std::env::var("MIMIC_LLVM_FACTS").ok().map(|v| v.split(',').map(str::to_string).collect()));
+    on.as_ref().is_none_or(|l| l.iter().any(|x| x == name))
+}
+
+/// Every length is below this: it counts elements, each at least a byte.
+const LEN_LIMIT: i64 = 1 << 48;
+
+/// Whether typed reads check their list's kind in an optimised build
+/// (`MIMIC_KIND_CHECK=1`: they do, to compare). Every list of numbers is
+/// the kind its type says: a list of a kind not known is converted and
+/// checked where it is bound to a declared type (#521, #544), and a list
+/// inside a result where it is made (#542). So a read of `xs: [u8]` needs
+/// only its bounds: the length bounds it whatever the kind, and an empty
+/// list is never read. Debug builds keep the check, as a test of that.
+/// It is dropped from every typed read at once (the index's own check,
+/// the checks made before a loop, a kernel's and `put`'s): dropped from
+/// the index's own check only, LLVM unswitched loops on the kinds still
+/// tested before them (`tokenize` +7%, `kmp` +7% instructions).
 fn kind_checks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MIMIC_KIND_CHECK").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("MIMIC_KIND_CHECK").as_deref() == Ok("1"))
 }
 
 fn fixed(t: Ty) -> Option<(El, u32)> {
@@ -2273,14 +2480,45 @@ impl<'ctx> Cg<'ctx, '_> {
 
     /// A fresh vector of `n` elements of `dtype` (uninitialised elements).
     fn alloc_vec(&self, dtype: i32, n: IntValue<'ctx>) -> R<V<'ctx>> {
-        match self.heap()? {
+        let v = match self.heap()? {
             Some(h) => {
                 let f = self.alloc_vec_fn();
                 let r = self.b.build_call(f, &[h.into(), self.i32c(dtype), n.into()], "").s()?;
-                Ok(V::P(r.try_as_basic_value().basic().unwrap().into_pointer_value(), true))
+                V::P(r.try_as_basic_value().basic().unwrap().into_pointer_value(), true)
             }
-            None => self.call_rt_ptr("mim_alloc_vec", &[self.i32c(dtype), n.into()]),
+            None => self.call_rt_ptr("mim_alloc_vec", &[self.i32c(dtype), n.into()])?,
+        };
+        if let V::P(p, _) = v {
+            self.known_header(p, dtype, n)?;
         }
+        Ok(v)
+    }
+
+    /// The kind word of a vector of `dtype` (its dtype and rank 1, as one
+    /// i64 read them, kind_want).
+    pub(crate) fn kind_word(&self, dtype: i32) -> u64 {
+        let little = self.module.get_data_layout().as_str().to_string_lossy().starts_with('e');
+        if little { (1u64 << 32) | dtype as u32 as u64 } else { ((dtype as u32 as u64) << 32) | 1 }
+    }
+
+    /// A vector just made by a call (`_mimic_alloc_vec`, `_mimic_stack_vec`,
+    /// the runtime's `mim_alloc_vec`): its kind and length, which the call
+    /// wrote, written again here as the same words, so LLVM knows them. A
+    /// call kept apart is opaque: a loop reading the list under a test
+    /// (`vm`'s `arg[v.pc]` after `code[v.pc]`) loaded its kind and length
+    /// at every step, a load LLVM may not move above the test; now each
+    /// read takes the stored words, the length a number in a register and
+    /// the kind's test known to pass.
+    pub(crate) fn known_header(&self, p: PointerValue<'ctx>, dtype: i32, n: IntValue<'ctx>) -> R<()> {
+        if !facts_on("header") {
+            return Ok(());
+        }
+        let (i64t, vt) = (self.ctx.i64_type(), self.val_ty());
+        let k = self.b.build_store(self.b.build_struct_gep(vt, p, 1, "").s()?, i64t.const_int(self.kind_word(dtype), false)).s()?;
+        self.tbaa(k, "header")?;
+        let l = self.b.build_store(self.b.build_struct_gep(vt, p, 3, "").s()?, n).s()?;
+        self.tbaa(l, "header")?;
+        Ok(())
     }
 
     /// Whether this build allocates and frees inline: optimised builds, on
@@ -2502,6 +2740,50 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         for i in found {
             self.tbaa(i, "header")?;
+        }
+        if facts_on("range") {
+            self.len_ranges()?;
+        }
+        Ok(())
+    }
+
+    /// Every load of a value's length (a header's field 3, as i64) told
+    /// its range, `0 ≤ len < 2^48`: a length counts elements, each at
+    /// least a byte of memory. With it LLVM knows `len - 1` does not wrap
+    /// and an index tested `0 ≤ i < len` signed is the same as unsigned.
+    fn len_ranges(&self) -> R<()> {
+        use inkwell::values::{AsValueRef, BasicValue, InstructionOpcode};
+        let vt = self.val_ty();
+        let kind = self.ctx.get_kind_id("range");
+        let mut found = Vec::new();
+        for f in self.module.get_functions() {
+            for bb in f.get_basic_blocks() {
+                let mut at = bb.get_first_instruction();
+                while let Some(i) = at {
+                    at = i.get_next_instruction();
+                    if i.get_opcode() != InstructionOpcode::Load || i.get_metadata(kind).is_some() || !i.get_type().is_int_type() || i.get_type().into_int_type().get_bit_width() != 64 {
+                        continue;
+                    }
+                    let Some(gep) = i.get_operand(0).and_then(|o| o.value()).and_then(|o| o.as_instruction_value()) else { continue };
+                    if gep.get_opcode() != InstructionOpcode::GetElementPtr || gep.get_num_operands() != 3 {
+                        continue;
+                    }
+                    // SAFETY: a GEP instruction of this module
+                    let src = unsafe { inkwell::llvm_sys::core::LLVMGetGEPSourceElementType(gep.as_value_ref()) };
+                    if src != inkwell::types::AsTypeRef::as_type_ref(&vt) {
+                        continue;
+                    }
+                    let idx = |k: u32| gep.get_operand(k).and_then(|o| o.value()).filter(|v| v.is_int_value()).and_then(|v| v.into_int_value().get_zero_extended_constant());
+                    if idx(1) == Some(0) && idx(2) == Some(3) {
+                        found.push(i);
+                    }
+                }
+            }
+        }
+        for i in found {
+            // SAFETY: a load of this module
+            let v = unsafe { BasicValueEnum::new(i.as_value_ref()) };
+            self.range_md(v, (0, LEN_LIMIT - 1))?;
         }
         Ok(())
     }
@@ -2845,12 +3127,22 @@ impl<'ctx> Cg<'ctx, '_> {
             let fits = b.build_int_compare(IntPredicate::ULT, c, i64t.const_int(INLINE_CLASSES, false), "").s()?;
             // (a profiling build counts every allocation: the runtime's path)
             let fits = if self.profiling { self.ctx.bool_type().const_zero() } else { fits };
+            // the free block is the likely way: the runtime's mim_alloc_vec,
+            // optimised with the program, stays out of line on the slow way
+            // (inlined there, this helper grew past inlining into its
+            // callers, and every allocation became a call: `tree`)
+            let expect = self.module.get_function("llvm.expect.i1").unwrap_or_else(|| {
+                let bt = self.ctx.bool_type();
+                self.module.add_function("llvm.expect.i1", bt.fn_type(&[bt.into(), bt.into()], false), None)
+            });
+            let likely = |c: IntValue<'ctx>| -> R<IntValue<'ctx>> { Ok(b.build_call(expect, &[c.into(), self.ctx.bool_type().const_int(1, false).into()], "").s()?.try_as_basic_value().basic().unwrap().into_int_value()) };
+            let fits = if self.profiling { fits } else { likely(fits)? };
             b.build_conditional_branch(fits, pop, slow).s()?;
             b.position_at_end(pop);
             let zero = i32t.const_zero();
             let slot = unsafe { b.build_in_bounds_gep(ht, h, &[zero, zero, c], "").s()? };
             let v = b.build_load(self.ptr, slot, "v").s()?.into_pointer_value();
-            let some = b.build_is_not_null(v, "").s()?;
+            let some = likely(b.build_is_not_null(v, "").s()?)?;
             b.build_conditional_branch(some, take, slow).s()?;
             b.position_at_end(take);
             let next = b.build_load(self.ptr, v, "").s()?;
@@ -4361,6 +4653,14 @@ impl<'ctx> Cg<'ctx, '_> {
         i.get_declaration(&self.module, &[self.ctx.f64_type().into()]).ok_or_else(|| format!("cannot declare {name}"))
     }
 
+    /// `--verify-opt`: stops the program when `cond` holds, naming the
+    /// optimisation whose assumption it broke (`what`) and where.
+    pub(crate) fn verify_fail_if(&self, cond: IntValue<'ctx>, what: &str) -> R<()> {
+        let at = self.vo_at.get();
+        let place = if at.line > 0 { format!(" at line {}:{}", at.line, at.col) } else { String::new() };
+        self.panic_if(cond, &format!("--verify-opt: {what} (in `{}`{place})", self.vo_fn))
+    }
+
     /// Branch to a panic when `cond` holds; continue in a fresh block otherwise.
     fn panic_if(&self, cond: IntValue<'ctx>, msg: &str) -> R<()> {
         let f = self.cur_fn.unwrap();
@@ -4755,6 +5055,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         self.cur_ret = spec.ret;
         self.ret_what = format!("return value of `{path}`");
+        self.vo_fn = path.clone();
         // (and `-> [f64 × _ × _]`: integers made floats, as for `let`)
         self.ret_floats = mimic_check::types::long_floats(decl.ret.as_ref()) || matches!(decl.ret, Some(mimic_syntax::ast::Type::Shaped(..)));
         // (`-> [i64]` giving bytes or sized numbers, `-> [u8]` giving other
@@ -5075,6 +5376,9 @@ impl<'ctx> Cg<'ctx, '_> {
             && decl.body.stmts.is_empty()
             && let Some(ExprKind::Prim { prim: Prim::Sum | Prim::Product | Prim::Maximum | Prim::Minimum | Prim::Gather, args }) = decl.body.tail.as_deref().map(|t| &t.kind)
             && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Prim { prim: Prim::Each, .. }))
+            // (not one MIMIC_LLVM_KEEP keeps whole, `noinline`: both would
+            // make the module invalid, E0905)
+            && fv.get_enum_attribute(inkwell::attributes::AttributeLoc::Function, inkwell::attributes::Attribute::get_named_enum_kind_id("noinline")).is_none()
         {
             fv.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0));
         }
@@ -5677,12 +5981,39 @@ impl<'ctx> Cg<'ctx, '_> {
         let argc = main.get_nth_param(0).unwrap();
         let argv = main.get_nth_param(1).unwrap();
         self.call_rt("mim_rt_init", &[argc.into(), argv.into()])?;
+        self.debug_pad(main)?;
         let r = self.b.build_call(entry, &[], "").s()?.try_as_basic_value().basic().unwrap();
         if r.is_pointer_value() {
             self.call_rt("mim_release", &[r.into()])?;
         }
         let code = self.call_rt("mim_rt_shutdown", &[self.i32c(leak_check as i32)])?.unwrap();
         self.b.build_return(Some(&code)).s()?;
+        Ok(())
+    }
+
+    /// MIMIC_DEBUG_PAD=N: N turns of an empty loop the optimizer must keep
+    /// (an `asm sideeffect` in it) before the program starts, a known
+    /// amount of extra work on purpose: the speed gate's self-check shows a
+    /// 1% rise in instructions fails it (bench/run.py --inject-pad).
+    fn debug_pad(&mut self, f: FunctionValue<'ctx>) -> R<()> {
+        let Some(n) = std::env::var("MIMIC_DEBUG_PAD").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| *n > 0) else {
+            return Ok(());
+        };
+        let i64t = self.ctx.i64_type();
+        let pre = self.b.get_insert_block().unwrap();
+        let body = self.ctx.append_basic_block(f, "pad");
+        let done = self.ctx.append_basic_block(f, "pad.done");
+        self.b.build_unconditional_branch(body).s()?;
+        self.b.position_at_end(body);
+        let i = self.b.build_phi(i64t, "pad.i").s()?;
+        let void_fn = self.ctx.void_type().fn_type(&[], false);
+        let asm = self.ctx.create_inline_asm(void_fn, String::new(), String::new(), true, false, None, false);
+        self.b.build_indirect_call(void_fn, asm, &[], "").s()?;
+        let next = self.b.build_int_add(i.as_basic_value().into_int_value(), i64t.const_int(1, false), "pad.next").s()?;
+        let more = self.b.build_int_compare(inkwell::IntPredicate::ULT, next, i64t.const_int(n, false), "pad.more").s()?;
+        i.add_incoming(&[(&i64t.const_zero(), pre), (&next, body)]);
+        self.b.build_conditional_branch(more, body, done).s()?;
+        self.b.position_at_end(done);
         Ok(())
     }
 
@@ -8085,7 +8416,8 @@ impl<'ctx> Cg<'ctx, '_> {
     /// A static description of a type for the runtime (`mim_schema` in
     /// runtime/mimic_json.c): kind, item count, record descriptor, items.
     /// Kinds: 0 any, 1 int, 2 float, 3 bool, 4 str, 5 list, 7 record,
-    /// 8 Option, 9 tuple, 10 other union. Memoised first, so recursive
+    /// 8 Option, 9 tuple, 10 other union, 11 sized whole number (i8 … u64,
+    /// `u4`), 12 f32, 13 map. Memoised first, so recursive
     /// records refer to themselves.
     fn schema(&mut self, t: Ty) -> PointerValue<'ctx> {
         if let Some(p) = self.schemas.get(&t) {
@@ -8098,13 +8430,31 @@ impl<'ctx> Cg<'ctx, '_> {
         g.set_linkage(Linkage::Private);
         let gp = self.gaddr(g);
         self.schemas.insert(t, gp);
+        // (a sized number's count field is what the decoder makes of it:
+        // its runtime dtype, its own width and whether it is signed,
+        // `dtype | width << 8 | signed << 16`, to give values of that dtype
+        // and refuse a number outside its range)
+        let mut count: Option<u64> = None;
         let (kind, desc, items): (u64, PointerValue<'ctx>, Vec<Ty>) = match t {
             Ty::I64 => (1, self.ptr.const_null(), vec![]),
             Ty::F64 => (2, self.ptr.const_null(), vec![]),
             Ty::Bool => (3, self.ptr.const_null(), vec![]),
             Ty::Char | Ty::Arr(El::Char, _) => (4, self.ptr.const_null(), vec![]),
+            Ty::I32 | Ty::Int(_) => {
+                let k = t.int_k().unwrap_or(types::Ik::I32);
+                count = Some(k.dtype() as u64 | (k.width() as u64) << 8 | (k.signed() as u64) << 16);
+                (11, self.ptr.const_null(), vec![])
+            }
+            Ty::F32 => (12, self.ptr.const_null(), vec![]),
+            // (a list of bytes holds u8s, stored one per byte: its elements
+            // read as i64, which is what `Ty::of_el` gives)
+            Ty::Arr(El::U8, _) => (5, self.ptr.const_null(), vec![Ty::Int(types::Ik::U8)]),
             Ty::Arr(el, _) => (5, self.ptr.const_null(), vec![Ty::of_el(el)]),
             Ty::Tup(id) => (9, self.desc(usize::MAX, None), types::tuple_elems(id)),
+            Ty::Map(id) => {
+                let (k, v) = types::map_kv(id);
+                (13, self.ptr.const_null(), vec![k, v])
+            }
             Ty::Obj(id) => {
                 let tid = types::obj_tid(id);
                 let td = &self.p.types[tid];
@@ -8131,7 +8481,7 @@ impl<'ctx> Cg<'ctx, '_> {
         ag.set_linkage(Linkage::Private);
         let val = st.const_named_struct(&[
             i32t.const_int(kind, false).into(),
-            i32t.const_int(items.len() as u64, false).into(),
+            i32t.const_int(count.unwrap_or(items.len() as u64), false).into(),
             desc.into(),
             self.gaddr(ag).into(),
         ]);
@@ -10405,6 +10755,16 @@ impl<'ctx> Cg<'ctx, '_> {
         if little { (1u64 << 32) | want } else { (want << 32) | 1 }
     }
 
+    /// Whether the kind word `kind` (dtype and rank, as one i64) is that
+    /// of a vector of `el`, for a typed read: true, not tested, where reads
+    /// trust their types (`kind_checks`).
+    pub(crate) fn kind_is(&self, kind: IntValue<'ctx>, el: El) -> R<IntValue<'ctx>> {
+        if !kind_checks() && self.opt_level > 0 {
+            return Ok(self.ctx.bool_type().const_int(1, false));
+        }
+        self.b.build_int_compare(IntPredicate::EQ, kind, self.ctx.i64_type().const_int(self.kind_want(el), false), "").s()
+    }
+
     /// The list `p`, read by a kernel's every element (`⍳ (≢ xs) ¨ (c =>
     /// … xs[c] …)`), checked once before it to be a vector of `el`: else
     /// the program stops as its first read would (an empty one is never
@@ -10421,7 +10781,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let lp = self.b.build_struct_gep(hdr, p, 3, "").s()?;
         let len = self.b.build_load(i64t, lp, "len").s()?;
         self.tbaa(len, "header")?;
-        let ok_k = self.b.build_int_compare(IntPredicate::EQ, kind.into_int_value(), i64t.const_int(self.kind_want(el), false), "").s()?;
+        let ok_k = self.kind_is(kind.into_int_value(), el)?;
         let empty = self.b.build_int_compare(IntPredicate::EQ, len.into_int_value(), i64t.const_zero(), "").s()?;
         self.b.build_or(ok_k, empty, "").s()
     }
@@ -10484,9 +10844,8 @@ impl<'ctx> Cg<'ctx, '_> {
                 (kind.into_int_value(), field(self, 3, i64t.into())?.into_int_value())
             }
         };
-        let want = self.kind_want(el);
+        let ok_k = self.kind_is(kind, el)?;
         let b = &self.b;
-        let ok_k = if kind_checks() || self.opt_level == 0 { b.build_int_compare(IntPredicate::EQ, kind, i64t.const_int(want, false), "").s()? } else { self.ctx.bool_type().const_int(1, false) };
         // one unsigned compare checks 0 <= i < len
         let ok_i = b.build_int_compare(IntPredicate::ULT, i, len, "").s()?;
         let go = b.build_and(ok_k, ok_i, "").s()?;
@@ -10673,6 +11032,22 @@ impl<'ctx> Cg<'ctx, '_> {
     /// An expression's value, in the form its type asks for: a list of known
     /// length in registers (V::A), any other list as a pointer.
     fn expr(&mut self, e: &Expr) -> R<V<'ctx>> {
+        let v = self.expr_go(e)?;
+        // (`--verify-opt`: a number proven a byte where it is written into
+        // a list, checked to be one)
+        if !self.vo_bytes.is_empty() && self.vo_bytes.contains(&id(e)) && self.cur_fn.is_some() {
+            self.vo_at.set(e.span);
+            if let V::I(n) = v
+                && n.get_type().get_bit_width() == 64
+            {
+                let bad = self.b.build_int_compare(IntPredicate::UGT, n, self.ctx.i64_type().const_int(255, false), "").s()?;
+                self.verify_fail_if(bad, "byte narrowing: a number the compiler proved a byte (0 … 255), written into a list, is not one")?;
+            }
+        }
+        Ok(v)
+    }
+
+    fn expr_go(&mut self, e: &Expr) -> R<V<'ctx>> {
         // (reading a chars variable not known to be text or list: made for
         // each, chars.rs)
         if self.dual_mentions(e) {

@@ -10,6 +10,9 @@ name = "mimic"
 path = "src/main.rs"
 
 [dependencies]
+# the compiler's own allocator (not the programs it builds): many small
+# short-lived allocations, so the system's malloc was most of a build's time
+mimalloc = { version = "0.1", default-features = false }
 mimic-syntax.workspace = true
 mimic-check.workspace = true
 mimic-codegen.workspace = true
@@ -27,3 +30,12 @@ ropey.workspace = true
 unicode-width.workspace = true
 lsp-server.workspace = true
 lsp-types.workspace = true
+blake3.workspace = true
+
+[build-dependencies]
+blake3.workspace = true
+
+# on Unix mimalloc also stands in for malloc itself, so the allocations of the
+# LLVM and linker code inside the compiler are served by it too
+[target.'cfg(unix)'.dependencies]
+mimalloc = { version = "0.1", default-features = false, features = ["override"] }
