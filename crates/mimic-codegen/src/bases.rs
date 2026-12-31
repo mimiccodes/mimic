@@ -178,8 +178,80 @@ impl<'ctx> Cg<'ctx, '_> {
                     }
                     ui.set_operand(k, q);
                 }
+                // the list itself, where the address is known (a header
+                // stored after the loop, a release, a failed read's
+                // report): the address less 32. Else the list and its
+                // address were both live through the loop, a register more
+                // each, and x86 spilled in the loop (`radix`'s placing
+                // reloaded its shift from the stack each step, `lru` +7%,
+                // `pip` +10% instructions on one core).
+                let Some(ib) = i.get_parent() else { continue };
+                let d = at[&(ib.as_mut_ptr() as usize)];
+                let dom = dominated(&succ, d);
+                let list = operand_value(i, 0);
+                let back = self.ctx.i64_type().const_int((-(DATA as i64)) as u64, true);
+                // SAFETY: walking and changing the uses of a value of this
+                // module; each new address made where its use is, which the
+                // address `q` reaches
+                unsafe {
+                    let mut users = vec![];
+                    let mut u = llc::LLVMGetFirstUse(list);
+                    while !u.is_null() {
+                        let user = llc::LLVMGetUser(u);
+                        if user != i.as_value_ref() && !llc::LLVMIsAInstruction(user).is_null() && !users.contains(&user) {
+                            users.push(user);
+                        }
+                        u = llc::LLVMGetNextUse(u);
+                    }
+                    for user in users {
+                        let ui = InstructionValue::new(user);
+                        let phi = ui.get_opcode() == InstructionOpcode::Phi;
+                        for k in 0..ui.get_num_operands() {
+                            if llc::LLVMGetOperand(user, k) != list {
+                                continue;
+                            }
+                            let site = if phi { llc::LLVMGetIncomingBlock(user, k) } else { llc::LLVMGetInstructionParent(user) };
+                            let Some(&s) = at.get(&(site as usize)) else { continue };
+                            if !dom[s] {
+                                continue;
+                            }
+                            if phi {
+                                let Some(t) = BasicBlock::new(site).and_then(|sb| sb.get_terminator()) else { continue };
+                                b.position_before(&t);
+                            } else {
+                                b.position_before(&ui);
+                            }
+                            let at_list = b.build_gep(i8t, q.into_pointer_value(), &[back], "list").s()?;
+                            llc::LLVMSetOperand(user, k, at_list.as_value_ref());
+                        }
+                    }
+                }
             }
         }
         Ok(())
     }
+}
+
+/// The blocks `d` dominates, itself left out (every way from the entry,
+/// block 0, to them passes through `d`), by the successors of each block.
+fn dominated(succ: &[Vec<usize>], d: usize) -> Vec<bool> {
+    let reach = |avoid: Option<usize>| {
+        let mut seen = vec![false; succ.len()];
+        if avoid == Some(0) {
+            return seen;
+        }
+        seen[0] = true;
+        let mut todo = vec![0];
+        while let Some(x) = todo.pop() {
+            for &y in &succ[x] {
+                if Some(y) != avoid && !seen[y] {
+                    seen[y] = true;
+                    todo.push(y);
+                }
+            }
+        }
+        seen
+    };
+    let (all, without) = (reach(None), reach(Some(d)));
+    (0..succ.len()).map(|x| x != d && all[x] && !without[x]).collect()
 }
