@@ -62,10 +62,17 @@ fn expected_way(t: InstructionValue<'_>) -> Option<usize> {
         if md.is_null() {
             return None;
         }
-        let n = llc::LLVMGetMDNodeNumOperands(md) as usize;
-        let mut ops = vec![std::ptr::null_mut(); n];
-        llc::LLVMGetMDNodeOperands(md, ops.as_mut_ptr());
-        let w: Vec<u64> = ops.into_iter().filter(|o| !o.is_null() && !llc::LLVMIsAConstantInt(*o).is_null()).map(|o| llc::LLVMConstIntGetZExtValue(o)).collect();
+        // each operand read by its index (`branch_weights`, an optional
+        // `expected`, then the weights as integers); the names are not
+        // integers and are left out
+        let n = llc::LLVMGetMDNodeNumOperands(md);
+        let mut w: Vec<u64> = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let o = llc::LLVMGetOperand(md, i);
+            if !o.is_null() && !llc::LLVMIsAConstantInt(o).is_null() {
+                w.push(llc::LLVMConstIntGetZExtValue(o));
+            }
+        }
         match w[..] {
             [a, b] if a > b => Some(0),
             [a, b] if b > a => Some(1),
