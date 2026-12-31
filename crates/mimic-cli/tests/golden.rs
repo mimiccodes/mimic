@@ -2013,6 +2013,44 @@ fn c_sources_in_project() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A project's C source may define a function with the name of one of the
+/// runtime's own helpers (`static` there: `expand`, `geti`, `reduce`), used
+/// by its C code only (a name the program declares is told apart when the
+/// runtime's bitcode is linked in). A release build writes the module in
+/// parts, which makes those helpers global symbols (hidden): each gets a
+/// suffix of its own (shim.cpp's mimic_split_codegen), so they no longer
+/// clash with the C source's, which failed to link in release builds only.
+#[test]
+fn c_sources_share_names_with_the_runtime() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-csame-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(mimic().current_dir(&dir).args(["create", "same"]).status().unwrap().success());
+    let proj = dir.join("same");
+    std::fs::create_dir_all(proj.join("c")).unwrap();
+    std::fs::write(proj.join("c/same.h"), "long api(long x);\n").unwrap();
+    std::fs::write(
+        proj.join("c/same.c"),
+        "#include \"same.h\"\nlong expand(long x) { return x * 2; }\nlong geti(long x) { return x + 1; }\nlong reduce(long x) { return x - 1; }\nlong api(long x) { return expand(x) + geti(x) + reduce(x); }\n",
+    )
+    .unwrap();
+    let manifest = std::fs::read_to_string(proj.join("mim.mim")).unwrap();
+    std::fs::write(proj.join("mim.mim"), manifest.replace("link = []", "sources = [\"c/same.c\"]\n    include = [\"c\"]")).unwrap();
+    // (lists made and freed, texts, a map: the runtime's allocator and its
+    // helpers in the program, enough code for the module to be split)
+    std::fs::write(
+        proj.join("src/main.mim"),
+        "module main\n\ntrusted extern \"C\" include \"same.h\"\n\nfn main() {\n    let n = parse_int(\"20\") else { 0 }\n    let xs = ⍳ n ¨ (i => c::api(i))\n    let m: [str: i64] = [\"a\": +/ xs]\n    print(\"{+/ xs} {m}\")\n    print(join(xs ¨ (x => \"{x}\"), \",\"))\n}\n",
+    )
+    .unwrap();
+    let want = "760 [\"a\": 760]\n0,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76\n";
+    for profile in ["--release", "--debug"] {
+        let out = mimic().current_dir(&proj).args(["run", profile]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{profile}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// C structs by value, both ways, nested and anonymous-typedef'd: the
 /// importer turns them into records and generates wrappers Clang compiles.
 #[test]

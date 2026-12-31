@@ -1,0 +1,29 @@
+12
+4
+12
+{"bs":[3,4,5]}
+0
+-128
+70000
+65535
+4294967295
+9223372036854775807
+1.25
+15
+{"a":[-128,127],"b":[-300,300],"c":[-70000,70000],"d":[65535],"e":[4294967295],"f":[9223372036854775807],"g":[0.5,1.25],"h":[0,15]}
+{"a":-5,"b":1000,"c":-100000,"d":200,"e":60000,"f":4000000000,"g":7,"h":2.5}
+0 0 {"a":[],"b":[],"c":[],"d":[],"e":[],"f":[],"g":[],"h":[]}
+Err("json: expected a u8 at bs[1], found 256")
+Err("json: expected a u8 at bs[0], found -1")
+Err("json: expected a u8 at bs[0], found 1.5")
+Err("json: expected an i8 at [0], found 128")
+Err("json: expected an i16 at [0], found -32769")
+Ok(Small { h: 15 })
+Err("json: expected a u4 at h, found 16")
+Err("json: expected a u64 at [0], found -1")
+Err("json: expected an i32 at c, found 2147483648")
+Err("json: expected a u8 at [1][1], found 300")
+Ok([[1 2] [3]])
+6 250
+Err("json: expected a u8 at ["b"][0], found 256")
+Ok(["x": 1.0, "y": 2.5])

@@ -8380,7 +8380,8 @@ impl<'ctx> Cg<'ctx, '_> {
     /// A static description of a type for the runtime (`mim_schema` in
     /// runtime/mimic_json.c): kind, item count, record descriptor, items.
     /// Kinds: 0 any, 1 int, 2 float, 3 bool, 4 str, 5 list, 7 record,
-    /// 8 Option, 9 tuple, 10 other union. Memoised first, so recursive
+    /// 8 Option, 9 tuple, 10 other union, 11 sized whole number (i8 … u64,
+    /// `u4`), 12 f32, 13 map. Memoised first, so recursive
     /// records refer to themselves.
     fn schema(&mut self, t: Ty) -> PointerValue<'ctx> {
         if let Some(p) = self.schemas.get(&t) {
@@ -8393,13 +8394,31 @@ impl<'ctx> Cg<'ctx, '_> {
         g.set_linkage(Linkage::Private);
         let gp = self.gaddr(g);
         self.schemas.insert(t, gp);
+        // (a sized number's count field is what the decoder makes of it:
+        // its runtime dtype, its own width and whether it is signed,
+        // `dtype | width << 8 | signed << 16`, to give values of that dtype
+        // and refuse a number outside its range)
+        let mut count: Option<u64> = None;
         let (kind, desc, items): (u64, PointerValue<'ctx>, Vec<Ty>) = match t {
             Ty::I64 => (1, self.ptr.const_null(), vec![]),
             Ty::F64 => (2, self.ptr.const_null(), vec![]),
             Ty::Bool => (3, self.ptr.const_null(), vec![]),
             Ty::Char | Ty::Arr(El::Char, _) => (4, self.ptr.const_null(), vec![]),
+            Ty::I32 | Ty::Int(_) => {
+                let k = t.int_k().unwrap_or(types::Ik::I32);
+                count = Some(k.dtype() as u64 | (k.width() as u64) << 8 | (k.signed() as u64) << 16);
+                (11, self.ptr.const_null(), vec![])
+            }
+            Ty::F32 => (12, self.ptr.const_null(), vec![]),
+            // (a list of bytes holds u8s, stored one per byte: its elements
+            // read as i64, which is what `Ty::of_el` gives)
+            Ty::Arr(El::U8, _) => (5, self.ptr.const_null(), vec![Ty::Int(types::Ik::U8)]),
             Ty::Arr(el, _) => (5, self.ptr.const_null(), vec![Ty::of_el(el)]),
             Ty::Tup(id) => (9, self.desc(usize::MAX, None), types::tuple_elems(id)),
+            Ty::Map(id) => {
+                let (k, v) = types::map_kv(id);
+                (13, self.ptr.const_null(), vec![k, v])
+            }
             Ty::Obj(id) => {
                 let tid = types::obj_tid(id);
                 let td = &self.p.types[tid];
@@ -8426,7 +8445,7 @@ impl<'ctx> Cg<'ctx, '_> {
         ag.set_linkage(Linkage::Private);
         let val = st.const_named_struct(&[
             i32t.const_int(kind, false).into(),
-            i32t.const_int(items.len() as u64, false).into(),
+            i32t.const_int(count.unwrap_or(items.len() as u64), false).into(),
             desc.into(),
             self.gaddr(ag).into(),
         ]);

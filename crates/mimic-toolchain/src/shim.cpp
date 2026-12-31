@@ -19,6 +19,7 @@
 #include <atomic>
 #include <algorithm>
 #include <string>
+#include <unordered_set>
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/LLVMContext.h"
@@ -277,8 +278,33 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
         }
         return -1;
     }
+    // The split makes every local symbol (the runtime's ~1000 static
+    // helpers, linked in as bitcode, among them: `expand`, `fresh`, `geti`)
+    // a hidden global, which a C source of the project defining the same
+    // name then clashed with, in release builds only. Each gets a suffix of
+    // its own, as LLVM's own promotion does (`.llvm.<hash>`): a name with a
+    // dot is none C can define, and the hash, of the module's names alone,
+    // keeps the parts the same on any number of threads.
+    std::unordered_set<std::string> locals;
+    uint64_t h = 1469598103934665603ULL;
+    for (llvm::GlobalValue &G : M.global_values()) {
+        llvm::StringRef nm = G.getName();
+        for (char ch : nm) h = (h ^ (unsigned char)ch) * 1099511628211ULL;
+        h = (h ^ 0xff) * 1099511628211ULL;
+        if (G.hasLocalLinkage() && !nm.empty() && !nm.starts_with("llvm."))
+            locals.insert(nm.str());
+    }
+    char suffix[32];
+    std::snprintf(suffix, sizeof suffix, ".mim.%016llx", (unsigned long long)h);
     std::vector<llvm::SmallString<0>> parts;
     llvm::SplitModule(M, (unsigned)count, [&](std::unique_ptr<llvm::Module> P) {
+        // (the locals made global, and those the split had to name, renamed
+        // alike in every part: a definition in one, its uses in others)
+        for (llvm::GlobalValue &G : P->global_values()) {
+            std::string nm = G.getName().str();
+            if (!G.hasLocalLinkage() && (locals.count(nm) || llvm::StringRef(nm).starts_with("__llvmsplit_unnamed")))
+                G.setName(nm + suffix);
+        }
         // a part declares every variable of the module; one it does not use
         // goes, or an unused thread-local one made hidden by the split (the
         // runtime's, linked in as bitcode) is written as a plain undefined

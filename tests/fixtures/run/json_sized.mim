@@ -1,0 +1,72 @@
+module main
+
+// json::decode into sized numbers: a `[u8]` field holds bytes, an `[i16]`
+// i16s, as the code reading them expects (a `[u8]` filled with i64s was
+// read a byte at a time in release builds); a number the type cannot hold
+// is a decode error
+
+type P = { bs: [u8] }
+
+type S = { a: [i8], b: [i16], c: [i32], d: [u16], e: [u32], f: [u64], g: [f32], h: [u4] }
+
+type Small = { h: u4 }
+
+type One = { a: i8, b: i16, c: i32, d: u8, e: u16, f: u32, g: u64, h: f32 }
+
+fn sum_b(xs: [u8]) -> i64 { ⍳ ≢ xs ¨ (i => xs[i] + 0) ▷ +/ }
+
+fn sum_w(xs: [i16]) -> i64 { ⍳ ≢ xs ¨ (i => xs[i] + 0) ▷ +/ }
+
+fn main() {
+    match json::decode[P]('{"bs": [3, 4, 5]}') {
+        Ok(p) => {
+            print(sum_b(p.bs))
+            print(p.bs[1])
+            print(+/ p.bs)
+            print(json::encode(p))
+        }
+        Err(e) => print(e)
+    }
+    match json::decode[S]('{"a": [-128, 127], "b": [-300, 300], "c": [-70000, 70000], "d": [65535], "e": [4294967295], "f": [9223372036854775807], "g": [0.5, 1.25], "h": [0, 15]}') {
+        Ok(s) => {
+            print(sum_w(s.b))
+            print(s.a[0])
+            print(s.c[1])
+            print(s.d[0])
+            print(s.e[0])
+            print(s.f[0])
+            print(s.g[1])
+            print(s.h[1])
+            print(json::encode(s))
+        }
+        Err(e) => print(e)
+    }
+    match json::decode[One]('{"a": -5, "b": 1000, "c": -100000, "d": 200, "e": 60000, "f": 4000000000, "g": 7, "h": 2.5}') {
+        Ok(o) => print(json::encode(o))
+        Err(e) => print(e)
+    }
+    // (empty lists of each kind)
+    match json::decode[S]('{"a": [], "b": [], "c": [], "d": [], "e": [], "f": [], "g": [], "h": []}') {
+        Ok(s) => print("{≢ s.a} {≢ s.g} {json::encode(s)}")
+        Err(e) => print(e)
+    }
+    // out of range: errors naming the place
+    print(json::decode[P]('{"bs": [1, 256]}'))
+    print(json::decode[P]('{"bs": [-1]}'))
+    print(json::decode[P]('{"bs": [1.5]}'))
+    print(json::decode[[i8]]('[128]'))
+    print(json::decode[[i16]]('[-32769]'))
+    print(json::decode[Small]('{"h": 15}'))
+    print(json::decode[Small]('{"h": 16}'))
+    print(json::decode[[u64]]('[-1]'))
+    print(json::decode[One]('{"a": 1, "b": 1, "c": 2147483648, "d": 1, "e": 1, "f": 1, "g": 1, "h": 1}'))
+    print(json::decode[[[u8]]]('[[1, 2], [3, 300]]'))
+    print(json::decode[[[u8]]]('[[1, 2], [3]]'))
+    // (a map's values as their type says)
+    match json::decode[[str: [u8]]]('{"a": [1, 2, 3], "b": [250]}') {
+        Ok(m) => print("{sum_b(m["a"])} {sum_b(m["b"])}")
+        Err(e) => print(e)
+    }
+    print(json::decode[[str: [u8]]]('{"a": [1, 2], "b": [256]}'))
+    print(json::decode[[str: f64]]('{"x": 1, "y": 2.5}'))
+}
