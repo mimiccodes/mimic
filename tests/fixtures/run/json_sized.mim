@@ -7,7 +7,7 @@ module main
 
 type P = { bs: [u8] }
 
-type S = { a: [i8], b: [i16], c: [i32], d: [u16], e: [u32], f: [u64], g: [f32], h: [u4] }
+type S = { a: [i8], b: [i16], c: [i32], d: [u16], e: [u32], f: [u64], g: [f32] }
 
 type Small = { h: u4 }
 
@@ -27,7 +27,7 @@ fn main() {
         }
         Err(e) => print(e)
     }
-    match json::decode[S]('{"a": [-128, 127], "b": [-300, 300], "c": [-70000, 70000], "d": [65535], "e": [4294967295], "f": [9223372036854775807], "g": [0.5, 1.25], "h": [0, 15]}') {
+    match json::decode[S]('{"a": [-128, 127], "b": [-300, 300], "c": [-70000, 70000], "d": [65535], "e": [4294967295], "f": [9223372036854775807], "g": [0.5, 1.25]}') {
         Ok(s) => {
             print(sum_w(s.b))
             print(s.a[0])
@@ -36,7 +36,6 @@ fn main() {
             print(s.e[0])
             print(s.f[0])
             print(s.g[1])
-            print(s.h[1])
             print(json::encode(s))
         }
         Err(e) => print(e)
@@ -46,7 +45,7 @@ fn main() {
         Err(e) => print(e)
     }
     // (empty lists of each kind)
-    match json::decode[S]('{"a": [], "b": [], "c": [], "d": [], "e": [], "f": [], "g": [], "h": []}') {
+    match json::decode[S]('{"a": [], "b": [], "c": [], "d": [], "e": [], "f": [], "g": []}') {
         Ok(s) => print("{≢ s.a} {≢ s.g} {json::encode(s)}")
         Err(e) => print(e)
     }

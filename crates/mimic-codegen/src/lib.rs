@@ -223,7 +223,16 @@ pub fn nets(p: &Program) -> (mimic_net::Book, mimic_net::Book, Vec<(mimic_check:
 
 /// The function symbols of a built program (Mach-O, ELF or COFF), with
 /// their addresses, sorted: `mimic profile` names sampled addresses by them.
+/// (A local symbol made global when the module was written in parts
+/// carries the suffix the split gave it, `.mim.<16 hex digits>`, see
+/// shim.cpp's mimic_split_codegen: left out, so it is named as written.)
 pub fn symbols(path: &Path) -> R<Vec<(u64, String)>> {
+    fn unsplit(n: String) -> String {
+        match n.len().checked_sub(21) {
+            Some(at) if n.is_char_boundary(at) && n[at..].starts_with(".mim.") && n[at + 5..].bytes().all(|c| c.is_ascii_hexdigit()) => n[..at].to_string(),
+            _ => n,
+        }
+    }
     let buf = inkwell::memory_buffer::MemoryBuffer::create_from_file(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let bin = buf.create_binary_file(None).map_err(|e| format!("cannot read the symbols of {}: {e}", path.display()))?;
     let mut out = Vec::new();
@@ -232,7 +241,7 @@ pub fn symbols(path: &Path) -> R<Vec<(u64, String)>> {
             let Some(name) = sym.get_name() else { continue };
             let addr = sym.get_address();
             if addr != 0 {
-                out.push((addr, name.to_string_lossy().into_owned()));
+                out.push((addr, unsplit(name.to_string_lossy().into_owned())));
             }
         }
     }
