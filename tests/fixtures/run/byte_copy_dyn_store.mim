@@ -1,0 +1,18 @@
+module main
+
+// A list proven to hold bytes (`⍳ 6`) copied into a `let mut` of unknown
+// kind (`m[4] = 0 - ys[k]`, `ys` a take whose type is not known), written
+// a number that is not a byte: the copy takes it, as in a debug build.
+// Optimised builds made `xs` bytes and stopped at "indexed assignment: a
+// byte is an integer from 0 to 255" (found by the fuzzer, 2026-12-31).
+
+fn main() {
+    let xs7 = [6 6 6 6 6 6]
+    let n = ≢ xs7
+    let ys = 2 ↑ [2 8 7 1]
+    let xs = ⍳ (n % 40)
+    let mut m = xs
+    if ≢ m > 0 { m[4 % ≢ m] = 0 - ys[n % 2] }
+    print(m)
+    print(xs)
+}
