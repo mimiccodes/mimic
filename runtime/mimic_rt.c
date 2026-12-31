@@ -511,6 +511,14 @@ static void stop_in_order(void) {}
  * Nested calls (from inside a parallel task) run sequentially. */
 static void parallel_for_grain(int64_t n, int64_t grain, mim_task fn, void *ctx) {
     if (n <= 0) return;
+#if defined(__x86_64__) || defined(__aarch64__)
+    /* the task stays a call through its pointer: with the runtime in the
+     * program's module (rtlink.rs) LLVM knew it and inlined the program's
+     * kernel here, its loop then compiled inside this function and short
+     * of registers (montecarlo +12% instructions); one call a chunk costs
+     * nothing */
+    __asm__("" : "+r"(fn));
+#endif
     if (grain < 1) grain = 1;
     int64_t nchunks = (n + grain - 1) / grain;
 #if MIM_THREADS
