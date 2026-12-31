@@ -1043,14 +1043,14 @@ dependencies = [
 
 [[package]]
 name = "mimic-check"
-version = "0.4.9-dev"
+version = "0.4.9"
 dependencies = [
  "mimic-syntax",
 ]
 
 [[package]]
 name = "mimic-cli"
-version = "0.4.9-dev"
+version = "0.4.9"
 dependencies = [
  "blake3",
  "clap",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "mimic-codegen"
-version = "0.4.9-dev"
+version = "0.4.9"
 dependencies = [
  "inkwell",
  "mimic-check",
@@ -1086,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "mimic-ir"
-version = "0.4.9-dev"
+version = "0.4.9"
 dependencies = [
  "mimic-check",
  "mimic-syntax",
@@ -1094,21 +1094,21 @@ dependencies = [
 
 [[package]]
 name = "mimic-net"
-version = "0.4.9-dev"
+version = "0.4.9"
 dependencies = [
  "mimic-syntax",
 ]
 
 [[package]]
 name = "mimic-project"
-version = "0.4.9-dev"
+version = "0.4.9"
 dependencies = [
  "mimic-syntax",
 ]
 
 [[package]]
 name = "mimic-syntax"
-version = "0.4.9-dev"
+version = "0.4.9"
 dependencies = [
  "memchr",
  "xxhash-rust",
@@ -1116,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "mimic-toolchain"
-version = "0.4.9-dev"
+version = "0.4.9"
 dependencies = [
  "cc",
  "flate2",
