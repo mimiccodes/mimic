@@ -205,6 +205,8 @@ struct Walk<'a> {
     stores: HashSet<usize>,
     /// numbers proven a byte where they are written: `Elems::proven`
     proven: HashSet<usize>,
+    /// the `let`s of lists walked so far in this function (name, statement)
+    seen_lets: Vec<(String, usize)>,
 }
 
 const DEPTH: u32 = 4;
@@ -444,7 +446,7 @@ impl Walk<'_> {
     }
 
     fn shallow(&self) -> Walk<'_> {
-        Walk { p: self.p, old: self.old, new: HashMap::new(), open_fns: self.open_fns, open_types: self.open_types, fid: self.fid, module: self.module, spec: self.spec, specs: self.specs, writers: HashMap::new(), concats: HashSet::new(), stores: HashSet::new(), proven: HashSet::new() }
+        Walk { p: self.p, old: self.old, new: HashMap::new(), open_fns: self.open_fns, open_types: self.open_types, fid: self.fid, module: self.module, spec: self.spec, specs: self.specs, writers: HashMap::new(), concats: HashSet::new(), stores: HashSet::new(), proven: HashSet::new(), seen_lets: Vec::new() }
     }
 
     /// What the parameter of `xs ¨ (x => …)` takes: `⍳ n`'s numbers, or a
@@ -709,6 +711,26 @@ impl Walk<'_> {
                         eprintln!("mimic: elems: let {name} in {}: {e:?}", self.p.fn_path(self.fid).join("::"));
                     }
                     self.add(FKey::Let(id(s)), e);
+                    if let Stmt::Let { name, .. } = s
+                        && int_list(self.ty(value))
+                    {
+                        // a list copied into a `let mut` of unknown kind
+                        // before the slots (`let mut m = xs`, `m[k] = v` with
+                        // `v` of unknown type): no slot converts what reaches
+                        // it, so bytes there would stop at a number that is
+                        // not one; the list copied stays a list of i64
+                        if *mutable
+                            && let ExprKind::Path(p) = &value.kind
+                            && p.len() == 1
+                            && matches!(self.spec.lets.get(&id(s)), Some(Ty::Arr(El::Dyn, _)) | Some(Ty::Dyn))
+                        {
+                            let src: Vec<usize> = self.seen_lets.iter().filter(|(n, _)| *n == p[0]).map(|x| x.1).collect();
+                            for k in src {
+                                self.add(FKey::Let(k), E::Top);
+                            }
+                        }
+                        self.seen_lets.push((name.clone(), id(s)));
+                    }
                 }
                 if !self.bind(s, env, DEPTH) {
                     env.push((String::new(), Bind::Other));
@@ -1210,7 +1232,7 @@ pub(crate) fn analyse(p: &Program, specs: &HashMap<Key, Rc<Spec>>) -> Elems {
         for k in &keys {
             let FnKind::User(d) = &p.fns[k.0].kind else { continue };
             let spec = &specs[*k];
-            let mut w = Walk { p, old: &facts, new: std::mem::take(&mut new), open_fns: &open_fns, open_types: &open_types, fid: k.0, module: p.fns[k.0].module, spec, specs, writers: std::mem::take(&mut writers), concats: std::mem::take(&mut concats), stores: std::mem::take(&mut stores), proven: std::mem::take(&mut proven) };
+            let mut w = Walk { p, old: &facts, new: std::mem::take(&mut new), open_fns: &open_fns, open_types: &open_types, fid: k.0, module: p.fns[k.0].module, spec, specs, writers: std::mem::take(&mut writers), concats: std::mem::take(&mut concats), stores: std::mem::take(&mut stores), proven: std::mem::take(&mut proven), seen_lets: Vec::new() };
             let mut env: Vec<(String, Bind)> = Vec::new();
             for (i, prm) in d.params.iter().enumerate() {
                 let t = spec.params.get(i).copied().unwrap_or(Ty::Dyn);

@@ -483,10 +483,16 @@ unsafe fn thread_in(f: V, align: bool) -> bool {
                             if k == 0 && defined.contains(&v) {
                                 // (a value of the chain, around the loop: as
                                 // the arm ends, which the phis made below
-                                // give)
+                                // give), one way in for each edge of the
+                                // arm to the head: an arm ending in a
+                                // `switch` several of whose cases come
+                                // straight back (an inner `match`) comes in
+                                // once per case
                                 let p = llc::LLVMBuildPhi(builder, llc::LLVMTypeOf(i), c"".as_ptr());
-                                let (mut v, mut qb) = (v, q);
-                                llc::LLVMAddIncoming(p, &mut v, &mut qb, 1);
+                                for _ in 0..succs(q).iter().filter(|&&s| s == head).count().max(1) {
+                                    let (mut v, mut qb) = (v, q);
+                                    llc::LLVMAddIncoming(p, &mut v, &mut qb, 1);
+                                }
                                 vals.insert(i, p);
                                 continue;
                             }
@@ -828,6 +834,70 @@ unsafe fn indirect(f: V, d: B, builder: LLVMBuilderRef, tables: &mut HashMap<(Ve
                 llc::LLVMReplaceAllUsesWith(p, np);
                 llc::LLVMInstructionEraseFromParent(p);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use inkwell::context::Context;
+    use inkwell::memory_buffer::MemoryBuffer;
+    use inkwell::values::AsValueRef;
+
+    /// An interpreter's loop one of whose arms (`inner`, an inner `match`)
+    /// ends in a `switch` several of whose cases go straight back to the
+    /// loop's first block: the copy of that block made for the arm takes it
+    /// in once for each of those edges (one way in only was invalid LLVM
+    /// code: a phi without an entry for each edge). `%pc1`, defined by the
+    /// copied block and used after the loop, stays there (not sunk into the
+    /// arms), so the copy's phi carries it around the loop.
+    #[test]
+    fn arm_with_several_edges_back() {
+        let ir = r#"
+define i64 @run(ptr %code) {
+entry:
+  br label %head
+head:
+  %pc = phi i64 [ 0, %entry ], [ %pc1, %a0 ], [ %pc1, %a1 ], [ %pc1, %a2 ], [ %pc1, %inner ], [ %pc1, %inner ], [ %pc1, %inner ]
+  %acc = phi i64 [ 0, %entry ], [ %x0, %a0 ], [ %x1, %a1 ], [ %x2, %a2 ], [ %acc, %inner ], [ %acc, %inner ], [ %acc, %inner ]
+  %p = getelementptr inbounds i64, ptr %code, i64 %pc
+  %op = load i64, ptr %p, align 8
+  %pc1 = add i64 %pc, 1
+  switch i64 %op, label %done [
+    i64 0, label %a0
+    i64 1, label %a1
+    i64 2, label %a2
+    i64 3, label %inner
+  ]
+a0:
+  %x0 = add i64 %acc, 1
+  br label %head
+a1:
+  %x1 = mul i64 %acc, 3
+  br label %head
+a2:
+  %x2 = xor i64 %acc, 5
+  br label %head
+inner:
+  %q = and i64 %acc, 7
+  switch i64 %q, label %done [
+    i64 1, label %head
+    i64 4, label %head
+    i64 6, label %head
+  ]
+done:
+  %r = phi i64 [ %pc1, %head ], [ %acc, %inner ]
+  ret i64 %r
+}
+"#;
+        let ctx = Context::create();
+        let buf = MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "dispatch");
+        let m = ctx.create_module_from_ir(buf).unwrap();
+        m.verify().unwrap();
+        let f = m.get_function("run").unwrap();
+        assert!(super::thread(f.as_value_ref(), true), "not threaded");
+        if let Err(e) = m.verify() {
+            panic!("invalid LLVM IR after threaded dispatch: {}\n{}", e.to_string(), m.print_to_string().to_string());
         }
     }
 }
