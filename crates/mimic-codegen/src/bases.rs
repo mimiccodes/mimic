@@ -189,40 +189,53 @@ impl<'ctx> Cg<'ctx, '_> {
                 let d = at[&(ib.as_mut_ptr() as usize)];
                 let dom = dominated(&succ, d);
                 let list = operand_value(i, 0);
-                let back = self.ctx.i64_type().const_int((-(DATA as i64)) as u64, true);
-                // SAFETY: walking and changing the uses of a value of this
+                // (the list, or an address at a fixed distance from it made
+                // before `d`, as its header's length: (value, its distance
+                // from the elements' address))
+                let mut todo = vec![(list, -(DATA as i64))];
+                // SAFETY: walking and changing the uses of values of this
                 // module; each new address made where its use is, which the
                 // address `q` reaches
                 unsafe {
-                    let mut users = vec![];
-                    let mut u = llc::LLVMGetFirstUse(list);
-                    while !u.is_null() {
-                        let user = llc::LLVMGetUser(u);
-                        if user != i.as_value_ref() && !llc::LLVMIsAInstruction(user).is_null() && !users.contains(&user) {
-                            users.push(user);
+                    while let Some((v, off)) = todo.pop() {
+                        let mut users = vec![];
+                        let mut u = llc::LLVMGetFirstUse(v);
+                        while !u.is_null() {
+                            let user = llc::LLVMGetUser(u);
+                            if user != i.as_value_ref() && !llc::LLVMIsAInstruction(user).is_null() && !users.contains(&user) {
+                                users.push(user);
+                            }
+                            u = llc::LLVMGetNextUse(u);
                         }
-                        u = llc::LLVMGetNextUse(u);
-                    }
-                    for user in users {
-                        let ui = InstructionValue::new(user);
-                        let phi = ui.get_opcode() == InstructionOpcode::Phi;
-                        for k in 0..ui.get_num_operands() {
-                            if llc::LLVMGetOperand(user, k) != list {
-                                continue;
+                        for user in users {
+                            let ui = InstructionValue::new(user);
+                            let phi = ui.get_opcode() == InstructionOpcode::Phi;
+                            for k in 0..ui.get_num_operands() {
+                                if llc::LLVMGetOperand(user, k) != v {
+                                    continue;
+                                }
+                                let site = if phi { llc::LLVMGetIncomingBlock(user, k) } else { llc::LLVMGetInstructionParent(user) };
+                                let Some(&s) = at.get(&(site as usize)) else { continue };
+                                if !dom[s] {
+                                    // (an address at a fixed distance, made
+                                    // before: its own uses)
+                                    if !phi && k == 0 && ui.get_opcode() == InstructionOpcode::GetElementPtr && ui.get_num_operands() == 2 && llc::LLVMGetGEPSourceElementType(user) == inkwell::types::AsTypeRef::as_type_ref(&i8t) {
+                                        if let Some(c) = ui.get_operand(1).and_then(|o| o.value()).filter(|x| x.is_int_value()).and_then(|x| x.into_int_value().get_sign_extended_constant()) {
+                                            todo.push((user, off + c));
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if phi {
+                                    let Some(t) = BasicBlock::new(site).and_then(|sb| sb.get_terminator()) else { continue };
+                                    b.position_before(&t);
+                                } else {
+                                    b.position_before(&ui);
+                                }
+                                let back = self.ctx.i64_type().const_int(off as u64, true);
+                                let at_list = b.build_gep(i8t, q.into_pointer_value(), &[back], "list").s()?;
+                                llc::LLVMSetOperand(user, k, at_list.as_value_ref());
                             }
-                            let site = if phi { llc::LLVMGetIncomingBlock(user, k) } else { llc::LLVMGetInstructionParent(user) };
-                            let Some(&s) = at.get(&(site as usize)) else { continue };
-                            if !dom[s] {
-                                continue;
-                            }
-                            if phi {
-                                let Some(t) = BasicBlock::new(site).and_then(|sb| sb.get_terminator()) else { continue };
-                                b.position_before(&t);
-                            } else {
-                                b.position_before(&ui);
-                            }
-                            let at_list = b.build_gep(i8t, q.into_pointer_value(), &[back], "list").s()?;
-                            llc::LLVMSetOperand(user, k, at_list.as_value_ref());
                         }
                     }
                 }
