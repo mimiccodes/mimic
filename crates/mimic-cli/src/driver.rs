@@ -2765,6 +2765,48 @@ mod std_tests {
 
     use super::*;
 
+    /// Type inference with its walks tried on all threads (`MIMIC_PAR_INFER`)
+    /// gives what it gives on one: every specialisation, message and
+    /// conversion, for the corpus's programs checked as one program.
+    #[test]
+    fn inference_on_threads_is_inference_on_one() {
+        let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench");
+        let mut dirs: Vec<PathBuf> = fs::read_dir(&bench).unwrap().map(|e| e.unwrap().path()).collect();
+        dirs.sort();
+        let mut text = String::from("module main\n\n");
+        let mut mains = Vec::new();
+        for d in dirs {
+            let name = d.file_name().unwrap().to_string_lossy().to_string();
+            let Ok(src) = fs::read_to_string(d.join("main.mim")) else { continue };
+            // (the held-out programs are never used; programs naming other modules or C cannot be moved)
+            if name == "heldout" || src.lines().any(|l| l.starts_with("use ") || l.starts_with("extern ") || l.starts_with("trusted ")) {
+                continue;
+            }
+            let body = src.split_once('\n').map_or("", |(_, b)| b).replace("\nfn main()", "\npub fn main()");
+            text.push_str(&format!("module {name} {{\n{body}\n}}\n"));
+            mains.push(name);
+        }
+        text.push_str("fn main() {\n");
+        for m in mains {
+            text.push_str(&format!("    {m}::main()\n"));
+        }
+        text.push_str("}\n");
+        let dir = std::env::temp_dir().join(format!("mimic-par-infer-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("corpus.mim");
+        fs::write(&f, text).unwrap();
+        let p = load(&Input::File(f)).unwrap_or_else(|r| panic!("{}", r.human()));
+        fs::remove_dir_all(&dir).unwrap();
+        let roots = mimic_check::types::default_roots(&p, false);
+        let one = mimic_check::types::infer_on(&p, &roots, false);
+        let many = mimic_check::types::infer_on(&p, &roots, true);
+        assert!(one.specs == many.specs, "the specialisations differ");
+        let said = |ds: &[mimic_check::FileDiag]| ds.iter().map(|d| (d.file, d.diag.span.start, d.diag.msg.clone())).collect::<Vec<_>>();
+        assert_eq!(said(&one.errors), said(&many.errors));
+        assert_eq!(said(&one.warnings), said(&many.warnings));
+        assert!(one.ui_args == many.ui_args && one.colors == many.colors);
+    }
+
     /// The prelude's parse kept on disk reads back as the parse itself.
     #[test]
     fn the_prelude_reads_back_as_parsed() {

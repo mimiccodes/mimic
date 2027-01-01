@@ -1,0 +1,65 @@
+# How `mimic check` scales with the threads, on generated programs of 10k
+# and 100k lines (tools/check-scaling.py). Run by hand.
+name: check scaling
+
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: variables for the compiler in the first run (VAR=value ...; the second sets MIMIC_PAR_INFER=1)
+        default: ''
+  push:
+    branches: [par-infer-0410]
+
+permissions:
+  contents: read
+
+env:
+  LLVM_VERSION: 23.1.4
+  TAG: deps-llvm-23.1.4
+  CARGO_TERM_COLOR: always
+
+jobs:
+  scaling:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+          - os: macos-15
+            platform: macos-arm64
+    name: check scaling (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: rustup update stable && rustup default stable && rustc --version
+
+      - name: LLVM (from the llvm workflow)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deps="$HOME/.mimic/deps"
+          mkdir -p "$deps"
+          gh release download "$TAG" -p "llvm-$LLVM_VERSION-${{ matrix.platform }}.tar.xz" -D "$deps"
+          tar -xJf "$deps/llvm-$LLVM_VERSION-${{ matrix.platform }}.tar.xz" -C "$deps"
+          rm "$deps/llvm-$LLVM_VERSION-${{ matrix.platform }}.tar.xz"
+          ln -sfn "$deps/llvm-$LLVM_VERSION" .llvm
+
+      - name: Other dependencies (tools/deps.sh)
+        run: LLVM_PREFIX="$HOME/.mimic/deps/llvm-$LLVM_VERSION" MIMIC_DEPS="$HOME/.mimic/deps" tools/deps.sh
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Scaling
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then echo "CPU: $(sysctl -n machdep.cpu.brand_string)"; else echo "CPU: $(lscpu | sed -n 's/^Model name: *//p')"; fi
+          python3 tools/check-scaling.py target/release/mimic --threads 1 2 4 8 ${{ inputs.env }} | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 tools/check-scaling.py target/release/mimic --threads 1 2 4 8 MIMIC_PAR_INFER=1 | tee -a "$GITHUB_STEP_SUMMARY"

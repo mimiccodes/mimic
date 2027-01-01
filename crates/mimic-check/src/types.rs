@@ -15,23 +15,152 @@ use mimic_syntax::ast::*;
 use mimic_syntax::codes as C;
 use mimic_syntax::glyphs::Prim;
 use mimic_syntax::{Diag, Span};
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::hash::Hash;
+use std::sync::{Arc, LazyLock, RwLock};
+
+/// Values interned as small ids (tuples, shapes, …), each id the index of
+/// its value, given out in the order the values are first asked for.
+#[derive(Clone)]
+struct Table<T> {
+    items: Vec<T>,
+    index: HashMap<T, u32>,
+}
+
+impl<T: Clone + Eq + Hash> Table<T> {
+    fn new() -> Self {
+        Table { items: Vec::new(), index: HashMap::new() }
+    }
+
+    fn find<Q: ?Sized + Hash + Eq>(&self, q: &Q) -> Option<u32>
+    where
+        T: Borrow<Q>,
+    {
+        self.index.get(q).copied()
+    }
+
+    fn push(&mut self, x: T) -> u32 {
+        let i = self.items.len() as u32;
+        self.index.insert(x.clone(), i);
+        self.items.push(x);
+        i
+    }
+}
+
+/// A table shared by the whole compiler. While walks are tried on several
+/// threads at once (see [`Infer::pass`]), each thread reads the table as it
+/// was when they began and keeps what it would add in a table of its own
+/// ([`Trial`]), under ids marked [`PROV`]: a walk that adds anything is
+/// walked again in order, so the ids are given out in the order one thread
+/// gives them, whatever the number of threads.
+type Shared<T> = LazyLock<RwLock<Arc<Table<T>>>>;
+
+/// An id in a thread's own table (see [`Shared`]).
+const PROV: u32 = 1 << 30;
+
+/// The tables as a trial walk sees them: the shared ones as they were, and
+/// what it added.
+struct Trial {
+    tuples: (Arc<Table<Vec<Ty>>>, Table<Vec<Ty>>),
+    shapes: (Arc<Table<(El, Vec<u32>)>>, Table<(El, Vec<u32>)>),
+    syms: (Arc<Table<(usize, String)>>, Table<(usize, String)>),
+    rows: (Arc<Table<Ty>>, Table<Ty>),
+    instances: (Arc<Table<(usize, Vec<Ty>, Vec<u8>)>>, Table<(usize, Vec<Ty>, Vec<u8>)>),
+    /// the walk added a value
+    added: bool,
+}
+
+thread_local! {
+    static TRIAL: std::cell::RefCell<Option<Trial>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Trial {
+    /// A trial walk on this thread, against the tables as they are.
+    fn begin() {
+        fn snap<T>(t: &Shared<T>) -> Arc<Table<T>> {
+            t.read().unwrap().clone()
+        }
+        let trial = Trial {
+            tuples: (snap(&TUPLES), Table::new()),
+            shapes: (snap(&SHAPES), Table::new()),
+            syms: (snap(&SYMS), Table::new()),
+            rows: (snap(&ROWS), Table::new()),
+            instances: (snap(&INSTANCES), Table::new()),
+            added: false,
+        };
+        TRIAL.with(|t| *t.borrow_mut() = Some(trial));
+    }
+
+    /// Whether the trial walk added a value.
+    fn added() -> bool {
+        TRIAL.with(|t| t.borrow().as_ref().is_some_and(|t| t.added))
+    }
+
+    fn end() {
+        TRIAL.with(|t| *t.borrow_mut() = None);
+    }
+}
+
+/// The id of `x` in `table` (added if new).
+fn intern<T: Clone + Eq + Hash + Borrow<Q>, Q: ?Sized + Hash + Eq + ToOwned<Owned = T>>(
+    table: &Shared<T>,
+    part: fn(&mut Trial) -> &mut (Arc<Table<T>>, Table<T>),
+    x: &Q,
+) -> u32 {
+    let tried = TRIAL.with(|t| {
+        let mut t = t.borrow_mut();
+        let trial = t.as_mut()?;
+        let (snap, own) = part(trial);
+        if let Some(i) = snap.find(x) {
+            return Some(i);
+        }
+        if let Some(i) = own.find(x) {
+            return Some(PROV | i);
+        }
+        let i = own.push(x.to_owned());
+        trial.added = true;
+        Some(PROV | i)
+    });
+    if let Some(i) = tried {
+        return i;
+    }
+    if let Some(i) = table.read().unwrap().find(x) {
+        return i;
+    }
+    let mut w = table.write().unwrap();
+    let t = Arc::make_mut(&mut w);
+    match t.find(x) {
+        Some(i) => i,
+        None => t.push(x.to_owned()),
+    }
+}
+
+/// What `f` gives of the value of id `id` in `table`.
+fn interned<T: Clone + Eq + Hash, R>(table: &Shared<T>, part: fn(&mut Trial) -> &mut (Arc<Table<T>>, Table<T>), id: u32, f: impl FnOnce(&T) -> R) -> R {
+    let mut f = Some(f);
+    let tried = TRIAL.with(|t| {
+        let mut t = t.borrow_mut();
+        let trial = t.as_mut()?;
+        let (snap, own) = part(trial);
+        let f = f.take().unwrap();
+        Some(if id & PROV != 0 { f(&own.items[(id & !PROV) as usize]) } else { f(&snap.items[id as usize]) })
+    });
+    match tried {
+        Some(r) => r,
+        None => (f.take().unwrap())(&table.read().unwrap().items[id as usize]),
+    }
+}
 
 /// Tuple shapes, interned so a tuple type is a small copyable id.
-static TUPLES: Mutex<Vec<Vec<Ty>>> = Mutex::new(Vec::new());
+static TUPLES: Shared<Vec<Ty>> = LazyLock::new(|| RwLock::new(Arc::new(Table::new())));
 
 pub fn tuple_id(elems: &[Ty]) -> u32 {
-    let mut t = TUPLES.lock().unwrap();
-    if let Some(i) = t.iter().position(|e| e == elems) {
-        return i as u32;
-    }
-    t.push(elems.to_vec());
-    (t.len() - 1) as u32
+    intern(&TUPLES, |t| &mut t.tuples, elems)
 }
 
 pub fn tuple_elems(id: u32) -> Vec<Ty> {
-    TUPLES.lock().unwrap()[id as usize].clone()
+    interned(&TUPLES, |t| &mut t.tuples, id, |e| e.clone())
 }
 
 /// The map type of keys `k` and values `v`.
@@ -56,27 +185,22 @@ pub fn map_kv(id: u32) -> (Ty, Ty) {
 /// The element kinds and dimensions of arrays of rank 2 or more (`[f64 ×
 /// _ × 3]`: f64, `[0, 3]`, 0 for a dimension not known), interned so
 /// `Ty::Shaped` stays one small copyable id (and `Ty` no larger).
-static SHAPES: Mutex<Vec<(El, Vec<u32>)>> = Mutex::new(Vec::new());
+static SHAPES: Shared<(El, Vec<u32>)> = LazyLock::new(|| RwLock::new(Arc::new(Table::new())));
 
 pub fn shape_id(el: El, dims: &[u32]) -> u32 {
-    let mut t = SHAPES.lock().unwrap();
-    if let Some(i) = t.iter().position(|(e, d)| *e == el && d == dims) {
-        return i as u32;
-    }
-    t.push((el, dims.to_vec()));
-    (t.len() - 1) as u32
+    intern(&SHAPES, |t| &mut t.shapes, &(el, dims.to_vec()))
 }
 
 /// The elements' kind of an array of rank 2 or more.
 pub fn shape_el(id: u32) -> El {
-    SHAPES.lock().unwrap()[id as usize].0
+    interned(&SHAPES, |t| &mut t.shapes, id, |s| s.0)
 }
 
 /// The dimensions of an array of rank 2 or more (0: not known), a
 /// dimension named in a function's parameters (`[f64 × n × k]`) as its
 /// name's symbol (see [`dim_sym`]).
 pub fn shape_dims(id: u32) -> Vec<u32> {
-    SHAPES.lock().unwrap()[id as usize].1.clone()
+    interned(&SHAPES, |t| &mut t.shapes, id, |s| s.1.clone())
 }
 
 /// The dimensions known as numbers (0: not known, or only named): what
@@ -92,16 +216,11 @@ pub fn known_dims(id: u32) -> Vec<u32> {
 /// a dimension with this bit set, the rest the index of (function, name).
 const SYM: u32 = 1 << 31;
 
-static SYMS: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+static SYMS: Shared<(usize, String)> = LazyLock::new(|| RwLock::new(Arc::new(Table::new())));
 
 /// The symbol of dimension name `n` of function `f`.
 pub fn dim_sym(f: usize, n: &str) -> u32 {
-    let mut t = SYMS.lock().unwrap();
-    if let Some(i) = t.iter().position(|(g, m)| *g == f && m == n) {
-        return SYM | i as u32;
-    }
-    t.push((f, n.to_string()));
-    SYM | (t.len() - 1) as u32
+    SYM | intern(&SYMS, |t| &mut t.syms, &(f, n.to_string()))
 }
 
 /// Whether a dimension is a name's symbol.
@@ -111,7 +230,7 @@ pub fn is_sym(d: u32) -> bool {
 
 /// The function and name of a symbol.
 fn sym_of(d: u32) -> (usize, String) {
-    SYMS.lock().unwrap()[(d & !SYM) as usize].clone()
+    interned(&SYMS, |t| &mut t.syms, d & !SYM, |s| s.clone())
 }
 
 /// A dimension's size when known as a number, else 0.
@@ -202,19 +321,14 @@ fn show_shaped(el: &str, dims: &[u32]) -> String {
 
 /// The row types of lists of lists (`[[i64]]`: rows `[i64]`), interned as
 /// tuples are, so `El::Rows` stays a small copyable id.
-static ROWS: Mutex<Vec<Ty>> = Mutex::new(Vec::new());
+static ROWS: Shared<Ty> = LazyLock::new(|| RwLock::new(Arc::new(Table::new())));
 
 pub fn rows_id(row: Ty) -> u32 {
-    let mut t = ROWS.lock().unwrap();
-    if let Some(i) = t.iter().position(|e| *e == row) {
-        return i as u32;
-    }
-    t.push(row);
-    (t.len() - 1) as u32
+    intern(&ROWS, |t| &mut t.rows, &row)
 }
 
 pub fn rows_of(id: u32) -> Ty {
-    ROWS.lock().unwrap()[id as usize]
+    interned(&ROWS, |t| &mut t.rows, id, |r| *r)
 }
 
 /// Generic instances (`Option[i64]`), interned so `Ty::Obj` stays a small
@@ -226,7 +340,7 @@ pub fn rows_of(id: u32) -> Ty {
 /// its list fields (`lens`, one per field, 0 = not known; see Ty::Arr), when
 /// it was built from lists whose lengths the compiler knows. Reading such a
 /// field gives a list of that length, so functions are specialised on it.
-static INSTANCES: Mutex<Vec<(usize, Vec<Ty>, Vec<u8>)>> = Mutex::new(Vec::new());
+static INSTANCES: Shared<(usize, Vec<Ty>, Vec<u8>)> = LazyLock::new(|| RwLock::new(Arc::new(Table::new())));
 const INST: u32 = 1 << 31;
 
 /// The record/union type `tid` with type arguments `args` (`Never` = not known yet).
@@ -240,31 +354,22 @@ pub fn obj_shaped(tid: usize, args: &[Ty], lens: &[u8]) -> Ty {
     if args.is_empty() && lens.is_empty() {
         return Ty::Obj(tid as u32);
     }
-    let mut t = INSTANCES.lock().unwrap();
-    let key = (tid, args.to_vec(), lens.to_vec());
-    let i = match t.iter().position(|e| *e == key) {
-        Some(i) => i,
-        None => {
-            t.push(key);
-            t.len() - 1
-        }
-    };
-    Ty::Obj(INST | i as u32)
+    Ty::Obj(INST | intern(&INSTANCES, |t| &mut t.instances, &(tid, args.to_vec(), lens.to_vec())))
 }
 
 /// The declared type behind a `Ty::Obj` id.
 pub fn obj_tid(id: u32) -> usize {
-    if id & INST == 0 { id as usize } else { INSTANCES.lock().unwrap()[(id & !INST) as usize].0 }
+    if id & INST == 0 { id as usize } else { interned(&INSTANCES, |t| &mut t.instances, id & !INST, |i| i.0) }
 }
 
 /// The type arguments of a `Ty::Obj` id (empty for non-generic types).
 pub fn obj_args(id: u32) -> Vec<Ty> {
-    if id & INST == 0 { Vec::new() } else { INSTANCES.lock().unwrap()[(id & !INST) as usize].1.clone() }
+    if id & INST == 0 { Vec::new() } else { interned(&INSTANCES, |t| &mut t.instances, id & !INST, |i| i.1.clone()) }
 }
 
 /// The known lengths of a record instance's list fields (empty: none known).
 pub fn obj_lens(id: u32) -> Vec<u8> {
-    if id & INST == 0 { Vec::new() } else { INSTANCES.lock().unwrap()[(id & !INST) as usize].2.clone() }
+    if id & INST == 0 { Vec::new() } else { interned(&INSTANCES, |t| &mut t.instances, id & !INST, |i| i.2.clone()) }
 }
 
 /// Lengths both shapes agree on (0 where they differ).
@@ -678,11 +783,11 @@ thread_local! {
     static LONG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The code generator's byte slots (see [`ByteSlots`]), for its own
     /// second inference only.
-    static BYTE_SLOTS: std::cell::RefCell<Option<ByteSlots>> = const { std::cell::RefCell::new(None) };
+    static BYTE_SLOTS: std::cell::RefCell<Option<Arc<ByteSlots>>> = const { std::cell::RefCell::new(None) };
     /// The declared types (by address, in the program's type declarations)
     /// of the record fields the code generator stores as bytes: while it
     /// compiles a program (see [`set_byte_fields`]).
-    static BYTE_FIELDS: std::cell::RefCell<HashSet<usize>> = std::cell::RefCell::new(HashSet::new());
+    static BYTE_FIELDS: std::cell::RefCell<Arc<HashSet<usize>>> = std::cell::RefCell::new(Arc::new(HashSet::new()));
 }
 
 /// The record fields of `fields` (type, position) read as `[u8]` wherever
@@ -697,7 +802,7 @@ pub fn set_byte_fields(p: &Program, fields: &HashSet<(u32, usize)>) {
             TypeKind::Union(_) => None,
         })
         .collect();
-    BYTE_FIELDS.with(|b| *b.borrow_mut() = addrs);
+    BYTE_FIELDS.with(|b| *b.borrow_mut() = Arc::new(addrs));
 }
 
 /// Lists of whole numbers the code generator proved to hold bytes only
@@ -747,7 +852,7 @@ impl ByteSlots {
 pub fn infer_with_bytes(p: &Program, roots: &[Key], slots: ByteSlots) -> TypeInfo {
     let before = BYTE_FIELDS.with(|b| b.borrow().clone());
     set_byte_fields(p, &slots.fields);
-    BYTE_SLOTS.with(|b| *b.borrow_mut() = Some(slots));
+    BYTE_SLOTS.with(|b| *b.borrow_mut() = Some(Arc::new(slots)));
     let r = infer(p, roots);
     BYTE_SLOTS.with(|b| *b.borrow_mut() = None);
     BYTE_FIELDS.with(|b| *b.borrow_mut() = before);
@@ -1702,8 +1807,15 @@ fn ctype_ty(t: Option<&Type>) -> Ty {
 
 /// Infer types for every specialisation reachable from `roots`.
 pub fn infer(p: &Program, roots: &[Key]) -> TypeInfo {
+    infer_on(p, roots, std::env::var_os("MIMIC_PAR_INFER").is_some_and(|v| v != "0"))
+}
+
+/// [`infer`], its walks tried on all threads or not (`MIMIC_PAR_INFER`):
+/// the same answer either way.
+#[doc(hidden)]
+pub fn infer_on(p: &Program, roots: &[Key], threads: bool) -> TypeInfo {
     let long = LONG.with(|l| l.replace(true));
-    let mut info = infer_long(p, roots);
+    let mut info = infer_long(p, roots, threads && mimic_syntax::par::threads() > 1);
     LONG.with(|l| l.set(long));
     // the lengths the compiler keeps: none longer than MAX_FIXED
     if !long {
@@ -1731,9 +1843,10 @@ fn regs_only_spec(s: &mut Spec) {
     }
 }
 
-fn infer_long(p: &Program, roots: &[Key]) -> TypeInfo {
+fn infer_long(p: &Program, roots: &[Key], threads: bool) -> TypeInfo {
     let mut inf = Infer {
         p,
+        threads,
         specs: HashMap::new(),
         order: Vec::new(),
         errors: Vec::new(),
@@ -1954,6 +2067,8 @@ pub fn tests(p: &Program) -> Vec<(FnId, String)> {
 
 struct Infer<'p> {
     p: &'p Program,
+    /// walks tried on all threads (see [`Infer::pass_on_threads`])
+    threads: bool,
     specs: HashMap<Key, Spec>,
     order: Vec<Key>,
     errors: Vec<FileDiag>,
@@ -1988,8 +2103,6 @@ struct Seen {
     settled: Vec<bool>,
     /// the specialisations each one's last walk read the result of
     reads: Vec<Vec<usize>>,
-    /// those being read by the walk under way
-    reading: Vec<usize>,
 }
 
 impl Infer<'_> {
@@ -2006,33 +2119,135 @@ impl Infer<'_> {
         }
     }
 
-    /// The result of specialisation `k` (made if new), noted as read by the
-    /// walk under way.
-    fn ret_of(&mut self, k: &Key) -> Ty {
-        self.ensure(k.clone());
-        self.seen.reading.push(self.seen.index[k]);
-        self.specs[k].ret
+    /// Whether a pass leaves specialisation `at` out: its last walk gave
+    /// what the one before it gave, and nothing it read has changed since
+    /// (the pass that reports walks everything).
+    fn skip(&self, at: usize) -> bool {
+        let s = &self.seen;
+        !self.report && s.settled[at] && s.walked_at[at].is_some_and(|w| s.reads[at].iter().all(|&r| s.changed_at[r] <= w))
     }
 
     /// One pass over every known specialisation. Returns whether anything changed.
     fn pass(&mut self) -> bool {
+        if self.threads {
+            return self.pass_on_threads();
+        }
         let mut changed = false;
         let mut i = 0;
         while i < self.order.len() {
             let at = i;
             i += 1;
-            // (the pass that reports walks everything)
-            let s = &self.seen;
-            if !self.report && s.settled[at] && s.walked_at[at].is_some_and(|w| s.reads[at].iter().all(|&r| s.changed_at[r] <= w)) {
+            if self.skip(at) {
                 continue;
             }
+            let Some((out, acc)) = self.walk_one(at) else { continue };
+            changed |= self.take(at, out, acc);
+        }
+        changed
+    }
+
+    /// [`Infer::pass`] with its walks tried on all threads, giving what it
+    /// gives on one. The specialisations known when a wave begins (those
+    /// the wave before it found next) are walked at once, each against the
+    /// answers as they were; then taken in their order. A walk is walked
+    /// again, in its turn, when one taken before it in the wave changed an
+    /// answer it read, or when it added a tuple, shape or instance type (so
+    /// the types' ids are given out in the same order); else it gave what
+    /// walking it in its turn gives.
+    fn pass_on_threads(&mut self) -> bool {
+        let mut changed = false;
+        let mut i = 0;
+        let (long, slots, fields) = (LONG.with(|l| l.get()), BYTE_SLOTS.with(|b| b.borrow().clone()), BYTE_FIELDS.with(|b| b.borrow().clone()));
+        while i < self.order.len() {
+            let end = self.order.len();
+            let before = self.seen.clock;
+            let todo: Vec<usize> = (i..end).filter(|&at| !self.skip(at)).collect();
+            let this = &*self;
+            let tried = mimic_syntax::par::map(&todo, |_, &at| {
+                LONG.with(|l| l.set(long));
+                BYTE_SLOTS.with(|b| b.borrow_mut().clone_from(&slots));
+                BYTE_FIELDS.with(|b| b.borrow_mut().clone_from(&fields));
+                Trial::begin();
+                let r = this.walk_one(at).map(|(out, acc)| (out, acc, Trial::added()));
+                Trial::end();
+                r
+            });
+            let mut tried = todo.iter().copied().zip(tried).peekable();
+            for at in i..end {
+                let mine = match tried.peek() {
+                    Some((t, _)) if *t == at => tried.next().and_then(|(_, r)| r),
+                    _ => None,
+                };
+                if self.skip(at) {
+                    continue;
+                }
+                let s = &self.seen;
+                if std::env::var_os("MIMIC_DEBUG_PHASES").is_some() {
+                    let st = &mut *DBG.lock().unwrap();
+                    st.0 += 1;
+                    match &mine { None => st.1 += 1, Some((_, _, true)) => st.2 += 1, Some((_, acc, false)) if acc.reading.iter().any(|r| matches!(r, Read::Known(j) if s.changed_at[*j] > before)) => st.3 += 1, _ => {} }
+                }
+                let good = mine.filter(|(_, acc, added)| !added && acc.reading.iter().all(|r| !matches!(r, Read::Known(j) if s.changed_at[*j] > before)));
+                let walked = match good {
+                    Some((out, acc, _)) => Some((out, acc)),
+                    None => self.walk_one(at),
+                };
+                if let Some((out, acc)) = walked {
+                    changed |= self.take(at, out, acc);
+                }
+            }
+            i = end;
+            if std::env::var_os("MIMIC_DEBUG_PHASES").is_some() { DBG.lock().unwrap().4 += 1; }
+        }
+        if std::env::var_os("MIMIC_DEBUG_PHASES").is_some() { eprintln!("par infer: walks, untried, added, stale, waves = {:?}", DBG.lock().unwrap()); }
+        changed
+    }
+
+    /// What the walk made, taken in: the specialisations it found, its
+    /// answer and what it read, its messages. Returns whether the answer
+    /// changed.
+    fn take(&mut self, at: usize, out: Spec, acc: Acc) -> bool {
+        self.seen.walked_at[at] = Some(self.seen.clock);
+        for k in acc.found {
+            self.ensure(k);
+        }
+        let mut reads: Vec<usize> = acc
+            .reading
+            .into_iter()
+            .map(|r| match r {
+                Read::Known(j) => j,
+                Read::New(k) => self.seen.index[&k],
+            })
+            .collect();
+        reads.sort_unstable();
+        reads.dedup();
+        self.seen.reads[at] = reads;
+        self.errors.extend(acc.errors);
+        self.ui_args.extend(acc.ui_args);
+        self.colors.extend(acc.colors);
+        self.float4_lets.extend(acc.float4_lets);
+        let k = &self.order[at];
+        let same = out == self.specs[k];
+        if !same {
+            self.seen.clock += 1;
+            self.seen.changed_at[at] = self.seen.clock;
+        }
+        self.seen.settled[at] = same;
+        let k = k.clone();
+        self.specs.insert(k, out);
+        !same
+    }
+
+    /// One walk of specialisation `at` (none for an extern), against the
+    /// answers as they are: what it gives, and what it found, read and said.
+    fn walk_one(&self, at: usize) -> Option<(Spec, Acc)> {
+        {
             let k = self.order[at].clone();
             // walk the Program's own AST: expression ids are node addresses
             let p = self.p;
-            let FnKind::User(d) = &p.fns[k.0].kind else { continue };
-            self.seen.walked_at[at] = Some(self.seen.clock);
-            self.seen.reading.clear();
-            let prev = self.specs[&k].clone();
+            let FnKind::User(d) = &p.fns[k.0].kind else { return None };
+            let prev = &self.specs[&k];
+            let mut acc = Acc::default();
             let (module, file) = (self.p.fns[k.0].module, self.p.fns[k.0].file);
             // (a copy desugar made for a function argument, `apply·spec3`,
             // or a lambda it lifted, `apply·fn3·f`: named as the user's
@@ -2047,6 +2262,7 @@ impl Infer<'_> {
             let path = fp.join("::");
             let mut w = Walk {
                 inf: self,
+                acc: &mut acc,
                 module,
                 file,
                 out: Spec { params: Vec::new(), ret: Ty::Never, lets: prev.lets.clone(), ..Default::default() },
@@ -2127,7 +2343,7 @@ impl Infer<'_> {
             if let Some(rt) = &d.ret
                 && w.inf.report
             {
-                colors_returned(&d.body, rt, &mut w.inf.colors);
+                colors_returned(&d.body, rt, &mut w.acc.colors);
             }
             if let Some(rt) = &d.ret {
                 match coerce_env(p, module, Some(rt), ret, &env) {
@@ -2193,25 +2409,36 @@ impl Infer<'_> {
             }
             w.out.ret = ret;
             let out = std::mem::take(&mut w.out);
-            let same = out == prev;
-            if !same {
-                changed = true;
-                self.seen.clock += 1;
-                self.seen.changed_at[at] = self.seen.clock;
-            }
-            self.seen.settled[at] = same;
-            let mut reads = std::mem::take(&mut self.seen.reading);
-            reads.sort_unstable();
-            reads.dedup();
-            self.seen.reads[at] = reads;
-            self.specs.insert(k, out);
+            Some((out, acc))
         }
-        changed
     }
 }
 
+static DBG: std::sync::Mutex<(usize, usize, usize, usize, usize)> = std::sync::Mutex::new((0, 0, 0, 0, 0));
+
+/// What one walk found and said, taken in by [`Infer::take`].
+#[derive(Default)]
+struct Acc {
+    /// specialisations it asked for that were not known, in that order
+    found: Vec<Key>,
+    /// the results it read
+    reading: Vec<Read>,
+    errors: Vec<FileDiag>,
+    ui_args: HashMap<usize, UiArg>,
+    colors: HashMap<usize, bool>,
+    float4_lets: HashMap<usize, bool>,
+}
+
+/// A result a walk read: of a specialisation known (its index), or of one
+/// it found (not known when it began: no result yet).
+enum Read {
+    Known(usize),
+    New(Key),
+}
+
 struct Walk<'a, 'p> {
-    inf: &'a mut Infer<'p>,
+    inf: &'a Infer<'p>,
+    acc: &'a mut Acc,
     module: ModId,
     file: usize,
     out: Spec,
@@ -2235,9 +2462,31 @@ impl Walk<'_, '_> {
         matches!(want, Ty::Dyn | Ty::Never) || matches!(got, Ty::Dyn | Ty::Never) || coerce_to(self.inf.p, want, got).is_ok() || coerce_to(self.inf.p, got, want).is_ok()
     }
 
+    /// Specialisation `k` asked for: made (when the walk is taken in) if new.
+    fn ensure(&mut self, k: Key) {
+        if !self.inf.specs.contains_key(&k) && !self.acc.found.contains(&k) {
+            self.acc.found.push(k);
+        }
+    }
+
+    /// The result of specialisation `k` (made if new), noted as read.
+    fn ret_of(&mut self, k: &Key) -> Ty {
+        self.ensure(k.clone());
+        match self.inf.seen.index.get(k) {
+            Some(&i) => {
+                self.acc.reading.push(Read::Known(i));
+                self.inf.specs[k].ret
+            }
+            None => {
+                self.acc.reading.push(Read::New(k.clone()));
+                Ty::Never
+            }
+        }
+    }
+
     fn err(&mut self, d: Diag) {
         if self.inf.report {
-            self.inf.errors.push(FileDiag { file: self.file, diag: d });
+            self.acc.errors.push(FileDiag { file: self.file, diag: d });
         }
     }
 
@@ -2259,7 +2508,7 @@ impl Walk<'_, '_> {
         if self.inf.report
             && let Some(a) = ann
         {
-            colors_meeting(e, a, &mut self.inf.colors);
+            colors_meeting(e, a, &mut self.acc.colors);
         }
     }
 
@@ -2276,7 +2525,7 @@ impl Walk<'_, '_> {
                     let mut v = self.expr(value);
                     self.colors_at(value, ty.as_ref());
                     if let Some(el) = ty.as_ref().and_then(float4) {
-                        self.inf.float4_lets.insert(id(s), el == "f64");
+                        self.acc.float4_lets.insert(id(s), el == "f64");
                     }
                     // `let z: [i64] = []` (what `⍬` and `⍬[f64]` are): the
                     // empty list takes the declared list of numbers (no list
@@ -2329,9 +2578,9 @@ impl Walk<'_, '_> {
                     if index.is_none()
                         && self.inf.report
                         && let Some((key, _)) = self.lookup(name)
-                        && let Some(&wide) = self.inf.float4_lets.get(&key)
+                        && let Some(&wide) = self.acc.float4_lets.get(&key).or_else(|| self.inf.float4_lets.get(&key))
                     {
-                        color_results(value, wide, &mut self.inf.colors);
+                        color_results(value, wide, &mut self.acc.colors);
                     }
                     let it = index.as_ref().map(|i| self.expr(i));
                     if let Some((key, cur)) = self.lookup(name) {
@@ -2561,7 +2810,7 @@ impl Walk<'_, '_> {
             // `ui::`'s colors given as text, its sizes as numbers
             if let Some(how) = ui_arg(p, f, &prm.name, prm.ty.as_ref(), t) {
                 if self.inf.report {
-                    self.inf.ui_args.insert(id(a), how);
+                    self.acc.ui_args.insert(id(a), how);
                     // (an error since 0.4.8, a warning in 0.4.7: the
                     // owner's decision of 2026-12-26)
                     if matches!(how, UiArg::TextColor(_)) && p.mods[self.module].package != "std" {
@@ -2796,7 +3045,7 @@ impl Walk<'_, '_> {
         // (nor on the names of the caller's dimensions: the callee's are its own)
         let k: Key = (fid, args.into_iter().map(regs_only).map(unnamed).collect());
         self.out.calls.insert(at, k.clone());
-        rename_dims(self.inf.ret_of(&k), fid, &binds)
+        rename_dims(self.ret_of(&k), fid, &binds)
     }
 
     /// A lambda applied to arguments of types `args`. The enclosing scopes stay
@@ -2873,7 +3122,7 @@ impl Walk<'_, '_> {
     fn fn_value(&mut self, f: FnId) {
         if !self.inf.p.fns[f].is_extern() {
             let n = self.inf.p.fns[f].arity();
-            self.inf.ensure((f, vec![Ty::Dyn; n]));
+            self.ensure((f, vec![Ty::Dyn; n]));
         }
     }
 
