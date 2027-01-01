@@ -38,6 +38,13 @@ tar = { version = "0.4", default-features = false }
 [build-dependencies]
 blake3.workspace = true
 
+# the CPU time a child process used (tests/golden.rs, `check_time_grows_linearly`)
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
 # on Unix mimalloc also stands in for malloc itself, so the allocations of the
 # LLVM and linker code inside the compiler are served by it too
 [target.'cfg(unix)'.dependencies]
