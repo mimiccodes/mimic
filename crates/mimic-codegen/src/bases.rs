@@ -199,13 +199,19 @@ impl<'ctx> Cg<'ctx, '_> {
                             if !(ubi == bi || dominates(bi, ubi)) {
                                 continue;
                             }
-                            // only one read in a loop the address is outside of
-                            let mut looped = ubi != bi && loops_without(ubi, bi);
+                            // only one read (loaded) in a loop the address is
+                            // outside of (one only written there, such as a
+                            // new list's length, would only move the address
+                            // up and lengthen its life: `sha1` +3.8%)
+                            let mut looped = false;
                             let mut v = llc::LLVMGetFirstUse(user);
                             while !v.is_null() && !looped {
                                 let w = llc::LLVMGetUser(v);
                                 v = llc::LLVMGetNextUse(v);
-                                if let Some(wb) = (!llc::LLVMIsAInstruction(w).is_null()).then(|| InstructionValue::new(w)).and_then(|w| w.get_parent()) {
+                                if llc::LLVMIsALoadInst(w).is_null() {
+                                    continue;
+                                }
+                                if let Some(wb) = InstructionValue::new(w).get_parent() {
                                     let wbi = at[&(wb.as_mut_ptr() as usize)];
                                     looped = wbi != bi && loops_without(wbi, bi);
                                 }
