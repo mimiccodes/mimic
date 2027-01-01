@@ -1,2 +1,2 @@
-par-check2-0410 dev c7a.4xlarge
-# 0.4.10 parallel checking (par-check2-0410: parallel inference on by default, lexing in parts, ids remapped, look-ahead rounds) against dev: 1-16 threads
+c3d6e1cc v0.4.9 c7a.4xlarge
+# 0.4.10 audit: mimic check scaling on dev at c3d6e1cc (#651 merged) against the 0.4.9 release, 1-16 threads
