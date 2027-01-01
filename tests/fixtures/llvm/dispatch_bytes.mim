@@ -1,0 +1,35 @@
+module main
+
+// An interpreter whose operations are bytes (a program's text): each is
+// 0 … 255, so its threaded dispatch jumps through a table of every byte,
+// indexed by the operation itself, no test of the index before the jump
+// (no `umin` keeping it inside the table, no subtraction of the first
+// case's value). (`run` is lowered in place in `main`.)
+// llvm-has: main | indirectbr
+// llvm-lacks: main | llvm.umin
+
+// `+` adds one, `-` takes one, `>` doubles, `<` keeps the last three
+// digits, `#` stops
+fn run(code: [i64]) -> (i64, i64) {
+    let mut acc = 0
+    let mut pc = 0
+    let mut steps = 0
+    while pc < ≢ code {
+        steps += 1
+        match code[pc] {
+            43 => { acc = acc + 1; pc += 1 },
+            45 => { acc = acc - 1; pc += 1 },
+            62 => { acc = acc * 2; pc += 1 },
+            60 => { acc = acc % 1000; pc += 1 },
+            35 => { pc = ≢ code },
+            _ => { pc += 1 },
+        }
+    }
+    (acc, steps)
+}
+
+fn main() {
+    let text = repeat("++>+<->", 1000) + "#+++"
+    let (acc, steps) = run(bytes::of_text(text) ¨ (b => b + 0))
+    print("{acc} {steps}")
+}

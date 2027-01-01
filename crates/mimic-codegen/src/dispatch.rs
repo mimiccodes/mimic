@@ -639,7 +639,7 @@ unsafe fn thread_in(f: V, align: bool) -> bool {
             let mut n = 0usize;
             eprintln!("threaded dispatch: {} ({} copies)", String::from_utf8_lossy(std::slice::from_raw_parts(llc::LLVMGetValueName2(f, &mut n) as *const u8, n)), threaded.len());
         }
-        let mut tables: HashMap<(Vec<(i64, B)>, B), V> = HashMap::new();
+        let mut tables: Tables = HashMap::new();
         for d in threaded {
             indirect(f, d, builder, &mut tables, align);
         }
@@ -740,6 +740,75 @@ impl Ssa<'_> {
     }
 }
 
+/// The dispatch tables made in a function, by their cases, default, first
+/// value and size.
+type Tables = HashMap<(Vec<(i64, B)>, B, i64, i64), V>;
+
+/// The name of the metadata giving the range of the numbers an element
+/// read reads (its list's, elems.rs): `!{i64 lo, i64 hi + 1}`. Not LLVM's
+/// `!range`, which its passes act on (made so for every element read,
+/// `segments` ran 35% slower); only `umax` reads this one.
+const RANGE_MD: &std::ffi::CStr = c"mim.elems";
+
+/// Marks `load` (an element read) as reading a number in `lo ..= hi`, for
+/// a dispatch on it (`umax`). Nothing for a range not from 0 or wider than
+/// a table would be.
+pub(crate) fn mark_range(load: V, (lo, hi): (i64, i64)) {
+    unsafe {
+        if load.is_null() || llc::LLVMIsALoadInst(load).is_null() || lo < 0 || hi >= 1 << 16 {
+            return;
+        }
+        let ctx = llc::LLVMGetTypeContext(llc::LLVMTypeOf(load));
+        let i64t = llc::LLVMInt64TypeInContext(ctx);
+        let mut ns = [llc::LLVMValueAsMetadata(llc::LLVMConstInt(i64t, lo as u64, 0)), llc::LLVMValueAsMetadata(llc::LLVMConstInt(i64t, hi as u64 + 1, 0))];
+        let node = llc::LLVMMDNodeInContext2(ctx, ns.as_mut_ptr(), 2);
+        let kind = llc::LLVMGetMDKindIDInContext(ctx, RANGE_MD.as_ptr(), RANGE_MD.count_bytes() as u32);
+        llc::LLVMSetMetadata(load, kind, llc::LLVMMetadataAsValue(ctx, node));
+    }
+}
+
+/// The largest value `v` (unsigned) can take, when known: a read marked
+/// by `mark_range` (or with LLVM's `!range` from 0), a narrower number
+/// widened, a number masked.
+unsafe fn umax(v: V) -> Option<u64> {
+    unsafe {
+        if !llc::LLVMIsAZExtInst(v).is_null() {
+            let w = llc::LLVMGetIntTypeWidth(llc::LLVMTypeOf(llc::LLVMGetOperand(v, 0)));
+            return (w < 32).then(|| (1u64 << w) - 1);
+        }
+        if !llc::LLVMIsAInstruction(v).is_null() && op(v) == LLVMOpcode::LLVMAnd {
+            for k in 0..2 {
+                let c = llc::LLVMGetOperand(v, k);
+                if !llc::LLVMIsAConstantInt(c).is_null() && llc::LLVMConstIntGetSExtValue(c) >= 0 {
+                    return Some(llc::LLVMConstIntGetZExtValue(c));
+                }
+            }
+            return None;
+        }
+        if llc::LLVMIsALoadInst(v).is_null() {
+            return None;
+        }
+        let ctx = llc::LLVMGetTypeContext(llc::LLVMTypeOf(v));
+        for name in [RANGE_MD, c"range"] {
+            let kind = llc::LLVMGetMDKindIDInContext(ctx, name.as_ptr(), name.count_bytes() as u32);
+            let md = llc::LLVMGetMetadata(v, kind);
+            if md.is_null() || llc::LLVMGetMDNodeNumOperands(md) != 2 {
+                continue;
+            }
+            let mut ops = [std::ptr::null_mut(); 2];
+            llc::LLVMGetMDNodeOperands(md, ops.as_mut_ptr());
+            if ops.iter().any(|o| o.is_null() || llc::LLVMIsAConstantInt(*o).is_null()) {
+                continue;
+            }
+            let (a, b) = (llc::LLVMConstIntGetSExtValue(ops[0]), llc::LLVMConstIntGetSExtValue(ops[1]));
+            if a >= 0 && b > a {
+                return Some(b as u64 - 1);
+            }
+        }
+        None
+    }
+}
+
 /// The `switch` ending `d` made an indirect branch through a table of the
 /// blocks it goes to (as a computed `goto`): a copy of a switch lowered as
 /// a tree of compares would be compares again in each arm, and a loop of
@@ -747,7 +816,7 @@ impl Ssa<'_> {
 /// rewrites, adding work on every way out of it; an indirect branch is one
 /// jump, and the loops it closes are left as they are. Only for cases
 /// spanning at most `SPAN` values.
-unsafe fn indirect(f: V, d: B, builder: LLVMBuilderRef, tables: &mut HashMap<(Vec<(i64, B)>, B), V>, align: bool) {
+unsafe fn indirect(f: V, d: B, builder: LLVMBuilderRef, tables: &mut Tables, align: bool) {
     const SPAN: i64 = 256;
     unsafe {
         let sw = llc::LLVMGetBasicBlockTerminator(d);
@@ -764,7 +833,10 @@ unsafe fn indirect(f: V, d: B, builder: LLVMBuilderRef, tables: &mut HashMap<(Ve
             if llc::LLVMIsAConstantInt(c).is_null() || bits > 64 {
                 return;
             }
-            cases.push((llc::LLVMConstIntGetSExtValue(c), llc::LLVMGetSuccessor(sw, k)));
+            // (a narrower number's cases as the unsigned values they are:
+            // its index is widened without its sign)
+            let v = if bits < 64 { llc::LLVMConstIntGetZExtValue(c) as i64 } else { llc::LLVMConstIntGetSExtValue(c) };
+            cases.push((v, llc::LLVMGetSuccessor(sw, k)));
         }
         let (Some(lo), Some(hi)) = (cases.iter().map(|c| c.0).min(), cases.iter().map(|c| c.0).max()) else { return };
         let span = hi.saturating_sub(lo).saturating_add(1);
@@ -772,14 +844,29 @@ unsafe fn indirect(f: V, d: B, builder: LLVMBuilderRef, tables: &mut HashMap<(Ve
             return;
         }
         cases.sort_by_key(|c| c.0);
+        // the table: from `base`, `size` entries. An operation known to be
+        // at most `top` (0 … top: its list's numbers, a byte) indexes a
+        // table of every value it can take, the others going to the
+        // default: no test of the index left (`brainf`'s 4 instructions of
+        // 17 at each operation). Else the cases from 0 when they start
+        // near it, the index then the operation itself, and one entry more
+        // for every value past them: an index past them, the default.
+        let top = umax(cond).or((bits <= 10).then(|| (1u64 << bits) - 1)).filter(|&t| lo >= 0 && t < 4 * SPAN as u64);
+        let (base, size, clamp) = match top {
+            Some(t) => (0, t as i64 + 1, false),
+            None if lo >= 0 && hi < SPAN => (0, hi + 2, true),
+            None => (lo, span + 1, true),
+        };
         let m = llc::LLVMGetGlobalParent(f);
         let ctx = llc::LLVMGetTypeContext(ty);
         let ptr = llc::LLVMPointerTypeInContext(ctx, 0);
-        let aty = llc::LLVMArrayType2(ptr, span as u64 + 1);
-        let table = *tables.entry((cases.clone(), default)).or_insert_with(|| {
-            let mut elems: Vec<V> = (0..=span).map(|_| llc::LLVMBlockAddress(f, default)).collect();
+        let aty = llc::LLVMArrayType2(ptr, size as u64);
+        let table = *tables.entry((cases.clone(), default, base, size)).or_insert_with(|| {
+            let mut elems: Vec<V> = (0..size).map(|_| llc::LLVMBlockAddress(f, default)).collect();
             for &(v, b) in &cases {
-                elems[(v - lo) as usize] = llc::LLVMBlockAddress(f, b);
+                if let Some(e) = elems.get_mut((v - base) as usize) {
+                    *e = llc::LLVMBlockAddress(f, b);
+                }
             }
             let init = llc::LLVMConstArray2(ptr, elems.as_mut_ptr(), elems.len() as u64);
             let g = llc::LLVMAddGlobal(m, aty, c"mim.dispatch".as_ptr());
@@ -791,9 +878,14 @@ unsafe fn indirect(f: V, d: B, builder: LLVMBuilderRef, tables: &mut HashMap<(Ve
         });
         llc::LLVMPositionBuilderBefore(builder, sw);
         let i64t = llc::LLVMInt64TypeInContext(ctx);
-        let idx = llc::LLVMBuildSub(builder, cond, llc::LLVMConstInt(ty, lo as u64, 1), c"op".as_ptr());
-        let inside = llc::LLVMBuildICmp(builder, inkwell::llvm_sys::LLVMIntPredicate::LLVMIntULT, idx, llc::LLVMConstInt(ty, span as u64, 0), c"".as_ptr());
-        let at = llc::LLVMBuildSelect(builder, inside, idx, llc::LLVMConstInt(ty, span as u64, 0), c"".as_ptr());
+        let idx = if base == 0 { cond } else { llc::LLVMBuildSub(builder, cond, llc::LLVMConstInt(ty, base as u64, 1), c"op".as_ptr()) };
+        let at = if clamp {
+            let last = llc::LLVMConstInt(ty, size as u64 - 1, 0);
+            let inside = llc::LLVMBuildICmp(builder, inkwell::llvm_sys::LLVMIntPredicate::LLVMIntULT, idx, last, c"".as_ptr());
+            llc::LLVMBuildSelect(builder, inside, idx, last, c"".as_ptr())
+        } else {
+            idx
+        };
         let at = if bits < 64 { llc::LLVMBuildZExt(builder, at, i64t, c"".as_ptr()) } else { at };
         let mut ix = [llc::LLVMConstInt(i64t, 0, 0), at];
         let slot = llc::LLVMBuildInBoundsGEP2(builder, aty, table, ix.as_mut_ptr(), 2, c"".as_ptr());
