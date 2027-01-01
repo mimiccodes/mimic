@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """How `mimic check` scales with the program and with the threads.
 
-    tools/check-scaling.py MIMIC [--lines 10000 100000] [--threads 1 2 4 8] [--runs 3]
+    tools/check-scaling.py MIMIC [--lines 10000 100000] [--threads 1 2 4 8] [--runs 3] [--env VAR=value ...]
 
 Writes programs of about so many lines made of the corpus's programs (each
 in a module of its own, the same program again under another name once they
 run out, as `corpus_program` in crates/mimic-cli/tests/golden.rs makes them;
 never bench/heldout) and checks each with `MIMIC_THREADS` set to each count:
 the best wall time of the runs, and the speed-up over one thread. Extra
-variables for the compiler can be given as VAR=value after the options.
+variables for the compiler can be given with --env.
 """
 import argparse
 import os
@@ -49,8 +49,8 @@ def main():
     ap.add_argument("mimic")
     ap.add_argument("--lines", type=int, nargs="+", default=[10000, 100000])
     ap.add_argument("--threads", type=int, nargs="+", default=[1, 2, 4, 8])
-    ap.add_argument("--runs", type=int, default=3)
-    ap.add_argument("env", nargs="*", help="VAR=value for the compiler")
+    ap.add_argument("--runs", type=int, default=5)
+    ap.add_argument("--env", nargs="*", default=[], help="VAR=value for the compiler")
     a = ap.parse_args()
     extra = dict(e.split("=", 1) for e in a.env)
     print(f"`mimic check`, best of {a.runs} wall times; {os.cpu_count()} CPUs; {' '.join(a.env) or 'no extra variables'}\n")

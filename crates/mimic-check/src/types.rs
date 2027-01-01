@@ -2149,18 +2149,18 @@ impl Infer<'_> {
     /// [`Infer::pass`] with its walks tried on all threads, giving what it
     /// gives on one. The specialisations known when a wave begins (those
     /// the wave before it found next) are walked at once, each against the
-    /// answers as they were; then taken in their order. A walk is walked
-    /// again, in its turn, when one taken before it in the wave changed an
-    /// answer it read, or when it added a tuple, shape or instance type (so
-    /// the types' ids are given out in the same order); else it gave what
-    /// walking it in its turn gives.
+    /// results as they were; then taken in their order. A walk reads of the
+    /// others only their results, so it is walked again, in its turn, only
+    /// when a result it read is no longer what it read (one taken before it
+    /// in the wave changed it), or when it added a tuple, shape or instance
+    /// type (so the types' ids are given out in the same order); else it
+    /// gave what walking it in its turn gives.
     fn pass_on_threads(&mut self) -> bool {
         let mut changed = false;
         let mut i = 0;
         let (long, slots, fields) = (LONG.with(|l| l.get()), BYTE_SLOTS.with(|b| b.borrow().clone()), BYTE_FIELDS.with(|b| b.borrow().clone()));
         while i < self.order.len() {
             let end = self.order.len();
-            let before = self.seen.clock;
             let todo: Vec<usize> = (i..end).filter(|&at| !self.skip(at)).collect();
             let this = &*self;
             let tried = mimic_syntax::par::map(&todo, |_, &at| {
@@ -2181,13 +2181,12 @@ impl Infer<'_> {
                 if self.skip(at) {
                     continue;
                 }
-                let s = &self.seen;
                 if std::env::var_os("MIMIC_DEBUG_PHASES").is_some() {
                     let st = &mut *DBG.lock().unwrap();
                     st.0 += 1;
-                    match &mine { None => st.1 += 1, Some((_, _, true)) => st.2 += 1, Some((_, acc, false)) if acc.reading.iter().any(|r| matches!(r, Read::Known(j) if s.changed_at[*j] > before)) => st.3 += 1, _ => {} }
+                    match &mine { None => st.1 += 1, Some((_, _, true)) => st.2 += 1, Some((_, acc, false)) if !self.still(acc) => st.3 += 1, _ => {} }
                 }
-                let good = mine.filter(|(_, acc, added)| !added && acc.reading.iter().all(|r| !matches!(r, Read::Known(j) if s.changed_at[*j] > before)));
+                let good = mine.filter(|(_, acc, added)| !added && self.still(acc));
                 let walked = match good {
                     Some((out, acc, _)) => Some((out, acc)),
                     None => self.walk_one(at),
@@ -2203,6 +2202,14 @@ impl Infer<'_> {
         changed
     }
 
+    /// Whether every result a walk read is still what it read.
+    fn still(&self, acc: &Acc) -> bool {
+        acc.reading.iter().all(|r| match r {
+            Read::Known(j, t) => self.specs[&self.order[*j]].ret == *t,
+            Read::New(_) => true,
+        })
+    }
+
     /// What the walk made, taken in: the specialisations it found, its
     /// answer and what it read, its messages. Returns whether the answer
     /// changed.
@@ -2215,7 +2222,7 @@ impl Infer<'_> {
             .reading
             .into_iter()
             .map(|r| match r {
-                Read::Known(j) => j,
+                Read::Known(j, _) => j,
                 Read::New(k) => self.seen.index[&k],
             })
             .collect();
@@ -2432,7 +2439,8 @@ struct Acc {
 /// A result a walk read: of a specialisation known (its index), or of one
 /// it found (not known when it began: no result yet).
 enum Read {
-    Known(usize),
+    /// (and the result read)
+    Known(usize, Ty),
     New(Key),
 }
 
@@ -2474,8 +2482,9 @@ impl Walk<'_, '_> {
         self.ensure(k.clone());
         match self.inf.seen.index.get(k) {
             Some(&i) => {
-                self.acc.reading.push(Read::Known(i));
-                self.inf.specs[k].ret
+                let t = self.inf.specs[k].ret;
+                self.acc.reading.push(Read::Known(i, t));
+                t
             }
             None => {
                 self.acc.reading.push(Read::New(k.clone()));
