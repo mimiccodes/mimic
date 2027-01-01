@@ -1,2 +1,2 @@
-c3d6e1cc v0.4.9 c7a.4xlarge
-# 0.4.10 audit: mimic check scaling on dev at c3d6e1cc (#651 merged) against the 0.4.9 release, 1-16 threads
+c3d6e1cc43dd9aa863cb5a067af784f5e83cc41f v0.4.9 c7a.4xlarge
+# 0.4.10 audit: mimic check scaling on dev at c3d6e1cc (#651 merged) against the 0.4.9 release, 1-16 threads (full commit id: checkout needs it)
