@@ -63,3 +63,11 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then echo "CPU: $(sysctl -n machdep.cpu.brand_string)"; else echo "CPU: $(lscpu | sed -n 's/^Model name: *//p')"; fi
           python3 tools/check-scaling.py target/release/mimic --threads 1 2 4 8 --env ${{ inputs.env }} | tee -a "$GITHUB_STEP_SUMMARY"
           python3 tools/check-scaling.py target/release/mimic --threads 1 2 4 8 --env MIMIC_PAR_INFER=1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Phases of the 100k-line program (1 and all threads)
+        run: |
+          python3 -c "import sys; sys.path.insert(0, 'tools'); import importlib; m = importlib.import_module('check-scaling'); open('p100k.mim', 'w').write(m.corpus_program(100000))"
+          for t in 1 4; do
+            echo "MIMIC_THREADS=$t MIMIC_PAR_INFER=1"
+            MIMIC_THREADS=$t MIMIC_PAR_INFER=1 MIMIC_DEBUG_PHASES=1 target/release/mimic check p100k.mim 2>&1 | grep -v "^par infer"
+          done
