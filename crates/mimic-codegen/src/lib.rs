@@ -2853,10 +2853,13 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// Every loop of kernel `f` but its own (over its positions, or its
-    /// rows and their columns: blocks `body`, `row` and `col`) hidden from
-    /// `irce`: its exit's test behind a `freeze` named `hold`, which `irce`
-    /// does not see through, undone by `release_loops`. A loop's exit here
-    /// is a branch back to a block before it with a phi it feeds.
+    /// rows and their columns: blocks `body`, `row` and `col`) and the
+    /// maps over `⍳ n` written out in it (`sm_body`: `⍳ ≢ n.kind ¨ (s => …
+    /// n.lo[s] …)`, a check of `s` against each other list it reads at
+    /// every step, `regex` 14% of its instructions) hidden from `irce`:
+    /// its exit's test behind a `freeze` named `hold`, which `irce` does
+    /// not see through, undone by `release_loops`. A loop's exit here is a
+    /// branch back to a block before it with a phi it feeds.
     fn hold_inner_loops(&self, f: FunctionValue<'ctx>) -> R<()> {
         use inkwell::values::{AsValueRef, BasicValue, InstructionOpcode};
         use inkwell::llvm_sys::core::{LLVMBuildFreeze, LLVMGetCondition, LLVMGetSuccessor, LLVMSetCondition};
@@ -2877,7 +2880,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 // SAFETY: a conditional branch has two successors
                 let s = unsafe { BasicBlock::new(LLVMGetSuccessor(br.as_value_ref(), k)) };
                 s.is_some_and(|s| {
-                    let own = s.get_name().to_bytes().split(|&c| c == b'.').next().is_some_and(|n| matches!(n, b"body" | b"col" | b"row"));
+                    let own = s.get_name().to_bytes().split(|&c| c == b'.').next().is_some_and(|n| matches!(n, b"body" | b"col" | b"row" | b"sm_body"));
                     !own && blocks[..=at].contains(&s)
                         && s.get_first_instruction().and_then(|i| inkwell::values::PhiValue::try_from(i).ok()).is_some_and(|p| p.get_incomings().any(|(_, from)| from == *bb))
                 })

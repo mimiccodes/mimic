@@ -527,6 +527,8 @@ impl<'ctx> Cg<'ctx, '_> {
             Tree::Scalar(v) => r0(v),
             Tree::Iota(n) => r0(n).filter(|r| r.1 >= 1).map(|(_, hi)| (0, hi - 1)),
             Tree::Leaf(v, El::I64) => self.ir_elems.get(&v.0).copied(),
+            // (a byte: 0 … 255)
+            Tree::Leaf(_, El::U8) => Some((0, 255)),
             Tree::Bin(op, a, b) => crate::range::binary(*op, self.tree_range(a), self.tree_range(b)),
             Tree::Un(mimic_syntax::ast::UnOp::Neg, a) => {
                 let (lo, hi) = self.tree_range(a)?;
@@ -550,6 +552,8 @@ impl<'ctx> Cg<'ctx, '_> {
                     _ => None,
                 };
                 let at = count.filter(|r| r.1 >= 1).map(|(_, hi)| (0, hi - 1));
+                // (over bytes: each 0 … 255)
+                let at = at.or_else(|| matches!(self.ty_of(&args[0]), Ty::Arr(El::U8, _)).then_some((0, 255)));
                 // the IR's numbers and lists it reads, with what is known of
                 // them, where the body binds none of their names again
                 let names: Vec<&str> = uses.iter().map(|(n, ..)| n.as_str()).filter(|n| *n != params[0]).collect();
@@ -2394,6 +2398,12 @@ impl<'ctx> Cg<'ctx, '_> {
                         },
                     };
                     let x = if matches!(el, El::Obj(_) | El::Str | El::Rows(_)) { self.handle_at(b, ix)? } else { self.index_fast(b, ix, bound, *el, ty)? };
+                    // (the range of its numbers, for a dispatch on it)
+                    if *el == El::I64
+                        && let (V::I(n), Some(&r)) = (x, self.ir_elems.get(&v.0))
+                    {
+                        crate::dispatch::mark_range(inkwell::values::AsValueRef::as_value_ref(&n), r);
+                    }
                     // a record kept in registers: read into them
                     if matches!(i.ty, mimic_ir::Ty::Agg(_)) {
                         self.as_ty(x, ty, "element")?
