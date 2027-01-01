@@ -90,7 +90,7 @@ fn run_fixtures() {
             let got = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             if !out.status.success() || got != want || stderr.contains("leak") {
-                failures.push(format!("{} {profile:?} {env:?}\n--- want\n{want}--- got\n{got}--- stderr\n{stderr}", f.display()));
+                failures.push(format!("{} {profile:?} {env:?} ({})\n--- want\n{want}--- got\n{got}--- stderr\n{stderr}", f.display(), out.status));
             }
         }
     }
@@ -718,14 +718,46 @@ fn corpus_program(lines: usize) -> String {
     out
 }
 
+/// The CPU time (user and system, seconds) `c` took to run, and whether it
+/// succeeded: the work it did, whatever else the machine was doing.
+fn cpu_time(mut c: Command) -> (bool, f64) {
+    let child = c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        let mut status = 0;
+        // SAFETY: a rusage is plain data, filled by wait4 for our own child
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
+        assert_eq!(r, pid, "wait4");
+        drop(child);
+        let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
+        (libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, secs(ru.ru_utime) + secs(ru.ru_stime))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::FILETIME;
+        let mut child = child;
+        let ok = child.wait().unwrap().success();
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: the child's handle stays open until `child` is dropped, below
+        let r = unsafe { windows_sys::Win32::System::Threading::GetProcessTimes(child.as_raw_handle() as _, &mut created, &mut exited, &mut kernel, &mut user) };
+        assert!(r != 0, "GetProcessTimes");
+        let secs = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 * 1e-7;
+        (ok, secs(kernel) + secs(user))
+    }
+}
+
 /// Checking time grows about as the program does: a program of 10,000
 /// lines checks in at most 12 times the time of one of 1,000 (about 5
 /// times when this was written, 10 before type inference stopped walking
-/// every function in each of its rounds). On one thread
-/// (`MIMIC_THREADS=1`): the work is what grows. Each size's time is the
-/// fastest of five runs, the two sizes taken in turns, so a stretch of load
-/// from the tests running beside it (on a 3-core CI runner the 10,000 lines
-/// took 0.41 to 0.80 s in a run, 0.10 to 0.14 s alone) falls on both.
+/// every function in each of its rounds). The work is what grows: the CPU
+/// time of a check on one thread (`MIMIC_THREADS=1`), the fastest of five,
+/// the two sizes taken in turns. (Wall time depended on the tests running
+/// beside it: on a 3-core CI runner the 10,000 lines took 0.41 to 0.80 s in
+/// a run, 0.10 to 0.14 s alone.)
 #[test]
 fn check_time_grows_linearly() {
     let dir = std::env::temp_dir().join(format!("mimic-scaling-{}", std::process::id()));
@@ -741,15 +773,19 @@ fn check_time_grows_linearly() {
     let mut best = [f64::INFINITY; 2];
     for _ in 0..5 {
         for (k, (lines, f)) in files.iter().enumerate() {
-            let t = std::time::Instant::now();
-            let out = mimic().env("MIMIC_THREADS", "1").arg("check").arg(f).output().unwrap();
-            assert!(out.status.success(), "{lines} lines: {}", String::from_utf8_lossy(&out.stderr));
-            best[k] = best[k].min(t.elapsed().as_secs_f64());
+            let mut c = mimic();
+            c.env("MIMIC_THREADS", "1").arg("check").arg(f);
+            let (ok, t) = cpu_time(c);
+            if !ok {
+                let out = mimic().env("MIMIC_THREADS", "1").arg("check").arg(f).output().unwrap();
+                panic!("{lines} lines: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            best[k] = best[k].min(t);
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();
     let [small, large] = best;
-    assert!(large <= 12.0 * small, "10,000 lines took {large:.2} s, {:.1} times the {small:.2} s of 1,000 (at most 12)", large / small);
+    assert!(large <= 12.0 * small, "10,000 lines took {large:.2} s of CPU, {:.1} times the {small:.2} s of 1,000 (at most 12)", large / small);
 }
 
 /// Checking on many threads says what it says on one, in the same order:
