@@ -743,6 +743,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     } else {
                         status("Checked", format!("`{name}`: no errors ({nfiles} file(s), {} function(s))", p.fns.len()));
                     }
+                    // (the process ends here: the program's tree is not
+                    // freed, one node after another, first)
+                    std::mem::forget(p);
                     if copies {
                         return match copies_report(file.as_deref(), emit_json) {
                             Ok(c) => Ok(c),
