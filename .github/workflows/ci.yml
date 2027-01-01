@@ -53,8 +53,13 @@ jobs:
         with:
           platform: ${{ matrix.platform }}
 
+      # mimic and the golden tests' executable in one build (the tests'
+      # build gives its own target/release/mimic, the one every job below
+      # runs; it used to follow a plain `cargo build --release`, which it
+      # built again; the tests' executable is found by what cargo reports:
+      # its name has a hash in it)
       - name: Build
-        run: cargo build --release
+        run: cargo test --release --no-run --test golden --message-format=json-render-diagnostics > tests.json
 
       # the runtime prebuilt for this system, beside mimic as in a release
       # (the tests below then build with it, as a user's first build does)
@@ -72,11 +77,6 @@ jobs:
           if ls "$home/cache/runtime" | grep -q '^sources-'; then
             echo "error: the runtime was compiled from source, not taken from mimic-runtime.tar.gz" >&2; exit 1
           fi
-
-      # (the golden tests' executable is found by what cargo reports: its
-      # name has a hash in it)
-      - name: Build the tests
-        run: cargo test --release --no-run --test golden --message-format=json-render-diagnostics > tests.json
 
       - name: Collect
         run: |

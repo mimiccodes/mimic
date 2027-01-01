@@ -74,6 +74,43 @@ fn runs_alone(src: &str) -> bool {
     ["time::clock", "time::sleep", "time::now", "usleep", "thread", "tcp::", "udp::", "http::", "ws::", "tls::", "listen("].iter().any(|w| src.contains(w))
 }
 
+/// The run fixtures this CI shard runs (MIMIC_SHARD=k/n), shared by their
+/// time: tests/fixtures/slow-fixtures.txt lists the slow ones (seconds, a
+/// name), the others count as 8 s; those that run alone count whole, the
+/// others a quarter (they run four at a time). Longest first, each goes to
+/// the shard with the least so far: the same split on every machine.
+fn shard_by_time(items: Vec<PathBuf>) -> Vec<PathBuf> {
+    let Some((k, n)) = std::env::var("MIMIC_SHARD").ok().and_then(|s| {
+        let (k, n) = s.split_once('/')?;
+        Some((k.parse::<usize>().ok()?, n.parse::<usize>().ok()?))
+    }) else {
+        return items;
+    };
+    assert!(n > 0 && k < n, "MIMIC_SHARD is k/n with k < n");
+    let listed = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/slow-fixtures.txt")).unwrap_or_default();
+    let secs: std::collections::HashMap<&str, f64> = listed.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).filter_map(|(s, name)| Some((name.trim(), s.parse().ok()?))).collect();
+    let mut cost: Vec<(f64, PathBuf)> = items
+        .into_iter()
+        .map(|f| {
+            let s = f.file_stem().and_then(|s| secs.get(&*s.to_string_lossy()).copied()).unwrap_or(8.0);
+            let alone = runs_alone(&std::fs::read_to_string(&f).unwrap_or_default());
+            (if alone { s } else { s / 4.0 }, f)
+        })
+        .collect();
+    cost.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut load = vec![0.0f64; n];
+    let mut mine = Vec::new();
+    for (c, f) in cost {
+        let to = (0..n).min_by(|&a, &b| load[a].total_cmp(&load[b]).then(a.cmp(&b))).unwrap();
+        load[to] += c;
+        if to == k {
+            mine.push(f);
+        }
+    }
+    mine.sort();
+    mine
+}
+
 /// How many fixtures run at once: MIMIC_FIXTURE_JOBS, else one per core.
 fn fixture_jobs() -> usize {
     std::env::var("MIMIC_FIXTURE_JOBS").ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
@@ -127,7 +164,7 @@ fn run_pooled(items: Vec<PathBuf>, alone: impl Fn(&Path) -> bool, each: impl Fn(
 fn run_fixtures() {
     // (one fixture per core at a time, those that depend on time, threads or
     // the network alone after them: each run sees the environment it did)
-    let failures = run_pooled(shard(fixtures("run")), |f| runs_alone(&std::fs::read_to_string(f).unwrap_or_default()), |f| {
+    let failures = run_pooled(shard_by_time(fixtures("run")), |f| runs_alone(&std::fs::read_to_string(f).unwrap_or_default()), |f| {
         let mut failures = Vec::new();
         // (profile, env): the third run forces every kernel through the thread pool, one element
         // per chunk, with the leak check on. The last runs everything natively:
