@@ -620,6 +620,13 @@ struct Builder {
 
 } // namespace
 
+// ELF: constructors (llvm.global_ctors) in `.init_array`, as Clang puts
+// them, not `.ctors`, which LLD does not run (`mimic test --coverage`
+// registers its counters from one).
+extern "C" void mimic_use_init_array(LLVMTargetMachineRef tmref) {
+    reinterpret_cast<llvm::TargetMachine *>(tmref)->Options.UseInitArray = 1;
+}
+
 // Write an object file whole: beside it first, flushed to the disk, its
 // size checked, then put in place. `keep_first`: an object already there
 // (another build's, the same bytes) stays, never replaced, as a macOS
@@ -682,6 +689,17 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
     *names = nullptr;
     if (unsupported(M))
         return 2;
+    // (a small module, as a one-line program's, is quicker to compile as one
+    // object than to cut, hash and look up: MIN instructions at least,
+    // MIMIC_OBJECT_MIN)
+    {
+        const char *me = std::getenv("MIMIC_OBJECT_MIN");
+        uint64_t min = me ? std::strtoull(me, nullptr, 10) : 8000, n = 0;
+        for (llvm::Function &F : M)
+            n += F.getInstructionCount();
+        if (n < min)
+            return 2;
+    }
     auto fail = [&](const std::string &m) {
         std::snprintf(err, errlen, "%s", m.c_str());
         return 1;

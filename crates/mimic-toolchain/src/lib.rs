@@ -16,6 +16,7 @@ use std::ffi::{CString, c_char, c_int};
 
 unsafe extern "C" {
     fn mimic_split_codegen(module: *mut std::ffi::c_void, tm: *mut std::ffi::c_void, n: c_int, threads: c_int, paths: *const *const c_char, err: *mut c_char, errlen: usize) -> c_int;
+    fn mimic_use_init_array(tm: *mut std::ffi::c_void);
     fn mimic_cached_codegen(
         module: *mut std::ffi::c_void,
         tm: *mut std::ffi::c_void,
@@ -315,6 +316,16 @@ pub fn profdata_merge(inputs: &[std::path::PathBuf], out: &std::path::Path) -> R
         return Err(format!("merging the profile: {msg}"));
     }
     Ok(())
+}
+
+/// Constructors in `.init_array` on ELF, as Clang makes them, not `.ctors`
+/// (LLVM's default for a target machine made through its C API), which LLD
+/// does not run.
+///
+/// # Safety
+/// `tm` must be a live LLVMTargetMachineRef, not used elsewhere meanwhile.
+pub unsafe fn use_init_array(tm: *mut std::ffi::c_void) {
+    unsafe { mimic_use_init_array(tm) }
 }
 
 /// Machine code cached per function (see mimic_cached_codegen in

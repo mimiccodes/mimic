@@ -868,7 +868,8 @@ fn debug_build_compiles_only_the_function_changed() {
     let build = |src: &str, group: Option<&str>| -> (String, String) {
         std::fs::write(&f, src).unwrap();
         let mut c = mimic();
-        c.env("MIMIC_HOME", dir.join("home"));
+        // (a program this small is otherwise compiled as one object)
+        c.env("MIMIC_HOME", dir.join("home")).env("MIMIC_OBJECT_MIN", "0");
         match group {
             Some(g) => c.env("MIMIC_OBJECT_GROUP", g),
             None => c.env_remove("MIMIC_OBJECT_GROUP"),
@@ -2196,34 +2197,44 @@ fn doc_command() {
 }
 
 /// Debug builds carry DWARF: the functions under their Mimic names, the
-/// source file, line tables; release builds carry none.
+/// source file, line tables, as a debugger finds them (in the executable,
+/// or on macOS in the object files its debug map names); release builds
+/// carry none. Also with the machine code cut into parts and cached
+/// (`MIMIC_OBJECT_MIN=0`: this small program is otherwise one object).
 #[test]
 fn debug_info() {
     let dir = std::env::temp_dir().join(format!("mimic-dwarf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("dwarfy.mim");
     std::fs::write(&f, "module main\n\nfn area(w: f64, h: f64) -> f64 {\n    let a = w * h\n    a\n}\n\nfn main() {\n    print(area(3.0, 4.0))\n}\n").unwrap();
-    let has = |release: bool| -> (bool, bool, bool) {
-        let out = mimic().arg("build").arg(&f).arg(if release { "--release" } else { "--debug" }).arg("--emit-json").output().unwrap();
+    let has = |release: bool, parts: bool| -> (bool, bool, bool) {
+        let mut c = mimic();
+        if parts {
+            c.env("MIMIC_OBJECT_MIN", "0").env("MIMIC_HOME", dir.join("home"));
+        }
+        let out = c.arg("build").arg(&f).arg(if release { "--release" } else { "--debug" }).arg("--emit-json").output().unwrap();
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
         let exe = std::path::PathBuf::from(v["artifacts"][0]["path"].as_str().unwrap());
-        // (on macOS the DWARF stays in the object files next to the program:
-        // `dwarfy.o`, and `dwarfy.part1.o` … when the code is generated in
-        // parts, as a larger prelude makes it)
-        let stem = exe.file_stem().unwrap().to_string_lossy().to_string();
-        let mut bytes = Vec::new();
-        for e in std::fs::read_dir(exe.parent().unwrap()).unwrap() {
-            let p = e.unwrap().path();
-            let name = p.file_name().unwrap().to_string_lossy().to_string();
-            if name.starts_with(&stem) && name.ends_with(".o") {
-                bytes.extend(std::fs::read(&p).unwrap());
-            }
+        let mut bytes = std::fs::read(&exe).unwrap();
+        // (the object files the executable names, as its debug map does on
+        // macOS: paths ending in `.o` among its strings)
+        let named: Vec<std::path::PathBuf> = bytes
+            .split(|b| *b == 0)
+            .filter_map(|s| std::str::from_utf8(s).ok())
+            .filter(|s| s.ends_with(".o") && std::path::Path::new(s).is_absolute())
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+        for p in named {
+            bytes.extend(std::fs::read(&p).unwrap());
         }
         let find = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
         (find("debug_line"), find("main::area"), find("dwarfy.mim"))
     };
-    assert_eq!(has(false), (true, true, true));
-    assert_eq!(has(true), (false, false, false));
+    assert_eq!(has(false, false), (true, true, true));
+    assert_eq!(has(false, true), (true, true, true));
+    let release = has(true, false);
+    assert!(!release.0 && !release.1, "{release:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

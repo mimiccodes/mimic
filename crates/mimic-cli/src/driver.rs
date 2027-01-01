@@ -1532,6 +1532,7 @@ pub fn plan(input: &Input, program: &Program) -> Result<Vec<mimic_codegen::Decis
             tests: false,
             split: None,
             object_cache: None,
+            tune: None,
             runtime_bc: None,
             pgo: None,
         },
@@ -2419,6 +2420,8 @@ fn codegen_and_link(
             // unoptimised: `mimic run`, debug builds)
             // (executables only: a library's objects go into its archive
             // as they are, the program's local names made global in them)
+            // (constructors in `.init_array` on ELF, as Clang makes them)
+            tune: Some(mimic_toolchain::use_init_array),
             object_cache: (target.name.is_none() && is_exe && !debug_disabled("object-cache")).then(|| (mimic_toolchain::cached_codegen as mimic_codegen::CachedFn, packages::cache_dir().join("objects"))),
             runtime_bc: runtime_bc.clone(),
             pgo: (profile.instrument || pgo_use.is_some()).then(|| mimic_codegen::Pgo {

@@ -5,6 +5,7 @@ Added
 Changed
 - Debug builds on Linux link with mold when it is installed, else with the LLD inside `mimic`, instead of the system's linker (which is used again if they fail). Release builds link as before.
 - Debug builds on arm64 (Apple silicon, arm64 Linux and Windows) choose machine instructions with LLVM's fast instruction selector, as on x86-64, not GlobalISel: 7% less work to build the generated 10,000-line program. Release builds are unchanged.
+- Constructors in code Mimic makes for Linux go in `.init_array`, as Clang puts them, not `.ctors`, which LLD does not run: `mimic test --coverage` linked by LLD counted nothing.
 - The names a rewrite of glyphs gives the values it binds are counted within each function, not across the program: since checking runs on all threads, they differed from one build to the next, and so did the debug information of the functions holding them.
 
 Gaps

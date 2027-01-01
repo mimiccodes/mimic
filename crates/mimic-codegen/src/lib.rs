@@ -121,6 +121,9 @@ pub struct Settings {
     /// compiles only the functions whose code changed since a build made
     /// the others' objects. `None`: every function compiled.
     pub object_cache: Option<(CachedFn, std::path::PathBuf)>,
+    /// Settings of the target machine the C API cannot set (as
+    /// `LLVMTargetMachineRef`; the toolchain's use_init_array).
+    pub tune: Option<unsafe fn(*mut std::ffi::c_void)>,
     /// A test build: a `main` that lists and runs the program's tests
     /// (`test "…" { }`; see mim_test_main) instead of `main::main`.
     pub tests: bool,
@@ -361,6 +364,10 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     let tm = target
         .create_target_machine_from_options(&triple, opts)
         .ok_or_else(|| format!("LLVM cannot create a target machine for `{}`", triple.as_str().to_string_lossy()))?;
+    if let Some(tune) = settings.tune {
+        // SAFETY: a live target machine, used by nothing else yet
+        unsafe { tune(tm.as_mut_ptr() as *mut std::ffi::c_void) };
+    }
 
     let ctx = Context::create();
     let module = ctx.create_module(&p.root_package);
