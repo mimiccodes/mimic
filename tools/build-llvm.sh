@@ -7,6 +7,9 @@
 #   JOBS=4 NICE=19 tools/build-llvm.sh  # gentler on the machine (the default)
 #   GENERATOR=Ninja tools/build-llvm.sh # with Ninja (faster; CI)
 #   CLEAN=1 tools/build-llvm.sh         # delete the build tree afterwards (disk)
+#   TOOLS=0 tools/build-llvm.sh         # only the libraries, headers and
+#                                       # llvm-config: what mimic links (CI's
+#                                       # slower machines, within 6 hours)
 #
 # Result: $MIMIC_DEPS/llvm-23.1.4 (point LLVM_SYS_231_PREFIX at it).
 set -eu
@@ -34,7 +37,10 @@ if [ ! -d "$SRC/libc" ]; then
     mv "$SRC.part" "$SRC"
 fi
 
-cmake -S "$SRC/llvm" -B "$BUILD" -G "$GENERATOR" \
+# (TOOLS=0: no LLVM, Clang or LLD programs; mimic links only the libraries)
+set --
+[ "${TOOLS:-1}" = 0 ] && set -- -DLLVM_BUILD_TOOLS=OFF -DCLANG_BUILD_TOOLS=OFF -DLLVM_INCLUDE_UTILS=OFF
+cmake -S "$SRC/llvm" -B "$BUILD" -G "$GENERATOR" "$@" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$OUT" \
     -DLLVM_ENABLE_PROJECTS="clang;lld" \
@@ -52,6 +58,12 @@ cmake -S "$SRC/llvm" -B "$BUILD" -G "$GENERATOR" \
 
 nice -n "$NICE" cmake --build "$BUILD" -j "$JOBS"
 cmake --install "$BUILD"
+if [ "${TOOLS:-1}" = 0 ]; then
+    # llvm-config is a tool too: built and placed by hand
+    nice -n "$NICE" cmake --build "$BUILD" -j "$JOBS" --target llvm-config
+    mkdir -p "$OUT/bin"
+    cp "$BUILD/bin/llvm-config" "$OUT/bin/"
+fi
 [ "${CLEAN:-0}" = 1 ] && rm -rf "$BUILD" "$SRC"
 echo "llvm: $OUT"
 # make it the LLVM this repository builds against (.cargo/config.toml)
