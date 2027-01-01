@@ -447,9 +447,10 @@ static int place_parts(llvm::Module &M, int count, const std::unordered_set<llvm
 
 // Part `k` of a module parsed whole (see mimic_split_codegen): what other
 // parts define becomes a declaration of it, and the lists every part would
-// otherwise repeat (constructors, `llvm.used`) keep only what is defined
-// here (constructors: part 0). Taking code out keeps the order of the uses
-// left, so each function is compiled as in the whole module.
+// otherwise repeat (constructors, `llvm.used`, the module's assembly) keep
+// only what is defined here (constructors and assembly: part 0). Taking
+// code out keeps the order of the uses left, so each function is compiled
+// as in the whole module.
 static void cut_part(llvm::Module &P, int k, const std::unordered_map<std::string, int> &part) {
     auto mine = [&](const llvm::GlobalValue &G) {
         auto it = part.find(G.getName().str());
@@ -483,6 +484,9 @@ static void cut_part(llvm::Module &P, int k, const std::unordered_map<std::strin
             G.eraseFromParent();
         }
     }
+    // (the module's own assembly, which defines symbols, in part 0 alone)
+    if (k != 0)
+        P.removeModuleInlineAsm();
     for (llvm::Function &F : P)
         if (!F.isDeclaration() && !mine(F)) {
             F.deleteBody();
