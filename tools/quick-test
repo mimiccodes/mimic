@@ -87,7 +87,7 @@ if has '^(crates|runtime)/'; then
         add $(ls tests/fixtures/run tests/fixtures/fail 2>/dev/null | grep -F "$stem" | grep '\.mim$' | sed 's/\.mim$//' | head -3)
     done
     # and the basics
-    add basics closures collections generics maps strings text_format records_match
+    add basics collections strings records_match
 fi
 add $(tr ',' ' ' <<< "${QUICK_TEST_FIXTURES:-}")
 if [ "${#names[@]}" -gt 0 ]; then

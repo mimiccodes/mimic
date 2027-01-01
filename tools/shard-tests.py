@@ -8,7 +8,7 @@ The tests that go through the fixtures (SPLIT) run in every shard with
 MIMIC_SHARD=K/N in the environment, each over its own share of the fixtures;
 every other test runs in the one shard its place in the sorted list gives it
 (the slow ones listed in HEAVY first, so they land in different shards).
-The tests in ALONE (they time themselves) run first, one at a time, with
+The tests in ALONE (their verdict depends on time or load) run first, one at a time, with
 nothing else running. Exit status 0 when every test of the shard passed.
 """
 import os
@@ -17,8 +17,8 @@ import sys
 
 SPLIT = ["fail_fixtures", "net_fixtures", "run_fixtures"]
 # the long-running tests, spread over the shards before the rest
-# the tests whose verdict depends on time: run alone, before the others
-ALONE = ["check_time_grows_linearly"]
+# the tests whose verdict depends on time or load: alone, before the others
+ALONE = ["check_time_grows_linearly", "websocket_scale"]
 HEAVY = ["wasi_fixtures", "websocket_scale", "every_backend_compiles", "language_server", "c_import_sqlite", "abi_conformance", "http_keep_alive", "web_pages"]
 
 
