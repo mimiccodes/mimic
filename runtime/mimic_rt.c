@@ -224,6 +224,24 @@ enum { TY_SIZED = 64, TY_SIZEDVEC = 96 };
 static void park_forever(void);
 static void stop_in_order(void);
 
+/* Where the failure on its way happened (`src/main.mim:4`): compiled code
+ * calls mim_at_fail just before it reports a failure (in the cold block, so
+ * the checks cost nothing more), release builds too. One per thread: a
+ * parallel pass's chunks fail in their own places. */
+#if MIM_THREADS
+static _Thread_local const char *t_fail_at;
+#else
+static const char *t_fail_at;
+#endif
+/* (both go inside the compiled code's stubs of failures: no function of
+ * their own in the program, which would change how its machine code is
+ * split into parts, shim.cpp) */
+__attribute__((always_inline)) void mim_at_fail(const char *at) { t_fail_at = at; }
+__attribute__((always_inline)) void mim_panic_at(const char *msg, const char *at) {
+    if (at) t_fail_at = at;
+    mim_panic(msg);
+}
+
 void mim_panic(const char *msg) {
     /* in a parallel pass: the stop of the lowest chunk is the one reported */
     stop_in_order();
@@ -232,7 +250,10 @@ void mim_panic(const char *msg) {
     static int panicking = 0;
     if (__atomic_exchange_n(&panicking, 1, __ATOMIC_ACQ_REL)) park_forever();
     fflush(stdout);
-    fprintf(stderr, "mimic panic: %s\n", msg);
+    if (t_fail_at)
+        fprintf(stderr, "mimic panic: %s: %s\n", t_fail_at, msg);
+    else
+        fprintf(stderr, "mimic panic: %s\n", msg);
     exit(101);
 }
 
@@ -1306,14 +1327,20 @@ static void prof_dump(void) {
             for (int k = 0; k < g_prof[i].depth && used < cap / 2; k++) {
                 uint64_t pc = g_prof[i].pc[k];
                 dl_info di;
-                if (!pc || !addr_of((void *)(uintptr_t)pc, &di) || di.fbase == base || !di.sname) continue;
+                /* (outside the program, named or not: a library's code
+                 * without a symbol is said to be that library's, not taken
+                 * for the program's last symbol) */
+                if (!pc) continue;
+                int known = addr_of((void *)(uintptr_t)pc, &di);
+                if (known && di.fbase == base) continue;
+                if (!known) di.fname = di.sname = NULL;
                 uint64_t h = (pc * 0x9E3779B97F4A7C15ull) & (uint64_t)(cap - 1);
                 while (seen[h] && seen[h] != pc) h = (h + 1) & (uint64_t)(cap - 1);
                 if (seen[h]) continue;
                 seen[h] = pc;
                 used++;
                 const char *lib = di.fname ? strrchr(di.fname, '/') : NULL;
-                fprintf(f, "sym %llx %s %s\n", (unsigned long long)pc, lib ? lib + 1 : "?", di.sname);
+                fprintf(f, "sym %llx %s %s\n", (unsigned long long)pc, lib ? lib + 1 : "?", di.sname ? di.sname : "?");
             }
         free(seen);
     }
@@ -5636,19 +5663,22 @@ static int64_t multi_offset(mim_val *xs, mim_val *t, int *nidx, int64_t *cell) {
  * filtered list would give */
 /* compiled `m[i, j]` of an array of rank 2 or more: index i of dimension k
  * (of length d) out of bounds, the message the runtime's indexing gives */
-void mim_dim_fail(int64_t i, int64_t k, int64_t d) {
+void mim_dim_fail(int64_t i, int64_t k, int64_t d, const char *at) {
+    if (at) t_fail_at = at;
     char buf[160];
     snprintf(buf, sizeof buf, "index %lld out of bounds for dimension %d of length %lld", (long long)i, (int)k, (long long)d);
     mim_panic(buf);
 }
 
-void mim_bounds_fail(int64_t i, int64_t len) {
+void mim_bounds_fail(int64_t i, int64_t len, const char *at) {
+    if (at) t_fail_at = at;
     char buf[128];
     snprintf(buf, sizeof buf, "index %lld out of bounds for length %lld", (long long)i, (long long)len);
     mim_panic(buf);
 }
 
-void mim_index_fail(mim_val *xs, int64_t i) {
+void mim_index_fail(mim_val *xs, int64_t i, const char *at) {
+    if (at) t_fail_at = at;
     need(xs, "index");
     if (xs->rank == 1 && (i < 0 || i >= xs->len)) {
         char buf[128];
@@ -6175,7 +6205,7 @@ void mim_set_index(mim_val **slot, mim_val *i, mim_val *v) {
  * Mimic IR: xs owned, changed in place when held once (else a copy, its
  * handles retained), v owned and stored as it is; the list out */
 mim_val *mim_put_handle_own(mim_val *xs, int64_t i, mim_val *v) {
-    if (xs->rank != 1 || i < 0 || i >= xs->len) mim_index_fail(xs, i);
+    if (xs->rank != 1 || i < 0 || i >= xs->len) mim_index_fail(xs, i, NULL);
     if (__atomic_load_n(&xs->rc, __ATOMIC_ACQUIRE) > 1) {
         mim_val *c = copy_whole(xs);
         mim_release(xs);

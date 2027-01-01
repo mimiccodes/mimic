@@ -208,6 +208,7 @@ impl<'ctx> Cg<'ctx, '_> {
         pts.push(self.ctx.bool_type().vec_type(lanes()).into());
         self.lambdas += 1;
         let f = self.module.add_function(&format!("_mimic_simd_lambda_{}", self.lambdas), self.vty(rt)?.fn_type(&pts, false), Some(Linkage::Internal));
+        self.name_made_fn(f, self.cur_fn);
         let names = vec![(params[0].clone(), lpts[0])];
         CAPS.with(|c| *c.borrow_mut() = (caps.iter().map(|(n, _)| n.clone()).collect(), Vec::new()));
         let ok = self.simd_body(f, &spec, &names, caps, rt, None, Body::Expr(body), 0);

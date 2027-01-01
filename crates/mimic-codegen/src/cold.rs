@@ -64,7 +64,7 @@ unsafe fn has(f: LLVMValueRef, k: u32) -> bool {
 /// The module's cold functions (see the module's comment). `runtime`: the
 /// names of the functions the runtime's bitcode defined.
 pub(crate) fn cold(m: LLVMModuleRef, runtime: &HashSet<String>) -> Vec<LLVMValueRef> {
-    let k_always = kind("alwaysinline");
+    let (k_always, k_optnone) = (kind("alwaysinline"), kind("optnone"));
     // SAFETY: walking a live module that nothing changes meanwhile
     unsafe {
         let mut fns = Vec::new();
@@ -218,7 +218,9 @@ pub(crate) fn cold(m: LLVMModuleRef, runtime: &HashSet<String>) -> Vec<LLVMValue
         for (i, &f) in fns.iter().enumerate() {
             // (`main` stays: what LLVM proves of the whole program, such as
             // a global only `main` uses made its own, starts from it)
-            if has(f, k_always) || name_of(f) == "main" {
+            // (nor one that asks to stay as it is, `optnone`: the
+            // runtime's crash report, mimic_own.c; `hold` would take it off)
+            if has(f, k_always) || has(f, k_optnone) || name_of(f) == "main" {
                 continue;
             }
             if !hot[i] {

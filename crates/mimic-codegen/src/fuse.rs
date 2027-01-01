@@ -1569,7 +1569,7 @@ impl<'ctx> Cg<'ctx, '_> {
             while let Some(x) = i {
                 // (intrinsics, and the failures that end the program, aside)
                 let callee = x.get_num_operands().checked_sub(1).and_then(|k| x.get_operand(k)).and_then(|o| o.value()).filter(|v| v.is_pointer_value()).map(|v| v.into_pointer_value().get_name().to_bytes().to_vec());
-                let quiet = callee.as_deref().is_some_and(|n| n.starts_with(b"llvm.") || n.ends_with(b"_fail") || n == b"mim_panic");
+                let quiet = callee.as_deref().is_some_and(|n| n.starts_with(b"llvm.") || n.ends_with(b"_fail") || n == b"mim_panic" || n == b"mim_panic_at");
                 if x.get_opcode() == inkwell::values::InstructionOpcode::Call && !quiet {
                     return true;
                 }
@@ -4882,7 +4882,7 @@ fn fn_reads_only<'ctx>(m: &inkwell::module::Module<'ctx>, f: FunctionValue<'ctx>
                         // and scattered stores)
                         !(intr.starts_with("mem") || intr.contains("store") || intr.contains("scatter"))
                     } else {
-                        matches!(gn.as_str(), "mim_index_fail" | "mim_panic") || fn_reads_only(m, g, seen, depth - 1)
+                        matches!(gn.as_str(), "mim_index_fail" | "mim_panic" | "mim_panic_at" | "mim_at_fail") || fn_reads_only(m, g, seen, depth - 1)
                     };
                     if !fine {
                         return false;

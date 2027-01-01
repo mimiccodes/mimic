@@ -1,0 +1,15 @@
+Added
+- A panic says where it happened, in release builds too: `mimic panic: src/main.mim:12: index 5 out of bounds for length 3`, with the values involved as before (the index and the length, the divisor's zero, the text given to `panic`). The place costs nothing while the program runs: each check calls a small function of its own place, with the arguments it always had, in code that only runs when the program stops.
+- A crash the program cannot report itself names what happened and the function it happened in, on macOS and Linux: `mimic: the program crashed: a stack overflow (a recursion too deep?), in main::down` (a stack overflow was a bare SIGBUS or SIGSEGV), and a bad memory access with its address.
+- Every frame of a profile is named. The code the compiler makes inside a function is named after it and its line: a lambda or an `¨`'s body `main::scale::lambda@12` (was `_mimic_lambda_3`, its time given to the runtime), a fused loop `main::scale::kernel@14`; `mimic profile --json` gives them as `part`, with their own line as `location`. Library code without a symbol is said to be that library's (it was taken for the program's last symbol, `end`). The JSON's new `unnamed` lists any frame left without a name; CI profiles the corpus on Linux and fails on one (`tools/profile-names.py`).
+- `mimic explain E0401` (or `mimic explain unresolved-name`): its whole text is checked against a golden file, and the docs say it is the manual's page for the code.
+
+Fixed
+- On Windows, `mimic run` of a program that crashed (a stack overflow, an access violation) exited with status 0, a success: the exception's code did not fit an exit status and was clamped to 0. It exits with 1 now. A crash on Windows also keeps room on the stack to say so when it is the stack that ran out.
+
+Gaps
+- set gaps | The profiler puts 18–34% of the time in an unnamed runtime frame `end` | ✅ 0.4.10 (crashes-0410): library code without a symbol is named as that library's, no longer as the program's last symbol; CI profiles the corpus and fails on an unnamed frame
+- set gaps | The profiler in editors: time beside each function, a flame graph | later (the data is there: `mimic profile --json` names every function, lambda and kernel with its file and line; the VS Code extension's inline view is its own work)
+- add gaps | Tools (the Workbench, 0.3) and Windows speed (0.2.9) | A panic did not say where it happened, in debug or release builds | ✅ `file:line: message` with the values, release builds too | 0.4.10 (crashes-0410)
+- add gaps | Tools (the Workbench, 0.3) and Windows speed (0.2.9) | A crash from a signal (a bad memory access, a stack overflow) names its function but not its file and line; on Windows not even its function | the function (macOS, Linux); `mimic lldb` for the line | later (the line table read at the crash)
+- add gaps | Tools (the Workbench, 0.3) and Windows speed (0.2.9) | A profile gives time per function, lambda and kernel, not per line | `mimic profile --json` with each one's file and line | later (profiling builds with line tables, samples mapped to lines)

@@ -25,8 +25,8 @@ Functions (self: time in the function and the runtime calls it makes; total: wit
                  bench/tree/main.mim:8
  30.5%  60.6%  main::main                             ⇶ fused
                  bench/tree/main.mim:19
- 11.3%  60.6%  main::main (kernel)                    ⇶ fused
-                 bench/tree/main.mim:19
+ 11.3%  60.6%  main::main::kernel@21                  ⇶ fused
+                 bench/tree/main.mim:21
   8.4%   8.4%  main::check                            ∥ parallel
                  bench/tree/main.mim:12
 
@@ -54,7 +54,7 @@ Memory
 ## Reading the report
 
 * **self** is the share of the CPU time spent in a function, counting the runtime functions it calls (allocation, freeing, sorting) as its own: they are what its code asked for. **total** adds the Mimic functions it calls.
-* **(kernel)** is a fused loop made from the function's array expressions; **(task)** is a call of the function run by fork-join on another core. A parallel loop's time on the worker threads counts for the function that started the loop.
+* Code the compiler made inside a function is named after it and the line it comes from: **`::kernel@21`** is a fused loop made from the function's array expressions at line 21, **`::lambda@12`** a lambda (or the body of an `¨`) at line 12, **`::task`** a call of the function run by fork-join on another core. Library code without a symbol shows as `code in libfoo.so without a symbol`; no frame is left without a name (the JSON's `unnamed` lists any that is). A parallel loop's time on the worker threads counts for the function that started the loop.
 * **where it runs** lists the compiler's decisions about the function: `∥ parallel`, `∥ net`, `⇶ fused`, `≋ SIMD`, `▣ GPU`, `◷ task`, `→ in order`. "one core, in order" means there was nothing to split. `mimic why NAME` gives the reason for each, and what would change it.
 * **Inside the runtime and the system** shows the runtime's and the system's own functions that took the time, as a hint: a lot of `alloc` and `release_all` means many small values are made and dropped; `radix_scatter` is sorting.
 * **Cores** shows, for every thread the runtime started, the share of its time it was working rather than waiting for work. A function marked `∥ parallel` with idle workers has too little work per call, or waits on a part that runs in order.
