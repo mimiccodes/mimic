@@ -422,6 +422,71 @@ fn verify_opt_names_a_wrong_narrowing() {
     assert!(!broken.status.success() && err.contains("--verify-opt: byte narrowing") && err.contains("main::main`") && err.contains("line 5"), "{err}");
 }
 
+/// A crash says where it happened, in debug and release builds: a panic
+/// as `file:line: message` with the values (the index and the length, the
+/// message given to `panic`), a stack overflow with the function it was in.
+#[test]
+fn crash_messages() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-crash-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "oob.mim",
+            "module main\n\nfn pick(xs: [i64], i: i64) -> i64 {\n    xs[i]\n}\n\nfn main() {\n    let n = parse_int(\"3\") else { 0 }\n    print(pick(⍳ n, n + 2))\n}\n",
+            &["mimic panic: oob.mim:4: index 5 out of bounds for length 3"],
+        ),
+        (
+            "div.mim",
+            "module main\n\nfn ratio(a: i64, b: i64) -> i64 {\n    a div b\n}\n\nfn main() {\n    let n = parse_int(\"0\") else { 1 }\n    print(ratio(10, n))\n}\n",
+            &["mimic panic: div.mim:4: integer division by zero"],
+        ),
+        (
+            "told.mim",
+            "module main\n\nfn main() {\n    let n = parse_int(\"7\") else { 0 }\n    if n > 5 {\n        panic(\"too big: {n}\")\n    }\n    print(n)\n}\n",
+            &["mimic panic: told.mim:6: too big: 7"],
+        ),
+        (
+            "deep.mim",
+            "module main\n\nfn down(n: i64) -> i64 {\n    if n == 0 { 0 } else {\n        let r = down(n - 1)\n        r ^ (r >> 1) + n\n    }\n}\n\nfn main() {\n    let n = parse_int(\"1000000000\") else { 0 }\n    print(down(n))\n}\n",
+            &["stack overflow", "main::down"],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, src, want) in cases {
+        std::fs::write(dir.join(name), src).unwrap();
+        for release in [false, true] {
+            let mut c = mimic();
+            c.current_dir(&dir).arg("run").arg(name);
+            if release {
+                c.arg("--release");
+            }
+            let out = c.output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            // (Windows: no function names for a crash yet, and a release
+            // build's stack overflow is only known to fail, not yet to say so)
+            let want: Vec<&&str> = want.iter().filter(|w| !(cfg!(windows) && (w.contains("::") || (release && *name == "deep.mim")))).collect();
+            if out.status.success() || !want.iter().all(|w| err.contains(**w)) {
+                failures.push(format!("{name} (release: {release}): want {want:?}, got status {:?}\n{err}", out.status.code()));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `mimic explain E0401` prints the code's long explanation (the manual's
+/// page), exactly as tests/fixtures/explain/E0401.txt holds it.
+#[test]
+fn explain_golden() {
+    let out = mimic().args(["explain", "E0401"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    let want = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/explain/E0401.txt")).unwrap();
+    assert_eq!(text.replace("\r\n", "\n"), want.replace("\r\n", "\n"), "mimic explain E0401");
+    let bad = mimic().args(["explain", "E9999"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("no error code"));
+}
+
 /// `xs[k ‥ k + 3]` is `xs[(k ‥ k) + 3]`, an empty slice: a warning where
 /// it is written (E0215), none for the bound or the range in parentheses
 /// (tests/fixtures/run/slice_range_sum.mim runs all three).

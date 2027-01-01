@@ -1469,7 +1469,8 @@ mim_val *mim_std_bytes_clamped(mim_val *xs) {
 
 /* bytes::from over a fused loop (written straight into bytes by compiled
  * code): an element that is not a byte stops the program, as above */
-void mim_byte_fail(int64_t v, int64_t i) {
+void mim_byte_fail(int64_t v, int64_t i, const char *at) {
+    if (at) mim_at_fail(at);
     char buf[128];
     snprintf(buf, sizeof buf, "bytes::from: %lld at index %lld is not a byte (0 … 255)", (long long)v, (long long)i);
     mim_panic(buf);
@@ -1477,7 +1478,8 @@ void mim_byte_fail(int64_t v, int64_t i) {
 
 /* a value given to a whole-number type of a width other than 8, 16, 32 or
  * 64 bits (`u4`, `i12`) that it cannot hold */
-void mim_width_fail(int64_t v, const char *type) {
+void mim_width_fail(int64_t v, const char *type, const char *at) {
+    if (at) mim_at_fail(at);
     char buf[128];
     snprintf(buf, sizeof buf, "a %s cannot hold %lld", type, (long long)v);
     mim_panic(buf);
