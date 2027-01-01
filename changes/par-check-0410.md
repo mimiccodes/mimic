@@ -1,0 +1,5 @@
+Changed
+- Checking runs on all cores: resolving constructors used as values, rewriting named arguments, the checks of each function, the analyses of effects and purity, lifting `arms`, and the rewrites of glyphs by type each take one function or module per task on every thread (`MIMIC_THREADS` sets how many; `1` is one thread). The messages and the program are the same whatever the number of threads. The effect analyses walk again only the functions whose callees' answers changed, not every function in each round: a 100k-line generated program 8.27 G → 7.59 G instructions to check on one thread, and 4.4 → 3.0 s on 8 threads (Apple M3 Pro, shared). Type inference, the largest part left, still runs on one thread.
+
+Gaps
+- set gaps | checks no faster on 8 cores than on 1 | 0.4.10; each function's and module's steps on all threads (par-check-0410); with type inference and parsing on the threads too (par-infer-0410, under review) 2.0× on 8 cores and 2.2× on 16 (100k lines, AWS c7a.4xlarge, 1.21 → 0.60 s; dev 1.32 s on any number)

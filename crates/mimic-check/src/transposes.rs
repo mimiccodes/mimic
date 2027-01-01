@@ -21,14 +21,15 @@ use mimic_syntax::ast::*;
 use mimic_syntax::glyphs::Prim;
 
 pub fn inline(p: &mut Program) {
-    for f in &mut p.fns {
-        let FnKind::User(d) = &mut f.kind else { continue };
+    // each function on its own, on all threads
+    mimic_syntax::par::map_mut(&mut p.fns, |_, f| {
+        let FnKind::User(d) = &mut f.kind else { return };
         block(&mut d.body);
         d.body.walk_mut(&mut |e| match &mut e.kind {
             ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Arms { body: b, .. } | ExprKind::If { then: b, .. } => block(b),
             _ => {}
         });
-    }
+    });
 }
 
 fn block(b: &mut Block) {

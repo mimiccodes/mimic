@@ -1499,6 +1499,7 @@ pub fn load_with(input: &Input, target: &Target, tests: bool) -> Result<Program,
     // the array core's glyphs (`⍋`, `∊`, `xs[is] = vs`, …) as the calls
     // their types choose
     mimic_check::glyphs::lower(&mut program, &tinfo);
+    clock.mark("lower glyphs");
     Ok(program)
 }
 

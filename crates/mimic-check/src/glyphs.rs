@@ -152,8 +152,9 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
         }
     }
     let ty = |e: &Expr| tys.get(&id(e)).copied().unwrap_or(Ty::Dyn);
-    for f in &mut p.fns {
-        let FnKind::User(d) = &mut f.kind else { continue };
+    // each function on its own, on all threads
+    mimic_syntax::par::map_mut(&mut p.fns, |_, f| {
+        let FnKind::User(d) = &mut f.kind else { return };
         for x in d.requires.iter_mut().chain(d.ensures.iter_mut()) {
             x.walk_mut(&mut |e| {
                 if !crate::glyph_runs::expr(e, &ty) {
@@ -176,7 +177,7 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
             }
         });
         stmts(&mut d.body, &ty);
-    }
+    });
     // `let xt = ⍉ x` used once, by `⊠`: `⍉ x` there, read in place
     crate::transposes::inline(p);
 }

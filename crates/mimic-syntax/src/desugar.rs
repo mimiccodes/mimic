@@ -19,29 +19,30 @@ pub fn lift_arms(file: &mut File) -> Result<(), Diag> {
 }
 
 fn split_or_items(items: &mut [Item]) -> Result<(), Diag> {
-    for item in items.iter_mut() {
-        match item {
-            Item::Module(m) => split_or_items(&mut m.items)?,
-            Item::Fn(f) => {
-                let mut err = None;
-                f.body.walk_mut(&mut |e| {
-                    if err.is_some() {
-                        return;
-                    }
-                    if let ExprKind::Match { arms, .. } = &mut e.kind
-                        && let Err(d) = split_or_arms(arms)
-                    {
-                        err = Some(d);
-                    }
-                });
-                if let Some(d) = err {
-                    return Err(d);
+    // each item on its own (on all threads); the first error in the items'
+    // order is the one reported
+    crate::par::map_mut(items, |_, item| split_or_item(item)).into_iter().collect()
+}
+
+fn split_or_item(item: &mut Item) -> Result<(), Diag> {
+    match item {
+        Item::Module(m) => split_or_items(&mut m.items),
+        Item::Fn(f) => {
+            let mut err = None;
+            f.body.walk_mut(&mut |e| {
+                if err.is_some() {
+                    return;
                 }
-            }
-            _ => {}
+                if let ExprKind::Match { arms, .. } = &mut e.kind
+                    && let Err(d) = split_or_arms(arms)
+                {
+                    err = Some(d);
+                }
+            });
+            err.map_or(Ok(()), Err)
         }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// `A(x) | B(x) => body` → `A(x) => body`, `B(x) => body`. Alternatives that
@@ -114,11 +115,17 @@ fn nested_or_check(p: &Pattern, top: bool) -> Result<(), Diag> {
 fn lift_items(items: &mut Vec<Item>) -> Result<(), Diag> {
     let mut lifted = Vec::new();
     let mut counter = 0usize;
+    // the modules inside, each on its own (on all threads); the first
+    // error in the items' order is the one reported
+    let mut inner = crate::par::map_mut(items, |_, item| match item {
+        Item::Module(m) => lift_items(&mut m.items),
+        _ => Ok(()),
+    })
+    .into_iter();
     for item in items.iter_mut() {
-        match item {
-            Item::Module(m) => lift_items(&mut m.items)?,
-            Item::Fn(f) => lift_fn(f, &mut counter, &mut lifted)?,
-            _ => {}
+        inner.next().unwrap()?;
+        if let Item::Fn(f) = item {
+            lift_fn(f, &mut counter, &mut lifted)?;
         }
     }
     // a lifted body may hold further `arms` written in terms of its own locals

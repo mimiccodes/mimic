@@ -11,6 +11,7 @@ pub mod desugar;
 pub mod format;
 pub mod glyphs;
 pub mod lexer;
+pub mod par;
 pub mod parser;
 pub mod store;
 
