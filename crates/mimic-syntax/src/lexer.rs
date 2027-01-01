@@ -249,7 +249,6 @@ fn lex_in_parts(src: &str) -> Option<Vec<Token<'_>>> {
     if parts.len() < 2 {
         return None;
     }
-    let clock = std::time::Instant::now();
     let lexed = crate::par::map(&parts, |k, &(start, line)| {
         let last = k + 1 == parts.len();
         let end = if last { src.len() } else { parts[k + 1].0 };
@@ -267,7 +266,6 @@ fn lex_in_parts(src: &str) -> Option<Vec<Token<'_>>> {
         Some(lx.out)
     });
     let parts: Vec<Vec<Token<'_>>> = lexed.into_iter().collect::<Option<_>>()?;
-    let lexed_at = clock.elapsed();
     // (moved into one list, each part on its own thread: a list of a few
     // million tokens is written as fast as it is lexed)
     let total = parts.iter().map(Vec::len).sum();
@@ -284,13 +282,9 @@ fn lex_in_parts(src: &str) -> Option<Vec<Token<'_>>> {
             slot.write(t);
         }
     });
-    let pairs_n = pairs.len();
     drop(pairs);
     // SAFETY: each of the first `total` elements was written just above
     unsafe { out.set_len(total) };
-    if std::env::var_os("MIMIC_DEBUG_PHASES").is_some() {
-        eprintln!("mimic:   lexed in {} parts {:.2} ms, moved {:.2} ms", pairs_n, lexed_at.as_secs_f64() * 1e3, clock.elapsed().as_secs_f64() * 1e3);
-    }
     Some(out)
 }
 
@@ -1147,20 +1141,6 @@ impl<'a> Lexer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tempdebug_time() {
-        let Ok(f) = std::env::var("MIMIC_LEX_FILE") else { return };
-        let src = std::fs::read_to_string(f).unwrap();
-        for n in [1, 8, 1, 8] {
-            let c = std::time::Instant::now();
-            let t = crate::par::with_threads(n, || crate::par::with_parallel_infer(true, || lex(&src).unwrap()));
-            let a = c.elapsed();
-            let starts = crate::par::with_threads(n, || { let c = std::time::Instant::now(); let s = item_lines(&src); (s.len(), c.elapsed()) });
-            drop(t);
-            eprintln!("threads {n}: lex {:?} (scan {:?}), dropped after {:?}", a, starts.1, c.elapsed());
-        }
-    }
 
     /// A long source lexed in parts on several threads: the same tokens
     /// (kinds, spans, texts, spacing) as lexed at once, and the same error.

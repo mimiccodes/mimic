@@ -196,21 +196,10 @@ fn prim_expr(prim: Prim, mut args: Vec<Expr>, span: Span) -> Expr {
 }
 
 pub fn parse_file(src: &str) -> Result<File, Diag> {
-    let clock = std::time::Instant::now();
     let toks = lex(src)?;
-    if src.len() > 100_000 && std::env::var_os("MIMIC_DEBUG_PHASES").is_some() {
-        eprintln!("mimic:   lex {:.2} ms", clock.elapsed().as_secs_f64() * 1e3);
-    }
     let records = bits::scan_records(&toks);
-    if src.len() > 100_000 && std::env::var_os("MIMIC_DEBUG_PHASES").is_some() {
-        eprintln!("mimic:   lex+records {:.2} ms", clock.elapsed().as_secs_f64() * 1e3);
-    }
     let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), records, dims_ok: false, ahead: Vec::new() };
-    let f = p.file();
-    if src.len() > 100_000 && std::env::var_os("MIMIC_DEBUG_PHASES").is_some() {
-        eprintln!("mimic:   parsed {:.2} ms", clock.elapsed().as_secs_f64() * 1e3);
-    }
-    f
+    p.file()
 }
 
 /// Parse a single expression (used by tests and tooling).
@@ -624,7 +613,6 @@ impl<'a> Parser<'a> {
         if crate::par::threads() == 1 || !crate::par::parallel_infer() {
             return None;
         }
-        let clock = std::time::Instant::now();
         let toks = &self.toks;
         let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut at = self.pos;
@@ -679,9 +667,6 @@ impl<'a> Parser<'a> {
             p.skip_newlines();
             p.at(&Tok::Eof).then_some(item)
         });
-        if std::env::var_os("MIMIC_DEBUG_PHASES").is_some() {
-            eprintln!("mimic:   modules {} parsed at once {:.2} ms, ok {}", runs.len(), clock.elapsed().as_secs_f64() * 1e3, parsed.iter().filter(|x| x.is_some()).count());
-        }
         let mut out = Vec::new();
         let mut failed = false;
         for (&(a, b), item) in runs.iter().zip(parsed) {

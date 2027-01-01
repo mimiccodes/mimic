@@ -1263,16 +1263,10 @@ fn read_parse(path: &Path, display: String, package: &str, report: &mut Report, 
     if let Some(sf) = sources::parsed(path, &src, package, &display) {
         return Some(sf);
     }
-    let mut clock = Phases::new();
-    let parsed = parse_file(&src);
-    clock.mark("  parse");
-    match parsed.and_then(|mut ast| mimic_syntax::desugar::lift_arms(&mut ast).map(|_| ast)) {
+    match parse_file(&src).and_then(|mut ast| mimic_syntax::desugar::lift_arms(&mut ast).map(|_| ast)) {
         Ok(mut ast) => {
-            clock.mark("  lift arms");
             mimic_syntax::desugar::contracts(&mut ast, &src, sources::contracts());
-            clock.mark("  contracts");
             expect_with_text(&mut ast.module.items, &src);
-            clock.mark("  expect");
             // (after the `expect` rewrite: a property's body moves out of its test)
             if let Err(d) = mimic_syntax::desugar::properties(&mut ast) {
                 report.push_in(Some(path), &display, &src, d);

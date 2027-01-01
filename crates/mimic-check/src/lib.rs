@@ -240,7 +240,7 @@ struct Lookups {
 /// Answers kept by the hash of the question, in shards chosen by the hash,
 /// so the threads checking functions at once seldom wait for one another
 /// (one lock for all of them made checking on 8 threads slower than on 1).
-struct Shards<T>(Vec<std::sync::RwLock<HashMap<u64, Vec<(ModId, Vec<String>, T)>>>>);
+struct Shards<T>(Vec<std::sync::RwLock<types::QuickMap<u64, Vec<(ModId, Vec<String>, T)>>>>);
 
 impl<T> Default for Shards<T> {
     fn default() -> Self {

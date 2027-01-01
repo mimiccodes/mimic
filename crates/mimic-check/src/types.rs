@@ -20,17 +20,62 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, LazyLock, RwLock};
 
+/// A quick hash for the compiler's own tables (ids, types, keys of
+/// specialisations): a multiply and a rotate per word, as rustc's. The
+/// standard one resists chosen keys, which these are not, and was a tenth
+/// of checking's time.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Quick(u64);
+
+impl Quick {
+    fn add(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+impl std::hash::Hasher for Quick {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for w in words {
+            self.add(u64::from_le_bytes(*w));
+        }
+        if !rest.is_empty() {
+            let mut w = [0u8; 8];
+            w[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(w));
+        }
+    }
+    fn write_u8(&mut self, x: u8) {
+        self.add(x as u64);
+    }
+    fn write_u32(&mut self, x: u32) {
+        self.add(x as u64);
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.add(x);
+    }
+    fn write_usize(&mut self, x: usize) {
+        self.add(x as u64);
+    }
+}
+
+/// A map hashed with [`Quick`].
+pub(crate) type QuickMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<Quick>>;
+
 /// Values interned as small ids (tuples, shapes, …), each id the index of
 /// its value, given out in the order the values are first asked for.
 #[derive(Clone)]
 struct Table<T> {
     items: Vec<T>,
-    index: HashMap<T, u32>,
+    index: QuickMap<T, u32>,
 }
 
 impl<T: Clone + Eq + Hash> Table<T> {
     fn new() -> Self {
-        Table { items: Vec::new(), index: HashMap::new() }
+        Table { items: Vec::new(), index: QuickMap::default() }
     }
 
     fn find<Q: ?Sized + Hash + Eq>(&self, q: &Q) -> Option<u32>
@@ -2423,7 +2468,7 @@ const AGAIN: usize = 4;
 /// up to 64 of them, made checking grow faster than the program).
 #[derive(Default)]
 struct Seen {
-    index: HashMap<Key, usize>,
+    index: QuickMap<Key, usize>,
     /// a counter of changes; when each one last changed; when each one's
     /// last walk began
     clock: u64,
@@ -2526,9 +2571,6 @@ impl Infer<'_> {
             tally.waves += 1;
             let tried = try_walks(self, &todo, None);
             tally.trying += clock.elapsed();
-            if std::env::var_os("MIMIC_DEBUG_PHASES").is_some_and(|v| v == "2") {
-                eprint!("mimic: tried {:.2} ms; ", clock.elapsed().as_secs_f64() * 1e3);
-            }
             let clock = std::time::Instant::now();
             // each walk tried, by its place in the wave; which read whose
             // result (by the one read)
@@ -2654,9 +2696,6 @@ impl Infer<'_> {
                 }
             }
             tally.taking += clock.elapsed();
-            if std::env::var_os("MIMIC_DEBUG_PHASES").is_some_and(|v| v == "2") {
-                eprintln!("mimic: wave of {} ({} tried): {:.2} ms", end - i, todo.len(), clock.elapsed().as_secs_f64() * 1e3);
-            }
             if !old.is_empty() {
                 // (or here, if no thread can be had)
                 let _ = std::thread::Builder::new().spawn(move || drop(old));
