@@ -1063,7 +1063,7 @@ struct Checker<'a> {
     p: &'a Program,
     module: ModId,
     file: usize,
-    scopes: Vec<HashMap<String, Var>>,
+    scopes: Vec<types::IdMap<String, Var>>,
     /// scopes below this index belong to an enclosing function (lambda captures)
     lambda_floor: usize,
     /// loops (`while`, `for`) around the statement, in this function
@@ -1279,7 +1279,7 @@ impl Checker<'_> {
     }
 
     fn check_fn(&mut self, d: &FnDecl) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(types::IdMap::default());
         for prm in &d.params {
             if let Some(t) = &prm.ty {
                 self.check_ann(t);
@@ -1322,7 +1322,7 @@ impl Checker<'_> {
 
     fn block(&mut self, b: &Block, new_scope: bool) {
         if new_scope {
-            self.scopes.push(HashMap::new());
+            self.scopes.push(types::IdMap::default());
         }
         for s in &b.stmts {
             match s {
@@ -1773,7 +1773,7 @@ impl Checker<'_> {
                 self.expr(scrut);
                 let (mut union, mut covered, mut catch_all) = (None, Vec::new(), false);
                 for arm in arms {
-                    self.scopes.push(HashMap::new());
+                    self.scopes.push(types::IdMap::default());
                     match &arm.guard {
                         // a guarded arm may not match, so it covers nothing
                         Some(g) => {
@@ -1857,7 +1857,7 @@ impl Checker<'_> {
         let saved_floor = self.lambda_floor;
         let saved_loops = std::mem::replace(&mut self.loops, 0);
         self.lambda_floor = self.scopes.len();
-        self.scopes.push(HashMap::new());
+        self.scopes.push(types::IdMap::default());
         // the enclosing function's variables stay visible: they are captured by value
         for p in params {
             self.scopes.last_mut().unwrap().insert(p.to_string(), Var { mutable: false, span: body.span, sized: None });
@@ -3027,9 +3027,9 @@ fn insert_arms(src: &str, span: Span, arms: &[String]) -> Option<Edit> {
 /// cannot be the standard function's value, E0803 says so), a lambda's or
 /// arm's parameter, or a name a `match` arm's pattern binds. Addresses: the
 /// rewrite after changes nodes in place and moves none.
-fn local_paths(body: &Block, params: &[String]) -> std::collections::HashSet<usize> {
-    let mut out = std::collections::HashSet::new();
-    fn mark(out: &mut std::collections::HashSet<usize>, names: &[String], walk: &mut dyn FnMut(&mut dyn FnMut(&Expr))) {
+fn local_paths(body: &Block, params: &[String]) -> types::IdSet<usize> {
+    let mut out = types::IdSet::default();
+    fn mark(out: &mut types::IdSet<usize>, names: &[String], walk: &mut dyn FnMut(&mut dyn FnMut(&Expr))) {
         if names.is_empty() {
             return;
         }
@@ -3042,7 +3042,7 @@ fn local_paths(body: &Block, params: &[String]) -> std::collections::HashSet<usi
             }
         });
     }
-    fn in_block(out: &mut std::collections::HashSet<usize>, b: &Block) {
+    fn in_block(out: &mut types::IdSet<usize>, b: &Block) {
         let mut names = Vec::new();
         for st in &b.stmts {
             match st {

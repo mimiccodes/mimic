@@ -11,12 +11,12 @@
 //! The glyphs that parse but do not run yet are refused before this, with
 //! E0203 (see [`not_yet`]).
 
-use crate::types::{El, Ty, TypeInfo, id, is_index_list};
+use crate::types::{El, IdMap, IdSet, Ty, TypeInfo, id, is_index_list};
 use crate::{FnKind, Program};
 use mimic_syntax::ast::*;
 use mimic_syntax::glyphs::Prim;
 use mimic_syntax::Span;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Glyphs that parse, format and have manual pages, but whose meaning is
 /// still to come in 0.4.5: `mimic check` refuses them (E0203).
@@ -32,8 +32,8 @@ fn core(p: Prim) -> bool {
 
 /// The expressions whose types decide a rewrite: a glyph's two first
 /// arguments, an index and what it indexes, an assignment's index and value.
-fn wanted(d: &FnDecl) -> HashSet<usize> {
-    fn assigns(b: &Block, want: &mut HashSet<usize>) {
+fn wanted(d: &FnDecl) -> IdSet<usize> {
+    fn assigns(b: &Block, want: &mut IdSet<usize>) {
         for s in &b.stmts {
             match s {
                 Stmt::Assign { index: Some(i), value, .. } => {
@@ -46,7 +46,7 @@ fn wanted(d: &FnDecl) -> HashSet<usize> {
             }
         }
     }
-    let mut want = HashSet::new();
+    let mut want = IdSet::default();
     {
         assigns(&d.body, &mut want);
         let mut on_expr = |e: &Expr| match &e.kind {
@@ -71,8 +71,8 @@ fn wanted(d: &FnDecl) -> HashSet<usize> {
 
 /// The ids of what is indexed (`xs` of `xs[i]`), and of every index
 /// (`i`, and an assignment's).
-fn index_parts(d: &FnDecl) -> (HashSet<usize>, HashSet<usize>) {
-    fn assigns(b: &Block, out: &mut (HashSet<usize>, HashSet<usize>)) {
+fn index_parts(d: &FnDecl) -> (IdSet<usize>, IdSet<usize>) {
+    fn assigns(b: &Block, out: &mut (IdSet<usize>, IdSet<usize>)) {
         for s in &b.stmts {
             match s {
                 Stmt::Assign { index: Some(i), .. } => {
@@ -84,7 +84,7 @@ fn index_parts(d: &FnDecl) -> (HashSet<usize>, HashSet<usize>) {
             }
         }
     }
-    let mut out = (HashSet::new(), HashSet::new());
+    let mut out = (IdSet::default(), IdSet::default());
     {
         assigns(&d.body, &mut out);
         d.body.walk(&mut |e: &Expr| match &e.kind {
@@ -120,9 +120,9 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
     // first, as they move only expressions no later rewrite asks for
     small_vectors(p, info);
     // (each function's, on all threads)
-    let wants: Vec<HashSet<usize>> = mimic_syntax::par::map(&p.fns, |_, f| match &f.kind {
+    let wants: Vec<IdSet<usize>> = mimic_syntax::par::map(&p.fns, |_, f| match &f.kind {
         FnKind::User(d) => wanted(d),
-        _ => HashSet::new(),
+        _ => IdSet::default(),
     });
     if wants.iter().all(HashSet::is_empty) {
         return;
@@ -137,7 +137,7 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
     // list: of one kind, a list of it (`[i64]` declared, `[1 2 3]` of a
     // known length handed); of indices in each, a list of indices; else a
     // list still, so that `xs[a ‥ b]` and `xs[is]` take their generic form)
-    let join = |indexed: &(HashSet<usize>, HashSet<usize>), tys: &mut HashMap<usize, Ty>, k: usize, t: Ty| {
+    let join = |indexed: &(IdSet<usize>, IdSet<usize>), tys: &mut IdMap<usize, Ty>, k: usize, t: Ty| {
         tys.entry(k)
             .and_modify(|u| {
                 if *u != t {
@@ -161,7 +161,7 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
         crate::glyph_runs::restart_names();
         let want = &wants[fi];
         let indexed = if want.is_empty() { Default::default() } else { index_parts(d) };
-        let mut tys: HashMap<usize, Ty> = HashMap::new();
+        let mut tys: IdMap<usize, Ty> = IdMap::default();
         for s in &specs[fi] {
             for k in want {
                 if let Some(&t) = s.exprs.get(k) {
@@ -380,8 +380,8 @@ fn small_vectors(p: &mut Program, info: &TypeInfo) {
     });
     // what a swizzle reads: a list of numbers in every specialisation, its
     // elements' type when they agree
-    let mut lists: HashMap<usize, Option<El>> = HashMap::new();
-    let mut not_list: HashSet<usize> = HashSet::new();
+    let mut lists: IdMap<usize, Option<El>> = IdMap::default();
+    let mut not_list: IdSet<usize> = IdSet::default();
     // (by each specialisation's function: its expressions are typed only
     // by its own)
     for (key, s) in info.specs.iter().filter(|(key, _)| !wants[key.0].is_empty()) {
@@ -459,7 +459,7 @@ fn small_vectors(p: &mut Program, info: &TypeInfo) {
 /// `put(put(v, 0, w[0]), 1, w[1])`, on a list of numbers (`lists`: what a
 /// swizzle reads, its elements' type when known). Indices written as
 /// numbers: on a short list in registers, the elements themselves.
-fn swizzles(e: &mut Expr, lists: &HashMap<usize, Option<El>>, fresh: &mut usize) {
+fn swizzles(e: &mut Expr, lists: &IdMap<usize, Option<El>>, fresh: &mut usize) {
     let span = e.span;
     let path = |n: &str| Expr { kind: ExprKind::Path(vec![n.to_string()]), span };
     let int = |i: usize| Expr { kind: ExprKind::Int(i as i64), span };
