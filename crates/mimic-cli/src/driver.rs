@@ -1949,9 +1949,10 @@ fn import_headers(
 ) {
     use mimic_syntax::ast::{Item, ModuleDecl};
     use std::collections::{BTreeMap, HashSet};
-    // a scope with no `extern "C"` block has nothing to do here (most do:
-    // no walk of its functions); the modules in it may
-    if !items.iter().any(|i| matches!(i, Item::Extern(b) if b.abi == "C")) {
+    // a scope with no `extern "C"` block and no `extern … include` has
+    // nothing to do here (most: no walk of its functions); the modules in
+    // it may
+    if !items.iter().any(|i| matches!(i, Item::Extern(b) if b.abi == "C" || !b.includes.is_empty())) {
         for item in items.iter_mut() {
             if let Item::Module(m) = item {
                 import_headers(&mut m.items, dirs, target, errs, wrappers);
@@ -2851,6 +2852,13 @@ mod std_tests {
             let p = load(&Input::File(Path::new(&std::env::var("MIMIC_TEST_INFER_FILE").unwrap()).to_path_buf())).unwrap_or_else(|r| panic!("{}", r.human()));
             let roots = mimic_check::types::default_roots(&p, false);
             let info = mimic_check::types::infer(&p, &roots);
+            // (on threads, the ways that differ most from one thread's were
+            // taken: walks with their types' ids rewritten, walks tried
+            // again reading the results before them)
+            if way == "1" {
+                let (remapped, ahead) = mimic_check::types::parallel_counts();
+                assert!(remapped > 0 && ahead > 0, "walks remapped {remapped}, tried ahead {ahead}");
+            }
             let out = mimic_check::types::describe(&p, &info);
             fs::write(std::env::var("MIMIC_TEST_INFER_OUT").unwrap(), out).unwrap();
             return;

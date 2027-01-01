@@ -230,6 +230,19 @@ impl Remap {
         if is_sym(d) { SYM | self.id(SYMBOL, d & !SYM) } else { d }
     }
 
+    /// Whether every id the walk gave is the one the tables have.
+    fn same(&self) -> bool {
+        self.map.iter().zip(self.base).all(|(m, b)| m.iter().enumerate().all(|(i, &id)| id == b + i as u32))
+    }
+
+    /// A walk's answer and what it found, with the ids the tables have
+    /// (left as they are when those are the walk's).
+    fn apply(&self, out: &mut Spec, acc: &mut Acc) {
+        if !self.same() {
+            self.walk(out, acc);
+        }
+    }
+
     fn key(&self, k: &mut Key) {
         k.1.iter_mut().for_each(|t| *t = self.ty(*t));
     }
@@ -260,34 +273,13 @@ impl Remap {
 }
 
 impl Added {
-    /// Whether each value, asked for in the walk's turn, gets the id the
-    /// walk gave it (the table has not changed since the walk began, or the
-    /// walks taken in before it added the same values first): the walk in
-    /// its turn would then be the walk as tried, id for id.
-    fn fits(&self) -> bool {
-        fn fits<T: Clone + Eq + Hash>(table: &Shared<T>, (base, own): &(usize, Vec<T>)) -> bool {
-            if own.is_empty() {
-                return true;
-            }
-            let t = table.read().unwrap();
-            let mut next = t.items.len();
-            own.iter().enumerate().all(|(i, x)| {
-                let id = t.find(x).map(|j| j as usize).unwrap_or_else(|| {
-                    next += 1;
-                    next - 1
-                });
-                id == base + i
-            })
-        }
-        fits(&TUPLES, &self.tuples) && fits(&SHAPES, &self.shapes) && fits(&SYMS, &self.syms) && fits(&ROWS, &self.rows) && fits(&INSTANCES, &self.instances)
-    }
-
     /// The values added to the tables, in the order the walk added them,
     /// each written with the ids the tables have (those before it found or
-    /// added already); what the walk's ids are in the tables. (When they
-    /// are not the walk's, [`Added::fits`] is false: the walk in its turn is
-    /// the walk as tried but for the ids, as a walk reads of a type's id
-    /// only whether it is another's.)
+    /// added already; each found or added under the table's lock, so
+    /// another inference in the process interning at once changes only
+    /// the ids); what the walk's ids are in the tables. (Where they are not
+    /// the walk's, the walk in its turn is the walk as tried but for the
+    /// ids, as a walk reads of a type's id only whether it is another's.)
     fn commit_mapped(self) -> Remap {
         fn put<T: Clone + Eq + Hash>(table: &Shared<T>, x: T) -> u32 {
             let mut w = table.write().unwrap();
@@ -324,27 +316,6 @@ impl Added {
             m.map[table as usize].push(id);
         }
         m
-    }
-
-    /// The values added to the tables (after [`Added::fits`]).
-    fn commit(self) {
-        fn commit<T: Clone + Eq + Hash>(table: &Shared<T>, own: Vec<T>) {
-            if own.is_empty() {
-                return;
-            }
-            let mut w = table.write().unwrap();
-            let t = Arc::make_mut(&mut w);
-            for x in own {
-                if t.find(&x).is_none() {
-                    t.push(x);
-                }
-            }
-        }
-        commit(&TUPLES, self.tuples.1);
-        commit(&SHAPES, self.shapes.1);
-        commit(&SYMS, self.syms.1);
-        commit(&ROWS, self.rows.1);
-        commit(&INSTANCES, self.instances.1);
     }
 }
 
@@ -2122,15 +2093,43 @@ pub fn infer_on(p: &Program, roots: &[Key], threads: bool) -> TypeInfo {
     // (on one of the threads already, the waves would run on it one walk
     // after another, each tried and then taken or walked again: one thread's
     // way is quicker)
-    let mut info = infer_long(p, roots, threads && mimic_syntax::par::threads() > 1 && !mimic_syntax::par::on_worker());
+    let (mut info, order) = infer_long(p, roots, threads && mimic_syntax::par::threads() > 1 && !mimic_syntax::par::on_worker());
     LONG.with(|l| l.set(long));
-    // the lengths the compiler keeps: none longer than MAX_FIXED
+    // the lengths the compiler keeps: none longer than MAX_FIXED. Which
+    // specialisations have a longer one is found on all threads (reading
+    // the tables only); those are rewritten in their order, one after
+    // another, as the types that makes are given ids in that order
     if !long {
-        // (each on its own, on all threads)
-        let mut specs: Vec<&mut Spec> = info.specs.values_mut().collect();
-        mimic_syntax::par::map_mut(&mut specs, |_, s| regs_only_spec(s));
+        let longer = mimic_syntax::par::map(&order, |_, k| info.specs.get(k).is_some_and(spec_has_long));
+        for (k, _) in order.iter().zip(longer).filter(|(_, l)| *l) {
+            if let Some(s) = info.specs.get_mut(k) {
+                regs_only_spec(s);
+            }
+        }
     }
     info
+}
+
+/// Whether a type holds a list longer than [`MAX_FIXED`] (what
+/// [`regs_only`] changes; it reads the tables only).
+fn has_long(t: Ty) -> bool {
+    match t {
+        Ty::Arr(El::Rows(r), n) => n as usize > MAX_FIXED || has_long(rows_of(r)),
+        Ty::Arr(_, n) => n as usize > MAX_FIXED,
+        Ty::Tup(id) => tuple_elems(id).into_iter().any(has_long),
+        Ty::Map(id) => {
+            let (k, v) = map_kv(id);
+            has_long(k) || has_long(v)
+        }
+        Ty::Obj(id) if id & INST != 0 => obj_args(id).into_iter().any(has_long),
+        _ => false,
+    }
+}
+
+/// Whether [`regs_only_spec`] changes a specialisation.
+fn spec_has_long(s: &Spec) -> bool {
+    s.params.iter().chain([&s.ret]).chain(s.exprs.values()).chain(s.lets.values()).chain(s.binds.values()).chain(s.tuple_lets.values()).chain(s.route_binds.values()).any(|t| has_long(*t))
+        || s.lambdas.values().any(|(ps, t)| ps.iter().chain([t]).any(|t| has_long(*t)))
 }
 
 /// The types of a specialisation with [`regs_only`] lengths. (Its key's
@@ -2150,7 +2149,8 @@ fn regs_only_spec(s: &mut Spec) {
     }
 }
 
-fn infer_long(p: &Program, roots: &[Key], threads: bool) -> TypeInfo {
+/// (and the specialisations in the order they were found)
+fn infer_long(p: &Program, roots: &[Key], threads: bool) -> (TypeInfo, Vec<Key>) {
     let mut inf = Infer {
         p,
         threads,
@@ -2179,6 +2179,8 @@ fn infer_long(p: &Program, roots: &[Key], threads: bool) -> TypeInfo {
     inf.report = true;
     inf.pass();
     let reporting = clock.elapsed() - settling;
+    PAR_COUNTS[0].fetch_add(inf.tally.ids, std::sync::atomic::Ordering::Relaxed);
+    PAR_COUNTS[1].fetch_add(inf.tally.ahead, std::sync::atomic::Ordering::Relaxed);
     if threads && std::env::var_os("MIMIC_DEBUG_PHASES").is_some() {
         let t = &inf.tally;
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
@@ -2193,7 +2195,7 @@ fn infer_long(p: &Program, roots: &[Key], threads: bool) -> TypeInfo {
     let mut seen = std::collections::HashSet::new();
     let mut warnings: Vec<FileDiag> = inf.ui_warnings.into_iter().filter(|w| seen.insert((w.file, w.diag.span.start))).collect();
     warnings.extend(range_sums(p));
-    TypeInfo { specs: inf.specs, errors, warnings, ui_args: inf.ui_args, colors: inf.colors }
+    (TypeInfo { specs: inf.specs, errors, warnings, ui_args: inf.ui_args, colors: inf.colors }, inf.order)
 }
 
 /// How an argument of type `t` is taken by a parameter of a `ui::` function
@@ -2408,6 +2410,16 @@ struct Infer<'p> {
     /// they read changed, or because a type they added has another id in
     /// their turn (`MIMIC_DEBUG_PHASES` says them)
     tally: Tally,
+}
+
+/// Of the inferences on threads in this process: the walks taken with the
+/// types' ids rewritten, and the walks tried again reading the results of
+/// those before them (for tests: that those ways are taken).
+static PAR_COUNTS: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+/// See [`PAR_COUNTS`].
+pub fn parallel_counts() -> (usize, usize) {
+    (PAR_COUNTS[0].load(std::sync::atomic::Ordering::Relaxed), PAR_COUNTS[1].load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// What [`Infer::pass_on_threads`] did, for `MIMIC_DEBUG_PHASES`.
@@ -2642,13 +2654,10 @@ impl Infer<'_> {
                         // the types it added: given ids in its turn, and
                         // its answer written with them when they are not
                         // the ones it gave them
-                        match added {
-                            Some(a) if a.fits() => a.commit(),
-                            Some(a) => {
-                                tally.ids += 1;
-                                a.commit_mapped().walk(&mut out, &mut acc);
-                            }
-                            None => {}
+                        if let Some(a) = added {
+                            let m = a.commit_mapped();
+                            tally.ids += usize::from(!m.same());
+                            m.apply(&mut out, &mut acc);
                         }
                         Some((out, acc, Some(same)))
                     }
@@ -2671,10 +2680,9 @@ impl Infer<'_> {
                                 note(&mut readers, k, &t);
                                 slot[k - i] = t;
                             }
-                            // (tried against the tables as they are: its ids fit)
-                            first.map(|(out, acc, added, same)| {
+                            first.map(|(mut out, mut acc, added, same)| {
                                 if let Some(a) = added {
-                                    a.commit();
+                                    a.commit_mapped().apply(&mut out, &mut acc);
                                 }
                                 (out, acc, Some(same))
                             })
@@ -5511,6 +5519,49 @@ mod tests {
     }
     fn fid(p: &Program, n: &str) -> FnId {
         p.fns.iter().position(|f| f.name == n).unwrap()
+    }
+
+    /// Two inferences on threads at once in one process (tests, a server)
+    /// intern into the same tables: each gives the types it gives alone
+    /// (the ids may differ; the types they stand for do not).
+    #[test]
+    fn two_inferences_at_once() {
+        let src = |tag: &str| {
+            let mut s = String::from("module main\nfn main() {\n");
+            for i in 0..40 {
+                s.push_str(&format!("  print(f{i}(1))\n"));
+            }
+            s.push_str("}\nfn f0(a) { (a, a + 1) }\n");
+            for i in 1..40 {
+                let j = i - 1;
+                s.push_str(&format!("fn f{i}(a) {{\n  print(f{j}(a))\n  let u = ({tag}{i}, (a, [a, a]), f0(a))\n  u\n}}\n"));
+            }
+            s
+        };
+        let shown = |p: &Program, t: &TypeInfo| {
+            let mut v: Vec<String> = t
+                .specs
+                .iter()
+                .map(|(k, s)| {
+                    let mut es: Vec<String> = s.exprs.values().map(|t| show(p, *t)).collect();
+                    es.sort();
+                    format!("{} {:?} -> {} [{}]", p.fns[k.0].name, k.1.iter().map(|a| show(p, *a)).collect::<Vec<_>>(), show(p, s.ret), es.join(", "))
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let run = |p: &Program| mimic_syntax::par::with_threads(4, || infer_on(p, &default_roots(p, false), true));
+        let (a, b) = (prog(&src("1.5 * ")), prog(&src("a - ")));
+        let alone = (shown(&a, &run(&a)), shown(&b, &run(&b)));
+        for _ in 0..4 {
+            let both = std::thread::scope(|sc| {
+                let x = sc.spawn(|| shown(&a, &run(&a)));
+                let y = sc.spawn(|| shown(&b, &run(&b)));
+                (x.join().unwrap(), y.join().unwrap())
+            });
+            assert_eq!(both, alone);
+        }
     }
 
     #[test]
