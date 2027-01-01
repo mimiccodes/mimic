@@ -745,8 +745,10 @@ fn check_time_grows_linearly() {
 
 /// Checking on many threads says what it says on one, in the same order:
 /// a 10,000-line program, and the same program with errors in two of its
-/// modules (messages of checking, of the checks of purity and of types),
-/// checked with `MIMIC_THREADS=1` and `MIMIC_THREADS=8`.
+/// modules (messages of checking and of the checks of purity; then only
+/// type errors),
+/// checked with `MIMIC_THREADS=1` and `MIMIC_THREADS=8` (type inference on
+/// one thread and, with `MIMIC_PAR_INFER=1`, on all).
 #[test]
 fn check_is_the_same_on_any_number_of_threads() {
     let dir = std::env::temp_dir().join(format!("mimic-threads-{}", std::process::id()));
@@ -754,16 +756,20 @@ fn check_is_the_same_on_any_number_of_threads() {
     let good = corpus_program(10_000);
     let errors = "module bad_a {\n    pub fn f(n: i64) -> i64 {\n        let s: str = n + 1\n        undefined_name(s)\n    }\n    pub fn g() -> [i64] {\n        [1, \"two\"]\n    }\n}\nmodule bad_b {\n    fn noisy(x: i64) -> i64 {\n        print(x)\n        x\n    }\n    pub fn h() {\n        let fs = [noisy]\n        let t: bool = 3\n        print(also_undefined)\n    }\n}\n";
     let bad = good.replacen("module main\n\n", &format!("module main\n\n{errors}"), 1);
-    for (name, text, ok) in [("good", good, true), ("bad", bad, false)] {
+    // (type errors only: those of inference, in two modules)
+    let typed = "module ty_a {\n    pub fn f(n: i64) -> i64 {\n        let s: str = n + 1\n        n\n    }\n}\nmodule ty_b {\n    pub fn g(x: f64) -> bool {\n        x * 2.0\n    }\n}\n";
+    let typed = good.replacen("module main\n\n", &format!("module main\n\n{typed}"), 1);
+    for (name, text, ok) in [("good", good, true), ("bad", bad, false), ("typed", typed, false)] {
         let f = dir.join(format!("{name}.mim"));
         std::fs::write(&f, text).unwrap();
-        let run = |threads: &str| {
-            let out = mimic().env("MIMIC_THREADS", threads).arg("check").arg(&f).output().unwrap();
+        let run = |threads: &str, par_infer: &str| {
+            let out = mimic().env("MIMIC_THREADS", threads).env("MIMIC_PAR_INFER", par_infer).arg("check").arg(&f).output().unwrap();
             (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
         };
-        let one = run("1");
+        let one = run("1", "0");
         assert_eq!(one.0 == Some(0), ok, "{name}: {}", one.2);
-        assert_eq!(one, run("8"), "{name}: checking on 8 threads said something else than on 1");
+        assert_eq!(one, run("8", "0"), "{name}: checking on 8 threads said something else than on 1");
+        assert_eq!(one, run("8", "1"), "{name}: checking on 8 threads, inference too (MIMIC_PAR_INFER), said something else than on 1");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
