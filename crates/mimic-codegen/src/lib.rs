@@ -1086,7 +1086,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     }
     let _ = std::fs::remove_file(&listed);
     if let Some(split) = settings.split
-        && defined >= 64
+        && defined >= std::env::var("MIMIC_SPLIT_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64)
         && !instrumented
     {
         let stem = obj.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
