@@ -261,6 +261,97 @@ static uint64_t codegen_weight(const llvm::Module &M) {
     return w;
 }
 
+// Tables of relative pointers (LLVM's relative lookup tables, from switches:
+// `sub (ptrtoint @.str.9, ptrtoint @table)` in a constant) must be in one
+// object with what they point at: x86-64 Mach-O cannot write a difference
+// whose symbol is undefined ("unsupported relocation with subtraction
+// expression"), and a split that made every local global (PreserveLocals
+// off) put a table and its strings in different parts. Each constant such a
+// difference points at is given to the table as a private copy (its
+// address is not significant: unnamed_addr), and the copies stay local, so
+// the split keeps each with the table that uses it (and the table with the
+// functions reading it). Returns the locals to keep local, or false when a
+// difference points at something that cannot be copied or kept (then the
+// module is not split).
+static bool tie_relative_tables(llvm::Module &M, std::unordered_set<llvm::GlobalValue *> &keep) {
+    // the globals under a `sub` of a constant
+    std::function<void(const llvm::Constant *, bool, std::vector<llvm::GlobalValue *> &)> under =
+        [&](const llvm::Constant *C, bool sub, std::vector<llvm::GlobalValue *> &out) {
+            if (auto *GV = llvm::dyn_cast<llvm::GlobalValue>(C)) {
+                if (sub)
+                    out.push_back(const_cast<llvm::GlobalValue *>(GV));
+                return;
+            }
+            if (auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(C))
+                sub = sub || CE->getOpcode() == llvm::Instruction::Sub;
+            for (const llvm::Use &U : C->operands())
+                under(llvm::cast<llvm::Constant>(U.get()), sub, out);
+        };
+    std::map<llvm::GlobalValue *, llvm::Constant *> copies;
+    std::function<llvm::Constant *(llvm::Constant *)> remap = [&](llvm::Constant *C) -> llvm::Constant * {
+        if (auto *GV = llvm::dyn_cast<llvm::GlobalValue>(C)) {
+            auto it = copies.find(GV);
+            return it == copies.end() ? C : it->second;
+        }
+        if (C->getNumOperands() == 0)
+            return C;
+        llvm::SmallVector<llvm::Constant *, 8> ops;
+        bool changed = false;
+        for (llvm::Use &U : C->operands()) {
+            llvm::Constant *O = llvm::cast<llvm::Constant>(U.get());
+            llvm::Constant *N = remap(O);
+            changed |= N != O;
+            ops.push_back(N);
+        }
+        if (!changed)
+            return C;
+        if (auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(C))
+            return CE->getWithOperands(ops);
+        if (auto *CA = llvm::dyn_cast<llvm::ConstantArray>(C))
+            return llvm::ConstantArray::get(CA->getType(), ops);
+        if (auto *CS = llvm::dyn_cast<llvm::ConstantStruct>(C))
+            return llvm::ConstantStruct::get(CS->getType(), ops);
+        if (llvm::isa<llvm::ConstantVector>(C))
+            return llvm::ConstantVector::get(ops);
+        return C;
+    };
+    std::vector<llvm::GlobalVariable *> tables;
+    for (llvm::GlobalVariable &T : M.globals()) {
+        if (!T.hasInitializer())
+            continue;
+        std::vector<llvm::GlobalValue *> targets;
+        under(T.getInitializer(), false, targets);
+        bool any = false;
+        for (llvm::GlobalValue *A : targets) {
+            if (A == &T)
+                continue;
+            any = true;
+            if (copies.count(A))
+                continue;
+            auto *V = llvm::dyn_cast<llvm::GlobalVariable>(A);
+            if (V && V->hasInitializer() && V->isConstant() && !V->isThreadLocal() && V->hasAtLeastLocalUnnamedAddr()) {
+                auto *Copy = new llvm::GlobalVariable(M, V->getValueType(), true, llvm::GlobalValue::PrivateLinkage,
+                                                      V->getInitializer(), V->getName() + ".rel");
+                Copy->copyAttributesFrom(V);
+                Copy->setLinkage(llvm::GlobalValue::PrivateLinkage);
+                Copy->setVisibility(llvm::GlobalValue::DefaultVisibility);
+                Copy->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+                copies[A] = Copy;
+                keep.insert(Copy);
+            } else if (A->hasLocalLinkage()) {
+                keep.insert(A); // (kept local: split with its users)
+            } else {
+                return false;
+            }
+        }
+        if (any)
+            tables.push_back(&T);
+    }
+    for (llvm::GlobalVariable *T : tables)
+        T->setInitializer(remap(T->getInitializer()));
+    return true;
+}
+
 // Instructions per part: below this a part's own costs (its bitcode written
 // and read, a target machine made, the passes set up) outweigh what running
 // it beside the others saves.
@@ -291,6 +382,9 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
     };
     uint64_t want = (codegen_weight(M) + PART_WEIGHT - 1) / PART_WEIGHT;
     int count = (int)std::min<uint64_t>(std::max<uint64_t>(want, 1), (uint64_t)std::max(n, 1));
+    std::unordered_set<llvm::GlobalValue *> keep;
+    if (count > 1 && !tie_relative_tables(M, keep))
+        count = 1;
     if (count == 1) {
         std::string e = emit(*TM, M, paths[0]);
         if (!e.empty()) {
@@ -317,6 +411,19 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
     }
     char suffix[32];
     std::snprintf(suffix, sizeof suffix, ".mim.%016llx", (unsigned long long)h);
+    // every local made a hidden global, as the split itself does without
+    // PreserveLocals, but those tie_relative_tables keeps: the split then
+    // puts each of those with what uses it
+    for (llvm::GlobalValue &G : M.global_values()) {
+        if (G.isDeclaration() || keep.count(&G))
+            continue;
+        if (G.hasLocalLinkage()) {
+            G.setLinkage(llvm::GlobalValue::ExternalLinkage);
+            G.setVisibility(llvm::GlobalValue::HiddenVisibility);
+        }
+        if (!G.hasName())
+            G.setName("__llvmsplit_unnamed");
+    }
     std::vector<llvm::SmallString<0>> parts;
     llvm::SplitModule(M, (unsigned)count, [&](std::unique_ptr<llvm::Module> P) {
         // (the locals made global, and those the split had to name, renamed
@@ -339,7 +446,7 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
         llvm::raw_svector_ostream os(bc);
         llvm::WriteBitcodeToFile(*P, os);
         parts.push_back(std::move(bc));
-    }, /*PreserveLocals=*/false);
+    }, /*PreserveLocals=*/true);
     if ((int)parts.size() > count) {
         std::snprintf(err, errlen, "split into %d parts, expected %d", (int)parts.size(), count);
         return 1;
