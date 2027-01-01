@@ -52,11 +52,11 @@ impl<T: Clone + Eq + Hash> Table<T> {
 /// threads at once (see [`Infer::pass`]), each thread reads the table as it
 /// was when they began and keeps what it would add in a table of its own
 /// ([`Trial`]), under the ids they would have were they added to it next.
-/// A walk that adds anything is taken as tried only when those are the ids
-/// its values have when it is taken in (the same values, added in its turn,
-/// as a walk in one thread would add them; see [`Added::fits`]); else it is
-/// walked again in order. So the ids are given out in the order one thread
-/// gives them, whatever the number of threads.
+/// When a walk is taken in, in order, the values it added are added (or
+/// found) in the order it added them, as a walk in one thread would add
+/// them; where their ids are not the ones it gave them, its answer is
+/// written with the tables' ([`Added::commit_mapped`]). So the ids are given
+/// out in the order one thread gives them, whatever the number of threads.
 type Shared<T> = LazyLock<RwLock<Arc<Table<T>>>>;
 
 /// The tables as a trial walk sees them: the shared ones as they were, and
@@ -69,7 +69,17 @@ struct Trial {
     instances: (Arc<Table<(usize, Vec<Ty>, Vec<u8>)>>, Table<(usize, Vec<Ty>, Vec<u8>)>),
     /// the walk added a value
     added: bool,
+    /// the table of each value it added, in the order it added them (see
+    /// [`TUPLE`] and the others)
+    log: Vec<u8>,
 }
+
+/// The tables, as [`Trial::log`] names them.
+const TUPLE: u8 = 0;
+const SHAPE: u8 = 1;
+const SYMBOL: u8 = 2;
+const ROW: u8 = 3;
+const INSTANCE: u8 = 4;
 
 thread_local! {
     static TRIAL: std::cell::RefCell<Option<Trial>> = const { std::cell::RefCell::new(None) };
@@ -89,6 +99,7 @@ impl Trial {
             rows: (snap(&ROWS), Table::new()),
             instances: (snap(&INSTANCES), Table::new()),
             added: false,
+            log: Vec::new(),
         };
         TRIAL.with(|t| *t.borrow_mut() = Some(trial));
         TrialGuard
@@ -106,6 +117,7 @@ impl Trial {
                     t.instances.1 = Table::new();
                 }
                 t.added = false;
+                t.log.clear();
             }
         })
     }
@@ -118,7 +130,7 @@ impl Trial {
             fn own<T: Clone + Eq + Hash>(part: &mut (Arc<Table<T>>, Table<T>)) -> (usize, Vec<T>) {
                 (part.0.items.len(), std::mem::replace(&mut part.1, Table::new()).items)
             }
-            Some(Added { tuples: own(&mut t.tuples), shapes: own(&mut t.shapes), syms: own(&mut t.syms), rows: own(&mut t.rows), instances: own(&mut t.instances) })
+            Some(Added { tuples: own(&mut t.tuples), shapes: own(&mut t.shapes), syms: own(&mut t.syms), rows: own(&mut t.rows), instances: own(&mut t.instances), log: std::mem::take(&mut t.log) })
         })
     }
 }
@@ -131,6 +143,75 @@ struct Added {
     syms: (usize, Vec<(usize, String)>),
     rows: (usize, Vec<Ty>),
     instances: (usize, Vec<(usize, Vec<Ty>, Vec<u8>)>),
+    /// the table of each, in the order they were added
+    log: Vec<u8>,
+}
+
+/// What the ids a trial walk gave the values it added are in the tables
+/// (see [`Added::commit_mapped`]): an id from a table's length when the
+/// walk began is the walk's own.
+struct Remap {
+    base: [u32; 5],
+    map: [Vec<u32>; 5],
+}
+
+impl Remap {
+    fn id(&self, table: u8, id: u32) -> u32 {
+        let (base, map) = (self.base[table as usize], &self.map[table as usize]);
+        if id >= base { map[(id - base) as usize] } else { id }
+    }
+
+    fn ty(&self, t: Ty) -> Ty {
+        match t {
+            Ty::Arr(e, n) => Ty::Arr(self.el(e), n),
+            Ty::Obj(id) if id & INST != 0 => Ty::Obj(INST | self.id(INSTANCE, id & !INST)),
+            Ty::Tup(id) => Ty::Tup(self.id(TUPLE, id)),
+            Ty::Map(id) => Ty::Map(self.id(TUPLE, id)),
+            Ty::Shaped(id) => Ty::Shaped(self.id(SHAPE, id)),
+            t => t,
+        }
+    }
+
+    fn el(&self, e: El) -> El {
+        match e {
+            El::Obj(id) if id & INST != 0 => El::Obj(INST | self.id(INSTANCE, id & !INST)),
+            El::Tup(id) => El::Tup(self.id(TUPLE, id)),
+            El::Rows(id) => El::Rows(self.id(ROW, id)),
+            e => e,
+        }
+    }
+
+    fn dim(&self, d: u32) -> u32 {
+        if is_sym(d) { SYM | self.id(SYMBOL, d & !SYM) } else { d }
+    }
+
+    fn key(&self, k: &mut Key) {
+        k.1.iter_mut().for_each(|t| *t = self.ty(*t));
+    }
+
+    /// A walk's answer and what it found, with the ids the tables have.
+    fn walk(&self, out: &mut Spec, acc: &mut Acc) {
+        let r = |t: &mut Ty| *t = self.ty(*t);
+        out.params.iter_mut().for_each(r);
+        r(&mut out.ret);
+        out.exprs.values_mut().for_each(r);
+        out.lets.values_mut().for_each(r);
+        out.binds.values_mut().for_each(r);
+        out.tuple_lets.values_mut().for_each(r);
+        out.route_binds.values_mut().for_each(r);
+        for (ps, t) in out.lambdas.values_mut() {
+            ps.iter_mut().for_each(r);
+            r(t);
+        }
+        out.calls.values_mut().for_each(|k| self.key(k));
+        acc.found.iter_mut().for_each(|k| self.key(k));
+        for rd in &mut acc.reading {
+            match rd {
+                Read::Known(_, t) => r(t),
+                Read::New(k) => self.key(k),
+            }
+        }
+    }
 }
 
 impl Added {
@@ -154,6 +235,50 @@ impl Added {
             })
         }
         fits(&TUPLES, &self.tuples) && fits(&SHAPES, &self.shapes) && fits(&SYMS, &self.syms) && fits(&ROWS, &self.rows) && fits(&INSTANCES, &self.instances)
+    }
+
+    /// The values added to the tables, in the order the walk added them,
+    /// each written with the ids the tables have (those before it found or
+    /// added already); what the walk's ids are in the tables. (When they
+    /// are not the walk's, [`Added::fits`] is false: the walk in its turn is
+    /// the walk as tried but for the ids, as a walk reads of a type's id
+    /// only whether it is another's.)
+    fn commit_mapped(self) -> Remap {
+        fn put<T: Clone + Eq + Hash>(table: &Shared<T>, x: T) -> u32 {
+            let mut w = table.write().unwrap();
+            let t = Arc::make_mut(&mut w);
+            match t.find(&x) {
+                Some(i) => i,
+                None => t.push(x),
+            }
+        }
+        let base = [self.tuples.0, self.shapes.0, self.syms.0, self.rows.0, self.instances.0].map(|b| b as u32);
+        let mut m = Remap { base, map: Default::default() };
+        let (mut tuples, mut shapes, mut syms, mut rows, mut instances) =
+            (self.tuples.1.into_iter(), self.shapes.1.into_iter(), self.syms.1.into_iter(), self.rows.1.into_iter(), self.instances.1.into_iter());
+        for table in self.log {
+            let id = match table {
+                TUPLE => {
+                    let x: Vec<Ty> = tuples.next().unwrap().into_iter().map(|t| m.ty(t)).collect();
+                    put(&TUPLES, x)
+                }
+                SHAPE => {
+                    let (el, dims) = shapes.next().unwrap();
+                    put(&SHAPES, (m.el(el), dims.into_iter().map(|d| m.dim(d)).collect()))
+                }
+                SYMBOL => put(&SYMS, syms.next().unwrap()),
+                ROW => {
+                    let x = m.ty(rows.next().unwrap());
+                    put(&ROWS, x)
+                }
+                _ => {
+                    let (tid, args, lens) = instances.next().unwrap();
+                    put(&INSTANCES, (tid, args.into_iter().map(|t| m.ty(t)).collect(), lens))
+                }
+            };
+            m.map[table as usize].push(id);
+        }
+        m
     }
 
     /// The values added to the tables (after [`Added::fits`]).
@@ -191,6 +316,7 @@ impl Drop for TrialGuard {
 fn intern<T: Clone + Eq + Hash + Borrow<Q>, Q: ?Sized + Hash + Eq + ToOwned<Owned = T>>(
     table: &Shared<T>,
     part: fn(&mut Trial) -> &mut (Arc<Table<T>>, Table<T>),
+    kind: u8,
     x: &Q,
 ) -> u32 {
     let tried = TRIAL.with(|t| {
@@ -206,6 +332,7 @@ fn intern<T: Clone + Eq + Hash + Borrow<Q>, Q: ?Sized + Hash + Eq + ToOwned<Owne
         }
         let i = own.push(x.to_owned());
         trial.added = true;
+        trial.log.push(kind);
         Some(base + i)
     });
     if let Some(i) = tried {
@@ -243,7 +370,7 @@ fn interned<T: Clone + Eq + Hash, R>(table: &Shared<T>, part: fn(&mut Trial) -> 
 static TUPLES: Shared<Vec<Ty>> = LazyLock::new(|| RwLock::new(Arc::new(Table::new())));
 
 pub fn tuple_id(elems: &[Ty]) -> u32 {
-    intern(&TUPLES, |t| &mut t.tuples, elems)
+    intern(&TUPLES, |t| &mut t.tuples, TUPLE, elems)
 }
 
 pub fn tuple_elems(id: u32) -> Vec<Ty> {
@@ -275,7 +402,7 @@ pub fn map_kv(id: u32) -> (Ty, Ty) {
 static SHAPES: Shared<(El, Vec<u32>)> = LazyLock::new(|| RwLock::new(Arc::new(Table::new())));
 
 pub fn shape_id(el: El, dims: &[u32]) -> u32 {
-    intern(&SHAPES, |t| &mut t.shapes, &(el, dims.to_vec()))
+    intern(&SHAPES, |t| &mut t.shapes, SHAPE, &(el, dims.to_vec()))
 }
 
 /// The elements' kind of an array of rank 2 or more.
@@ -307,7 +434,7 @@ static SYMS: Shared<(usize, String)> = LazyLock::new(|| RwLock::new(Arc::new(Tab
 
 /// The symbol of dimension name `n` of function `f`.
 pub fn dim_sym(f: usize, n: &str) -> u32 {
-    SYM | intern(&SYMS, |t| &mut t.syms, &(f, n.to_string()))
+    SYM | intern(&SYMS, |t| &mut t.syms, SYMBOL, &(f, n.to_string()))
 }
 
 /// Whether a dimension is a name's symbol.
@@ -411,7 +538,7 @@ fn show_shaped(el: &str, dims: &[u32]) -> String {
 static ROWS: Shared<Ty> = LazyLock::new(|| RwLock::new(Arc::new(Table::new())));
 
 pub fn rows_id(row: Ty) -> u32 {
-    intern(&ROWS, |t| &mut t.rows, &row)
+    intern(&ROWS, |t| &mut t.rows, ROW, &row)
 }
 
 pub fn rows_of(id: u32) -> Ty {
@@ -441,7 +568,7 @@ pub fn obj_shaped(tid: usize, args: &[Ty], lens: &[u8]) -> Ty {
     if args.is_empty() && lens.is_empty() {
         return Ty::Obj(tid as u32);
     }
-    Ty::Obj(INST | intern(&INSTANCES, |t| &mut t.instances, &(tid, args.to_vec(), lens.to_vec())))
+    Ty::Obj(INST | intern(&INSTANCES, |t| &mut t.instances, INSTANCE, &(tid, args.to_vec(), lens.to_vec())))
 }
 
 /// The declared type behind a `Ty::Obj` id.
@@ -2011,8 +2138,8 @@ fn infer_long(p: &Program, roots: &[Key], threads: bool) -> TypeInfo {
         let t = &inf.tally;
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
         eprintln!(
-            "mimic: inference: passes {:.2} ms, the pass that reports {:.2} ms: {} waves, {} walks tried on the threads ({:.2} ms), taken in order ({:.2} ms), of them walked again {} (a result read changed) and {} (a type's id) ({:.2} ms; {} times several at once); before that, {} tried again in {} rounds ({:.2} ms); taking in {:.2} ms",
-            ms(settling), ms(reporting), t.waves, t.tried, ms(t.trying), ms(t.taking), t.read, t.ids, ms(t.again), t.batches, t.ahead, t.rounds, ms(t.rounds_time), ms(t.take_time)
+            "mimic: inference: passes {:.2} ms, the pass that reports {:.2} ms: {} waves, {} walks tried on the threads ({:.2} ms), taken in order ({:.2} ms), of them walked again {} (a result read changed) ({:.2} ms; {} times several at once) and {} with the types' ids changed; before that, {} tried again in {} rounds ({:.2} ms); taking in {:.2} ms",
+            ms(settling), ms(reporting), t.waves, t.tried, ms(t.trying), ms(t.taking), t.read, ms(t.again), t.batches, t.ids, t.ahead, t.rounds, ms(t.rounds_time), ms(t.take_time)
         );
     }
     let mut seen = std::collections::HashSet::new();
@@ -2359,10 +2486,8 @@ impl Infer<'_> {
     /// results as they were; then taken in their order. A walk reads of the
     /// others only their results, so it is walked again, in its turn, only
     /// when a result it read is no longer what it read (one taken before it
-    /// in the wave changed it), or when it added a tuple, shape or instance
-    /// type whose id in its turn is not the one it gave it (so the types'
-    /// ids are given out in the same order; see [`Added::fits`]); else it
-    /// gave what walking it in its turn gives.
+    /// in the wave changed it); else it gave what walking it in its turn
+    /// gives (the types it added given ids then: see [`Shared`]).
     fn pass_on_threads(&mut self) -> bool {
         let mut changed = false;
         let mut tally = std::mem::take(&mut self.tally);
@@ -2464,18 +2589,24 @@ impl Infer<'_> {
                 if self.skip(at) {
                     continue;
                 }
-                let good = mine.filter(|(_, acc, added, _)| {
+                let good = mine.filter(|(_, acc, _, _)| {
                     tally.tried += 1;
                     let read = self.still(acc);
-                    let ids = read && added.as_ref().is_none_or(Added::fits);
                     tally.read += usize::from(!read);
-                    tally.ids += usize::from(read && !ids);
-                    ids
+                    read
                 });
                 let walked = match good {
-                    Some((out, acc, added, same)) => {
-                        if let Some(a) = added {
-                            a.commit();
+                    Some((mut out, mut acc, added, same)) => {
+                        // the types it added: given ids in its turn, and
+                        // its answer written with them when they are not
+                        // the ones it gave them
+                        match added {
+                            Some(a) if a.fits() => a.commit(),
+                            Some(a) => {
+                                tally.ids += 1;
+                                a.commit_mapped().walk(&mut out, &mut acc);
+                            }
+                            None => {}
                         }
                         Some((out, acc, Some(same)))
                     }
@@ -2498,6 +2629,7 @@ impl Infer<'_> {
                                 note(&mut readers, k, &t);
                                 slot[k - i] = t;
                             }
+                            // (tried against the tables as they are: its ids fit)
                             first.map(|(out, acc, added, same)| {
                                 if let Some(a) = added {
                                     a.commit();
