@@ -1,0 +1,2 @@
+dev r7a.2xlarge
+# 0.4.10: BOLT on the compiler measured (out of memory on GitHub runners); dev, r7a.2xlarge (64 GB)
