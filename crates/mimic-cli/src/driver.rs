@@ -2842,8 +2842,10 @@ mod std_tests {
                 continue;
             }
             let body = src.split_once('\n').map_or("", |(_, b)| b).replace("\nfn main()", "\npub fn main()");
-            text.push_str(&format!("module {name} {{\n{body}\n}}\n"));
-            mains.push(name);
+            // (named as `corpus_program` in tests/golden.rs names them: a
+            // module may not be named as a primitive, `matmul`)
+            text.push_str(&format!("module {name}_0 {{\n{body}\n}}\n"));
+            mains.push(format!("{name}_0"));
         }
         text.push_str("fn main() {\n");
         for m in mains {
