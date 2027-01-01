@@ -721,7 +721,11 @@ fn corpus_program(lines: usize) -> String {
 /// Checking time grows about as the program does: a program of 10,000
 /// lines checks in at most 12 times the time of one of 1,000 (the fastest
 /// of three runs each; about 5 times when this was written, 10 before type
-/// inference stopped walking every function in each of its rounds).
+/// inference stopped walking every function in each of its rounds). On one
+/// thread (`MIMIC_THREADS=1`): the work is what grows; with checking split
+/// over the threads (0.4.10) the wall time of a run on a machine busy with
+/// the other tests depended on how many cores those left it, not on the
+/// program (15× on a 3-core CI runner, 4× alone).
 #[test]
 fn check_time_grows_linearly() {
     let dir = std::env::temp_dir().join(format!("mimic-scaling-{}", std::process::id()));
@@ -732,7 +736,7 @@ fn check_time_grows_linearly() {
         (0..3)
             .map(|_| {
                 let t = std::time::Instant::now();
-                let out = mimic().arg("check").arg(&f).output().unwrap();
+                let out = mimic().env("MIMIC_THREADS", "1").arg("check").arg(&f).output().unwrap();
                 assert!(out.status.success(), "{lines} lines: {}", String::from_utf8_lossy(&out.stderr));
                 t.elapsed().as_secs_f64()
             })

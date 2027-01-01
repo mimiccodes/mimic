@@ -2464,10 +2464,11 @@ fn fn_fixpoint<S: Sync, R: Send>(
         });
         let mut changed = Vec::new();
         for (&f, (out, reads)) in todo.iter().zip(outs) {
+            // (a function walked again is noted again: the marks below take
+            // each reader once, with no search of the list, which for a
+            // prelude function read everywhere grows with the program)
             for g in reads {
-                if !readers[g].contains(&f) {
-                    readers[g].push(f);
-                }
+                readers[g].push(f);
             }
             if apply(state, f, out) {
                 changed.push(f);
