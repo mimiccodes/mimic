@@ -252,6 +252,11 @@ fn llvm_fixtures() {
             }
         }
         for (want, (name, text)) in has.iter().map(|h| (true, h)).chain(lacks.iter().map(|h| (false, h))) {
+            // (Windows on Arm aligns no block inside a function: its unwind
+            // tables need each function's length when assembling, dispatch.rs)
+            if text == "llvm.loop.align" && cfg!(all(windows, target_arch = "aarch64")) {
+                continue;
+            }
             // the defines whose symbol (before its first `$`) ends in the name, with their kernels
             // (and the metadata those functions name, `!llvm.loop !20` and
             // what `!20` names in turn: printed apart, after the functions)
