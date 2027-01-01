@@ -232,9 +232,31 @@ pub struct Program {
 struct Lookups {
     on: bool,
     /// hash of (module, path) → the paths with that hash and their answers
-    seen: std::sync::RwLock<HashMap<u64, Vec<(ModId, Vec<String>, Option<Resolved>)>>>,
+    seen: Shards<Option<Resolved>>,
     /// the same for paths that do not resolve, with their explanation
-    failed: std::sync::RwLock<HashMap<u64, Vec<(ModId, Vec<String>, ResolveError)>>>,
+    failed: Shards<ResolveError>,
+}
+
+/// Answers kept by the hash of the question, in shards chosen by the hash,
+/// so the threads checking functions at once seldom wait for one another
+/// (one lock for all of them made checking on 8 threads slower than on 1).
+struct Shards<T>(Vec<std::sync::RwLock<HashMap<u64, Vec<(ModId, Vec<String>, T)>>>>);
+
+impl<T> Default for Shards<T> {
+    fn default() -> Self {
+        Shards((0..64).map(|_| Default::default()).collect())
+    }
+}
+
+impl<T: Clone> Shards<T> {
+    fn get(&self, key: u64, from: ModId, path: &[String]) -> Option<T> {
+        let shard = self.0[(key % 64) as usize].read().unwrap();
+        shard.get(&key)?.iter().find(|(m, p, _)| *m == from && p.as_slice() == path).map(|(.., t)| t.clone())
+    }
+
+    fn put(&self, key: u64, from: ModId, path: &[String], t: T) {
+        self.0[(key % 64) as usize].write().unwrap().entry(key).or_default().push((from, path.to_vec(), t));
+    }
 }
 
 fn lookup_key(from: ModId, path: &[String]) -> u64 {
@@ -289,25 +311,30 @@ impl Program {
     /// here, so later stages see an ordinary lambda.
     fn constructors_as_values(&mut self) {
         const PARAM: &str = "ctor·";
-        for fid in 0..self.fns.len() {
-            let module = self.fns[fid].module;
-            let FnKind::User(d) = &mut self.fns[fid].kind else { continue };
-            // the body is taken out while it is rewritten, and put back below
-            let mut body = std::mem::take(&mut d.body);
+        // the bodies are taken out while they are rewritten (each function
+        // on its own, on all threads), and put back below
+        let mut bodies: Vec<(FnId, Vec<String>, Block)> = Vec::new();
+        for (fid, f) in self.fns.iter_mut().enumerate() {
+            if let FnKind::User(d) = &mut f.kind {
+                bodies.push((fid, d.params.iter().map(|q| q.name.clone()).collect(), std::mem::take(&mut d.body)));
+            }
+        }
+        let this = &*self;
+        mimic_syntax::par::map_mut(&mut bodies, |_, (fid, params, body)| {
+            let module = this.fns[*fid].module;
             // the paths naming a local (a parameter, a `let` of an enclosing
             // block, a lambda's, arm's or pattern's name) where they stand:
             // those are its own, not the standard functions of the same name
             // (`let sort = [5, 6]` in a lambda was read as `sort`, 2026-12-08;
             // a `sort` elsewhere in the function is still the function)
-            let params: Vec<String> = d.params.iter().map(|q| q.name.clone()).collect();
-            let locals = local_paths(&body, &params);
+            let locals = local_paths(body, params);
             body.walk_mut(&mut |e: &mut Expr| {
                 let at = &*e as *const Expr as usize;
                 match &mut e.kind {
                 ExprKind::Path(path) => {
                     // a runtime function (`math::sqrt`) as a value: the lambda calling it
-                    let intrinsic_arity = match self.lookup(module, path) {
-                        Some(Resolved::Fn(f)) => match &self.fns[f].kind {
+                    let intrinsic_arity = match this.lookup(module, path) {
+                        Some(Resolved::Fn(f)) => match &this.fns[f].kind {
                             FnKind::Extern { decl, .. } if decl.intrinsic => Some(decl.params.len()),
                             _ => None,
                         },
@@ -322,8 +349,8 @@ impl Program {
                         let args = params.iter().map(|p| Expr { kind: ExprKind::Path(vec![p.clone()]), span }).collect();
                         let call = Expr { kind: ExprKind::Call { callee: Box::new(Expr { kind: ExprKind::Path(path.clone()), span }), args }, span };
                         e.kind = ExprKind::Lambda { params, body: Box::new(call) };
-                    } else if let Some(Resolved::Variant(t, v)) = self.lookup(module, path) {
-                        let n = self.types[t].variants()[v].fields.len();
+                    } else if let Some(Resolved::Variant(t, v)) = this.lookup(module, path) {
+                        let n = this.types[t].variants()[v].fields.len();
                         if n > 0 {
                             let params: Vec<String> = (0..n).map(|i| format!("{PARAM}{i}")).collect();
                             let span = e.span;
@@ -347,6 +374,8 @@ impl Program {
                 _ => {}
                 }
             });
+        });
+        for (fid, _, body) in bodies {
             if let FnKind::User(d) = &mut self.fns[fid].kind {
                 d.body = body;
             }
@@ -578,14 +607,12 @@ impl Program {
         // variables over and over, and the "did you mean" search over every
         // visible name took seconds over the prelude's bodies
         let key = lookup_key(from, path);
-        if let Some(hits) = self.lookups.failed.read().unwrap().get(&key)
-            && let Some((.., e)) = hits.iter().find(|(m, p, _)| *m == from && p.as_slice() == path)
-        {
-            return Err(e.clone());
+        if let Some(e) = self.lookups.failed.get(key, from, path) {
+            return Err(e);
         }
         let r = self.resolve_depth(from, path, 0, false);
         if let Err(e) = &r {
-            self.lookups.failed.write().unwrap().entry(key).or_default().push((from, path.to_vec(), e.clone()));
+            self.lookups.failed.put(key, from, path, e.clone());
         }
         r
     }
@@ -597,13 +624,11 @@ impl Program {
             return self.resolve_depth(from, path, 0, true).ok();
         }
         let key = lookup_key(from, path);
-        if let Some(hits) = self.lookups.seen.read().unwrap().get(&key)
-            && let Some((.., r)) = hits.iter().find(|(m, p, _)| *m == from && p.as_slice() == path)
-        {
-            return *r;
+        if let Some(r) = self.lookups.seen.get(key, from, path) {
+            return r;
         }
         let r = self.resolve_depth(from, path, 0, true).ok();
-        self.lookups.seen.write().unwrap().entry(key).or_default().push((from, path.to_vec(), r));
+        self.lookups.seen.put(key, from, path, r);
         r
     }
 
@@ -846,8 +871,9 @@ pub fn check(p: &Program, opts: &Options) -> Vec<FileDiag> {
             _ => {}
         }
     }
-    for (fid, f) in p.fns.iter().enumerate() {
-        let _ = fid;
+    // each function on its own, on all threads; its messages in order
+    let per_fn = mimic_syntax::par::map(&p.fns, |_, f| {
+        let mut diags = Vec::new();
         match &f.kind {
             FnKind::User(d) => {
                 // `extern "C" fn`: its signature is what C sees
@@ -876,7 +902,7 @@ pub fn check(p: &Program, opts: &Options) -> Vec<FileDiag> {
                     }
                 }
                 if !opts.check_std && p.mods[f.module].package == "std" {
-                    continue;
+                    return diags;
                 }
                 let mut c = Checker {
                     p,
@@ -906,7 +932,9 @@ pub fn check(p: &Program, opts: &Options) -> Vec<FileDiag> {
                     }
             }
         }
-    }
+        diags
+    });
+    diags.extend(per_fn.into_iter().flatten());
     // field types of records and variants (type parameters in scope)
     for td in &p.types {
         let mut c = Checker {
@@ -2033,31 +2061,36 @@ pub fn normalize(p: &mut Program) -> Vec<FileDiag> {
             FnKind::Extern { .. } => None,
         })
         .collect();
-    let mut diags = Vec::new();
-    for fid in 0..p.fns.len() {
-        let (module, file) = (p.fns[fid].module, p.fns[fid].file);
-        let mut body = match &mut p.fns[fid].kind {
-            FnKind::User(d) => std::mem::take(&mut d.body),
-            FnKind::Extern { .. } => continue,
-        };
+    // each function on its own, on all threads: the bodies are taken out
+    // while they are rewritten, and put back below
+    let mut bodies: Vec<(FnId, Block)> = Vec::new();
+    for (fid, f) in p.fns.iter_mut().enumerate() {
+        if let FnKind::User(d) = &mut f.kind {
+            bodies.push((fid, std::mem::take(&mut d.body)));
+        }
+    }
+    let shared = &*p;
+    let found = mimic_syntax::par::map_mut(&mut bodies, |_, (fid, body)| {
+        let p = shared;
+        let (module, file) = (p.fns[*fid].module, p.fns[*fid].file);
+        let FnKind::User(d) = &p.fns[*fid].kind else { unreachable!() };
+        let params: Vec<String> = d.params.iter().map(|q| q.name.clone()).collect();
         // a function binding the name `count` itself calls its own
-        let mut bound: Vec<String> = match &p.fns[fid].kind {
-            FnKind::User(d) => d.params.iter().map(|q| q.name.clone()).collect(),
-            FnKind::Extern { .. } => vec![],
-        };
+        let mut bound = params.clone();
         body.bound_names(&mut bound);
         let inline_count = !bound.iter().any(|n| n == "count");
+        let mut diags = Vec::new();
         let mut n = Norm { p, module, file, info: &info, diags: &mut diags, inline_count };
-        n.block(&mut body);
-        if let FnKind::User(d) = &p.fns[fid].kind {
-            let params: Vec<String> = d.params.iter().map(|q| q.name.clone()).collect();
-            rebuild_whole(p, module, &params, &mut body);
-        }
+        n.block(body);
+        rebuild_whole(p, module, &params, body);
+        diags
+    });
+    for (fid, body) in bodies {
         if let FnKind::User(d) = &mut p.fns[fid].kind {
             d.body = body;
         }
     }
-    diags
+    found.into_iter().flatten().collect()
 }
 
 /// `match t { Node(l, v, r) => if k < v { Node(insert(l, k), v, r) } else
@@ -2399,13 +2432,77 @@ fn param_names(p: &Program, f: Option<FnId>) -> Vec<String> {
     }
 }
 
+/// A fixpoint over the program's functions (an answer for each, that only
+/// grows, or only shrinks). `walk(state, f, reads)` is what `f` gives from
+/// the answers so far, noting in `reads` the functions whose answers it
+/// looked at; `apply(state, f, out)` takes it in and says whether `f`'s
+/// answer changed. The first round walks every function of `first`; each
+/// later one only those that looked at an answer changed in the round
+/// before, as walking any other again would give what it gave. Each round's
+/// walks run on all threads, each on its own, against the answers of the
+/// round before, and are taken in in the functions' order: the answers are
+/// those of walking every function until none changes, whatever the order
+/// or the number of threads.
+fn fn_fixpoint<S: Sync, R: Send>(
+    state: &mut S,
+    first: Vec<FnId>,
+    n: usize,
+    walk: impl Fn(&S, FnId, &mut Vec<FnId>) -> R + Sync,
+    mut apply: impl FnMut(&mut S, FnId, R) -> bool,
+) {
+    let mut readers: Vec<Vec<FnId>> = vec![Vec::new(); n];
+    let mut todo = first;
+    let mut marked = vec![false; n];
+    while !todo.is_empty() {
+        let st = &*state;
+        let outs = mimic_syntax::par::map(&todo, |_, &f| {
+            let mut reads = Vec::new();
+            let out = walk(st, f, &mut reads);
+            reads.sort_unstable();
+            reads.dedup();
+            (out, reads)
+        });
+        let mut changed = Vec::new();
+        for (&f, (out, reads)) in todo.iter().zip(outs) {
+            for g in reads {
+                if !readers[g].contains(&f) {
+                    readers[g].push(f);
+                }
+            }
+            if apply(state, f, out) {
+                changed.push(f);
+            }
+        }
+        let mut next = Vec::new();
+        for g in changed {
+            for &f in &readers[g] {
+                if !marked[f] {
+                    marked[f] = true;
+                    next.push(f);
+                }
+            }
+        }
+        next.iter().for_each(|&f| marked[f] = false);
+        next.sort_unstable();
+        todo = next;
+    }
+}
+
+/// The functions of the program written in it (not externs).
+fn user_fns(p: &Program) -> Vec<FnId> {
+    (0..p.fns.len()).filter(|&f| matches!(p.fns[f].kind, FnKind::User(_))).collect()
+}
+
 /// Which parameters each function uses as a function (see [`Purity::fn_params`]).
 fn fn_param_uses(p: &Program) -> Vec<Vec<bool>> {
     let mut uses: Vec<Vec<bool>> = p.fns.iter().map(|f| vec![false; f.arity()]).collect();
-    loop {
-        let mut changed = false;
-        for (fid, f) in p.fns.iter().enumerate() {
-            let FnKind::User(d) = &f.kind else { continue };
+    fn_fixpoint(
+        &mut uses,
+        user_fns(p),
+        p.fns.len(),
+        |uses, fid, reads| {
+            let f = &p.fns[fid];
+            let FnKind::User(d) = &f.kind else { return Vec::new() };
             let names: Vec<&str> = d.params.iter().map(|q| q.name.as_str()).collect();
             let param = |e: &Expr| match &e.kind {
                 ExprKind::Path(path) if path.len() == 1 => names.iter().position(|n| *n == path[0]),
@@ -2423,7 +2520,10 @@ fn fn_param_uses(p: &Program) -> Vec<Vec<bool>> {
                         for (j, a) in args.iter().enumerate() {
                             let Some(i) = param(a) else { continue };
                             let as_fn = match &p.fns[g].kind {
-                                FnKind::User(_) => uses[g].get(j).copied().unwrap_or(false),
+                                FnKind::User(_) => {
+                                    reads.push(g);
+                                    uses[g].get(j).copied().unwrap_or(false)
+                                }
                                 FnKind::Extern { decl, .. } => matches!(decl.params.get(j), Some((_, Type::Fn(..)))),
                             };
                             if as_fn {
@@ -2441,17 +2541,20 @@ fn fn_param_uses(p: &Program) -> Vec<Vec<bool>> {
                 }
                 _ => {}
             });
+            found
+        },
+        |uses, fid, found| {
+            let mut changed = false;
             for i in found {
                 if !uses[fid][i] {
                     uses[fid][i] = true;
                     changed = true;
                 }
             }
-        }
-        if !changed {
-            return uses;
-        }
-    }
+            changed
+        },
+    );
+    uses
 }
 
 /// E0605: functions kept inside records, variants, lists or maps must be pure,
@@ -2462,12 +2565,19 @@ pub fn data_function_errors(p: &Program) -> Vec<FileDiag> {
 }
 
 fn data_function_errors_with(p: &Program, pu: &Purity) -> Vec<FileDiag> {
-    let mut must: Vec<Vec<bool>> = p.fns.iter().map(|f| vec![false; f.arity()]).collect();
-    let mut diags = loop {
-        let mut changed = false;
-        let mut found: Vec<FileDiag> = Vec::new();
-        for (fid, f) in p.fns.iter().enumerate() {
-            let FnKind::User(d) = &f.kind else { continue };
+    let must: Vec<Vec<bool>> = p.fns.iter().map(|f| vec![false; f.arity()]).collect();
+    // (the duties grow to their fixpoint; each function's last walk, made
+    // from the final duties, gives its errors)
+    let mut found_in: Vec<Vec<FileDiag>> = p.fns.iter().map(|_| Vec::new()).collect();
+    let mut state = (must, Vec::new());
+    fn_fixpoint(
+        &mut state,
+        user_fns(p),
+        p.fns.len(),
+        |(must, _), fid, reads| {
+            let f = &p.fns[fid];
+            let mut found: Vec<FileDiag> = Vec::new();
+            let FnKind::User(d) = &f.kind else { return (found, Vec::new()) };
             let params: Vec<String> = d.params.iter().map(|q| q.name.clone()).collect();
             let fn_typed: Vec<bool> = d.params.iter().enumerate().map(|(i, q)| matches!(q.ty, Some(Type::Fn(..))) || pu.fn_params[fid][i]).collect();
             let walker = pu.walk(p, f.module, &pu.fns, false, &params);
@@ -2535,6 +2645,7 @@ fn data_function_errors_with(p: &Program, pu: &Purity) -> Vec<FileDiag> {
                     match p.lookup(f.module, path).ok_or(()) {
                         Ok(Resolved::Variant(..)) => args.iter().for_each(|a| kept(a, &stored, &mut duties, &mut found)),
                         Ok(Resolved::Fn(g)) if matches!(p.fns[g].kind, FnKind::User(_)) => {
+                            reads.push(g);
                             for (j, a) in args.iter().enumerate() {
                                 if must[g].get(j).copied().unwrap_or(false) {
                                     let FnKind::User(gd) = &p.fns[g].kind else { unreachable!() };
@@ -2553,17 +2664,25 @@ fn data_function_errors_with(p: &Program, pu: &Purity) -> Vec<FileDiag> {
                 ExprKind::Record { fields, .. } | ExprKind::With { fields, .. } => fields.iter().for_each(|(_, v, _)| kept(v, &stored, &mut duties, &mut found)),
                 _ => {}
             });
+            (found, duties)
+        },
+        |(must, found_in), fid, (found, duties)| {
+            found_in.push((fid, found));
+            let mut changed = false;
             for i in duties {
                 if !must[fid][i] {
                     must[fid][i] = true;
                     changed = true;
                 }
             }
-        }
-        if !changed {
-            break found;
-        }
-    };
+            changed
+        },
+    );
+    // (the last walk of each function, in the functions' order)
+    for (fid, found) in state.1 {
+        found_in[fid] = found;
+    }
+    let mut diags: Vec<FileDiag> = found_in.into_iter().flatten().collect();
     // one error per place
     diags.sort_by_key(|d| (d.file, d.diag.span.start));
     diags.dedup_by_key(|d| (d.file, d.diag.span.start));
@@ -2595,7 +2714,7 @@ impl Purity {
     }
 
     fn walk<'a>(&'a self, p: &'a Program, module: ModId, set: &'a [bool], print_ok: bool, params: &'a [String]) -> PurityWalk<'a> {
-        PurityWalk { p, module, pure: set, print_ok, params, fn_params: &self.fn_params, locals_free: true }
+        PurityWalk { p, module, pure: set, print_ok, params, fn_params: &self.fn_params, locals_free: true, reads: None }
     }
 
     /// Functions that only use the externs `ok` allows (optimistic fixpoint).
@@ -2608,25 +2727,31 @@ impl Purity {
                 FnKind::Extern { decl, .. } => ok(decl),
             })
             .collect();
-        loop {
-            let mut changed = false;
-            for (fid, f) in p.fns.iter().enumerate() {
-                if !pure[fid] {
-                    continue;
+        // (the greatest fixpoint: see [`fn_fixpoint`])
+        let first = user_fns(p);
+        fn_fixpoint(
+            &mut pure,
+            first,
+            p.fns.len(),
+            |set, fid, reads| {
+                let f = &p.fns[fid];
+                let FnKind::User(d) = &f.kind else { return false };
+                if !set[fid] {
+                    return false;
                 }
-                if let FnKind::User(d) = &f.kind {
-                    let params = param_names(p, Some(fid));
-                    let ok = PurityWalk { p, module: f.module, pure: &pure, print_ok, params: &params, fn_params, locals_free: true }.block(&d.body);
-                    if !ok {
-                        pure[fid] = false;
-                        changed = true;
-                    }
+                let params = param_names(p, Some(fid));
+                let seen = std::cell::RefCell::new(Vec::new());
+                let ok = PurityWalk { p, module: f.module, pure: set, print_ok, params: &params, fn_params, locals_free: true, reads: Some(&seen) }.block(&d.body);
+                *reads = seen.into_inner();
+                !ok
+            },
+            |set, fid, knocked| {
+                if knocked {
+                    set[fid] = false;
                 }
-            }
-            if !changed {
-                break;
-            }
-        }
+                knocked
+            },
+        );
         pure
     }
 
@@ -2720,9 +2845,19 @@ struct PurityWalk<'a> {
     /// charged where it was made. Off where a call is about to start in the
     /// background, so a function bound earlier cannot slip into it.
     locals_free: bool,
+    /// the functions whose answer the walk looked at (for [`fn_fixpoint`])
+    reads: Option<&'a std::cell::RefCell<Vec<FnId>>>,
 }
 
 impl PurityWalk<'_> {
+    /// Whether `f` is in the set, noted as read.
+    fn is_pure(&self, f: FnId) -> bool {
+        if let Some(r) = self.reads {
+            r.borrow_mut().push(f);
+        }
+        self.pure[f]
+    }
+
     /// A function passed as an argument: a named function or a lambda whose
     /// effects are allowed; any other function value is unknown.
     fn fn_operand(&self, a: &Expr) -> bool {
@@ -2732,7 +2867,7 @@ impl PurityWalk<'_> {
             // a parameter of the enclosing function: checked where that is called
             ExprKind::Path(path) if path.len() == 1 && self.params.contains(&path[0]) => true,
             ExprKind::Path(path) => match self.p.lookup(self.module, path) {
-                Some(Resolved::Fn(f)) => self.pure[f],
+                Some(Resolved::Fn(f)) => self.is_pure(f),
                 Some(_) => false,
                 None => self.locals_free,
             },
@@ -2758,7 +2893,7 @@ impl PurityWalk<'_> {
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) => true,
             // a named function used as a value carries its effects with it
             ExprKind::Path(path) => match self.p.lookup(self.module, path).ok_or(()) {
-                Ok(Resolved::Fn(f)) if !(path.len() == 1 && self.params.contains(&path[0])) => self.pure[f] || self.p.fns[f].is_extern(),
+                Ok(Resolved::Fn(f)) if !(path.len() == 1 && self.params.contains(&path[0])) => self.is_pure(f) || self.p.fns[f].is_extern(),
                 _ => true,
             },
             ExprKind::OpRef(_) | ExprKind::TypeArg(_) => true,
@@ -2775,13 +2910,13 @@ impl PurityWalk<'_> {
                             // (`serve(port, handle)`) has that function's effects too
                             Ok(Resolved::Fn(f)) if matches!(&self.p.fns[f].kind, FnKind::Extern { decl, .. } if decl.intrinsic) => {
                                 let FnKind::Extern { decl, .. } = &self.p.fns[f].kind else { unreachable!() };
-                                self.pure[f]
+                                self.is_pure(f)
                                     && decl.params.iter().zip(args).all(|((_, t), a)| !matches!(t, Type::Fn(..)) || self.fn_operand(a))
                             }
                             // a function of the program: its own effects, and those of
                             // the functions passed to the parameters it calls
                             Ok(Resolved::Fn(f)) => {
-                                self.pure[f]
+                                self.is_pure(f)
                                     && args.iter().enumerate().all(|(j, a)| !self.fn_params[f].get(j).copied().unwrap_or(false) || self.fn_operand(a))
                             }
                             Ok(Resolved::Variant(..)) => true,

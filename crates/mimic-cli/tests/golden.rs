@@ -743,6 +743,31 @@ fn check_time_grows_linearly() {
     assert!(large <= 12.0 * small, "10,000 lines took {large:.2} s, {:.1} times the {small:.2} s of 1,000 (at most 12)", large / small);
 }
 
+/// Checking on many threads says what it says on one, in the same order:
+/// a 10,000-line program, and the same program with errors in two of its
+/// modules (messages of checking, of the checks of purity and of types),
+/// checked with `MIMIC_THREADS=1` and `MIMIC_THREADS=8`.
+#[test]
+fn check_is_the_same_on_any_number_of_threads() {
+    let dir = std::env::temp_dir().join(format!("mimic-threads-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let good = corpus_program(10_000);
+    let errors = "module bad_a {\n    pub fn f(n: i64) -> i64 {\n        let s: str = n + 1\n        undefined_name(s)\n    }\n    pub fn g() -> [i64] {\n        [1, \"two\"]\n    }\n}\nmodule bad_b {\n    fn noisy(x: i64) -> i64 {\n        print(x)\n        x\n    }\n    pub fn h() {\n        let fs = [noisy]\n        let t: bool = 3\n        print(also_undefined)\n    }\n}\n";
+    let bad = good.replacen("module main\n\n", &format!("module main\n\n{errors}"), 1);
+    for (name, text, ok) in [("good", good, true), ("bad", bad, false)] {
+        let f = dir.join(format!("{name}.mim"));
+        std::fs::write(&f, text).unwrap();
+        let run = |threads: &str| {
+            let out = mimic().env("MIMIC_THREADS", threads).arg("check").arg(&f).output().unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+        };
+        let one = run("1");
+        assert_eq!(one.0 == Some(0), ok, "{name}: {}", one.2);
+        assert_eq!(one, run("8"), "{name}: checking on 8 threads said something else than on 1");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn prelude_cache_changes_nothing() {
     let dir = std::env::temp_dir().join(format!("mimic-prelude-cache-{}", std::process::id()));

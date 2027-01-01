@@ -82,7 +82,7 @@ LLVM generates the code for that triple. If `mimic` has a C library for the targ
 |---|---|
 | `MIMIC_HOME` | Overrides `~/.mimic`, which holds the libraries, the runtime cache and the build directories for single-file runs. |
 | `MIMIC_RT_BITCODE` | `0` links the runtime into an executable's release build as a separate object file, as before 0.4.9, instead of optimising it with the program (its LLVM bitcode, made once per runtime and target in `~/.mimic/cache/runtime`, linked into the program's code first). Debug builds and `mimic run` always link the object file, which is quicker to build. |
-| `MIMIC_THREADS` | **Runtime:** the number of worker threads (default: all CPUs; `1` runs sequentially). |
+| `MIMIC_THREADS` | **Runtime:** the number of worker threads (default: all CPUs; `1` runs sequentially). **Compiler:** the threads `mimic check` and `mimic build` split checking over, one function or module per task (default: all CPUs; `1`: one thread). What the compiler says and makes is the same whatever the number. |
 | `MIMIC_PAR_GRAIN` | **Runtime:** the number of elements per parallel chunk (default 16384). |
 | `MIMIC_GPU` | **Runtime:** `0` (or `off`) never uses the GPU; `1` (or `on`) runs every map of 65,536 elements or more that the GPU can compute there; `always` every such map whatever its size (for testing); unset or `auto`: only maps with a lot of work (macOS). Any other value stops the program with a message. `MIMIC_GPU_DEBUG=1` reports each GPU kernel, `2` also prints its Metal source. |
 | `MIMIC_NET_NODES` | **Runtime:** the interaction-net capacity in nodes (default 16M). |
