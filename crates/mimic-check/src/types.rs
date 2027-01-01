@@ -2185,7 +2185,12 @@ impl Infer<'_> {
         let (long, slots, fields) = (LONG.with(|l| l.get()), BYTE_SLOTS.with(|b| b.borrow().clone()), BYTE_FIELDS.with(|b| b.borrow().clone()));
         while i < self.order.len() {
             let end = self.order.len();
-            let todo: Vec<usize> = (i..end).filter(|&at| !self.skip(at)).collect();
+            // (and those left out so far that read one of them: it may change)
+            let mut walking = vec![false; end - i];
+            for at in i..end {
+                walking[at - i] = !self.skip(at);
+            }
+            let todo: Vec<usize> = (i..end).filter(|&at| walking[at - i] || self.seen.reads[at].iter().any(|&r| r >= i && r < end && walking[r - i])).collect();
             let this = &*self;
             let tried = mimic_syntax::par::map_init(
                 &todo,
