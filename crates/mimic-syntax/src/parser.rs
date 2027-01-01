@@ -595,7 +595,13 @@ impl<'a> Parser<'a> {
     fn modules_at_once(&mut self) -> Option<Vec<Item>> {
         // (blocks parsed ahead before: while the parse is where they start)
         self.ahead.retain(|(a, ..)| *a >= self.pos);
-        if self.ahead.first().is_some_and(|(a, ..)| *a == self.pos) {
+        if let Some(&(a, ..)) = self.ahead.first() {
+            // (before the next one parsed ahead: a block that did not parse
+            // on its own, parsed in its turn; those after it are parsed
+            // already, not again)
+            if a > self.pos {
+                return None;
+            }
             let mut out = Vec::new();
             while self.ahead.first().is_some_and(|(a, ..)| *a == self.pos) {
                 let (_, b, item) = self.ahead.remove(0);
@@ -3295,5 +3301,41 @@ mod par_tests {
         let (one, many) = both(&bad);
         assert!(one.starts_with("Err"), "{one}");
         assert_eq!(one, many);
+    }
+
+    /// Before a block parsed ahead, the parse asks for nothing more at once
+    /// (the tail after it is parsed already: not parsed again, not kept
+    /// twice); at it, it takes it.
+    #[test]
+    fn blocks_parsed_ahead_are_not_parsed_again() {
+        use crate::lexer::Tok;
+        let src = "module a {\n    fn f() -> i64 { 1 }\n}\nmodule b {\n    fn g() -> i64 { 2 }\n}\nmodule c {\n    fn h() -> i64 { 3 }\n}\nmodule d {\n    fn k() -> i64 { 4 }\n}\n";
+        let toks = crate::lexer::lex(src).unwrap();
+        let starts: Vec<usize> = toks.iter().enumerate().filter(|(_, t)| matches!(t.tok, Tok::Module)).map(|(i, _)| i).collect();
+        assert_eq!(starts.len(), 4);
+        let mut p = super::Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), records: Vec::new(), dims_ok: false, ahead: Vec::new() };
+        // as when `b` did not parse on its own: `c` and `d` parsed ahead
+        let ahead: Vec<(usize, usize, crate::ast::Item)> = crate::par::with_threads(4, || {
+            crate::par::with_parallel_infer(true, || {
+                p.pos = starts[2];
+                p.modules_at_once().unwrap().into_iter().zip([(starts[2], starts[3] - 1), (starts[3], p.toks.len() - 2)]).map(|(it, (a, b))| (a, b, it)).collect()
+            })
+        });
+        assert_eq!(p.pos, p.toks.len() - 2);
+        p.ahead = ahead;
+        p.pos = starts[1];
+        let got = crate::par::with_threads(4, || crate::par::with_parallel_infer(true, || p.modules_at_once()));
+        assert!(got.is_none());
+        assert_eq!(p.pos, starts[1]);
+        assert_eq!(p.ahead.len(), 2);
+        // `b` parsed in its turn; then `c` and `d` taken as they are (each
+        // after the line's end before it)
+        p.pos = starts[2];
+        assert_eq!(p.modules_at_once().unwrap().len(), 1);
+        p.skip_newlines();
+        assert_eq!(p.pos, starts[3]);
+        assert_eq!(p.modules_at_once().unwrap().len(), 1);
+        assert!(p.ahead.is_empty());
+        assert_eq!(p.pos, p.toks.len() - 2);
     }
 }

@@ -32,7 +32,7 @@ fn core(p: Prim) -> bool {
 
 /// The expressions whose types decide a rewrite: a glyph's two first
 /// arguments, an index and what it indexes, an assignment's index and value.
-fn wanted(p: &Program) -> HashSet<usize> {
+fn wanted(d: &FnDecl) -> HashSet<usize> {
     fn assigns(b: &Block, want: &mut HashSet<usize>) {
         for s in &b.stmts {
             match s {
@@ -47,8 +47,7 @@ fn wanted(p: &Program) -> HashSet<usize> {
         }
     }
     let mut want = HashSet::new();
-    for f in &p.fns {
-        let FnKind::User(d) = &f.kind else { continue };
+    {
         assigns(&d.body, &mut want);
         let mut on_expr = |e: &Expr| match &e.kind {
             ExprKind::Prim { prim, args } if core(*prim) || *prim == Prim::Transpose => want.extend(args.iter().map(id)),
@@ -72,7 +71,7 @@ fn wanted(p: &Program) -> HashSet<usize> {
 
 /// The ids of what is indexed (`xs` of `xs[i]`), and of every index
 /// (`i`, and an assignment's).
-fn index_parts(p: &Program) -> (HashSet<usize>, HashSet<usize>) {
+fn index_parts(d: &FnDecl) -> (HashSet<usize>, HashSet<usize>) {
     fn assigns(b: &Block, out: &mut (HashSet<usize>, HashSet<usize>)) {
         for s in &b.stmts {
             match s {
@@ -86,8 +85,7 @@ fn index_parts(p: &Program) -> (HashSet<usize>, HashSet<usize>) {
         }
     }
     let mut out = (HashSet::new(), HashSet::new());
-    for f in &p.fns {
-        let FnKind::User(d) = &f.kind else { continue };
+    {
         assigns(&d.body, &mut out);
         d.body.walk(&mut |e: &Expr| match &e.kind {
             ExprKind::Index { base, index } => {
@@ -121,16 +119,25 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
     }
     // first, as they move only expressions no later rewrite asks for
     small_vectors(p, info);
-    let want = wanted(p);
-    if want.is_empty() {
+    // (each function's, on all threads)
+    let wants: Vec<HashSet<usize>> = mimic_syntax::par::map(&p.fns, |_, f| match &f.kind {
+        FnKind::User(d) => wanted(d),
+        _ => HashSet::new(),
+    });
+    if wants.iter().all(HashSet::is_empty) {
         return;
+    }
+    // the specialisations of each function (a function's expressions are
+    // typed only by its own)
+    let mut specs: Vec<Vec<&crate::types::Spec>> = vec![Vec::new(); p.fns.len()];
+    for (k, s) in &info.specs {
+        specs[k.0].push(s);
     }
     // (an index and what it indexes, where specialisations disagree on the
     // list: of one kind, a list of it (`[i64]` declared, `[1 2 3]` of a
     // known length handed); of indices in each, a list of indices; else a
     // list still, so that `xs[a ‥ b]` and `xs[is]` take their generic form)
-    let indexed = index_parts(p);
-    let join = |tys: &mut HashMap<usize, Ty>, k: usize, t: Ty| {
+    let join = |indexed: &(HashSet<usize>, HashSet<usize>), tys: &mut HashMap<usize, Ty>, k: usize, t: Ty| {
         tys.entry(k)
             .and_modify(|u| {
                 if *u != t {
@@ -146,18 +153,22 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
             })
             .or_insert(t);
     };
-    // (each specialisation's on its own, on all threads, then joined: the
-    // join takes them in any order, as the specialisations' table has none)
-    let specs: Vec<&crate::types::Spec> = info.specs.values().collect();
-    let parts = mimic_syntax::par::map(&specs, |_, s| s.exprs.iter().filter(|(k, _)| want.contains(k)).map(|(&k, &t)| (k, t)).collect::<Vec<_>>());
-    let mut tys: HashMap<usize, Ty> = HashMap::new();
-    for (k, t) in parts.into_iter().flatten() {
-        join(&mut tys, k, t);
-    }
-    let ty = |e: &Expr| tys.get(&id(e)).copied().unwrap_or(Ty::Dyn);
-    // each function on its own, on all threads
-    mimic_syntax::par::map_mut(&mut p.fns, |_, f| {
+    // each function on its own, on all threads: the types its
+    // specialisations give what is wanted, joined (in any order, as the
+    // specialisations' table has none), then its rewrites
+    mimic_syntax::par::map_mut(&mut p.fns, |fi, f| {
         let FnKind::User(d) = &mut f.kind else { return };
+        let want = &wants[fi];
+        let indexed = if want.is_empty() { Default::default() } else { index_parts(d) };
+        let mut tys: HashMap<usize, Ty> = HashMap::new();
+        for s in &specs[fi] {
+            for (&k, &t) in &s.exprs {
+                if want.contains(&k) {
+                    join(&indexed, &mut tys, k, t);
+                }
+            }
+        }
+        let ty = |e: &Expr| tys.get(&id(e)).copied().unwrap_or(Ty::Dyn);
         for x in d.requires.iter_mut().chain(d.ensures.iter_mut()) {
             x.walk_mut(&mut |e| {
                 if !crate::glyph_runs::expr(e, &ty) {
@@ -354,19 +365,19 @@ fn concat_columns(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) -> bool {
 /// functions given as before 0.4.7 (a color as text, a size as a number)
 /// converted (see [`crate::types::UiArg`]).
 fn small_vectors(p: &mut Program, info: &TypeInfo) {
-    let mut want = HashSet::new();
-    for f in &p.fns {
-        let FnKind::User(d) = &f.kind else { continue };
-        d.body.walk(&mut |e| match &e.kind {
-            ExprKind::Field { base, name } if swizzle(name).is_some() => {
-                want.insert(id(&**base));
-            }
-            ExprKind::With { base, fields } if fields.iter().all(|(f, _, _)| swizzle(f).is_some()) => {
-                want.insert(id(&**base));
-            }
-            _ => {}
-        });
-    }
+    // (each function's, on all threads)
+    let wants = mimic_syntax::par::map(&p.fns, |_, f| {
+        let mut want = Vec::new();
+        if let FnKind::User(d) = &f.kind {
+            d.body.walk(&mut |e| match &e.kind {
+                ExprKind::Field { base, name } if swizzle(name).is_some() => want.push(id(&**base)),
+                ExprKind::With { base, fields } if fields.iter().all(|(f, _, _)| swizzle(f).is_some()) => want.push(id(&**base)),
+                _ => {}
+            });
+        }
+        want
+    });
+    let want: HashSet<usize> = wants.into_iter().flatten().collect();
     // what a swizzle reads: a list of numbers in every specialisation, its
     // elements' type when they agree
     let mut lists: HashMap<usize, Option<El>> = HashMap::new();
@@ -389,7 +400,7 @@ fn small_vectors(p: &mut Program, info: &TypeInfo) {
     }
     lists.retain(|k, _| !not_list.contains(k));
     let mut fresh = 0usize;
-    for f in &mut p.fns {
+    for f in p.fns.iter_mut().filter(|_| !lists.is_empty()) {
         let FnKind::User(d) = &mut f.kind else { continue };
         d.body.walk_mut(&mut |e| swizzles(e, &lists, &mut fresh));
     }

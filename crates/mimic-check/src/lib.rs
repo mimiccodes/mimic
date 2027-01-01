@@ -283,6 +283,25 @@ impl Program {
     pub fn build(files: Vec<SourceFile>, root_package: &str) -> (Program, Vec<FileDiag>) {
         let mut p = Program { files, mods: Vec::new(), fns: Vec::new(), types: Vec::new(), roots: BTreeMap::new(), root_package: root_package.into(), c_sources: Vec::new(), entry_module: "main".into(), lookups: Lookups::default() };
         let mut diags = Vec::new();
+        // (each function's declaration copied for the program on its own,
+        // on all threads, first: by where it is in the files)
+        let mut copies = {
+            fn gather<'a>(items: &'a [Item], out: &mut Vec<&'a FnDecl>) {
+                for item in items {
+                    match item {
+                        Item::Fn(f) => out.push(f),
+                        Item::Module(m) => gather(&m.items, out),
+                        _ => {}
+                    }
+                }
+            }
+            let mut decls = Vec::new();
+            for f in &p.files {
+                gather(&f.ast.module.items, &mut decls);
+            }
+            let copied = mimic_syntax::par::map(&decls, |_, f| (*f as *const FnDecl as usize, (*f).clone()));
+            copied.into_iter().collect::<HashMap<usize, FnDecl>>()
+        };
         for fi in 0..p.files.len() {
             let pkg = p.files[fi].package.clone();
             let root = match p.roots.get(&pkg) {
@@ -296,7 +315,7 @@ impl Program {
             // (taken out while it is registered, and put back: not copied)
             let empty = ModuleDecl { name: String::new(), is_pub: false, items: Vec::new(), span: Span::default(), full: Span::default() };
             let decl = std::mem::replace(&mut p.files[fi].ast.module, empty);
-            p.register_module(&decl, root, fi, true, &mut diags);
+            p.register_module(&decl, root, fi, true, &mut diags, &mut copies);
             p.files[fi].ast.module = decl;
         }
         // the module tree is complete: lookups can be remembered from here on
@@ -419,7 +438,8 @@ impl Program {
         p
     }
 
-    fn register_module(&mut self, decl: &ModuleDecl, parent: ModId, file: usize, is_file_root: bool, diags: &mut Vec<FileDiag>) {
+    /// (`copies`: the functions' declarations copied, by their address)
+    fn register_module(&mut self, decl: &ModuleDecl, parent: ModId, file: usize, is_file_root: bool, diags: &mut Vec<FileDiag>, copies: &mut HashMap<usize, FnDecl>) {
         let pkg = self.mods[parent].package.clone();
         if self.mods[parent].children.contains_key(&decl.name) {
             let what = if is_file_root { "another file already declares" } else { "duplicate" };
@@ -438,10 +458,11 @@ impl Program {
         self.mods[parent].children.insert(decl.name.clone(), id);
         for item in &decl.items {
             match item {
-                Item::Module(m) => self.register_module(m, id, file, false, diags),
+                Item::Module(m) => self.register_module(m, id, file, false, diags, copies),
                 Item::Fn(f) => {
                     let is_main = f.name == "main" && decl.name == "main" && is_file_root;
-                    self.register_fn(id, &f.name, f.is_pub || is_main, FnKind::User(f.clone()), file, f.span, diags);
+                    let copy = copies.remove(&(f as *const FnDecl as usize)).unwrap_or_else(|| f.clone());
+                    self.register_fn(id, &f.name, f.is_pub || is_main, FnKind::User(copy), file, f.span, diags);
                 }
                 Item::Extern(b) => {
                     for ef in &b.fns {

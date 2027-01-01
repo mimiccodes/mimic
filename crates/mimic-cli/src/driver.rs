@@ -1935,6 +1935,16 @@ fn import_headers(
 ) {
     use mimic_syntax::ast::{Item, ModuleDecl};
     use std::collections::{BTreeMap, HashSet};
+    // a scope with no `extern "C"` block has nothing to do here (most do:
+    // no walk of its functions); the modules in it may
+    if !items.iter().any(|i| matches!(i, Item::Extern(b) if b.abi == "C")) {
+        for item in items.iter_mut() {
+            if let Item::Module(m) = item {
+                import_headers(&mut m.items, dirs, target, errs, wrappers);
+            }
+        }
+        return;
+    }
     let ns_of = |b: &mimic_syntax::ast::ExternBlock| b.alias.clone().unwrap_or_else(|| "c".to_string());
     // C structs written in a hand-written block (`struct pollfd { … }`): a
     // header of the block's own declarations (the structs and the functions

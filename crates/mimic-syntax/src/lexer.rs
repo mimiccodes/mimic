@@ -204,12 +204,138 @@ pub struct Token<'a> {
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token<'_>>, Diag> {
+    if src.len() >= PAR_LEX && crate::par::threads() > 1 && crate::par::parallel_infer() && !crate::par::on_worker()
+        && let Some(toks) = lex_in_parts(src)
+    {
+        return Ok(toks);
+    }
+    lex_part(src, 0, src.len(), 1, true)
+}
+
+/// A source this long or longer is lexed in parts on all threads (with
+/// `MIMIC_PAR_INFER`; see [`lex_in_parts`]).
+const PAR_LEX: usize = 256 << 10;
+
+/// The tokens of `src[start..end]`, `start` the start of line `line`, with
+/// the `Eof` token after them when `eof`.
+fn lex_part(src: &str, start: usize, end: usize, line: u32, eof: bool) -> Result<Vec<Token<'_>>, Diag> {
     // (about one token for every five bytes of source)
-    Lexer { src, pos: 0, line: 1, col: 1, out: Vec::with_capacity(src.len() / 5 + 1), delims: Vec::new(), braces: Vec::new(), bits: Vec::new() }.run()
+    let lx = Lexer { src, end, pos: start, line, col: 1, out: Vec::with_capacity((end - start) / 5 + 1), delims: Vec::new(), braces: Vec::new(), bits: Vec::new() };
+    lx.run(eof)
+}
+
+/// `src` lexed in parts, one after another, each on its own, on all
+/// threads: the same tokens as lexed at once, or none (lexed at once
+/// then) when a part does not end where a top-level line ends, or has an
+/// error (lexed at once, the first error is the one said).
+///
+/// A part begins at a line that begins with a letter, outside every brace
+/// as a quick scan sees them (strings and comments left out): where a
+/// top-level item begins. Lexing a part then is lexing the whole from
+/// there, when the whole's lexer is there between tokens, outside every
+/// bracket, after a line's end (its state then is only that): which is
+/// checked of the part before, which ends there.
+fn lex_in_parts(src: &str) -> Option<Vec<Token<'_>>> {
+    let starts = item_lines(src);
+    let want = (crate::par::threads() * 4).min(src.len() / (PAR_LEX / 4)).max(2);
+    let step = src.len() / want;
+    // (the parts: from a start to the next, each about `step` long)
+    let mut parts: Vec<(usize, u32)> = vec![(0, 1)];
+    for &(at, line) in &starts {
+        if at >= parts.last().unwrap().0 + step {
+            parts.push((at, line));
+        }
+    }
+    if parts.len() < 2 {
+        return None;
+    }
+    let lexed = crate::par::map(&parts, |k, &(start, line)| {
+        let last = k + 1 == parts.len();
+        let end = if last { src.len() } else { parts[k + 1].0 };
+        let mut lx = Lexer { src, end, pos: start, line, col: 1, out: Vec::with_capacity((end - start) / 5 + 1), delims: Vec::new(), braces: Vec::new(), bits: Vec::new() };
+        lx.lex_to_end().ok()?;
+        // (it ends as the whole's lexer is between lines at the top level)
+        let clean = lx.pos == end && lx.delims.is_empty() && lx.braces.is_empty() && lx.bits.is_empty();
+        if !last && !(clean && lx.out.last().is_some_and(|t| t.tok == Tok::Newline && t.span.end == end) && lx.line == parts[k + 1].1) {
+            return None;
+        }
+        if last {
+            let here = lx.here();
+            lx.out.push(Token { tok: Tok::Eof, span: here, text: "", space_before: true });
+        }
+        Some(lx.out)
+    });
+    let mut out = Vec::with_capacity(lexed.iter().map(|p| p.as_ref().map_or(0, Vec::len)).sum());
+    for p in lexed {
+        out.extend(p?);
+    }
+    Some(out)
+}
+
+/// Where lines that may begin a top-level item begin (their first byte
+/// and their line's number): a letter first, no brace open before it as a
+/// quick scan counts them, leaving out strings (`"…"`, `'…'`), character
+/// literals and comments. Only a guess: [`lex_in_parts`] checks it.
+fn item_lines(src: &str) -> Vec<(usize, u32)> {
+    let b = src.as_bytes();
+    let mut out = Vec::new();
+    let (mut i, mut depth, mut line) = (0usize, 0i64, 1u32);
+    while i < b.len() {
+        match b[i] {
+            b'\n' => {
+                line += 1;
+                if depth == 0 && b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic()) {
+                    out.push((i + 1, line));
+                }
+            }
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => depth -= 1,
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i + 1 < b.len() && b[i + 1] != b'\n' {
+                    i += 1;
+                }
+            }
+            // (`⍝`)
+            0xE2 if b[i..].starts_with("⍝".as_bytes()) => {
+                while i + 1 < b.len() && b[i + 1] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    } else if b[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'\'' => {
+                while i + 1 < b.len() && b[i + 1] != b'\'' && b[i + 1] != b'\n' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'`' => {
+                if let Some(n) = b[i + 1..].iter().take(12).position(|&c| c == b'`' || c == b'\n')
+                    && b[i + 1 + n] == b'`'
+                {
+                    i += n + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
 }
 
 struct Lexer<'a> {
     src: &'a str,
+    /// where it stops (`src`'s end, or a part's: see [`lex_in_parts`])
+    end: usize,
     pos: usize,
     line: u32,
     col: u32,
@@ -324,12 +450,22 @@ impl<'a> Lexer<'a> {
         Span { start: self.pos, end: self.pos, line: self.line, col: self.col }
     }
 
-    fn run(mut self) -> Result<Vec<Token<'a>>, Diag> {
+    fn run(mut self, eof: bool) -> Result<Vec<Token<'a>>, Diag> {
+        self.lex_to_end()?;
+        if eof {
+            let end = self.here();
+            self.out.push(Token { tok: Tok::Eof, span: end, text: "", space_before: true });
+        }
+        Ok(self.out)
+    }
+
+    /// The tokens to `end` (past it when the last one goes on after it).
+    fn lex_to_end(&mut self) -> Result<(), Diag> {
         let mut space = true;
         loop {
             // whitespace and comments (on the bytes: none of them is part
             // of a longer character)
-            let rest = &self.src.as_bytes()[self.pos..];
+            let rest = self.src.as_bytes().get(self.pos..self.end).unwrap_or(&[]);
             match rest.first() {
                 None => break,
                 Some(b' ' | b'\t' | b'\r') => {
@@ -365,9 +501,7 @@ impl<'a> Lexer<'a> {
             self.out.push(Token { tok, span, text, space_before: space });
             space = is_nl;
         }
-        let end = self.here();
-        self.out.push(Token { tok: Tok::Eof, span: end, text: "", space_before: true });
-        Ok(self.out)
+        Ok(())
     }
 
     /// To the end of the line (not past it).
@@ -971,6 +1105,29 @@ impl<'a> Lexer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long source lexed in parts on several threads: the same tokens
+    /// (kinds, spans, texts, spacing) as lexed at once, and the same error.
+    #[test]
+    fn lexed_in_parts_alike() {
+        let show = |src: &str, n: usize| crate::par::with_threads(n, || crate::par::with_parallel_infer(n > 1, || format!("{:?}", lex(src).map_err(|d| (d.msg, d.span)))));
+        let mut src = String::from("module main\n\n");
+        for i in 0..3000 {
+            src.push_str(&format!(
+                "module m{i} {{\nfn f(a: i64) -> i64 {{\n    // {{ a comment\n    let s = \"{{a}} }} \\\" x\"\n    let r = 'raw {{ text'\n    let c = `{{`\n    [1 -2, a] ⍝ {{\n}}\n\n\n}}\ntype T{i} = {{ x: i64 }}\n"
+            ));
+        }
+        assert!(src.len() >= PAR_LEX);
+        let one = show(&src, 1);
+        assert!(one.starts_with("Ok"));
+        assert!(lex_in_parts(&src).is_some_and(|t| format!("{:?}", Ok::<_, ()>(t)) == format!("{:?}", lex_part(&src, 0, src.len(), 1, true).map_err(|_| ()))));
+        assert_eq!(one, show(&src, 4));
+        // an error in the middle: the same error
+        let bad = src.replacen("let r = 'raw { text'", "let r = 'raw { text", 1700);
+        let one = show(&bad, 1);
+        assert!(one.starts_with("Err"), "{}", &one[..one.len().min(200)]);
+        assert_eq!(one, show(&bad, 4));
+    }
 
     fn toks(s: &str) -> Vec<Tok<'_>> {
         lex(s).unwrap().into_iter().map(|t| t.tok).collect()

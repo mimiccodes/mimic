@@ -51,13 +51,13 @@ impl<T: Clone + Eq + Hash> Table<T> {
 /// A table shared by the whole compiler. While walks are tried on several
 /// threads at once (see [`Infer::pass`]), each thread reads the table as it
 /// was when they began and keeps what it would add in a table of its own
-/// ([`Trial`]), under ids marked [`PROV`]: a walk that adds anything is
-/// walked again in order, so the ids are given out in the order one thread
+/// ([`Trial`]), under the ids they would have were they added to it next.
+/// A walk that adds anything is taken as tried only when those are the ids
+/// its values have when it is taken in (the same values, added in its turn,
+/// as a walk in one thread would add them; see [`Added::fits`]); else it is
+/// walked again in order. So the ids are given out in the order one thread
 /// gives them, whatever the number of threads.
 type Shared<T> = LazyLock<RwLock<Arc<Table<T>>>>;
-
-/// An id in a thread's own table (see [`Shared`]).
-const PROV: u32 = 1 << 30;
 
 /// The tables as a trial walk sees them: the shared ones as they were, and
 /// what it added.
@@ -110,11 +110,72 @@ impl Trial {
         })
     }
 
-    /// Whether the trial walk added a value.
-    fn added() -> bool {
-        TRIAL.with(|t| t.borrow().as_ref().is_some_and(|t| t.added))
+    /// What the trial walk added (none when nothing).
+    fn added() -> Option<Added> {
+        TRIAL.with(|t| {
+            let mut t = t.borrow_mut();
+            let t = t.as_mut().filter(|t| t.added)?;
+            fn own<T: Clone + Eq + Hash>(part: &mut (Arc<Table<T>>, Table<T>)) -> (usize, Vec<T>) {
+                (part.0.items.len(), std::mem::replace(&mut part.1, Table::new()).items)
+            }
+            Some(Added { tuples: own(&mut t.tuples), shapes: own(&mut t.shapes), syms: own(&mut t.syms), rows: own(&mut t.rows), instances: own(&mut t.instances) })
+        })
+    }
+}
+
+/// The values a trial walk added to each table: the table's length when it
+/// began (the id of the first), and the values in the order it asked.
+struct Added {
+    tuples: (usize, Vec<Vec<Ty>>),
+    shapes: (usize, Vec<(El, Vec<u32>)>),
+    syms: (usize, Vec<(usize, String)>),
+    rows: (usize, Vec<Ty>),
+    instances: (usize, Vec<(usize, Vec<Ty>, Vec<u8>)>),
+}
+
+impl Added {
+    /// Whether each value, asked for in the walk's turn, gets the id the
+    /// walk gave it (the table has not changed since the walk began, or the
+    /// walks taken in before it added the same values first): the walk in
+    /// its turn would then be the walk as tried, id for id.
+    fn fits(&self) -> bool {
+        fn fits<T: Clone + Eq + Hash>(table: &Shared<T>, (base, own): &(usize, Vec<T>)) -> bool {
+            if own.is_empty() {
+                return true;
+            }
+            let t = table.read().unwrap();
+            let mut next = t.items.len();
+            own.iter().enumerate().all(|(i, x)| {
+                let id = t.find(x).map(|j| j as usize).unwrap_or_else(|| {
+                    next += 1;
+                    next - 1
+                });
+                id == base + i
+            })
+        }
+        fits(&TUPLES, &self.tuples) && fits(&SHAPES, &self.shapes) && fits(&SYMS, &self.syms) && fits(&ROWS, &self.rows) && fits(&INSTANCES, &self.instances)
     }
 
+    /// The values added to the tables (after [`Added::fits`]).
+    fn commit(self) {
+        fn commit<T: Clone + Eq + Hash>(table: &Shared<T>, own: Vec<T>) {
+            if own.is_empty() {
+                return;
+            }
+            let mut w = table.write().unwrap();
+            let t = Arc::make_mut(&mut w);
+            for x in own {
+                if t.find(&x).is_none() {
+                    t.push(x);
+                }
+            }
+        }
+        commit(&TUPLES, self.tuples.1);
+        commit(&SHAPES, self.shapes.1);
+        commit(&SYMS, self.syms.1);
+        commit(&ROWS, self.rows.1);
+        commit(&INSTANCES, self.instances.1);
+    }
 }
 
 /// Trial walks end on this thread when it goes.
@@ -139,12 +200,13 @@ fn intern<T: Clone + Eq + Hash + Borrow<Q>, Q: ?Sized + Hash + Eq + ToOwned<Owne
         if let Some(i) = snap.find(x) {
             return Some(i);
         }
+        let base = snap.items.len() as u32;
         if let Some(i) = own.find(x) {
-            return Some(PROV | i);
+            return Some(base + i);
         }
         let i = own.push(x.to_owned());
         trial.added = true;
-        Some(PROV | i)
+        Some(base + i)
     });
     if let Some(i) = tried {
         return i;
@@ -168,7 +230,8 @@ fn interned<T: Clone + Eq + Hash, R>(table: &Shared<T>, part: fn(&mut Trial) -> 
         let trial = t.as_mut()?;
         let (snap, own) = part(trial);
         let f = f.take().unwrap();
-        Some(if id & PROV != 0 { f(&own.items[(id & !PROV) as usize]) } else { f(&snap.items[id as usize]) })
+        let base = snap.items.len();
+        Some(if id as usize >= base { f(&own.items[id as usize - base]) } else { f(&snap.items[id as usize]) })
     });
     match tried {
         Some(r) => r,
@@ -1891,9 +1954,9 @@ pub fn infer_on(p: &Program, roots: &[Key], threads: bool) -> TypeInfo {
     LONG.with(|l| l.set(long));
     // the lengths the compiler keeps: none longer than MAX_FIXED
     if !long {
-        for s in info.specs.values_mut() {
-            regs_only_spec(s);
-        }
+        // (each on its own, on all threads)
+        let mut specs: Vec<&mut Spec> = info.specs.values_mut().collect();
+        mimic_syntax::par::map_mut(&mut specs, |_, s| regs_only_spec(s));
     }
     info
 }
@@ -1928,18 +1991,30 @@ fn infer_long(p: &Program, roots: &[Key], threads: bool) -> TypeInfo {
         colors: HashMap::new(),
         float4_lets: HashMap::new(),
         seen: Seen::default(),
+        tally: Tally::default(),
     };
     for r in roots {
         inf.ensure(r.clone());
     }
+    let clock = std::time::Instant::now();
     for _ in 0..64 {
         if !inf.pass() {
             break;
         }
     }
+    let settling = clock.elapsed();
     // final pass: only now are types stable enough to report errors
     inf.report = true;
     inf.pass();
+    let reporting = clock.elapsed() - settling;
+    if threads && std::env::var_os("MIMIC_DEBUG_PHASES").is_some() {
+        let t = &inf.tally;
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        eprintln!(
+            "mimic: inference: passes {:.2} ms, the pass that reports {:.2} ms: {} waves, {} walks tried on the threads ({:.2} ms), taken in order ({:.2} ms), of them walked again {} (a result read changed) and {} (a type's id) ({:.2} ms; {} times several at once)",
+            ms(settling), ms(reporting), t.waves, t.tried, ms(t.trying), ms(t.taking), t.read, t.ids, ms(t.again), t.batches
+        );
+    }
     let mut seen = std::collections::HashSet::new();
     let mut errors: Vec<FileDiag> = inf.errors.into_iter().filter(|e| seen.insert((e.file, e.diag.span.start, e.diag.msg.clone()))).collect();
     errors.extend(shaped_as_list(p, &inf.specs));
@@ -1972,22 +2047,20 @@ fn list_ann(t: Option<&Type>) -> bool {
 /// (`[f64]`): a parameter, a `let`, a record field or a function's result.
 /// An error (a warning in 0.4.6, when they were taken the dynamic way).
 fn shaped_as_list(p: &Program, specs: &HashMap<Key, Spec>) -> Vec<FileDiag> {
-    let mut out: Vec<FileDiag> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
     let mut keys: Vec<&Key> = specs.keys().collect();
     keys.sort_by_key(|k| k.0);
-    for k in keys {
+    // (each specialisation's on its own, on all threads; each place said once)
+    let found = mimic_syntax::par::map(&keys, |_, k| {
+        let mut out: Vec<FileDiag> = Vec::new();
         let f = &p.fns[k.0];
-        let FnKind::User(d) = &f.kind else { continue };
+        let FnKind::User(d) = &f.kind else { return out };
         if p.mods[f.module].package == "std" && p.root_package != "std" {
-            continue;
+            return out;
         }
         let spec = &specs[k];
         let ty = |e: &Expr| spec.exprs.get(&id(e)).copied();
         let mut warn = |t: Option<Ty>, span: Span| {
-            if let Some(Ty::Shaped(sid)) = t
-                && seen.insert((f.file, span.start, span.line))
-            {
+            if let Some(Ty::Shaped(sid)) = t {
                 let rank = shape_dims(sid).len();
                 let decl = show_shaped(&Ty::of_el(shape_el(sid)).to_string(), &vec![0; rank]);
                 let diag = Diag::new(&C::TYPE_MISMATCH, format!("a list has one dimension, this array {rank}: declare it `{decl}`"), span)
@@ -2047,8 +2120,10 @@ fn shaped_as_list(p: &Program, specs: &HashMap<Key, Spec>) -> Vec<FileDiag> {
             }
             i += 1;
         }
-    }
-    out
+        out
+    });
+    let mut seen = std::collections::HashSet::new();
+    found.into_iter().flatten().filter(|w| seen.insert((w.file, w.diag.span.start, w.diag.span.line))).collect()
 }
 
 /// Warnings for an index that is a range with arithmetic written after its
@@ -2057,11 +2132,12 @@ fn shaped_as_list(p: &Program, specs: &HashMap<Key, Spec>) -> Vec<FileDiag> {
 /// most likely meant. A range in parentheses, `xs[(0 ‥ n) + k]`, is
 /// written as meant and left alone.
 fn range_sums(p: &Program) -> Vec<FileDiag> {
-    let mut out = Vec::new();
-    for f in &p.fns {
-        let FnKind::User(d) = &f.kind else { continue };
+    // (each function's on its own, on all threads)
+    let found = mimic_syntax::par::map(&p.fns, |_, f| {
+        let mut out = Vec::new();
+        let FnKind::User(d) = &f.kind else { return out };
         if p.mods[f.module].package == "std" && p.root_package != "std" {
-            continue;
+            return out;
         }
         d.body.walk(&mut |e| {
             let ExprKind::Index { index, .. } = &e.kind else { return };
@@ -2086,8 +2162,9 @@ fn range_sums(p: &Program) -> Vec<FileDiag> {
             diag.severity = mimic_syntax::Severity::Warning;
             out.push(FileDiag { file: f.file, diag });
         });
-    }
-    out
+        out
+    });
+    found.into_iter().flatten().collect()
 }
 
 /// Default roots: the entry point, every fully annotated function (so type
@@ -2155,7 +2232,38 @@ struct Infer<'p> {
     /// What [`Infer::pass`] needs to leave out a specialisation whose walk
     /// would give what it gave last time (by its index in `order`)
     seen: Seen,
+    /// walks tried on the threads; of those, walked again because a result
+    /// they read changed, or because a type they added has another id in
+    /// their turn (`MIMIC_DEBUG_PHASES` says them)
+    tally: Tally,
 }
+
+/// What [`Infer::pass_on_threads`] did, for `MIMIC_DEBUG_PHASES`.
+#[derive(Default)]
+struct Tally {
+    /// waves; walks tried; walked again as a result read changed; walked
+    /// again as a type's id is another
+    waves: usize,
+    tried: usize,
+    read: usize,
+    ids: usize,
+    /// time trying walks (all threads), taking them in order, walking
+    /// again in order
+    trying: std::time::Duration,
+    taking: std::time::Duration,
+    again: std::time::Duration,
+    /// walks tried again together (see [`AGAIN`])
+    batches: usize,
+}
+
+/// A walk tried on a thread: its answer, what it found and read, what it
+/// added to the tables, whether its answer is its last one.
+type Tried = (Spec, Acc, Option<Added>, bool);
+
+/// Walks to walk again in order, the one in its turn and those after it
+/// that read a result changed since, from which they are tried again at
+/// once on all threads instead of one after another.
+const AGAIN: usize = 4;
 
 /// A specialisation's walk depends only on its own previous answer and on
 /// the results of the specialisations it calls. One whose last walk changed
@@ -2175,6 +2283,9 @@ struct Seen {
     settled: Vec<bool>,
     /// the specialisations each one's last walk read the result of
     reads: Vec<Vec<usize>>,
+    /// each one's result as it is (its spec's `ret`: read without hashing
+    /// its key)
+    rets: Vec<Ty>,
 }
 
 impl Infer<'_> {
@@ -2187,6 +2298,7 @@ impl Infer<'_> {
             s.walked_at.push(None);
             s.settled.push(false);
             s.reads.push(Vec::new());
+            s.rets.push(Ty::Never);
             self.order.push(k);
         }
     }
@@ -2225,23 +2337,18 @@ impl Infer<'_> {
     /// others only their results, so it is walked again, in its turn, only
     /// when a result it read is no longer what it read (one taken before it
     /// in the wave changed it), or when it added a tuple, shape or instance
-    /// type (so the types' ids are given out in the same order); else it
+    /// type whose id in its turn is not the one it gave it (so the types'
+    /// ids are given out in the same order; see [`Added::fits`]); else it
     /// gave what walking it in its turn gives.
     fn pass_on_threads(&mut self) -> bool {
         let mut changed = false;
+        let mut tally = std::mem::take(&mut self.tally);
         let mut i = 0;
         let (long, slots, fields) = (LONG.with(|l| l.get()), BYTE_SLOTS.with(|b| b.borrow().clone()), BYTE_FIELDS.with(|b| b.borrow().clone()));
-        while i < self.order.len() {
-            let end = self.order.len();
-            // (and those left out so far that read one of them: it may change)
-            let mut walking = vec![false; end - i];
-            for at in i..end {
-                walking[at - i] = !self.skip(at);
-            }
-            let todo: Vec<usize> = (i..end).filter(|&at| walking[at - i] || self.seen.reads[at].iter().any(|&r| r >= i && r < end && walking[r - i])).collect();
-            let this = &*self;
-            let tried = mimic_syntax::par::map_init(
-                &todo,
+        // walks tried at once on all threads, against the answers as they are
+        let try_walks = |this: &Self, todo: &[usize]| {
+            mimic_syntax::par::map_init(
+                todo,
                 || {
                     LONG.with(|l| l.set(long));
                     BYTE_SLOTS.with(|b| b.borrow_mut().clone_from(&slots));
@@ -2257,40 +2364,120 @@ impl Infer<'_> {
                         (out, acc, Trial::added(), same)
                     })
                 },
-            );
-            let mut tried = todo.iter().copied().zip(tried).peekable();
+            )
+        };
+        while i < self.order.len() {
+            let end = self.order.len();
+            // (and those left out so far that read one of them: it may change)
+            let mut walking = vec![false; end - i];
+            for at in i..end {
+                walking[at - i] = !self.skip(at);
+            }
+            let todo: Vec<usize> = (i..end).filter(|&at| walking[at - i] || self.seen.reads[at].iter().any(|&r| r >= i && r < end && walking[r - i])).collect();
+            let clock = std::time::Instant::now();
+            tally.waves += 1;
+            let tried = try_walks(self, &todo);
+            tally.trying += clock.elapsed();
+            let clock = std::time::Instant::now();
+            // each walk tried, by its place in the wave; which read whose
+            // result (by the one read)
+            let mut slot: Vec<Option<Tried>> = (i..end).map(|_| None).collect();
+            let mut readers: Vec<Vec<usize>> = Vec::new();
+            let note = |readers: &mut Vec<Vec<usize>>, at: usize, t: &Option<Tried>| {
+                for r in t.iter().flat_map(|t| &t.1.reading) {
+                    if let Read::Known(j, _) = r {
+                        if readers.len() <= *j {
+                            readers.resize_with(*j + 1, Vec::new);
+                        }
+                        readers[*j].push(at);
+                    }
+                }
+            };
+            for (&at, t) in todo.iter().zip(tried) {
+                note(&mut readers, at, &t);
+                slot[at - i] = t;
+            }
+            // those after the one taken whose walk read a result changed
+            // since (to be walked again, likely)
+            let mut stale: Vec<usize> = Vec::new();
             // (the answers replaced, freed on another thread)
             let mut old = Vec::new();
             for at in i..end {
-                let mine = match tried.peek() {
-                    Some((t, _)) if *t == at => tried.next().and_then(|(_, r)| r),
-                    _ => None,
-                };
+                let mine = slot[at - i].take();
                 if self.skip(at) {
                     continue;
                 }
-                let good = mine.filter(|(_, acc, added, _)| !added && self.still(acc));
+                let good = mine.filter(|(_, acc, added, _)| {
+                    tally.tried += 1;
+                    let read = self.still(acc);
+                    let ids = read && added.as_ref().is_none_or(Added::fits);
+                    tally.read += usize::from(!read);
+                    tally.ids += usize::from(read && !ids);
+                    ids
+                });
                 let walked = match good {
-                    Some((out, acc, _, same)) => Some((out, acc, Some(same))),
-                    None => self.walk_one(at).map(|(out, acc)| (out, acc, None)),
+                    Some((out, acc, added, same)) => {
+                        if let Some(a) = added {
+                            a.commit();
+                        }
+                        Some((out, acc, Some(same)))
+                    }
+                    None => {
+                        // walked again in its turn; with it, when there are
+                        // a few, the walks after it that read a result that
+                        // has changed, tried again at once (as it is walked
+                        // against the answers as they are in its turn, it is
+                        // what its walk in order gives)
+                        let c = std::time::Instant::now();
+                        stale.retain(|&k| k > at);
+                        stale.sort_unstable();
+                        stale.dedup();
+                        let again: Vec<usize> = std::iter::once(at).chain(stale.drain(..).filter(|&k| slot[k - i].as_ref().is_some_and(|t| !self.still(&t.1)))).collect();
+                        let w = if again.len() >= AGAIN {
+                            tally.batches += 1;
+                            let mut redone = again.iter().copied().zip(try_walks(self, &again));
+                            let first = redone.next().and_then(|(_, t)| t);
+                            for (k, t) in redone {
+                                note(&mut readers, k, &t);
+                                slot[k - i] = t;
+                            }
+                            first.map(|(out, acc, added, same)| {
+                                if let Some(a) = added {
+                                    a.commit();
+                                }
+                                (out, acc, Some(same))
+                            })
+                        } else {
+                            self.walk_one(at).map(|(out, acc)| (out, acc, None))
+                        };
+                        tally.again += c.elapsed();
+                        w
+                    }
                 };
-                if let Some((out, acc, same)) = walked {
-                    changed |= self.take(at, out, acc, same, &mut old);
+                if let Some((out, acc, same)) = walked
+                    && self.take(at, out, acc, same, &mut old)
+                {
+                    changed = true;
+                    if let Some(rs) = readers.get(at) {
+                        stale.extend(rs.iter().copied().filter(|&k| k > at && k < end));
+                    }
                 }
             }
+            tally.taking += clock.elapsed();
             if !old.is_empty() {
                 // (or here, if no thread can be had)
                 let _ = std::thread::Builder::new().spawn(move || drop(old));
             }
             i = end;
         }
+        self.tally = tally;
         changed
     }
 
     /// Whether every result a walk read is still what it read.
     fn still(&self, acc: &Acc) -> bool {
         acc.reading.iter().all(|r| match r {
-            Read::Known(j, t) => self.specs[&self.order[*j]].ret == *t,
+            Read::Known(j, t) => self.seen.rets[*j] == *t,
             Read::New(_) => true,
         })
     }
@@ -2326,6 +2513,7 @@ impl Infer<'_> {
             self.seen.changed_at[at] = self.seen.clock;
         }
         self.seen.settled[at] = same;
+        self.seen.rets[at] = out.ret;
         let spec = self.specs.get_mut(k).unwrap();
         old.push(std::mem::replace(spec, out));
         !same
@@ -2563,14 +2751,15 @@ impl Walk<'_, '_> {
 
     /// The result of specialisation `k` (made if new), noted as read.
     fn ret_of(&mut self, k: &Key) -> Ty {
-        self.ensure(k.clone());
+        // (a specialisation known has its index: nothing to make)
         match self.inf.seen.index.get(k) {
             Some(&i) => {
-                let t = self.inf.specs[k].ret;
+                let t = self.inf.seen.rets[i];
                 self.acc.reading.push(Read::Known(i, t));
                 t
             }
             None => {
+                self.ensure(k.clone());
                 self.acc.reading.push(Read::New(k.clone()));
                 Ty::Never
             }
