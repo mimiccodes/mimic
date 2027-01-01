@@ -1,0 +1,176 @@
+# How `mimic check` scales with the threads (tools/check-scaling.py:
+# generated programs of 10k and 100k lines, 1 to 16 threads), two
+# compilers side by side on a dedicated AWS machine (c7a.4xlarge: 16 real
+# cores, no hyper-threads), so the threads are cores. The compilers are
+# built on GitHub's runners first; the machine only times them, and is
+# ended when the job ends, whatever happens. By hand from main; from dev
+# by a push that changes .github/aws-check-scaling.request (one line: the
+# branch or commit to measure, the one to compare it with, then optionally
+# the EC2 type and VAR=value settings for the first): GitHub starts a
+# workflow by hand only from the default branch.
+name: aws-check-scaling
+
+on:
+  push:
+    branches: [dev]
+    paths: [".github/aws-check-scaling.request"]
+  workflow_dispatch:
+    inputs:
+      new:
+        description: "the branch or commit to measure"
+        required: true
+      base:
+        description: "the one to compare it with"
+        default: dev
+      instance_type:
+        description: "EC2 type (x86_64)"
+        default: c7a.4xlarge
+      env:
+        description: "VAR=value settings for the compiler measured (space-separated)"
+        default: ""
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  LLVM_VERSION: 23.1.4
+  TAG: deps-llvm-23.1.4
+  CARGO_TERM_COLOR: always
+
+jobs:
+  want:
+    runs-on: ubuntu-24.04
+    outputs:
+      new: ${{ steps.w.outputs.new }}
+      base: ${{ steps.w.outputs.base }}
+      type: ${{ steps.w.outputs.type }}
+      env: ${{ steps.w.outputs.env }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: w
+        env:
+          NEW: ${{ inputs.new }}
+          BASE: ${{ inputs.base }}
+          TYPE: ${{ inputs.instance_type }}
+          SET: ${{ inputs.env }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            read -r NEW BASE TYPE SET < .github/aws-check-scaling.request || true
+          fi
+          BASE=${BASE:-dev} TYPE=${TYPE:-c7a.4xlarge}
+          for r in "$NEW" "$BASE"; do case "$r" in ''|*[!A-Za-z0-9._/-]*) echo "::error::not a branch or commit: $r"; exit 1 ;; esac; done
+          case "$TYPE" in *[!a-z0-9.-]*) echo "::error::not an EC2 type: $TYPE"; exit 1 ;; esac
+          for s in $SET; do case "$s" in MIMIC_[A-Z0-9_]*=[A-Za-z0-9._-]*) ;; *) echo "::error::not a setting: $s"; exit 1 ;; esac; done
+          { echo "new=$NEW"; echo "base=$BASE"; echo "type=$TYPE"; echo "env=$SET"; } >> "$GITHUB_OUTPUT"
+          echo "measure $NEW ($SET) against $BASE on $TYPE"
+
+  build:
+    needs: want
+    strategy:
+      matrix:
+        side: [new, base]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.side == 'new' && needs.want.outputs.new || needs.want.outputs.base }}
+
+      - name: LLVM (from the llvm workflow)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deps="$HOME/.mimic/deps"
+          mkdir -p "$deps"
+          gh release download "$TAG" -p "llvm-$LLVM_VERSION-linux-x86_64.tar.xz" -D "$deps"
+          tar -xJf "$deps/llvm-$LLVM_VERSION-linux-x86_64.tar.xz" -C "$deps"
+          rm "$deps/llvm-$LLVM_VERSION-linux-x86_64.tar.xz"
+          ln -sfn "$deps/llvm-$LLVM_VERSION" .llvm
+
+      - name: Other dependencies (tools/deps.sh)
+        run: LLVM_PREFIX="$HOME/.mimic/deps/llvm-$LLVM_VERSION" MIMIC_DEPS="$HOME/.mimic/deps" tools/deps.sh
+
+      - name: Build
+        run: rustup update stable && rustup default stable && cargo build --release && git rev-parse --short HEAD > target/release/commit
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mimic-${{ matrix.side }}
+          path: |
+            target/release/mimic
+            target/release/commit
+
+  machine:
+    needs: [want, build]
+    uses: ./.github/workflows/aws-runner.yml
+    with:
+      action: start
+      instance_type: ${{ needs.want.outputs.type }}
+      arch: x86_64
+      # not spot: a measurement taken back halfway is lost
+      spot: false
+      max_minutes: 45
+    secrets: inherit
+
+  scaling:
+    needs: [want, machine]
+    runs-on: [self-hosted, "${{ needs.machine.outputs.label }}"]
+    timeout-minutes: 35
+    steps:
+      # (the script and the corpus of the compiler measured)
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.want.outputs.new }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: compilers
+
+      - name: The machine
+        run: |
+          {
+            echo "### AWS ${{ needs.want.outputs.type }} (dedicated to this run): $(nproc) CPUs, $(lscpu | sed -n 's/^Thread(s) per core: *//p') thread(s) per core"
+            lscpu | sed -n 's/^Model name: *//p'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          chmod +x compilers/*/mimic
+
+      - name: Scaling
+        env:
+          SET: ${{ needs.want.outputs.env }}
+          NEW: ${{ needs.want.outputs.new }}
+          BASE: ${{ needs.want.outputs.base }}
+        run: |
+          set -euo pipefail
+          for side in base new; do
+            ref=$BASE; if [ "$side" = new ]; then ref=$NEW; fi
+            env=""
+            if [ "$side" = new ] && [ -n "$SET" ]; then env="--env $SET"; fi
+            {
+              echo
+              echo "#### ${side}: $ref at $(cat compilers/mimic-$side/commit) $SET"
+              echo
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 tools/check-scaling.py compilers/mimic-$side/mimic --threads 1 2 4 8 16 --runs 5 $env | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Phases of the 100k-line program
+        env:
+          SET: ${{ needs.want.outputs.env }}
+        run: |
+          python3 -c "import sys; sys.path.insert(0, 'tools'); import importlib; m = importlib.import_module('check-scaling'); open('p100k.mim', 'w').write(m.corpus_program(100000))"
+          for t in 1 8 16; do
+            echo "new, MIMIC_THREADS=$t $SET"
+            env $SET MIMIC_THREADS=$t MIMIC_DEBUG_PHASES=1 compilers/mimic-new/mimic check p100k.mim 2>&1
+          done
+
+  done:
+    needs: [machine, scaling]
+    if: always()
+    uses: ./.github/workflows/aws-runner.yml
+    with:
+      action: stop
+      instance: ${{ needs.machine.outputs.instance }}
+      purpose: check scaling with the threads
+    secrets: inherit
