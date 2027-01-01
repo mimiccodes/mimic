@@ -9,6 +9,11 @@ fn fixtures(kind: &str) -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(kind);
     let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "mim")).collect();
     v.sort();
+    // MIMIC_FIXTURES=a,b: only the fixtures of those names (tools/quick-test)
+    if let Ok(only) = std::env::var("MIMIC_FIXTURES") {
+        let only: Vec<&str> = only.split(',').map(str::trim).collect();
+        v.retain(|p| p.file_stem().is_some_and(|s| only.contains(&&*s.to_string_lossy())));
+    }
     v
 }
 
@@ -62,10 +67,105 @@ fn mimic() -> Command {
     c
 }
 
+/// Does a fixture depend on time, threads or the network (it sleeps,
+/// times itself, serves on a port)? Those run one at a time, after the
+/// others, with nothing else of run_fixtures beside them.
+fn runs_alone(src: &str) -> bool {
+    ["time::clock", "time::sleep", "time::now", "usleep", "thread", "tcp::", "udp::", "http::", "ws::", "tls::", "listen("].iter().any(|w| src.contains(w))
+}
+
+/// The run fixtures this CI shard runs (MIMIC_SHARD=k/n), shared by their
+/// time: tests/fixtures/slow-fixtures.txt lists the slow ones (seconds, a
+/// name), the others count as 8 s; those that run alone count whole, the
+/// others a quarter (they run four at a time). Longest first, each goes to
+/// the shard with the least so far: the same split on every machine.
+fn shard_by_time(items: Vec<PathBuf>) -> Vec<PathBuf> {
+    let Some((k, n)) = std::env::var("MIMIC_SHARD").ok().and_then(|s| {
+        let (k, n) = s.split_once('/')?;
+        Some((k.parse::<usize>().ok()?, n.parse::<usize>().ok()?))
+    }) else {
+        return items;
+    };
+    assert!(n > 0 && k < n, "MIMIC_SHARD is k/n with k < n");
+    let listed = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/slow-fixtures.txt")).unwrap_or_default();
+    let secs: std::collections::HashMap<&str, f64> = listed.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).filter_map(|(s, name)| Some((name.trim(), s.parse().ok()?))).collect();
+    let mut cost: Vec<(f64, PathBuf)> = items
+        .into_iter()
+        .map(|f| {
+            let s = f.file_stem().and_then(|s| secs.get(&*s.to_string_lossy()).copied()).unwrap_or(8.0);
+            let alone = runs_alone(&std::fs::read_to_string(&f).unwrap_or_default());
+            (if alone { s } else { s / 4.0 }, f)
+        })
+        .collect();
+    cost.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut load = vec![0.0f64; n];
+    let mut mine = Vec::new();
+    for (c, f) in cost {
+        let to = (0..n).min_by(|&a, &b| load[a].total_cmp(&load[b]).then(a.cmp(&b))).unwrap();
+        load[to] += c;
+        if to == k {
+            mine.push(f);
+        }
+    }
+    mine.sort();
+    mine
+}
+
+/// How many fixtures run at once: MIMIC_FIXTURE_JOBS, else one per core.
+fn fixture_jobs() -> usize {
+    std::env::var("MIMIC_FIXTURE_JOBS").ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+/// Run `each` over the items, `fixture_jobs()` at a time (each item's own
+/// runs in order), then the items `alone` picks one at a time, after the
+/// rest. With MIMIC_FIXTURE_TIMES=<file>, each item's seconds are added to
+/// that file (`<secs> <name>`), for balancing the shards.
+fn run_pooled(items: Vec<PathBuf>, alone: impl Fn(&Path) -> bool, each: impl Fn(&Path) -> Vec<String> + Sync) -> Vec<String> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (solo, pooled): (Vec<_>, Vec<_>) = items.into_iter().partition(|f| alone(f));
+    let failures = Mutex::new(Vec::new());
+    let times = Mutex::new(Vec::new());
+    let one = |f: &Path| {
+        let t = std::time::Instant::now();
+        let mut fails = each(f);
+        times.lock().unwrap().push((t.elapsed().as_secs_f64(), f.file_name().unwrap().to_string_lossy().to_string()));
+        failures.lock().unwrap().append(&mut fails);
+    };
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..fixture_jobs().min(pooled.len()) {
+            s.spawn(|| {
+                while let Some(f) = pooled.get(next.fetch_add(1, Ordering::SeqCst)) {
+                    one(f);
+                }
+            });
+        }
+    });
+    for f in &solo {
+        one(f);
+    }
+    if let Ok(path) = std::env::var("MIMIC_FIXTURE_TIMES") {
+        use std::io::Write;
+        let mut times = times.into_inner().unwrap();
+        times.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            for (secs, name) in times {
+                let _ = writeln!(out, "{secs:.1} {name}");
+            }
+        }
+    }
+    let mut failures = failures.into_inner().unwrap();
+    failures.sort();
+    failures
+}
+
 #[test]
 fn run_fixtures() {
-    let mut failures = Vec::new();
-    for f in shard(fixtures("run")) {
+    // (one fixture per core at a time, those that depend on time, threads or
+    // the network alone after them: each run sees the environment it did)
+    let failures = run_pooled(shard_by_time(fixtures("run")), |f| runs_alone(&std::fs::read_to_string(f).unwrap_or_default()), |f| {
+        let mut failures = Vec::new();
         // (profile, env): the third run forces every kernel through the thread pool, one element
         // per chunk, with the leak check on. The last runs everything natively:
         // nets and native code must agree on every program.
@@ -84,7 +184,7 @@ fn run_fixtures() {
             // each run gets its own temporary directory: file tests cannot collide
             let tmp = std::env::temp_dir().join(format!("mimic-golden-{}-{k}-{}", std::process::id(), f.file_stem().unwrap().to_string_lossy()));
             std::fs::create_dir_all(&tmp).unwrap();
-            let out = mimic().arg("run").arg(&f).args(profile).envs(env.iter().copied()).env("TMPDIR", &tmp).output().unwrap();
+            let out = mimic().arg("run").arg(f).args(profile).envs(env.iter().copied()).env("TMPDIR", &tmp).output().unwrap();
             let _ = std::fs::remove_dir_all(&tmp);
             let want = std::fs::read_to_string(f.with_extension("out")).unwrap();
             let got = String::from_utf8_lossy(&out.stdout);
@@ -93,7 +193,8 @@ fn run_fixtures() {
                 failures.push(format!("{} {profile:?} {env:?}\n--- want\n{want}--- got\n{got}--- stderr\n{stderr}", f.display()));
             }
         }
-    }
+        failures
+    });
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

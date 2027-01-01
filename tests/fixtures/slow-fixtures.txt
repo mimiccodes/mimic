@@ -1,0 +1,14 @@
+# The golden run fixtures that take long, in seconds for their five runs
+# (the most any system's CI took: the "Slowest fixtures" step of the golden
+# and old-path jobs lists them). golden.rs's run_fixtures shares the
+# fixtures among the CI shards by these, so that no shard waits on two of
+# them; a fixture not listed counts as 8 s. Update from a CI run's lists
+# when a shard runs much longer than the others.
+253 ui_app
+126 list_loop_regs
+116 ui_live
+81 tuple_state_parts
+54 shrink_in_place
+34 compress_deflate
+30 let_mut_ir
+25 web
