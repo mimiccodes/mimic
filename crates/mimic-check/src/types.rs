@@ -2221,11 +2221,6 @@ impl Infer<'_> {
                 if self.skip(at) {
                     continue;
                 }
-                if std::env::var_os("MIMIC_DEBUG_PHASES").is_some() {
-                    let st = &mut *DBG.lock().unwrap();
-                    st.0 += 1;
-                    match &mine { None => st.1 += 1, Some((_, _, true, _)) => st.2 += 1, Some((_, acc, false, _)) if !self.still(acc) => st.3 += 1, _ => {} }
-                }
                 let good = mine.filter(|(_, acc, added, _)| !added && self.still(acc));
                 let walked = match good {
                     Some((out, acc, _, same)) => Some((out, acc, Some(same))),
@@ -2237,9 +2232,7 @@ impl Infer<'_> {
             }
             std::thread::spawn(move || drop(old));
             i = end;
-            if std::env::var_os("MIMIC_DEBUG_PHASES").is_some() { DBG.lock().unwrap().4 += 1; }
         }
-        if std::env::var_os("MIMIC_DEBUG_PHASES").is_some() { eprintln!("par infer: walks, untried, added, stale, waves = {:?}", DBG.lock().unwrap()); }
         changed
     }
 
@@ -2462,8 +2455,6 @@ impl Infer<'_> {
         }
     }
 }
-
-static DBG: std::sync::Mutex<(usize, usize, usize, usize, usize)> = std::sync::Mutex::new((0, 0, 0, 0, 0));
 
 /// What one walk found and said, taken in by [`Infer::take`].
 #[derive(Default)]

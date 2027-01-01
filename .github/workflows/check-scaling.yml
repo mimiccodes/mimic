@@ -8,8 +8,6 @@ on:
       env:
         description: variables for the compiler in the first run (VAR=value ...; the second sets MIMIC_PAR_INFER=1)
         default: ''
-  push:
-    branches: [par-infer-0410]
 
 permissions:
   contents: read
