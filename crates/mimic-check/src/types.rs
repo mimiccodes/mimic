@@ -76,8 +76,9 @@ thread_local! {
 }
 
 impl Trial {
-    /// A trial walk on this thread, against the tables as they are.
-    fn begin() {
+    /// Trial walks on this thread until the guard goes, against the tables
+    /// as they are.
+    fn begin() -> TrialGuard {
         fn snap<T>(t: &Shared<T>) -> Arc<Table<T>> {
             t.read().unwrap().clone()
         }
@@ -90,6 +91,23 @@ impl Trial {
             added: false,
         };
         TRIAL.with(|t| *t.borrow_mut() = Some(trial));
+        TrialGuard
+    }
+
+    /// The next trial walk: nothing added yet.
+    fn next() {
+        TRIAL.with(|t| {
+            if let Some(t) = t.borrow_mut().as_mut() {
+                if t.added || !t.tuples.1.items.is_empty() || !t.shapes.1.items.is_empty() || !t.syms.1.items.is_empty() || !t.rows.1.items.is_empty() || !t.instances.1.items.is_empty() {
+                    t.tuples.1 = Table::new();
+                    t.shapes.1 = Table::new();
+                    t.syms.1 = Table::new();
+                    t.rows.1 = Table::new();
+                    t.instances.1 = Table::new();
+                }
+                t.added = false;
+            }
+        })
     }
 
     /// Whether the trial walk added a value.
@@ -97,7 +115,13 @@ impl Trial {
         TRIAL.with(|t| t.borrow().as_ref().is_some_and(|t| t.added))
     }
 
-    fn end() {
+}
+
+/// Trial walks end on this thread when it goes.
+struct TrialGuard;
+
+impl Drop for TrialGuard {
+    fn drop(&mut self) {
         TRIAL.with(|t| *t.borrow_mut() = None);
     }
 }
@@ -2141,7 +2165,7 @@ impl Infer<'_> {
                 continue;
             }
             let Some((out, acc)) = self.walk_one(at) else { continue };
-            changed |= self.take(at, out, acc);
+            changed |= self.take(at, out, acc, None, &mut Vec::new());
         }
         changed
     }
@@ -2163,16 +2187,27 @@ impl Infer<'_> {
             let end = self.order.len();
             let todo: Vec<usize> = (i..end).filter(|&at| !self.skip(at)).collect();
             let this = &*self;
-            let tried = mimic_syntax::par::map(&todo, |_, &at| {
-                LONG.with(|l| l.set(long));
-                BYTE_SLOTS.with(|b| b.borrow_mut().clone_from(&slots));
-                BYTE_FIELDS.with(|b| b.borrow_mut().clone_from(&fields));
-                Trial::begin();
-                let r = this.walk_one(at).map(|(out, acc)| (out, acc, Trial::added()));
-                Trial::end();
-                r
-            });
+            let tried = mimic_syntax::par::map_init(
+                &todo,
+                || {
+                    LONG.with(|l| l.set(long));
+                    BYTE_SLOTS.with(|b| b.borrow_mut().clone_from(&slots));
+                    BYTE_FIELDS.with(|b| b.borrow_mut().clone_from(&fields));
+                    Trial::begin()
+                },
+                |_, _, &at| {
+                    Trial::next();
+                    // (whether it changed: against its own last answer, which
+                    // only its own walk changes)
+                    this.walk_one(at).map(|(out, acc)| {
+                        let same = out == this.specs[&this.order[at]];
+                        (out, acc, Trial::added(), same)
+                    })
+                },
+            );
             let mut tried = todo.iter().copied().zip(tried).peekable();
+            // (the answers replaced, freed on another thread)
+            let mut old = Vec::new();
             for at in i..end {
                 let mine = match tried.peek() {
                     Some((t, _)) if *t == at => tried.next().and_then(|(_, r)| r),
@@ -2184,17 +2219,18 @@ impl Infer<'_> {
                 if std::env::var_os("MIMIC_DEBUG_PHASES").is_some() {
                     let st = &mut *DBG.lock().unwrap();
                     st.0 += 1;
-                    match &mine { None => st.1 += 1, Some((_, _, true)) => st.2 += 1, Some((_, acc, false)) if !self.still(acc) => st.3 += 1, _ => {} }
+                    match &mine { None => st.1 += 1, Some((_, _, true, _)) => st.2 += 1, Some((_, acc, false, _)) if !self.still(acc) => st.3 += 1, _ => {} }
                 }
-                let good = mine.filter(|(_, acc, added)| !added && self.still(acc));
+                let good = mine.filter(|(_, acc, added, _)| !added && self.still(acc));
                 let walked = match good {
-                    Some((out, acc, _)) => Some((out, acc)),
-                    None => self.walk_one(at),
+                    Some((out, acc, _, same)) => Some((out, acc, Some(same))),
+                    None => self.walk_one(at).map(|(out, acc)| (out, acc, None)),
                 };
-                if let Some((out, acc)) = walked {
-                    changed |= self.take(at, out, acc);
+                if let Some((out, acc, same)) = walked {
+                    changed |= self.take(at, out, acc, same, &mut old);
                 }
             }
+            std::thread::spawn(move || drop(old));
             i = end;
             if std::env::var_os("MIMIC_DEBUG_PHASES").is_some() { DBG.lock().unwrap().4 += 1; }
         }
@@ -2212,8 +2248,9 @@ impl Infer<'_> {
 
     /// What the walk made, taken in: the specialisations it found, its
     /// answer and what it read, its messages. Returns whether the answer
-    /// changed.
-    fn take(&mut self, at: usize, out: Spec, acc: Acc) -> bool {
+    /// changed (`same`: whether it is the last answer, when known); the
+    /// answer it replaces goes to `old`.
+    fn take(&mut self, at: usize, out: Spec, acc: Acc, same: Option<bool>, old: &mut Vec<Spec>) -> bool {
         self.seen.walked_at[at] = Some(self.seen.clock);
         for k in acc.found {
             self.ensure(k);
@@ -2234,14 +2271,14 @@ impl Infer<'_> {
         self.colors.extend(acc.colors);
         self.float4_lets.extend(acc.float4_lets);
         let k = &self.order[at];
-        let same = out == self.specs[k];
+        let same = same.unwrap_or_else(|| out == self.specs[k]);
         if !same {
             self.seen.clock += 1;
             self.seen.changed_at[at] = self.seen.clock;
         }
         self.seen.settled[at] = same;
-        let k = k.clone();
-        self.specs.insert(k, out);
+        let spec = self.specs.get_mut(k).unwrap();
+        old.push(std::mem::replace(spec, out));
         !same
     }
 

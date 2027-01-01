@@ -515,6 +515,13 @@ impl<'a> Parser<'a> {
         let mut aliases = Vec::new();
         loop {
             self.skip_newlines();
+            if top
+                && matches!(self.peek(), Tok::Module | Tok::Pub)
+                && let Some(mods) = self.modules_at_once()
+            {
+                items.extend(mods);
+                continue;
+            }
             let alias = self.tuple_alias_ahead();
             match self.peek() {
                 Tok::Eof if top => break,
@@ -570,6 +577,73 @@ impl<'a> Parser<'a> {
         self.expect(&Tok::Assign)?;
         let ty = self.ty()?;
         Ok(crate::alias::Alias { name, params, ty, span: nspan })
+    }
+
+    /// The `module name { … }` items from here (two or more, one after
+    /// another at the file's top level), each parsed on its own, on all
+    /// threads (a program of many modules in one file). `None` where there
+    /// are fewer, or where one does not parse as it stands (then it is
+    /// parsed in its turn, which says what is wrong).
+    fn modules_at_once(&mut self) -> Option<Vec<Item>> {
+        if crate::par::threads() == 1 {
+            return None;
+        }
+        let toks = &self.toks;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut at = self.pos;
+        loop {
+            while matches!(toks.get(at).map(|t| &t.tok), Some(Tok::Newline)) {
+                at += 1;
+            }
+            let head = if matches!(toks.get(at).map(|t| &t.tok), Some(Tok::Pub)) { at + 1 } else { at };
+            if !matches!(toks.get(head).map(|t| &t.tok), Some(Tok::Module))
+                || !matches!(toks.get(head + 1).map(|t| &t.tok), Some(Tok::Ident(_)))
+                || !matches!(toks.get(head + 2).map(|t| &t.tok), Some(Tok::LBrace))
+            {
+                break;
+            }
+            // its closing brace
+            let mut depth = 0usize;
+            let mut end = None;
+            for (k, t) in toks.iter().enumerate().skip(head + 2) {
+                match t.tok {
+                    Tok::LBrace => depth += 1,
+                    Tok::RBrace => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(k);
+                            break;
+                        }
+                    }
+                    Tok::Eof => break,
+                    _ => {}
+                }
+            }
+            let Some(end) = end else { break };
+            // (the item ends its line)
+            if !matches!(toks.get(end + 1).map(|t| &t.tok), Some(Tok::Newline | Tok::Eof)) {
+                break;
+            }
+            runs.push((at, end + 1));
+            at = end + 1;
+        }
+        if runs.len() < 2 {
+            return None;
+        }
+        let eof = toks.last()?.clone();
+        let records = &self.records;
+        let parsed = crate::par::map(&runs, |_, &(a, b)| {
+            let mut t = toks[a..b].to_vec();
+            t.push(eof.clone());
+            let mut p = Parser { toks: t, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), records: records.clone(), dims_ok: false };
+            let item = p.item().ok()?;
+            p.skip_newlines();
+            p.at(&Tok::Eof).then_some(item)
+        });
+        let items: Option<Vec<Item>> = parsed.into_iter().collect();
+        let items = items?;
+        self.pos = runs.last()?.1;
+        Some(items)
     }
 
     fn item(&mut self) -> PResult<Item> {
@@ -3157,4 +3231,27 @@ fn check_format_spec(spec: &str) -> Result<(), String> {
         return Err(format!("`{rest}` is not part of a format (as in `>8`, `05`, `.2`, `x`, `+,.3f`)"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod par_tests {
+    /// A file of many `module … { }` blocks parses to the same tree on one
+    /// thread and on several (where they are parsed each on its own), and
+    /// an error in one of them is the same error.
+    #[test]
+    fn modules_parse_alike_on_any_number_of_threads() {
+        let mut src = String::from("module main\n\n");
+        for i in 0..40 {
+            src.push_str(&format!("module m{i} {{\n    type P = {{ x: i64, y: i64 }}\n    pub fn f(a: i64) -> i64 {{\n        let p = P {{ x: a, y: {i} }}\n        p.x + p.y\n    }}\n}}\n"));
+        }
+        src.push_str("fn main() {\n    print(m3::f(1))\n}\n");
+        let one = crate::par::with_threads(1, || format!("{:?}", super::parse_file(&src)));
+        let many = crate::par::with_threads(4, || format!("{:?}", super::parse_file(&src)));
+        assert_eq!(one, many);
+        let bad = src.replace("let p = P { x: a, y: 7 }", "let p = P { x: a, y: 7 )");
+        let one = crate::par::with_threads(1, || format!("{:?}", super::parse_file(&bad).map(|_| ()).map_err(|d| (d.msg, d.span))));
+        let many = crate::par::with_threads(4, || format!("{:?}", super::parse_file(&bad).map(|_| ()).map_err(|d| (d.msg, d.span))));
+        assert!(one.starts_with("Err"), "{one}");
+        assert_eq!(one, many);
+    }
 }
