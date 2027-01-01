@@ -1,0 +1,40 @@
+module main
+
+// A list's block handed out again, in the same step of a loop, as a list
+// of another kind: reads and writes of a list's numbers are told apart by
+// their kind (TBAA: f64, i64, bytes, 32-bit), so LLVM may move one kind's
+// access past another kind's. A list of floats is summed and released and
+// the next list made takes its block (the same size), now whole numbers,
+// then bytes, then 32-bit numbers, and back, each written and read in
+// the step. Every read must see what that step wrote.
+
+fn step(k: i64, n: i64) -> i64 {
+    let fs = ⍳ n ¨ (i => (i + k) * 0.5)
+    let a = +/ (fs ¨ (x => if x > 4.0 { 3 } else { 1 }))
+    let xs = ⍳ n ¨ (i => (i * k + a) % 1009)
+    let b = +/ xs
+    let bs = bytes::from(⍳ n ¨ (i => (i + b) % 256))
+    let c = +/ (bs ¨ (x => x))
+    let ws: [i32] = ⍳ n ¨ (i => (i * 3 + c) % 30011)
+    let d = +/ (ws ¨ (x => x))
+    let gs = ⍳ n ¨ (i => (i * d % 101) * 0.25)
+    a + b + c + d + +/ (gs ¨ (x => if x > 12.5 { 2 } else { 0 }))
+}
+
+fn main() {
+    let mut total = 0
+    for k in 0 ‥ 200 {
+        total = (total * 31 + step(k, 16 + k % 5)) % 1000000007
+    }
+    print(total)
+    let mut t2 = 0
+    for k in 0 ‥ 50 {
+        let mut ys = ⍳ 8 ¨ (i => i * 1.0 + k * 1.0)
+        ys[k % 8] = 0.25
+        let s = +/ ys
+        let mut zs = ⍳ 8 ¨ (i => i * k)
+        zs[(k + 1) % 8] = if s > 60.0 { 7 } else { 5 }
+        t2 += +/ zs
+    }
+    print(t2)
+}
