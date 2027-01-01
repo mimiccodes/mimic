@@ -265,10 +265,26 @@ fn lex_in_parts(src: &str) -> Option<Vec<Token<'_>>> {
         }
         Some(lx.out)
     });
-    let mut out = Vec::with_capacity(lexed.iter().map(|p| p.as_ref().map_or(0, Vec::len)).sum());
-    for p in lexed {
-        out.extend(p?);
+    let parts: Vec<Vec<Token<'_>>> = lexed.into_iter().collect::<Option<_>>()?;
+    // (moved into one list, each part on its own thread: a list of a few
+    // million tokens is written as fast as it is lexed)
+    let total = parts.iter().map(Vec::len).sum();
+    let mut out: Vec<Token<'_>> = Vec::with_capacity(total);
+    let mut room = &mut out.spare_capacity_mut()[..total];
+    let mut pairs = Vec::with_capacity(parts.len());
+    for p in parts {
+        let (here, rest) = room.split_at_mut(p.len());
+        room = rest;
+        pairs.push((here, p));
     }
+    crate::par::map_mut(&mut pairs, |_, (here, p)| {
+        for (slot, t) in here.iter_mut().zip(std::mem::take(p)) {
+            slot.write(t);
+        }
+    });
+    drop(pairs);
+    // SAFETY: each of the first `total` elements was written just above
+    unsafe { out.set_len(total) };
     Some(out)
 }
 

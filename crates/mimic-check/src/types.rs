@@ -2011,8 +2011,8 @@ fn infer_long(p: &Program, roots: &[Key], threads: bool) -> TypeInfo {
         let t = &inf.tally;
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
         eprintln!(
-            "mimic: inference: passes {:.2} ms, the pass that reports {:.2} ms: {} waves, {} walks tried on the threads ({:.2} ms), taken in order ({:.2} ms), of them walked again {} (a result read changed) and {} (a type's id) ({:.2} ms; {} times several at once)",
-            ms(settling), ms(reporting), t.waves, t.tried, ms(t.trying), ms(t.taking), t.read, t.ids, ms(t.again), t.batches
+            "mimic: inference: passes {:.2} ms, the pass that reports {:.2} ms: {} waves, {} walks tried on the threads ({:.2} ms), taken in order ({:.2} ms), of them walked again {} (a result read changed) and {} (a type's id) ({:.2} ms; {} times several at once); before that, {} tried again in {} rounds",
+            ms(settling), ms(reporting), t.waves, t.tried, ms(t.trying), ms(t.taking), t.read, t.ids, ms(t.again), t.batches, t.ahead, t.rounds
         );
     }
     let mut seen = std::collections::HashSet::new();
@@ -2254,11 +2254,31 @@ struct Tally {
     again: std::time::Duration,
     /// walks tried again together (see [`AGAIN`])
     batches: usize,
+    /// rounds of walks tried again reading the results of those before
+    /// them, and walks so tried (see [`Ahead`])
+    rounds: usize,
+    ahead: usize,
 }
 
 /// A walk tried on a thread: its answer, what it found and read, what it
 /// added to the tables, whether its answer is its last one.
 type Tried = (Spec, Acc, Option<Added>, bool);
+
+/// The results a wave's walks tried give, where they differ from the
+/// results as they are (and the walk added no type): a walk tried again
+/// reads these of the walks before it in the wave, as it would in its turn
+/// if they are taken as tried. Whether they are is checked when it is taken
+/// ([`Infer::still`]), as for any walk tried.
+struct Ahead {
+    /// the wave's first specialisation
+    start: usize,
+    /// by place in the wave
+    rets: Vec<Option<Ty>>,
+}
+
+/// How many times a wave's walks are tried again against the results the
+/// walks before them give, before they are taken in order.
+const AHEAD_ROUNDS: usize = 16;
 
 /// Walks to walk again in order, the one in its turn and those after it
 /// that read a result changed since, from which they are tried again at
@@ -2346,7 +2366,7 @@ impl Infer<'_> {
         let mut i = 0;
         let (long, slots, fields) = (LONG.with(|l| l.get()), BYTE_SLOTS.with(|b| b.borrow().clone()), BYTE_FIELDS.with(|b| b.borrow().clone()));
         // walks tried at once on all threads, against the answers as they are
-        let try_walks = |this: &Self, todo: &[usize]| {
+        let try_walks = |this: &Self, todo: &[usize], ahead: Option<&Ahead>| {
             mimic_syntax::par::map_init(
                 todo,
                 || {
@@ -2359,7 +2379,7 @@ impl Infer<'_> {
                     Trial::next();
                     // (whether it changed: against its own last answer, which
                     // only its own walk changes)
-                    this.walk_one(at).map(|(out, acc)| {
+                    this.walk_seeing(at, ahead).map(|(out, acc)| {
                         let same = out == this.specs[&this.order[at]];
                         (out, acc, Trial::added(), same)
                     })
@@ -2376,8 +2396,11 @@ impl Infer<'_> {
             let todo: Vec<usize> = (i..end).filter(|&at| walking[at - i] || self.seen.reads[at].iter().any(|&r| r >= i && r < end && walking[r - i])).collect();
             let clock = std::time::Instant::now();
             tally.waves += 1;
-            let tried = try_walks(self, &todo);
+            let tried = try_walks(self, &todo, None);
             tally.trying += clock.elapsed();
+            if std::env::var_os("MIMIC_DEBUG_PHASES").is_some_and(|v| v == "2") {
+                eprint!("mimic: tried {:.2} ms; ", clock.elapsed().as_secs_f64() * 1e3);
+            }
             let clock = std::time::Instant::now();
             // each walk tried, by its place in the wave; which read whose
             // result (by the one read)
@@ -2394,8 +2417,37 @@ impl Infer<'_> {
                 }
             };
             for (&at, t) in todo.iter().zip(tried) {
-                note(&mut readers, at, &t);
                 slot[at - i] = t;
+            }
+            // walks that read a result a walk before them in the wave
+            // changes (as tried): tried again reading those, until none
+            // does (a chain of calls settles a link a round)
+            let mut ahead = Ahead { start: i, rets: vec![None; end - i] };
+            for _ in 0..AHEAD_ROUNDS {
+                for (p, t) in slot.iter().enumerate() {
+                    ahead.rets[p] = t.as_ref().filter(|t| t.2.is_none() && t.0.ret != self.seen.rets[i + p]).map(|t| t.0.ret);
+                }
+                let doomed: Vec<usize> = (i..end)
+                    .filter(|&k| {
+                        slot[k - i].as_ref().is_some_and(|t| {
+                            t.1.reading.iter().any(|r| match r {
+                                Read::Known(j, got) if *j >= i && *j < k => ahead.rets[j - i].unwrap_or(self.seen.rets[*j]) != *got,
+                                _ => false,
+                            })
+                        })
+                    })
+                    .collect();
+                if doomed.is_empty() {
+                    break;
+                }
+                tally.rounds += 1;
+                tally.ahead += doomed.len();
+                for (&k, t) in doomed.iter().zip(try_walks(self, &doomed, Some(&ahead))) {
+                    slot[k - i] = t;
+                }
+            }
+            for (p, t) in slot.iter().enumerate() {
+                note(&mut readers, i + p, t);
             }
             // those after the one taken whose walk read a result changed
             // since (to be walked again, likely)
@@ -2429,13 +2481,13 @@ impl Infer<'_> {
                         // against the answers as they are in its turn, it is
                         // what its walk in order gives)
                         let c = std::time::Instant::now();
-                        stale.retain(|&k| k > at);
+                        stale.retain(|&k| k > at && slot[k - i].as_ref().is_some_and(|t| !self.still(&t.1)));
                         stale.sort_unstable();
                         stale.dedup();
-                        let again: Vec<usize> = std::iter::once(at).chain(stale.drain(..).filter(|&k| slot[k - i].as_ref().is_some_and(|t| !self.still(&t.1)))).collect();
-                        let w = if again.len() >= AGAIN {
+                        let w = if stale.len() + 1 >= AGAIN {
+                            let again: Vec<usize> = std::iter::once(at).chain(stale.drain(..)).collect();
                             tally.batches += 1;
-                            let mut redone = again.iter().copied().zip(try_walks(self, &again));
+                            let mut redone = again.iter().copied().zip(try_walks(self, &again, None));
                             let first = redone.next().and_then(|(_, t)| t);
                             for (k, t) in redone {
                                 note(&mut readers, k, &t);
@@ -2464,6 +2516,9 @@ impl Infer<'_> {
                 }
             }
             tally.taking += clock.elapsed();
+            if std::env::var_os("MIMIC_DEBUG_PHASES").is_some_and(|v| v == "2") {
+                eprintln!("mimic: wave of {} ({} tried): {:.2} ms", end - i, todo.len(), clock.elapsed().as_secs_f64() * 1e3);
+            }
             if !old.is_empty() {
                 // (or here, if no thread can be had)
                 let _ = std::thread::Builder::new().spawn(move || drop(old));
@@ -2522,6 +2577,13 @@ impl Infer<'_> {
     /// One walk of specialisation `at` (none for an extern), against the
     /// answers as they are: what it gives, and what it found, read and said.
     fn walk_one(&self, at: usize) -> Option<(Spec, Acc)> {
+        self.walk_seeing(at, None)
+    }
+
+    /// [`Infer::walk_one`], reading the results of the specialisations
+    /// before it in its wave as `ahead` has them, where it has one (see
+    /// [`Ahead`]).
+    fn walk_seeing(&self, at: usize, ahead: Option<&Ahead>) -> Option<(Spec, Acc)> {
         {
             let k = self.order[at].clone();
             // walk the Program's own AST: expression ids are node addresses
@@ -2543,6 +2605,7 @@ impl Infer<'_> {
             let path = fp.join("::");
             let mut w = Walk {
                 inf: self,
+                ahead: ahead.map(|a| (a, at)),
                 acc: &mut acc,
                 module,
                 file,
@@ -2718,6 +2781,9 @@ enum Read {
 
 struct Walk<'a, 'p> {
     inf: &'a Infer<'p>,
+    /// the results its wave's walks before it are expected to give, and
+    /// its own place (see [`Ahead`])
+    ahead: Option<(&'a Ahead, usize)>,
     acc: &'a mut Acc,
     module: ModId,
     file: usize,
@@ -2754,7 +2820,10 @@ impl Walk<'_, '_> {
         // (a specialisation known has its index: nothing to make)
         match self.inf.seen.index.get(k) {
             Some(&i) => {
-                let t = self.inf.seen.rets[i];
+                let t = match self.ahead {
+                    Some((a, at)) if i >= a.start && i < at => a.rets.get(i - a.start).copied().flatten().unwrap_or(self.inf.seen.rets[i]),
+                    _ => self.inf.seen.rets[i],
+                };
                 self.acc.reading.push(Read::Known(i, t));
                 t
             }

@@ -1263,10 +1263,16 @@ fn read_parse(path: &Path, display: String, package: &str, report: &mut Report, 
     if let Some(sf) = sources::parsed(path, &src, package, &display) {
         return Some(sf);
     }
-    match parse_file(&src).and_then(|mut ast| mimic_syntax::desugar::lift_arms(&mut ast).map(|_| ast)) {
+    let mut clock = Phases::new();
+    let parsed = parse_file(&src);
+    clock.mark("  parse");
+    match parsed.and_then(|mut ast| mimic_syntax::desugar::lift_arms(&mut ast).map(|_| ast)) {
         Ok(mut ast) => {
+            clock.mark("  lift arms");
             mimic_syntax::desugar::contracts(&mut ast, &src, sources::contracts());
+            clock.mark("  contracts");
             expect_with_text(&mut ast.module.items, &src);
+            clock.mark("  expect");
             // (after the `expect` rewrite: a property's body moves out of its test)
             if let Err(d) = mimic_syntax::desugar::properties(&mut ast) {
                 report.push_in(Some(path), &display, &src, d);
@@ -1499,6 +1505,8 @@ pub fn load_with(input: &Input, target: &Target, tests: bool) -> Result<Program,
     // the array core's glyphs (`⍋`, `∊`, `xs[is] = vs`, …) as the calls
     // their types choose
     mimic_check::glyphs::lower(&mut program, &tinfo);
+    // (the types, freed on another thread: the program goes on meanwhile)
+    let _ = std::thread::Builder::new().spawn(move || drop(tinfo));
     clock.mark("lower glyphs");
     Ok(program)
 }
