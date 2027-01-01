@@ -3655,3 +3655,35 @@ fn libsystem_stub_changes_nothing() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Executables only as big as what they use (docs/cli.md#profiles): hello
+/// world built with `--size` has under 40 KB of code, as `mimic build
+/// --size` reports it (by section, in the artifact's JSON); its release
+/// build under 64 KB. Both print what they should.
+#[test]
+fn hello_world_code_is_small() {
+    let dir = std::env::temp_dir().join(format!("mimic-size-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("hello.mim");
+    std::fs::write(&f, "module main\n\nfn main() {\n    print(\"hello\")\n}\n").unwrap();
+    for (profile, limit) in [("--size", 40 * 1024), ("--release", 64 * 1024)] {
+        let out = mimic().args(["build", profile, "--emit-json"]).arg(&f).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        let a = &v["artifacts"][0];
+        let exe = a["path"].as_str().unwrap_or_else(|| panic!("{profile}: no executable\n{v}")).to_string();
+        let run = Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "hello\n", "{profile}: {}", String::from_utf8_lossy(&run.stderr));
+        // (the code: every section of machine code, as --size counts it)
+        let bytes = std::fs::read(&exe).unwrap();
+        let file = object::File::parse(&*bytes).unwrap();
+        let code: u64 = object::Object::sections(&file).filter(|s| object::ObjectSection::kind(s) == object::SectionKind::Text).map(|s| object::ObjectSection::size(&s)).sum();
+        assert!(code < limit, "{profile}: hello world has {code} bytes of code, over {limit}");
+        if profile == "--size" {
+            let s = &a["size"];
+            assert_eq!(s["file"].as_u64(), Some(bytes.len() as u64), "{v}");
+            assert_eq!(s["code"].as_u64(), Some(code), "{v}");
+            assert!(s["sections"].as_array().is_some_and(|x| x.iter().any(|x| x["group"] == "code")), "{v}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

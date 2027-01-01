@@ -1067,6 +1067,7 @@ dependencies = [
  "mimic-project",
  "mimic-syntax",
  "mimic-toolchain",
+ "object",
  "pulldown-cmark",
  "ratatui",
  "ropey",

@@ -23,15 +23,15 @@ pub fn threads() -> usize {
     })
 }
 
-/// `MIMIC_PAR_INFER=1` (any value but `0`): type inference, and the parse
-/// of a file's module blocks, split over the threads too (being reviewed;
-/// the same answers either way).
+/// Type inference, and the lexing and parse of a long file's top-level
+/// blocks, split over the threads too (the same answers either way); off
+/// with `MIMIC_PAR_INFER=0`.
 pub fn parallel_infer() -> bool {
     if let Some(on) = SWITCH.get() {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("MIMIC_PAR_INFER").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("MIMIC_PAR_INFER").is_none_or(|v| v != "0"))
 }
 
 /// `f()` with [`parallel_infer`] on or off (for tests).

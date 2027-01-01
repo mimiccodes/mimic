@@ -34,6 +34,8 @@ blake3.workspace = true
 # the runtime archive (rtpack.rs)
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tar = { version = "0.4", default-features = false }
+# `mimic build --size`: an executable's sections (size.rs)
+object = { version = "0.39", default-features = false, features = ["read_core", "elf", "macho", "pe", "std"] }
 
 [build-dependencies]
 blake3.workspace = true

@@ -63,4 +63,18 @@ mimic build --cpu apple-m3           # a specific CPU
 mimic build --target x86_64-linux-musl --cpu x86-64-v3
 ```
 
+For the smallest executable, build with `--size`. This optimises for size instead of speed and shows where the bytes go (here the new project's example on macOS, where most of the "other" bytes are padding to 16 KB pages):
+
+```sh
+mimic build --size
+#     Finished executable → target/size/hello
+#         Size 100.0 KB in the file
+#              code         41.3 KB  (__text)
+#              read-only     3.3 KB  (__const, __cstring)
+#              data          0.0 KB  (__data)
+#              unwinding     4.2 KB  (__unwind_info, __eh_frame)
+#              other        51.3 KB  (headers, symbols, padding)
+#              zeroed       45.4 KB  (zeroed memory at start, not in the file)
+```
+
 Next: [tooling](14-tooling.md).

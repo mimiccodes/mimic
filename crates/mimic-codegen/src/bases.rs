@@ -165,6 +165,13 @@ impl<'ctx> Cg<'ctx, '_> {
                     // the 32 into each access for nothing: `segments`'
                     // kernel spilled more, +6–8%)
                     let list = operand_value(i, 0);
+                    // (a list that is a constant, an immortal global the late
+                    // constant propagation put in place of an argument: no
+                    // register to free, and its uses are in other functions)
+                    // SAFETY: a value of this module
+                    if unsafe { !llc::LLVMIsAConstant(list).is_null() } {
+                        continue;
+                    }
                     // (the list's elements at a constant index, `list + c`,
                     // read in the loop where the address reaches them:
                     // taken from the address instead, `base + c - 32`.

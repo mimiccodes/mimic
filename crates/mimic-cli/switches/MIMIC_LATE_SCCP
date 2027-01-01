@@ -1,0 +1,1 @@
+Read in: crates/mimic-codegen/src/lib.rs (0: release builds skip the late constant propagation into the runtime's generic entries and the removal of what no call reaches; executables larger)
