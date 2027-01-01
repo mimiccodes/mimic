@@ -23,6 +23,25 @@ pub fn threads() -> usize {
     })
 }
 
+/// `MIMIC_PAR_INFER=1` (any value but `0`): type inference, and the parse
+/// of a file's module blocks, split over the threads too (being reviewed;
+/// the same answers either way).
+pub fn parallel_infer() -> bool {
+    if let Some(on) = SWITCH.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MIMIC_PAR_INFER").is_some_and(|v| v != "0"))
+}
+
+/// `f()` with [`parallel_infer`] on or off (for tests).
+pub fn with_parallel_infer<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let before = SWITCH.replace(Some(on));
+    let r = f();
+    SWITCH.set(before);
+    r
+}
+
 /// `f()` with the work it splits on `n` threads (for tests that compare
 /// one with many).
 pub fn with_threads<R>(n: usize, f: impl FnOnce() -> R) -> R {
@@ -35,8 +54,16 @@ pub fn with_threads<R>(n: usize, f: impl FnOnce() -> R) -> R {
 thread_local! {
     /// The number [`with_threads`] set on this thread.
     static ONLY: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The switch [`with_parallel_infer`] set on this thread.
+    static SWITCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// This thread is one of [`run`]'s.
     static WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is running a task of [`map`] and the like (work
+/// it splits runs on it, one item after another).
+pub fn on_worker() -> bool {
+    WORKER.get()
 }
 
 /// (deep expressions are walked recursively: as much stack as the main thread's)

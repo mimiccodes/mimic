@@ -1831,7 +1831,52 @@ fn ctype_ty(t: Option<&Type>) -> Ty {
 
 /// Infer types for every specialisation reachable from `roots`.
 pub fn infer(p: &Program, roots: &[Key]) -> TypeInfo {
-    infer_on(p, roots, std::env::var_os("MIMIC_PAR_INFER").is_some_and(|v| v != "0"))
+    infer_on(p, roots, mimic_syntax::par::parallel_infer())
+}
+
+/// What inference found, written out the same in any process: every
+/// specialisation (in the order of its key), its types by expression (by
+/// the expression's place in its function, not its address), its calls and
+/// lambdas, the other types it gave, the messages, and the interned types
+/// by id (for tests that compare one thread with many, type ids included).
+#[doc(hidden)]
+pub fn describe(p: &Program, info: &TypeInfo) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let mut keys: Vec<(String, &Key)> = info.specs.keys().map(|k| (format!("{k:?}"), k)).collect();
+    keys.sort_by(|a, b| a.0.cmp(&b.0));
+    for (shown, k) in keys {
+        let s = &info.specs[k];
+        let mut place: HashMap<usize, usize> = HashMap::new();
+        if let FnKind::User(d) = &p.fns[k.0].kind {
+            d.body.walk(&mut |e: &Expr| {
+                let n = place.len();
+                place.entry(id(e)).or_insert(n);
+            });
+        }
+        let at = |e: &usize| place.get(e).map_or("?".to_string(), |n| n.to_string());
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v.join(" ")
+        };
+        let _ = writeln!(out, "{shown} {:?} -> {:?}", s.params, s.ret);
+        let _ = writeln!(out, "  exprs {}", sorted(s.exprs.iter().map(|(e, t)| format!("{}:{t:?}", at(e))).collect()));
+        let _ = writeln!(out, "  calls {}", sorted(s.calls.iter().map(|(e, c)| format!("{}:{c:?}", at(e))).collect()));
+        let _ = writeln!(out, "  lambdas {}", sorted(s.lambdas.iter().map(|(e, l)| format!("{}:{l:?}", at(e))).collect()));
+        let _ = writeln!(out, "  lets {}", sorted(s.lets.values().map(|t| format!("{t:?}")).collect()));
+        let _ = writeln!(out, "  binds {}", sorted(s.binds.values().chain(s.tuple_lets.values()).chain(s.route_binds.values()).map(|t| format!("{t:?}")).collect()));
+        let _ = writeln!(out, "  converts {}", s.converts.len());
+    }
+    for d in info.errors.iter().chain(&info.warnings) {
+        let _ = writeln!(out, "said {} {} {}", d.file, d.diag.span.start, d.diag.msg);
+    }
+    let _ = writeln!(out, "ui {} colors {}", info.ui_args.len(), info.colors.len());
+    let _ = writeln!(out, "tuples {:?}", TUPLES.read().unwrap().items);
+    let _ = writeln!(out, "shapes {:?}", SHAPES.read().unwrap().items);
+    let _ = writeln!(out, "syms {:?}", SYMS.read().unwrap().items);
+    let _ = writeln!(out, "rows {:?}", ROWS.read().unwrap().items);
+    let _ = writeln!(out, "instances {:?}", INSTANCES.read().unwrap().items);
+    out
 }
 
 /// [`infer`], its walks tried on all threads or not (`MIMIC_PAR_INFER`):
@@ -1839,7 +1884,10 @@ pub fn infer(p: &Program, roots: &[Key]) -> TypeInfo {
 #[doc(hidden)]
 pub fn infer_on(p: &Program, roots: &[Key], threads: bool) -> TypeInfo {
     let long = LONG.with(|l| l.replace(true));
-    let mut info = infer_long(p, roots, threads && mimic_syntax::par::threads() > 1);
+    // (on one of the threads already, the waves would run on it one walk
+    // after another, each tried and then taken or walked again: one thread's
+    // way is quicker)
+    let mut info = infer_long(p, roots, threads && mimic_syntax::par::threads() > 1 && !mimic_syntax::par::on_worker());
     LONG.with(|l| l.set(long));
     // the lengths the compiler keeps: none longer than MAX_FIXED
     if !long {
@@ -2230,7 +2278,10 @@ impl Infer<'_> {
                     changed |= self.take(at, out, acc, same, &mut old);
                 }
             }
-            std::thread::spawn(move || drop(old));
+            if !old.is_empty() {
+                // (or here, if no thread can be had)
+                let _ = std::thread::Builder::new().spawn(move || drop(old));
+            }
             i = end;
         }
         changed

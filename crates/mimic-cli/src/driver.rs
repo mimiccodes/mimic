@@ -2811,11 +2811,25 @@ mod std_tests {
     use super::*;
 
     /// Type inference with its walks tried on all threads (`MIMIC_PAR_INFER`)
-    /// gives what it gives on one: every specialisation, message and
-    /// conversion, for the corpus's programs checked as one program.
+    /// gives what it gives on one: every specialisation, type id, message
+    /// and conversion, for the corpus's programs checked as one program.
+    /// Each way in a process of its own (this test run again), so each
+    /// gives out the type ids from empty tables; on four threads.
     #[test]
     fn inference_on_threads_is_inference_on_one() {
+        const CHILD: &str = "MIMIC_TEST_INFER_CHILD";
         let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench");
+        let dir = std::env::temp_dir().join(format!("mimic-par-infer-{}", std::process::id()));
+        if let Some(way) = std::env::var_os(CHILD) {
+            // (the child: MIMIC_PAR_INFER and MIMIC_THREADS as the parent set them)
+            assert!(mimic_syntax::par::threads() >= 2 || way == "0");
+            let p = load(&Input::File(Path::new(&std::env::var("MIMIC_TEST_INFER_FILE").unwrap()).to_path_buf())).unwrap_or_else(|r| panic!("{}", r.human()));
+            let roots = mimic_check::types::default_roots(&p, false);
+            let info = mimic_check::types::infer(&p, &roots);
+            let out = mimic_check::types::describe(&p, &info);
+            fs::write(std::env::var("MIMIC_TEST_INFER_OUT").unwrap(), out).unwrap();
+            return;
+        }
         let mut dirs: Vec<PathBuf> = fs::read_dir(&bench).unwrap().map(|e| e.unwrap().path()).collect();
         dirs.sort();
         let mut text = String::from("module main\n\n");
@@ -2836,20 +2850,30 @@ mod std_tests {
             text.push_str(&format!("    {m}::main()\n"));
         }
         text.push_str("}\n");
-        let dir = std::env::temp_dir().join(format!("mimic-par-infer-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let f = dir.join("corpus.mim");
         fs::write(&f, text).unwrap();
-        let p = load(&Input::File(f)).unwrap_or_else(|r| panic!("{}", r.human()));
+        let run = |way: &str| {
+            let out = dir.join(format!("types-{way}.txt"));
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "driver::std_tests::inference_on_threads_is_inference_on_one", "--test-threads=1"])
+                .env(CHILD, way)
+                .env("MIMIC_PAR_INFER", way)
+                .env("MIMIC_THREADS", if way == "1" { "4" } else { "1" })
+                .env("MIMIC_TEST_INFER_FILE", &f)
+                .env("MIMIC_TEST_INFER_OUT", &out)
+                .status()
+                .unwrap();
+            assert!(status.success(), "the run with MIMIC_PAR_INFER={way} failed");
+            fs::read_to_string(out).unwrap()
+        };
+        let (one, many) = (run("0"), run("1"));
         fs::remove_dir_all(&dir).unwrap();
-        let roots = mimic_check::types::default_roots(&p, false);
-        let one = mimic_check::types::infer_on(&p, &roots, false);
-        let many = mimic_check::types::infer_on(&p, &roots, true);
-        assert!(one.specs == many.specs, "the specialisations differ");
-        let said = |ds: &[mimic_check::FileDiag]| ds.iter().map(|d| (d.file, d.diag.span.start, d.diag.msg.clone())).collect::<Vec<_>>();
-        assert_eq!(said(&one.errors), said(&many.errors));
-        assert_eq!(said(&one.warnings), said(&many.warnings));
-        assert!(one.ui_args == many.ui_args && one.colors == many.colors);
+        assert!(one.contains("tuples [") && one.len() > 10_000, "{}", &one[..one.len().min(500)]);
+        if one != many {
+            let (a, b) = one.lines().zip(many.lines()).find(|(a, b)| a != b).unwrap_or(("(lengths differ)", ""));
+            panic!("inference on threads differs from one thread:\n  one:  {a:.400}\n  many: {b:.400}");
+        }
     }
 
     /// The prelude's parse kept on disk reads back as the parse itself.
