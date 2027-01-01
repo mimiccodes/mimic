@@ -14,9 +14,9 @@
 //! −5% instructions, `matmul` −4%, `histeq` −3.2%, `sudoku` −2%, the rest
 //! of 30 programs within ±0.8%). Only the addresses read with a
 //! running index in a loop that the address itself is outside of. The
-//! list's other places at a constant offset read in that loop (its length,
-//! `xs[0]`) are then taken from the address too, so the list itself is not
-//! live through the loop next to it;
+//! list's elements at a constant index read in that loop (`xs[0]`) are then
+//! taken from the address too, so the list itself is not live through the
+//! loop next to it for them;
 //! `MIMIC_LLVM_FACTS` without `bases` (or `=0`) leaves them as they are.
 
 use super::*;
@@ -115,7 +115,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 })
             };
             #[allow(clippy::type_complexity)]
-            let mut found: Vec<(InstructionValue<'ctx>, Vec<(InstructionValue<'ctx>, u32)>, Vec<(InstructionValue<'ctx>, i64)>)> = Vec::new();
+            let mut found: Vec<(InstructionValue<'ctx>, Vec<(InstructionValue<'ctx>, u32)>, Vec<(InstructionValue<'ctx>, u64)>)> = Vec::new();
             for (bi, bb) in blocks.iter().enumerate() {
                 for i in insts(*bb) {
                     if i.get_opcode() != InstructionOpcode::GetElementPtr || i.get_num_operands() != 2 {
@@ -165,16 +165,14 @@ impl<'ctx> Cg<'ctx, '_> {
                     // the 32 into each access for nothing: `segments`'
                     // kernel spilled more, +6–8%)
                     let list = operand_value(i, 0);
-                    // (the list's other places at a constant offset, `list
-                    // + c` (its length, an element at a constant index),
+                    // (the list's elements at a constant index, `list + c`,
                     // read in the loop where the address reaches them:
                     // taken from the address instead, `base + c - 32`.
-                    // LLVM hoists them out of the loop, so left on the list
-                    // they kept it live through the loop next to its
-                    // address: `lru`'s `s.next[head()]` and `pip`'s `≢ xs`,
-                    // the list spilled and read back from the stack at each
-                    // step)
-                    let mut fixed: Vec<(InstructionValue<'ctx>, i64)> = Vec::new();
+                    // LLVM hoists their addresses out of the loop, so left
+                    // on the list they kept it live through the loop next
+                    // to its address: `lru`'s `s.next[head()]`, the list
+                    // spilled and read back from the stack at each step)
+                    let mut fixed: Vec<(InstructionValue<'ctx>, u64)> = Vec::new();
                     // SAFETY: walking the uses of a value of this module
                     unsafe {
                         let mut u = llc::LLVMGetFirstUse(list);
@@ -189,7 +187,11 @@ impl<'ctx> Cg<'ctx, '_> {
                                 continue;
                             }
                             let Some(c) = ui.get_operand(1).and_then(|o| o.value()).filter(|v| v.is_int_value()).and_then(|v| v.into_int_value().get_sign_extended_constant()) else { continue };
-                            if c == DATA as i64 {
+                            // (elements only: taking the header (a length)
+                            // from the address too moved registers in loops
+                            // it did not free one in, `sha1` +3.8%, `tsp`
+                            // +4.8% instructions)
+                            if c <= DATA as i64 {
                                 continue;
                             }
                             let Some(ub) = ui.get_parent() else { continue };
@@ -200,9 +202,8 @@ impl<'ctx> Cg<'ctx, '_> {
                                 continue;
                             }
                             // only one read (loaded) in a loop the address is
-                            // outside of (one only written there, such as a
-                            // new list's length, would only move the address
-                            // up and lengthen its life: `sha1` +3.8%)
+                            // outside of (one only written there would only
+                            // move the address up and lengthen its life)
                             let mut looped = false;
                             let mut v = llc::LLVMGetFirstUse(user);
                             while !v.is_null() && !looped {
@@ -217,7 +218,7 @@ impl<'ctx> Cg<'ctx, '_> {
                                 }
                             }
                             if looped {
-                                fixed.push((ui, c - DATA as i64));
+                                fixed.push((ui, c as u64 - DATA));
                             }
                         }
                     }
@@ -284,15 +285,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 for (ui, c) in fixed {
                     ui.set_operand(0, q);
-                    ui.set_operand(1, self.ctx.i64_type().const_int(c as u64, true));
-                    if c < 0 {
-                        // (the header is before the address: not `nuw`)
-                        // SAFETY: a GEP of this module
-                        unsafe {
-                            let g = ui.as_value_ref();
-                            llc::LLVMGEPSetNoWrapFlags(g, llc::LLVMGEPGetNoWrapFlags(g) & !inkwell::llvm_sys::LLVMGEPFlagNUW);
-                        }
-                    }
+                    ui.set_operand(1, self.ctx.i64_type().const_int(c, false));
                 }
             }
         }
