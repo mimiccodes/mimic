@@ -2986,6 +2986,25 @@ pub fn build_net(file: &Path, release: bool) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod std_tests {
+    /// The compiler's threads, many more than cores, most ending at once
+    /// (no work left for them), over and over, with the compiler's own
+    /// allocator: their handles dropped as they ended crashed `mimic
+    /// check` inside pthread_detach on Linux now and then (SIGSEGV, no
+    /// message).
+    #[test]
+    fn threads_started_and_ended_over_and_over() {
+        let f = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run/field_types.mim");
+        let input = super::Input::File(f);
+        for _ in 0..40 {
+            let p = mimic_syntax::par::with_threads(32, || super::load(&input));
+            assert!(p.is_ok());
+        }
+        let xs: Vec<u64> = (0..64).collect();
+        for _ in 0..400 {
+            assert_eq!(mimic_syntax::par::with_threads(64, || mimic_syntax::par::map(&xs, |_, x| x + 1)).len(), 64);
+        }
+    }
+
     /// Every `MIMIC_…` variable the compiler's crates read is a part of the
     /// build's key ([`super::CODE_SWITCHES`]): a switch left out made a
     /// build with it on come from the cache of one with it off.
