@@ -849,6 +849,104 @@ fn timings_table_and_json() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Machine code cached per function (docs/cli.md#profiles): a debug build
+/// after a change to one function compiles that function alone (each
+/// function a part of its own, `MIMIC_OBJECT_GROUP=1`), every other part
+/// reused, as `--timings=json` says; and the program still does what its
+/// source says after each kind of change: a function's body, a constant, a
+/// text (held in the variables' part), a type another function uses, a
+/// function becoming one that prints (no longer pure), and lines added
+/// above the functions (their debug information's line numbers change, so
+/// each is compiled again). Then the same with the usual groups of
+/// functions. A cache of its own (`MIMIC_HOME`), empty at first.
+#[test]
+fn debug_build_compiles_only_the_function_changed() {
+    let dir = std::env::temp_dir().join(format!("mimic-objcache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("t.mim");
+    let build = |src: &str, group: Option<&str>| -> (String, String) {
+        std::fs::write(&f, src).unwrap();
+        let mut c = mimic();
+        // (a program this small is otherwise compiled as one object)
+        c.env("MIMIC_HOME", dir.join("home")).env("MIMIC_OBJECT_MIN", "0");
+        match group {
+            Some(g) => c.env("MIMIC_OBJECT_GROUP", g),
+            None => c.env_remove("MIMIC_OBJECT_GROUP"),
+        };
+        let out = c.arg("build").arg("--debug").arg("--no-net").arg("--timings=json").arg(&f).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{err}");
+        let line = err.lines().find(|l| l.starts_with("{\"timings\"")).unwrap_or_else(|| panic!("no JSON line in:\n{err}"));
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        let note = v["timings"]["caches"]["machine code"].as_str().unwrap_or_else(|| panic!("no machine code note in {v}")).to_string();
+        let exe = err.lines().find_map(|l| l.split_once("Finished executable → ").map(|(_, p)| p.trim().to_string())).unwrap_or_else(|| panic!("no executable in:\n{err}"));
+        let run = Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        (note, String::from_utf8_lossy(&run.stdout).trim().to_string())
+    };
+    // (`pad` blank lines above the functions)
+    let program = |pad: usize, scale: &str, area: &str, ty: &str, point: &str, shout: &str, text: &str| {
+        format!(
+            "module main\n\ntype P = {{ {ty} }}\n{}\nfn area(p: P) -> i64 {{\n    {area}\n}}\n\nfn scale(n: i64) -> i64 {{\n    {scale}\n}}\n\nfn shout(n: i64) -> i64 {{\n    {shout}\n}}\n\nfn main() {{\n    let p = {point}\n    print(\"{text}{{area(p)}} {{scale(4)}} {{shout(2) + shout(2)}}\")\n}}\n",
+            "\n".repeat(pad)
+        )
+    };
+    let compiled = |note: &str| -> (usize, Vec<String>) {
+        let n = note.split(' ').next().and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{note}"));
+        let names = note.split_once(" (").and_then(|(_, r)| r.split_once(')')).map_or("", |(n, _)| n);
+        (n, names.split(", ").filter(|n| !n.is_empty()).map(str::to_string).collect())
+    };
+    let alone = |note: &str, f: &str| {
+        let (n, names) = compiled(note);
+        assert!(n == 1 && names == [f], "only {f} compiled: {note}");
+    };
+    let g = Some("1");
+    let v0 = program(0, "n * 3", "p.x * p.y", "x: i64, y: i64", "P { x: 2, y: 5 }", "n + 1", "");
+    let (_, out) = build(&v0, g);
+    assert_eq!(out, "10 12 6");
+    // the same code again (a comment at the end): every part reused
+    let (note, _) = build(&format!("{v0}// again\n"), g);
+    assert_eq!(compiled(&note).0, 0, "{note}");
+    // a function's body: that function alone (`--no-net`: a pure
+    // function's interaction net is data, its part would come with it)
+    let (note, out) = build(&program(0, "n * 3 + 7", "p.x * p.y", "x: i64, y: i64", "P { x: 2, y: 5 }", "n + 1", ""), g);
+    alone(&note, "main::scale");
+    assert_eq!(out, "10 19 6");
+    // a constant in another function
+    let (note, out) = build(&program(0, "n * 3 + 7", "p.x * p.y + 4", "x: i64, y: i64", "P { x: 2, y: 5 }", "n + 1", ""), g);
+    alone(&note, "main::area");
+    assert_eq!(out, "14 19 6");
+    // a text: the part holding the variables
+    let (note, out) = build(&program(0, "n * 3 + 7", "p.x * p.y + 4", "x: i64, y: i64", "P { x: 2, y: 5 }", "n + 1", "is "), g);
+    assert!(compiled(&note).1.contains(&"data".to_string()), "{note}");
+    assert_eq!(out, "is 14 19 6");
+    // a type two functions use: both made again, the output right
+    let (note, out) = build(&program(0, "n * 3 + 7", "p.x * p.y * p.z + 4", "x: i64, y: i64, z: i64", "P { x: 2, y: 5, z: 3 }", "n + 1", "is "), g);
+    assert!(compiled(&note).0 > 0, "{note}");
+    assert_eq!(out, "is 34 19 6");
+    // a pure function made one that prints: called twice, it prints twice
+    let v1 = |pad: usize| program(pad, "n * 3 + 7", "p.x * p.y * p.z + 4", "x: i64, y: i64, z: i64", "P { x: 2, y: 5, z: 3 }", "print(\"s\")\n    n + 1", "is ");
+    let (note, out) = build(&v1(0), g);
+    assert!(compiled(&note).0 > 0, "{note}");
+    assert_eq!(out, "s\ns\nis 34 19 6");
+    // lines added above the functions: all four compiled again (their line
+    // numbers moved), the output the same
+    let (note, out) = build(&v1(2), g);
+    assert!(compiled(&note).0 >= 4, "{note}");
+    assert_eq!(out, "s\ns\nis 34 19 6");
+    // the usual groups of functions: built, then nothing compiled for the
+    // same code, and a change compiles one part
+    let (_, out) = build(&v1(2), None);
+    assert_eq!(out, "s\ns\nis 34 19 6");
+    let (note, _) = build(&format!("{}// again\n", v1(2)), None);
+    assert_eq!(compiled(&note).0, 0, "{note}");
+    let (note, out) = build(&program(2, "n * 5 + 7", "p.x * p.y * p.z + 4", "x: i64, y: i64, z: i64", "P { x: 2, y: 5, z: 3 }", "print(\"s\")\n    n + 1", "is "), None);
+    assert_eq!(compiled(&note).0, 1, "{note}");
+    assert_eq!(out, "s\ns\nis 34 27 6");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The CPU time (user and system, seconds) `c` took to run, and whether it
 /// succeeded: the work it did, whatever else the machine was doing.
 fn cpu_time(mut c: Command) -> (bool, f64) {
@@ -2099,34 +2197,44 @@ fn doc_command() {
 }
 
 /// Debug builds carry DWARF: the functions under their Mimic names, the
-/// source file, line tables; release builds carry none.
+/// source file, line tables, as a debugger finds them (in the executable,
+/// or on macOS in the object files its debug map names); release builds
+/// carry none. Also with the machine code cut into parts and cached
+/// (`MIMIC_OBJECT_MIN=0`: this small program is otherwise one object).
 #[test]
 fn debug_info() {
     let dir = std::env::temp_dir().join(format!("mimic-dwarf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("dwarfy.mim");
     std::fs::write(&f, "module main\n\nfn area(w: f64, h: f64) -> f64 {\n    let a = w * h\n    a\n}\n\nfn main() {\n    print(area(3.0, 4.0))\n}\n").unwrap();
-    let has = |release: bool| -> (bool, bool, bool) {
-        let out = mimic().arg("build").arg(&f).arg(if release { "--release" } else { "--debug" }).arg("--emit-json").output().unwrap();
+    let has = |release: bool, parts: bool| -> (bool, bool, bool) {
+        let mut c = mimic();
+        if parts {
+            c.env("MIMIC_OBJECT_MIN", "0").env("MIMIC_HOME", dir.join("home"));
+        }
+        let out = c.arg("build").arg(&f).arg(if release { "--release" } else { "--debug" }).arg("--emit-json").output().unwrap();
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
         let exe = std::path::PathBuf::from(v["artifacts"][0]["path"].as_str().unwrap());
-        // (on macOS the DWARF stays in the object files next to the program:
-        // `dwarfy.o`, and `dwarfy.part1.o` … when the code is generated in
-        // parts, as a larger prelude makes it)
-        let stem = exe.file_stem().unwrap().to_string_lossy().to_string();
-        let mut bytes = Vec::new();
-        for e in std::fs::read_dir(exe.parent().unwrap()).unwrap() {
-            let p = e.unwrap().path();
-            let name = p.file_name().unwrap().to_string_lossy().to_string();
-            if name.starts_with(&stem) && name.ends_with(".o") {
-                bytes.extend(std::fs::read(&p).unwrap());
-            }
+        let mut bytes = std::fs::read(&exe).unwrap();
+        // (the object files the executable names, as its debug map does on
+        // macOS: paths ending in `.o` among its strings)
+        let named: Vec<std::path::PathBuf> = bytes
+            .split(|b| *b == 0)
+            .filter_map(|s| std::str::from_utf8(s).ok())
+            .filter(|s| s.ends_with(".o") && std::path::Path::new(s).is_absolute())
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+        for p in named {
+            bytes.extend(std::fs::read(&p).unwrap());
         }
         let find = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
         (find("debug_line"), find("main::area"), find("dwarfy.mim"))
     };
-    assert_eq!(has(false), (true, true, true));
-    assert_eq!(has(true), (false, false, false));
+    assert_eq!(has(false, false), (true, true, true));
+    assert_eq!(has(false, true), (true, true, true));
+    let release = has(true, false);
+    assert!(!release.0 && !release.1, "{release:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
