@@ -96,7 +96,8 @@ The phases, in order: `read and parse` (the program's files), `C headers`
 given functions, copied for their callers), `toolchain`, `runtime` (the
 runtime's bitcode, a release build), `code generation` with its steps
 (`llvm set up`, `specialisations`, `analyses`, `lower to llvm ir`,
-`runtime linked`, `llvm passes`, `llvm late passes`, `machine code`),
+`runtime linked`, `llvm passes`, `llvm late passes`, `unreached code dropped`
+(release builds), `machine code`),
 `runtime object`, `C sources` and `link`. A phase that did not run is not
 listed; `other` is what no phase covers. The caches: `prelude` (`cached`
 or `parsed`), `runtime` (`cached`, `prebuilt`: taken from the runtime

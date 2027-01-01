@@ -960,19 +960,6 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
                 cg.run_on(f, cold::LIGHT, &tm)?;
             }
         }
-        // constants passed to the runtime's generic entries (`mim_prim1`'s
-        // primitive, a binop's operator) carried into them once more, now
-        // that the cold functions calling them are optimised, and what no
-        // call reaches then dropped: LLVM's own propagation runs early,
-        // while calls since folded away still pass other values, so a
-        // one-line `print(fib(38))` kept every kernel `mim_prim1` dispatches
-        // to (fib's code 105 → 26 KB). Function specialisation off: no
-        // function is copied, the hot code already optimised is as it was
-        if settings.opt_level >= 2 && std::env::var("MIMIC_LATE_SCCP").map_or(true, |v| v != "0") {
-            // (what nothing calls dropped first: the propagation then walks
-            // a third of the work, `regex`'s module 200 → 60 M instructions)
-            cg.module.run_passes("globaldce,ipsccp<no-func-spec>,globaldce", &tm, PassBuilderOptions::create()).s()?;
-        }
         // an interpreter's `switch` on its next operation given a copy at
         // the end of each arm (dispatch.rs), last: no pass after it merges
         // the copies again
@@ -1018,6 +1005,21 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         cg.module.run_passes("function(mem2reg,instsimplify,simplifycfg,jump-threading,simplifycfg,tailcallelim)", &tm, PassBuilderOptions::create()).s()?;
     }
     clock.mark("llvm late passes");
+    // constants passed to the runtime's generic entries (`mim_prim1`'s
+    // primitive, a binop's operator) carried into them once more, now
+    // that the cold functions calling them are optimised, and what no
+    // call reaches then dropped: LLVM's own propagation runs early,
+    // while calls since folded away still pass other values, so a
+    // one-line `print(fib(38))` kept every kernel `mim_prim1` dispatches
+    // to (fib's code 105 → 26 KB). Function specialisation off: no
+    // function is copied, the hot code already optimised is as it was
+    // (a phase of its own in `--timings`: it costs the passes some time and
+    // saves the machine code more, `regex` +45 M and −149 M instructions)
+    if settings.opt_level >= 2 && std::env::var("MIMIC_LATE_SCCP").map_or(true, |v| v != "0") {
+        // (what nothing calls dropped first: less for the propagation to walk)
+        cg.module.run_passes("globaldce,ipsccp<no-func-spec>,globaldce", &tm, PassBuilderOptions::create()).s()?;
+        clock.mark("unreached code dropped");
+    }
     // every function of the program at a 64-byte boundary too, as the
     // runtime's (driver.rs): where the runtime's code falls no longer moves
     // a program's own hot functions within a cache line (fib's recursion,
