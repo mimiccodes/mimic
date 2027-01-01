@@ -162,9 +162,9 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
         let indexed = if want.is_empty() { Default::default() } else { index_parts(d) };
         let mut tys: HashMap<usize, Ty> = HashMap::new();
         for s in &specs[fi] {
-            for (&k, &t) in &s.exprs {
-                if want.contains(&k) {
-                    join(&indexed, &mut tys, k, t);
+            for k in want {
+                if let Some(&t) = s.exprs.get(k) {
+                    join(&indexed, &mut tys, *k, t);
                 }
             }
         }
@@ -377,16 +377,15 @@ fn small_vectors(p: &mut Program, info: &TypeInfo) {
         }
         want
     });
-    let want: HashSet<usize> = wants.into_iter().flatten().collect();
     // what a swizzle reads: a list of numbers in every specialisation, its
     // elements' type when they agree
     let mut lists: HashMap<usize, Option<El>> = HashMap::new();
     let mut not_list: HashSet<usize> = HashSet::new();
-    for s in info.specs.values().filter(|_| !want.is_empty()) {
-        for (&k, &t) in &s.exprs {
-            if !want.contains(&k) {
-                continue;
-            }
+    // (by each specialisation's function: its expressions are typed only
+    // by its own)
+    for (key, s) in info.specs.iter().filter(|(key, _)| !wants[key.0].is_empty()) {
+        for &k in &wants[key.0] {
+            let Some(&t) = s.exprs.get(&k) else { continue };
             match t {
                 Ty::Arr(el, _) if crate::types::numeric_el(el) => {
                     lists.entry(k).and_modify(|u| if *u != Some(el) { *u = None }).or_insert(Some(el));

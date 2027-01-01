@@ -2011,8 +2011,8 @@ fn infer_long(p: &Program, roots: &[Key], threads: bool) -> TypeInfo {
         let t = &inf.tally;
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
         eprintln!(
-            "mimic: inference: passes {:.2} ms, the pass that reports {:.2} ms: {} waves, {} walks tried on the threads ({:.2} ms), taken in order ({:.2} ms), of them walked again {} (a result read changed) and {} (a type's id) ({:.2} ms; {} times several at once); before that, {} tried again in {} rounds",
-            ms(settling), ms(reporting), t.waves, t.tried, ms(t.trying), ms(t.taking), t.read, t.ids, ms(t.again), t.batches, t.ahead, t.rounds
+            "mimic: inference: passes {:.2} ms, the pass that reports {:.2} ms: {} waves, {} walks tried on the threads ({:.2} ms), taken in order ({:.2} ms), of them walked again {} (a result read changed) and {} (a type's id) ({:.2} ms; {} times several at once); before that, {} tried again in {} rounds ({:.2} ms); taking in {:.2} ms",
+            ms(settling), ms(reporting), t.waves, t.tried, ms(t.trying), ms(t.taking), t.read, t.ids, ms(t.again), t.batches, t.ahead, t.rounds, ms(t.rounds_time), ms(t.take_time)
         );
     }
     let mut seen = std::collections::HashSet::new();
@@ -2258,6 +2258,9 @@ struct Tally {
     /// them, and walks so tried (see [`Ahead`])
     rounds: usize,
     ahead: usize,
+    /// time in those rounds, and in [`Infer::take`]
+    rounds_time: std::time::Duration,
+    take_time: std::time::Duration,
 }
 
 /// A walk tried on a thread: its answer, what it found and read, what it
@@ -2422,6 +2425,7 @@ impl Infer<'_> {
             // walks that read a result a walk before them in the wave
             // changes (as tried): tried again reading those, until none
             // does (a chain of calls settles a link a round)
+            let rounds_clock = std::time::Instant::now();
             let mut ahead = Ahead { start: i, rets: vec![None; end - i] };
             for _ in 0..AHEAD_ROUNDS {
                 for (p, t) in slot.iter().enumerate() {
@@ -2446,6 +2450,7 @@ impl Infer<'_> {
                     slot[k - i] = t;
                 }
             }
+            tally.rounds_time += rounds_clock.elapsed();
             for (p, t) in slot.iter().enumerate() {
                 note(&mut readers, i + p, t);
             }
@@ -2506,9 +2511,10 @@ impl Infer<'_> {
                         w
                     }
                 };
-                if let Some((out, acc, same)) = walked
-                    && self.take(at, out, acc, same, &mut old)
-                {
+                let c = std::time::Instant::now();
+                let took = walked.map(|(out, acc, same)| self.take(at, out, acc, same, &mut old));
+                tally.take_time += c.elapsed();
+                if took == Some(true) {
                     changed = true;
                     if let Some(rs) = readers.get(at) {
                         stale.extend(rs.iter().copied().filter(|&k| k > at && k < end));

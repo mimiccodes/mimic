@@ -249,6 +249,7 @@ fn lex_in_parts(src: &str) -> Option<Vec<Token<'_>>> {
     if parts.len() < 2 {
         return None;
     }
+    let clock = std::time::Instant::now();
     let lexed = crate::par::map(&parts, |k, &(start, line)| {
         let last = k + 1 == parts.len();
         let end = if last { src.len() } else { parts[k + 1].0 };
@@ -266,6 +267,7 @@ fn lex_in_parts(src: &str) -> Option<Vec<Token<'_>>> {
         Some(lx.out)
     });
     let parts: Vec<Vec<Token<'_>>> = lexed.into_iter().collect::<Option<_>>()?;
+    let lexed_at = clock.elapsed();
     // (moved into one list, each part on its own thread: a list of a few
     // million tokens is written as fast as it is lexed)
     let total = parts.iter().map(Vec::len).sum();
@@ -282,68 +284,92 @@ fn lex_in_parts(src: &str) -> Option<Vec<Token<'_>>> {
             slot.write(t);
         }
     });
+    let pairs_n = pairs.len();
     drop(pairs);
     // SAFETY: each of the first `total` elements was written just above
     unsafe { out.set_len(total) };
+    if std::env::var_os("MIMIC_DEBUG_PHASES").is_some() {
+        eprintln!("mimic:   lexed in {} parts {:.2} ms, moved {:.2} ms", pairs_n, lexed_at.as_secs_f64() * 1e3, clock.elapsed().as_secs_f64() * 1e3);
+    }
     Some(out)
 }
 
 /// Where lines that may begin a top-level item begin (their first byte
-/// and their line's number): a letter first, no brace open before it as a
+/// and their line's number): a letter first, no bracket open before it as a
 /// quick scan counts them, leaving out strings (`"…"`, `'…'`), character
 /// literals and comments. Only a guess: [`lex_in_parts`] checks it.
+///
+/// None of those goes on past its line, so the scan of a stretch of whole
+/// lines needs nothing from before it but the count of brackets open: the
+/// file is scanned in stretches on all threads, each counting from 0, and
+/// the counts carried from one to the next after.
 fn item_lines(src: &str) -> Vec<(usize, u32)> {
     let b = src.as_bytes();
-    let mut out = Vec::new();
-    let (mut i, mut depth, mut line) = (0usize, 0i64, 1u32);
-    while i < b.len() {
-        match b[i] {
-            b'\n' => {
-                line += 1;
-                if depth == 0 && b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic()) {
-                    out.push((i + 1, line));
-                }
-            }
-            b'{' | b'(' | b'[' => depth += 1,
-            b'}' | b')' | b']' => depth -= 1,
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                while i + 1 < b.len() && b[i + 1] != b'\n' {
-                    i += 1;
-                }
-            }
-            // (`⍝`)
-            0xE2 if b[i..].starts_with("⍝".as_bytes()) => {
-                while i + 1 < b.len() && b[i + 1] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'"' => {
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    if b[i] == b'\\' {
-                        i += 1;
-                    } else if b[i] == b'\n' {
-                        line += 1;
-                    }
-                    i += 1;
-                }
-            }
-            b'\'' => {
-                while i + 1 < b.len() && b[i + 1] != b'\'' && b[i + 1] != b'\n' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'`' => {
-                if let Some(n) = b[i + 1..].iter().take(12).position(|&c| c == b'`' || c == b'\n')
-                    && b[i + 1 + n] == b'`'
-                {
-                    i += n + 1;
-                }
-            }
-            _ => {}
+    let n = crate::par::threads().max(1) * 4;
+    let mut cuts = vec![0];
+    for k in 1..n {
+        let at = b.len() * k / n;
+        let next = memchr::memchr(b'\n', &b[at..]).map_or(b.len(), |i| at + i + 1);
+        if next > *cuts.last().unwrap() && next < b.len() {
+            cuts.push(next);
         }
-        i += 1;
+    }
+    cuts.push(b.len());
+    let stretches: Vec<(usize, usize)> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
+    // each: (brackets opened less closed, its lines, the lines that may
+    // begin an item with the count open before them, counted from 0)
+    let scanned = crate::par::map(&stretches, |_, &(from, to)| {
+        let mut out = Vec::new();
+        let (mut i, mut depth, mut lines) = (from, 0i64, 0u32);
+        while i < to {
+            match b[i] {
+                b'\n' => {
+                    lines += 1;
+                    if b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic()) {
+                        out.push((i + 1, depth, lines));
+                    }
+                }
+                b'{' | b'(' | b'[' => depth += 1,
+                b'}' | b')' | b']' => depth -= 1,
+                b'/' if b.get(i + 1) == Some(&b'/') => i = memchr::memchr(b'\n', &b[i..to]).map_or(to, |k| i + k) - 1,
+                // (`⍝`)
+                0xE2 if b[i..].starts_with("⍝".as_bytes()) => i = memchr::memchr(b'\n', &b[i..to]).map_or(to, |k| i + k) - 1,
+                b'"' => {
+                    i += 1;
+                    while i < to && b[i] != b'"' && b[i] != b'\n' {
+                        i += if b[i] == b'\\' && b.get(i + 1) != Some(&b'\n') { 2 } else { 1 };
+                    }
+                    if b.get(i) == Some(&b'\n') {
+                        continue;
+                    }
+                }
+                b'\'' => {
+                    while i + 1 < to && b[i + 1] != b'\'' && b[i + 1] != b'\n' {
+                        i += 1;
+                    }
+                    if b.get(i + 1) == Some(&b'\'') {
+                        i += 1;
+                    }
+                }
+                b'`' => {
+                    if let Some(k) = b[i + 1..to].iter().take(12).position(|&c| c == b'`' || c == b'\n')
+                        && b[i + 1 + k] == b'`'
+                    {
+                        i += k + 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        (depth, lines, out)
+    });
+    let (mut depth, mut line) = (0i64, 1u32);
+    let mut out = Vec::new();
+    for (d, lines, found) in scanned {
+        out.extend(found.into_iter().filter(|&(_, at, _)| depth + at == 0).map(|(i, _, l)| (i, line + l)));
+        depth += d;
+        line += lines;
     }
     out
 }
@@ -1121,6 +1147,20 @@ impl<'a> Lexer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tempdebug_time() {
+        let Ok(f) = std::env::var("MIMIC_LEX_FILE") else { return };
+        let src = std::fs::read_to_string(f).unwrap();
+        for n in [1, 8, 1, 8] {
+            let c = std::time::Instant::now();
+            let t = crate::par::with_threads(n, || crate::par::with_parallel_infer(true, || lex(&src).unwrap()));
+            let a = c.elapsed();
+            let starts = crate::par::with_threads(n, || { let c = std::time::Instant::now(); let s = item_lines(&src); (s.len(), c.elapsed()) });
+            drop(t);
+            eprintln!("threads {n}: lex {:?} (scan {:?}), dropped after {:?}", a, starts.1, c.elapsed());
+        }
+    }
 
     /// A long source lexed in parts on several threads: the same tokens
     /// (kinds, spans, texts, spacing) as lexed at once, and the same error.
