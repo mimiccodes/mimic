@@ -1139,8 +1139,10 @@ fn prelude_ast() -> mimic_syntax::ast::File {
     if let Ok(bytes) = fs::read(&path)
         && let Some(ast) = mimic_syntax::store::decode(&bytes)
     {
+        mimic_syntax::timings::note("prelude", "cached");
         return ast;
     }
+    mimic_syntax::timings::note("prelude", "parsed");
     let ast = parse();
     let dir = path.parent().unwrap_or(Path::new("."));
     if fs::create_dir_all(dir).is_ok() {
@@ -1535,7 +1537,7 @@ pub fn plan(input: &Input, program: &Program) -> Result<Vec<mimic_codegen::Decis
     )
 }
 
-/// `MIMIC_DEBUG_PHASES=1`: how long each step of loading a program takes.
+/// `MIMIC_DEBUG_PHASES=1`, `--timings`: how long each step of loading a program takes.
 struct Phases {
     on: bool,
     last: std::time::Instant,
@@ -1543,13 +1545,17 @@ struct Phases {
 
 impl Phases {
     fn new() -> Self {
-        Phases { on: std::env::var_os("MIMIC_DEBUG_PHASES").is_some(), last: std::time::Instant::now() }
+        Phases { on: std::env::var_os("MIMIC_DEBUG_PHASES").is_some() || mimic_syntax::timings::on(), last: std::time::Instant::now() }
     }
 
-    fn mark(&mut self, what: &str) {
+    fn mark(&mut self, what: &'static str) {
         if self.on {
             let now = std::time::Instant::now();
-            eprintln!("mimic: {what:<16} {:>8.2} ms", (now - self.last).as_secs_f64() * 1e3);
+            let ms = (now - self.last).as_secs_f64() * 1e3;
+            if std::env::var_os("MIMIC_DEBUG_PHASES").is_some() {
+                eprintln!("mimic: {what:<16} {ms:>8.2} ms");
+            }
+            mimic_syntax::timings::record(what, 0, ms);
             self.last = now;
         }
     }
@@ -1692,9 +1698,15 @@ fn runtime_compile(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&
     let dir = packages::cache_dir().join("runtime");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let obj = dir.join(format!("mimic_rt-{}-{key}.{}", target.name(), if bitcode { "bc" } else { "o" }));
-    if obj.is_file() || archive && shipped.as_deref().is_some_and(|n| crate::rtpack::take(n, &obj)) {
+    if obj.is_file() {
+        mimic_syntax::timings::note("runtime", "cached");
         return Ok((obj, shipped));
     }
+    if archive && shipped.as_deref().is_some_and(|n| crate::rtpack::take(n, &obj)) {
+        mimic_syntax::timings::note("runtime", "prebuilt");
+        return Ok((obj, shipped));
+    }
+    mimic_syntax::timings::note("runtime", "compiled");
     // each runtime version gets its own directory: mimic_rt.c #includes mimic_net.c
     let src_dir = runtime_sources(&dir, &key)?;
     let src = src_dir.join("mimic_rt.c");
@@ -2343,6 +2355,7 @@ fn codegen_and_link(
         if let Some((f, _)) = &pgo_use {
             crate::pgo::warn_stale(f, fs::read_to_string(dir.join(format!("{name}.stale"))).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0));
         }
+        mimic_syntax::timings::note("build", "reused");
         return Ok(Artifact { path: out, kind, note: None });
     }
     let _ = fs::remove_file(&stamp);

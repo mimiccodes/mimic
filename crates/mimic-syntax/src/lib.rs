@@ -14,6 +14,7 @@ pub mod lexer;
 pub mod par;
 pub mod parser;
 pub mod store;
+pub mod timings;
 
 use std::fmt::Write as _;
 use std::path::Path;
