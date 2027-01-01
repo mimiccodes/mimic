@@ -294,6 +294,9 @@ static void mim_crash_handlers(void) {
 #else
 #define MIM_CRASH_FN __attribute__((cold, noinline))
 #endif
+/* (its parts inside it: one function, as the report was before it named
+ * the function, so a program's count of functions stays, lib.rs's split) */
+#define MIM_CRASH_PART static inline __attribute__((always_inline))
 /* The crash named: the function it happened in (the nearest symbol below
  * the faulting instruction, from the executable's own symbol table) and,
  * for a fault near the stack pointer, a stack overflow. Only ever run once,
@@ -304,7 +307,7 @@ static void mim_crash_handlers(void) {
 #include <elf.h>
 /* the function at `pc` in this executable's .symtab (Linux does not list
  * the executable's own functions for dladdr) */
-MIM_CRASH_FN static const char *crash_elf_name(uintptr_t pc, char *out, size_t cap) {
+MIM_CRASH_PART const char *crash_elf_name(uintptr_t pc, char *out, size_t cap) {
     int fd = open("/proc/self/exe", O_RDONLY);
     if (fd < 0) return NULL;
     struct stat st;
@@ -352,7 +355,7 @@ MIM_CRASH_FN static const char *crash_elf_name(uintptr_t pc, char *out, size_t c
 }
 #endif
 /* The function at `pc`, by its symbol (without the platform's `_`). */
-MIM_CRASH_FN static const char *crash_fn_name(uintptr_t pc, char *out, size_t cap) {
+MIM_CRASH_PART const char *crash_fn_name(uintptr_t pc, char *out, size_t cap) {
 #ifdef __linux__
     return crash_elf_name(pc, out, cap);
 #else
@@ -371,7 +374,7 @@ MIM_CRASH_FN static const char *crash_fn_name(uintptr_t pc, char *out, size_t ca
  * `_mimic_app__main__down` → `main::down`, `…$lambda3.12` →
  * `main::down::lambda@12`, `…$kernel2.8` → `…::kernel@8`. Other symbols
  * (the runtime's, C's) stay as they are. */
-MIM_CRASH_FN static void crash_pretty(const char *sym, char *out, size_t cap) {
+MIM_CRASH_PART void crash_pretty(const char *sym, char *out, size_t cap) {
     /* (ELF keeps the compiler's `_mimic_…`; Mach-O adds one `_` more,
      * taken off already) */
     if (sym[0] == '_') sym++;
@@ -415,6 +418,14 @@ MIM_CRASH_FN static void crash_pretty(const char *sym, char *out, size_t cap) {
 }
 
 MIM_CRASH_FN static void crash_info(int sig, siginfo_t *si, void *ucv) {
+    /* once: a fault while reporting one (or a second thread's) ends the
+     * program as the signal would, with what was said so far */
+    static int reporting = 0;
+    if (__atomic_exchange_n(&reporting, 1, __ATOMIC_ACQ_REL)) {
+        signal(sig, SIG_DFL);
+        raise(sig);
+        return;
+    }
     alarm(2);
     fflush(stdout);
     ucontext_t *uc = (ucontext_t *)ucv;
@@ -444,20 +455,21 @@ MIM_CRASH_FN static void crash_info(int sig, siginfo_t *si, void *ucv) {
                      : sig == SIGBUS  ? "a bad memory access (SIGBUS)"
                      : sig == SIGILL  ? "an illegal instruction (SIGILL)"
                                       : "an arithmetic fault (SIGFPE)";
-    char sym[256], name[256];
-    const char *fn = pc ? crash_fn_name(pc, sym, sizeof sym) : NULL;
-    if (fn) {
-        crash_pretty(sym, name, sizeof name);
-        fn = name;
-    }
-    char msg[512];
-    if (fn && !overflow && (sig == SIGSEGV || sig == SIGBUS))
-        snprintf(msg, sizeof msg, "mimic: the program crashed: %s at address 0x%lx, in %s\n", what, (unsigned long)addr, fn);
-    else if (fn)
-        snprintf(msg, sizeof msg, "mimic: the program crashed: %s, in %s\n", what, fn);
+    /* what happened first, then where, if it can be found: the report is
+     * never lost to a failure while looking */
+    char msg[256];
+    if (!overflow && (sig == SIGSEGV || sig == SIGBUS))
+        snprintf(msg, sizeof msg, "mimic: the program crashed: %s at address 0x%lx", what, (unsigned long)addr);
     else
-        snprintf(msg, sizeof msg, "mimic: the program crashed: %s\n", what);
+        snprintf(msg, sizeof msg, "mimic: the program crashed: %s", what);
     ssize_t w = write(2, msg, strlen(msg));
+    char sym[256], name[256];
+    if (pc && crash_fn_name(pc, sym, sizeof sym)) {
+        crash_pretty(sym, name, sizeof name);
+        w = write(2, ", in ", 5);
+        w = write(2, name, strlen(name));
+    }
+    w = write(2, "\n", 1);
     (void)w;
     signal(sig, SIG_DFL);
     raise(sig);
@@ -496,7 +508,9 @@ static void mim_crash_handlers(void) {
     memset(&sa, 0, sizeof sa);
 #if MIM_CRASH_NAMES
     sa.sa_sigaction = crash_info;
-    sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
+    /* (SA_NODEFER: a fault while reporting comes back to the handler,
+     * which ends the program with what it said so far) */
+    sa.sa_flags = SA_ONSTACK | SA_SIGINFO | SA_NODEFER;
 #else
     sa.sa_handler = crash_signal;
     sa.sa_flags = SA_ONSTACK;

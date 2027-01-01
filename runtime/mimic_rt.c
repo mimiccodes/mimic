@@ -214,8 +214,11 @@ static _Thread_local const char *t_fail_at;
 #else
 static const char *t_fail_at;
 #endif
-__attribute__((noinline, cold)) void mim_at_fail(const char *at) { t_fail_at = at; }
-__attribute__((cold)) void mim_panic_at(const char *msg, const char *at) {
+/* (both go inside the compiled code's stubs of failures: no function of
+ * their own in the program, which would change how its machine code is
+ * split into parts, shim.cpp) */
+__attribute__((always_inline)) void mim_at_fail(const char *at) { t_fail_at = at; }
+__attribute__((always_inline)) void mim_panic_at(const char *msg, const char *at) {
     if (at) t_fail_at = at;
     mim_panic(msg);
 }
@@ -5629,21 +5632,21 @@ static int64_t multi_offset(mim_val *xs, mim_val *t, int *nidx, int64_t *cell) {
 /* compiled `m[i, j]` of an array of rank 2 or more: index i of dimension k
  * (of length d) out of bounds, the message the runtime's indexing gives */
 void mim_dim_fail(int64_t i, int64_t k, int64_t d, const char *at) {
-    if (at) mim_at_fail(at);
+    if (at) t_fail_at = at;
     char buf[160];
     snprintf(buf, sizeof buf, "index %lld out of bounds for dimension %d of length %lld", (long long)i, (int)k, (long long)d);
     mim_panic(buf);
 }
 
 void mim_bounds_fail(int64_t i, int64_t len, const char *at) {
-    if (at) mim_at_fail(at);
+    if (at) t_fail_at = at;
     char buf[128];
     snprintf(buf, sizeof buf, "index %lld out of bounds for length %lld", (long long)i, (long long)len);
     mim_panic(buf);
 }
 
 void mim_index_fail(mim_val *xs, int64_t i, const char *at) {
-    if (at) mim_at_fail(at);
+    if (at) t_fail_at = at;
     need(xs, "index");
     if (xs->rank == 1 && (i < 0 || i >= xs->len)) {
         char buf[128];

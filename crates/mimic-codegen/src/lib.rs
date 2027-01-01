@@ -677,7 +677,6 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         vo_at: std::cell::Cell::new(mimic_syntax::Span::default()),
         vo_fn: String::new(),
         fail_sites: Default::default(),
-        fail_stubs: Default::default(),
         pending_split: None,
         split: None,
         split_ij: None,
@@ -1018,7 +1017,8 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     // the module's own, so LLVM no longer merges them into one block, and
     // the runtime's thread pool, its variables laid out apart, ran
     // `prefix_sum` 1.5 times slower on three cores (the same instructions)
-    let defined = cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0).count();
+    // (a failure's stub aside, fail_stub: a few instructions that never run)
+    let defined = cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0 && !f.get_name().to_bytes().starts_with(b"_mimic_at")).count();
     // (not an instrumented one: the table of its functions' names, kept
     // only by `llvm.used`, lost that mark in the part it went to, and the
     // linker dropped it: a profile of nameless counts)
@@ -1593,8 +1593,6 @@ struct Cg<'ctx, 'p> {
     /// line): the string a failure's stub hands on (fail_stub), so a panic
     /// says where it happened (release builds too)
     fail_sites: std::cell::RefCell<HashMap<(usize, u32), PointerValue<'ctx>>>,
-    /// The failures' stubs, by failure and place (fail_stub)
-    fail_stubs: std::cell::RefCell<HashMap<(String, usize), FunctionValue<'ctx>>>,
     /// a list variable's slot → the range of its numbers
     elem_slots: HashMap<PointerValue<'ctx>, range::Range>,
     /// an IR list value → the range of its numbers
@@ -4655,18 +4653,21 @@ impl<'ctx> Cg<'ctx, '_> {
     /// instructions). Never inlined, cold, at no 64-byte boundary.
     fn fail_stub(&self, name: &str) -> R<FunctionValue<'ctx>> {
         let target = self.rt(if name == "mim_panic" { "mim_panic_at" } else { name });
-        let at = self.fail_site();
-        let key = (name.to_string(), inkwell::values::AsValueRef::as_value_ref(&at) as usize);
-        if let Some(f) = self.fail_stubs.borrow().get(&key) {
-            return Ok(*f);
+        let text = self.fail_site_text();
+        // (named by what it does, the failure and the place, never by a
+        // count: machine code kept from another build, or another program,
+        // that calls it by name gets this same stub; named to end in
+        // `_fail`: a failure, for fuse.rs's checks)
+        let kind = name.trim_start_matches("mim_").trim_end_matches("_fail");
+        let stub = format!("_mimic_at{:016x}_{kind}_fail", mimic_syntax::fnv1a(format!("{name}\0{}", text.as_deref().unwrap_or("")).as_bytes()));
+        if let Some(f) = self.module.get_function(&stub) {
+            return Ok(f);
         }
+        let at = self.fail_site();
         // the failure's usual arguments: the runtime's, less the place
         let ps = target.get_type().get_param_types();
         let ps: Vec<BasicMetadataTypeEnum<'ctx>> = ps[..ps.len() - 1].to_vec();
-        let n = self.fail_stubs.borrow().len();
-        // (named to end in `_fail`: a failure, for fuse.rs's checks)
-        let kind = name.trim_start_matches("mim_").trim_end_matches("_fail");
-        let f = self.module.add_function(&format!("_mimic_at{n}_{kind}_fail"), self.ctx.void_type().fn_type(&ps, false), Some(Linkage::Internal));
+        let f = self.module.add_function(&stub, self.ctx.void_type().fn_type(&ps, false), Some(Linkage::Internal));
         for a in ["noinline", "cold", "noreturn", "nounwind", "nofree", "nosync"] {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(a), 0));
         }
@@ -4677,8 +4678,15 @@ impl<'ctx> Cg<'ctx, '_> {
         let c = b.build_call(target, &args, "").s()?;
         c.set_tail_call(true);
         b.build_unreachable().s()?;
-        self.fail_stubs.borrow_mut().insert(key, f);
         Ok(f)
+    }
+
+    /// The place a failure is reported from, as the panic says it
+    /// (`src/main.mim:4`), when it is known.
+    fn fail_site_text(&self) -> Option<String> {
+        let at = self.vo_at.get();
+        let fid = self.cur_fid.filter(|_| at.line > 0)?;
+        Some(format!("{}:{}", self.p.files[self.p.fns[fid].file].display, at.line))
     }
 
     /// Where in the source a failure is reported from, for the panic's
@@ -5705,7 +5713,7 @@ impl<'ctx> Cg<'ctx, '_> {
     fn kernel_name(&self) -> String {
         // (with the line it was made for: a profile and a crash name it
         // `main::scale::kernel@12`)
-        let line = self.vo_at.get().line;
+        let line = if self.names_made_fns() { self.vo_at.get().line } else { 0 };
         let at = if line > 0 { format!(".{line}") } else { String::new() };
         match self.cur_fn {
             Some(f) => format!("{}$kernel{}{at}", f.get_name().to_string_lossy(), self.lambdas),
@@ -5713,11 +5721,24 @@ impl<'ctx> Cg<'ctx, '_> {
         }
     }
 
+    /// Whether the functions the compiler makes are named after their
+    /// function and line: in builds a profiler or a debugger reads
+    /// (profiling, debug, unoptimised). Not in release builds: their
+    /// machine code is made in parts split by the functions' names
+    /// (shim.cpp), and names of another length moved functions between
+    /// parts (`tsp` 2.5% more instructions on x86).
+    fn names_made_fns(&self) -> bool {
+        self.profiling || self.dbg.is_some() || self.opt_level == 0
+    }
+
     /// A function the compiler makes for a lambda (`_mimic_lambda_3`, an
     /// `¨`'s body, …), named after the function it is in and the line it
     /// comes from (`_mimic_app__main__scale$lambda3.12`): profiles, crashes
     /// and debuggers then say whose code it is (`main::scale::lambda@12`).
     fn name_made_fn(&self, fv: FunctionValue<'ctx>, outer: Option<FunctionValue<'ctx>>) {
+        if !self.names_made_fns() {
+            return;
+        }
         let name = fv.get_name().to_string_lossy().into_owned();
         let Some(rest) = name.strip_prefix("_mimic_") else { return };
         let Some((kind, n)) = ["simd_lambda_", "lambda_", "each_", "into_", "chain_"].iter().find_map(|k| rest.strip_prefix(k).map(|n| (k.trim_end_matches('_'), n))) else { return };
