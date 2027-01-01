@@ -93,9 +93,13 @@ fn levels_of(arch: &str, os: &str) -> &'static [(&'static str, &'static [&'stati
     ];
     // Apple silicon: the baseline every arm64 Mac has, and the M1's features
     const M1: &[&str] = &["neon", "fp-armv8", "crc", "lse", "rdm", "rcpc", "dotprod", "fullfp16", "aes", "sha2"];
+    // arm64 Linux and Windows: any Armv8-A, and Neoverse N1's Armv8.2
+    // (Graviton 2 on, Ampere, Cobalt, Snapdragon X; not a Raspberry Pi 4)
+    const N1: &[&str] = &["neon", "fp-armv8", "crc", "lse", "rdm", "rcpc", "dotprod", "fullfp16", "aes", "sha2"];
     match (arch, os) {
         ("x86_64", _) => &[("x86-64-v2", V2), ("x86-64-v3", V3), ("x86-64-v4", V4)],
         ("aarch64", "macos") => &[("generic", &[]), ("apple-m1", M1)],
+        ("aarch64", "linux" | "windows") => &[("generic", &[]), ("neoverse-n1", N1)],
         _ => &[],
     }
 }
@@ -186,7 +190,9 @@ mod tests {
         assert_eq!(pick("x86_64", "windows", machine(&format!("{v3},+avx512f,-avx512bw"))), Some("x86-64-v3"));
         assert_eq!(pick("x86_64", "linux", machine(&v3.replace("+avx2", "-avx2"))), Some("x86-64-v2"));
         assert_eq!(pick("x86_64", "linux", machine("+sse2")), None);
-        assert_eq!(pick("aarch64", "linux", machine(m1)), None);
+        assert_eq!(pick("aarch64", "linux", machine(m1)), Some("neoverse-n1"));
+        assert_eq!(pick("aarch64", "windows", machine("+neon,+fp-armv8,+crc")), Some("generic"));
+        assert_eq!(pick("riscv64", "linux", machine(m1)), None);
     }
 
     // this machine: the level chosen is one LLVM's model of its CPU has

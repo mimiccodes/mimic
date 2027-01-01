@@ -16,7 +16,7 @@
 # the development branch ("nightly"). The channel chosen is remembered, so
 # later updates stay on it; MIMIC_CHANNEL = "stable" goes back.
 #
-# It downloads the Windows release from GitHub, checks it against the
+# It downloads the Windows release for this machine (x86_64 or arm64) from GitHub, checks it against the
 # release's SHA256SUMS, unpacks it with Windows' own tar (Expand-Archive
 # does not load where the execution policy forbids scripts) and runs the
 # installer inside it, which puts mimic.exe in %USERPROFILE%\.mimic\bin and
@@ -43,12 +43,15 @@ function Install-Mimic {
         return
     }
 
+    # (an x64 PowerShell on Arm reports AMD64: the machine's own, from Windows)
     $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-    if ($arch -eq "ARM64") {
-        Write-Host "note: this is Windows on Arm; Mimic's Windows release is x86_64 and runs under Windows' x64 emulation"
-    } elseif ($arch -ne "AMD64") {
-        throw "there is no Windows release for $arch; Mimic needs 64-bit Windows"
-    }
+    try {
+        $native = (Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1).Architecture
+        if ($native -eq 12) { $arch = "ARM64" }
+    } catch { }
+    if ($arch -eq "ARM64") { $platform = "windows-arm64" }
+    elseif ($arch -eq "AMD64") { $platform = "windows-x86_64" }
+    else { throw "there is no Windows release for $arch; Mimic needs 64-bit Windows" }
 
     # the channel: as asked, else the one last installed from, else stable
     $channelFile = Join-Path $mimicHome "channel"
@@ -119,16 +122,22 @@ function Install-Mimic {
         return
     }
 
-    $name = "mimic-$Version-windows-x86_64.zip"
     $base = "https://github.com/$repo/releases/download/$tag"
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("mimic-install-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force $tmp | Out-Null
     try {
-        if ($current) { Write-Host "updating mimic $current to $Version" } else { Write-Host "installing mimic $Version" }
-        $zip = Join-Path $tmp $name
-        Invoke-WebRequest -UseBasicParsing -Uri "$base/$name" -OutFile $zip
+        if ($current) { Write-Host "updating mimic $current to $Version ($platform)" } else { Write-Host "installing mimic $Version ($platform)" }
         $sums = (Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS").Content
         if ($sums -is [byte[]]) { $sums = [System.Text.Encoding]::UTF8.GetString($sums) }
+        # releases before 0.4.10 had no Windows on Arm build: their x86_64
+        # one runs under Windows' x64 emulation
+        if ($platform -eq "windows-arm64" -and $sums -notmatch [regex]::Escape("mimic-$Version-windows-arm64.zip")) {
+            Write-Host "note: $Version has no Windows on Arm build; installing the x86_64 one, which runs under Windows' x64 emulation"
+            $platform = "windows-x86_64"
+        }
+        $name = "mimic-$Version-$platform.zip"
+        $zip = Join-Path $tmp $name
+        Invoke-WebRequest -UseBasicParsing -Uri "$base/$name" -OutFile $zip
         $want = ($sums -split "`n" | Where-Object { $_ -match "^\s*([0-9a-fA-F]{64})\s+\*?$([regex]::Escape($name))\s*$" } | ForEach-Object { $Matches[1] } | Select-Object -First 1)
         if (-not $want) { throw "$name is not listed in SHA256SUMS" }
         $have = (Get-FileHash -Algorithm SHA256 $zip).Hash
@@ -144,7 +153,7 @@ function Install-Mimic {
         if (-not $unpacked) {
             powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "`$ErrorActionPreference='Stop'; Expand-Archive -Force -LiteralPath '$($zip -replace "'", "''")' -DestinationPath '$($tmp -replace "'", "''")'"
         }
-        $pkg = Join-Path $tmp "mimic-$Version-windows-x86_64"
+        $pkg = Join-Path $tmp "mimic-$Version-$platform"
         $script = Join-Path $pkg "install.ps1"
         if (-not (Test-Path $script)) { throw "unpacking $name did not give install.ps1" }
 

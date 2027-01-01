@@ -8,7 +8,7 @@ order: 1
 
 ## Install
 
-On macOS (Apple silicon), Linux and WSL:
+On macOS, Linux and WSL:
 
 ```sh
 curl -fsSL https://mimic.codes/install.sh | sh
@@ -20,7 +20,7 @@ On Windows, in PowerShell:
 irm https://mimic.codes/install.ps1 | iex
 ```
 
-`mimic` goes into `~/.mimic/bin` and onto your `PATH`. Open a new terminal and check that it works:
+The script picks the release for your machine: Linux, macOS and Windows each have one for x86-64 and one for arm64 (Intel Macs and Apple silicon, Windows on Arm, arm64 Linux such as a Raspberry Pi 4 or a Graviton server). `mimic` goes into `~/.mimic/bin` and onto your `PATH`. Open a new terminal and check that it works:
 
 ```sh
 mimic --version

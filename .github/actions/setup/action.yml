@@ -4,7 +4,7 @@ name: setup
 description: Rust, LLVM and Mimic's other build dependencies
 inputs:
   platform:
-    description: linux-x86_64, macos-arm64 or windows-x86_64
+    description: linux-x86_64, linux-arm64, macos-arm64, macos-x86_64, windows-x86_64 or windows-arm64
     required: true
 runs:
   using: composite
