@@ -1,0 +1,13 @@
+E0401 (type-mismatch): a value of the wrong type
+
+The value's type does not match what this position requires: a parameter or
+return annotation, a record field, a variant payload or a pattern.
+
+    fn half(x: f64) -> f64 { x / 2 }
+    half("ten")                // expected f64, found str
+
+Numbers convert where it is lossless (i64 → f64; bool → i64). The message says
+what was expected and what was found; a secondary label points at the
+declaration that set the expectation.
+
+The manual has this page too: `mimic man E0401`

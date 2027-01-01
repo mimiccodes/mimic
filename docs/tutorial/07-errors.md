@@ -138,10 +138,17 @@ true
 
 ## When something truly cannot happen
 
-Some errors are bugs rather than expected outcomes: dividing by zero, indexing past the end, a missing map key. These stop the program with a clear message:
+Some errors are bugs rather than expected outcomes: dividing by zero, indexing past the end, a missing map key. These stop the program with a clear message, saying where it happened and with the values involved, in debug and release builds alike:
 
 ```text
-mimic panic: index 5 out of bounds for length 3
+mimic panic: src/main.mim:12: index 5 out of bounds for length 3
+mimic panic: src/main.mim:20: too big: 7
+```
+
+The second is `panic("too big: {n}")`, your own stop. A crash the program cannot report itself, such as a recursion too deep for the stack, is still named, with the function it happened in:
+
+```text
+mimic: the program crashed: a stack overflow (a recursion too deep?), in main::down
 ```
 
 Use `Option` and `Result` for things that can legitimately go wrong, like user input, files and the network. Leave panics for broken assumptions.

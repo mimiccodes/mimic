@@ -267,6 +267,185 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *e) {
 }
 static void mim_crash_handlers(void) { SetUnhandledExceptionFilter(crash_filter); }
 #elif !defined(__wasi__)
+#if (defined(__APPLE__) || defined(__linux__))
+#define MIM_CRASH_NAMES 1
+#include <dlfcn.h>
+#include <signal.h>
+#ifdef __APPLE__
+#include <sys/ucontext.h>
+#else
+#include <ucontext.h>
+#endif
+#else
+#define MIM_CRASH_NAMES 0
+#endif
+#if MIM_CRASH_NAMES
+/* The crash named: the function it happened in (the nearest symbol below
+ * the faulting instruction, from the executable's own symbol table) and,
+ * for a fault near the stack pointer, a stack overflow. Only ever run once,
+ * as the program dies: nothing here costs a running program anything. */
+#include <fcntl.h>
+#include <sys/stat.h>
+#ifdef __linux__
+#include <elf.h>
+/* the function at `pc` in this executable's .symtab (Linux does not list
+ * the executable's own functions for dladdr) */
+static const char *crash_elf_name(uintptr_t pc, char *out, size_t cap) {
+    int fd = open("/proc/self/exe", O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    const char *found = NULL;
+    if (fstat(fd, &st) == 0 && st.st_size > (off_t)sizeof(Elf64_Ehdr)) {
+        const uint8_t *m = (const uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (m != MAP_FAILED) {
+            const Elf64_Ehdr *eh = (const Elf64_Ehdr *)m;
+            if (memcmp(eh->e_ident, ELFMAG, SELFMAG) == 0 && eh->e_ident[EI_CLASS] == ELFCLASS64 &&
+                eh->e_shoff + (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr) <= (uint64_t)st.st_size) {
+                const Elf64_Shdr *sh = (const Elf64_Shdr *)(m + eh->e_shoff);
+                for (int k = 0; k < eh->e_shnum && !found; k++) {
+                    if (sh[k].sh_type != SHT_SYMTAB || sh[k].sh_link >= eh->e_shnum) continue;
+                    const Elf64_Sym *sy = (const Elf64_Sym *)(m + sh[k].sh_offset);
+                    const char *str = (const char *)(m + sh[sh[k].sh_link].sh_offset);
+                    size_t n = sh[k].sh_size / sizeof(Elf64_Sym);
+                    /* the load address: where mim_rt_init is against its symbol */
+                    uintptr_t bias = 0;
+                    for (size_t j = 0; j < n; j++)
+                        if (strcmp(str + sy[j].st_name, "mim_rt_init") == 0) {
+                            bias = (uintptr_t)&mim_rt_init - (uintptr_t)sy[j].st_value;
+                            break;
+                        }
+                    uintptr_t at = pc - bias, best = 0;
+                    const char *bn = NULL;
+                    for (size_t j = 0; j < n; j++) {
+                        if (ELF64_ST_TYPE(sy[j].st_info) != STT_FUNC || sy[j].st_value == 0) continue;
+                        uintptr_t v = (uintptr_t)sy[j].st_value;
+                        if (v <= at && v >= best && (sy[j].st_size == 0 || at < v + sy[j].st_size)) {
+                            best = v;
+                            bn = str + sy[j].st_name;
+                        }
+                    }
+                    if (bn) {
+                        snprintf(out, cap, "%s", bn);
+                        found = out;
+                    }
+                }
+                munmap((void *)m, (size_t)st.st_size);
+            }
+        }
+    }
+    close(fd);
+    return found;
+}
+#endif
+/* The function at `pc`, by its symbol (without the platform's `_`). */
+static const char *crash_fn_name(uintptr_t pc, char *out, size_t cap) {
+#ifdef __linux__
+    return crash_elf_name(pc, out, cap);
+#else
+    /* (macOS: dladdr reads the executable's symbol table, local names too) */
+    Dl_info di, self;
+    if (dladdr((void *)pc, &di) && dladdr((void *)&mim_rt_init, &self) && di.dli_fbase == self.dli_fbase && di.dli_sname &&
+        di.dli_saddr && (uintptr_t)di.dli_saddr <= pc) {
+        snprintf(out, cap, "%s", di.dli_sname[0] == '_' && di.dli_sname[1] != '_' ? di.dli_sname + 1 : di.dli_sname);
+        return out;
+    }
+    return NULL;
+#endif
+}
+
+/* A Mimic function's symbol as the source names it:
+ * `_mimic_app__main__down` → `main::down`, `…$lambda3.12` →
+ * `main::down::lambda@12`, `…$kernel2.8` → `…::kernel@8`. Other symbols
+ * (the runtime's, C's) stay as they are. */
+static void crash_pretty(const char *sym, char *out, size_t cap) {
+    if (strncmp(sym, "mimic_", 6) != 0 || cap < 8) {
+        snprintf(out, cap, "%s", sym);
+        return;
+    }
+    const char *p = sym + 6, *end = strchr(p, '$');
+    if (!end) end = p + strlen(p);
+    /* (after the package's name) */
+    const char *first = strstr(p, "__");
+    if (first && first < end) p = first + 2;
+    size_t o = 0;
+    while (p < end && o + 3 < cap) {
+        if (p[0] == '_' && p + 1 < end && p[1] == '_') {
+            out[o++] = ':';
+            out[o++] = ':';
+            p += 2;
+        } else
+            out[o++] = *p++;
+    }
+    out[o] = 0;
+    /* the innermost part the compiler made (a lambda's `$box` is the lambda) */
+    static const char *kinds[] = {"kernel", "lambda", "each", "into", "chain", "task"};
+    const char *kind = NULL, *line = NULL;
+    for (const char *seg = strchr(sym, '$'); seg; seg = strchr(seg + 1, '$'))
+        for (int k = 0; k < 6; k++)
+            if (strncmp(seg + 1, kinds[k], strlen(kinds[k])) == 0) {
+                kind = kinds[k];
+                const char *dot = strchr(seg + 1, '.'), *next = strchr(seg + 1, '$');
+                line = dot && (!next || dot < next) ? dot + 1 : NULL;
+                break;
+            }
+    if (!kind) return;
+    size_t ln = 0;
+    while (line && line[ln] >= '0' && line[ln] <= '9') ln++;
+    if (ln)
+        snprintf(out + o, cap - o, "::%s@%.*s", kind, (int)ln, line);
+    else
+        snprintf(out + o, cap - o, "::%s", kind);
+}
+
+static void crash_info(int sig, siginfo_t *si, void *ucv) {
+    alarm(2);
+    fflush(stdout);
+    ucontext_t *uc = (ucontext_t *)ucv;
+    uintptr_t pc = 0, sp = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+    pc = uc->uc_mcontext->__ss.__pc;
+    sp = uc->uc_mcontext->__ss.__sp;
+#elif defined(__APPLE__) && defined(__x86_64__)
+    pc = uc->uc_mcontext->__ss.__rip;
+    sp = uc->uc_mcontext->__ss.__rsp;
+#elif defined(__linux__) && defined(__x86_64__)
+    pc = (uintptr_t)uc->uc_mcontext.gregs[16]; /* REG_RIP */
+    sp = (uintptr_t)uc->uc_mcontext.gregs[15]; /* REG_RSP */
+#elif defined(__linux__) && defined(__aarch64__)
+    pc = uc->uc_mcontext.pc;
+    sp = (uintptr_t)uc->uc_mcontext.sp;
+#else
+    (void)uc;
+#endif
+    uintptr_t addr = (uintptr_t)si->si_addr;
+    /* a fault near the stack pointer (below it, or inside a big frame
+     * that went past the stack's end): the stack ran out */
+    uintptr_t dist = addr > sp ? addr - sp : sp - addr;
+    int overflow = (sig == SIGSEGV || sig == SIGBUS) && sp && dist < ((uintptr_t)1 << 20);
+    const char *what = overflow       ? "a stack overflow (a recursion too deep?)"
+                     : sig == SIGSEGV ? "a bad memory access (SIGSEGV)"
+                     : sig == SIGBUS  ? "a bad memory access (SIGBUS)"
+                     : sig == SIGILL  ? "an illegal instruction (SIGILL)"
+                                      : "an arithmetic fault (SIGFPE)";
+    char sym[256], name[256];
+    const char *fn = pc ? crash_fn_name(pc, sym, sizeof sym) : NULL;
+    if (fn) {
+        crash_pretty(sym, name, sizeof name);
+        fn = name;
+    }
+    char msg[512];
+    if (fn && !overflow && (sig == SIGSEGV || sig == SIGBUS))
+        snprintf(msg, sizeof msg, "mimic: the program crashed: %s at address 0x%lx, in %s\n", what, (unsigned long)addr, fn);
+    else if (fn)
+        snprintf(msg, sizeof msg, "mimic: the program crashed: %s, in %s\n", what, fn);
+    else
+        snprintf(msg, sizeof msg, "mimic: the program crashed: %s\n", what);
+    ssize_t w = write(2, msg, strlen(msg));
+    (void)w;
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+#else
 static void crash_signal(int sig) {
     alarm(2);
     fflush(stdout);
@@ -279,6 +458,7 @@ static void crash_signal(int sig) {
     signal(sig, SIG_DFL);
     raise(sig);
 }
+#endif
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -297,8 +477,13 @@ static void mim_crash_handlers(void) {
 #endif
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
+#if MIM_CRASH_NAMES
+    sa.sa_sigaction = crash_info;
+    sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
+#else
     sa.sa_handler = crash_signal;
     sa.sa_flags = SA_ONSTACK;
+#endif
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
@@ -394,7 +579,8 @@ mim_val **mim_ascii_table(void) {
     return __atomic_load_n(&g_ascii1, __ATOMIC_ACQUIRE);
 }
 /* `cs[i]` of such a view out of bounds: the list's own error */
-void mim_text_index_fail(mim_val *s, int64_t i) {
+void mim_text_index_fail(mim_val *s, int64_t i, const char *at) {
+    if (at) mim_at_fail(at);
     char buf[128];
     snprintf(buf, sizeof buf, "index %lld out of bounds for length %lld", (long long)i, (long long)s->len);
     mim_panic(buf);

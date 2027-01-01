@@ -115,9 +115,49 @@ fn parse(bytes: &[u8]) -> Result<Data, String> {
 enum Place {
     /// A Mimic function (its index in `Program::fns`), or a fused kernel or
     /// a fork-join task made from it.
-    Mimic { fid: usize, part: Option<&'static str> },
+    Mimic { fid: usize, part: Option<Part> },
     /// Mimic's runtime (`mim_…`) or the system (libc, Metal, …).
     Other(String),
+}
+
+/// The code the compiler made inside a function, as its symbol names it
+/// after the `$`: a lambda (`$lambda3.12`: `lambda@12`), an `¨`'s body, a
+/// fused kernel, a fork-join task. Other suffixes (`$box`, `$typed`, a
+/// version for other types) are the function itself.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Part {
+    kind: &'static str,
+    line: Option<u32>,
+}
+
+impl Part {
+    fn label(&self) -> String {
+        match self.line {
+            Some(l) => format!("{}@{l}", self.kind),
+            None => self.kind.to_string(),
+        }
+    }
+}
+
+fn part_of(symbol: &str) -> Option<Part> {
+    // (the innermost: a lambda in a lambda is the inner one; a lambda's
+    // `$box` is the lambda)
+    symbol.split('$').skip(1).collect::<Vec<_>>().into_iter().rev().find_map(|seg| {
+        if seg == "task" {
+            return Some(Part { kind: "task", line: None });
+        }
+        let kind = ["kernel", "lambda", "each", "into", "chain", "gather", "scan"].into_iter().find(|k| seg.starts_with(k))?;
+        let rest = &seg[kind.len()..];
+        let (n, line) = rest.split_once('.').unwrap_or((rest, ""));
+        n.bytes().all(|b| b.is_ascii_digit()).then(|| Part { kind, line: line.parse().ok() })
+    })
+}
+
+/// A symbol the compiler made but could not name after its function (a
+/// profile of the corpus has none: tools/profile-names checks it).
+fn unnamed(name: &str) -> bool {
+    let n = name.trim_start_matches('_');
+    n == "?" || n.starts_with("mimic_kernel_") || ["lambda_", "simd_lambda_", "each_", "into_", "chain_"].iter().any(|k| n.strip_prefix("mimic_").is_some_and(|r| r.starts_with(k)))
 }
 
 struct Names<'a> {
@@ -142,7 +182,11 @@ impl<'a> Names<'a> {
             return p.clone();
         }
         if let Some((lib, name)) = self.system.get(&pc) {
-            let p = Place::Other(format!("{} ({lib})", name.trim_start_matches('_')));
+            let p = Place::Other(match (name.as_str(), lib.as_str()) {
+                ("?", "?") => "code outside the program and its libraries (made at run time)".to_string(),
+                ("?", lib) => format!("code in {lib} without a symbol"),
+                (name, lib) => format!("{} ({lib})", name.trim_start_matches('_')),
+            });
             self.cache.insert(pc, p.clone());
             return p;
         }
@@ -155,16 +199,7 @@ impl<'a> Names<'a> {
         // the C `main`: `main::main` is compiled into it
         let entry = if base.trim_start_matches('_') == "main" { self.entry } else { None };
         let p = match entry.or_else(|| self.by_symbol.get(base).copied()) {
-            Some(fid) => {
-                let part = if name.contains("$kernel") {
-                    Some("kernel")
-                } else if name.ends_with("$task") {
-                    Some("task")
-                } else {
-                    None
-                };
-                Place::Mimic { fid, part }
-            }
+            Some(fid) => Place::Mimic { fid, part: part_of(name) },
             None => Place::Other(name.trim_start_matches('_').to_string()),
         };
         self.cache.insert(pc, p.clone());
@@ -253,7 +288,7 @@ fn analyse(input: &Input, program: &Program, exe: &Path, d: &Data, top: usize) -
     let mut names = Names::new(exe, program, d.anchor, &d.system)?;
     let busy = d.samples.len().max(1) as f64;
     // per Mimic function: self (innermost Mimic frame) and total (anywhere)
-    let mut own: HashMap<(usize, Option<&'static str>), usize> = HashMap::new();
+    let mut own: HashMap<(usize, Option<Part>), usize> = HashMap::new();
     let mut total: HashMap<usize, usize> = HashMap::new();
     let mut other: HashMap<String, usize> = HashMap::new();
     let mut outside = 0usize; // samples with no Mimic frame at all
@@ -266,7 +301,7 @@ fn analyse(input: &Input, program: &Program, exe: &Path, d: &Data, top: usize) -
         if let Some(Place::Other(n)) = places.first() {
             *other.entry(n.clone()).or_default() += 1;
         }
-        match places.iter().find_map(|p| if let Place::Mimic { fid, part } = p { Some((*fid, *part)) } else { None }) {
+        match places.iter().find_map(|p| if let Place::Mimic { fid, part } = p { Some((*fid, part.clone())) } else { None }) {
             Some(k) => *own.entry(k).or_default() += 1,
             None => outside += 1,
         }
@@ -300,9 +335,11 @@ fn analyse(input: &Input, program: &Program, exe: &Path, d: &Data, top: usize) -
             let f = &program.fns[*fid];
             let file = &program.files[f.file];
             let (line, _) = mimic_syntax::line_col(&file.src, f.span.start);
+            // (a lambda or a kernel: at its own line)
+            let line = part.as_ref().and_then(|p| p.line).unwrap_or(line);
             json!({
                 "function": fn_name(program, *fid),
-                "part": part,
+                "part": part.as_ref().map(Part::label),
                 "self": **n as f64 / busy,
                 "total": *total.get(fid).unwrap_or(&0) as f64 / busy,
                 "samples": n,
@@ -314,6 +351,10 @@ fn analyse(input: &Input, program: &Program, exe: &Path, d: &Data, top: usize) -
     let mut others: Vec<_> = other.into_iter().collect();
     others.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let runtime: Vec<Value> = others.iter().take(top).map(|(n, c)| json!({ "function": n, "self": *c as f64 / busy, "samples": c })).collect();
+    // every frame of every sample named? (the names that are not)
+    let mut nameless: Vec<String> = names.cache.values().filter_map(|p| if let Place::Other(n) = p { unnamed(n).then(|| n.clone()) } else { None }).collect();
+    nameless.sort();
+    nameless.dedup();
     // each thread: the share of the run it was working
     let wall_s = d.wall_ns / 1e9;
     // the sampler's real rate: it may fall behind when every core is busy
@@ -344,6 +385,7 @@ fn analyse(input: &Input, program: &Program, exe: &Path, d: &Data, top: usize) -
         "samples": d.samples.len(),
         "lost_samples": c("lost"),
         "outside_mimic": outside as f64 / busy,
+        "unnamed": nameless,
         "functions": functions,
         "runtime": runtime,
         "threads": threads,
@@ -400,7 +442,7 @@ fn render(r: &Value, top: usize) -> String {
     for row in r["functions"].as_array().into_iter().flatten() {
         let mut name = row["function"].as_str().unwrap_or("").to_string();
         if let Some(p) = row["part"].as_str() {
-            name += &format!(" ({p})");
+            name += &format!("::{p}");
         }
         let at = format!("{}:{}", row["location"]["file"].as_str().unwrap_or(""), row["location"]["line"]);
         let wher: Vec<&str> = row["where"].as_array().into_iter().flatten().filter_map(Value::as_str).map(mark).collect();
