@@ -16,7 +16,7 @@ $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 $parts = @($userPath -split ";" | Where-Object { $_ -ne "" })
 
 if ($Uninstall) {
-    Remove-Item -Force -ErrorAction SilentlyContinue $target, $mark
+    Remove-Item -Force -ErrorAction SilentlyContinue $target, (Join-Path $bin "mimic-runtime.tar.gz"), $mark
     $kept = $parts | Where-Object { $_.TrimEnd("\") -ne $bin.TrimEnd("\") }
     [Environment]::SetEnvironmentVariable("Path", ($kept -join ";"), "User")
     Write-Host "mimic removed from $bin and from PATH (the build cache stays in $mimicHome\cache)"
@@ -66,6 +66,12 @@ if (Test-Path $target) {
 }
 Copy-Item -Force $exe $target
 Unblock-File $target
+# the runtime prebuilt for this system, read from beside mimic.exe (a
+# missing one only makes the first build on this machine compile it)
+$runtime = Join-Path $bin "mimic-runtime.tar.gz"
+Remove-Item -Force -ErrorAction SilentlyContinue $runtime
+$shipped = Join-Path $here "mimic-runtime.tar.gz"
+if (Test-Path $shipped) { Copy-Item -Force $shipped $runtime }
 if ($old) { Write-Host "installed $target (replacing $old)" } else { Write-Host "installed $target" }
 # what an older mimic built (its runtime, C libraries, imported headers) is
 # rebuilt by the new one; projects and installed libraries are not touched
