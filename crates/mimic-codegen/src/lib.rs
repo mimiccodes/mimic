@@ -1052,6 +1052,8 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     // the module's own, so LLVM no longer merges them into one block, and
     // the runtime's thread pool, its variables laid out apart, ran
     // `prefix_sum` 1.5 times slower on three cores (the same instructions)
+    // (MIMIC_SPLIT_MIN: another number, to compare a program's code made
+    // whole and in parts)
     let defined = cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0).count();
     // (not an instrumented one: the table of its functions' names, kept
     // only by `llvm.used`, lost that mark in the part it went to, and the
