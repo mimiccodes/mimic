@@ -8,7 +8,8 @@ The tests that go through the fixtures (SPLIT) run in every shard with
 MIMIC_SHARD=K/N in the environment, each over its own share of the fixtures;
 every other test runs in the one shard its place in the sorted list gives it
 (the slow ones listed in HEAVY first, so they land in different shards).
-Exit status 0 when every test of the shard passed.
+The tests in ALONE (they time themselves) run first, one at a time, with
+nothing else running. Exit status 0 when every test of the shard passed.
 """
 import os
 import subprocess
@@ -16,6 +17,8 @@ import sys
 
 SPLIT = ["fail_fixtures", "net_fixtures", "run_fixtures"]
 # the long-running tests, spread over the shards before the rest
+# the tests whose verdict depends on time: run alone, before the others
+ALONE = ["check_time_grows_linearly"]
 HEAVY = ["wasi_fixtures", "websocket_scale", "every_backend_compiles", "language_server", "c_import_sqlite", "abi_conformance", "http_keep_alive", "web_pages"]
 
 
@@ -31,7 +34,13 @@ def main():
     mine += [t for t in SPLIT if t in names]
     print(f"shard {k}/{n}: {len(mine)} tests: {' '.join(mine)}", flush=True)
     env = dict(os.environ, MIMIC_SHARD=f"{k}/{n}")
-    sys.exit(subprocess.run([exe, "--exact", *mine, *extra], env=env).returncode)
+    solo = [t for t in mine if t in ALONE]
+    rest = [t for t in mine if t not in ALONE]
+    status = 0
+    if solo:
+        status |= subprocess.run([exe, "--exact", "--test-threads=1", *solo, *extra], env=env).returncode
+    status |= subprocess.run([exe, "--exact", *rest, *extra], env=env).returncode
+    sys.exit(1 if status else 0)
 
 
 if __name__ == "__main__":
