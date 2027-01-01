@@ -1,0 +1,1 @@
+Read in: crates/mimic-check/src/types.rs (1 or any value but 0: type inference walks its specialisations on all threads (MIMIC_THREADS), trying each wave of walks at once and taking them in order, so the answer is the one of one thread; unset or 0: one thread. Being reviewed; the answers are the same either way)

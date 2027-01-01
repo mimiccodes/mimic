@@ -20,12 +20,24 @@
 //! whole bytes, and a `bytes` segment starts on a byte.
 
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-static FRESH: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static FRESH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
+/// A name for a value the rewrite keeps in a local variable. Numbered from
+/// 0 again at each item of a file's top level ([`fresh_restart`]): the names
+/// are a function's locals, and a parse of the file's module blocks each on
+/// a thread of its own numbers them as a parse of the whole file does.
 pub(crate) fn fresh(what: &str) -> String {
-    format!("__{what}{}", FRESH.fetch_add(1, Ordering::Relaxed))
+    let n = FRESH.get();
+    FRESH.set(n + 1);
+    format!("__{what}{n}")
+}
+
+/// [`fresh`] names from 0 again (a new top-level item).
+pub(crate) fn fresh_restart() {
+    FRESH.set(0);
 }
 
 /// What a segment holds.

@@ -10,6 +10,9 @@ use std::sync::OnceLock;
 
 /// The compiler's threads for its own work.
 pub fn threads() -> usize {
+    if let Some(n) = ONLY.get() {
+        return n;
+    }
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("MIMIC_THREADS")
@@ -20,9 +23,47 @@ pub fn threads() -> usize {
     })
 }
 
+/// `MIMIC_PAR_INFER=1` (any value but `0`): type inference, and the parse
+/// of a file's module blocks, split over the threads too (being reviewed;
+/// the same answers either way).
+pub fn parallel_infer() -> bool {
+    if let Some(on) = SWITCH.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MIMIC_PAR_INFER").is_some_and(|v| v != "0"))
+}
+
+/// `f()` with [`parallel_infer`] on or off (for tests).
+pub fn with_parallel_infer<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let before = SWITCH.replace(Some(on));
+    let r = f();
+    SWITCH.set(before);
+    r
+}
+
+/// `f()` with the work it splits on `n` threads (for tests that compare
+/// one with many).
+pub fn with_threads<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    let before = ONLY.replace(Some(n.max(1)));
+    let r = f();
+    ONLY.set(before);
+    r
+}
+
 thread_local! {
+    /// The number [`with_threads`] set on this thread.
+    static ONLY: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The switch [`with_parallel_infer`] set on this thread.
+    static SWITCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// This thread is one of [`run`]'s.
     static WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is running a task of [`map`] and the like (work
+/// it splits runs on it, one item after another).
+pub fn on_worker() -> bool {
+    WORKER.get()
 }
 
 /// (deep expressions are walked recursively: as much stack as the main thread's)
@@ -72,6 +113,24 @@ pub fn map<T: Sync, R: Send>(items: &[T], f: impl Fn(usize, &T) -> R + Sync) -> 
     let c = chunk_len(items.len());
     let chunks: Vec<(usize, &[T])> = items.chunks(c).enumerate().map(|(k, ch)| (k * c, ch)).collect();
     run(chunks, |(at, ch)| ch.iter().enumerate().map(|(i, x)| f(at + i, x)).collect::<Vec<R>>()).into_iter().flatten().collect()
+}
+
+/// [`map`] with a state for each run of items a thread takes on: `init()`
+/// made before the run, `f(state, i, item)` for each item of it.
+pub fn map_init<T: Sync, S, R: Send>(items: &[T], init: impl Fn() -> S + Sync, f: impl Fn(&mut S, usize, &T) -> R + Sync) -> Vec<R> {
+    if threads() == 1 || items.len() < 2 || WORKER.get() {
+        let mut st = init();
+        return items.iter().enumerate().map(|(i, x)| f(&mut st, i, x)).collect();
+    }
+    let c = chunk_len(items.len());
+    let chunks: Vec<(usize, &[T])> = items.chunks(c).enumerate().map(|(k, ch)| (k * c, ch)).collect();
+    run(chunks, |(at, ch)| {
+        let mut st = init();
+        ch.iter().enumerate().map(|(i, x)| f(&mut st, at + i, x)).collect::<Vec<R>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// `f(i, item)` for every item, each changed in place, on all threads; the

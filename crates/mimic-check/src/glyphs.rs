@@ -130,26 +130,29 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
     // known length handed); of indices in each, a list of indices; else a
     // list still, so that `xs[a ‥ b]` and `xs[is]` take their generic form)
     let indexed = index_parts(p);
+    let join = |tys: &mut HashMap<usize, Ty>, k: usize, t: Ty| {
+        tys.entry(k)
+            .and_modify(|u| {
+                if *u != t {
+                    *u = match (*u, t) {
+                        _ if !indexed.0.contains(&k) && !indexed.1.contains(&k) => Ty::Dyn,
+                        // (lists of one kind, of lengths known or not)
+                        (Ty::Arr(a, _), Ty::Arr(b, _)) if a == b && a != El::Dyn => Ty::Arr(a, 0),
+                        (a, b) if indexed.1.contains(&k) && is_index_list(a) && is_index_list(b) => Ty::Arr(El::I64, 0),
+                        (Ty::Arr(a, _), Ty::Arr(b, _)) if indexed.0.contains(&k) && a != El::Char && b != El::Char && a != El::Dyn && b != El::Dyn => Ty::Arr(El::Dyn, 0),
+                        _ => Ty::Dyn,
+                    }
+                }
+            })
+            .or_insert(t);
+    };
+    // (each specialisation's on its own, on all threads, then joined: the
+    // join takes them in any order, as the specialisations' table has none)
+    let specs: Vec<&crate::types::Spec> = info.specs.values().collect();
+    let parts = mimic_syntax::par::map(&specs, |_, s| s.exprs.iter().filter(|(k, _)| want.contains(k)).map(|(&k, &t)| (k, t)).collect::<Vec<_>>());
     let mut tys: HashMap<usize, Ty> = HashMap::new();
-    for s in info.specs.values() {
-        for (&k, &t) in &s.exprs {
-            if want.contains(&k) {
-                tys.entry(k)
-                    .and_modify(|u| {
-                        if *u != t {
-                            *u = match (*u, t) {
-                                _ if !indexed.0.contains(&k) && !indexed.1.contains(&k) => Ty::Dyn,
-                                // (lists of one kind, of lengths known or not)
-                                (Ty::Arr(a, _), Ty::Arr(b, _)) if a == b && a != El::Dyn => Ty::Arr(a, 0),
-                                (a, b) if indexed.1.contains(&k) && is_index_list(a) && is_index_list(b) => Ty::Arr(El::I64, 0),
-                                (Ty::Arr(a, _), Ty::Arr(b, _)) if indexed.0.contains(&k) && a != El::Char && b != El::Char && a != El::Dyn && b != El::Dyn => Ty::Arr(El::Dyn, 0),
-                                _ => Ty::Dyn,
-                            }
-                        }
-                    })
-                    .or_insert(t);
-            }
-        }
+    for (k, t) in parts.into_iter().flatten() {
+        join(&mut tys, k, t);
     }
     let ty = |e: &Expr| tys.get(&id(e)).copied().unwrap_or(Ty::Dyn);
     // each function on its own, on all threads
@@ -368,7 +371,7 @@ fn small_vectors(p: &mut Program, info: &TypeInfo) {
     // elements' type when they agree
     let mut lists: HashMap<usize, Option<El>> = HashMap::new();
     let mut not_list: HashSet<usize> = HashSet::new();
-    for s in info.specs.values() {
+    for s in info.specs.values().filter(|_| !want.is_empty()) {
         for (&k, &t) in &s.exprs {
             if !want.contains(&k) {
                 continue;
