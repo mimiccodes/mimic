@@ -24,6 +24,7 @@ mod profile;
 mod repl;
 mod report;
 mod rtpack;
+mod size;
 mod targets;
 mod toolchain;
 mod upgrade;
@@ -90,6 +91,11 @@ struct ProfileArgs {
     /// line. For CI and fuzzing; also MIMIC_VERIFY_OPT=1
     #[arg(long, conflicts_with = "debug")]
     verify_opt: bool,
+    /// A release build optimised for size: the smallest code (LLVM's `Oz`),
+    /// no padding between functions, symbols stripped; `build` then shows
+    /// the executable's size, section by section
+    #[arg(long, conflicts_with = "debug")]
+    size: bool,
 }
 
 /// `default_release`: `build` produces the fastest binary unless told otherwise;
@@ -127,8 +133,9 @@ fn profile_of(input: &Input, args: ProfileArgs, default_release: bool) -> Profil
             std::env::set_var("MIMIC_IR_VERIFY", "1");
         }
     }
-    let release = args.release || args.verify_opt || (default_release && !args.debug);
+    let release = args.release || args.verify_opt || args.size || (default_release && !args.debug);
     let mut p = Profile::for_input(input, release);
+    p.size = args.size;
     p.net = !args.no_net;
     p.cpu = args.cpu;
     // (the profile's `strict_math`; --strict-math adds it, --fast-math overrides it)
@@ -804,19 +811,36 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         out.push(serde_json::json!({ "target": t.name(), "profile": prof.name(), "kind": "web", "path": dir.display().to_string() }));
                         continue;
                     }
+                    // `--size`: what the executable's bytes are
+                    // (a format it cannot read, as WebAssembly: said, not an error)
+                    let sizes = match (prof.size && matches!(a.kind, driver::ArtifactKind::Executable)).then(|| size::measure(&a.path)) {
+                        Some(Ok(s)) => Some(s),
+                        Some(Err(e)) => {
+                            eprintln!("     warning: {e}");
+                            None
+                        }
+                        None => None,
+                    };
                     if !emit_json {
                         status("Finished", format!("{} → {}", a.kind.describe(), shown(&a.path)));
                         if let Some(n) = &a.note {
                             eprintln!("     warning: no executable: {n}");
                         }
+                        if let Some(s) = &sizes {
+                            eprint!("{}", size::report(s));
+                        }
                     }
-                    out.push(serde_json::json!({
+                    let mut art = serde_json::json!({
                         "target": t.name(),
                         "profile": prof.name(),
                         "kind": a.kind.json(),
                         "note": a.note,
                         "path": a.path.display().to_string(),
-                    }));
+                    });
+                    if let Some(s) = &sizes {
+                        art["size"] = size::json(s);
+                    }
+                    out.push(art);
                 }
                 Ok(out)
             })();

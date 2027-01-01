@@ -92,6 +92,9 @@ pub struct Profile {
     /// Build without the profile stored in the project (`--no-profile`):
     /// a release build otherwise uses it (see pgo.rs).
     pub no_stored_profile: bool,
+    /// `mimic build --size`: a release build optimised for size (Settings::size),
+    /// its symbols stripped.
+    pub size: bool,
 }
 
 /// `MIMIC_DEBUG_DISABLE=optimizer` (a comma-separated list): turn a part of
@@ -110,7 +113,7 @@ impl Profile {
         // a real slowdown on purpose, to show the speed gate catches one
         // (bench/run.py --gate); part of the build's cache key like any opt
         let opt = if debug_disabled("optimizer") { 0 } else { p.opt };
-        Profile { release, net: true, opt, leak_check: p.leak_check, cpu: None, emit_header: false, strict_math: p.strict_math, fast_math: false, tests: false, shared: false, frame_pointers: false, coverage: false, instrument: false, no_stored_profile: false }
+        Profile { release, net: true, opt, leak_check: p.leak_check, cpu: None, emit_header: false, strict_math: p.strict_math, fast_math: false, tests: false, shared: false, frame_pointers: false, coverage: false, instrument: false, no_stored_profile: false, size: false }
     }
     pub fn name(&self) -> &'static str {
         if self.coverage {
@@ -119,6 +122,8 @@ impl Profile {
             "instrumented"
         } else if self.frame_pointers {
             "profiling"
+        } else if self.size {
+            "size"
         } else if mimic_ir::verify_opt() {
             // (a directory of its own: the golden tests build the same
             // file with and without `--verify-opt` at once, and one
@@ -1534,6 +1539,7 @@ pub fn plan(input: &Input, program: &Program) -> Result<Vec<mimic_codegen::Decis
             object_cache: None,
             tune: None,
             runtime_bc: None,
+            size: false,
             pgo: None,
         },
     )
@@ -1630,6 +1636,9 @@ fn runtime_compile(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&
     let mut flags: Vec<String> = vec!["-c".into(), if release { "-O3" } else { "-O1" }.into(), "-fPIC".into()];
     if frame_pointers {
         flags.push("-fno-omit-frame-pointer".into());
+        // the sampling profiler (MIMIC_PROFILE) is in this runtime alone,
+        // the one `mimic profile` builds with: no other executable carries it
+        flags.push("-DMIM_PROFILER=1".into());
     }
     // every function of the runtime at a 64-byte boundary: a change to one
     // then moves the functions after it by whole cache lines, never within
@@ -2424,6 +2433,7 @@ fn codegen_and_link(
             tune: Some(mimic_toolchain::use_init_array),
             object_cache: (target.name.is_none() && is_exe && !debug_disabled("object-cache")).then(|| (mimic_toolchain::cached_codegen as mimic_codegen::CachedFn, packages::cache_dir().join("objects"))),
             runtime_bc: runtime_bc.clone(),
+            size: profile.size,
             pgo: (profile.instrument || pgo_use.is_some()).then(|| mimic_codegen::Pgo {
                 profile: pgo_use.as_ref().map(|(f, _)| f.clone()),
                 run: mimic_toolchain::run_passes_pgo,
@@ -2475,7 +2485,7 @@ fn codegen_and_link(
         if profile.instrument {
             objects.extend(crate::pgo::profile_runtime(&tc, target)?);
         }
-        let mut job = LinkJob { objects: &objects, output: &exe, search: Vec::new(), libs: Vec::new(), debug: !profile.release, fast_linker: !profile.release && !debug_disabled("fast-linker") };
+        let mut job = LinkJob { objects: &objects, output: &exe, search: Vec::new(), libs: Vec::new(), debug: !profile.release, fast_linker: !profile.release && !debug_disabled("fast-linker"), strip: profile.size };
         if let Input::Project(p) = input {
             job.search = p.manifest.ffi_search.iter().map(|s| p.root.join(s)).collect();
             job.libs = p.manifest.ffi_link.clone();
@@ -2533,7 +2543,7 @@ fn codegen_and_link(
                 return Err("a shared library exports the project's `extern \"C\" fn`s, and it has none".into());
             }
             members.extend(toolchain::static_tls(&tc).map(|t| t.lib));
-            let mut job = LinkJob { objects: &members, output: &out, search: Vec::new(), libs: Vec::new(), debug: !profile.release, fast_linker: false };
+            let mut job = LinkJob { objects: &members, output: &out, search: Vec::new(), libs: Vec::new(), debug: !profile.release, fast_linker: false, strip: false };
             if let Input::Project(p) = input {
                 job.search = p.manifest.ffi_search.iter().map(|s| p.root.join(s)).collect();
                 job.libs = p.manifest.ffi_link.clone();
@@ -2722,8 +2732,9 @@ fn build_key(input: &Input, p: &Program, profile: &Profile, target: &Target, cpu
     let exe = std::env::current_exe().ok().and_then(|e| fs::metadata(e).ok());
     let compiler = exe.map(|m| format!("{}:{:?}", m.len(), m.modified().ok())).unwrap_or_default();
     text.push_str(&format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}",
         profile.release,
+        profile.size,
         profile.net,
         profile.opt,
         profile.leak_check,
@@ -2963,7 +2974,7 @@ pub fn build_net(file: &Path, release: bool) -> Result<PathBuf, String> {
     let exe = dir.join(&stem);
     let mut objects = vec![main_obj, rt];
     objects.extend(toolchain::static_tls(&tc).map(|t| t.lib));
-    let job = LinkJob { objects: &objects, output: &exe, search: Vec::new(), libs: Vec::new(), debug: !release, fast_linker: false };
+    let job = LinkJob { objects: &objects, output: &exe, search: Vec::new(), libs: Vec::new(), debug: !release, fast_linker: false, strip: false };
     run_tool(toolchain::link(&tc, &target, &job), "linking the net")?;
     Ok(exe)
 }
