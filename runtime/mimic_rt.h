@@ -65,6 +65,8 @@ int32_t mim_rt_shutdown(int32_t leak_check);
 void mim_retain(mim_val *v);
 void mim_release(mim_val *v);
 void mim_panic(const char *msg);
+void mim_at_fail(const char *at);
+void mim_panic_at(const char *msg, const char *at) __attribute__((noreturn));
 
 /* constructors */
 mim_val *mim_int(int64_t x);
@@ -93,17 +95,17 @@ mim_val *mim_matmul_t(mim_val *a, mim_val *b, int32_t t);
 /* pure != 0: f has no side effects, so elements may be processed in parallel */
 mim_val *mim_each(mim_val *xs, mim_fn1 f, int32_t pure);
 mim_val *mim_index(mim_val *xs, mim_val *i);
-void mim_index_fail(mim_val *xs, int64_t i) __attribute__((noreturn));
-void mim_bounds_fail(int64_t i, int64_t len) __attribute__((noreturn));
-void mim_byte_fail(int64_t v, int64_t i) __attribute__((noreturn));
-void mim_width_fail(int64_t v, const char *type) __attribute__((noreturn));
+void mim_index_fail(mim_val *xs, int64_t i, const char *at) __attribute__((noreturn));
+void mim_bounds_fail(int64_t i, int64_t len, const char *at) __attribute__((noreturn));
+void mim_byte_fail(int64_t v, int64_t i, const char *at) __attribute__((noreturn));
+void mim_width_fail(int64_t v, const char *type, const char *at) __attribute__((noreturn));
 void mim_sort_i64_small(int64_t *a, int64_t n);
 void mim_sort_f64_small(double *a, int64_t n);
 void mim_set_index(mim_val **slot, mim_val *i, mim_val *v);
 mim_val *mim_set_in_v(mim_val *xs, int64_t n, mim_val **idx, mim_val *v);
 int64_t mim_truthy(mim_val *v);
 void mim_check_type(mim_val *v, int32_t ty, const char *what);
-void mim_dim_fail(int64_t i, int64_t k, int64_t d);
+void mim_dim_fail(int64_t i, int64_t k, int64_t d, const char *at);
 void mim_check_shape(mim_val *v, int32_t dt, int32_t rank, const int64_t *dims, const char *want, const char *what, int32_t loose);
 
 /* strings, records, variants */

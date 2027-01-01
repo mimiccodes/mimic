@@ -680,6 +680,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         vo_bytes,
         vo_at: std::cell::Cell::new(mimic_syntax::Span::default()),
         vo_fn: String::new(),
+        fail_sites: Default::default(),
         pending_split: None,
         split: None,
         split_ij: None,
@@ -1032,7 +1033,8 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             f.as_global_value().set_alignment(0);
         }
     } else if !(tstr.starts_with("wasm") || tstr.starts_with("nvptx") || tstr.starts_with("amdgcn") || tstr.starts_with("spirv") || tstr.starts_with("bpf")) {
-        for f in cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0) {
+        // (not a failure's stub: fail_stub)
+        for f in cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0 && !f.get_name().to_bytes().starts_with(b"_mimic_at")) {
             f.as_global_value().set_alignment(64);
         }
     }
@@ -1052,7 +1054,8 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     // the module's own, so LLVM no longer merges them into one block, and
     // the runtime's thread pool, its variables laid out apart, ran
     // `prefix_sum` 1.5 times slower on three cores (the same instructions)
-    let defined = cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0).count();
+    // (a failure's stub aside, fail_stub: a few instructions that never run)
+    let defined = cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0 && !f.get_name().to_bytes().starts_with(b"_mimic_at")).count();
     // (not an instrumented one: the table of its functions' names, kept
     // only by `llvm.used`, lost that mark in the part it went to, and the
     // linker dropped it: a profile of nameless counts)
@@ -1623,6 +1626,10 @@ struct Cg<'ctx, 'p> {
     /// of a check that fails
     vo_at: std::cell::Cell<mimic_syntax::Span>,
     vo_fn: String,
+    /// Each place a failure is reported from (`file:line`, by file and
+    /// line): the string a failure's stub hands on (fail_stub), so a panic
+    /// says where it happened (release builds too)
+    fail_sites: std::cell::RefCell<HashMap<(usize, u32), PointerValue<'ctx>>>,
     /// a list variable's slot → the range of its numbers
     elem_slots: HashMap<PointerValue<'ctx>, range::Range>,
     /// an IR list value → the range of its numbers
@@ -4555,14 +4562,16 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_rt_ensure" => void.fn_type(&[], false),
             "mim_closure" => ptr.fn_type(&[p, i64t, p], false),
             "mim_closure_checked" => ptr.fn_type(&[p, p, i64t, p], false),
-            "mim_index_fail" | "mim_text_index_fail" => void.fn_type(&[p, i64t], false),
-            "mim_dim_fail" => void.fn_type(&[i64t, i64t, i64t], false),
+            "mim_index_fail" | "mim_text_index_fail" => void.fn_type(&[p, i64t, p], false),
+            "mim_dim_fail" => void.fn_type(&[i64t, i64t, i64t, p], false),
             "mim_char_of_i64" => ptr.fn_type(&[i64t], false),
             "mim_is_int_raw" | "mim_to_int_raw" => self.ctx.i64_type().fn_type(&[p], false),
             "mim_perm_range" => self.ctx.i64_type().fn_type(&[p, i64t, i64t], false),
-            "mim_byte_fail" => void.fn_type(&[i64t, i64t], false),
-            "mim_width_fail" => void.fn_type(&[i64t, p], false),
-            "mim_bounds_fail" => void.fn_type(&[i64t, i64t], false),
+            "mim_byte_fail" => void.fn_type(&[i64t, i64t, p], false),
+            "mim_width_fail" => void.fn_type(&[i64t, p, p], false),
+            "mim_bounds_fail" => void.fn_type(&[i64t, i64t, p], false),
+            "mim_at_fail" => void.fn_type(&[p], false),
+            "mim_panic_at" => void.fn_type(&[p, p], false),
             "mim_sized_len" => void.fn_type(&[self.ptr.into(), i64t, self.ptr.into()], false),
             "mim_sort_i64_small" | "mim_sort_f64_small" => void.fn_type(&[p, i64t], false),
             "mim_vec_as" | "mim_vec_as_memo" => ptr.fn_type(&[p, i32t], false),
@@ -4654,7 +4663,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         // (a failure never returns: it reports and exits, or parks when
         // another thread already reports, so the values stay readable)
-        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_dim_fail" | "mim_text_index_fail" | "mim_bounds_fail" | "mim_byte_fail" | "mim_width_fail" | "mim_panic" | "mim_vec_len") {
+        if matches!(name, "mim_alloc_vec" | "mim_heap" | "mim_index_fail" | "mim_dim_fail" | "mim_text_index_fail" | "mim_bounds_fail" | "mim_byte_fail" | "mim_width_fail" | "mim_panic" | "mim_panic_at" | "mim_vec_len" | "mim_at_fail") {
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nofree"));
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr("nosync"));
         }
@@ -4662,8 +4671,79 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn call_rt(&self, name: &str, args: &[BasicMetadataValueEnum<'ctx>]) -> R<Option<BasicValueEnum<'ctx>>> {
+        // a failure: through a stub for its place (see fail_stub)
+        if matches!(name, "mim_index_fail" | "mim_dim_fail" | "mim_text_index_fail" | "mim_bounds_fail" | "mim_byte_fail" | "mim_width_fail" | "mim_panic") {
+            let f = self.fail_stub(name)?;
+            return Ok(self.b.build_call(f, args, "").s()?.try_as_basic_value().basic());
+        }
         let f = self.rt(name);
         Ok(self.b.build_call(f, args, "").s()?.try_as_basic_value().basic())
+    }
+
+    /// The failure `name` (`mim_index_fail`, …) reported from where the
+    /// code being made comes from: a small function of its own per place,
+    /// taking the failure's usual arguments and handing them on with the
+    /// place (`src/main.mim:4`). The call at the check is then the call it
+    /// always was (the same arguments: a function with checks weighs what
+    /// it weighed for LLVM's inliner, which one more argument at each
+    /// check tipped, `xxhash32`'s `word` kept out of its loop, 3.5× the
+    /// instructions). Never inlined, cold, at no 64-byte boundary.
+    fn fail_stub(&self, name: &str) -> R<FunctionValue<'ctx>> {
+        let target = self.rt(if name == "mim_panic" { "mim_panic_at" } else { name });
+        let text = self.fail_site_text();
+        // (named by what it does, the failure and the place, never by a
+        // count: machine code kept from another build, or another program,
+        // that calls it by name gets this same stub; named to end in
+        // `_fail`: a failure, for fuse.rs's checks)
+        let kind = name.trim_start_matches("mim_").trim_end_matches("_fail");
+        let stub = format!("_mimic_at{:016x}_{kind}_fail", mimic_syntax::fnv1a(format!("{name}\0{}", text.as_deref().unwrap_or("")).as_bytes()));
+        if let Some(f) = self.module.get_function(&stub) {
+            return Ok(f);
+        }
+        let at = self.fail_site();
+        // the failure's usual arguments: the runtime's, less the place
+        let ps = target.get_type().get_param_types();
+        let ps: Vec<BasicMetadataTypeEnum<'ctx>> = ps[..ps.len() - 1].to_vec();
+        let f = self.module.add_function(&stub, self.ctx.void_type().fn_type(&ps, false), Some(Linkage::Internal));
+        for a in ["noinline", "cold", "noreturn", "nounwind", "nofree", "nosync"] {
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(a), 0));
+        }
+        let b = self.ctx.create_builder();
+        b.position_at_end(self.ctx.append_basic_block(f, "entry"));
+        let mut args: Vec<BasicMetadataValueEnum<'ctx>> = f.get_param_iter().map(|p| p.into()).collect();
+        args.push(at.into());
+        let c = b.build_call(target, &args, "").s()?;
+        c.set_tail_call(true);
+        b.build_unreachable().s()?;
+        Ok(f)
+    }
+
+    /// The place a failure is reported from, as the panic says it
+    /// (`src/main.mim:4`), when it is known.
+    fn fail_site_text(&self) -> Option<String> {
+        let at = self.vo_at.get();
+        let fid = self.cur_fid.filter(|_| at.line > 0)?;
+        Some(format!("{}:{}", self.p.files[self.p.fns[fid].file].display, at.line))
+    }
+
+    /// Where in the source a failure is reported from, for the panic's
+    /// message (`src/main.mim:4: index 5 out of bounds for length 3`): a
+    /// constant string handed to the failure's call, in its cold block (a
+    /// null pointer when the place is not known).
+    fn fail_site(&self) -> PointerValue<'ctx> {
+        let at = self.vo_at.get();
+        let Some(fid) = self.cur_fid.filter(|_| at.line > 0) else { return self.ptr.const_null() };
+        let file = self.p.fns[fid].file;
+        let key = (file, at.line);
+        let cached = self.fail_sites.borrow().get(&key).copied();
+        match cached {
+            Some(s) => s,
+            None => {
+                let s = self.global_cstr(&format!("{}:{}", self.p.files[file].display, at.line));
+                self.fail_sites.borrow_mut().insert(key, s);
+                s
+            }
+        }
     }
 
     /// How `xs ¨ f` runs: 0 in order; 1 pure (spread over the cores); 2
@@ -5668,10 +5748,54 @@ impl<'ctx> Cg<'ctx, '_> {
     /// A fused kernel's name: the function it comes from, so profiles and
     /// debuggers show where its time belongs (`…main__f$i$kernel3`).
     fn kernel_name(&self) -> String {
+        // (with the line it was made for: a profile and a crash name it
+        // `main::scale::kernel@12`)
+        let line = if self.names_made_fns() { self.vo_at.get().line } else { 0 };
+        let at = if line > 0 { format!(".{line}") } else { String::new() };
         match self.cur_fn {
-            Some(f) => format!("{}$kernel{}", f.get_name().to_string_lossy(), self.lambdas),
-            None => format!("_mimic_kernel_{}", self.lambdas),
+            Some(f) => format!("{}$kernel{}{at}", f.get_name().to_string_lossy(), self.lambdas),
+            None => format!("_mimic_kernel_{}{at}", self.lambdas),
         }
+    }
+
+    /// Whether the functions the compiler makes are named after their
+    /// function and line: in builds a profiler or a debugger reads
+    /// (profiling, debug, unoptimised). Not in release builds: their
+    /// machine code is made in parts split by the functions' names
+    /// (shim.cpp), and names of another length moved functions between
+    /// parts (`tsp` 2.5% more instructions on x86).
+    fn names_made_fns(&self) -> bool {
+        self.profiling || self.dbg.is_some() || self.opt_level == 0
+    }
+
+    /// A function the compiler makes for a lambda (`_mimic_lambda_3`, an
+    /// `¨`'s body, …), named after the function it is in and the line it
+    /// comes from (`_mimic_app__main__scale$lambda3.12`): profiles, crashes
+    /// and debuggers then say whose code it is (`main::scale::lambda@12`).
+    fn name_made_fn(&self, fv: FunctionValue<'ctx>, outer: Option<FunctionValue<'ctx>>) {
+        if !self.names_made_fns() {
+            return;
+        }
+        let name = fv.get_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("_mimic_") else { return };
+        let Some((kind, n)) = ["simd_lambda_", "lambda_", "each_", "into_", "chain_"].iter().find_map(|k| rest.strip_prefix(k).map(|n| (k.trim_end_matches('_'), n))) else { return };
+        // (the counter, and what follows it: `_mimic_lambda_3$box`)
+        let digits = n.bytes().take_while(u8::is_ascii_digit).count();
+        let (n, rest) = n.split_at(digits);
+        if n.is_empty() || !(rest.is_empty() || rest.starts_with('$')) {
+            return;
+        }
+        let Some(fid) = self.cur_fid else { return };
+        let line = self.vo_at.get().line;
+        let owner = match outer {
+            // (a lambda in a lambda: after the one it is in)
+            Some(f) if f != fv => f.get_name().to_string_lossy().into_owned(),
+            _ => self.p.fns[fid].symbol.clone(),
+        };
+        let owner = if owner.starts_with("_mimic_") { owner } else { self.p.fns[fid].symbol.clone() };
+        let kind = if kind == "simd_lambda" { "lambda" } else { kind };
+        let at = if line > 0 { format!(".{line}") } else { String::new() };
+        fv.as_global_value().set_name(&format!("{owner}${kind}{n}{at}{rest}"));
     }
 
     fn in_new_fn<T>(&mut self, fv: FunctionValue<'ctx>, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
@@ -5690,6 +5814,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // (a function made inside one returning parts returns its own way)
         let saved_parts = (std::mem::replace(&mut self.parts_mode, false), std::mem::replace(&mut self.tail_ctx, false), self.want_parts_site.take());
         let saved_dbg = self.dbg_save();
+        self.name_made_fn(fv, saved_fn);
         let entry = self.ctx.append_basic_block(fv, "entry");
         self.b.position_at_end(entry);
         // (made by the compiler: described in the file and at the line of
@@ -12158,6 +12283,10 @@ impl<'ctx> Cg<'ctx, '_> {
                         boxed.push(self.boxed(*v)?);
                     }
                     let argv: Vec<BasicMetadataValueEnum> = boxed.iter().map(|b| self.basic(*b).into()).collect();
+                    if name == "mim_std_panic" {
+                        let at = self.fail_site();
+                        self.call_rt("mim_at_fail", &[at.into()])?;
+                    }
                     let r = self.b.build_call(f, &argv, "").s()?.try_as_basic_value().basic().unwrap();
                     // (the list handed over is the runtime's now)
                     for b in boxed.into_iter().skip(usize::from(own_first)) {

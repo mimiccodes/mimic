@@ -10,6 +10,21 @@
 
 No other compiler, linker or SDK has to be installed for the targets that produce **complete executables** (see below).
 
+## Where `mimic` runs
+
+Each release has `mimic` for six systems, and the golden suite passes natively on every one of them before the release is published:
+
+| System | Package | Built on (CI) |
+|---|---|---|
+| Linux x86-64 | `mimic-<version>-linux-x86_64.tar.gz` | `ubuntu-24.04`, against glibc 2.28 |
+| Linux arm64 | `mimic-<version>-linux-arm64.tar.gz` | `ubuntu-24.04-arm`, against glibc 2.28 |
+| macOS arm64 (Apple silicon) | `mimic-<version>-macos-arm64.tar.gz` | `macos-15` |
+| macOS x86-64 (Intel) | `mimic-<version>-macos-x86_64.tar.gz` | `macos-15-intel` |
+| Windows x86-64 | `mimic-<version>-windows-x86_64.zip` | `windows-2025` |
+| Windows arm64 | `mimic-<version>-windows-arm64.zip` | `windows-11-arm` |
+
+Each `mimic` builds for every target below, whichever system it runs on; the runtime comes precompiled for its own system (`mimic-runtime.tar.gz`, for each CPU level: x86-64-v2, v3 and v4; apple-m1 on Apple silicon; neoverse-n1 on arm64 Linux and Windows; and the baseline of each). Releases before 0.4.10 had only Linux x86-64, Apple silicon and Windows x86-64; on Windows on Arm, the install script then takes the x86-64 build, which runs under emulation.
+
 ## Compiling C: `mimic cc`
 
 `mimic cc` (and `mimic c++`) is Clang, with everything a target needs filled in. These are its flags as usual, plus:
@@ -91,7 +106,7 @@ A name LLVM does not accept is an error, with a suggestion for the closest name.
 
 Static Linux programs (`*-linux-musl`, what `--target x86_64-linux` makes) cannot load the system's OpenSSL, so their TLS (`https://`, `tls::`) is Mbed TLS 3.6, bundled in `mimic`, built for the target on first use (cached like musl) and linked into the program. They trust the system's CA bundle, or the file `SSL_CERT_FILE` names.
 
-A target moves up a tier when tests run on it. CI runs every golden program on Linux x86_64 (native and static), on Arm Linux (static, cross-built), on Windows x86_64 (built there by `mimic` itself, and cross-built on Linux), and on Windows arm64 (cross-built on Linux).
+A target moves up a tier when tests run on it. CI runs every golden program on Linux x86_64 (native and static), on Arm Linux (static, cross-built), on Windows x86_64 (built there by `mimic` itself, and cross-built on Linux), and on Windows arm64 (cross-built on Linux); and the whole golden suite natively on all six systems `mimic` runs on (hosts.yml: on each push to dev and main, and before each release).
 
 ## What each target produces
 

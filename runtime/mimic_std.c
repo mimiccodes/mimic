@@ -1504,14 +1504,14 @@ mim_val *mim_join_i64(mim_piece *ps, int64_t np) {
 
 /* the same of bytes (a binary built, `let b: [u8] = [x, y]`): each number
  * a byte, else the program stops; each list's elements copied in */
-void mim_byte_fail(int64_t v, int64_t i) __attribute__((noreturn));
+void mim_byte_fail(int64_t v, int64_t i, const char *at) __attribute__((noreturn));
 mim_val *mim_join_u8(mim_piece *ps, int64_t np) {
     mim_val *r = alloc(MIM_U8, 1, join_len(ps, np));
     uint8_t *out = (uint8_t *)r->data;
     int64_t at = 0;
     for (int64_t p = 0; p < np; p++) {
         if (ps[p].kind == 3) {
-            if (ps[p].n < 0 || ps[p].n > 255) mim_byte_fail(ps[p].n, at);
+            if (ps[p].n < 0 || ps[p].n > 255) mim_byte_fail(ps[p].n, at, NULL);
             out[at++] = (uint8_t)ps[p].n;
             continue;
         }
@@ -1526,7 +1526,7 @@ mim_val *mim_join_u8(mim_piece *ps, int64_t np) {
         else
             for (int64_t j = 0; j < len; j++) {
                 int64_t x = geti(xs, j);
-                if (x < 0 || x > 255) mim_byte_fail(x, at + j);
+                if (x < 0 || x > 255) mim_byte_fail(x, at + j, NULL);
                 out[at + j] = (uint8_t)x;
             }
         at += len;
@@ -1540,7 +1540,7 @@ void mim_bytes_into(mim_val *xs, uint8_t *dst) {
     int64_t len = dim_of(xs, 0);
     for (int64_t j = 0; j < len; j++) {
         int64_t x = geti(xs, j);
-        if (x < 0 || x > 255) mim_byte_fail(x, j);
+        if (x < 0 || x > 255) mim_byte_fail(x, j, NULL);
         dst[j] = (uint8_t)x;
     }
 }
@@ -1550,7 +1550,7 @@ void mim_bytes_into(mim_val *xs, uint8_t *dst) {
 void mim_bytes_part_into(mim_val *xs, int64_t at, int64_t n, uint8_t *dst) {
     for (int64_t j = 0; j < n; j++) {
         int64_t x = geti(xs, at + j);
-        if (x < 0 || x > 255) mim_byte_fail(x, j);
+        if (x < 0 || x > 255) mim_byte_fail(x, j, NULL);
         dst[j] = (uint8_t)x;
     }
 }
@@ -3433,8 +3433,8 @@ mim_val *mim_std_slice(mim_val *s, mim_val *from, mim_val *to) {
  * list stops the program, as reading it would */
 mim_val *mim_std___bytes_slice(mim_val *xs, mim_val *lo, mim_val *hi) {
     int64_t a = geti(lo, 0), b = geti(hi, 0), n = b > a ? b - a : 0, len = xs->len;
-    if (n > 0 && a < 0) mim_index_fail(xs, a);
-    if (n > 0 && b > len) mim_index_fail(xs, len);
+    if (n > 0 && a < 0) mim_index_fail(xs, a, NULL);
+    if (n > 0 && b > len) mim_index_fail(xs, len, NULL);
     mim_val *r = alloc(MIM_U8, 1, n);
     if (n == 0) return r;
     if (xs->dtype == MIM_U8) memcpy(r->data, xs->data + a, (size_t)n);
@@ -3447,7 +3447,7 @@ mim_val *mim_std___bytes_slice(mim_val *xs, mim_val *lo, mim_val *hi) {
  * own where it is read whole: the compiler checked the range), as bytes */
 mim_val *mim_bytes_part(mim_val *xs, int64_t at, int64_t n) {
     if (n < 0) n = 0;
-    if (n > 0 && (at < 0 || at + n > xs->len)) mim_index_fail(xs, at < 0 ? at : xs->len);
+    if (n > 0 && (at < 0 || at + n > xs->len)) mim_index_fail(xs, at < 0 ? at : xs->len, NULL);
     mim_val *r = alloc(MIM_U8, 1, n);
     if (n == 0) return r;
     if (xs->dtype == MIM_U8) memcpy(r->data, xs->data + at, (size_t)n);
@@ -3461,7 +3461,7 @@ mim_val *mim_bytes_part(mim_val *xs, int64_t at, int64_t n) {
  * list's own kind */
 mim_val *mim_list_part(mim_val *xs, int64_t at, int64_t n) {
     if (n < 0) n = 0;
-    if (n > 0 && (at < 0 || at + n > xs->len)) mim_index_fail(xs, at < 0 ? at : xs->len);
+    if (n > 0 && (at < 0 || at + n > xs->len)) mim_index_fail(xs, at < 0 ? at : xs->len, NULL);
     return slice(xs, n > 0 ? at : 0, n);
 }
 

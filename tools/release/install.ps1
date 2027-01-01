@@ -28,8 +28,18 @@ Get-ChildItem -Path $here -Recurse -File | Unblock-File
 
 $exe = Join-Path $here "mimic.exe"
 if (-not (Test-Path $exe)) { throw "no mimic.exe next to this script" }
-if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64" -and $env:PROCESSOR_ARCHITEW6432 -ne "AMD64") {
-    Write-Host "note: this mimic is for x86_64; on Arm it runs under Windows' x64 emulation"
+# which CPU this mimic.exe is for: the machine field of its PE header
+$head = New-Object byte[] 4096
+$f = [System.IO.File]::OpenRead($exe)
+try { $null = $f.Read($head, 0, $head.Length) } finally { $f.Close() }
+$pe = [BitConverter]::ToInt32($head, 0x3c)
+$arm = ([BitConverter]::ToUInt16($head, $pe + 4) -eq 0xAA64)
+$machine = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+try { if ((Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1).Architecture -eq 12) { $machine = "ARM64" } } catch { }
+if ($arm) {
+    if ($machine -ne "ARM64") { throw "this mimic is for Windows on Arm (arm64); use the windows-x86_64 package" }
+} elseif ($machine -eq "ARM64") {
+    Write-Host "note: this mimic is for x86_64; on Arm it runs under Windows' x64 emulation (the windows-arm64 package runs natively)"
 }
 
 # ---- an earlier mimic ------------------------------------------------------
