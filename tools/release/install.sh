@@ -39,10 +39,24 @@ fi
 [ -f "$here/mimic" ] || { echo "error: no mimic next to this script" >&2; exit 1; }
 
 # ---- what the system needs -------------------------------------------------
+# which CPU this mimic is for, from its header (Mach-O: the CPU type's low
+# byte at offset 4; ELF: the machine at offset 18)
+byte() { od -An -tx1 -j "$1" -N1 "$here/mimic" | tr -d ' \n'; }
+case "$os" in
+Darwin) case $(byte 4) in 07) built=x86_64 ;; *) built=arm64 ;; esac ;;
+*) case $(byte 18) in b7) built=aarch64 ;; *) built=x86_64 ;; esac ;;
+esac
 ok=1
 case "$os" in
 Darwin)
-    [ "$(uname -m)" = arm64 ] || { echo "error: this mimic is for Apple silicon (arm64)" >&2; exit 1; }
+    # (the machine's own: a terminal under Rosetta says x86_64 on Apple silicon)
+    machine=$(uname -m)
+    [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] && machine=arm64
+    if [ "$built" = x86_64 ]; then
+        [ "$machine" = x86_64 ] || echo "note: this mimic is for Intel Macs; on Apple silicon it runs under Rosetta (the macos-arm64 package runs natively)"
+    else
+        [ "$machine" = arm64 ] || { echo "error: this mimic is for Apple silicon (arm64); use the macos-x86_64 package" >&2; exit 1; }
+    fi
     if ! xcode-select -p >/dev/null 2>&1; then
         echo "needed: the Xcode Command Line Tools (the macOS SDK). Install them with:"
         echo "    xcode-select --install"
@@ -50,7 +64,8 @@ Darwin)
     fi
     ;;
 Linux)
-    [ "$(uname -m)" = x86_64 ] || { echo "error: this mimic is for x86_64 Linux" >&2; exit 1; }
+    want=$built
+    [ "$(uname -m)" = "$want" ] || { echo "error: this mimic is for $want Linux; this machine is $(uname -m)" >&2; exit 1; }
     glibc=$(ldd --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+$' || true)
     if [ -n "$glibc" ]; then
         major=${glibc%.*}
@@ -64,7 +79,7 @@ Linux)
         echo "needed for native Linux programs: a C compiler (cc) to link them. For example:"
         echo "    sudo apt install build-essential      # Ubuntu, Debian"
         echo "    sudo dnf install gcc                  # Fedora"
-        echo "(static programs, --target x86_64-linux, need nothing else)"
+        echo "(static programs, --target $want-linux, need nothing else)"
         ok=0
     fi
     ;;

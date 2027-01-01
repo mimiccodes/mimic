@@ -7,8 +7,11 @@ Download the file for your system below and unpack it. Then run the install scri
 | System | File | Install | Also needed |
 |---|---|---|---|
 | **Windows** x86_64 (10, 11) | `mimic-{v}-windows-x86_64.zip` | Double-click `install.cmd` | Nothing: Windows programs are linked with the MinGW-w64 inside `mimic`. |
+| **Windows** on Arm (11) | `mimic-{v}-windows-arm64.zip` | Double-click `install.cmd` | Nothing, as on x86_64. |
 | **macOS** Apple silicon | `mimic-{v}-macos-arm64.tar.gz` | `./install.sh` | The Xcode Command Line Tools (`xcode-select --install`), for the macOS SDK. |
+| **macOS** Intel | `mimic-{v}-macos-x86_64.tar.gz` | `./install.sh` | The Xcode Command Line Tools, as on Apple silicon. |
 | **Linux** x86_64 | `mimic-{v}-linux-x86_64.tar.gz` | `./install.sh` | glibc 2.28 or newer (Ubuntu 20.04, Debian 10, RHEL 8 or later) and a C compiler (`cc`) to link native programs. `--target x86_64-linux` needs nothing else. |
+| **Linux** arm64 | `mimic-{v}-linux-arm64.tar.gz` | `./install.sh` | As on x86_64: glibc 2.28 or newer and `cc`. `--target aarch64-linux` needs nothing else. |
 
 **On Windows, if double-clicking `install.cmd` does nothing** (some company PCs block scripts), open PowerShell in the unpacked folder and run:
 

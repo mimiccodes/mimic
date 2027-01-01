@@ -114,8 +114,11 @@ target() {
         if [ "$arch" = x86_64 ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ]; then
             arch=arm64
         fi
-        [ "$arch" = arm64 ] || fail "Mimic's macOS release is for Apple silicon; on an Intel Mac, build it from source (https://github.com/$REPO)"
-        printf 'macos-arm64'
+        case "$arch" in
+        arm64) printf 'macos-arm64' ;;
+        x86_64) printf 'macos-x86_64' ;;
+        *) fail "there is no macOS release for $arch; build it from source (https://github.com/$REPO)" ;;
+        esac
         ;;
     Linux)
         if ldd --version 2>&1 | grep -qi musl; then
@@ -123,6 +126,7 @@ target() {
         fi
         case "$arch" in
         x86_64 | amd64) printf 'linux-x86_64' ;;
+        aarch64 | arm64) printf 'linux-arm64' ;;
         *) fail "there is no Linux release for $arch yet; build it from source (https://github.com/$REPO)" ;;
         esac
         ;;
@@ -228,10 +232,11 @@ main() {
     else
         say "installing mimic $version ($t)"
     fi
-    fetch "$base/$name" "$tmp/$name" || fail "could not download $base/$name (is $version a release?)"
-    fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || fail "could not download the release's SHA256SUMS"
+    fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || fail "could not download the release's SHA256SUMS (is $version a release?)"
     want=$(grep " \*\{0,1\}$name\$" "$tmp/SHA256SUMS" | cut -d ' ' -f 1 | head -1)
-    [ -n "$want" ] || fail "$name is not listed in SHA256SUMS"
+    # (releases before 0.4.10 were for x86_64 Linux, Apple silicon and x86_64 Windows only)
+    [ -n "$want" ] || fail "$version has no $t build ($name is not in its SHA256SUMS); releases from 0.4.10 on have one"
+    fetch "$base/$name" "$tmp/$name" || fail "could not download $base/$name"
     have=$(sha256 "$tmp/$name")
     [ "$want" = "$have" ] || fail "the download does not match SHA256SUMS (got $have); nothing was installed"
     tar -xzf "$tmp/$name" -C "$tmp"
