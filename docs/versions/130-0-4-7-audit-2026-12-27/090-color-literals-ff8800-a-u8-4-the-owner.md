@@ -1,0 +1,1 @@
+| Color literals (`#ff8800`), a `[u8 × 4]` (the owner's decision of 2026-12-26) | Done | #518 (with #516): `#rgb #rgba #rrggbb #rrggbbaa` a `[u8 × 4]`, ÷255 floats where `[f32 × 4]`/`[f64 × 4]` is declared; `color::hex`, `color::rgba`; fixtures `run/swizzles`, `fail/color_digits`, `fail/color_letters`, `fail/panic_color_hex`; grammars mimiccodes/mimic-syntax#19, #21 |

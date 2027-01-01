@@ -1,0 +1,1 @@
+| Most of the program is "compiled by the old code generator", so `--copies` cannot look at it: every function returning a tuple, an `Option` or a `Result`, or taking a list of records | none | 0.4.12 (the old code generator retired) |

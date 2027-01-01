@@ -1,0 +1,1 @@
+| The prelude is parsed, resolved and checked again for every build | Done, and part moved | #592, #610, #615, #616, #617, #619, #620; what is left (the runtime prebuilt) to 0.4.10 with the build time |

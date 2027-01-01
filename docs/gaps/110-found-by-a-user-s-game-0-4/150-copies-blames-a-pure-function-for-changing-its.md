@@ -1,0 +1,1 @@
+| ✅ `--copies` blames a pure function for changing its arguments: "`pilot` changes argument 1 in place, so it copies it" for a `pilot(net, s)` that changes neither | none | 0.4.4: it says the function builds its result from the argument (reusing its memory when nothing else holds it), names the line doing so, calls deep, and why the value is still held here |

@@ -1,0 +1,1 @@
+| Only the LLVM target in use initialised; one context and target machine reused | Done | #617 (1.3–1.9 ms → 0.22–0.26 ms); one context and target machine per build was already the case (#610's parts each need their own) |

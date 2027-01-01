@@ -1,0 +1,1 @@
+| Packed records | Done | #512: fields of a sized type, and of any width, held as raw numbers as `i64` fields are, each write checked against the field's type, a `u64` field read unsigned; fixtures `run/packed_records`, `run/sized_odd_widths` |

@@ -1,0 +1,1 @@
+| ✅ `math::pi` without `()` is the function itself, and arithmetic on it passes the checker and stops the program when it runs ("arithmetic is not defined on records or lists of values") | write `math::pi()` | 0.4.4 (types everywhere); ✅ 0.4.4: E0401 when checking, with the fix `math::pi()` |

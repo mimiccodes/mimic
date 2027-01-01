@@ -1,0 +1,1 @@
+| `ui` colors given as text are an error (the owner's decision of 2026-12-28) | Done | #553: E0401, the literal `#888` or `color::hex(text)` suggested; fixtures `fail/ui_text_color`, `fail/ui_text_color_value` |

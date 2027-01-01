@@ -1,0 +1,1 @@
+| ✅ The `random` module is an ordered effect, so a function that draws a number no longer runs in parallel | a hand-written pure SplitMix64 | 0.4.4: `random::at(seed, i)` and `random::at_float`, pure, in parallel |

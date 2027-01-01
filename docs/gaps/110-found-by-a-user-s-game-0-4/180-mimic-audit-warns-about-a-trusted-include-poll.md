@@ -1,0 +1,1 @@
+| ✅ `mimic audit` warns about a trusted `include "poll.h"` (S06), but a C struct passed by pointer becomes a record only through a trusted header import: the safer hand-written block cannot declare `struct pollfd` | keep the trusted import (the warning stays) | 0.4.4: `struct pollfd { … }` in a hand-written block, with only its own functions |

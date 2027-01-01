@@ -1,0 +1,1 @@
+| Zip (an image's planes interleaved back into pixels) | Done | #463: `⍉ (flatten([r g b]) ⥊ [3 n]) ⍤ 0` (`⍤ 1`, a row a pixel); tutorial chapter 21; the zip half of the gaps row closed. No word of its own |

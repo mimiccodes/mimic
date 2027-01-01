@@ -1,0 +1,1 @@
+| No direct `bool` → number conversion | Done | `+/ mask` counts, `mask × 1.0` gives `[1.0 0.0 1.0]`, `(⍳ n == i) × 1.0` a one-hot vector; fixture `run/bool_as_number` added; marked ✅ with this audit |

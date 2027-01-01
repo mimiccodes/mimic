@@ -1,0 +1,1 @@
+| The GitHub runners report no hardware counters (`perf stat`: not supported on the probe's AMD EPYC 9V74), so counted-instruction targets are measured on the M3 or AWS only | the M3's `/usr/bin/time -l`, or an AWS run | 0.4.10 |

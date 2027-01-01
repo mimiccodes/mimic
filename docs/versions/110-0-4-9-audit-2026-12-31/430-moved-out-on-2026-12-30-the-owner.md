@@ -1,0 +1,1 @@
+| Moved out on 2026-12-30 (the owner's new steps): the build time and executable size to 0.4.10; `scale`'s and `filters`' clamped reads, `qoi`, `huffman`, `rle` and the small texts to 0.4.11 | Moved | By the owner's decision of 2026-12-30. On the way: executables 20–45% smaller (#591; hello world 191 → 90 KB on macOS arm64), a one-line program 7.5 s → 0.31 s (#592) |

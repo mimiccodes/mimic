@@ -1,0 +1,1 @@
+| Lists of 65 to 256 bytes each take a 288-byte block | Done | #530: classes 16 bytes apart to 256, then 320, 384, 448, 512, 640, 768, 896, 1024; `run/size_classes` covers every length to 300 elements and texts to 1,100 bytes; the runtime, `alloc_vec_fn` and `release_fn` changed together |

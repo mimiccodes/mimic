@@ -1,0 +1,1 @@
+| A release build split into parts made the runtime's static helpers (`expand`, `geti`, `reduce`) hidden globals, so a project C source defining the same name failed to link in release only (#591). Found reviewing 0.4.9, 2026-12-31 | ✅ the promoted names get a suffix of their own (golden `c_sources_share_names_with_the_runtime`) | 0.4.9 |

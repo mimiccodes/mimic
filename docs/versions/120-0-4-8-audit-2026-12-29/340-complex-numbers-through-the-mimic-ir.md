@@ -1,0 +1,1 @@
+| Complex numbers through the Mimic IR | Done, and part moved | The functions (#535, #557, `fft`'s `main`) and maps over them fused (#565). Moved to 0.4.10 (2026-12-29): such a map as the IR's own map writing over a list held once, and vectorised (it is the old path's fused loop, embedded) |

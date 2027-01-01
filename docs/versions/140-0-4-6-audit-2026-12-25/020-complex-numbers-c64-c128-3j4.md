@@ -1,0 +1,1 @@
+| Complex numbers (`c64`, `c128`, `3j4`) | Done | #487: a pair of floats in registers, lists stored flat; arithmetic, `==`, `math::re im conj abs arg complex cis exp sqrt`; ordering one is E0407; fixtures `run/complex_numbers`, `run/complex_lists`, `fail/complex_order`, `fail/complex_order_list`, `fail/complex_abs_list`, `fail/complex_real_param` |

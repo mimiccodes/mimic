@@ -1,0 +1,1 @@
+| `∧/` of a list of lists of truth values | Done | #513: lists of rows written out work row by row in arithmetic, comparisons with a number and every fold, `all`/`any` included; `["a" "b"] == "a"` compares each text; fixture `run/reduce_rows` |

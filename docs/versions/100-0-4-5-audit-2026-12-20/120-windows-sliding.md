@@ -1,0 +1,1 @@
+| `↕` (windows, `sliding`) | Done | #464: `xs ↕ n ¨ f` never makes the windows (a moving sum over 20 M numbers: 0.52 G instructions, 0.47 G written with indices); fixtures `run/glyph_sliding`, `fail/glyph_sliding_float` |

@@ -1,0 +1,1 @@
+| Matrices are typed only at run time: a function cannot declare that it takes one | keep a flat list and its dimensions | ✅ 0.4.6: `[f64 × _ × _]`, `[i64 × 3 × 3]` (one `×` per dimension, `_` for one not known), the type of what `⥊`, `⍉`, `⊠`, `⌹` and `linalg::` make (`tests/fixtures/run/shaped_params.mim`, `run/shaped_linalg.mim`, `fail/shaped_*`) |

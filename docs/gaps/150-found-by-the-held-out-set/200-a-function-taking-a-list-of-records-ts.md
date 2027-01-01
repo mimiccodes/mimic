@@ -1,0 +1,1 @@
+| A function taking a list of records (`ts: [Tensor]`) stays outside the IR (a list of records is not one of its types), so it gets none of 0.4.2's release-at-last-use (reported by a user) | ✅ lists of records and of tuples are IR lists (moved and released as any list; reading an element is still the old path's) | 0.4.4 |

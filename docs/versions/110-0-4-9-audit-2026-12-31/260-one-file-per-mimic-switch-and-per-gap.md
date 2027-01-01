@@ -1,0 +1,1 @@
+| One file per `MIMIC_*` switch and per gap entry; the changelog check refusing two fragments that set the same gap row | Partly | Switches done (#602); the refusal of two fragments setting one row done (#623); a file per gap entry not built |

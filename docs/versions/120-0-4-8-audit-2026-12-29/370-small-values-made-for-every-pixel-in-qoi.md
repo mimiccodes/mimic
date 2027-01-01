@@ -1,0 +1,1 @@
+| Small values made for every pixel in `qoi` and element writes on the generic path in `huffman` | Moved (`qoi`); Done (`huffman`) | `qoi` to 0.4.9 (the item above), with the numbers of the last day; `huffman` closed with its numbers, as in the first table |

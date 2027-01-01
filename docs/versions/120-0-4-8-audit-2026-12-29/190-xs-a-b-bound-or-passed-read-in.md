@@ -1,0 +1,1 @@
+| `xs[a ‥ b]` bound or passed read in place, and writes into a slice (the indexing row) | Done | #575, #576 (the slices item above); a write into a list sharing its elements with another copies the whole list, which only option A (0.4.10) would avoid |

@@ -1,0 +1,1 @@
+| A function's name where a record was meant (`if k == 0 { run } else { now }` in a function returning `R`) passed `mimic check` and stopped the program when it ran, under `mimic test` with only `index: got unit value ()` | ✅ E0401 at the name: a function where the declared result is a value, as a branch, a `match` arm or a `return` | 0.4.3 |

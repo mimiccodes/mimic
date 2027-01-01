@@ -1,0 +1,1 @@
+| `⌺` (stencil) | Done | #464: a list's `k` neighbours, a list of rows' `k×k`, a read past an edge taking the edge's element; fixtures `run/glyph_stencil`, `fail/glyph_stencil_size_only`. A fill other than the edge's element, `xs ⌺ (k, f, fill)`, as the shifts' `(n, fill)` (#476); fixtures `run/glyph_stencil_fill`, `fail/glyph_stencil_fill_type` |

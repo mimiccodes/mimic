@@ -1,0 +1,1 @@
+| `brainf` and `regex` are 7.9% and 6.5% below the 0.4.8 release's instructions on one core, short of the 0.4.9 target of 10% (`vm` −38.9%; M3 Pro, 2026-12-31); moved by the owner's decision of 2026-12-31, a study of the cause first | none | 0.4.10 |

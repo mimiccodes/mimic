@@ -1,0 +1,1 @@
+| `data = push(data, b)` in a loop over bytes is quadratic (found writing `bench/deflate`) | Done | #511: a `u8` pushed keeps the list bytes, through the IR in place: 80,000 pushes 748 M → 21 M instructions; fixture `run/push_byte_typed`. An `i64` pushed: a new row, 0.4.8 |

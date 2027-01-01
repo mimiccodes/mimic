@@ -1,0 +1,1 @@
+| `⊠` on mid-size float products keeps about 1.5 of 4 cores busy | none | ✅ 0.4.6: the kernel splits rows as well as 8-column panels when the panels are too few (a 16-column product used 2 cores), and a parallel pass wakes only the threads it has chunks for; bench `backprop` |

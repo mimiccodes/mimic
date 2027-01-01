@@ -1,0 +1,1 @@
+| A small fixed list as working state (`chacha20`) | Done, and part moved | #574: the start list on the stack, the state's copy in a stack block of its own, no record made for the rounds: 425 → 370 M instructions; #530: 501 → 423 M. Moved to 0.4.10 with the runtime's step arena (2026-12-29): the 64 numbers made for each block |

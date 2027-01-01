@@ -1,0 +1,1 @@
+| `mimic fmt --glyphs` leaves code in comments (between backticks) in word form | ✅ 0.4.5: the code between backticks in a comment is respelled with the file, both ways (code that does not lex stays as written): golden test `fmt_command`, unit test `code_in_comments` (crates/mimic-syntax/src/format.rs) | 0.4.5 |

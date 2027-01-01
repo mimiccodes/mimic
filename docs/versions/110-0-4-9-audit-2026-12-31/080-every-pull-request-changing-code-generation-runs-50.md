@@ -1,0 +1,1 @@
+| Every pull request changing code generation runs 50 random programs | Done | #589: a pull request touching `crates/`, `runtime/`, `tools/fuzz.py` or the workflow runs 50 programs on Linux and macOS, six ways each (with `--verify-opt` since #614), its run's id as the seed; e.g. run 52872423287 on #618 |

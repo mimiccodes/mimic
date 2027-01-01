@@ -1,0 +1,1 @@
+| `flatten` of any list typed | Done | Lists of numbers and of bytes (#284, #285); of texts, records and lists of a known type in 0.4.4, their references appended in place (a million lists of words: 2.57 G → 0.48 G instructions) |

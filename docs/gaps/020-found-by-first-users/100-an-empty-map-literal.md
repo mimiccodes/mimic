@@ -1,0 +1,1 @@
+| An empty map literal | ✅ `[:]` |

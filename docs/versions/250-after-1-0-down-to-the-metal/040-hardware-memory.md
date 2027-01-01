@@ -1,0 +1,1 @@
+| **Hardware memory** | `volatile` reads and writes; memory ordering on atomics (relaxed, acquire, release, sequentially consistent); fences; memory-mapped device registers as records with exact layout (bit fields from 0.4.7). | A device driver for a virtual network card in Mimic |

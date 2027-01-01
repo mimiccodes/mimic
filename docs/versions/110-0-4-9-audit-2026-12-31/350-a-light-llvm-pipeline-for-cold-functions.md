@@ -1,0 +1,1 @@
+| A light LLVM pipeline for cold functions | Done | #615: functions that run once get `sroa,early-cse,simplifycfg,instcombine,simplifycfg`; one-line release build 1,810 → 1,524 M compiler instructions (−16%), `paths` −9%, `json` −5% (`MIMIC_COLD_LIGHT=0`) |

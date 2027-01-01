@@ -1,0 +1,1 @@
+| The runtime's step arena (the owner's decision of 2026-12-29) | Moved | To 0.4.10, built there (approved by the owner, 2026-12-30: everything that gives a gain is built by 0.4.13, even a small one) |

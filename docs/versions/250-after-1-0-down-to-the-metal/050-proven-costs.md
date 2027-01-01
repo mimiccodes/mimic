@@ -1,0 +1,1 @@
+| **Proven costs** | A function can require that it never allocates, never frees, never blocks and never waits (`nogc`-like, as properties the compiler proves, not hopes), so it can run in an interrupt or a real-time loop; a large release deferred instead of cascading. | The interrupt path of the driver above, proven free of allocation and blocking |

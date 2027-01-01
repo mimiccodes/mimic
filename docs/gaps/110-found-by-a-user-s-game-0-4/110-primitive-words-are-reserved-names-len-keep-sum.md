@@ -1,0 +1,1 @@
+| ✅ Primitive words are reserved names: `len`, `keep`, `sum`, `take`, `range`, `max` (E0214), and `keep` and `len` are hard to avoid | other names | kept reserved (the owner's decision, 2026-11-29: a word reads the same in every place, words and glyphs alike); 0.4.4: E0214 suggests free names (`sum_`, `sums`) |

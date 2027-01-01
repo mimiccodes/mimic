@@ -1,0 +1,1 @@
+| `enum` values: `c::GREEN` | ✅ |

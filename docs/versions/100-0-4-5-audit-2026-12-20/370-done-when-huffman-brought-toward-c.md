@@ -1,0 +1,1 @@
+| Done when: `huffman` brought toward C | Done | #457: a function ending in text pieces appended straight into a join: `huffman` 127 → 87 M instructions (C 36 M), −17 to −19% on every system, about 2.1× C (was 2.5×); `aho` −31 to −41%, `kmp` −21 to −35% (run 50558325821). Left: the decoder's step reads its lists' headers again at every bit |

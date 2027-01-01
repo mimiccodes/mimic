@@ -1,0 +1,1 @@
+| The HTTP server as fast as C's | ✅ the event loop's lock: socket waits register, fire and close outside it (the lock only guards the timer heap); the server went from 1.7–1.9× C to 1.10× C on the M3 Pro. What is left is mostly the system calls of each wait (duplicating the descriptor, kevent/epoll, reading the socket's timeout) | 0.3.14 |

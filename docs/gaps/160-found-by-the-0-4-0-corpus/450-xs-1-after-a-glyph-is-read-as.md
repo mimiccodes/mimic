@@ -1,0 +1,1 @@
+| `xs ↓ -1`: after a glyph, `-` is read as subtraction, so a negative number needs `¯1` | ✅ 0.4.5: where an operand starts (after a glyph), `-` is its sign: `xs ↓ -1`, `⌽ -xs` (`tests/fixtures/run/sign_after_glyph.mim`, `fail/sign_after_glyph_alone.mim`) | 0.4.5 |

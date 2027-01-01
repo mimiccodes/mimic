@@ -1,0 +1,1 @@
+| `∊` against a character range or a literal set compiled to comparisons | Done | #464: `x ∊ (lo ‥ hi)` two comparisons, `x ∊ [a b c]` one per number up to 16 (LLVM makes a bit test or a table); fixture `run/glyph_in_set`. A range needs its parentheses and ends before its second bound, as `‥` does everywhere: `c ∊ (`a` ‥ `{`)`, not the row's `c ∊ `a`‥`z`` |

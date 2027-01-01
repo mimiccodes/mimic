@@ -1,0 +1,1 @@
+| `ui` colors as `[u8 × 4]`, text with a warning (the owner's decision of 2026-12-26) | Done (the 0.4.7 half) | #518 (with #516): `color:`/`background:` are `[u8 × 4]`, `#0000` the theme's; text still works with a warning (E0401), an error in 0.4.8 (a new row); `ui` 554 M instructions against 0.4.6's 552 M (macOS runner) |

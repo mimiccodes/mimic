@@ -1,0 +1,1 @@
+| Each with a word and a digraph | Done | #454 (`glyphs::PRIMS`: `mimic glyphs`, `mimic man`, `mimic fmt`, the LSP and the lexer), the words and digraphs approved by the owner 2026-12-20; the editors' grammars (mimiccodes/mimic-syntax#12, in `editors/syntax`); fixture `run/glyphs_vs_words`; tutorial chapter 21 |

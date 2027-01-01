@@ -1,0 +1,1 @@
+| ✅ `sort_by(xs, key, descending: true)` reverses the order of equal keys; the manual promises a stable order only ascending | sort by the negated key, ascending | 0.4.3; moved to 0.4.4 (2026-11-27, with the owner's approval); ✅ 0.4.4: sorted from the end and turned round, equal keys in their order |

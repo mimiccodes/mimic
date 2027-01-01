@@ -1,0 +1,1 @@
+| Done when: `qoi`'s `flush` kept in registers | Done | #456: an `if` of short lists of numbers a value in registers, its length beside its numbers (`Change::Short`): `qoi` 685 → 552 M instructions; #460: appends onto a list in registers checked for room once (557 → 519 M; C 291 M); fixtures `run/short_choice_append`, `run/reg_fill` |

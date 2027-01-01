@@ -1,0 +1,1 @@
+| [`mimic-syntax`](https://github.com/mimiccodes/mimic-syntax) | `editors/syntax` | TextMate grammars for `.mim` and `.mnet`, the tree-sitter grammar, and the samples GitHub Linguist needs. Used by VS Code, by other editors and, once Mimic is used widely enough, by GitHub itself. |

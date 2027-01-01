@@ -1,0 +1,1 @@
+| **Many cores, many machines** | Per-core sharding and message passing as a library, with lock-free queues between cores; work spread over machines with the same `¨` (moved from 0.8's streaming). | A sharded hash map scales with cores on a 64-core machine |

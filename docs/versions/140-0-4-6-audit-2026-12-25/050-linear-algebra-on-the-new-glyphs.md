@@ -1,0 +1,1 @@
+| Linear algebra on the new glyphs | Done | #494 (`linalg::lu lu_solve qr cholesky det inv solve`, `⌹` on the LU kernel, typed results), #497 (LU by blocks of 8 columns, 2 MB pages), #500 (`⊠` with a transposed operand read in place); fixtures `run/linalg_lu_qr`, `run/linalg_typed`, `run/matmul_transposed`, `fail/linalg_not_square`, `fail/linalg_singular` |

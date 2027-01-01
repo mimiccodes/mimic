@@ -1,0 +1,1 @@
+| `0.0 ⥊ [n]` through the runtime's general reshape | Done | #468: `x ⥊ [n]` of a number or truth value is one call, `mim_fill`; the row's loop 6.2 G → 0.46 G instructions; fixture `run/fill_scalar` |

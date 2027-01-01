@@ -1,0 +1,1 @@
+| Done when: a PNG reader, its chunks in bit syntax, its pixels inflated | Done | #512: `run/bits_png`, a PNG written (chunks with CRC-32, IDAT from `compress::zlib`) and read back: its signature and chunks matched in bit syntax, each CRC checked, the IDAT inflated by `compress::unzlib`, the filter bytes stripped, the pixels printed |

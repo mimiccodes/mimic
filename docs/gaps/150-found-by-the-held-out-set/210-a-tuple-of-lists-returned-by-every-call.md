@@ -1,0 +1,1 @@
+| A tuple of lists returned by every call (`let (d1, q1) = visit(walls, n, dist, queue, r - 1, c, d)` in a breadth-first search, `find` returning `(parents, root)`) was made and freed each time | ✅ returned as its parts where the caller takes it apart (`bfsgrid` 1.3 s → 0.45 s, `unionfind` 2×) | 0.4.3 |

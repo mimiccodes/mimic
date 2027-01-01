@@ -1,0 +1,1 @@
+| The runtime shipped already optimized | Not done | Release builds link the runtime's bitcode (#591), its hash made when the compiler is built, but the runtime is still compiled from source at the first build (the gap row naming 0.4.10, a prebuilt archive) |

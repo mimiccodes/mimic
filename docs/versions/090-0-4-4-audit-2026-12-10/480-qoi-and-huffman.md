@@ -1,0 +1,1 @@
+| `qoi` and `huffman` | Moved | To 0.4.5, approved by the owner 2026-12-18: `huffman`'s speed, beside `qoi`'s (moved there 2026-12-01). `qoi` copies nothing; its speed moved to 0.4.5 (approved 2026-12-01). `huffman` profiled: its byte counts (48%) counted in one pass, 225 M → 126 M instructions (C 36 M); what is left is recorded in the gaps row |

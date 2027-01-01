@@ -1,0 +1,1 @@
+| **Verification** | Contracts and properties proven, not only tested, for the code that must not fail: memory safety of `unsafe` blocks, the rules of the proven-costs step, ordering of atomics. | The driver and the scheduler examples proven |

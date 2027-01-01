@@ -1,0 +1,1 @@
+| A function that takes or gives a single `f32` stays on the old code generator | Done | #554: an `f32` value of its own in the IR, rounded at each step; an `f32` given where an `f64` is wanted is widened (it stopped the compiler with invalid LLVM IR); fixture `run/ir_f32` |

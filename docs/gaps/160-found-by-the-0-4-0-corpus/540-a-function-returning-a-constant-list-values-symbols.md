@@ -1,0 +1,1 @@
+| A function returning a constant list (`values()`, `symbols()` in `roman`) builds it again on every call; with the string grown a piece at a time, `roman` is 13× C | ✅ a list of literals is built once and shared (a change to it copies): `roman` 3.2 s → 1.5 s of CPU on macOS; what is left is the string grown a piece at a time | 0.4.1; 0.4.15 (a string builder) |

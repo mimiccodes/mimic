@@ -1,0 +1,1 @@
+| The tree-sitter grammar reads `test` as the keyword of a test block wherever it appears, where the compiler takes it as a name (a parameter `test`, called as `test(x)` inside an `if`, did not parse in editors: found by a fixture) | ✅ `test` is a keyword only before a test's name, as for the compiler (mimic-syntax #11) | 0.4.4 |

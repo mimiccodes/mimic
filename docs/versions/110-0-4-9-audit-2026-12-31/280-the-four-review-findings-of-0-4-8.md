@@ -1,0 +1,1 @@
+| The four review findings of 0.4.8 | Done | #611: fixtures `run/pop_size_edge`, `fail/panic_take_count_min`, `run/slice_range_sum` (E0215 warning), `llvm/keep_sum_map`; one more bug found writing them (`MIMIC_IR=0` only, a gap row for 0.4.10) |

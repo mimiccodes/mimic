@@ -1,0 +1,1 @@
+| Range analysis removes the checks it can prove unneeded | Done | #267 (checks proven away or made once before the loop; `knapsack` 0.80 → 0.38 s), #291 (each list's range for the whole program; `gauss`), #296 (parameters' ranges), #317 (`lo ‥ hi`), #366 and #367 (a neighbour map's middle without edge tests) |

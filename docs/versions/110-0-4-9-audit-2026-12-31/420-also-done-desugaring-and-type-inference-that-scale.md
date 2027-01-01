@@ -1,0 +1,1 @@
+| Also done: desugaring and type inference that scale | Done | #598 (desugaring copies only the functions it may specialise: 976 → 830 M on 19,000 lines), #600 (type inference: 40k lines 27.0 G → 4.13 G; the 0.4.10 target of linear compile time) |

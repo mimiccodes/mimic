@@ -1,0 +1,1 @@
+| A guarded `match` arm building the matched variant again: no node reuse in the IR | Done | #468: such an arm lowers to `Op::With`, written into the matched node when it is held once; 200,000 tree inserts 3.92 G (old path) and 7.63 G (IR without reuse) → 1.03 G instructions; fixture `run/ir_match_guard_tree` |

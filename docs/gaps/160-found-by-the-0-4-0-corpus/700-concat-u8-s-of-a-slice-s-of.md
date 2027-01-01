@@ -1,0 +1,1 @@
+| `concat(⍬[u8], s)` of a slice `s` of a `[u8]` gives a list that is not bytes (`compress::unzlib` refuses it), found writing the PNG reader | declare it: `let all: [u8] = concat(a, s)` | ✅ 0.4.7: a slice of bytes is bytes (`__bytes_slice`) |
