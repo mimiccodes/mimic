@@ -4,6 +4,7 @@ Every decision of the owner for stage 0.4, newest first, each with the row of [v
 
 ## Stage 0.4
 
+- **2027-01-01** Chains made parallel, a study first: associative recurrences as parallel scans, two-dimensional dynamic programs by anti-diagonals, state machines over long texts run per chunk from every start state. [0.4.11](versions.md#step-0-4-11)
 - **2027-01-01** Proofs: contracts proven when compiling by an SMT solver, with no proof written by hand, as a research item alongside 0.5 (into the language in 0.12.0 if its prototype shows the gain); the compiler's own proven facts for speed stay in 0.4.11 and 0.4.12; proofs written by hand (dependent types, tactics) not planned, an opt-in later only if users ask. [0.5](versions.md#05--one-gpu-layer-and-vulkan)
 - **2026-12-30** Steps added: 0.4.10 build time and every platform, 0.4.11 loops and checks, 0.4.12 one IR, 0.4.16 tools and editors; the steps planned before renumbered (0.4.10 → 0.4.13, 0.4.11 → 0.4.14, 0.4.12 → 0.4.15, 0.4.13 → 0.4.17, the stage's last). [Stage 0.4](versions.md#04--fast-by-default-and-a-richer-vocabulary)
 - **2026-12-30** Items inside each step done in the order they depend on each other; every item with a measurable "done when"; this file kept with every decision dated. [Stage 0.4](versions.md#04--fast-by-default-and-a-richer-vocabulary)
