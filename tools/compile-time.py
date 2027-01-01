@@ -172,7 +172,7 @@ def main():
         sys.exit("valgrind is needed (it counts the instructions)")
     old, new = os.path.abspath(a.old), os.path.abspath(a.new)
     work = Path(tempfile.mkdtemp(prefix="mimic-compile-time-"))
-    timed = has_timings(old) and has_timings(new)
+    timed = {old: has_timings(old), new: has_timings(new)}
     homes = {old: work / "home-old", new: work / "home-new"}
     todo = cases(work)
     # caches warmed (prelude, runtime), uncounted
@@ -185,19 +185,25 @@ def main():
     # program on one; each compiler has its cache, each program its output)
     jobs = [(c, i) for i in range(len(todo)) for c in (old, new)]
     with concurrent.futures.ThreadPoolExecutor(max(1, os.cpu_count() or 1)) as pool:
-        futs = {(c, i): pool.submit(count, c, todo[i][1], work, homes[c], timed, f"{'old' if c == old else 'new'}{i}") for c, i in jobs}
+        futs = {(c, i): pool.submit(count, c, todo[i][1], work, homes[c], timed[c], f"{'old' if c == old else 'new'}{i}") for c, i in jobs}
         counted = {k: f.result() for k, f in futs.items()}
-    lines = [f"## Compile time (instructions, {'per phase' if timed else 'whole runs: the old compiler has no --timings'})", ""]
+    lines = [f"## Compile time (instructions, {'per phase' if all(timed.values()) else 'whole runs: the old compiler has no --timings'})", ""]
     lines += ["| run | phase | before | after | change |", "|---|---|---:|---:|---:|"]
     failed = []
     for i, (label, _) in enumerate(todo):
         o, n = counted[(old, i)], counted[(new, i)]
         oi, ni = inclusive(o), inclusive(n)
-        if [r[0] for r in oi] != [r[0] for r in ni]:
-            # (phases added or renamed: the whole run only)
-            oi, ni = [], []
         ot, nt = sum(r[2] for r in o), sum(r[2] for r in n)
+        if [r[0] for r in oi] != [r[0] for r in ni]:
+            # (phases added or renamed, or none before: the whole run
+            # judged, the new compiler's phases shown)
+            for name, nv, sub in ni if len(ni) > 1 else []:
+                shown = f"&nbsp;&nbsp;{name}" if sub else name
+                lines.append(f"| {label} | {shown} | | {nv / 1e6:.2f} M | |")
+            oi, ni = [], []
         for (name, ov, sub), (_, nv, _) in zip(oi, ni):
+            if name == "whole run":
+                continue
             ch = (nv / ov - 1) * 100 if ov else 0.0
             # (not what runs after the last phase: freeing, on another thread, races the exit)
             gated = ov >= a.floor and ov >= 0.02 * ot and name != "exit"
