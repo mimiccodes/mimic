@@ -31,6 +31,9 @@ unicode-width.workspace = true
 lsp-server.workspace = true
 lsp-types.workspace = true
 blake3.workspace = true
+# the runtime archive (rtpack.rs)
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
 
 [build-dependencies]
 blake3.workspace = true

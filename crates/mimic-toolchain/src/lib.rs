@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn mimic_llvm_names(kind: c_int, cb: extern "C" fn(*const c_char, *const c_char, *mut std::ffi::c_void), ud: *mut std::ffi::c_void);
     fn mimic_llvm_triple(input: *const c_char, out: *mut c_char, outlen: usize);
     fn mimic_cpu_valid(triple: *const c_char, cpu: *const c_char) -> c_int;
+    fn mimic_cpu_has(triple: *const c_char, cpu: *const c_char, features: *const c_char, want: *const c_char) -> c_int;
     fn mimic_clang_main(argc: c_int, argv: *const *mut c_char, self_path: *const c_char) -> c_int;
     fn mimic_sha256(data: *const u8, n: usize, out: *mut u8) -> c_int;
     fn mimic_tbd_exports(
@@ -251,6 +252,18 @@ pub fn llvm_triple(input: &str) -> Triple {
 pub fn cpu_valid(triple: &str, cpu: &str) -> Option<bool> {
     let (t, c) = (CString::new(triple).ok()?, CString::new(cpu).ok()?);
     match unsafe { mimic_cpu_valid(t.as_ptr(), c.as_ptr()) } {
+        -1 => None,
+        v => Some(v == 1),
+    }
+}
+
+/// Whether LLVM's model of `cpu` with `features` (as a target machine is
+/// made for them) has every feature `want` names (`+crc,+lse`); `None`
+/// when LLVM has no backend for the triple (or this mimic has no shim).
+pub fn cpu_has(triple: &str, cpu: &str, features: &str, want: &str) -> Option<bool> {
+    let cs = |s: &str| CString::new(s).ok();
+    let (t, c, f, w) = (cs(triple)?, cs(cpu)?, cs(features)?, cs(want)?);
+    match unsafe { mimic_cpu_has(t.as_ptr(), c.as_ptr(), f.as_ptr(), w.as_ptr()) } {
         -1 => None,
         v => Some(v == 1),
     }

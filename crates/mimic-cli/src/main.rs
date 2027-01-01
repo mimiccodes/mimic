@@ -23,6 +23,7 @@ mod nettools;
 mod profile;
 mod repl;
 mod report;
+mod rtpack;
 mod targets;
 mod toolchain;
 mod upgrade;
@@ -599,6 +600,18 @@ fn main() -> ExitCode {
         }
         if mimic_toolchain::LLD_FLAVOURS.contains(&tool) {
             return ExitCode::from(mimic_toolchain::lld_main(&argv[1..]).clamp(0, 255) as u8);
+        }
+        // the runtime archive shipped next to `mimic` (rtpack.rs), made by
+        // the release and CI workflows after the build
+        if tool == "runtime-archive" {
+            let out = argv.get(2).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(rtpack::FILE));
+            return match driver::runtime_archive(&out) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            };
         }
     }
     let cli = Cli::parse();
