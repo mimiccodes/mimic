@@ -1,2 +1,2 @@
-par-infer-0410 dev c7a.4xlarge MIMIC_PAR_INFER=1
-# 0.4.10 parallel checking (par-check-0410, par-infer-0410) against dev: 1-16 threads
+par-check2-0410 dev c7a.4xlarge
+# 0.4.10 parallel checking (par-check2-0410: parallel inference on by default, lexing in parts, ids remapped, look-ahead rounds) against dev: 1-16 threads
