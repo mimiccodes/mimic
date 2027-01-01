@@ -610,6 +610,49 @@ pub struct LinkJob<'a> {
     pub search: Vec<PathBuf>,
     pub libs: Vec<String>,
     pub debug: bool,
+    /// Link with a faster linker where the system's is slow (debug builds
+    /// on Linux: mold when installed, else the embedded LLD).
+    pub fast_linker: bool,
+}
+
+/// The flags that make the system's compiler driver link with a faster
+/// linker: mold when it is installed, else the LLD inside this binary (as
+/// `ld.lld`, a link to it in the cache, found through `-B`); `None` when
+/// neither is there. Once per process.
+fn fast_linker_flags() -> Option<&'static [String]> {
+    static FLAGS: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    FLAGS
+        .get_or_init(|| {
+            let on_path = |exe: &str| std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(exe).is_file()));
+            if on_path("mold") {
+                return Some(vec!["-fuse-ld=mold".to_string()]);
+            }
+            if !mimic_toolchain::EMBEDDED {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                let dir = libc_cache().join("ld");
+                let link = dir.join("ld.lld");
+                let me = self_exe();
+                if std::fs::read_link(&link).ok().as_deref() != Some(me.as_path()) {
+                    std::fs::create_dir_all(&dir).ok()?;
+                    let tmp = dir.join(format!("ld.lld.{}", std::process::id()));
+                    let _ = std::fs::remove_file(&tmp);
+                    std::os::unix::fs::symlink(&me, &tmp).ok()?;
+                    std::fs::rename(&tmp, &link).ok()?;
+                }
+                Some(vec![format!("-B{}/", dir.display()), "-fuse-ld=lld".to_string()])
+            }
+            #[cfg(not(unix))]
+            None
+        })
+        .as_deref()
+}
+
+/// Whether `job` is linked with the faster linker (fast_linker_flags).
+pub fn uses_fast_linker(tc: &Toolchain, target: &Target, job: &LinkJob) -> bool {
+    job.fast_linker && matches!(tc, Toolchain::System) && target.os == "linux" && fast_linker_flags().is_some()
 }
 
 /// The command that links `job` for `target`.
@@ -720,7 +763,23 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
         Toolchain::System => {
             // linked by the system compiler driver, which knows its C library
             let mut c = Command::new("cc");
-            c.args(job.objects).arg("-o").arg(job.output);
+            if uses_fast_linker(tc, target, job) {
+                c.args(fast_linker_flags().unwrap_or_default());
+            }
+            // many objects (machine code cached per function) through a
+            // file of arguments: a command line has a limit
+            let listed = (job.objects.len() > 64)
+                .then(|| {
+                    let rsp = PathBuf::from(format!("{}.objects", job.output.display()));
+                    let text: String = job.objects.iter().map(|o| format!("\"{}\"\n", o.display().to_string().replace('\\', "\\\\").replace('"', "\\\""))).collect();
+                    std::fs::write(&rsp, text).ok().map(|_| rsp)
+                })
+                .flatten();
+            match &listed {
+                Some(rsp) => c.arg(format!("@{}", rsp.display())),
+                None => c.args(job.objects),
+            };
+            c.arg("-o").arg(job.output);
             for s in &job.search {
                 c.arg(format!("-L{}", s.display()));
             }

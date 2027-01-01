@@ -338,6 +338,14 @@ of compiling it again, which takes a fraction of a second. A debug build
 (`mimic run`'s default) of a small program takes a fifth of a second;
 a release build optimises more and takes a few.
 
+When something did change, a debug build still compiles only what changed:
+it keeps the machine code of each small group of functions in
+`~/.mimic/cache/objects`, and the next build takes every group whose code is
+the same from there. Edit one function of a large program and the next
+`mimic run` compiles that function's group, not the program (`--timings`,
+below, says how many were compiled and reused). `mimic clean` empties the
+cache; it also forgets what builds have not used for a month.
+
 `mimic run --watch` builds and runs the program, then waits: each time you
 save one of its files, it stops the program if it is still running, builds
 it again and runs it again. A compile error is shown and the watch goes on,

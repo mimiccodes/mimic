@@ -40,6 +40,7 @@
 | `mimic update [library]` | Move every installed library, or one, to the newest commit of its branch; libraries installed at a tag or commit stay. |
 | `mimic uninstall <library>` | Remove an installed library (`ai`, or `ai@v1.2.0`). |
 | `mimic glyphs` | Print the glyph ↔ word ↔ digraph table. |
+| `mimic clean` | Delete what builds keep in the cache (`~/.mimic/cache`): the machine code kept per function (`objects`, see [Profiles](#profiles)) and the programs `mimic run file.mim` built (`run`). The next build makes them again. |
 | `mimic targets [--cpus ARCH] [--features ARCH] [--check TARGET] [--json]` | List what the linked LLVM can target (architectures, OSes, environments, code generators) and which targets build complete executables. See [targets.md](targets.md). |
 | `mimic cc …`, `mimic c++ …` | The embedded Clang C/C++ compiler. |
 | `mimic ld.lld …`, `mimic ld64.lld …`, `mimic lld-link …`, `mimic wasm-ld …` | The embedded LLD linker, in its ELF, Mach-O, COFF and WebAssembly flavours. |
@@ -58,6 +59,8 @@ In a folder whose `mim.mim` declares `workspace { members = [...] }` and no proj
 * **`mimic build` produces the fastest binary by default** (the release profile). It uses `opt = 3`, the host CPU's full instruction set for both the program and the runtime, the runtime optimised together with the program (its LLVM bitcode linked in first: only what the program reaches is kept, and its small functions inline into the program's code), and interaction nets for parallelism. Pass `--debug` for a debug build, which also carries debug information (DWARF) for debuggers such as lldb and gdb: breakpoints on `.mim` lines, stepping, numeric parameters and `let`s, backtraces with file and line.
 * **`mimic run` defaults to `--debug`**, for fast compiles, the memory check (a freed value used again stops the program) and the leak check at exit. Pass `--release` to run the fast build.
 * **`--debug`** builds at `opt = 0`, includes debug info, and checks for leaks at exit.
+* **Machine code kept per function** (`--debug` builds and `mimic run`, for this machine): the program's code is cut into small parts, a few functions each (a large function alone), and each part's machine code kept in `~/.mimic/cache/objects` under a hash of its code (with the target, the CPU and the compiler), so the next build compiles only the parts whose code changed and takes the rest from the cache; `--timings` says how many (`machine code 1 compiled (main::scale), 240 reused`). A change that moves lines moves the line numbers the debug information gives the functions after it in the same file, so those are compiled again too; a change on the same lines, or in another file, compiles its own function's part alone. The cache keeps what a build used in the last 30 days, 2 GB at most (the least recently used go first); `mimic clean` empties it. `MIMIC_DEBUG_DISABLE=object-cache` turns it off (every function compiled each time).
+* **A faster linker for debug builds on Linux**: mold when it is installed, else the LLD inside `mimic` (through the system's `cc`, as `-fuse-ld=lld`); if it fails, the system's own linker. macOS and Windows already link with the embedded LLD. `MIMIC_DEBUG_DISABLE=fast-linker` links with the system's linker.
 * **`--release`** builds at `opt = 3`.
 * **A profile stored in the project** (`profile/<name>.profdata`, made by `mimic build --profile`) guides every release build for this machine: the profile is an input of the build like the sources (part of its key), so a new profile makes a new build and the same one the same binary. `mimic profile` is something else: a report of where the time goes, for you to read.
 
@@ -96,7 +99,10 @@ runtime's bitcode, a release build), `code generation` with its steps
 listed; `other` is what no phase covers. The caches: `prelude` (`cached`
 or `parsed`), `runtime` (`cached`, `prebuilt`: taken from the runtime
 shipped beside `mimic`, or `compiled`) and `build` (`reused`: nothing
-changed, the program built last time is kept).
+changed, the program built last time is kept), and `machine code` for an
+unoptimised native build (`N compiled (names), M reused`: the parts of
+machine code compiled, named when three or fewer, and those taken from the
+cache; see [Profiles](#profiles)).
 
 `--timings=json` prints the same as one line of JSON instead, for tools:
 

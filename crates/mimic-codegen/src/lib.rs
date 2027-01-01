@@ -116,6 +116,11 @@ pub struct Settings {
     /// Machine code for a large module in parts at once, one object per
     /// part (the toolchain's split_codegen); `None`: one object.
     pub split: Option<SplitFn>,
+    /// Machine code cached per function in a directory (the toolchain's
+    /// cached_codegen): an unoptimised build (`mimic run`, debug builds)
+    /// compiles only the functions whose code changed since a build made
+    /// the others' objects. `None`: every function compiled.
+    pub object_cache: Option<(CachedFn, std::path::PathBuf)>,
     /// A test build: a `main` that lists and runs the program's tests
     /// (`test "…" { }`; see mim_test_main) instead of `main::main`.
     pub tests: bool,
@@ -180,6 +185,16 @@ impl Kind {
 /// Write machine code for an optimised module (as `LLVMModuleRef`, with an
 /// `LLVMTargetMachineRef`) in parts, one object per path; how many it wrote.
 pub type SplitFn = unsafe fn(*mut std::ffi::c_void, *mut std::ffi::c_void, &[std::path::PathBuf]) -> Result<usize, String>;
+
+/// Machine code per function, cached (as `LLVMModuleRef`,
+/// `LLVMTargetMachineRef`, the cache's directory, what else the objects
+/// depend on): the objects to link and the names of the parts compiled, or
+/// `None` when the module must be compiled the usual way.
+pub type CachedFn = unsafe fn(*mut std::ffi::c_void, *mut std::ffi::c_void, &Path, &str) -> Result<Option<(Vec<std::path::PathBuf>, Vec<String>)>, String>;
+
+/// The options given to LLVM's command line, once per process (they change
+/// the machine code, so a cached object's key holds them).
+const LLVM_ARGS: [&std::ffi::CStr; 4] = [c"mimic", c"-x86-cmov-converter=false", c"-disable-cgp-select2branch", c"-aarch64-enable-global-isel-at-O=-1"];
 
 /// Compile the checked program to a native object file (and optionally
 /// textual LLVM IR and the generated interaction nets). Returns the file
@@ -287,6 +302,11 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     // below, is not safe to fill from several threads at once)
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
+        // (arm64: unoptimised code, debug builds and `mimic run`, made by
+        // the fast instruction selector, as on x86, not GlobalISel, LLVM's
+        // default there: 7% fewer instructions to build the 10,000-line
+        // program, 11% of its machine code. Optimised code never uses
+        // GlobalISel on arm64, so release builds are the same)
         // x86: keep `cmov` for a select on the loop's critical path, as
         // the data decides it (`⌊` of a dynamic-programming cell): LLVM's
         // converter turned levenshtein's into branches the data mispredicts
@@ -295,7 +315,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // fact turning `(s - 1) ⌈ 0` into a saturating subtract made
         // traffic's select on a hash a branch mispredicted one time in
         // four (+30% on Zen 5)
-        let args = [c"mimic".as_ptr(), c"-x86-cmov-converter=false".as_ptr(), c"-disable-cgp-select2branch".as_ptr()];
+        let args = LLVM_ARGS.map(|a| a.as_ptr());
         unsafe { inkwell::llvm_sys::support::LLVMParseCommandLineOptions(args.len() as i32, args.as_ptr(), std::ptr::null()) };
     });
     let triple = match &settings.triple {
@@ -992,6 +1012,29 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     // only by `llvm.used`, lost that mark in the part it went to, and the
     // linker dropped it: a profile of nameless counts)
     let instrumented = settings.pgo.as_ref().is_some_and(|p| p.profile.is_none());
+    // (the list of objects a build linked, when they came from the cache:
+    // a build reused needs them all, as the one file below)
+    let listed = obj.with_extension("objs");
+    if let Some((cached, dir)) = &settings.object_cache
+        && settings.opt_level == 0
+        && !instrumented
+        && !settings.coverage
+        && !plan_only
+    {
+        let salt = format!("{}|{}", env!("CARGO_PKG_VERSION"), LLVM_ARGS.map(|a| a.to_string_lossy()).join(" "));
+        // SAFETY: the module and target machine are live LLVM objects owned
+        // by this function for the whole call; the module is not used after
+        if let Some((objs, compiled)) = unsafe { cached(cg.module.as_mut_ptr() as *mut std::ffi::c_void, tm.as_mut_ptr() as *mut std::ffi::c_void, dir, &salt)? } {
+            clock.mark("machine code");
+            let shown = if (1..=3).contains(&compiled.len()) { format!(" ({})", compiled.iter().map(|c| part_name(c)).collect::<Vec<_>>().join(", ")) } else { String::new() };
+            mimic_syntax::timings::note("machine code", format!("{} compiled{shown}, {} reused", compiled.len(), objs.len() - compiled.len()));
+            let _ = std::fs::remove_file(obj);
+            let list: String = objs.iter().map(|o| format!("{}\n", o.display())).collect();
+            std::fs::write(&listed, list).s()?;
+            return Ok(objs);
+        }
+    }
+    let _ = std::fs::remove_file(&listed);
     if let Some(split) = settings.split
         && defined >= 64
         && !instrumented
@@ -1015,6 +1058,26 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
             Ok(vec![asm])
         }
     }
+}
+
+/// A part of machine code as `--timings` names it: its first function by
+/// its Mimic name (`_mimic_app__main__scale$.mim.0…` → `main::scale`), and
+/// how many more it holds.
+fn part_name(part: &str) -> String {
+    let (first, more) = match part.split_once(" and ") {
+        Some((f, m)) => (f, format!(" and {m}")),
+        None => (part, String::new()),
+    };
+    let first = first.split(".mim.").next().unwrap_or(first);
+    let name = match first.strip_prefix("_mimic_") {
+        Some(rest) => {
+            let base = rest.split('$').next().unwrap_or(rest);
+            let segs: Vec<&str> = base.split("__").collect();
+            if segs.len() > 1 { segs[1..].join("::") } else { base.to_string() }
+        }
+        None => first.to_string(),
+    };
+    format!("{name}{more}")
 }
 
 /// The most parts a module's machine code is split into (Settings::split).

@@ -155,6 +155,7 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
     // each function on its own, on all threads
     mimic_syntax::par::map_mut(&mut p.fns, |_, f| {
         let FnKind::User(d) = &mut f.kind else { return };
+        crate::glyph_runs::restart_names();
         for x in d.requires.iter_mut().chain(d.ensures.iter_mut()) {
             x.walk_mut(&mut |e| {
                 if !crate::glyph_runs::expr(e, &ty) {

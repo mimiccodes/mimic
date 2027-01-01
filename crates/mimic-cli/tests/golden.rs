@@ -748,6 +748,73 @@ fn timings_table_and_json() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Machine code cached per function (docs/cli.md#timings): a debug build
+/// after a change to one function compiles that function alone (each
+/// function a part of its own, `MIMIC_OBJECT_GROUP=1`), every other part
+/// reused, as `--timings=json` says; and the program still does what its
+/// source says after each kind of change: a function's body, a constant, a
+/// type another function uses, a function becoming one that prints (no
+/// longer pure: calls to it are no longer remembered or folded). Each
+/// change writes a number no run wrote before, so no part of it was cached
+/// by an earlier run of this test.
+#[test]
+fn debug_build_compiles_only_the_function_changed() {
+    let dir = std::env::temp_dir().join(format!("mimic-objcache-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("t.mim");
+    let salt = std::process::id() as u64 * 1000 + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() % 1000;
+    let build = |src: &str| -> (String, String) {
+        std::fs::write(&f, src).unwrap();
+        let out = mimic().env("MIMIC_OBJECT_GROUP", "1").arg("build").arg("--debug").arg("--no-net").arg("--timings=json").arg(&f).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{err}");
+        let line = err.lines().find(|l| l.starts_with("{\"timings\"")).unwrap_or_else(|| panic!("no JSON line in:\n{err}"));
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        let note = v["timings"]["caches"]["machine code"].as_str().unwrap_or_else(|| panic!("no machine code note in {v}")).to_string();
+        let exe = err.lines().find_map(|l| l.split_once("Finished executable → ").map(|(_, p)| p.trim().to_string())).unwrap_or_else(|| panic!("no executable in:\n{err}"));
+        let run = Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        (note, String::from_utf8_lossy(&run.stdout).trim().to_string())
+    };
+    let program = |scale: &str, area: &str, ty: &str, point: &str, shout: &str| {
+        format!(
+            "module main\n\ntype P = {{ {ty} }}\n\nfn area(p: P) -> i64 {{\n    {area}\n}}\n\nfn scale(n: i64) -> i64 {{\n    {scale}\n}}\n\nfn shout(n: i64) -> i64 {{\n    {shout}\n}}\n\nfn main() {{\n    let p = {point}\n    print(\"{{area(p)}} {{scale(4)}} {{shout(2) + shout(2)}}\")\n}}\n"
+        )
+    };
+    let (a, b) = (salt % 97 + 3, salt / 97 % 89 + 5);
+    let v0 = program(&format!("n * {a}"), "p.x * p.y", "x: i64, y: i64", "P { x: 2, y: 5 }", "n + 1");
+    let (_, out) = build(&v0);
+    assert_eq!(out, format!("10 {} 6", 4 * a));
+    // the same source again, another file's bytes (a comment): every part reused
+    let (note, _) = build(&format!("{v0}// again\n"));
+    assert!(note.starts_with("0 compiled"), "{note}");
+    // the parts compiled, by name (three at most are named)
+    let compiled = |note: &str| -> Vec<String> {
+        let names = note.split_once(" (").and_then(|(_, r)| r.split_once(')')).map_or("", |(n, _)| n);
+        names.split(", ").filter(|n| !n.is_empty()).map(str::to_string).collect()
+    };
+    // a function's body: that function alone (`--no-net`: a pure
+    // function's interaction net is data, its part would come with it)
+    let (note, out) = build(&program(&format!("n * {a} + {b}"), "p.x * p.y", "x: i64, y: i64", "P { x: 2, y: 5 }", "n + 1"));
+    let names = compiled(&note);
+    assert!(names.contains(&"main::scale".to_string()) && !names.iter().any(|n| ["main::area", "main::shout", "main::main"].contains(&n.as_str())), "{note}");
+    assert_eq!(out, format!("10 {} 6", 4 * a + b));
+    // a constant in another function
+    let (note, out) = build(&program(&format!("n * {a} + {b}"), &format!("p.x * p.y + {b}"), "x: i64, y: i64", "P { x: 2, y: 5 }", "n + 1"));
+    let names = compiled(&note);
+    assert!(names.contains(&"main::area".to_string()) && !names.iter().any(|n| ["main::scale", "main::shout", "main::main"].contains(&n.as_str())), "{note}");
+    assert_eq!(out, format!("{} {} 6", 10 + b, 4 * a + b));
+    // a type two functions use: both made again, the output right
+    let (note, out) = build(&program(&format!("n * {a} + {b}"), &format!("p.x * p.y * p.z + {b}"), "x: i64, y: i64, z: i64", &format!("P {{ x: 2, y: 5, z: {a} }}"), "n + 1"));
+    assert!(!note.starts_with("0 compiled"), "{note}");
+    assert_eq!(out, format!("{} {} 6", 10 * a + b, 4 * a + b));
+    // a pure function made one that prints: called twice, it prints twice
+    let (note, out) = build(&program(&format!("n * {a} + {b}"), &format!("p.x * p.y * p.z + {b}"), "x: i64, y: i64, z: i64", &format!("P {{ x: 2, y: 5, z: {a} }}"), &format!("print(\"s{b}\")\n    n + 1")));
+    assert!(!note.starts_with("0 compiled"), "{note}");
+    assert_eq!(out, format!("s{b}\ns{b}\n{} {} 6", 10 * a + b, 4 * a + b));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Checking time grows about as the program does: a program of 10,000
 /// lines checks in at most 12 times the time of one of 1,000 (the fastest
 /// of three runs each; about 5 times when this was written, 10 before type
