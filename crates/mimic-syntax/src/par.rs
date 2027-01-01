@@ -81,23 +81,83 @@ fn run<C: Send, R: Send>(chunks: Vec<C>, f: impl Fn(C) -> R + Sync) -> Vec<R> {
     let queue = Mutex::new(chunks.into_iter().enumerate());
     let done: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::with_capacity(total));
     std::thread::scope(|s| {
-        for _ in 0..n {
-            std::thread::Builder::new()
-                .stack_size(STACK)
-                .spawn_scoped(s, || {
-                    WORKER.set(true);
-                    loop {
-                        let Some((i, c)) = queue.lock().unwrap().next() else { break };
-                        let r = f(c);
-                        done.lock().unwrap().push((i, r));
-                    }
-                })
-                .expect("a thread for the compiler's work");
-        }
+        let workers: Vec<_> = (0..n)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(STACK)
+                    .spawn_scoped(s, || {
+                        WORKER.set(true);
+                        loop {
+                            let Some((i, c)) = queue.lock().unwrap().next() else { break };
+                            let r = f(c);
+                            done.lock().unwrap().push((i, r));
+                        }
+                    })
+                    .expect("a thread for the compiler's work")
+            })
+            .collect();
+        join_all(workers);
     });
     let mut done = done.into_inner().unwrap();
     done.sort_unstable_by_key(|(i, _)| *i);
     done.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Wait for each of these threads to end (a thread's panic goes on in the
+/// caller). A thread's handle is never just dropped: that detaches it
+/// (`pthread_detach`), and detaching a thread that was ending at that very
+/// moment crashed the compiler on Linux (SIGSEGV inside `pthread_detach`,
+/// without a word: a worker that finds no work left ends at once, while
+/// the next is still being started). Joined, a thread is freed once, by
+/// the joiner, after it has ended.
+pub fn join_all<T>(threads: Vec<std::thread::ScopedJoinHandle<'_, T>>) {
+    for t in threads {
+        if let Err(e) = t.join() {
+            std::panic::resume_unwind(e);
+        }
+    }
+}
+
+/// A thread left to run on its own, which a plain `drop` of its handle
+/// would detach (see [`join_all`]): the handle is kept, and joined once
+/// the thread has finished (those that have are joined at each call).
+pub fn let_run(thread: std::thread::JoinHandle<()>) {
+    static RUNNING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    let (done, mut live): (Vec<_>, Vec<_>) = std::mem::take(&mut *running).into_iter().partition(|t| t.is_finished());
+    live.push(thread);
+    *running = live;
+    drop(running);
+    for t in done {
+        let _ = t.join();
+    }
+}
+
+/// Free `value` on another thread, the caller going on at once (the
+/// compiler's trees took a tenth of a small build to free). One thread
+/// does all of it, for the life of the process: started once, waiting for
+/// work when its handle is let go, and never ending, so no thread is
+/// detached while it ends (see [`join_all`]).
+pub fn free_later<T: Send + 'static>(value: T) {
+    use std::sync::mpsc::{Sender, channel};
+    type Job = Box<dyn Send>;
+    static FREER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+    let freer = FREER.get_or_init(|| {
+        let (tx, rx) = channel::<Job>();
+        let started = std::thread::Builder::new().name("mimic-free".into()).stack_size(STACK).spawn(move || {
+            for job in rx {
+                drop(job);
+            }
+        });
+        started.ok().map(|_| Mutex::new(tx))
+    });
+    let value: Job = Box::new(value);
+    // (no thread could be had: freed here)
+    let rest = match freer {
+        Some(tx) => tx.lock().unwrap_or_else(|e| e.into_inner()).send(value).err().map(|e| e.0),
+        None => Some(value),
+    };
+    drop(rest);
 }
 
 /// About four chunks per thread, so a slow one does not hold the others up.
@@ -146,6 +206,22 @@ pub fn map_mut<T: Send, R: Send>(items: &mut [T], f: impl Fn(usize, &mut T) -> R
 
 #[cfg(test)]
 mod tests {
+    // Threads that end at once (no work left for them) while the next ones
+    // are started, thousands of times: their handles dropped as they ended
+    // crashed the compiler inside pthread_detach on Linux (SIGSEGV, about
+    // one `mimic check` in a few thousand with more threads than cores).
+    #[test]
+    fn threads_ending_at_once_are_joined() {
+        let xs: Vec<u64> = (0..64).collect();
+        for _ in 0..400 {
+            let r = super::with_threads(64, || super::map(&xs, |_, x| x + 1));
+            assert_eq!(r.len(), 64);
+        }
+        for k in 0..200u64 {
+            super::free_later(vec![k; 16]);
+        }
+    }
+
     #[test]
     fn results_in_order() {
         let xs: Vec<u64> = (0..10_000).collect();

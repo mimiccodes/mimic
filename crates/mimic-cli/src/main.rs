@@ -1508,8 +1508,9 @@ fn test_cmd(args: Vec<String>, profile: ProfileArgs, coverage: bool) -> Result<E
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: std::sync::Mutex<Vec<Option<(bool, String, f64)>>> = std::sync::Mutex::new(vec![None; chosen.len()]);
     std::thread::scope(|sc| {
+        let mut runners = Vec::new();
         for _ in 0..jobs {
-            sc.spawn(|| loop {
+            runners.push(sc.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if i >= chosen.len() {
                     break;
@@ -1560,8 +1561,10 @@ fn test_cmd(args: Vec<String>, profile: ProfileArgs, coverage: bool) -> Result<E
                     Err(e) => (false, format!("cannot run the test: {e}"), 0.0),
                 };
                 results.lock().unwrap()[i] = Some(r);
-            });
+            }));
         }
+        // (joined, never detached: see mimic_syntax::par::join_all)
+        mimic_syntax::par::join_all(runners);
     });
     let results = results.into_inner().unwrap();
     let mut failed = 0;

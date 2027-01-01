@@ -1502,7 +1502,7 @@ pub fn load_with(input: &Input, target: &Target, tests: bool) -> Result<Program,
     // their types choose
     mimic_check::glyphs::lower(&mut program, &tinfo);
     // (the types, freed on another thread: the program goes on meanwhile)
-    let _ = std::thread::Builder::new().spawn(move || drop(tinfo));
+    mimic_syntax::par::free_later(tinfo);
     clock.mark("lower glyphs");
     Ok(program)
 }
@@ -2289,7 +2289,7 @@ pub fn build(input: &Input, profile: &Profile, target: &Target, emit_ir: bool, e
     // the program's tree is let go of beside what comes next (a command
     // that ends here does not wait for it: freeing it took 10% of building
     // a one-line program)
-    let _ = std::thread::Builder::new().spawn(move || drop(program));
+    mimic_syntax::par::free_later(program);
     out
 }
 
@@ -2842,9 +2842,10 @@ fn compile_c_sources(
         .collect();
     let errors = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
+        let mut compiling = Vec::new();
         for (src, obj) in &jobs {
             let (flags, errors) = (&flags, &errors);
-            scope.spawn(move || {
+            compiling.push(scope.spawn(move || {
                 let fresh = match (fs::metadata(src).and_then(|m| m.modified()), fs::metadata(obj).and_then(|m| m.modified())) {
                     (Ok(s), Ok(o)) => o >= s,
                     (Err(e), _) => {
@@ -2861,8 +2862,10 @@ fn compile_c_sources(
                 if let Err(e) = run_tool(c, &format!("compiling {}", src.display())) {
                     errors.lock().unwrap().push(e);
                 }
-            });
+            }));
         }
+        // (joined, never detached: see mimic_syntax::par::join_all)
+        mimic_syntax::par::join_all(compiling);
     });
     let errors = errors.into_inner().unwrap();
     if !errors.is_empty() {
