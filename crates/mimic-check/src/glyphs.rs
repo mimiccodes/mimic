@@ -158,6 +158,7 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
     // specialisations' table has none), then its rewrites
     mimic_syntax::par::map_mut(&mut p.fns, |fi, f| {
         let FnKind::User(d) = &mut f.kind else { return };
+        crate::glyph_runs::restart_names();
         let want = &wants[fi];
         let indexed = if want.is_empty() { Default::default() } else { index_parts(d) };
         let mut tys: HashMap<usize, Ty> = HashMap::new();

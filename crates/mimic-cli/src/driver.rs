@@ -1533,6 +1533,8 @@ pub fn plan(input: &Input, program: &Program) -> Result<Vec<mimic_codegen::Decis
             coverage: false,
             tests: false,
             split: None,
+            object_cache: None,
+            tune: None,
             runtime_bc: None,
             pgo: None,
         },
@@ -2274,7 +2276,16 @@ pub fn build(input: &Input, profile: &Profile, target: &Target, emit_ir: bool, e
     let mut clock = Phases::new();
     program.specialise_across_modules();
     clock.mark("copies");
-    let out = codegen_and_link(input, &program, profile, target, emit_ir, emit_net).map_err(|e| Report::from_text(&C::BUILD, &e));
+    // (a link of objects from the cache of machine code per function that
+    // fails, as when one was removed or cut short meanwhile: the objects it
+    // took from the cache are removed from it, and the build made again
+    // once, compiling them anew)
+    let out = match codegen_and_link(input, &program, profile, target, emit_ir, emit_net, true) {
+        Err(e) if e.starts_with(CACHED_LINK_FAILED) => codegen_and_link(input, &program, profile, target, emit_ir, emit_net, false),
+        r => r,
+    }
+    .map_err(|e| e.trim_start_matches(CACHED_LINK_FAILED).to_string())
+    .map_err(|e| Report::from_text(&C::BUILD, &e));
     // the program's tree is let go of beside what comes next (a command
     // that ends here does not wait for it: freeing it took 10% of building
     // a one-line program)
@@ -2282,6 +2293,11 @@ pub fn build(input: &Input, profile: &Profile, target: &Target, emit_ir: bool, e
     out
 }
 
+/// The start of the error of a link that failed with objects from the cache
+/// of machine code per function (build removes them and tries once more).
+const CACHED_LINK_FAILED: &str = "\u{0}cached objects\u{0}";
+
+#[allow(clippy::too_many_arguments)]
 fn codegen_and_link(
     input: &Input,
     program: &Program,
@@ -2289,6 +2305,7 @@ fn codegen_and_link(
     target: &Target,
     emit_ir: bool,
     emit_net: bool,
+    first_try: bool,
 ) -> Result<Artifact, String> {
     if target.is_device_only() {
         return Err(format!(
@@ -2362,13 +2379,18 @@ fn codegen_and_link(
     let header_ok = !profile.emit_header || dir.join(format!("{name}.h")).exists();
     // (not while `mimic check --copies` collects its notes: they come from
     // compiling, and a build reused said "none left", reported by a user)
-    if !emit_ir && !emit_net && !mimic_ir::copies::active() && header_ok && out.exists() && obj.exists() && fs::read_to_string(&stamp).is_ok_and(|k| k == key) {
+    if !emit_ir && !emit_net && !mimic_ir::copies::active() && header_ok && out.exists() && objects_there(&obj) && fs::read_to_string(&stamp).is_ok_and(|k| k == key) {
         let kind = if is_exe { ArtifactKind::Executable } else if profile.shared { ArtifactKind::SharedLibrary } else { ArtifactKind::StaticLibrary };
         // (a build reused says again that its profile is out of date)
         if let Some((f, _)) = &pgo_use {
             crate::pgo::warn_stale(f, fs::read_to_string(dir.join(format!("{name}.stale"))).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0));
         }
         mimic_syntax::timings::note("build", "reused");
+        // (its objects from the cache of machine code, used today)
+        if let Ok(list) = fs::read_to_string(obj.with_extension("objs")) {
+            let objects: Vec<PathBuf> = list.lines().map(PathBuf::from).collect();
+            used_objects(&packages::cache_dir().join("objects"), &out, &objects);
+        }
         return Ok(Artifact { path: out, kind, note: None });
     }
     let _ = fs::remove_file(&stamp);
@@ -2407,6 +2429,13 @@ fn codegen_and_link(
             tests: profile.tests,
             // machine code in parts at once (native builds: linked here)
             split: if target.name.is_none() { Some(mimic_toolchain::split_codegen) } else { None },
+            // machine code per function, kept (native builds; used when
+            // unoptimised: `mimic run`, debug builds)
+            // (executables only: a library's objects go into its archive
+            // as they are, the program's local names made global in them)
+            // (constructors in `.init_array` on ELF, as Clang makes them)
+            tune: Some(mimic_toolchain::use_init_array),
+            object_cache: (target.name.is_none() && is_exe && !debug_disabled("object-cache")).then(|| (mimic_toolchain::cached_codegen as mimic_codegen::CachedFn, packages::cache_dir().join("objects"))),
             runtime_bc: runtime_bc.clone(),
             pgo: (profile.instrument || pgo_use.is_some()).then(|| mimic_codegen::Pgo {
                 profile: pgo_use.as_ref().map(|(f, _)| f.clone()),
@@ -2459,15 +2488,44 @@ fn codegen_and_link(
         if profile.instrument {
             objects.extend(crate::pgo::profile_runtime(&tc, target)?);
         }
-        let mut job = LinkJob { objects: &objects, output: &exe, search: Vec::new(), libs: Vec::new(), debug: !profile.release };
+        let mut job = LinkJob { objects: &objects, output: &exe, search: Vec::new(), libs: Vec::new(), debug: !profile.release, fast_linker: !profile.release && !debug_disabled("fast-linker") };
         if let Input::Project(p) = input {
             job.search = p.manifest.ffi_search.iter().map(|s| p.root.join(s)).collect();
             job.libs = p.manifest.ffi_link.clone();
         }
-        run_tool(toolchain::link(&tc, target, &job), "linking")?;
+        // (the objects this build takes from the cache of machine code per
+        // function noted as used today before the link, so a pruning by
+        // another build meanwhile leaves them)
+        let cache = packages::cache_dir().join("objects");
+        let cached = objects.iter().any(|o| o.starts_with(&cache));
+        if cached {
+            used_objects(&cache, &exe, &objects);
+        }
+        let linked = match run_tool(toolchain::link(&tc, target, &job), "linking") {
+            // (the faster linker failed where the usual one may not: it again)
+            Err(_) if toolchain::uses_fast_linker(&tc, target, &job) => {
+                job.fast_linker = false;
+                run_tool(toolchain::link(&tc, target, &job), "linking")
+            }
+            r => r,
+        };
+        if let Err(e) = linked {
+            if !(cached && first_try) {
+                return Err(e);
+            }
+            for o in objects.iter().filter(|o| o.starts_with(&cache)) {
+                let _ = fs::remove_file(o);
+            }
+            mimic_syntax::timings::note("machine code", "a cached object could not be linked: made again");
+            return Err(format!("{CACHED_LINK_FAILED}{e}"));
+        }
         toolchain::mac_main_stack(&tc, &exe)?;
         clock.mark("link");
         let _ = mimic_toolchain::jobs::write_atomic(&stamp, key.as_bytes());
+        // (the cache pruned after the link, which needed them, never of them)
+        if cached {
+            prune_objects(&cache, &objects);
+        }
         Ok(Artifact { path: exe, kind: ArtifactKind::Executable, note: None })
     } else {
         let mut members = vec![obj];
@@ -2488,7 +2546,7 @@ fn codegen_and_link(
                 return Err("a shared library exports the project's `extern \"C\" fn`s, and it has none".into());
             }
             members.extend(toolchain::static_tls(&tc).map(|t| t.lib));
-            let mut job = LinkJob { objects: &members, output: &out, search: Vec::new(), libs: Vec::new(), debug: !profile.release };
+            let mut job = LinkJob { objects: &members, output: &out, search: Vec::new(), libs: Vec::new(), debug: !profile.release, fast_linker: false };
             if let Input::Project(p) = input {
                 job.search = p.manifest.ffi_search.iter().map(|s| p.root.join(s)).collect();
                 job.libs = p.manifest.ffi_link.clone();
@@ -2505,6 +2563,120 @@ fn codegen_and_link(
         let _ = mimic_toolchain::jobs::write_atomic(&stamp, key.as_bytes());
         Ok(Artifact { path: lib, kind: ArtifactKind::StaticLibrary, note: None })
     }
+}
+
+/// How long an object of the cache of machine code per function is kept
+/// unused, and how many bytes the cache holds at most (the least recently
+/// used go first past it).
+const OBJECTS_KEPT_DAYS: u64 = 30;
+const OBJECTS_MAX_BYTES: u64 = 2 << 30;
+
+/// Today, as days since 1970 (the cache's record of use is by the day).
+fn today() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86400)
+}
+
+/// Note that the program `exe` was linked from `objects` today: a list of
+/// the cache's objects it used, `used/<day>-<program>.list` (one per
+/// program and day, written whole). The objects themselves are never
+/// touched: on macOS an executable's debug map records each object's
+/// time, and the debugger checks it.
+fn used_objects(cache: &Path, exe: &Path, objects: &[PathBuf]) {
+    let dir = cache.join("used");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let names: String = objects.iter().filter(|o| o.starts_with(cache)).filter_map(|o| o.file_stem()).map(|n| format!("{}\n", n.to_string_lossy())).collect();
+    let file = dir.join(format!("{}-{}.list", today(), blake3_key(exe.to_string_lossy().as_bytes())));
+    let _ = mimic_toolchain::jobs::write_atomic(&file, names.as_bytes());
+}
+
+/// Prune the cache of machine code per function (`cache/objects`), once a
+/// day at most: objects no build used in the last OBJECTS_KEPT_DAYS days
+/// (by the lists of used_objects), then the least recently used while it
+/// holds more than OBJECTS_MAX_BYTES, and files left by a build that
+/// stopped midway. Never `keep` (the build's own), anything made in the
+/// last hour, nor the objects of a list written in the last hour (a build
+/// notes its objects before it links: one running now may be about to link
+/// them; should one still go missing, that build is made again without the
+/// cache).
+pub fn prune_objects(cache: &Path, keep: &[PathBuf]) {
+    let mark = cache.join("pruned");
+    let hour = std::time::Duration::from_secs(3600);
+    let now = std::time::SystemTime::now();
+    if fs::metadata(&mark).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|d| d < hour * 24)) {
+        return;
+    }
+    let _ = fs::write(&mark, b"");
+    let day = today();
+    // the last day each object was used
+    let mut used: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    // (the objects of lists written in the last hour: builds linking now)
+    let mut busy: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for f in fs::read_dir(cache.join("used")).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        let Some(d) = name.split('-').next().and_then(|d| d.parse::<u64>().ok()) else { continue };
+        if day.saturating_sub(d) > OBJECTS_KEPT_DAYS {
+            let _ = fs::remove_file(f.path());
+            continue;
+        }
+        let recent = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|a| a < hour);
+        for h in fs::read_to_string(f.path()).unwrap_or_default().lines() {
+            let e = used.entry(h.to_string()).or_insert(d);
+            *e = (*e).max(d);
+            if recent {
+                busy.insert(h.to_string());
+            }
+        }
+    }
+    let keep: std::collections::HashSet<&Path> = keep.iter().map(PathBuf::as_path).collect();
+    let mut files: Vec<(u64, u64, PathBuf)> = Vec::new();
+    for sub in fs::read_dir(cache).into_iter().flatten().flatten() {
+        if sub.file_name() == "used" {
+            continue;
+        }
+        for f in fs::read_dir(sub.path()).into_iter().flatten().flatten() {
+            let p = f.path();
+            let Ok(m) = f.metadata() else { continue };
+            let age = m.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or_default();
+            if age < hour || keep.contains(p.as_path()) {
+                continue;
+            }
+            if p.extension().is_none_or(|e| e != "o") {
+                let _ = fs::remove_file(&p); // (a build's half-written object)
+                continue;
+            }
+            let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            if busy.contains(&stem) {
+                continue;
+            }
+            // (never listed: made by a build that did not link, or before the
+            // lists; its own time says when)
+            let last = used.get(&stem).copied().unwrap_or(day.saturating_sub(age.as_secs() / 86400));
+            if day.saturating_sub(last) > OBJECTS_KEPT_DAYS {
+                let _ = fs::remove_file(&p);
+            } else {
+                files.push((last, m.len(), p));
+            }
+        }
+    }
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    files.sort();
+    for (_, n, p) in files {
+        if total <= OBJECTS_MAX_BYTES {
+            break;
+        }
+        if fs::remove_file(&p).is_ok() {
+            total -= n;
+        }
+    }
+}
+
+/// Whether a build's objects are still there: its object file, or every
+/// object of the list written when they came from the cache (kept for the
+/// debugger, which reads their debug information).
+fn objects_there(obj: &Path) -> bool {
+    obj.exists() || fs::read_to_string(obj.with_extension("objs")).is_ok_and(|l| l.lines().all(|o| Path::new(o).exists()))
 }
 
 // The variables the compiler reads that change the code it makes: each is
@@ -2804,7 +2976,7 @@ pub fn build_net(file: &Path, release: bool) -> Result<PathBuf, String> {
     let exe = dir.join(&stem);
     let mut objects = vec![main_obj, rt];
     objects.extend(toolchain::static_tls(&tc).map(|t| t.lib));
-    let job = LinkJob { objects: &objects, output: &exe, search: Vec::new(), libs: Vec::new(), debug: !release };
+    let job = LinkJob { objects: &objects, output: &exe, search: Vec::new(), libs: Vec::new(), debug: !release, fast_linker: false };
     run_tool(toolchain::link(&tc, &target, &job), "linking the net")?;
     Ok(exe)
 }

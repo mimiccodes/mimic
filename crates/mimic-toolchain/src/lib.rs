@@ -16,6 +16,19 @@ use std::ffi::{CString, c_char, c_int};
 
 unsafe extern "C" {
     fn mimic_split_codegen(module: *mut std::ffi::c_void, tm: *mut std::ffi::c_void, n: c_int, threads: c_int, paths: *const *const c_char, err: *mut c_char, errlen: usize) -> c_int;
+    fn mimic_use_init_array(tm: *mut std::ffi::c_void);
+    fn mimic_cached_codegen(
+        module: *mut std::ffi::c_void,
+        tm: *mut std::ffi::c_void,
+        cache: *const c_char,
+        fallback: *const c_char,
+        salt: *const c_char,
+        threads: c_int,
+        objs: *mut *mut c_char,
+        names: *mut *mut c_char,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
     fn mimic_run_passes_pgo(module: *mut std::ffi::c_void, tm: *mut std::ffi::c_void, passes: *const c_char, use_profile: c_int, profile: *const c_char, err: *mut c_char, errlen: usize) -> c_int;
     fn mimic_profdata_merge(n: c_int, inputs: *const *const c_char, out: *const c_char, err: *mut c_char, errlen: usize) -> c_int;
     fn mimic_lld_main(argc: c_int, argv: *const *const c_char) -> c_int;
@@ -303,6 +316,57 @@ pub fn profdata_merge(inputs: &[std::path::PathBuf], out: &std::path::Path) -> R
         return Err(format!("merging the profile: {msg}"));
     }
     Ok(())
+}
+
+/// Constructors in `.init_array` on ELF, as Clang makes them, not `.ctors`
+/// (LLVM's default for a target machine made through its C API), which LLD
+/// does not run.
+///
+/// # Safety
+/// `tm` must be a live LLVMTargetMachineRef, not used elsewhere meanwhile.
+pub unsafe fn use_init_array(tm: *mut std::ffi::c_void) {
+    unsafe { mimic_use_init_array(tm) }
+}
+
+/// Machine code cached per function (see mimic_cached_codegen in
+/// shim.cpp): the module cut into parts of a few functions each (a large
+/// one alone, `MIMIC_OBJECT_GROUP` on average) and one for its variables, each part's object taken from `cache` when a build made it
+/// before (the key: a hash of the part's bitcode, the target machine and
+/// `salt`), else made, on several threads, and kept there. Returns the
+/// objects to link and the names of the parts compiled (first `!` and why,
+/// when the cache could not be written and the objects went into
+/// `fallback`, the build's folder), or `None` when the module holds
+/// something the parts cannot (it is then left entirely as it was, and
+/// compiled the usual way).
+///
+/// # Safety
+/// `module` must be a live LLVMModuleRef and `tm` a live
+/// LLVMTargetMachineRef, neither used elsewhere during the call. On
+/// `Some`, the module's functions have been moved out of it.
+pub unsafe fn cached_codegen(module: *mut std::ffi::c_void, tm: *mut std::ffi::c_void, cache: &std::path::Path, fallback: &std::path::Path, salt: &str) -> Result<Option<(Vec<std::path::PathBuf>, Vec<String>)>, String> {
+    let c = CString::new(cache.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+    let fb = CString::new(fallback.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+    let s = CString::new(salt).map_err(|e| e.to_string())?;
+    let threads = std::env::var("MIMIC_CODEGEN_THREADS").ok().and_then(|v| v.parse::<c_int>().ok()).unwrap_or(0);
+    let mut objs: *mut c_char = std::ptr::null_mut();
+    let mut names: *mut c_char = std::ptr::null_mut();
+    let mut err = vec![0 as c_char; 2048];
+    let r = unsafe { mimic_cached_codegen(module, tm, c.as_ptr(), fb.as_ptr(), s.as_ptr(), threads, &mut objs, &mut names, err.as_mut_ptr(), err.len()) };
+    let take = |p: *mut c_char| -> String {
+        if p.is_null() {
+            return String::new();
+        }
+        // SAFETY: a NUL-terminated string the shim malloc'd, freed once here
+        let t = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned();
+        unsafe { free(p.cast()) };
+        t
+    };
+    let (objs, names) = (take(objs), take(names));
+    match r {
+        0 => Ok(Some((objs.lines().map(std::path::PathBuf::from).collect(), names.lines().map(str::to_string).collect()))),
+        2 => Ok(None),
+        _ => Err(format!("machine code per function: {}", unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy())),
+    }
 }
 
 /// Machine code for an optimised LLVM module in parts at once, one object

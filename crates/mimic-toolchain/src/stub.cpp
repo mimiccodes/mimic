@@ -31,6 +31,8 @@ extern "C" void mimic_llvm_triple(const char *in, char *out, unsigned long outle
 extern "C" int mimic_cpu_valid(const char *, const char *) { return -1; }
 extern "C" int mimic_cpu_has(const char *, const char *, const char *, const char *) { return -1; }
 extern "C" int mimic_split_codegen(void *, void *, int, int, const char **, char *, unsigned long) { return 1; }
+extern "C" void mimic_use_init_array(void *) {}
+extern "C" int mimic_cached_codegen(void *, void *, const char *, const char *, const char *, int, char **, char **, char *, unsigned long) { return 2; }
 extern "C" int mimic_tbd_exports(const char *, const char *, const char *, void (*)(const char *, int, void *), void *, char *, unsigned long, char *, unsigned long) { return 1; }
 extern "C" int mimic_sha256(const unsigned char *, unsigned long, unsigned char *) { return 1; }
 extern "C" int mimic_run_passes_pgo(void *, void *, const char *, int, const char *, char *err, unsigned long errlen) {

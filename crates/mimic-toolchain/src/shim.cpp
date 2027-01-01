@@ -377,6 +377,663 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
     return -(int)parts.size();
 }
 
+#include "llvm/Config/llvm-config.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DebugProgramInstruction.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/Support/BLAKE3.h"
+#include "llvm/Support/xxhash.h"
+#include <cstdlib>
+#include <condition_variable>
+#include <deque>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+#include "llvm/Support/Process.h"
+#include <map>
+#include <set>
+#include <functional>
+#include <chrono>
+
+// Machine code cached per function (debug builds, `mimic run`): the module
+// is cut into parts, a few of its functions each (see the groups below), and
+// one holding its variables; a part's machine code is kept in
+// `cache` under a hash of its bitcode (and of the target machine and the
+// compiler's `salt`), so a build after a change to one function compiles
+// that function alone, and takes every other part's object from the cache.
+//
+// For the parts to stay the same while other functions change, every name
+// a part refers to must too: the module's local functions become hidden
+// globals under their own names (with the suffix the parallel split uses,
+// so `mimic profile` names them as written), and its local variables
+// (texts, descriptors, tables: `text.12`) hidden globals named by what
+// they are (`text`) and which functions use them, never by the order the
+// whole program made them in.
+//
+// The module is taken apart: its functions are moved into their parts.
+// Returns 0 with the objects' paths in *objs (one per line, the variables'
+// part first; malloc'd) and the names of the parts compiled in *names (one
+// per line; first `!` and why, when the cache could not be written and
+// objects went into `fallback`, the build's folder), 1 with a message in
+// `err`, or 2 when the module has something this does not handle (aliases,
+// comdats, addresses of blocks, its own assembly: nothing the code
+// generator makes for a debug build), and is left as it was, to be
+// compiled the usual way.
+namespace {
+
+std::string hex16(const uint8_t *h) {
+    static const char *d = "0123456789abcdef";
+    std::string s;
+    for (int i = 0; i < 8; i++) {
+        s += d[h[i] >> 4];
+        s += d[h[i] & 15];
+    }
+    return s;
+}
+
+std::string hashHex(llvm::StringRef bytes, size_t len = 16) {
+    llvm::BLAKE3 b;
+    b.update(bytes);
+    auto r = b.final();
+    std::string s = hex16(r.data()) + hex16(r.data() + 8);
+    return s.substr(0, len);
+}
+
+// `text.12` → `text`: the name without the number LLVM added to keep it unique
+llvm::StringRef stem(llvm::StringRef n) {
+    while (true) {
+        size_t dot = n.rfind('.');
+        if (dot == llvm::StringRef::npos || dot + 1 == n.size())
+            return n;
+        llvm::StringRef tail = n.substr(dot + 1);
+        if (!llvm::all_of(tail, [](char c) { return c >= '0' && c <= '9'; }))
+            return n;
+        n = n.substr(0, dot);
+    }
+}
+
+// Whether the module holds something the parts cannot.
+bool unsupported(llvm::Module &M) {
+    if (!M.alias_empty() || !M.ifunc_empty())
+        return true;
+    // (assembly of the module's own: in one part only, what it defines and
+    // what the others refer to would be apart)
+    if (!M.getModuleInlineAsm().empty())
+        return true;
+    for (llvm::NamedMDNode &N : M.named_metadata()) {
+        llvm::StringRef n = N.getName();
+        if (n != "llvm.module.flags" && n != "llvm.dbg.cu" && n != "llvm.ident")
+            return true;
+    }
+    for (llvm::GlobalObject &G : M.global_objects())
+        if (G.hasComdat() || G.hasPartition())
+            return true;
+    return false;
+}
+
+struct Part {
+    std::string name; // the function's, or "data"
+    std::string hash;
+    std::string path; // its object
+    llvm::SmallString<0> bc;
+    bool hit = false;
+};
+
+// One part under construction: a new module with the old one's target and
+// module-level metadata, declarations made as its code refers to them.
+struct Builder {
+    llvm::Module &M;
+    std::unique_ptr<llvm::Module> P;
+    llvm::DenseMap<const llvm::Value *, llvm::Value *> map;
+    bool bad = false;
+
+    Builder(llvm::Module &M) : M(M), P(std::make_unique<llvm::Module>("part", M.getContext())) {
+        P->setSourceFileName("part");
+        P->setTargetTriple(M.getTargetTriple());
+        P->setDataLayout(M.getDataLayout());
+        for (const char *n : {"llvm.module.flags", "llvm.dbg.cu", "llvm.ident"})
+            if (llvm::NamedMDNode *N = M.getNamedMetadata(n)) {
+                llvm::NamedMDNode *D = P->getOrInsertNamedMetadata(n);
+                for (llvm::MDNode *op : N->operands())
+                    D->addOperand(op);
+            }
+    }
+
+    // (the constants made for this part, which refer to its globals, taken
+    // away with it: left in the context, they would point at freed
+    // globals when it goes)
+    ~Builder() {
+        if (!P)
+            return;
+        P->dropAllReferences();
+        for (llvm::GlobalValue &G : P->global_values())
+            G.removeDeadConstantUsers();
+    }
+
+    llvm::GlobalValue *declare(llvm::GlobalValue *G) {
+        if (auto it = map.find(G); it != map.end())
+            return llvm::cast<llvm::GlobalValue>(it->second);
+        llvm::GlobalValue *D = nullptr;
+        if (auto *F = llvm::dyn_cast<llvm::Function>(G)) {
+            auto *NF = llvm::Function::Create(F->getFunctionType(), llvm::GlobalValue::ExternalLinkage, F->getAddressSpace(), F->getName(), P.get());
+            NF->setCallingConv(F->getCallingConv());
+            NF->setAttributes(F->getAttributes());
+            D = NF;
+        } else if (auto *V = llvm::dyn_cast<llvm::GlobalVariable>(G)) {
+            auto *NV = new llvm::GlobalVariable(*P, V->getValueType(), V->isConstant(), llvm::GlobalValue::ExternalLinkage, nullptr, V->getName(), nullptr, V->getThreadLocalMode(), V->getAddressSpace(), V->isExternallyInitialized());
+            NV->setAlignment(V->getAlign());
+            D = NV;
+        } else {
+            bad = true;
+            return G;
+        }
+        if (G->getName() != D->getName())
+            bad = true; // (a name taken twice: never in a well-formed module)
+        D->setVisibility(G->getVisibility());
+        D->setDLLStorageClass(G->getDLLStorageClass());
+        D->setDSOLocal(G->isDSOLocal());
+        D->setUnnamedAddr(G->getUnnamedAddr());
+        map[G] = D;
+        return D;
+    }
+
+    llvm::Constant *constant(llvm::Constant *C) {
+        if (auto it = map.find(C); it != map.end())
+            return llvm::cast<llvm::Constant>(it->second);
+        llvm::Constant *R = C;
+        if (auto *G = llvm::dyn_cast<llvm::GlobalValue>(C)) {
+            R = declare(G);
+        } else if (llvm::isa<llvm::BlockAddress>(C) || llvm::isa<llvm::DSOLocalEquivalent>(C) || llvm::isa<llvm::NoCFIValue>(C) || llvm::isa<llvm::ConstantPtrAuth>(C)) {
+            bad = true;
+        } else if (C->getNumOperands() > 0) {
+            llvm::SmallVector<llvm::Constant *, 8> ops;
+            bool changed = false;
+            for (llvm::Value *op : C->operands()) {
+                auto *oc = llvm::cast<llvm::Constant>(op);
+                llvm::Constant *m = constant(oc);
+                changed |= m != oc;
+                ops.push_back(m);
+            }
+            if (changed) {
+                if (auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(C))
+                    R = CE->getWithOperands(ops);
+                else if (auto *CA = llvm::dyn_cast<llvm::ConstantArray>(C))
+                    R = llvm::ConstantArray::get(CA->getType(), ops);
+                else if (auto *CS = llvm::dyn_cast<llvm::ConstantStruct>(C))
+                    R = llvm::ConstantStruct::get(CS->getType(), ops);
+                else if (llvm::isa<llvm::ConstantVector>(C))
+                    R = llvm::ConstantVector::get(ops);
+                else
+                    bad = true;
+            }
+        }
+        map[C] = R;
+        return R;
+    }
+
+    // a value in code moved here: its constants' globals this part's own
+    llvm::Value *value(llvm::Value *V) {
+        if (auto *C = llvm::dyn_cast<llvm::Constant>(V))
+            return constant(C);
+        return V;
+    }
+
+    void code(llvm::Function &F) {
+        // (the names of its values, blocks and arguments left out: they
+        // change nothing in the machine code, and counters of the whole
+        // program make some of them)
+        for (llvm::Argument &A : F.args())
+            A.setName("");
+        for (llvm::BasicBlock &B : F) {
+            B.setName("");
+            for (llvm::Instruction &I : B)
+                if (!I.getType()->isVoidTy())
+                    I.setName("");
+        }
+        for (llvm::BasicBlock &B : F)
+            for (llvm::Instruction &I : B) {
+                for (llvm::Use &U : I.operands())
+                    if (auto *C = llvm::dyn_cast<llvm::Constant>(U.get())) {
+                        llvm::Constant *m = constant(C);
+                        if (m != C)
+                            U.set(m);
+                    } else if (auto *MV = llvm::dyn_cast<llvm::MetadataAsValue>(U.get())) {
+                        if (auto *VM = llvm::dyn_cast<llvm::ValueAsMetadata>(MV->getMetadata()); VM && llvm::isa<llvm::Constant>(VM->getValue()))
+                            bad = true;
+                    }
+                for (llvm::DbgVariableRecord &R : llvm::filterDbgVars(I.getDbgRecordRange())) {
+                    for (llvm::Value *op : R.location_ops())
+                        if (auto *C = llvm::dyn_cast<llvm::Constant>(op)) {
+                            llvm::Constant *m = constant(C);
+                            if (m != C)
+                                R.replaceVariableLocationOp(op, m);
+                        }
+                    if (R.isDbgAssign())
+                        bad = true;
+                }
+            }
+    }
+};
+
+} // namespace
+
+// ELF: constructors (llvm.global_ctors) in `.init_array`, as Clang puts
+// them, not `.ctors`, which LLD does not run (`mimic test --coverage`
+// registers its counters from one).
+extern "C" void mimic_use_init_array(LLVMTargetMachineRef tmref) {
+    reinterpret_cast<llvm::TargetMachine *>(tmref)->Options.UseInitArray = 1;
+}
+
+// Write an object file whole: beside it first, flushed to the disk, its
+// size checked, then put in place. `keep_first`: an object already there
+// (another build's, the same bytes) stays, never replaced, as a macOS
+// executable's debug map records each object's time and the debugger
+// checks it. Returns what went wrong, or "".
+static std::string write_object(const std::string &path, llvm::StringRef obj, bool keep_first) {
+    std::string tmp = path + ".tmp" + std::to_string(llvm::sys::Process::getProcessId()) + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id()));
+    int fd;
+    if (std::error_code EC = llvm::sys::fs::openFileForWrite(tmp, fd, llvm::sys::fs::CD_CreateAlways, llvm::sys::fs::OF_None))
+        return tmp + ": " + EC.message();
+    std::string bad;
+    {
+        llvm::raw_fd_ostream f(fd, /*shouldClose=*/false);
+        f.write(obj.data(), obj.size());
+        f.flush();
+        if (f.has_error()) {
+            bad = tmp + ": " + f.error().message();
+            f.clear_error();
+        }
+    }
+#ifdef _WIN32
+    if (bad.empty() && _commit(fd) != 0)
+        bad = tmp + ": cannot write it to the disk";
+#else
+    if (bad.empty() && fsync(fd) != 0)
+        bad = tmp + ": cannot write it to the disk";
+#endif
+    llvm::sys::Process::SafelyCloseFileDescriptor(fd);
+    uint64_t size = 0;
+    if (bad.empty() && (llvm::sys::fs::file_size(tmp, size) || size != obj.size()))
+        bad = tmp + ": the object was not written whole";
+    if (!bad.empty()) {
+        llvm::sys::fs::remove(tmp);
+        return bad;
+    }
+    auto there = [&] { return !llvm::sys::fs::file_size(path, size) && size == obj.size(); };
+    if (keep_first) {
+        // (a link, which never replaces a file; on a file system without
+        // links, renamed, unless another build's is there by then)
+        if (!there() && llvm::sys::fs::create_hard_link(tmp, path) && !there()) {
+            if (std::error_code EC = llvm::sys::fs::rename(tmp, path); EC && !there()) {
+                llvm::sys::fs::remove(tmp);
+                return path + ": " + EC.message();
+            }
+        }
+        llvm::sys::fs::remove(tmp);
+        return "";
+    }
+    if (std::error_code EC = llvm::sys::fs::rename(tmp, path)) {
+        llvm::sys::fs::remove(tmp);
+        return path + ": " + EC.message();
+    }
+    return "";
+}
+
+extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref, const char *cache, const char *fallback, const char *salt, int threads, char **objs, char **names, char *err, size_t errlen) {
+    llvm::Module &M = *llvm::unwrap(mod);
+    llvm::TargetMachine *TM = reinterpret_cast<llvm::TargetMachine *>(tmref);
+    *objs = nullptr;
+    *names = nullptr;
+    if (unsupported(M))
+        return 2;
+    // (a small module, as a one-line program's, is quicker to compile as one
+    // object than to cut, hash and look up: MIN instructions at least,
+    // MIMIC_OBJECT_MIN)
+    {
+        const char *me = std::getenv("MIMIC_OBJECT_MIN");
+        uint64_t min = me ? std::strtoull(me, nullptr, 10) : 8000, n = 0;
+        for (llvm::Function &F : M)
+            n += F.getInstructionCount();
+        if (n < min)
+            return 2;
+    }
+    auto fail = [&](const std::string &m) {
+        std::snprintf(err, errlen, "%s", m.c_str());
+        return 1;
+    };
+    // what the objects depend on besides the parts: the target machine,
+    // this LLVM, and the compiler's salt (its options to LLVM among them)
+    std::string key;
+    {
+        llvm::raw_string_ostream k(key);
+        k << "mimic-object-v1\0" << LLVM_VERSION_STRING << '\0' << TM->getTargetTriple().str() << '\0' << TM->getTargetCPU() << '\0' << TM->getTargetFeatureString() << '\0'
+          << (int)TM->getOptLevel() << '\0' << (int)TM->getRelocationModel() << '\0' << (int)TM->getCodeModel() << '\0' << salt << '\0';
+    }
+
+    // (checked before anything changes: nothing it cannot move, else the
+    // module is left as it was)
+    {
+        Builder probe(M);
+        for (llvm::GlobalVariable &G : M.globals())
+            if (G.hasInitializer())
+                probe.constant(G.getInitializer());
+        for (llvm::Function &F : M) {
+            if (F.isDeclaration())
+                continue;
+            if (F.hasPersonalityFn())
+                probe.constant(F.getPersonalityFn());
+            if (F.hasPrefixData() || F.hasPrologueData())
+                probe.bad = true;
+            for (llvm::BasicBlock &B : F)
+                for (llvm::Instruction &I : B) {
+                    for (llvm::Value *op : I.operands())
+                        if (auto *C = llvm::dyn_cast<llvm::Constant>(op))
+                            probe.constant(C);
+                        else if (auto *MV = llvm::dyn_cast<llvm::MetadataAsValue>(op)) {
+                            if (auto *VM = llvm::dyn_cast<llvm::ValueAsMetadata>(MV->getMetadata()); VM && llvm::isa<llvm::Constant>(VM->getValue()))
+                                probe.bad = true;
+                        }
+                    for (llvm::DbgVariableRecord &R : llvm::filterDbgVars(I.getDbgRecordRange()))
+                        if (R.isDbgAssign())
+                            probe.bad = true;
+                }
+        }
+        if (probe.bad)
+            return 2; // (nothing changed: the module compiles as usual)
+    }
+    // the local functions and variables made hidden globals, named to last
+    for (llvm::Function &F : M)
+        if (F.hasLocalLinkage()) {
+            F.setName((F.hasName() ? F.getName().str() : std::string("mim.fn")) + ".mim.0000000000000000");
+            F.setLinkage(llvm::GlobalValue::ExternalLinkage);
+            F.setVisibility(llvm::GlobalValue::HiddenVisibility);
+            F.setDSOLocal(true);
+        }
+    {
+        // a variable's key: what it is and who uses it (the functions by
+        // name, the variables by their own keys)
+        llvm::DenseMap<const llvm::GlobalVariable *, std::string> keys;
+        llvm::DenseSet<const llvm::GlobalVariable *> busy;
+        std::function<std::string(const llvm::GlobalVariable *)> keyOf;
+        std::function<void(const llvm::Value *, std::set<std::string> &)> users = [&](const llvm::Value *V, std::set<std::string> &out) {
+            for (const llvm::User *U : V->users()) {
+                if (auto *I = llvm::dyn_cast<llvm::Instruction>(U))
+                    out.insert(I->getFunction()->getName().str());
+                else if (auto *G = llvm::dyn_cast<llvm::GlobalVariable>(U))
+                    out.insert(keyOf(G));
+                else if (auto *F = llvm::dyn_cast<llvm::Function>(U))
+                    out.insert(F->getName().str());
+                else if (llvm::isa<llvm::Constant>(U))
+                    users(U, out);
+            }
+        };
+        keyOf = [&](const llvm::GlobalVariable *G) -> std::string {
+            if (auto it = keys.find(G); it != keys.end())
+                return it->second;
+            llvm::StringRef s = stem(G->getName());
+            if (!G->hasLocalLinkage() || busy.count(G))
+                return G->getName().str();
+            busy.insert(G);
+            std::set<std::string> us;
+            users(G, us);
+            std::string k = s.str();
+            for (auto &u : us)
+                k += '\0' + u;
+            busy.erase(G);
+            return keys[G] = hashHex(k);
+        };
+        std::vector<llvm::GlobalVariable *> locals;
+        for (llvm::GlobalVariable &G : M.globals())
+            if (G.hasLocalLinkage())
+                locals.push_back(&G);
+        for (auto *G : locals)
+            keyOf(G);
+        std::map<std::string, int> seen;
+        for (auto *G : locals) {
+            std::string s = stem(G->getName()).str();
+            if (s.empty())
+                s = "mim.var";
+            std::string k = keys[G];
+            int n = seen[s + '\0' + k]++;
+            G->setName(s + ".mim." + (n == 0 ? k : hashHex(k + '\0' + std::to_string(n))));
+            G->setLinkage(llvm::GlobalValue::ExternalLinkage);
+            G->setVisibility(llvm::GlobalValue::HiddenVisibility);
+            G->setDSOLocal(true);
+        }
+    }
+
+    // the parts, each written as bitcode and hashed
+    // Each part, as it is made, is looked for in the cache; those not
+    // there are compiled on the other threads meanwhile (each part read
+    // into a context of its own, compiled with a target machine of the
+    // thread's), and this one joins them when every part is made.
+    std::vector<std::unique_ptr<Part>> parts;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<Part *> queue;
+    bool made = false;
+    std::string failed;
+    std::string warned;
+    auto compile = [&](Part &p, std::unique_ptr<llvm::TargetMachine> &T) -> std::string {
+        llvm::LLVMContext C;
+        auto buf = llvm::MemoryBufferRef(llvm::StringRef(p.bc.data(), p.bc.size()), "part");
+        auto MOrErr = llvm::parseBitcodeFile(buf, C);
+        if (!MOrErr)
+            return llvm::toString(MOrErr.takeError());
+        if (!T)
+            T.reset(TM->getTarget().createTargetMachine(TM->getTargetTriple(), TM->getTargetCPU(), TM->getTargetFeatureString(), TM->Options, TM->getRelocationModel(), TM->getCodeModel(), TM->getOptLevel()));
+        llvm::SmallString<0> obj;
+        {
+            llvm::raw_svector_ostream out(obj);
+            llvm::legacy::PassManager PM;
+            if (T->addPassesToEmitFile(PM, out, nullptr, llvm::CodeGenFileType::ObjectFile))
+                return "the target cannot write object files";
+            PM.run(**MOrErr);
+        }
+        llvm::sys::fs::create_directories(llvm::sys::path::parent_path(p.path));
+        std::string e = write_object(p.path, obj, true);
+        if (e.empty())
+            return "";
+        // (the cache cannot be written, as when it is full or read-only:
+        // the object goes into the build's own folder, and that is said once)
+        p.path = std::string(fallback) + "/" + p.hash + ".o";
+        std::string e2 = write_object(p.path, obj, false);
+        if (!e2.empty())
+            return e2;
+        std::lock_guard<std::mutex> l(mu);
+        if (warned.empty())
+            warned = e;
+        return "";
+    };
+    auto work = [&]() {
+        std::unique_ptr<llvm::TargetMachine> T;
+        while (true) {
+            Part *job;
+            {
+                std::unique_lock<std::mutex> l(mu);
+                cv.wait(l, [&] { return !queue.empty() || made; });
+                if (queue.empty())
+                    return;
+                job = std::move(queue.front());
+                queue.pop_front();
+            }
+            std::string e = compile(*job, T);
+            job->bc.clear();
+            if (!e.empty()) {
+                std::lock_guard<std::mutex> l(mu);
+                failed = e;
+            }
+        }
+    };
+    unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+    size_t nthreads = threads > 0 ? (size_t)threads : cores;
+    std::vector<std::thread> pool;
+    auto join = [&]() {
+        {
+            std::lock_guard<std::mutex> l(mu);
+            made = true;
+        }
+        cv.notify_all();
+        work();
+        for (auto &t : pool)
+            t.join();
+        pool.clear();
+    };
+    // (on every way out, the threads done first)
+    struct Joiner {
+        std::function<void()> f;
+        ~Joiner() { f(); }
+    } joiner{join};
+    const bool verify = std::getenv("MIMIC_IR_VERIFY") != nullptr;
+    auto finish = [&](Builder &b, std::string name) -> bool {
+        if (b.bad)
+            return false;
+        if (verify) {
+            std::string verr;
+            llvm::raw_string_ostream vs(verr);
+            if (llvm::verifyModule(*b.P, &vs)) {
+                fail("a part of the module is not valid: " + vs.str());
+                return false;
+            }
+        }
+        auto p = std::make_unique<Part>();
+        p->name = std::move(name);
+        llvm::raw_svector_ostream os(p->bc);
+        llvm::WriteBitcodeToFile(*b.P, os);
+        p->hash = hashHex(key + std::string(p->bc.data(), p->bc.size()), 32);
+        std::string sub = std::string(cache) + "/" + p->hash.substr(0, 2);
+        p->path = sub + "/" + p->hash + ".o";
+        // (an object of no bytes, left by a machine that stopped before
+        // writing it out, is made again. Objects are never touched once
+        // written: on macOS the executable's debug map records each one's
+        // time, and the debugger checks it)
+        llvm::sys::fs::file_status st;
+        if (!llvm::sys::fs::status(p->path, st) && llvm::sys::fs::is_regular_file(st) && st.getSize() > 0) {
+            p->hit = true;
+            p->bc.clear();
+        } else {
+            std::lock_guard<std::mutex> l(mu);
+            queue.push_back(p.get());
+            if (pool.size() + 1 < nthreads)
+                pool.emplace_back(work);
+        }
+        cv.notify_one();
+        parts.push_back(std::move(p));
+        return true;
+    };
+    {
+        Builder b(M);
+        std::vector<std::pair<llvm::GlobalVariable *, llvm::GlobalVariable *>> vars;
+        for (llvm::GlobalVariable &G : M.globals()) {
+            if (G.isDeclaration())
+                continue;
+            auto *NV = new llvm::GlobalVariable(*b.P, G.getValueType(), G.isConstant(), G.getLinkage(), nullptr, G.getName(), nullptr, G.getThreadLocalMode(), G.getAddressSpace(), G.isExternallyInitialized());
+            NV->copyAttributesFrom(&G);
+            b.map[&G] = NV;
+            vars.push_back({&G, NV});
+        }
+        for (auto [G, NV] : vars)
+            NV->setInitializer(b.constant(G->getInitializer()));
+        if (!finish(b, "data"))
+            return b.bad ? fail("the module's variables could not be moved into a part of their own") : 1;
+    }
+    std::vector<llvm::Function *> defined;
+    for (llvm::Function &F : M)
+        if (!F.isDeclaration())
+            defined.push_back(&F);
+    // functions in groups, so a part's own costs (its module, bitcode,
+    // target machine, object file, a link input) are not paid for each
+    // small one: a group ends after a function whose name's hash says so
+    // (one in GROUP on average), or when it holds BIG instructions; a
+    // function of BIG instructions or more is a group of its own. The ends
+    // depend on the names and on the functions' sizes: a change to one
+    // function's code changes its group alone, unless its new size moves an
+    // end made by size (BIG), which changes the groups up to the next end
+    // its names make
+    const char *ge = std::getenv("MIMIC_OBJECT_GROUP");
+    const uint64_t GROUP = ge ? std::max(1, std::atoi(ge)) : 16, BIG = 1000;
+    // (in the order of their names: the order the module made them in
+    // may change from one build to the next)
+    std::sort(defined.begin(), defined.end(), [](llvm::Function *a, llvm::Function *b) { return a->getName() < b->getName(); });
+    std::vector<std::vector<llvm::Function *>> groups;
+    {
+        std::vector<llvm::Function *> cur;
+        uint64_t size = 0;
+        for (llvm::Function *F : defined) {
+            uint64_t n = F->getInstructionCount();
+            if (n >= BIG && !cur.empty()) {
+                groups.push_back(std::move(cur));
+                cur.clear();
+                size = 0;
+            }
+            cur.push_back(F);
+            size += n;
+            if (size >= BIG || llvm::xxh3_64bits(F->getName()) % GROUP == 0) {
+                groups.push_back(std::move(cur));
+                cur.clear();
+                size = 0;
+            }
+        }
+        if (!cur.empty())
+            groups.push_back(std::move(cur));
+    }
+    for (auto &group : groups) {
+        Builder b(M);
+        for (llvm::Function *F : group) {
+            // (declared already when a function before it in the group calls it)
+            llvm::Function *NF = b.P->getFunction(F->getName());
+            if (!NF)
+                NF = llvm::Function::Create(F->getFunctionType(), F->getLinkage(), F->getAddressSpace(), F->getName(), b.P.get());
+            b.map[F] = NF;
+            NF->setLinkage(F->getLinkage());
+            NF->setCallingConv(F->getCallingConv());
+            NF->setAttributes(F->getAttributes());
+            NF->setAlignment(F->getAlign());
+            if (F->hasSection())
+                NF->setSection(F->getSection());
+            NF->setVisibility(F->getVisibility());
+            NF->setDLLStorageClass(F->getDLLStorageClass());
+            NF->setDSOLocal(F->isDSOLocal());
+            NF->setUnnamedAddr(F->getUnnamedAddr());
+            if (F->hasGC())
+                NF->setGC(F->getGC());
+            llvm::SmallVector<std::pair<unsigned, llvm::MDNode *>, 4> mds;
+            F->getAllMetadata(mds);
+            for (auto &[k, md] : mds)
+                NF->addMetadata(k, *md);
+            if (F->hasPersonalityFn())
+                NF->setPersonalityFn(b.constant(F->getPersonalityFn()));
+            NF->splice(NF->begin(), F);
+            for (unsigned i = 0; i < F->arg_size(); i++) {
+                NF->getArg(i)->takeName(F->getArg(i));
+                F->getArg(i)->replaceAllUsesWith(NF->getArg(i));
+            }
+            b.code(*NF);
+        }
+        std::string name = group[0]->getName().str();
+        if (group.size() > 1)
+            name += " and " + std::to_string(group.size() - 1) + " more";
+        if (!finish(b, name))
+            return b.bad ? fail("a function could not be moved into a part of its own: " + name) : 1;
+    }
+
+    join();
+    if (!failed.empty())
+        return fail(failed);
+    std::string o, n = warned.empty() ? "" : "!" + warned + "\n";
+    for (size_t k = 0; k < parts.size(); k++) {
+        o += parts[k]->path + "\n";
+        if (!parts[k]->hit)
+            n += parts[k]->name + "\n";
+    }
+    *objs = strdup(o.c_str());
+    *names = strdup(n.c_str());
+    return 0;
+}
+
 // The optimisation pipeline `passes` (as LLVMRunPasses runs it, with the
 // default tuning) with profile-guided optimisation (`mimic build
 // --profile`): `use` 0 instruments the module to count its branches,

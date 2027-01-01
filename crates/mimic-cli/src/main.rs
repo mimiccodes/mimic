@@ -511,6 +511,9 @@ enum Cmd {
     Uninstall { library: String },
     /// Show the glyph ↔ word ↔ digraph table
     Glyphs,
+    /// Delete what builds keep in the cache: machine code per function, and
+    /// the programs `mimic run file.mim` built
+    Clean,
     /// Interaction nets: run, format, show (as graphs) and trace (round by round) them
     Net {
         #[command(subcommand)]
@@ -1012,6 +1015,16 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Cmd::Net { cmd } => net_cmd(cmd),
         Cmd::Glyphs => {
             print!("{}", mimic_syntax::glyphs::table());
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Clean => {
+            for what in ["objects", "run"] {
+                let dir = packages::cache_dir().join(what);
+                if dir.exists() {
+                    std::fs::remove_dir_all(&dir).map_err(|e| Report::from_text(&mimic_syntax::codes::IO, &format!("cannot remove {}: {e}", dir.display())))?;
+                    status("Removed", dir.display().to_string());
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
     }
