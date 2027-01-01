@@ -1,0 +1,1 @@
+| A `match` that drives an interpreter's loop compiled as threaded dispatch | Done | #608; `MIMIC_DISPATCH=0`/`unaligned`/`show`; fixtures `llvm/threaded_dispatch`, `run/threaded_dispatch_loops`; `vm` 338 → 258 M, `brainf` 303 → 283 M instructions (M3) |

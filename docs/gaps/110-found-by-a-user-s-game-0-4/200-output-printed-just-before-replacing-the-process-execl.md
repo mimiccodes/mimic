@@ -1,0 +1,1 @@
+| ✅ Output printed just before replacing the process (`execl`) is lost unless flushed: standard output is buffered when it is not a terminal | `io::flush()` first | 0.4.4: flushed before a C call that can replace or end the process (`exec…`, `fork`, `_exit`, `abort`, `system`, `popen`, `posix_spawn…`) |

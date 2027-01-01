@@ -1,0 +1,1 @@
+| `xs ⌿ (xs ¨ f)` with a function: the filter was fused into one loop that computed the mask twice on one core, 12× slower than building the mask with `¨` (300,000 Miller-Rabin tests: 1.2 s against 0.1 s) | ✅ a filter whose sides call a function is not fused: the mask is one parallel map | 0.4.0 |

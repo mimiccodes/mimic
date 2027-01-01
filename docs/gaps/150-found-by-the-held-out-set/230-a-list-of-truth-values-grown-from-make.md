@@ -1,0 +1,1 @@
+| A list of truth values grown from `[]` (`make_walls(total, 42, [])` declared `-> [bool]`) had an unknown type: a `[bool]` parameter given `[]` was compiled for that unknown type, and every read of it went the generic way (`bfsgrid`) | ✅ converted at the call, as `[i64]` and `[f64]` already were | 0.4.3 |

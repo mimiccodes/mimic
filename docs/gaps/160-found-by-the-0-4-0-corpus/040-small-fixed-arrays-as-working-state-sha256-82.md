@@ -1,0 +1,1 @@
+| Small fixed arrays as working state: `sha256` 82× in 0.4.0 (170× before) (a new 8-word array every round, the message schedule grown one `push` at a time) | ✅ the schedule grown by `push` stays a typed list (a list state whose length changes, `push` of numbers typed), and the round's `(i, [8 words])` stays in registers: `sha256` 4.7 s → 0.35 s of CPU on macOS | 0.4.1 |

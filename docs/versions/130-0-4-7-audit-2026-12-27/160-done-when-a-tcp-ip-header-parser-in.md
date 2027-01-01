@@ -1,0 +1,1 @@
+| Done when: a TCP/IP header parser in Mimic | Done | #512: `run/bits_tcpip`, IPv4 and TCP headers built and parsed, options skipped by the header lengths; `bench/headers` (Mimic, C, Rust): 400,000 packets built and parsed 25 times, 10.85 G instructions at #512, 1.01 G after #519 (C 0.83 G, 1.22×; Apple M3, one core) |

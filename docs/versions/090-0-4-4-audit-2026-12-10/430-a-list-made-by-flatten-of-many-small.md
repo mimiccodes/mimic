@@ -1,0 +1,1 @@
+| A list made by `flatten` of many small lists | Done | Measured again (2026-12-12, a proxy of 3 million pieces): 0.18 s built and read three times (10.7 s to build in 0.4.3); of texts 0.90 → 0.13 s |

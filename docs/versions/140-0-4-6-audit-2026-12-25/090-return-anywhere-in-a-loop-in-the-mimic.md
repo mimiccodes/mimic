@@ -1,0 +1,1 @@
+| `return` anywhere in a loop, in the Mimic IR | Done | #490: from a loop inside an `if`, `else if` or a block; fixture `run/ir_return_nested`. Also, ahead of 0.4.7's plan: a `match` on text with captures (#496, fixture `run/ir_match_route`) and records of differing shape (#498, fixture `run/ir_record_shapes`) |

@@ -1,0 +1,8 @@
+### 0.4.6 audit (2026-12-25)
+
+Everything planned for 0.4.6 (its row above, the plan changes approved on 2026-12-23, and the rows of [gaps.md](gaps.md) whose version names 0.4.6), checked against `release/0.4.6` at 112e412: the commits since `Start 0.4.6-dev` (#487 to #502, and the editors' grammars, mimiccodes/mimic-syntax#16), their fixtures and the gap rows, which the release gathers from the pull requests' `changes/` fragments. **Done** means the plan's words are met; **Moved** only where the owner approved the move. In all, of the 13 items of the first table: 12 done, 1 part done and part moved (approved by the owner 2026-12-24); of the 3 gap rows naming 0.4.6, all done. No row of gaps.md still names 0.4.6 as its step except the matrix-in-a-list warning, which is the 0.4.6 half of a step that ends in 0.4.7.
+
+**The speed goal.** The held-out set on one core, measured for the release on a dedicated AWS c7a.4xlarge (#503, run 51829794493), the nightly 0.4.6-nightly.20261225 built from 112e412, at least 10 rounds a program: geometric mean **1.27×** C (of each program's median over its rounds, 1.26×); slowest `polynomial` 2.44×, `brackets` 2.08×, `bfsgrid` 1.99×, `mergesort` 1.94×, `caesar` 1.93×. Against the system's C compiler (gcc 13.3, -O3 -march=native): 1.21×. At 0.4.5: 1.30×, slowest `polynomial` 2.51×. The step's targets (at or below 1.3×, no program above 2.5×) and the stage's goal (≤1.5×, none above 3×): **met**. The machine ran about 16 minutes and was ended by the run. Random programs: seven seeds (20261225–20261231) on `release/0.4.6` at 112e412, on Linux and macOS, every program agreeing.
+
+| Item | Status | Evidence, and what is left |
+|---|---|---|

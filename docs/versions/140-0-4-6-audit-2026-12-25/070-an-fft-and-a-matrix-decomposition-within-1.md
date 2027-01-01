@@ -1,0 +1,1 @@
+| An FFT and a matrix decomposition within 1.2× of C | Done | One core against C, by the speed probe: `fft` 0.69× Linux, 0.79× Windows, 0.82× macOS (#494); `lu` 0.81× Linux, 0.69× Windows, 0.67× macOS (#497; 1.58× on Linux before) |

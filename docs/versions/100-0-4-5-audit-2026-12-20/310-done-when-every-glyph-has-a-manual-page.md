@@ -1,0 +1,1 @@
+| Done when: every glyph has a manual page and tests | Done | `mimic man` on each of the 20 glyphs gives its page (checked at 817fe83); a run fixture for each (`run/glyph_*`, `run/glyphs_vs_words`) and fail fixtures for their argument checks |

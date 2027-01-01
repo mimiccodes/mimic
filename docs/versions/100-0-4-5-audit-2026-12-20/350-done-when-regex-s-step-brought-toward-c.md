@@ -1,0 +1,1 @@
+| Done when: `regex`'s step brought toward C | Done | #459: a fused reduction's parallel way a function of its own, read-only where its elements only read, so a step that is one reduction is inlined: 970 → 745 M instructions (C 553 M), −16% on Linux and Windows, −2% on macOS (speed probe run 50566562766). Left: each live state's reads check their index |

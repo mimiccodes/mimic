@@ -1,0 +1,1 @@
+| An i64 not known to be a byte pushed onto bytes | Done | #558: a number masked to a byte (`x & 255`, `0x0F & v`) keeps the list bytes and grows in place in the IR: 100,000 pushes 30.3 M → 23.1 M instructions, 400,000 78.9 M → 49.4 M; fixture `run/bytes_kinds` |

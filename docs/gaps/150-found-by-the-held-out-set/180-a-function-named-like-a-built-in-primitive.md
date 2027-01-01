@@ -1,0 +1,1 @@
+| A function named like a built-in primitive's word (`fn matmul(…)`, the word of `⊠`) compiled without a word, but every `matmul(…)` is the primitive: the function could never be called (reported by a user) | ✅ refused where it is declared (E0214) | 0.4.3 |

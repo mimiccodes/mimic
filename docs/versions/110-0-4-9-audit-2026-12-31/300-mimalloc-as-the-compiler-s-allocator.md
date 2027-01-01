@@ -1,0 +1,1 @@
+| mimalloc as the compiler's allocator | Done | #594 (one-line release build 6.66 → 3.28 s of CPU; ten corpus builds 87.2 → 41.6 s, M3), #599 (also LLVM's and the linker's `malloc` on Linux and macOS: −4.1% and −5.0%) |

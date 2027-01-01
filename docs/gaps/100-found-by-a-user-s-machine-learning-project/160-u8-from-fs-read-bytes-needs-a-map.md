@@ -1,0 +1,1 @@
+| `[u8]` from `fs::read_bytes` needs a map to be used as `[i64]` | `b ¨ (x => x * 1)` | ✅ 0.4.7: a `[u8]` goes where `[i64]` (or `[f64]`) is declared, widened by the call, the `let` or the result (`tests/fixtures/run/sized_int_lists.mim`) |

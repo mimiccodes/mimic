@@ -1,0 +1,1 @@
+| A parameter named like a built-in word | Done | `fn f(keep: i64)`, `len` and `fn take` are E0214 with the reason; `let count = (v) => …` in `main` is called as the lambda; fixtures `fail/param_named_keep` and `run/let_named_like_prelude` added (`fail/param_named_primitive`, `fail/fn_named_primitive` already there); marked ✅ with this audit |

@@ -1,0 +1,1 @@
+| Many small lists as fast as a flat array (`rle`) | Done | Byte storage (#547) and the size classes (#530); against C on the release: 1.66–2.57× (closed with these numbers, 2026-12-29, with the owner's approval) |

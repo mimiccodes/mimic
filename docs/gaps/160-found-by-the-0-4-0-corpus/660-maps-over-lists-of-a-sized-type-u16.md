@@ -1,0 +1,1 @@
+| Maps over lists of a sized type (`[u16] ¨ f`, `xs * 3` on a `[u32]`) are the old path's fused loops embedded in the Mimic IR, not IR maps (the IR's maps are of `[i64]` and `[f64]`) | none needed: same loops | ✅ 0.4.8: the Mimic IR's own maps, each operation narrowed as on the old path (`tests/fixtures/run/ir_sized_maps.mim`) |

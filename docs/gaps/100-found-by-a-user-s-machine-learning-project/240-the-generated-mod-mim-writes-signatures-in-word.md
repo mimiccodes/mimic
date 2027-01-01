@@ -1,0 +1,1 @@
+| The generated `mod.mim` writes signatures in word form in a project formatted with glyphs | ✅ 0.4.5: `mimic mod update` writes the signatures in the form the project's files mostly use (`ƒ f(x: i64) → i64`), their hashes the same in both: golden test `mod_signatures_in_the_projects_form` | 0.4.5 |

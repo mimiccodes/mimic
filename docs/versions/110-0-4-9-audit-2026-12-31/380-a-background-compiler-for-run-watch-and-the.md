@@ -1,0 +1,1 @@
+| A background compiler for `run --watch` and the LSP | Done | #620: `mimic run --watch`, the prelude's parse, unchanged files' parses and LLVM's targets kept loaded, shared with `mimic lsp`: one-line rebuild 0.14 s, `json` 0.18 s (debug, M3) |

@@ -1,0 +1,1 @@
+| Whole-value equality (`≡`) | Done | #471, with the owner's approval 2026-12-21: `≡` (`deep_equal`, `\3`), one truth value, numbers by value, texts, lists, records, tuples, variants and maps all the way down, NaN equal to nothing; E0401 for values that could never be equal; fixtures `run/glyph_deep_equal`, `fail/glyph_deep_equal_kinds` |

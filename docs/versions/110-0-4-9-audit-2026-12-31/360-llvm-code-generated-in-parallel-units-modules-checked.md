@@ -1,0 +1,1 @@
+| LLVM code generated in parallel units; modules checked in parallel | Done; Not done | #610: parts set by the module alone (same executable on any number of threads, golden test), a pool of threads, small modules one object: release `json` 2.99 → 1.97 s, `aho` 5.46 → 4.34 s (M3). Checking in parallel: not built (the 3× target above) |

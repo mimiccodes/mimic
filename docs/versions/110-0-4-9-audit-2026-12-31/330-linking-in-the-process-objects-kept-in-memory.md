@@ -1,0 +1,1 @@
+| Linking in the process, objects kept in memory | Done | LLD already ran as a library; #616: objects in memory measured and not worth it (59.5 of 67 ms reading libSystem's stubs), so a stub of libSystem with only the symbols used (230 M → 78 M instructions a link) and the stack size set without `codesign` (50–70 ms); executables byte for byte as before (golden test) |

@@ -1,0 +1,1 @@
+| Map types `[K: V]` | Done | #227, #264 (`map_of` of typed lists); `let m: [i64: i64] = [:]` makes the map its declaration says, its numbers unboxed; a function taking or holding a map compiled by the IR (a map in the IR moved and released as a record is, `m[k] = v` a put) |

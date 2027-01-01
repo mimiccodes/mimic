@@ -1,0 +1,1 @@
+| ✅ A pass over the characters of a string as fast as C's: `tokenize` 26× in 0.4.0 (a `settle` over positions, one byte at a time) | as above | 0.4.3, 0.4.4; moved to 0.4.4 (2026-11-27, with the owner's approval); ✅ 0.4.4: `tokenize` 0.44 s → 0.15 s on one core, C 0.17 s (#283: a function given a lambda it only calls is compiled for it) |

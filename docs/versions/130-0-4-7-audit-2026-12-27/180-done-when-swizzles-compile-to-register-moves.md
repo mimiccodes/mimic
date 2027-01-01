@@ -1,0 +1,1 @@
+| Done when: swizzles compile to register moves | Done | #518 (with #516): `tests/fixtures/llvm/swizzle_moves`, a new kind of fixture whose optimised LLVM code is checked: `swap` (`v.yxwz` on `[f64 × 4]`), `lift`, `flip` (`v.wzyx` on `[f32 × 4]`) and `bgra` (a color) are `extractvalue`/`insertvalue` only, no call, load, store, alloca or branch |

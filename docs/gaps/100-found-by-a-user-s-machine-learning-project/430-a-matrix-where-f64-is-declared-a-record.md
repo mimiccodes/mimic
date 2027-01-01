@@ -1,0 +1,1 @@
+| A matrix where `[f64]` is declared (a record field, a parameter, a `let`, a result) compiles with a warning, the dynamic way | declare it `[f64 × _ × _]` | ✅ 0.4.7: an error (E0401), as announced (`fail/shaped_as_list`) |

@@ -1,0 +1,1 @@
+| The GPU policy is process-wide and fixed at the first kernel: `MIMIC_GPU` changed after that does nothing, and there is no way to say "this map on the GPU, that one not" | start a fresh process after `setenv` (through C) | 0.5.3 (the `--gpu` choice; a policy per call site) |

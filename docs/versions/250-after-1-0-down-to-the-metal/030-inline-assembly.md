@@ -1,0 +1,1 @@
+| **Inline assembly** | `asm` blocks with inputs, outputs and clobbers (LLVM's inline assembly), for every architecture LLVM supports; `naked` functions; the audit lists every block. | Context switching and an interrupt entry written in Mimic and tested on two architectures |

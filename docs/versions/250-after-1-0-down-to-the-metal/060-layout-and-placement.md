@@ -1,0 +1,1 @@
+| **Layout and placement** | Exact layouts on demand (C, packed, aligned, one array per field), chosen per type; which core's or device's memory a value lives in; huge pages; pinned memory. | A record matches a hardware or file format bit for bit, checked on every target |

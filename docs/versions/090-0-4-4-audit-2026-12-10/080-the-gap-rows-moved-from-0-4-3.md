@@ -1,0 +1,1 @@
+| The gap rows moved from 0.4.3, each closed or measured | Done | The second table: 9 closed, 4 moved (`regex`, `rle`'s `⌿` decoding and `huffman` to 0.4.5, with `qoi`'s speed; `chacha20`'s per-block lists to 0.4.8; approved by the owner 2026-12-18), each measured |

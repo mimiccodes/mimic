@@ -1,0 +1,1 @@
+| The IR does not take instances of generic records | Done | #534: records with known arguments (`linalg::LU[[[f64]]]`) and the standard library's unions (`ui::Node[Msg]`); #549: `linalg::lu` itself, `ui::Txt(s)`, `ui`'s lists of unknown type; fixtures `run/generic_record_ir`, `run/ir_std_union`, `run/ir_unknown_types` |

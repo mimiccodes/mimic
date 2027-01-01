@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Tests of tools/changelog.py, on a copy of its inputs in a temporary
-folder (run by CI's lint job beside `changelog.py --check`):
+"""Tests of tools/changelog.py and tools/docparts.py, on a copy of their
+inputs in a temporary folder (run by CI's lint job beside
+`changelog.py --check`):
 
     python3 tools/test_changelog.py
 """
@@ -15,13 +16,24 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("changelog", HERE / "changelog.py")
 changelog = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(changelog)
+docparts = changelog.docparts
 
 GAPS = """# Gaps
+
+Text before the table.
 
 | Gap | Where | Status |
 |---|---|---|
 | Slow maps | runtime | open, 0.4.9 |
 | Big executables | linker | open, 0.4.10 |
+
+Text after it.
+
+## Closed
+
+| Gap | Where | Status |
+|---|---|---|
+| Old thing | cli | ✅ 0.4.1 |
 """
 
 VERSIONS = """# Versions
@@ -40,6 +52,8 @@ class Fragments(unittest.TestCase):
         (root / "changes").mkdir()
         (root / "docs" / "gaps.md").write_text(GAPS, encoding="utf-8")
         (root / "docs" / "versions.md").write_text(VERSIONS, encoding="utf-8")
+        for doc in docparts.DOCS:
+            docparts.write_split(doc, root)
         self.saved = changelog.ROOT, changelog.CHANGES
         changelog.ROOT, changelog.CHANGES = root, root / "changes"
         self.root = root
@@ -54,7 +68,8 @@ class Fragments(unittest.TestCase):
     def check(self):
         frags, bad = changelog.fragments()
         self.assertEqual(bad, [])
-        return changelog.tables(frags)
+        parts, bad = changelog.tables(frags)
+        return {f: docparts.render(ps) for f, ps in parts.items()}, bad
 
     def test_different_rows(self):
         self.fragment("a.md", ["set gaps | Slow maps | ✅ 0.4.9 (a)"])
@@ -93,6 +108,57 @@ class Fragments(unittest.TestCase):
         texts, bad = self.check()
         self.assertEqual(bad, [])
         self.assertIn("| New gap | cli | open, 0.4.9 |", texts["gaps"])
+
+    def test_add_between_tables(self):
+        # a row added to the first table goes after its last row, before the text after it
+        self.fragment("a.md", ["add gaps | Gaps | New gap | cli | open, 0.4.9"])
+        frags, _ = changelog.fragments()
+        parts, bad = changelog.tables(frags)
+        self.assertEqual(bad, [])
+        changelog.write_docs(parts)
+        page = (self.root / "docs" / "gaps.md").read_text(encoding="utf-8")
+        self.assertIn("| Big executables | linker | open, 0.4.10 |\n| New gap | cli | open, 0.4.9 |\n\nText after it.", page)
+        loaded, bad = docparts.load("gaps", self.root)
+        self.assertEqual(bad, [])
+        self.assertEqual(docparts.render(loaded), page)
+
+
+class Parts(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "gaps.md").write_text(GAPS, encoding="utf-8")
+        docparts.write_split("gaps", self.root)
+        self.dir = self.root / "docs" / "gaps"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_round_trip(self):
+        parts, bad = docparts.load("gaps", self.root)
+        self.assertEqual(bad, [])
+        self.assertEqual(docparts.render(parts), GAPS)
+        self.assertEqual(sum(p.row for p in parts), 3)
+
+    def test_new_row_file(self):
+        # a pull request adds a row as a file of its own, numbered between two others
+        sec = sorted(self.dir.iterdir())[0]
+        (sec / "025-new-gap.md").write_text("| New gap | cli | open |\n", encoding="utf-8")
+        parts, bad = docparts.load("gaps", self.root)
+        self.assertEqual(bad, [])
+        self.assertIn("| Slow maps | runtime | open, 0.4.9 |\n| New gap | cli | open |\n| Big", docparts.render(parts))
+
+    def test_two_rows_in_one_file(self):
+        sec = sorted(self.dir.iterdir())[0]
+        (sec / "025-new-gap.md").write_text("| a | b | c |\n| d | e | f |\n", encoding="utf-8")
+        _, bad = docparts.load("gaps", self.root)
+        self.assertIn("025-new-gap.md: a row's file holds that one line", bad[0])
+
+    def test_between(self):
+        for a, b in [((230,), (240,)), ((230,), (231,)), ((230,), (230, 5)), ((230,), None)]:
+            c = docparts.between(a, b)
+            self.assertTrue(a < c and (b is None or c < b), (a, b, c))
 
 
 if __name__ == "__main__":

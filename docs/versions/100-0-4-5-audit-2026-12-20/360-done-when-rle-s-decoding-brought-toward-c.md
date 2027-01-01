@@ -1,0 +1,1 @@
+| Done when: `rle`'s `⌿` decoding brought toward C | Done | #455: replicate by counts one loop writing in place, four at a time (the decoding 105 → 60 M instructions; `rle` 546 → 503 M), −7 to −9% on every system: 2.36× C on Linux, 2.81× on Windows, 2.59× on macOS (run 50554194497). Only `rle` replicates by counts in the corpus |

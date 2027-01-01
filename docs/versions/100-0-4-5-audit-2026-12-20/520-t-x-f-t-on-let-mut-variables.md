@@ -1,0 +1,1 @@
+| `(t, x) = f(t)` on `let mut` variables | Done | #473: taken apart into hidden names, then each place assigned in order (`(s.x, xs[i]) = …` too, `_` skips); fixtures `run/tuple_assign`, `fail/tuple_assign_not_mut` |

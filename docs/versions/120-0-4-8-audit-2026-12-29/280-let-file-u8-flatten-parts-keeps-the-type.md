@@ -1,0 +1,1 @@
+| `let file: [u8] = flatten(parts)` keeps the type `[?]` | Done | #558: converted where `[u8]` is declared, the bit pattern ending in `rest: bytes` calling itself on `rest` runs; fixture `run/bytes_kinds` |

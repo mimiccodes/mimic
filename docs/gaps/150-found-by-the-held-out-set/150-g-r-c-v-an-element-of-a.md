@@ -1,0 +1,1 @@
+| ✅ `g[r][c] = v`: an element of a list of lists cannot be assigned (E0208); the whole row is replaced with `put` instead | `put(g, r, put(g[r], c, v))` | 0.4.4: `g[r][c] = v` and `s.pos.x = v`, each level written in place |

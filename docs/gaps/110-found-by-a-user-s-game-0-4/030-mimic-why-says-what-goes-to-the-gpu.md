@@ -1,0 +1,1 @@
+| ✅ `mimic why` says what goes to the GPU but never why a map does not, where the other labels give "what would change it" | none | 0.4.4: `· cpu` notes give the reason (f64, another list read, a function with no GPU version) |

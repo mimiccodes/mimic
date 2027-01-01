@@ -1,0 +1,1 @@
+| A SIMD lexer | Done | #597: spaces, comments and plain strings skipped on bytes with `memchr`; with #595 and #596 lexing 213 M → 91 M instructions on 19,000 lines; `simdutf8` not added (the UTF-8 check is under 0.1%) |

@@ -1,0 +1,1 @@
+| `json::decode` into a record field `bs: [u8]` filled it with i64 values, which release builds read a byte at a time since #609 (`{"bs": [3, 4, 5]}` summed to 3). Found reviewing 0.4.9, 2026-12-31 | ✅ decoded as the declared type, out-of-range numbers a decode error (`run/json_sized`) | 0.4.9 |

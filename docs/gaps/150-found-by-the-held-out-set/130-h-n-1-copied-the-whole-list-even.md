@@ -1,0 +1,1 @@
+| `h ↑ (n - 1)` copied the whole list even where nothing else held it, and a read of `h` guarded by an `if` after it kept `h` alive: a hand-written heap's pops, a million of them, used over 4 GB | ✅ a list held once, taken or dropped at its last use, shrinks in place; a guarded read after the take is made first (only when the guard holds). `heap` 11.5 MB, 14× C | 0.4.3 |

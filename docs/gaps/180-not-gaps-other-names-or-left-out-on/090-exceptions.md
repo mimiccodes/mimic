@@ -1,0 +1,1 @@
+| Exceptions | `Result` and `else { … }` |

@@ -1,0 +1,1 @@
+| Done when: the bilateral filter's test for 0 proven away | Done | #458: range analysis tells when two numbers are the same (`same.rs`), so the middle weight is 128 and the sum at least 128: no test for 0 left in `filters`; fixtures `run/same_value_weights`, `fail/same_value_*`. Left: inside a function the IR lowers in place, the IR's own ranges do not compare reads |

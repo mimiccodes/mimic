@@ -1,0 +1,1 @@
+| Done when: `qoi` within 1.5× of C | Moved | To 0.4.8, approved by the owner 2026-12-20 (#461): it needs byte storage; 2.3–3.5× C on x86 and 2.9–3.7× on macOS after #456 and #460 (speed probe runs 50621708851, 50624079773) |

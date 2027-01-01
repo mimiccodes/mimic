@@ -1,0 +1,1 @@
+| ✅ No constants: module-level values are zero-argument functions (`fn width() -> f64 { 80.0 }`) | zero-argument functions | 0.4.4: `const width: f64 = 80.0` (glyph `≝`, digraph `\c`), approved by the owner |

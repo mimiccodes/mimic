@@ -1,0 +1,1 @@
+| The profiler on every platform as on macOS | ✅ Sampling runs on macOS, Linux and Windows (CI profiles a program on each); on x86_64 Linux, a C library function without frame pointers can cut a stack short (the program and Mimic's runtime keep them in profiling builds) | 0.3.13 |

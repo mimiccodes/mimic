@@ -1,0 +1,1 @@
+| Swizzles (`v.xyz`) | Done | #518 (with #516): `xyzw`/`rgba`, reads and writes on a `let mut` list (`v.xy = w`, `s.pos.xz = q`), a record's field first; E0217, E0403, E0401; fixtures `run/swizzles`, five `fail/swizzle_*` |

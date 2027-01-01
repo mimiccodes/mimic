@@ -1,0 +1,1 @@
+| The nightly random programs' issue (#589) is in `dev`'s `fuzz.yml` but scheduled runs use `main`'s, which has none, so a failing night opens no issue until 0.4.9 reaches `main`; not yet exercised by a failing night | read the nightly run | 0.4.9 release (check on the first failing night after it) |

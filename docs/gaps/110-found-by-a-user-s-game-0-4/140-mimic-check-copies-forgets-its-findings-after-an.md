@@ -1,0 +1,1 @@
+| ✅ `mimic check --copies` forgets its findings: after an edit it listed 4 copies, run again with nothing changed it said "none left" (its answer depends on whether the build was cached) | `mimic clean` before it | 0.4.4: a build collecting the copies always compiles (its notes come from compiling) |

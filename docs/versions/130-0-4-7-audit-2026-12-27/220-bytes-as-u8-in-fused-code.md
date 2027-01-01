@@ -1,0 +1,1 @@
+| Bytes as `[u8]` in fused code | Done | #511: fused loops and `¨` read and write sized lists at their width, `let lit: [u8] = px + 40` written as bytes in its loop; fixtures `run/sized_int_lists`, `run/sized_ints`. (Also closed, though its row named 0.4.8: the rule for arithmetic on `bytes::from`'s lists, fixture `fail/panic_sized_list_narrow`) |

@@ -1,0 +1,1 @@
+| A local named like a function of its module (E0301) | Done | #474: a variable may take a function's name, the variable where it is in scope, the function by path; fixtures `run/local_named_like_fn`, `fail/local_named_like_fn_twice` (E0302 kept) |

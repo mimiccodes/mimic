@@ -1,0 +1,1 @@
+| Primitive words behave differently by where they appear: a variable gets E0214, a function took over the glyph, a parameter named `shape` gave a parse error later (`expected an expression, found '=='`) | ✅ E0214 wherever a name is declared: functions, parameters, typed `let`s, lambda parameters | 0.4.3 |

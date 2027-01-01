@@ -109,11 +109,24 @@ jobs:
           platform: linux-x86_64
 
       # each changelog fragment (changes/) names its section and has an entry,
-      # the table rows it moves exist, and no two set the same row (and the
-      # tool's own tests)
+      # the table rows it moves exist, and no two set the same row; the files
+      # of docs/gaps/ and docs/versions/ well formed, and docs/gaps.md and
+      # docs/versions.md the pages they give, or not edited by the pull
+      # request (written when gathering; into main: always the pages they
+      # give); and the tools' own tests
       - name: Changelog fragments
+        env:
+          BASE: ${{ github.base_ref }}
         run: |
-          python3 tools/changelog.py --check
+          args=
+          if [ -n "$BASE" ]; then
+            git fetch -q --depth=1 origin "$BASE"
+            args=--base=FETCH_HEAD
+            if [ "$BASE" = main ]; then args="$args --strict"; fi
+          elif [ "$GITHUB_REF_NAME" = main ]; then
+            args=--strict
+          fi
+          python3 tools/changelog.py --check $args
           python3 tools/test_changelog.py
 
       # lints: a new clippy warning fails CI (clippy.toml has the settings)

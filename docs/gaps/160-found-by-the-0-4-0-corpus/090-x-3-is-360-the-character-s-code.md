@@ -1,0 +1,1 @@
+| `"x" * 3` is `[360]` (the character's code times 3), not `"xxx"`; nothing warns | ✅ 0.4.5: a text multiplied by a whole number is E0401 when checking, its help naming `repeat(s, n)` (and `bytes::of_text(s) * n` for the codes): `tests/fixtures/fail/text_times_number.mim` | 0.4.5 |

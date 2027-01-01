@@ -1,0 +1,1 @@
+| LLVM is not told `invariant.load` on list headers, `noalias` on list parameters, `assume` facts, or type-based alias information beyond a list's stack slot: none provably sound while lists grow in place and freed memory is reused (#604) | none | 0.4.10 (with option A and the step arena, which change what a header may do) |

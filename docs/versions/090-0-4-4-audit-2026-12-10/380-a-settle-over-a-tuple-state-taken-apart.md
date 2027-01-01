@@ -1,0 +1,1 @@
+| A `settle` over a tuple state taken apart | Done | Typed, no longer dynamic (#229, #248); the step compiled by the IR, the state kept as its parts from step to step (#406; `tuple_state_parts`: 915 M → 104 M instructions, the `while` loop's count) |

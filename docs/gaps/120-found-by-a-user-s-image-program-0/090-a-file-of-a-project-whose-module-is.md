@@ -1,0 +1,1 @@
+| ✅ A file of a project whose module is not `main` cannot be run by itself: `mimic run src/probe.mim` is E0903 even with a `fn main` in it | a separate `module main` file | 0.4.4: `mimic run` on a project's file runs that module's `main` (the executable `<name>-probe`) |

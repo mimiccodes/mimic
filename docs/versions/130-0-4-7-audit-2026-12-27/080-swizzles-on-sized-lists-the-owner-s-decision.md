@@ -1,0 +1,1 @@
+| Swizzles on sized lists (the owner's decision of 2026-12-26) | Done | #518: short lists of every number kind (`f32`, `i32`, `u8`, the sized whole numbers) in registers, their length in the type; `llvm/swizzle_moves` checks `[f32 × 4]` and `[u8 × 4]` too |

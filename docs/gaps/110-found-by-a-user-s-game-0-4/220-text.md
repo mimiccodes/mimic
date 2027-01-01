@@ -1,0 +1,1 @@
+What worked well, as reported: C interop (`poll.h` imported with `struct pollfd` as a record, varargs `execl`, `ptr[u8]` buffers, no binding code); `¨` over a pure function using every core with no annotation; floats reading back exactly from text; the manual, `mimic explain` and the error messages answering almost every question.

@@ -1,0 +1,1 @@
+| ✅ `MIMIC_GPU=1` has no minimum size: 70-element maps went to the GPU at 0.3–0.6 ms each, inside a parallel `¨` too | leave it unset | 0.4.4: `1` takes maps of 65,536 elements or more; `always` every map (for testing) |

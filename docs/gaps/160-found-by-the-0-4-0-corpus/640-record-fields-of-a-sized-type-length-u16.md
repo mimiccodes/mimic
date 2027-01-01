@@ -1,0 +1,1 @@
+| Record fields of a sized type (`length: u16`) are held as handles, not as raw numbers in the record (`i64`, `f64` and `bool` fields are) | correct, slower to read | ✅ 0.4.7: held as raw numbers, as `i64` fields are (`run/packed_records`) |

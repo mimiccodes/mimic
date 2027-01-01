@@ -1,0 +1,1 @@
+| `⌹` (solve) | Done | #463: f64, partial pivoting, a singular matrix an error; the inverse with one argument; 400×400 in 327 M instructions on one core; fixtures `run/glyph_products`, `fail/glyph_solve_*`, `fail/panic_solve_*` |
