@@ -677,6 +677,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         vo_at: std::cell::Cell::new(mimic_syntax::Span::default()),
         vo_fn: String::new(),
         fail_sites: Default::default(),
+        fail_stubs: Default::default(),
         pending_split: None,
         split: None,
         split_ij: None,
@@ -996,7 +997,8 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     // which calls nothing of the runtime on one core, moved 12% with it)
     let tstr = triple.as_str().to_string_lossy().to_string();
     if !(tstr.starts_with("wasm") || tstr.starts_with("nvptx") || tstr.starts_with("amdgcn") || tstr.starts_with("spirv") || tstr.starts_with("bpf")) {
-        for f in cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0) {
+        // (not a failure's stub: fail_stub)
+        for f in cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0 && !f.get_name().to_bytes().starts_with(b"_mimic_at")) {
             f.as_global_value().set_alignment(64);
         }
     }
@@ -1588,9 +1590,11 @@ struct Cg<'ctx, 'p> {
     vo_at: std::cell::Cell<mimic_syntax::Span>,
     vo_fn: String,
     /// Each place a failure is reported from (`file:line`, by file and
-    /// line): the string handed to the failure's call (fail_site), so a
-    /// panic says where it happened (release builds too)
+    /// line): the string a failure's stub hands on (fail_stub), so a panic
+    /// says where it happened (release builds too)
     fail_sites: std::cell::RefCell<HashMap<(usize, u32), PointerValue<'ctx>>>,
+    /// The failures' stubs, by failure and place (fail_stub)
+    fail_stubs: std::cell::RefCell<HashMap<(String, usize), FunctionValue<'ctx>>>,
     /// a list variable's slot → the range of its numbers
     elem_slots: HashMap<PointerValue<'ctx>, range::Range>,
     /// an IR list value → the range of its numbers
@@ -4632,15 +4636,49 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     fn call_rt(&self, name: &str, args: &[BasicMetadataValueEnum<'ctx>]) -> R<Option<BasicValueEnum<'ctx>>> {
-        // a failure: told where it is, as its last argument (see fail_site)
+        // a failure: through a stub for its place (see fail_stub)
         if matches!(name, "mim_index_fail" | "mim_dim_fail" | "mim_text_index_fail" | "mim_bounds_fail" | "mim_byte_fail" | "mim_width_fail" | "mim_panic") {
-            let f = self.rt(if name == "mim_panic" { "mim_panic_at" } else { name });
-            let mut args = args.to_vec();
-            args.push(self.fail_site().into());
-            return Ok(self.b.build_call(f, &args, "").s()?.try_as_basic_value().basic());
+            let f = self.fail_stub(name)?;
+            return Ok(self.b.build_call(f, args, "").s()?.try_as_basic_value().basic());
         }
         let f = self.rt(name);
         Ok(self.b.build_call(f, args, "").s()?.try_as_basic_value().basic())
+    }
+
+    /// The failure `name` (`mim_index_fail`, …) reported from where the
+    /// code being made comes from: a small function of its own per place,
+    /// taking the failure's usual arguments and handing them on with the
+    /// place (`src/main.mim:4`). The call at the check is then the call it
+    /// always was (the same arguments: a function with checks weighs what
+    /// it weighed for LLVM's inliner, which one more argument at each
+    /// check tipped, `xxhash32`'s `word` kept out of its loop, 3.5× the
+    /// instructions). Never inlined, cold, at no 64-byte boundary.
+    fn fail_stub(&self, name: &str) -> R<FunctionValue<'ctx>> {
+        let target = self.rt(if name == "mim_panic" { "mim_panic_at" } else { name });
+        let at = self.fail_site();
+        let key = (name.to_string(), inkwell::values::AsValueRef::as_value_ref(&at) as usize);
+        if let Some(f) = self.fail_stubs.borrow().get(&key) {
+            return Ok(*f);
+        }
+        // the failure's usual arguments: the runtime's, less the place
+        let ps = target.get_type().get_param_types();
+        let ps: Vec<BasicMetadataTypeEnum<'ctx>> = ps[..ps.len() - 1].to_vec();
+        let n = self.fail_stubs.borrow().len();
+        // (named to end in `_fail`: a failure, for fuse.rs's checks)
+        let kind = name.trim_start_matches("mim_").trim_end_matches("_fail");
+        let f = self.module.add_function(&format!("_mimic_at{n}_{kind}_fail"), self.ctx.void_type().fn_type(&ps, false), Some(Linkage::Internal));
+        for a in ["noinline", "cold", "noreturn", "nounwind", "nofree", "nosync"] {
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(a), 0));
+        }
+        let b = self.ctx.create_builder();
+        b.position_at_end(self.ctx.append_basic_block(f, "entry"));
+        let mut args: Vec<BasicMetadataValueEnum<'ctx>> = f.get_param_iter().map(|p| p.into()).collect();
+        args.push(at.into());
+        let c = b.build_call(target, &args, "").s()?;
+        c.set_tail_call(true);
+        b.build_unreachable().s()?;
+        self.fail_stubs.borrow_mut().insert(key, f);
+        Ok(f)
     }
 
     /// Where in the source a failure is reported from, for the panic's

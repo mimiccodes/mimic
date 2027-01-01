@@ -961,7 +961,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             #[cfg(not(unix))]
             {
                 let st = child.status().map_err(|e| format!("cannot run {}: {e}", a.path.display()))?;
-                Ok(ExitCode::from(st.code().unwrap_or(1).clamp(0, 255) as u8))
+                Ok(ExitCode::from(exit_status(st)))
             }
         }
         Cmd::Test { args, profile, coverage } => test_cmd(args, profile, coverage),
@@ -1819,6 +1819,16 @@ fn explain(code: Option<&str>, json: bool) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// A program's exit status as ours: its code, or 1 when it has none (a
+/// signal) or one no exit status can hold (a Windows exception's,
+/// 0xC00000FD for a stack overflow, was clamped to 0: a success).
+fn exit_status(st: std::process::ExitStatus) -> u8 {
+    match st.code() {
+        Some(c) if (0..=255).contains(&c) => c as u8,
+        _ => 1,
+    }
+}
+
 fn kind_label(bin: bool, lib: bool) -> &'static str {
     match (bin, lib) {
         (true, true) => "binary + library",
@@ -1954,7 +1964,7 @@ fn net_cmd(cmd: NetCmd) -> Result<ExitCode, String> {
                 c.env("MIMIC_THREADS", t.to_string());
             }
             let st = c.status().map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
-            Ok(ExitCode::from(st.code().unwrap_or(1).clamp(0, 255) as u8))
+            Ok(ExitCode::from(exit_status(st)))
         }
     }
 }

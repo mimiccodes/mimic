@@ -265,7 +265,13 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *e) {
     fflush(stderr);
     return EXCEPTION_CONTINUE_SEARCH;
 }
-static void mim_crash_handlers(void) { SetUnhandledExceptionFilter(crash_filter); }
+static void mim_crash_handlers(void) {
+    /* (room left on the stack for the report when it is the stack that ran
+     * out, or Windows ends the program without running it) */
+    ULONG room = 64 * 1024;
+    SetThreadStackGuarantee(&room);
+    SetUnhandledExceptionFilter(crash_filter);
+}
 #elif !defined(__wasi__)
 #if (defined(__APPLE__) || defined(__linux__))
 #define MIM_CRASH_NAMES 1
@@ -280,6 +286,14 @@ static void mim_crash_handlers(void) { SetUnhandledExceptionFilter(crash_filter)
 #define MIM_CRASH_NAMES 0
 #endif
 #if MIM_CRASH_NAMES
+/* (compiled as they are, not optimised: they run once, as the program
+ * dies, and every release build compiles them; cold.rs leaves a function
+ * that asks for this alone) */
+#if defined(__clang__)
+#define MIM_CRASH_FN __attribute__((cold, noinline, optnone))
+#else
+#define MIM_CRASH_FN __attribute__((cold, noinline))
+#endif
 /* The crash named: the function it happened in (the nearest symbol below
  * the faulting instruction, from the executable's own symbol table) and,
  * for a fault near the stack pointer, a stack overflow. Only ever run once,
@@ -290,7 +304,7 @@ static void mim_crash_handlers(void) { SetUnhandledExceptionFilter(crash_filter)
 #include <elf.h>
 /* the function at `pc` in this executable's .symtab (Linux does not list
  * the executable's own functions for dladdr) */
-static const char *crash_elf_name(uintptr_t pc, char *out, size_t cap) {
+MIM_CRASH_FN static const char *crash_elf_name(uintptr_t pc, char *out, size_t cap) {
     int fd = open("/proc/self/exe", O_RDONLY);
     if (fd < 0) return NULL;
     struct stat st;
@@ -338,7 +352,7 @@ static const char *crash_elf_name(uintptr_t pc, char *out, size_t cap) {
 }
 #endif
 /* The function at `pc`, by its symbol (without the platform's `_`). */
-static const char *crash_fn_name(uintptr_t pc, char *out, size_t cap) {
+MIM_CRASH_FN static const char *crash_fn_name(uintptr_t pc, char *out, size_t cap) {
 #ifdef __linux__
     return crash_elf_name(pc, out, cap);
 #else
@@ -357,7 +371,10 @@ static const char *crash_fn_name(uintptr_t pc, char *out, size_t cap) {
  * `_mimic_app__main__down` → `main::down`, `…$lambda3.12` →
  * `main::down::lambda@12`, `…$kernel2.8` → `…::kernel@8`. Other symbols
  * (the runtime's, C's) stay as they are. */
-static void crash_pretty(const char *sym, char *out, size_t cap) {
+MIM_CRASH_FN static void crash_pretty(const char *sym, char *out, size_t cap) {
+    /* (ELF keeps the compiler's `_mimic_…`; Mach-O adds one `_` more,
+     * taken off already) */
+    if (sym[0] == '_') sym++;
     if (strncmp(sym, "mimic_", 6) != 0 || cap < 8) {
         snprintf(out, cap, "%s", sym);
         return;
@@ -397,7 +414,7 @@ static void crash_pretty(const char *sym, char *out, size_t cap) {
         snprintf(out + o, cap - o, "::%s", kind);
 }
 
-static void crash_info(int sig, siginfo_t *si, void *ucv) {
+MIM_CRASH_FN static void crash_info(int sig, siginfo_t *si, void *ucv) {
     alarm(2);
     fflush(stdout);
     ucontext_t *uc = (ucontext_t *)ucv;
