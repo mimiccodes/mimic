@@ -819,6 +819,36 @@ fn corpus_program(lines: usize) -> String {
     out
 }
 
+/// `--timings`: the table names the phases and the caches, and
+/// `--timings=json` is one line of JSON with the same phases, in order,
+/// code generation's steps (level 1) before it (docs/cli.md#timings).
+#[test]
+fn timings_table_and_json() {
+    let dir = std::env::temp_dir().join(format!("mimic-timings-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("t.mim");
+    std::fs::write(&f, "module main\n\nfn main() {\n    print(\"hi\")\n}\n").unwrap();
+    let out = mimic().arg("check").arg("--timings").arg(&f).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    for p in ["Timings (ms)", "read and parse", "resolve", "check", "types", "total", "caches: prelude"] {
+        assert!(err.contains(p), "no `{p}` in:\n{err}");
+    }
+    let out = mimic().arg("build").arg("--debug").arg("--timings=json").arg(&f).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let line = err.lines().find(|l| l.starts_with("{\"timings\"")).unwrap_or_else(|| panic!("no JSON line in:\n{err}"));
+    let v: serde_json::Value = serde_json::from_str(line).unwrap();
+    let phases: Vec<(String, u64)> = v["timings"]["phases"].as_array().unwrap().iter().map(|p| (p["phase"].as_str().unwrap().to_string(), p["level"].as_u64().unwrap())).collect();
+    let at = |name: &str| phases.iter().position(|(p, _)| p == name).unwrap_or_else(|| panic!("no phase `{name}` in {phases:?}"));
+    assert!(at("read and parse") < at("check") && at("check") < at("machine code") && at("machine code") < at("code generation") && at("code generation") < at("link"), "{phases:?}");
+    assert_eq!(phases[at("machine code")].1, 1);
+    assert_eq!(phases[at("link")].1, 0);
+    assert!(v["timings"]["total_ms"].as_f64().unwrap() > 0.0);
+    assert!(v["timings"]["caches"]["runtime"].is_string(), "{v}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The CPU time (user and system, seconds) `c` took to run, and whether it
 /// succeeded: the work it did, whatever else the machine was doing.
 fn cpu_time(mut c: Command) -> (bool, f64) {

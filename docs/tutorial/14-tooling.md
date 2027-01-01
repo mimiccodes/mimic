@@ -352,6 +352,17 @@ mimic run --watch game.mim -- 3   # a file, with an argument
 
 `mimic lsp` keeps the same things loaded for the checks it runs as you type.
 
+To see where a build's time goes, add `--timings` (to `build`, `run` or
+`check`): a table of the compiler's phases, parsing, checking, code
+generation and its steps, linking, each with its milliseconds, and whether
+the caches (the prelude, the runtime, the build itself) were used.
+`--timings=json` gives the same as one line of JSON, for scripts. The
+phases are listed in [the command reference](../cli.md#timings).
+
+```sh
+mimic build --timings game.mim
+```
+
 ## Debugging
 
 Debug builds carry debug information (DWARF), so a debugger works with your

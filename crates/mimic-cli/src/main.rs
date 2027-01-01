@@ -192,6 +192,10 @@ enum Cmd {
         /// Show a `ui` program in a native window instead of the browser
         #[arg(long, conflicts_with = "web")]
         window: bool,
+        /// Print where the time went, phase by phase, and what the caches
+        /// held, on standard error (`--timings=json`: one line of JSON)
+        #[arg(long, value_name = "FORMAT", num_args = 0..=1, require_equals = true, default_missing_value = "table", value_parser = ["table", "json"])]
+        timings: Option<String>,
         /// Build and run again each time a source file (or mim.mim,
         /// build.mim) changes, stopping the run before; the compiler stays
         /// loaded between builds, so each takes a fraction of a cold one
@@ -280,6 +284,10 @@ enum Cmd {
         /// Print the result as JSON on stdout (see docs/diagnostics.md)
         #[arg(long)]
         emit_json: bool,
+        /// Print where the time went, phase by phase, and what the caches
+        /// held, on standard error (`--timings=json`: one line of JSON)
+        #[arg(long, value_name = "FORMAT", num_args = 0..=1, require_equals = true, default_missing_value = "table", value_parser = ["table", "json"])]
+        timings: Option<String>,
         /// Profile-guided build: build the program instrumented, run it once
         /// on sample input (`--input`, the arguments after `--`, or build.mim's
         /// `sample`), keep the counts in profile/<name>.profdata, and build
@@ -311,6 +319,10 @@ enum Cmd {
         /// and why (builds it as `mimic build --release` does)
         #[arg(long)]
         copies: bool,
+        /// Print where the time went, phase by phase, and what the caches
+        /// held, on standard error (`--timings=json`: one line of JSON)
+        #[arg(long, value_name = "FORMAT", num_args = 0..=1, require_equals = true, default_missing_value = "table", value_parser = ["table", "json"])]
+        timings: Option<String>,
     },
     /// List what LLVM can target (architectures, OSes, environments) and what builds executables
     Targets {
@@ -629,6 +641,18 @@ fn main() -> ExitCode {
     }
 }
 
+/// `--timings`: where the time went, on standard error, as a table or
+/// (`json`) one line of JSON (docs/cli.md).
+fn print_timings(how: Option<&str>) {
+    let Some(how) = how else { return };
+    let (log, notes, total) = mimic_syntax::timings::take();
+    if how == "json" {
+        eprintln!("{}", mimic_syntax::timings::json(&log, &notes, total));
+    } else {
+        eprint!("{}", mimic_syntax::timings::table(&log, &notes, total));
+    }
+}
+
 fn status(verb: &str, msg: impl AsRef<str>) {
     eprintln!("{verb:>12} {}", msg.as_ref());
 }
@@ -643,6 +667,9 @@ fn project_here() -> Result<Project, String> {
 fn run(cli: Cli) -> Result<ExitCode, String> {
     if let Some(code) = for_each_member(&cli.cmd)? {
         return Ok(code);
+    }
+    if let Cmd::Build { timings: Some(_), .. } | Cmd::Run { timings: Some(_), .. } | Cmd::Check { timings: Some(_), .. } = &cli.cmd {
+        mimic_syntax::timings::enable();
     }
     match cli.cmd {
         Cmd::Create { name, kind } => {
@@ -670,7 +697,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             status("Created", format!("{} `{name}` project", kind_label(bin, lib)));
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Check { file, emit_json, fix, copies } => {
+        Cmd::Check { file, emit_json, fix, copies, timings } => {
             let check_once = || -> Result<(String, Program), Report> {
                 let input = driver::input_for_check(file.as_deref())?;
                 let p = driver::load(&input)?;
@@ -697,6 +724,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             if fixed > 0 && !emit_json {
                 status("Fixed", format!("{fixed} problem(s)"));
             }
+            print_timings(timings.as_deref());
             match checked {
                 Ok((name, p)) => {
                     let nfiles = p.files.iter().filter(|f| f.package == p.root_package).count();
@@ -734,7 +762,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
         }
-        Cmd::Build { file, profile, web, target, all_targets, emit_ir, emit_net, emit_header, shared, emit_json, make_profile, input: sample_input, no_profile, args } => {
+        Cmd::Build { file, profile, web, target, all_targets, emit_ir, emit_net, emit_header, shared, emit_json, timings, make_profile, input: sample_input, no_profile, args } => {
             let built = (|| -> Result<Vec<serde_json::Value>, Report> {
                 let input = driver::input_from(file.as_deref())?;
                 let mut prof = profile_of(&input, profile.clone(), true);
@@ -792,6 +820,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
                 Ok(out)
             })();
+            print_timings(timings.as_deref());
             match built {
                 Ok(arts) => {
                     if emit_json {
@@ -886,7 +915,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 shown: &|p| shown(p),
             })
         }
-        Cmd::Run { file, profile, emit_json, web, port, terminal, window, args, .. } => {
+        Cmd::Run { file, profile, emit_json, web, port, terminal, window, timings, args, .. } => {
             let built = (|| -> Result<driver::Artifact, Report> {
                 let input = driver::input_for_run(file.as_deref())?;
                 if !input.is_bin() {
@@ -899,6 +928,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 let target = if web { Target::parse("wasm32-wasi")? } else { Target::host() };
                 driver::build(&input, &prof, &target, false, false)
             })();
+            print_timings(timings.as_deref());
             let a = match built {
                 Ok(a) => a,
                 Err(r) => return fail(r, emit_json, "run", true),

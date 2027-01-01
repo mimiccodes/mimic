@@ -1,0 +1,30 @@
+module main
+
+// What LLVM is told of a list on the heap, not only of one in a stack
+// slot (tape.rs): a read or write of its numbers is marked apart from its
+// header (TBAA, "elem" and "header"), so a loop writing a list's floats
+// while reading another list's whole numbers keeps the lengths and kinds
+// it reads in registers. `bump`'s body is lowered in place in `main`,
+// whose optimised LLVM code (`--emit-ir`) carries both marks. (The marks
+// are not split further by element kind: measured, it gained nothing.)
+// llvm-has: main | !"elem"
+// llvm-has: main | !"header"
+
+fn bump(xs: [f64], ys: [i64]) -> [f64] {
+    let mut out = xs
+    for i in 0 ‥ ≢ ys {
+        let j = ys[i] % ≢ out
+        out[j] = out[j] + 0.5
+    }
+    out
+}
+
+fn main() {
+    let n = parse_int("1000") else { 0 }
+    let xs = ⍳ n ¨ (i => i * 0.25)
+    let ys = ⍳ (n * 3) ¨ (i => i * 7 % 1009)
+    let out = bump(xs, ys)
+    print(+/ (out ¨ (x => if x > 100.0 { 1 } else { 0 })))
+    let more = bump(out, ys ↓ 5)
+    print(+/ (more ¨ (x => if x > 100.0 { 1 } else { 0 })))
+}
