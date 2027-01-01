@@ -969,7 +969,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // to (fib's code 105 → 26 KB). Function specialisation off: no
         // function is copied, the hot code already optimised is as it was
         if settings.opt_level >= 2 && std::env::var("MIMIC_LATE_SCCP").map_or(true, |v| v != "0") {
-            cg.module.run_passes("ipsccp<no-func-spec>,globaldce", &tm, PassBuilderOptions::create()).s()?;
+            // (what nothing calls dropped first: the propagation then walks
+            // a third of the work, `regex`'s module 200 → 60 M instructions)
+            cg.module.run_passes("globaldce,ipsccp<no-func-spec>,globaldce", &tm, PassBuilderOptions::create()).s()?;
         }
         // an interpreter's `switch` on its next operation given a copy at
         // the end of each arm (dispatch.rs), last: no pass after it merges
