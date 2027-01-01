@@ -35,15 +35,26 @@ use crate::types::{El, Ty};
 use mimic_syntax::Span;
 use mimic_syntax::ast::*;
 use mimic_syntax::glyphs::Prim;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The longest neighbourhood or window written out read by read (as long
 /// as a list whose length types carry, so it stays in registers).
 const UNROLL: i64 = crate::types::MAX_FIXED as i64;
 
-/// Names of the values a rewrite binds, unique per rewrite (`__s7`), so a
-/// glyph inside another's function does not see the outer one's.
-static FRESH: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// Names of the values a rewrite binds, unique per rewrite (`__s7`), so a
+    /// glyph inside another's function does not see the outer one's.
+    /// Counted within each function (restart_names), on the thread
+    /// rewriting it: a function's names never depend on the threads or on
+    /// the other functions, so its code is the same from one build to the
+    /// next (machine code is cached by a hash of it, debug builds).
+    static FRESH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The names of the values rewrites bind counted from 0 again: called
+/// before each function is rewritten.
+pub(crate) fn restart_names() {
+    FRESH.with(|f| f.set(0));
+}
 
 fn path(name: &str, span: Span) -> Expr {
     Expr { kind: ExprKind::Path(vec![name.to_string()]), span }
@@ -65,7 +76,7 @@ fn int_lit(e: &Expr) -> Option<i64> {
 /// back as the expression given for it (each written once in `src`).
 /// `$` in `src` stands for this rewrite's suffix.
 fn template(src: &str, args: Vec<Expr>, span: Span) -> Expr {
-    let n = FRESH.fetch_add(1, Ordering::Relaxed);
+    let n = FRESH.with(|f| f.replace(f.get() + 1));
     let src = src.replace('$', &n.to_string());
     let mut e = mimic_syntax::parser::parse_expr(&src).unwrap_or_else(|d| panic!("glyph template {src}: {}", d.msg));
     // (a block of nothing but its value is that value)

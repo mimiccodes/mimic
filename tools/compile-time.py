@@ -18,6 +18,8 @@ The programs: a one-line program (debug and release builds), the corpus's
 `regex` (a release build, `mimic build`'s default), and a generated program of 10,000 lines made of
 the corpus's programs, each in a module of its own, as the compile-time
 scaling test makes it (checked), and one of 2,000 (built for debug). The
+debug builds are counted twice: with the cache of machine code per
+function as the warm-up left it (every part there), and with it empty. The
 runs go at once, one per core. One thread
 (`MIMIC_THREADS=1`), each compiler with a cache of its own warmed first (the
 prelude's parse, the runtime), and the build's output removed before each
@@ -86,7 +88,14 @@ def cases(work):
         ("regex, build", ["build", "regex.mim"]),
         ("10k lines, check", ["check", "p10k.mim"]),
         ("2k lines, build --debug", ["build", "--debug", "p2k.mim"]),
+        # (the same debug builds with the cache of machine code per function
+        # empty: the runs above find every part there, from the warm-up)
+        ("hello, build --debug, cold objects", ["build", "--debug", "hello.mim"]),
+        ("2k lines, build --debug, cold objects", ["build", "--debug", "p2k.mim"]),
     ]
+
+
+COLD = "cold objects"
 
 
 def has_timings(mimic):
@@ -181,11 +190,20 @@ def main():
             r = subprocess.run([c] + args, cwd=work, env=env_for(homes[c]), capture_output=True, text=True)
             if r.returncode != 0:
                 sys.exit(f"{c} {' '.join(args)} failed:\n{r.stderr[-3000:]}")
+    # a run with the machine code cache empty: a copy of the warmed cache
+    # of its own without it (the other runs share theirs)
+    def home(c, i):
+        if COLD not in todo[i][0]:
+            return homes[c]
+        h = work / f"home-{'old' if c == old else 'new'}{i}"
+        shutil.copytree(homes[c], h, ignore=lambda d, names: ["objects"] if Path(d).name == "cache" else [], symlinks=True)
+        return h
     # every run at once, as many as the machine has cores (valgrind runs a
     # program on one; each compiler has its cache, each program its output)
     jobs = [(c, i) for i in range(len(todo)) for c in (old, new)]
+    run_homes = {(c, i): home(c, i) for c, i in jobs}
     with concurrent.futures.ThreadPoolExecutor(max(1, os.cpu_count() or 1)) as pool:
-        futs = {(c, i): pool.submit(count, c, todo[i][1], work, homes[c], timed[c], f"{'old' if c == old else 'new'}{i}") for c, i in jobs}
+        futs = {(c, i): pool.submit(count, c, todo[i][1], work, run_homes[(c, i)], timed[c], f"{'old' if c == old else 'new'}{i}") for c, i in jobs}
         counted = {k: f.result() for k, f in futs.items()}
     lines = [f"## Compile time (instructions, {'per phase' if all(timed.values()) else 'whole runs: the old compiler has no --timings'})", ""]
     lines += ["| run | phase | before | after | change |", "|---|---|---:|---:|---:|"]

@@ -1,0 +1,1 @@
+Read in: crates/mimic-toolchain/src/shim.cpp (a number: how many functions, on average, a part of an unoptimised build's machine code holds, each part compiled and cached on its own; 1: every function a part of its own; unset: 16)
