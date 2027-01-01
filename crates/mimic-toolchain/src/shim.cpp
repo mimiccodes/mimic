@@ -387,6 +387,11 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
 #include <cstdlib>
 #include <condition_variable>
 #include <deque>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include "llvm/Support/Process.h"
 #include <map>
 #include <set>
@@ -411,9 +416,11 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
 // The module is taken apart: its functions are moved into their parts.
 // Returns 0 with the objects' paths in *objs (one per line, the variables'
 // part first; malloc'd) and the names of the parts compiled in *names (one
-// per line), 1 with a message in `err`, or 2 when the module has something
-// this does not handle (aliases, comdats, addresses of blocks: nothing the
-// code generator makes for a debug build), and is left as it was, to be
+// per line; first `!` and why, when the cache could not be written and
+// objects went into `fallback`, the build's folder), 1 with a message in
+// `err`, or 2 when the module has something this does not handle (aliases,
+// comdats, addresses of blocks, its own assembly: nothing the code
+// generator makes for a debug build), and is left as it was, to be
 // compiled the usual way.
 namespace {
 
@@ -470,6 +477,7 @@ bool unsupported(llvm::Module &M) {
 struct Part {
     std::string name; // the function's, or "data"
     std::string hash;
+    std::string path; // its object
     llvm::SmallString<0> bc;
     bool hit = false;
 };
@@ -612,7 +620,62 @@ struct Builder {
 
 } // namespace
 
-extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref, const char *cache, const char *salt, int threads, char **objs, char **names, char *err, size_t errlen) {
+// Write an object file whole: beside it first, flushed to the disk, its
+// size checked, then put in place. `keep_first`: an object already there
+// (another build's, the same bytes) stays, never replaced, as a macOS
+// executable's debug map records each object's time and the debugger
+// checks it. Returns what went wrong, or "".
+static std::string write_object(const std::string &path, llvm::StringRef obj, bool keep_first) {
+    std::string tmp = path + ".tmp" + std::to_string(llvm::sys::Process::getProcessId()) + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id()));
+    int fd;
+    if (std::error_code EC = llvm::sys::fs::openFileForWrite(tmp, fd, llvm::sys::fs::CD_CreateAlways, llvm::sys::fs::OF_None))
+        return tmp + ": " + EC.message();
+    std::string bad;
+    {
+        llvm::raw_fd_ostream f(fd, /*shouldClose=*/false);
+        f.write(obj.data(), obj.size());
+        f.flush();
+        if (f.has_error()) {
+            bad = tmp + ": " + f.error().message();
+            f.clear_error();
+        }
+    }
+#ifdef _WIN32
+    if (bad.empty() && _commit(fd) != 0)
+        bad = tmp + ": cannot write it to the disk";
+#else
+    if (bad.empty() && fsync(fd) != 0)
+        bad = tmp + ": cannot write it to the disk";
+#endif
+    llvm::sys::Process::SafelyCloseFileDescriptor(fd);
+    uint64_t size = 0;
+    if (bad.empty() && (llvm::sys::fs::file_size(tmp, size) || size != obj.size()))
+        bad = tmp + ": the object was not written whole";
+    if (!bad.empty()) {
+        llvm::sys::fs::remove(tmp);
+        return bad;
+    }
+    auto there = [&] { return !llvm::sys::fs::file_size(path, size) && size == obj.size(); };
+    if (keep_first) {
+        // (a link, which never replaces a file; on a file system without
+        // links, renamed, unless another build's is there by then)
+        if (!there() && llvm::sys::fs::create_hard_link(tmp, path) && !there()) {
+            if (std::error_code EC = llvm::sys::fs::rename(tmp, path); EC && !there()) {
+                llvm::sys::fs::remove(tmp);
+                return path + ": " + EC.message();
+            }
+        }
+        llvm::sys::fs::remove(tmp);
+        return "";
+    }
+    if (std::error_code EC = llvm::sys::fs::rename(tmp, path)) {
+        llvm::sys::fs::remove(tmp);
+        return path + ": " + EC.message();
+    }
+    return "";
+}
+
+extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref, const char *cache, const char *fallback, const char *salt, int threads, char **objs, char **names, char *err, size_t errlen) {
     llvm::Module &M = *llvm::unwrap(mod);
     llvm::TargetMachine *TM = reinterpret_cast<llvm::TargetMachine *>(tmref);
     *objs = nullptr;
@@ -730,13 +793,13 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
     // into a context of its own, compiled with a target machine of the
     // thread's), and this one joins them when every part is made.
     std::vector<std::unique_ptr<Part>> parts;
-    std::vector<std::string> paths;
     std::mutex mu;
     std::condition_variable cv;
-    std::deque<std::pair<Part *, std::string>> queue;
+    std::deque<Part *> queue;
     bool made = false;
     std::string failed;
-    auto compile = [&](Part &p, const std::string &path, std::unique_ptr<llvm::TargetMachine> &T) -> std::string {
+    std::string warned;
+    auto compile = [&](Part &p, std::unique_ptr<llvm::TargetMachine> &T) -> std::string {
         llvm::LLVMContext C;
         auto buf = llvm::MemoryBufferRef(llvm::StringRef(p.bc.data(), p.bc.size()), "part");
         auto MOrErr = llvm::parseBitcodeFile(buf, C);
@@ -752,41 +815,25 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
                 return "the target cannot write object files";
             PM.run(**MOrErr);
         }
-        // (written beside, then renamed: a build at the same time never
-        // reads half an object; its size checked first)
-        std::string tmp = path + ".tmp" + std::to_string(llvm::sys::Process::getProcessId()) + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id()));
-        std::error_code EC;
-        {
-            llvm::raw_fd_ostream f(tmp, EC, llvm::sys::fs::OF_None);
-            if (EC)
-                return tmp + ": " + EC.message();
-            f.write(obj.data(), obj.size());
-            f.close();
-            if (f.has_error()) {
-                std::string m = tmp + ": " + f.error().message();
-                f.clear_error();
-                llvm::sys::fs::remove(tmp);
-                return m;
-            }
-        }
-        uint64_t size = 0;
-        if ((EC = llvm::sys::fs::file_size(tmp, size)) || size != obj.size()) {
-            llvm::sys::fs::remove(tmp);
-            return tmp + ": the object was not written whole";
-        }
-        if ((EC = llvm::sys::fs::rename(tmp, path))) {
-            // (another build wrote it meanwhile, and has it open: theirs is
-            // the same object)
-            llvm::sys::fs::remove(tmp);
-            if (llvm::sys::fs::file_size(path, size) || size != obj.size())
-                return path + ": " + EC.message();
-        }
+        llvm::sys::fs::create_directories(llvm::sys::path::parent_path(p.path));
+        std::string e = write_object(p.path, obj, true);
+        if (e.empty())
+            return "";
+        // (the cache cannot be written, as when it is full or read-only:
+        // the object goes into the build's own folder, and that is said once)
+        p.path = std::string(fallback) + "/" + p.hash + ".o";
+        std::string e2 = write_object(p.path, obj, false);
+        if (!e2.empty())
+            return e2;
+        std::lock_guard<std::mutex> l(mu);
+        if (warned.empty())
+            warned = e;
         return "";
     };
     auto work = [&]() {
         std::unique_ptr<llvm::TargetMachine> T;
         while (true) {
-            std::pair<Part *, std::string> job;
+            Part *job;
             {
                 std::unique_lock<std::mutex> l(mu);
                 cv.wait(l, [&] { return !queue.empty() || made; });
@@ -795,8 +842,8 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
                 job = std::move(queue.front());
                 queue.pop_front();
             }
-            std::string e = compile(*job.first, job.second, T);
-            job.first->bc.clear();
+            std::string e = compile(*job, T);
+            job->bc.clear();
             if (!e.empty()) {
                 std::lock_guard<std::mutex> l(mu);
                 failed = e;
@@ -840,24 +887,22 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
         llvm::WriteBitcodeToFile(*b.P, os);
         p->hash = hashHex(key + std::string(p->bc.data(), p->bc.size()), 32);
         std::string sub = std::string(cache) + "/" + p->hash.substr(0, 2);
-        std::string path = sub + "/" + p->hash + ".o";
+        p->path = sub + "/" + p->hash + ".o";
         // (an object of no bytes, left by a machine that stopped before
         // writing it out, is made again. Objects are never touched once
         // written: on macOS the executable's debug map records each one's
         // time, and the debugger checks it)
         llvm::sys::fs::file_status st;
-        if (!llvm::sys::fs::status(path, st) && llvm::sys::fs::is_regular_file(st) && st.getSize() > 0) {
+        if (!llvm::sys::fs::status(p->path, st) && llvm::sys::fs::is_regular_file(st) && st.getSize() > 0) {
             p->hit = true;
             p->bc.clear();
         } else {
-            llvm::sys::fs::create_directories(sub);
             std::lock_guard<std::mutex> l(mu);
-            queue.push_back({p.get(), path});
+            queue.push_back(p.get());
             if (pool.size() + 1 < nthreads)
                 pool.emplace_back(work);
         }
         cv.notify_one();
-        paths.push_back(path);
         parts.push_back(std::move(p));
         return true;
     };
@@ -875,7 +920,7 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
         for (auto [G, NV] : vars)
             NV->setInitializer(b.constant(G->getInitializer()));
         if (!finish(b, "data"))
-            return 1;
+            return b.bad ? fail("the module's variables could not be moved into a part of their own") : 1;
     }
     std::vector<llvm::Function *> defined;
     for (llvm::Function &F : M)
@@ -960,9 +1005,9 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
     join();
     if (!failed.empty())
         return fail(failed);
-    std::string o, n;
+    std::string o, n = warned.empty() ? "" : "!" + warned + "\n";
     for (size_t k = 0; k < parts.size(); k++) {
-        o += paths[k] + "\n";
+        o += parts[k]->path + "\n";
         if (!parts[k]->hit)
             n += parts[k]->name + "\n";
     }

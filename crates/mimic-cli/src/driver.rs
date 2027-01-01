@@ -2262,7 +2262,16 @@ pub fn build(input: &Input, profile: &Profile, target: &Target, emit_ir: bool, e
     let mut clock = Phases::new();
     program.specialise_across_modules();
     clock.mark("copies");
-    let out = codegen_and_link(input, &program, profile, target, emit_ir, emit_net).map_err(|e| Report::from_text(&C::BUILD, &e));
+    // (a link of objects from the cache of machine code per function that
+    // fails, as when one was removed or cut short meanwhile: the objects it
+    // took from the cache are removed from it, and the build made again
+    // once, compiling them anew)
+    let out = match codegen_and_link(input, &program, profile, target, emit_ir, emit_net, true) {
+        Err(e) if e.starts_with(CACHED_LINK_FAILED) => codegen_and_link(input, &program, profile, target, emit_ir, emit_net, false),
+        r => r,
+    }
+    .map_err(|e| e.trim_start_matches(CACHED_LINK_FAILED).to_string())
+    .map_err(|e| Report::from_text(&C::BUILD, &e));
     // the program's tree is let go of beside what comes next (a command
     // that ends here does not wait for it: freeing it took 10% of building
     // a one-line program)
@@ -2270,6 +2279,11 @@ pub fn build(input: &Input, profile: &Profile, target: &Target, emit_ir: bool, e
     out
 }
 
+/// The start of the error of a link that failed with objects from the cache
+/// of machine code per function (build removes them and tries once more).
+const CACHED_LINK_FAILED: &str = "\u{0}cached objects\u{0}";
+
+#[allow(clippy::too_many_arguments)]
 fn codegen_and_link(
     input: &Input,
     program: &Program,
@@ -2277,6 +2291,7 @@ fn codegen_and_link(
     target: &Target,
     emit_ir: bool,
     emit_net: bool,
+    first_try: bool,
 ) -> Result<Artifact, String> {
     if target.is_device_only() {
         return Err(format!(
@@ -2462,23 +2477,37 @@ fn codegen_and_link(
             job.search = p.manifest.ffi_search.iter().map(|s| p.root.join(s)).collect();
             job.libs = p.manifest.ffi_link.clone();
         }
-        if let Err(e) = run_tool(toolchain::link(&tc, target, &job), "linking") {
+        // (the objects this build takes from the cache of machine code per
+        // function noted as used today before the link, so a pruning by
+        // another build meanwhile leaves them)
+        let cache = packages::cache_dir().join("objects");
+        let cached = objects.iter().any(|o| o.starts_with(&cache));
+        if cached {
+            used_objects(&cache, &exe, &objects);
+        }
+        let linked = match run_tool(toolchain::link(&tc, target, &job), "linking") {
             // (the faster linker failed where the usual one may not: it again)
-            if !toolchain::uses_fast_linker(&tc, target, &job) {
+            Err(_) if toolchain::uses_fast_linker(&tc, target, &job) => {
+                job.fast_linker = false;
+                run_tool(toolchain::link(&tc, target, &job), "linking")
+            }
+            r => r,
+        };
+        if let Err(e) = linked {
+            if !(cached && first_try) {
                 return Err(e);
             }
-            job.fast_linker = false;
-            run_tool(toolchain::link(&tc, target, &job), "linking")?;
+            for o in objects.iter().filter(|o| o.starts_with(&cache)) {
+                let _ = fs::remove_file(o);
+            }
+            mimic_syntax::timings::note("machine code", "a cached object could not be linked: made again");
+            return Err(format!("{CACHED_LINK_FAILED}{e}"));
         }
         toolchain::mac_main_stack(&tc, &exe)?;
         clock.mark("link");
         let _ = mimic_toolchain::jobs::write_atomic(&stamp, key.as_bytes());
-        // (after the link, which needed them: the objects this build took
-        // from the cache of machine code per function noted as used today,
-        // and the cache pruned, never of them)
-        let cache = packages::cache_dir().join("objects");
-        if objects.iter().any(|o| o.starts_with(&cache)) {
-            used_objects(&cache, &exe, &objects);
+        // (the cache pruned after the link, which needed them, never of them)
+        if cached {
             prune_objects(&cache, &objects);
         }
         Ok(Artifact { path: exe, kind: ArtifactKind::Executable, note: None })
@@ -2550,8 +2579,11 @@ fn used_objects(cache: &Path, exe: &Path, objects: &[PathBuf]) {
 /// day at most: objects no build used in the last OBJECTS_KEPT_DAYS days
 /// (by the lists of used_objects), then the least recently used while it
 /// holds more than OBJECTS_MAX_BYTES, and files left by a build that
-/// stopped midway. Never `keep` (the build's own), nor anything made in the
-/// last hour (a build running now may be about to link it).
+/// stopped midway. Never `keep` (the build's own), anything made in the
+/// last hour, nor the objects of a list written in the last hour (a build
+/// notes its objects before it links: one running now may be about to link
+/// them; should one still go missing, that build is made again without the
+/// cache).
 pub fn prune_objects(cache: &Path, keep: &[PathBuf]) {
     let mark = cache.join("pruned");
     let hour = std::time::Duration::from_secs(3600);
@@ -2563,6 +2595,8 @@ pub fn prune_objects(cache: &Path, keep: &[PathBuf]) {
     let day = today();
     // the last day each object was used
     let mut used: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    // (the objects of lists written in the last hour: builds linking now)
+    let mut busy: std::collections::HashSet<String> = std::collections::HashSet::new();
     for f in fs::read_dir(cache.join("used")).into_iter().flatten().flatten() {
         let name = f.file_name().to_string_lossy().into_owned();
         let Some(d) = name.split('-').next().and_then(|d| d.parse::<u64>().ok()) else { continue };
@@ -2570,9 +2604,13 @@ pub fn prune_objects(cache: &Path, keep: &[PathBuf]) {
             let _ = fs::remove_file(f.path());
             continue;
         }
+        let recent = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|a| a < hour);
         for h in fs::read_to_string(f.path()).unwrap_or_default().lines() {
             let e = used.entry(h.to_string()).or_insert(d);
             *e = (*e).max(d);
+            if recent {
+                busy.insert(h.to_string());
+            }
         }
     }
     let keep: std::collections::HashSet<&Path> = keep.iter().map(PathBuf::as_path).collect();
@@ -2593,6 +2631,9 @@ pub fn prune_objects(cache: &Path, keep: &[PathBuf]) {
                 continue;
             }
             let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            if busy.contains(&stem) {
+                continue;
+            }
             // (never listed: made by a build that did not link, or before the
             // lists; its own time says when)
             let last = used.get(&stem).copied().unwrap_or(day.saturating_sub(age.as_secs() / 86400));

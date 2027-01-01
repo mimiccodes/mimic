@@ -653,13 +653,18 @@ fn fast_linker_flags() -> Option<&'static [String]> {
 /// The objects of `job` as arguments of the link `c`: many of them (machine
 /// code cached per function) through a file of arguments next to the
 /// output, `@<output>.objects`, as a command line has a limit (32 KB on
-/// Windows). Each path in quotes, with `/` for `\\`, read alike by GNU's
-/// and Windows' rules (LLD reads a file of arguments by the host's).
+/// Windows). Each path in quotes: on Windows, where LLD reads the file by
+/// Windows' rules, with `/` for `\` (a path holds no `"` there); elsewhere
+/// by GNU's, `\` and `"` escaped.
 fn objects_into(c: &mut Command, job: &LinkJob) {
-    let listed = (job.objects.len() > 64 && job.objects.iter().all(|o| !o.to_string_lossy().contains('"')))
+    let quote = |o: &PathBuf| {
+        let t = o.display().to_string();
+        if cfg!(windows) { t.replace('\\', "/") } else { t.replace('\\', "\\\\").replace('"', "\\\"") }
+    };
+    let listed = (job.objects.len() > 64 && (!cfg!(windows) || job.objects.iter().all(|o| !o.to_string_lossy().contains('"'))))
         .then(|| {
             let rsp = PathBuf::from(format!("{}.objects", job.output.display()));
-            let text: String = job.objects.iter().map(|o| format!("\"{}\"\n", o.display().to_string().replace('\\', "/"))).collect();
+            let text: String = job.objects.iter().map(|o| format!("\"{}\"\n", quote(o))).collect();
             std::fs::write(&rsp, text).ok().map(|_| rsp)
         })
         .flatten();

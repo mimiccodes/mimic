@@ -187,10 +187,11 @@ impl Kind {
 pub type SplitFn = unsafe fn(*mut std::ffi::c_void, *mut std::ffi::c_void, &[std::path::PathBuf]) -> Result<usize, String>;
 
 /// Machine code per function, cached (as `LLVMModuleRef`,
-/// `LLVMTargetMachineRef`, the cache's directory, what else the objects
-/// depend on): the objects to link and the names of the parts compiled, or
-/// `None` when the module must be compiled the usual way.
-pub type CachedFn = unsafe fn(*mut std::ffi::c_void, *mut std::ffi::c_void, &Path, &str) -> Result<Option<(Vec<std::path::PathBuf>, Vec<String>)>, String>;
+/// `LLVMTargetMachineRef`, the cache's directory, the build's own for when
+/// the cache cannot be written, what else the objects depend on): the
+/// objects to link and the names of the parts compiled, or `None` when the
+/// module must be compiled the usual way.
+pub type CachedFn = unsafe fn(*mut std::ffi::c_void, *mut std::ffi::c_void, &Path, &Path, &str) -> Result<Option<(Vec<std::path::PathBuf>, Vec<String>)>, String>;
 
 /// The options given to LLVM's command line, once per process (they change
 /// the machine code, so a cached object's key holds them).
@@ -1024,8 +1025,13 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         let salt = format!("{}|{}", env!("CARGO_PKG_VERSION"), LLVM_ARGS.map(|a| a.to_string_lossy()).join(" "));
         // SAFETY: the module and target machine are live LLVM objects owned
         // by this function for the whole call; the module is not used after
-        if let Some((objs, compiled)) = unsafe { cached(cg.module.as_mut_ptr() as *mut std::ffi::c_void, tm.as_mut_ptr() as *mut std::ffi::c_void, dir, &salt)? } {
+        let own = obj.parent().unwrap_or(Path::new("."));
+        if let Some((objs, mut compiled)) = unsafe { cached(cg.module.as_mut_ptr() as *mut std::ffi::c_void, tm.as_mut_ptr() as *mut std::ffi::c_void, dir, own, &salt)? } {
             clock.mark("machine code");
+            if compiled.first().is_some_and(|c| c.starts_with('!')) {
+                let why = compiled.remove(0);
+                eprintln!("warning: the cache of machine code cannot be written ({}): this build's objects are kept in {}", &why[1..], own.display());
+            }
             let shown = if (1..=3).contains(&compiled.len()) { format!(" ({})", compiled.iter().map(|c| part_name(c)).collect::<Vec<_>>().join(", ")) } else { String::new() };
             mimic_syntax::timings::note("machine code", format!("{} compiled{shown}, {} reused", compiled.len(), objs.len() - compiled.len()));
             let _ = std::fs::remove_file(obj);

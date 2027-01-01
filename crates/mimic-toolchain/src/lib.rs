@@ -20,6 +20,7 @@ unsafe extern "C" {
         module: *mut std::ffi::c_void,
         tm: *mut std::ffi::c_void,
         cache: *const c_char,
+        fallback: *const c_char,
         salt: *const c_char,
         threads: c_int,
         objs: *mut *mut c_char,
@@ -321,22 +322,25 @@ pub fn profdata_merge(inputs: &[std::path::PathBuf], out: &std::path::Path) -> R
 /// one alone, `MIMIC_OBJECT_GROUP` on average) and one for its variables, each part's object taken from `cache` when a build made it
 /// before (the key: a hash of the part's bitcode, the target machine and
 /// `salt`), else made, on several threads, and kept there. Returns the
-/// objects to link and the names of the parts compiled, or `None` when the
-/// module holds something the parts cannot (it is then unchanged but for
-/// names, and compiled the usual way).
+/// objects to link and the names of the parts compiled (first `!` and why,
+/// when the cache could not be written and the objects went into
+/// `fallback`, the build's folder), or `None` when the module holds
+/// something the parts cannot (it is then left entirely as it was, and
+/// compiled the usual way).
 ///
 /// # Safety
 /// `module` must be a live LLVMModuleRef and `tm` a live
 /// LLVMTargetMachineRef, neither used elsewhere during the call. On
 /// `Some`, the module's functions have been moved out of it.
-pub unsafe fn cached_codegen(module: *mut std::ffi::c_void, tm: *mut std::ffi::c_void, cache: &std::path::Path, salt: &str) -> Result<Option<(Vec<std::path::PathBuf>, Vec<String>)>, String> {
+pub unsafe fn cached_codegen(module: *mut std::ffi::c_void, tm: *mut std::ffi::c_void, cache: &std::path::Path, fallback: &std::path::Path, salt: &str) -> Result<Option<(Vec<std::path::PathBuf>, Vec<String>)>, String> {
     let c = CString::new(cache.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+    let fb = CString::new(fallback.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
     let s = CString::new(salt).map_err(|e| e.to_string())?;
     let threads = std::env::var("MIMIC_CODEGEN_THREADS").ok().and_then(|v| v.parse::<c_int>().ok()).unwrap_or(0);
     let mut objs: *mut c_char = std::ptr::null_mut();
     let mut names: *mut c_char = std::ptr::null_mut();
     let mut err = vec![0 as c_char; 2048];
-    let r = unsafe { mimic_cached_codegen(module, tm, c.as_ptr(), s.as_ptr(), threads, &mut objs, &mut names, err.as_mut_ptr(), err.len()) };
+    let r = unsafe { mimic_cached_codegen(module, tm, c.as_ptr(), fb.as_ptr(), s.as_ptr(), threads, &mut objs, &mut names, err.as_mut_ptr(), err.len()) };
     let take = |p: *mut c_char| -> String {
         if p.is_null() {
             return String::new();
