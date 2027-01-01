@@ -452,6 +452,10 @@ llvm::StringRef stem(llvm::StringRef n) {
 bool unsupported(llvm::Module &M) {
     if (!M.alias_empty() || !M.ifunc_empty())
         return true;
+    // (assembly of the module's own: in one part only, what it defines and
+    // what the others refer to would be apart)
+    if (!M.getModuleInlineAsm().empty())
+        return true;
     for (llvm::NamedMDNode &N : M.named_metadata()) {
         llvm::StringRef n = N.getName();
         if (n != "llvm.module.flags" && n != "llvm.dbg.cu" && n != "llvm.ident")
@@ -488,6 +492,17 @@ struct Builder {
                 for (llvm::MDNode *op : N->operands())
                     D->addOperand(op);
             }
+    }
+
+    // (the constants made for this part, which refer to its globals, taken
+    // away with it: left in the context, they would point at freed
+    // globals when it goes)
+    ~Builder() {
+        if (!P)
+            return;
+        P->dropAllReferences();
+        for (llvm::GlobalValue &G : P->global_values())
+            G.removeDeadConstantUsers();
     }
 
     llvm::GlobalValue *declare(llvm::GlobalValue *G) {
@@ -617,6 +632,37 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
           << (int)TM->getOptLevel() << '\0' << (int)TM->getRelocationModel() << '\0' << (int)TM->getCodeModel() << '\0' << salt << '\0';
     }
 
+    // (checked before anything changes: nothing it cannot move, else the
+    // module is left as it was)
+    {
+        Builder probe(M);
+        for (llvm::GlobalVariable &G : M.globals())
+            if (G.hasInitializer())
+                probe.constant(G.getInitializer());
+        for (llvm::Function &F : M) {
+            if (F.isDeclaration())
+                continue;
+            if (F.hasPersonalityFn())
+                probe.constant(F.getPersonalityFn());
+            if (F.hasPrefixData() || F.hasPrologueData())
+                probe.bad = true;
+            for (llvm::BasicBlock &B : F)
+                for (llvm::Instruction &I : B) {
+                    for (llvm::Value *op : I.operands())
+                        if (auto *C = llvm::dyn_cast<llvm::Constant>(op))
+                            probe.constant(C);
+                        else if (auto *MV = llvm::dyn_cast<llvm::MetadataAsValue>(op)) {
+                            if (auto *VM = llvm::dyn_cast<llvm::ValueAsMetadata>(MV->getMetadata()); VM && llvm::isa<llvm::Constant>(VM->getValue()))
+                                probe.bad = true;
+                        }
+                    for (llvm::DbgVariableRecord &R : llvm::filterDbgVars(I.getDbgRecordRange()))
+                        if (R.isDbgAssign())
+                            probe.bad = true;
+                }
+        }
+        if (probe.bad)
+            return 2; // (nothing changed: the module compiles as usual)
+    }
     // the local functions and variables made hidden globals, named to last
     for (llvm::Function &F : M)
         if (F.hasLocalLinkage()) {
@@ -707,7 +753,7 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
             PM.run(**MOrErr);
         }
         // (written beside, then renamed: a build at the same time never
-        // reads half an object)
+        // reads half an object; its size checked first)
         std::string tmp = path + ".tmp" + std::to_string(llvm::sys::Process::getProcessId()) + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id()));
         std::error_code EC;
         {
@@ -715,9 +761,26 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
             if (EC)
                 return tmp + ": " + EC.message();
             f.write(obj.data(), obj.size());
+            f.close();
+            if (f.has_error()) {
+                std::string m = tmp + ": " + f.error().message();
+                f.clear_error();
+                llvm::sys::fs::remove(tmp);
+                return m;
+            }
         }
-        if ((EC = llvm::sys::fs::rename(tmp, path)))
-            return path + ": " + EC.message();
+        uint64_t size = 0;
+        if ((EC = llvm::sys::fs::file_size(tmp, size)) || size != obj.size()) {
+            llvm::sys::fs::remove(tmp);
+            return tmp + ": the object was not written whole";
+        }
+        if ((EC = llvm::sys::fs::rename(tmp, path))) {
+            // (another build wrote it meanwhile, and has it open: theirs is
+            // the same object)
+            llvm::sys::fs::remove(tmp);
+            if (llvm::sys::fs::file_size(path, size) || size != obj.size())
+                return path + ": " + EC.message();
+        }
         return "";
     };
     auto work = [&]() {
@@ -760,7 +823,6 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
         ~Joiner() { f(); }
     } joiner{join};
     const bool verify = std::getenv("MIMIC_IR_VERIFY") != nullptr;
-    auto now = std::chrono::system_clock::now();
     auto finish = [&](Builder &b, std::string name) -> bool {
         if (b.bad)
             return false;
@@ -779,19 +841,14 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
         p->hash = hashHex(key + std::string(p->bc.data(), p->bc.size()), 32);
         std::string sub = std::string(cache) + "/" + p->hash.substr(0, 2);
         std::string path = sub + "/" + p->hash + ".o";
+        // (an object of no bytes, left by a machine that stopped before
+        // writing it out, is made again. Objects are never touched once
+        // written: on macOS the executable's debug map records each one's
+        // time, and the debugger checks it)
         llvm::sys::fs::file_status st;
-        if (!llvm::sys::fs::status(path, st) && llvm::sys::fs::is_regular_file(st)) {
+        if (!llvm::sys::fs::status(path, st) && llvm::sys::fs::is_regular_file(st) && st.getSize() > 0) {
             p->hit = true;
             p->bc.clear();
-            // (used: its time made now, once a day at most, so the
-            // cache's pruning keeps what builds still use)
-            if (now - st.getLastModificationTime() > std::chrono::hours(24)) {
-                int fd;
-                if (!llvm::sys::fs::openFileForReadWrite(path, fd, llvm::sys::fs::CD_OpenExisting, llvm::sys::fs::OF_None)) {
-                    (void)llvm::sys::fs::setLastAccessAndModificationTime(fd, now);
-                    llvm::sys::Process::SafelyCloseFileDescriptor(fd);
-                }
-            }
         } else {
             llvm::sys::fs::create_directories(sub);
             std::lock_guard<std::mutex> l(mu);
@@ -804,32 +861,6 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
         parts.push_back(std::move(p));
         return true;
     };
-    // (checked before the module is taken apart: nothing it cannot move)
-    {
-        Builder probe(M);
-        for (llvm::GlobalVariable &G : M.globals())
-            if (G.hasInitializer())
-                probe.constant(G.getInitializer());
-        for (llvm::Function &F : M) {
-            if (F.isDeclaration())
-                continue;
-            if (F.hasPersonalityFn())
-                probe.constant(F.getPersonalityFn());
-            if (F.hasPrefixData() || F.hasPrologueData())
-                probe.bad = true;
-            for (llvm::BasicBlock &B : F)
-                for (llvm::Instruction &I : B) {
-                    for (llvm::Value *op : I.operands())
-                        if (auto *C = llvm::dyn_cast<llvm::Constant>(op))
-                            probe.constant(C);
-                    for (llvm::DbgVariableRecord &R : llvm::filterDbgVars(I.getDbgRecordRange()))
-                        if (R.isDbgAssign())
-                            probe.bad = true;
-                }
-        }
-        if (probe.bad)
-            return 2; // (only names changed: the module still compiles as one)
-    }
     {
         Builder b(M);
         std::vector<std::pair<llvm::GlobalVariable *, llvm::GlobalVariable *>> vars;
@@ -843,7 +874,6 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
         }
         for (auto [G, NV] : vars)
             NV->setInitializer(b.constant(G->getInitializer()));
-        b.P->setModuleInlineAsm(M.getModuleInlineAsm());
         if (!finish(b, "data"))
             return 1;
     }
@@ -856,8 +886,10 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
     // small one: a group ends after a function whose name's hash says so
     // (one in GROUP on average), or when it holds BIG instructions; a
     // function of BIG instructions or more is a group of its own. The ends
-    // depend on names, never on what the functions hold: a change to one
-    // function's code changes its group alone
+    // depend on the names and on the functions' sizes: a change to one
+    // function's code changes its group alone, unless its new size moves an
+    // end made by size (BIG), which changes the groups up to the next end
+    // its names make
     const char *ge = std::getenv("MIMIC_OBJECT_GROUP");
     const uint64_t GROUP = ge ? std::max(1, std::atoi(ge)) : 16, BIG = 1000;
     // (in the order of their names: the order the module made them in

@@ -650,6 +650,25 @@ fn fast_linker_flags() -> Option<&'static [String]> {
         .as_deref()
 }
 
+/// The objects of `job` as arguments of the link `c`: many of them (machine
+/// code cached per function) through a file of arguments next to the
+/// output, `@<output>.objects`, as a command line has a limit (32 KB on
+/// Windows). Each path in quotes, with `/` for `\\`, read alike by GNU's
+/// and Windows' rules (LLD reads a file of arguments by the host's).
+fn objects_into(c: &mut Command, job: &LinkJob) {
+    let listed = (job.objects.len() > 64 && job.objects.iter().all(|o| !o.to_string_lossy().contains('"')))
+        .then(|| {
+            let rsp = PathBuf::from(format!("{}.objects", job.output.display()));
+            let text: String = job.objects.iter().map(|o| format!("\"{}\"\n", o.display().to_string().replace('\\', "/"))).collect();
+            std::fs::write(&rsp, text).ok().map(|_| rsp)
+        })
+        .flatten();
+    match listed {
+        Some(rsp) => c.arg(format!("@{}", rsp.display())),
+        None => c.args(job.objects),
+    };
+}
+
 /// Whether `job` is linked with the faster linker (fast_linker_flags).
 pub fn uses_fast_linker(tc: &Toolchain, target: &Target, job: &LinkJob) -> bool {
     job.fast_linker && matches!(tc, Toolchain::System) && target.os == "linux" && fast_linker_flags().is_some()
@@ -674,8 +693,8 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
                 .arg(sdk)
                 .arg("-dead_strip")
                 .arg("-o")
-                .arg(job.output)
-                .args(job.objects);
+                .arg(job.output);
+            objects_into(&mut c, job);
             // arm64 Apple code must be signed to run; LLD signs only macOS by default
             if arch != "x86_64" {
                 c.arg("-adhoc_codesign");
@@ -743,7 +762,8 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
                 c.arg("--strip-debug");
             }
             c.arg("-o").arg(job.output);
-            c.arg(lib.join("crt2.o")).arg(lib.join("crtbegin.o")).args(job.objects);
+            c.arg(lib.join("crt2.o")).arg(lib.join("crtbegin.o"));
+            objects_into(&mut c, job);
             c.arg(format!("-L{}", lib.display()));
             for s in &job.search {
                 c.arg(format!("-L{}", s.display()));
@@ -766,19 +786,7 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
             if uses_fast_linker(tc, target, job) {
                 c.args(fast_linker_flags().unwrap_or_default());
             }
-            // many objects (machine code cached per function) through a
-            // file of arguments: a command line has a limit
-            let listed = (job.objects.len() > 64)
-                .then(|| {
-                    let rsp = PathBuf::from(format!("{}.objects", job.output.display()));
-                    let text: String = job.objects.iter().map(|o| format!("\"{}\"\n", o.display().to_string().replace('\\', "\\\\").replace('"', "\\\""))).collect();
-                    std::fs::write(&rsp, text).ok().map(|_| rsp)
-                })
-                .flatten();
-            match &listed {
-                Some(rsp) => c.arg(format!("@{}", rsp.display())),
-                None => c.args(job.objects),
-            };
+            objects_into(&mut c, job);
             c.arg("-o").arg(job.output);
             for s in &job.search {
                 c.arg(format!("-L{}", s.display()));

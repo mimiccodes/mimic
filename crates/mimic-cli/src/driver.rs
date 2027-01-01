@@ -2357,6 +2357,11 @@ fn codegen_and_link(
             crate::pgo::warn_stale(f, fs::read_to_string(dir.join(format!("{name}.stale"))).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0));
         }
         mimic_syntax::timings::note("build", "reused");
+        // (its objects from the cache of machine code, used today)
+        if let Ok(list) = fs::read_to_string(obj.with_extension("objs")) {
+            let objects: Vec<PathBuf> = list.lines().map(PathBuf::from).collect();
+            used_objects(&packages::cache_dir().join("objects"), &out, &objects);
+        }
         return Ok(Artifact { path: out, kind, note: None });
     }
     let _ = fs::remove_file(&stamp);
@@ -2397,7 +2402,9 @@ fn codegen_and_link(
             split: if target.name.is_none() { Some(mimic_toolchain::split_codegen) } else { None },
             // machine code per function, kept (native builds; used when
             // unoptimised: `mimic run`, debug builds)
-            object_cache: (target.name.is_none() && !debug_disabled("object-cache")).then(|| (mimic_toolchain::cached_codegen as mimic_codegen::CachedFn, packages::cache_dir().join("objects"))),
+            // (executables only: a library's objects go into its archive
+            // as they are, the program's local names made global in them)
+            object_cache: (target.name.is_none() && is_exe && !debug_disabled("object-cache")).then(|| (mimic_toolchain::cached_codegen as mimic_codegen::CachedFn, packages::cache_dir().join("objects"))),
             runtime_bc: runtime_bc.clone(),
             pgo: (profile.instrument || pgo_use.is_some()).then(|| mimic_codegen::Pgo {
                 profile: pgo_use.as_ref().map(|(f, _)| f.clone()),
@@ -2410,9 +2417,6 @@ fn codegen_and_link(
         emit_net.then_some(net.as_path()),
     )?;
     clock.mark("code generation");
-    if profile.opt == 0 && target.name.is_none() {
-        prune_objects(&packages::cache_dir().join("objects"));
-    }
     if let Some((f, _)) = &pgo_use {
         let n = stale.load(std::sync::atomic::Ordering::Relaxed);
         crate::pgo::warn_stale(f, n);
@@ -2469,6 +2473,14 @@ fn codegen_and_link(
         toolchain::mac_main_stack(&tc, &exe)?;
         clock.mark("link");
         let _ = mimic_toolchain::jobs::write_atomic(&stamp, key.as_bytes());
+        // (after the link, which needed them: the objects this build took
+        // from the cache of machine code per function noted as used today,
+        // and the cache pruned, never of them)
+        let cache = packages::cache_dir().join("objects");
+        if objects.iter().any(|o| o.starts_with(&cache)) {
+            used_objects(&cache, &exe, &objects);
+            prune_objects(&cache, &objects);
+        }
         Ok(Artifact { path: exe, kind: ArtifactKind::Executable, note: None })
     } else {
         let mut members = vec![obj];
@@ -2514,30 +2526,80 @@ fn codegen_and_link(
 const OBJECTS_KEPT_DAYS: u64 = 30;
 const OBJECTS_MAX_BYTES: u64 = 2 << 30;
 
+/// Today, as days since 1970 (the cache's record of use is by the day).
+fn today() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86400)
+}
+
+/// Note that the program `exe` was linked from `objects` today: a list of
+/// the cache's objects it used, `used/<day>-<program>.list` (one per
+/// program and day, written whole). The objects themselves are never
+/// touched: on macOS an executable's debug map records each object's
+/// time, and the debugger checks it.
+fn used_objects(cache: &Path, exe: &Path, objects: &[PathBuf]) {
+    let dir = cache.join("used");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let names: String = objects.iter().filter(|o| o.starts_with(cache)).filter_map(|o| o.file_stem()).map(|n| format!("{}\n", n.to_string_lossy())).collect();
+    let file = dir.join(format!("{}-{}.list", today(), blake3_key(exe.to_string_lossy().as_bytes())));
+    let _ = mimic_toolchain::jobs::write_atomic(&file, names.as_bytes());
+}
+
 /// Prune the cache of machine code per function (`cache/objects`), once a
-/// day at most: objects no build used for OBJECTS_KEPT_DAYS (a build that
-/// uses one marks it, once a day), then the oldest while it holds more
-/// than OBJECTS_MAX_BYTES, and files left by a build that stopped midway.
-pub fn prune_objects(dir: &Path) {
-    let mark = dir.join("pruned");
-    let day = std::time::Duration::from_secs(24 * 3600);
+/// day at most: objects no build used in the last OBJECTS_KEPT_DAYS days
+/// (by the lists of used_objects), then the least recently used while it
+/// holds more than OBJECTS_MAX_BYTES, and files left by a build that
+/// stopped midway. Never `keep` (the build's own), nor anything made in the
+/// last hour (a build running now may be about to link it).
+pub fn prune_objects(cache: &Path, keep: &[PathBuf]) {
+    let mark = cache.join("pruned");
+    let hour = std::time::Duration::from_secs(3600);
     let now = std::time::SystemTime::now();
-    if fs::metadata(&mark).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|d| d < day)) {
+    if fs::metadata(&mark).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|d| d < hour * 24)) {
         return;
     }
     let _ = fs::write(&mark, b"");
-    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
-    for sub in fs::read_dir(dir).into_iter().flatten().flatten() {
+    let day = today();
+    // the last day each object was used
+    let mut used: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for f in fs::read_dir(cache.join("used")).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        let Some(d) = name.split('-').next().and_then(|d| d.parse::<u64>().ok()) else { continue };
+        if day.saturating_sub(d) > OBJECTS_KEPT_DAYS {
+            let _ = fs::remove_file(f.path());
+            continue;
+        }
+        for h in fs::read_to_string(f.path()).unwrap_or_default().lines() {
+            let e = used.entry(h.to_string()).or_insert(d);
+            *e = (*e).max(d);
+        }
+    }
+    let keep: std::collections::HashSet<&Path> = keep.iter().map(PathBuf::as_path).collect();
+    let mut files: Vec<(u64, u64, PathBuf)> = Vec::new();
+    for sub in fs::read_dir(cache).into_iter().flatten().flatten() {
+        if sub.file_name() == "used" {
+            continue;
+        }
         for f in fs::read_dir(sub.path()).into_iter().flatten().flatten() {
-            let Ok(m) = f.metadata() else { continue };
-            let Ok(t) = m.modified() else { continue };
-            let age = now.duration_since(t).unwrap_or_default();
             let p = f.path();
-            let tmp = p.extension().is_none_or(|e| e != "o");
-            if (tmp && age > day) || age > day * OBJECTS_KEPT_DAYS as u32 {
+            let Ok(m) = f.metadata() else { continue };
+            let age = m.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or_default();
+            if age < hour || keep.contains(p.as_path()) {
+                continue;
+            }
+            if p.extension().is_none_or(|e| e != "o") {
+                let _ = fs::remove_file(&p); // (a build's half-written object)
+                continue;
+            }
+            let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            // (never listed: made by a build that did not link, or before the
+            // lists; its own time says when)
+            let last = used.get(&stem).copied().unwrap_or(day.saturating_sub(age.as_secs() / 86400));
+            if day.saturating_sub(last) > OBJECTS_KEPT_DAYS {
                 let _ = fs::remove_file(&p);
-            } else if !tmp {
-                files.push((t, m.len(), p));
+            } else {
+                files.push((last, m.len(), p));
             }
         }
     }
