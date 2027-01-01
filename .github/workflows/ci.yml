@@ -58,6 +58,23 @@ jobs:
       - name: Build
         run: cargo build --release
 
+      # the runtime prebuilt for this system, beside mimic as in a release
+      # (the tests below then build with it, as a user's first build does)
+      - name: Runtime archive
+        run: |
+          ext=""; [ "$RUNNER_OS" = Windows ] && ext=.exe
+          "target/release/mimic$ext" runtime-archive target/release/mimic-runtime.tar.gz
+          # a first debug and release build on a machine compile no runtime C
+          m="$PWD/target/release/mimic$ext"
+          home="$RUNNER_TEMP/first-build-home"
+          cd "$RUNNER_TEMP" && "$m" create first && cd first
+          MIMIC_HOME="$home" "$m" run
+          MIMIC_HOME="$home" "$m" build
+          ls "$home/cache/runtime"
+          if ls "$home/cache/runtime" | grep -q '^sources-'; then
+            echo "error: the runtime was compiled from source, not taken from mimic-runtime.tar.gz" >&2; exit 1
+          fi
+
       # (the golden tests' executable is found by what cargo reports: its
       # name has a hash in it)
       - name: Build the tests
@@ -72,7 +89,7 @@ jobs:
         run: |
           ext=""; [ "$RUNNER_OS" = Windows ] && ext=.exe
           mkdir dist
-          cp "target/release/mimic$ext" dist/
+          cp "target/release/mimic$ext" target/release/mimic-runtime.tar.gz dist/
           python3 - "$ext" <<'PY'
           import json, shutil, sys
           for line in open("tests.json", encoding="utf-8"):

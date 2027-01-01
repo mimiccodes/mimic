@@ -270,6 +270,11 @@ impl Drop for ByteFieldsOff<'_> {
     }
 }
 
+/// This machine's CPU features, as LLVM names them (`+avx2,-avx512f,…`).
+pub fn host_cpu_features() -> String {
+    TargetMachine::get_host_cpu_features().to_string()
+}
+
 pub fn compile(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>, net_out: Option<&Path>) -> R<Vec<std::path::PathBuf>> {
     compile_inner(p, settings, obj, ir, net_out, false)
 }
