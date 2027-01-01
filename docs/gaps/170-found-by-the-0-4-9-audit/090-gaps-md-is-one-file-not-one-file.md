@@ -1,1 +1,1 @@
-| gaps.md is one file, not one file per gap entry (two fragments setting one row are refused since #623) | fragments' `Gaps` blocks, rows set at the release | 0.4.10 |
+| gaps.md is one file, not one file per gap entry (two fragments setting one row are refused since #623) | fragments' `Gaps` blocks, rows set at the release | ✅ 0.4.10: one file per gap row and per step in `docs/gaps/` and `docs/versions/`, the pages written from them |
