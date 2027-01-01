@@ -344,8 +344,8 @@ impl Eligible<'_> {
             }
             ExprKind::Call { callee, args } => {
                 let ExprKind::Path(path) = &callee.kind else { return false };
-                match self.p.resolve(self.module, path) {
-                    Ok(Resolved::Fn(f)) if !self.p.fns[f].is_extern() => {
+                match self.p.lookup(self.module, path) {
+                    Some(Resolved::Fn(f)) if !self.p.fns[f].is_extern() => {
                         self.callees.push(f);
                         args.iter().all(|a| self.expr(a))
                     }
@@ -732,7 +732,7 @@ impl Gen<'_> {
             }
             ExprKind::Call { callee, args } => {
                 let ExprKind::Path(path) = &callee.kind else { unreachable!() };
-                let Ok(Resolved::Fn(f)) = self.p.resolve(self.module, path) else { unreachable!() };
+                let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path) else { unreachable!() };
                 let target = Tree::Ref(self.names[&f].clone());
                 if args.is_empty() {
                     return target; // a lazy constant

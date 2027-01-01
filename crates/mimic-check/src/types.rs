@@ -3802,8 +3802,8 @@ impl Walk<'_, '_> {
                     // a function value in a variable: its result is dynamic
                     // (a parameter declared `fn(…) -> bool`: its result's type)
                     ExprKind::Path(path) if path.len() == 1 && self.lookup(&path[0]).is_some() => self.fn_rets.get(&path[0]).copied().unwrap_or(Ty::Dyn),
-                    ExprKind::Path(path) => match self.inf.p.resolve(self.module, path) {
-                        Ok(Resolved::Fn(f)) => {
+                    ExprKind::Path(path) => match self.inf.p.lookup(self.module, path) {
+                        Some(Resolved::Fn(f)) => {
                             // an intrinsic with type parameters: `json::decode[User](…)`
                             if let FnKind::Extern { decl, .. } = &self.inf.p.fns[f].kind
                                 && !decl.type_params.is_empty()
@@ -3950,7 +3950,7 @@ impl Walk<'_, '_> {
                             }
                             r
                         }
-                        Ok(Resolved::Variant(t, v)) => {
+                        Some(Resolved::Variant(t, v)) => {
                             let p = self.inf.p;
                             let td = &p.types[t];
                             let (fields, tm, vname) = (&td.variants()[v].fields, td.module, &td.variants()[v].name);

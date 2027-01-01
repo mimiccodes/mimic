@@ -1653,7 +1653,7 @@ impl Checker<'_> {
                     for side in [lhs, rhs] {
                         if let ExprKind::Path(path) = &side.kind
                             && !(path.len() == 1 && self.lookup(&path[0]).is_some())
-                            && let Ok(Resolved::Fn(f)) = self.p.resolve(self.module, path)
+                            && let Some(Resolved::Fn(f)) = self.p.lookup(self.module, path)
                         {
                             let name = path.join("::");
                             let mut d = Diag::new(&C::TYPE_MISMATCH, format!("`{name}` is a function, not a value: `{}` needs numbers", op.symbol()), side.span);
@@ -1981,8 +1981,8 @@ fn pats_cover(p: &Program, module: ModId, pats: &[&Pattern], depth: usize) -> bo
         })
         .collect();
     let Some(t) = flat.iter().find_map(|q| match q {
-        Pattern::Variant { path, .. } => match p.resolve(module, path) {
-            Ok(Resolved::Variant(t, _)) => Some(t),
+        Pattern::Variant { path, .. } => match p.lookup(module, path) {
+            Some(Resolved::Variant(t, _)) => Some(t),
             _ => None,
         },
         _ => None,
@@ -2178,7 +2178,7 @@ fn rebuild_whole(p: &Program, module: ModId, params: &[String], body: &mut Block
         if fields.is_empty() || fields.len() != args.len() {
             continue;
         }
-        let Ok(Resolved::Variant(t, v)) = p.resolve(module, path) else { continue };
+        let Some(Resolved::Variant(t, v)) = p.lookup(module, path) else { continue };
         // (none of the fields' names bound again inside the arm)
         let mut inner = Vec::new();
         Block { stmts: vec![], tail: Some(Box::new(arm.body.clone())), span: arm.body.span }.bound_names(&mut inner);
@@ -2195,7 +2195,7 @@ fn rebuild_whole(p: &Program, module: ModId, params: &[String], body: &mut Block
         // (only in an arm that builds its variant again somewhere)
         let builds = out.iter().any(|x| {
             matches!(&x.kind, ExprKind::Call { callee, args: made } if made.len() == fields.len()
-                && matches!(&callee.kind, ExprKind::Path(c) if p.resolve(module, c).is_ok_and(|r| matches!(r, Resolved::Variant(t2, v2) if (t2, v2) == (t, v)))))
+                && matches!(&callee.kind, ExprKind::Path(c) if p.lookup(module, c).is_some_and(|r| matches!(r, Resolved::Variant(t2, v2) if (t2, v2) == (t, v)))))
         });
         if !builds {
             continue;
