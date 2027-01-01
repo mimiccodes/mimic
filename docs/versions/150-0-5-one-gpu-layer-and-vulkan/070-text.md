@@ -4,3 +4,4 @@
 * Specialisation while running: the IR kept in the binary, hot functions compiled again in the background for the values they see. Only when asked for, never in signed releases.
 * The hottest loops superoptimised, the result cached per CPU.
 * Speculative parallelism: loops run in parallel and checked for conflicts, run again in order where one is found.
+* Contracts proven when compiling (approved by the owner, 2027-01-01): `requires`, `ensures` and index bounds proven by an SMT solver, with no proof written by the programmer; a proven check removed, one not proven kept at run time, with the counterexample shown when the solver finds one. Built on the one analysis framework (0.4.11, 0.4.12); integer and length facts first. If the prototype shows its gain, it enters the language in 0.12.0. Proofs written by hand (dependent types and tactics) are not planned: only as an opt-in later, if users writing critical code ask for them.
