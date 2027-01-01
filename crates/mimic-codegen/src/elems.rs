@@ -455,8 +455,6 @@ impl Walk<'_> {
         match &xs.kind {
             ExprKind::Prim { prim: Prim::Iota, args: ia } => Some(self.iota(ia, env, depth)),
             _ if int_list(self.ty(xs)) => Some(self.list(xs, env, depth)),
-            // (bytes: 0 … 255)
-            _ if matches!(self.ty(xs), Ty::Arr(El::U8, _)) => Some(E::R(0, 255)),
             _ => None,
         }
     }
