@@ -112,6 +112,21 @@ fn main() {
             println!("cargo:rustc-link-lib=dylib={l}");
         }
     } else {
+        // LLVM's libraries again, after Clang's and LLD's, which use them:
+        // a linker that reads archives in order (GNU ld, as on arm64 Linux;
+        // x86_64 Linux links with rust-lld, which does not care) would
+        // otherwise find them already passed, in llvm-sys's place earlier on
+        // the line. (Not bundled: only named on the line, in LLVM's order.)
+        let config = llvm.join("bin").join("llvm-config");
+        if let Ok(out) = std::process::Command::new(&config).args(["--link-static", "--libnames"]).output()
+            && out.status.success()
+        {
+            for n in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                if let Some(l) = n.strip_prefix("lib").and_then(|n| n.strip_suffix(".a")) {
+                    println!("cargo:rustc-link-lib=static:-bundle={l}");
+                }
+            }
+        }
         println!("cargo:rustc-link-lib=dylib=stdc++");
     }
     println!("cargo:rustc-cfg=mimic_toolchain_embedded");

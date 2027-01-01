@@ -1,5 +1,6 @@
-# Build `mimic` for Linux x86_64, macOS arm64 and Windows x86_64 and publish
-# them as one GitHub release, with checksums. Runs when a version tag is
+# Build `mimic` for Linux, macOS and Windows, each x86_64 and arm64, and
+# publish them as one GitHub release, with checksums, once the golden suite
+# has passed on all six (hosts.yml). Runs when a version tag is
 # pushed (`git tag v0.2.0 && git push origin v0.2.0`), or by hand for a tag
 # that exists, or from the nightly workflow. The release notes are the
 # tag's section of CHANGELOG.md (its Unreleased section for previews and
@@ -9,6 +10,10 @@
 # vX.Y.Z-preview.N, published as pre-releases, which GitHub never calls
 # "latest"; the nightly build is the one pre-release tagged `nightly`,
 # replaced each night (see docs/versions.md).
+#
+# A dry run builds, checks and packages everything, runs the golden suite,
+# and publishes nothing: Actions → release → Run workflow with publish
+# unticked, a branch as the tag, and a version (e.g. 0.4.10-dry.1).
 name: release
 
 on:
@@ -17,8 +22,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to build and publish (e.g. v0.2.0)"
+        description: "Existing tag to build and publish (e.g. v0.2.0); for a dry run, any branch"
         required: true
+      publish:
+        description: "Publish the release (unticked: a dry run)"
+        type: boolean
+        default: true
+      version:
+        description: "The version it reports (a dry run's: e.g. 0.4.10-dry.1; empty: the tag's)"
+        required: false
   workflow_call:
     inputs:
       tag:
@@ -38,7 +50,6 @@ permissions:
   contents: write
 
 env:
-  MANYLINUX: quay.io/pypa/manylinux_2_28_x86_64
   LLVM_VERSION: 23.1.4
   LLVM_TAG: deps-llvm-23.1.4
   CARGO_TERM_COLOR: always
@@ -53,12 +64,12 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - os: ubuntu-24.04
-            platform: linux-x86_64
-          - os: macos-15
-            platform: macos-arm64
-          - os: windows-2025
-            platform: windows-x86_64
+          - { os: ubuntu-24.04, platform: linux-x86_64, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, platform: linux-arm64, arch: aarch64 }
+          - { os: macos-15, platform: macos-arm64 }
+          - { os: macos-15-intel, platform: macos-x86_64 }
+          - { os: windows-2025, platform: windows-x86_64 }
+          - { os: windows-11-arm, platform: windows-arm64 }
     name: build (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -119,7 +130,7 @@ jobs:
         run: |
           docker run --rm -v "$HOME/.mimic:/root/.mimic" -v "$PWD:/src" -w /src \
             -e LLVM_SYS_231_PREFIX=/root/.mimic/deps/llvm-$LLVM_VERSION -e CARGO_TERM_COLOR \
-            "$MANYLINUX" bash -euc '
+            "quay.io/pypa/manylinux_2_28_${{ matrix.arch }}" bash -euc '
               # the link asks for libffi (LLVM itself is built without it):
               # --as-needed drops it again, as the check below makes sure
               dnf -y -q install libffi-devel
@@ -140,6 +151,8 @@ jobs:
           need=$(objdump -T target/release/mimic | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)
           echo "needs $need"
           [ "$(printf '%s\nGLIBC_2.28\n' "$need" | sort -V | tail -1)" = GLIBC_2.28 ] || { echo "error: needs a glibc newer than 2.28" >&2; exit 1; }
+          # built for this machine's CPU
+          file target/release/mimic | tee /dev/stderr | grep -q "${{ matrix.arch == 'aarch64' && 'ARM aarch64' || 'x86-64' }}"
 
       # the binary must work on its own: a project created, built and run
       # with nothing but `mimic` (and, on Linux and macOS, the system linker)
@@ -200,14 +213,25 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.platform }}
+          name: package-${{ matrix.platform }}
           path: |
             dist/*.tar.gz
             dist/*.zip
           retention-days: 3
 
+  # the golden suite on all six systems, at the same commit (the nightly
+  # only on the three ci.yml does not cover: it is built only from a commit
+  # whose CI passed)
+  golden:
+    uses: ./.github/workflows/hosts.yml
+    with:
+      ref: ${{ inputs.ref || inputs.tag || github.ref_name }}
+      platforms: ${{ inputs.tag == 'nightly' && 'new' || 'all' }}
+
   publish:
-    needs: build
+    needs: [build, golden]
+    # (only a dry run, dispatched by hand with publish unticked, says 'false')
+    if: ${{ github.event.inputs.publish != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -217,6 +241,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: package-*
           merge-multiple: true
 
       - name: Checksums and notes

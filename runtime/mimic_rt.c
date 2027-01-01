@@ -57,6 +57,12 @@ static int mim_clock_mono(struct timespec *ts) {
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
+#if defined(__GLIBC__)
+/* an older glibc (2.28, which the Linux release is built against)
+ * declares memmem only with _GNU_SOURCE, which would change other
+ * functions of the runtime: the runtime then failed to compile */
+extern void *memmem(const void *, size_t, const void *, size_t);
+#endif
 #endif
 
 /* Platform BLAS, looked up at run time (no link-time dependency): Apple's

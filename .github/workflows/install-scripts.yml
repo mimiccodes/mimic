@@ -80,7 +80,13 @@ jobs:
 
   windows:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
-    runs-on: windows-latest
+    # (on Arm: the windows-arm64 package, or for a release without one the
+    # x86_64 package under emulation)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
