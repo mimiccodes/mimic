@@ -25,7 +25,7 @@ profiles() {
 }
 
 if [ "${1:-}" = "--uninstall" ]; then
-    rm -f "$bin/mimic" "$mark"
+    rm -f "$bin/mimic" "$bin/mimic-runtime.tar.gz" "$mark"
     for p in $(profiles); do
         if [ -f "$p" ]; then
             grep -v "# added by mimic's install.sh" "$p" > "$p.mimic-tmp" || true
@@ -106,6 +106,13 @@ chmod +x "$bin/mimic.new"
 mv -f "$bin/mimic.new" "$bin/mimic"
 # a downloaded program is quarantined on macOS
 [ "$os" = Darwin ] && xattr -d com.apple.quarantine "$bin/mimic" 2>/dev/null || true
+# the runtime prebuilt for this system, read from beside mimic (a missing
+# one only makes the first build on this machine compile it)
+rm -f "$bin/mimic-runtime.tar.gz"
+if [ -f "$here/mimic-runtime.tar.gz" ]; then
+    cp "$here/mimic-runtime.tar.gz" "$bin/mimic-runtime.tar.gz.new"
+    mv -f "$bin/mimic-runtime.tar.gz.new" "$bin/mimic-runtime.tar.gz"
+fi
 echo "installed $bin/mimic${old:+ (replacing $old)}"
 # what an older mimic built (its runtime, C libraries, imported headers) is
 # rebuilt by the new one; projects and installed libraries are not touched
