@@ -337,6 +337,51 @@ jobs:
             bench/target/machine-*.json
           if-no-files-found: ignore
 
+  # the compiler's own speed: each phase's instructions (valgrind, one
+  # thread) for fixed programs, the compiler before the change against the
+  # one after it on this machine; a phase 10% slower fails
+  # (tools/compile-time.py, docs/cli.md#timings)
+  compile-time:
+    needs: scope
+    if: needs.scope.outputs.run == 'true' && !(inputs.noise > 0)
+    permissions:
+      contents: read
+      actions: read
+    name: compile time (linux-x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || (github.event_name == 'schedule' && 'dev' || '') }}
+      - uses: ./.github/actions/setup
+        with:
+          platform: linux-x86_64
+      - name: Build mimic
+        run: cargo build --release
+      - name: valgrind
+        run: sudo apt-get update -q && sudo apt-get install -y -q valgrind
+      # the compiler before the change, from the before job (built meanwhile)
+      - name: The compiler before the change
+        run: |
+          for i in $(seq 1 60); do
+            gh run view "$GITHUB_RUN_ID" --json jobs --jq '.jobs[] | select(.name == "before (linux-x86_64)") | .status' | grep -q completed && break
+            sleep 20
+          done
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: before-linux-x86_64
+          path: ${{ runner.temp }}/before
+      - name: Compile time, phase by phase
+        run: |
+          chmod +x "$RUNNER_TEMP/before/mimic"
+          python3 tools/compile-time.py --old "$RUNNER_TEMP/before/mimic" --new target/release/mimic --out compile-time.md
+      - name: Results
+        if: always()
+        run: '[ -f compile-time.md ] && cat compile-time.md >> "$GITHUB_STEP_SUMMARY" || true'
+
   # the required check: every machine of this system passed
   bench:
     needs: [scope, gate]

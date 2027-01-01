@@ -402,6 +402,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     let t_infer = std::time::Instant::now();
     let tinfo = types::infer(p, &roots);
     let t_infer = t_infer.elapsed();
+    clock.mark("specialisations");
     if let Some(e) = tinfo.errors.first() {
         return Err(format!("type error: {}", e.diag.msg));
     }
@@ -562,6 +563,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     if mimic_ir::verify_opt() {
         vo_bytes.extend(elems.proven.iter().copied());
     }
+    clock.mark("analyses");
     let main_file = p.files.iter().find(|f| f.package == p.root_package).map(|f| f.path.clone()).unwrap_or_else(|| "main.mim".into());
     let dbg = settings.debug_info.then(|| dbg::Dbg::new(&module, &ctx, &main_file, settings.opt_level >= 2));
     let mut cg = Cg {
@@ -819,7 +821,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     cg.inline_in_loops();
     cg.heap_once_in_loops()?;
     cg.tag_header_loads()?;
-    clock.mark("llvm ir");
+    clock.mark("lower to llvm ir");
     let runtime_fns = match &settings.runtime_bc {
         Some(bc) => {
             let names = rtlink::link(&cg.module, bc)?;
@@ -1002,7 +1004,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         clock.mark("machine code");
         return Ok(paths[..n.max(1)].to_vec());
     }
-    match tm.write_to_file(&cg.module, FileType::Object, obj) {
+    let written = tm.write_to_file(&cg.module, FileType::Object, obj);
+    clock.mark("machine code");
+    match written {
         Ok(()) => Ok(vec![obj.to_path_buf()]),
         Err(_) => {
             let ext = if triple.as_str().to_string_lossy().starts_with("nvptx") { "ptx" } else { "s" };
@@ -1016,7 +1020,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
 /// The most parts a module's machine code is split into (Settings::split).
 const MAX_PARTS: usize = 8;
 
-/// `MIMIC_DEBUG_PHASES=1`: how long each step of code generation takes
+/// `MIMIC_DEBUG_PHASES=1`, `--timings`: how long each step of code generation takes
 /// (the driver's phases, in more detail).
 struct Clock {
     on: bool,
@@ -1025,13 +1029,17 @@ struct Clock {
 
 impl Clock {
     fn new() -> Self {
-        Clock { on: std::env::var_os("MIMIC_DEBUG_PHASES").is_some(), last: std::time::Instant::now() }
+        Clock { on: std::env::var_os("MIMIC_DEBUG_PHASES").is_some() || mimic_syntax::timings::on(), last: std::time::Instant::now() }
     }
 
-    fn mark(&mut self, what: &str) {
+    fn mark(&mut self, what: &'static str) {
         if self.on {
             let now = std::time::Instant::now();
-            eprintln!("mimic:   {what:<16} {:>8.2} ms", (now - self.last).as_secs_f64() * 1e3);
+            let ms = (now - self.last).as_secs_f64() * 1e3;
+            if std::env::var_os("MIMIC_DEBUG_PHASES").is_some() {
+                eprintln!("mimic:   {what:<16} {ms:>8.2} ms");
+            }
+            mimic_syntax::timings::record(what, 1, ms);
             self.last = now;
         }
     }
