@@ -719,31 +719,36 @@ fn corpus_program(lines: usize) -> String {
 }
 
 /// Checking time grows about as the program does: a program of 10,000
-/// lines checks in at most 12 times the time of one of 1,000 (the fastest
-/// of three runs each; about 5 times when this was written, 10 before type
-/// inference stopped walking every function in each of its rounds). On one
-/// thread (`MIMIC_THREADS=1`): the work is what grows; with checking split
-/// over the threads (0.4.10) the wall time of a run on a machine busy with
-/// the other tests depended on how many cores those left it, not on the
-/// program (15× on a 3-core CI runner, 4× alone).
+/// lines checks in at most 12 times the time of one of 1,000 (about 5
+/// times when this was written, 10 before type inference stopped walking
+/// every function in each of its rounds). On one thread
+/// (`MIMIC_THREADS=1`): the work is what grows. Each size's time is the
+/// fastest of five runs, the two sizes taken in turns, so a stretch of load
+/// from the tests running beside it (on a 3-core CI runner the 10,000 lines
+/// took 0.41 to 0.80 s in a run, 0.10 to 0.14 s alone) falls on both.
 #[test]
 fn check_time_grows_linearly() {
     let dir = std::env::temp_dir().join(format!("mimic-scaling-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let time = |lines: usize| {
-        let f = dir.join(format!("p{lines}.mim"));
-        std::fs::write(&f, corpus_program(lines)).unwrap();
-        (0..3)
-            .map(|_| {
-                let t = std::time::Instant::now();
-                let out = mimic().env("MIMIC_THREADS", "1").arg("check").arg(&f).output().unwrap();
-                assert!(out.status.success(), "{lines} lines: {}", String::from_utf8_lossy(&out.stderr));
-                t.elapsed().as_secs_f64()
-            })
-            .fold(f64::INFINITY, f64::min)
-    };
-    let (small, large) = (time(1_000), time(10_000));
+    let files: Vec<(usize, PathBuf)> = [1_000, 10_000]
+        .into_iter()
+        .map(|lines| {
+            let f = dir.join(format!("p{lines}.mim"));
+            std::fs::write(&f, corpus_program(lines)).unwrap();
+            (lines, f)
+        })
+        .collect();
+    let mut best = [f64::INFINITY; 2];
+    for _ in 0..5 {
+        for (k, (lines, f)) in files.iter().enumerate() {
+            let t = std::time::Instant::now();
+            let out = mimic().env("MIMIC_THREADS", "1").arg("check").arg(f).output().unwrap();
+            assert!(out.status.success(), "{lines} lines: {}", String::from_utf8_lossy(&out.stderr));
+            best[k] = best[k].min(t.elapsed().as_secs_f64());
+        }
+    }
     std::fs::remove_dir_all(&dir).unwrap();
+    let [small, large] = best;
     assert!(large <= 12.0 * small, "10,000 lines took {large:.2} s, {:.1} times the {small:.2} s of 1,000 (at most 12)", large / small);
 }
 
