@@ -48,6 +48,18 @@ runs:
         # could not reach musl.libc.org, read what Linux and macOS saved
         enableCrossOsArchive: true
 
+    # what deps.sh unpacks from those tarballs, kept between runs: unpacking
+    # took two minutes of every Windows job (deps.sh keeps a part it finds)
+    - name: Unpacked dependencies (cached)
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.mimic/deps/llvm-project-*.src
+          ~/.mimic/deps/wasi-sysroot-*[0-9]
+          ~/.mimic/deps/mingw-sysroot-*
+          ~/.mimic/deps/mbedtls-*[0-9]
+        key: deps-unpacked-${{ inputs.platform }}-${{ hashFiles('tools/deps.sh') }}
+
     - name: Other dependencies (tools/deps.sh)
       shell: bash
       run: LLVM_PREFIX="$HOME/.mimic/deps/llvm-$LLVM_VERSION" MIMIC_DEPS="$HOME/.mimic/deps" tools/deps.sh

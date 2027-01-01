@@ -9,6 +9,11 @@ fn fixtures(kind: &str) -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(kind);
     let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "mim")).collect();
     v.sort();
+    // MIMIC_FIXTURES=a,b: only the fixtures of those names (tools/quick-test)
+    if let Ok(only) = std::env::var("MIMIC_FIXTURES") {
+        let only: Vec<&str> = only.split(',').map(str::trim).collect();
+        v.retain(|p| p.file_stem().is_some_and(|s| only.contains(&&*s.to_string_lossy())));
+    }
     v
 }
 
@@ -62,10 +67,105 @@ fn mimic() -> Command {
     c
 }
 
+/// Does a fixture depend on time, threads or the network (it sleeps,
+/// times itself, serves on a port)? Those run one at a time, after the
+/// others, with nothing else of run_fixtures beside them.
+fn runs_alone(src: &str) -> bool {
+    ["time::clock", "time::sleep", "time::now", "usleep", "thread", "tcp::", "udp::", "http::", "ws::", "tls::", "listen("].iter().any(|w| src.contains(w))
+}
+
+/// The run fixtures this CI shard runs (MIMIC_SHARD=k/n), shared by their
+/// time: tests/fixtures/slow-fixtures.txt lists the slow ones (seconds, a
+/// name), the others count as 8 s; those that run alone count whole, the
+/// others a quarter (they run four at a time). Longest first, each goes to
+/// the shard with the least so far: the same split on every machine.
+fn shard_by_time(items: Vec<PathBuf>) -> Vec<PathBuf> {
+    let Some((k, n)) = std::env::var("MIMIC_SHARD").ok().and_then(|s| {
+        let (k, n) = s.split_once('/')?;
+        Some((k.parse::<usize>().ok()?, n.parse::<usize>().ok()?))
+    }) else {
+        return items;
+    };
+    assert!(n > 0 && k < n, "MIMIC_SHARD is k/n with k < n");
+    let listed = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/slow-fixtures.txt")).unwrap_or_default();
+    let secs: std::collections::HashMap<&str, f64> = listed.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).filter_map(|(s, name)| Some((name.trim(), s.parse().ok()?))).collect();
+    let mut cost: Vec<(f64, PathBuf)> = items
+        .into_iter()
+        .map(|f| {
+            let s = f.file_stem().and_then(|s| secs.get(&*s.to_string_lossy()).copied()).unwrap_or(8.0);
+            let alone = runs_alone(&std::fs::read_to_string(&f).unwrap_or_default());
+            (if alone { s } else { s / 4.0 }, f)
+        })
+        .collect();
+    cost.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut load = vec![0.0f64; n];
+    let mut mine = Vec::new();
+    for (c, f) in cost {
+        let to = (0..n).min_by(|&a, &b| load[a].total_cmp(&load[b]).then(a.cmp(&b))).unwrap();
+        load[to] += c;
+        if to == k {
+            mine.push(f);
+        }
+    }
+    mine.sort();
+    mine
+}
+
+/// How many fixtures run at once: MIMIC_FIXTURE_JOBS, else one per core.
+fn fixture_jobs() -> usize {
+    std::env::var("MIMIC_FIXTURE_JOBS").ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+/// Run `each` over the items, `fixture_jobs()` at a time (each item's own
+/// runs in order), then the items `alone` picks one at a time, after the
+/// rest. With MIMIC_FIXTURE_TIMES=<file>, each item's seconds are added to
+/// that file (`<secs> <name>`), for balancing the shards.
+fn run_pooled(items: Vec<PathBuf>, alone: impl Fn(&Path) -> bool, each: impl Fn(&Path) -> Vec<String> + Sync) -> Vec<String> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (solo, pooled): (Vec<_>, Vec<_>) = items.into_iter().partition(|f| alone(f));
+    let failures = Mutex::new(Vec::new());
+    let times = Mutex::new(Vec::new());
+    let one = |f: &Path| {
+        let t = std::time::Instant::now();
+        let mut fails = each(f);
+        times.lock().unwrap().push((t.elapsed().as_secs_f64(), f.file_name().unwrap().to_string_lossy().to_string()));
+        failures.lock().unwrap().append(&mut fails);
+    };
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..fixture_jobs().min(pooled.len()) {
+            s.spawn(|| {
+                while let Some(f) = pooled.get(next.fetch_add(1, Ordering::SeqCst)) {
+                    one(f);
+                }
+            });
+        }
+    });
+    for f in &solo {
+        one(f);
+    }
+    if let Ok(path) = std::env::var("MIMIC_FIXTURE_TIMES") {
+        use std::io::Write;
+        let mut times = times.into_inner().unwrap();
+        times.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            for (secs, name) in times {
+                let _ = writeln!(out, "{secs:.1} {name}");
+            }
+        }
+    }
+    let mut failures = failures.into_inner().unwrap();
+    failures.sort();
+    failures
+}
+
 #[test]
 fn run_fixtures() {
-    let mut failures = Vec::new();
-    for f in shard(fixtures("run")) {
+    // (one fixture per core at a time, those that depend on time, threads or
+    // the network alone after them: each run sees the environment it did)
+    let failures = run_pooled(shard_by_time(fixtures("run")), |f| runs_alone(&std::fs::read_to_string(f).unwrap_or_default()), |f| {
+        let mut failures = Vec::new();
         // (profile, env): the third run forces every kernel through the thread pool, one element
         // per chunk, with the leak check on. The last runs everything natively:
         // nets and native code must agree on every program.
@@ -84,16 +184,17 @@ fn run_fixtures() {
             // each run gets its own temporary directory: file tests cannot collide
             let tmp = std::env::temp_dir().join(format!("mimic-golden-{}-{k}-{}", std::process::id(), f.file_stem().unwrap().to_string_lossy()));
             std::fs::create_dir_all(&tmp).unwrap();
-            let out = mimic().arg("run").arg(&f).args(profile).envs(env.iter().copied()).env("TMPDIR", &tmp).output().unwrap();
+            let out = mimic().arg("run").arg(f).args(profile).envs(env.iter().copied()).env("TMPDIR", &tmp).output().unwrap();
             let _ = std::fs::remove_dir_all(&tmp);
             let want = std::fs::read_to_string(f.with_extension("out")).unwrap();
             let got = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             if !out.status.success() || got != want || stderr.contains("leak") {
-                failures.push(format!("{} {profile:?} {env:?}\n--- want\n{want}--- got\n{got}--- stderr\n{stderr}", f.display()));
+                failures.push(format!("{} {profile:?} {env:?} ({})\n--- want\n{want}--- got\n{got}--- stderr\n{stderr}", f.display(), out.status));
             }
         }
-    }
+        failures
+    });
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -718,39 +819,112 @@ fn corpus_program(lines: usize) -> String {
     out
 }
 
+/// `--timings`: the table names the phases and the caches, and
+/// `--timings=json` is one line of JSON with the same phases, in order,
+/// code generation's steps (level 1) before it (docs/cli.md#timings).
+#[test]
+fn timings_table_and_json() {
+    let dir = std::env::temp_dir().join(format!("mimic-timings-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("t.mim");
+    std::fs::write(&f, "module main\n\nfn main() {\n    print(\"hi\")\n}\n").unwrap();
+    let out = mimic().arg("check").arg("--timings").arg(&f).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    for p in ["Timings (ms)", "read and parse", "resolve", "check", "types", "total", "caches: prelude"] {
+        assert!(err.contains(p), "no `{p}` in:\n{err}");
+    }
+    let out = mimic().arg("build").arg("--debug").arg("--timings=json").arg(&f).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let line = err.lines().find(|l| l.starts_with("{\"timings\"")).unwrap_or_else(|| panic!("no JSON line in:\n{err}"));
+    let v: serde_json::Value = serde_json::from_str(line).unwrap();
+    let phases: Vec<(String, u64)> = v["timings"]["phases"].as_array().unwrap().iter().map(|p| (p["phase"].as_str().unwrap().to_string(), p["level"].as_u64().unwrap())).collect();
+    let at = |name: &str| phases.iter().position(|(p, _)| p == name).unwrap_or_else(|| panic!("no phase `{name}` in {phases:?}"));
+    assert!(at("read and parse") < at("check") && at("check") < at("machine code") && at("machine code") < at("code generation") && at("code generation") < at("link"), "{phases:?}");
+    assert_eq!(phases[at("machine code")].1, 1);
+    assert_eq!(phases[at("link")].1, 0);
+    assert!(v["timings"]["total_ms"].as_f64().unwrap() > 0.0);
+    assert!(v["timings"]["caches"]["runtime"].is_string(), "{v}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The CPU time (user and system, seconds) `c` took to run, and whether it
+/// succeeded: the work it did, whatever else the machine was doing.
+fn cpu_time(mut c: Command) -> (bool, f64) {
+    let child = c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        let mut status = 0;
+        // SAFETY: a rusage is plain data, filled by wait4 for our own child
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
+        assert_eq!(r, pid, "wait4");
+        drop(child);
+        let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
+        (libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, secs(ru.ru_utime) + secs(ru.ru_stime))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::FILETIME;
+        let mut child = child;
+        let ok = child.wait().unwrap().success();
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: the child's handle stays open until `child` is dropped, below
+        let r = unsafe { windows_sys::Win32::System::Threading::GetProcessTimes(child.as_raw_handle() as _, &mut created, &mut exited, &mut kernel, &mut user) };
+        assert!(r != 0, "GetProcessTimes");
+        let secs = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 * 1e-7;
+        (ok, secs(kernel) + secs(user))
+    }
+}
+
 /// Checking time grows about as the program does: a program of 10,000
-/// lines checks in at most 12 times the time of one of 1,000 (the fastest
-/// of three runs each; about 5 times when this was written, 10 before type
-/// inference stopped walking every function in each of its rounds). On one
-/// thread (`MIMIC_THREADS=1`): the work is what grows; with checking split
-/// over the threads (0.4.10) the wall time of a run on a machine busy with
-/// the other tests depended on how many cores those left it, not on the
-/// program (15× on a 3-core CI runner, 4× alone).
+/// lines checks in at most 12 times the time of one of 1,000 (about 5
+/// times when this was written, 10 before type inference stopped walking
+/// every function in each of its rounds). The work is what grows: the CPU
+/// time of a check on one thread (`MIMIC_THREADS=1`), the fastest of five,
+/// the two sizes taken in turns. (Wall time depended on the tests running
+/// beside it: on a 3-core CI runner the 10,000 lines took 0.41 to 0.80 s in
+/// a run, 0.10 to 0.14 s alone.)
 #[test]
 fn check_time_grows_linearly() {
     let dir = std::env::temp_dir().join(format!("mimic-scaling-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let time = |lines: usize| {
-        let f = dir.join(format!("p{lines}.mim"));
-        std::fs::write(&f, corpus_program(lines)).unwrap();
-        (0..3)
-            .map(|_| {
-                let t = std::time::Instant::now();
-                let out = mimic().env("MIMIC_THREADS", "1").arg("check").arg(&f).output().unwrap();
-                assert!(out.status.success(), "{lines} lines: {}", String::from_utf8_lossy(&out.stderr));
-                t.elapsed().as_secs_f64()
-            })
-            .fold(f64::INFINITY, f64::min)
-    };
-    let (small, large) = (time(1_000), time(10_000));
+    let files: Vec<(usize, PathBuf)> = [1_000, 10_000]
+        .into_iter()
+        .map(|lines| {
+            let f = dir.join(format!("p{lines}.mim"));
+            std::fs::write(&f, corpus_program(lines)).unwrap();
+            (lines, f)
+        })
+        .collect();
+    let mut best = [f64::INFINITY; 2];
+    for _ in 0..5 {
+        for (k, (lines, f)) in files.iter().enumerate() {
+            let mut c = mimic();
+            c.env("MIMIC_THREADS", "1").arg("check").arg(f);
+            let (ok, t) = cpu_time(c);
+            if !ok {
+                let out = mimic().env("MIMIC_THREADS", "1").arg("check").arg(f).output().unwrap();
+                panic!("{lines} lines: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            best[k] = best[k].min(t);
+        }
+    }
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(large <= 12.0 * small, "10,000 lines took {large:.2} s, {:.1} times the {small:.2} s of 1,000 (at most 12)", large / small);
+    let [small, large] = best;
+    assert!(large <= 12.0 * small, "10,000 lines took {large:.2} s of CPU, {:.1} times the {small:.2} s of 1,000 (at most 12)", large / small);
 }
 
 /// Checking on many threads says what it says on one, in the same order:
 /// a 10,000-line program, and the same program with errors in two of its
-/// modules (messages of checking, of the checks of purity and of types),
-/// checked with `MIMIC_THREADS=1` and `MIMIC_THREADS=8`.
+/// modules (messages of checking and of the checks of purity; then only
+/// type errors),
+/// checked with `MIMIC_THREADS=1` and `MIMIC_THREADS=8` (type inference on
+/// one thread and, with `MIMIC_PAR_INFER=1`, on all).
 #[test]
 fn check_is_the_same_on_any_number_of_threads() {
     let dir = std::env::temp_dir().join(format!("mimic-threads-{}", std::process::id()));
@@ -758,16 +932,20 @@ fn check_is_the_same_on_any_number_of_threads() {
     let good = corpus_program(10_000);
     let errors = "module bad_a {\n    pub fn f(n: i64) -> i64 {\n        let s: str = n + 1\n        undefined_name(s)\n    }\n    pub fn g() -> [i64] {\n        [1, \"two\"]\n    }\n}\nmodule bad_b {\n    fn noisy(x: i64) -> i64 {\n        print(x)\n        x\n    }\n    pub fn h() {\n        let fs = [noisy]\n        let t: bool = 3\n        print(also_undefined)\n    }\n}\n";
     let bad = good.replacen("module main\n\n", &format!("module main\n\n{errors}"), 1);
-    for (name, text, ok) in [("good", good, true), ("bad", bad, false)] {
+    // (type errors only: those of inference, in two modules)
+    let typed = "module ty_a {\n    pub fn f(n: i64) -> i64 {\n        let s: str = n + 1\n        n\n    }\n}\nmodule ty_b {\n    pub fn g(x: f64) -> bool {\n        x * 2.0\n    }\n}\n";
+    let typed = good.replacen("module main\n\n", &format!("module main\n\n{typed}"), 1);
+    for (name, text, ok) in [("good", good, true), ("bad", bad, false), ("typed", typed, false)] {
         let f = dir.join(format!("{name}.mim"));
         std::fs::write(&f, text).unwrap();
-        let run = |threads: &str| {
-            let out = mimic().env("MIMIC_THREADS", threads).arg("check").arg(&f).output().unwrap();
+        let run = |threads: &str, par_infer: &str| {
+            let out = mimic().env("MIMIC_THREADS", threads).env("MIMIC_PAR_INFER", par_infer).arg("check").arg(&f).output().unwrap();
             (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
         };
-        let one = run("1");
+        let one = run("1", "0");
         assert_eq!(one.0 == Some(0), ok, "{name}: {}", one.2);
-        assert_eq!(one, run("8"), "{name}: checking on 8 threads said something else than on 1");
+        assert_eq!(one, run("8", "0"), "{name}: checking on 8 threads said something else than on 1");
+        assert_eq!(one, run("8", "1"), "{name}: checking on 8 threads, inference too (MIMIC_PAR_INFER), said something else than on 1");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

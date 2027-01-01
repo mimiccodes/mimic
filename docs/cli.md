@@ -6,16 +6,16 @@
 |---|---|
 | `mimic create <name> [--bin] [--lib]` | Create a project in `./<name>`. The default kind is `--bin`; pass both flags for a combined binary and library. A project's name is a name in code, so `-` becomes `_`: `mimic create mimic-ls` makes the folder `mimic-ls` with the project `mimic_ls`. |
 | `mimic init [--name N] [--bin] [--lib]` | Turn the current directory into a project. |
-| `mimic run [file.mim] [--debug\|--release] [--emit-json] [-- args…]` | Build and run the project, or a single standalone file that declares `module main`. A file of a project (`mimic run src/probe.mim`) whose module has its own `fn main` runs with its project from that `main`, as the executable `<name>-probe`, from any folder. With `--emit-json`, compile errors go to stderr as JSON. |
+| `mimic run [file.mim] [--debug\|--release] [--emit-json] [--timings[=json]] [-- args…]` | Build and run the project, or a single standalone file that declares `module main`. A file of a project (`mimic run src/probe.mim`) whose module has its own `fn main` runs with its project from that `main`, as the executable `<name>-probe`, from any folder. With `--emit-json`, compile errors go to stderr as JSON. `--timings`: see [Timings](#timings). |
 | `mimic run --watch [file.mim] [-- args…]` | Build and run, then watch the program's files (a file alone; or a project's `src/`, `mim.mim`, `build.mim` and its dependencies on disk) and build and run it again each time one changes: the run before is stopped first, a compile error is shown and the watch goes on, and edits made together (an editor saving several files) give one build. The compiler stays loaded between builds, with the prelude's parse, the parse of every unchanged file and LLVM's targets kept, so a rebuild after a one-line edit takes about 0.15 s. Ctrl-C stops it. |
 | `mimic run --terminal [file.mim]`, `mimic run --window [file.mim]` | Show a `ui` program in the terminal, or in a native window, instead of the browser (sets `MIMIC_UI`). |
 | `mimic run --web [file.mim] [--port 8080]` | Build a `ui` program as a web page (WebAssembly) and serve it at `http://localhost:8080/`. |
 | `mimic lldb [file.mim] [-- args]` | Debug build, then lldb with Mimic's values shown as Mimic prints them (numbers, text, lists, maps, records, variants): breakpoints on `.mim` lines, stepping, `frame variable`, backtraces. |
 | `mimic doc [file.mim] [--std] [--json] [--out DIR]` | Documentation: the public modules, functions and types with full signatures and the `//` comments above them, and the project's guides (Markdown pages in `docs/`, whose `mimic run` examples run under `mimic test`), on one page (`target/doc/index.html` in a project, `<name>-doc/` for a file): a sidebar, search, Mimic code coloured, glyphs explained on hover, light and dark. `--std` documents the standard library with the manual's guides; `--json` prints it all as JSON. |
 | `mimic build --web [file.mim]` | Write the web page: `<name>-web/index.html` and `app.wasm`, ready for any static web server. |
-| `mimic build [file.mim] [--debug\|--release] [--target T] [--all-targets] [--emit-ir] [--emit-net] [--no-net] [--cpu CPU] [--strict-math\|--fast-math] [--verify-opt] [--emit-json]` | Compile. A binary produces `target/<profile>/<name>`; a library produces `lib<name>.a`. `--emit-net` writes the generated interaction nets; `--no-net` compiles everything natively; `--strict-math` turns off fused multiply-add (on by default, as in C compilers) for bit-identical float results on every CPU; `--fast-math` lets float sums and products be regrouped (so vectorised), divisions use reciprocals and math functions approximate, results changing in the last bits (never assuming no NaN or infinity: bounds checks stay). `--verify-opt` (also for `run`; or `MIMIC_VERIFY_OPT=1`) is a release build for CI and fuzzing, not everyday use: the same optimisation decisions, each checking what it assumes where that is cheap, and the Mimic IR verified after each of its passes, so a wrong decision stops the program with the optimisation and the line named (`--verify-opt: byte narrowing: …`) instead of printing a wrong result. It covers the bytes the compiler proves (a map's result stored as bytes, a number written into a list as a proven byte) and slices read in place across calls (each one handed to a function lies inside its list). |
+| `mimic build [file.mim] [--debug\|--release] [--target T] [--all-targets] [--emit-ir] [--emit-net] [--no-net] [--cpu CPU] [--strict-math\|--fast-math] [--verify-opt] [--emit-json] [--timings[=json]]` | Compile. A binary produces `target/<profile>/<name>`; a library produces `lib<name>.a`. `--emit-net` writes the generated interaction nets; `--no-net` compiles everything natively; `--strict-math` turns off fused multiply-add (on by default, as in C compilers) for bit-identical float results on every CPU; `--fast-math` lets float sums and products be regrouped (so vectorised), divisions use reciprocals and math functions approximate, results changing in the last bits (never assuming no NaN or infinity: bounds checks stay). `--timings` prints where the build's time went (see [Timings](#timings)). `--verify-opt` (also for `run`; or `MIMIC_VERIFY_OPT=1`) is a release build for CI and fuzzing, not everyday use: the same optimisation decisions, each checking what it assumes where that is cheap, and the Mimic IR verified after each of its passes, so a wrong decision stops the program with the optimisation and the line named (`--verify-opt: byte narrowing: …`) instead of printing a wrong result. It covers the bytes the compiler proves (a map's result stored as bytes, a number written into a list as a proven byte) and slices read in place across calls (each one handed to a function lies inside its list). |
 | `mimic build --profile [file.mim] [--input FILE] [-- args]` | A profile-guided build: the program is built instrumented, run once on sample input (the arguments after `--`, standard input from `--input`, or build.mim's `sample { args = [...] input = "..." }`, which runs in the project's folder; empty input otherwise), and its counts of branches, loop trips and calls are kept in `profile/<name>.profdata` (beside a single file: `profile/<stem>.profdata`). The release build is then made again knowing the hot branches, the long loops and the calls worth inlining, the runtime's code included. Keep the profile with the sources: every later release build for this machine uses it (`--no-profile` or `MIMIC_PGO=0` leave it out; `--profile` refuses to run with `MIMIC_PGO=0`), and the same sources with the same profile give the same binary. When code changed since the profile was made, the build says it is out of date (the changed functions' counts are ignored). |
-| `mimic check [file.mim] [--emit-json] [--fix] [--copies]` | Parse, resolve and check everything without generating code. `--emit-json` prints the result as JSON for editors and agents; `--fix` applies the machine-applicable fixes; `--copies` also builds the program as `mimic build --release` does and lists every copy of a list or record it still makes, and why. See [diagnostics.md](diagnostics.md). |
+| `mimic check [file.mim] [--emit-json] [--fix] [--copies] [--timings[=json]]` | Parse, resolve and check everything without generating code. `--emit-json` prints the result as JSON for editors and agents; `--fix` applies the machine-applicable fixes; `--copies` also builds the program as `mimic build --release` does and lists every copy of a list or record it still makes, and why. See [diagnostics.md](diagnostics.md). `--timings`: see [Timings](#timings). |
 | `mimic test [file.mim] [words…] [--release]` | Run the tests: every `test "name" { … }` block of the project (or file), plus `src/test.mim`. A file of a project (in its `src/`) runs that file's tests only, built with its project. Each test runs in a process of its own, many at once; a failed `expect(a == b)` shows both sides, and a crash fails only its own test. Words keep the tests whose names contain one of them. Exit code 1 when a test fails. Tests are never part of a build. Examples in comments (`// > expression`, then the expected value as `print` shows it) and the examples of the guides in `docs/` run as tests too. `--coverage` counts the lines of the program the tests ran (native code; interaction nets are off for it): a summary per file with the lines not run, and `coverage.json` and `lcov.info` in `target/coverage/`. |
 | `mimic fmt [files…] [--glyphs] [--check]` | Format the project's `.mim` files (or the given ones): primitives and operators as words (`iota`, `each`, `\|>`, `!=`, `and`), or as glyphs with `--glyphs` (`⍳ ¨ ▷ ≠ ∧`), with the syntax glyphs too: `module` `§`, `fn` `ƒ`, `let x = v` `x ← v` (`let mut x = v`, `mut x ← v`; a `let` with a type, a tuple or an `else` keeps its words), a reassignment's `=` `↩` (`+=` `+↩`), `//` `⍝`, and the code between backticks in comments; without `--glyphs`, all of these as words. Indentation of 4 spaces per level of nesting; no trailing spaces, at most one blank line in a row. Comments and line breaks stay as written, and the result always parses to the same program. `--check` changes nothing, lists the files that are not formatted (a file mixing words and glyphs is not, in either form), and exits with 1 if there are any. |
 | `mimic man [topic] [--search TEXT] [--run] [--list [KIND]] [--json]` | The manual: the tutorial (`mimic man 4`), the reference and guides, and a page for every standard function (`mimic man fs::read`), module, glyph (`mimic man ⌿`, `keep`, `\k`) and error code (`mimic man E0303`). `--search` finds every line that mentions a text; `--run` runs a page's examples and compares their output; `--list` lists the pages. Shown through a pager when longer than the terminal (`MIMIC_PAGER`, or `PAGER`; empty for none). |
@@ -65,6 +65,53 @@ Native builds target the host CPU in both profiles; cross builds (`--target`) us
 
 Each profile can be tuned in `build.mim`.
 
+## Timings
+
+`--timings` (on `build`, `run` and `check`) prints where the command's time
+went on standard error, after the build (before the program runs, for
+`run`): each phase of the compiler in milliseconds and as a share of the
+whole, the steps of code generation indented under it, and what the caches
+held.
+
+```
+Timings (ms)
+  read and parse              0.4   0.3%
+  ...
+  code generation            95.1  71.0%
+    llvm set up               0.3   0.2%
+    ...
+  total                     134.0
+  caches: prelude cached, runtime cached
+```
+
+The phases, in order: `read and parse` (the program's files), `C headers`
+(`extern "C" include`), `prelude` (the standard prelude's parse), `resolve`
+(names, modules), `normalize` (named and default arguments), `check`,
+`types` (type inference), `lower glyphs`; for a build, `copies` (functions
+given functions, copied for their callers), `toolchain`, `runtime` (the
+runtime's bitcode, a release build), `code generation` with its steps
+(`llvm set up`, `specialisations`, `analyses`, `lower to llvm ir`,
+`runtime linked`, `llvm passes`, `llvm late passes`, `machine code`),
+`runtime object`, `C sources` and `link`. A phase that did not run is not
+listed; `other` is what no phase covers. The caches: `prelude` (`cached`
+or `parsed`), `runtime` (`cached`, `prebuilt`: taken from the runtime
+shipped beside `mimic`, or `compiled`) and `build` (`reused`: nothing
+changed, the program built last time is kept).
+
+`--timings=json` prints the same as one line of JSON instead, for tools:
+
+```json
+{"timings":{"version":1,"phases":[{"phase":"read and parse","level":0,"ms":0.412}, …],"caches":{"prelude":"cached","runtime":"cached"},"total_ms":134.021}}
+```
+
+`level` is 0 for the compiler's phases and 1 for the steps of the level-0
+phase that follows them (`code generation`). Fields may be added; `version`
+changes when one is removed or changes meaning.
+
+CI counts the instructions of each phase (valgrind, one thread) for fixed
+programs with the compiler a pull request changes and the one it makes;
+a phase that takes more than 10% more fails it (`tools/compile-time.py`).
+
 ## Cross-compilation
 
 `--target` takes an LLVM target triple; the vendor may be left out:
@@ -85,6 +132,7 @@ LLVM generates the code for that triple. If `mimic` has a C library for the targ
 | `MIMIC_RT_ARCHIVE` | `0` does not use the runtime prebuilt for this system (`mimic-runtime.tar.gz`, installed beside `mimic`), and compiles the runtime from source at the first build on a machine, as before 0.4.10. With the archive, a first build compiles no C and needs no C headers for the runtime: it takes the debug build's object file, or the release build's bitcode, into `~/.mimic/cache/runtime`. The archive serves only the `mimic` it came with. |
 | `MIMIC_RT_NATIVE` | `1` compiles a native release build's runtime for this machine's own CPU, from source, as before 0.4.10. By default it is made for the most capable CPU level the machine has (x86-64-v2, v3 or v4; apple-m1 on Apple silicon, or the arm64 baseline where LLVM does not see an M1's features, as on some virtual machines; neoverse-n1 or the arm64 baseline on arm64 Linux and Windows), as LLVM models the machine's CPU, the levels the archive ships; the program's code, and the runtime optimised with it, are still made for this very CPU. |
 | `MIMIC_THREADS` | **Runtime:** the number of worker threads (default: all CPUs; `1` runs sequentially). **Compiler:** the threads `mimic check` and `mimic build` split checking over, one function or module per task (default: all CPUs; `1`: one thread). What the compiler says and makes is the same whatever the number. |
+| `MIMIC_PAR_INFER` | **Compiler:** `1` also infers types, and parses a file's `module … { }` blocks, on the threads `MIMIC_THREADS` gives (off by default while it is reviewed). The answers, messages and program are the same as on one thread. |
 | `MIMIC_PAR_GRAIN` | **Runtime:** the number of elements per parallel chunk (default 16384). |
 | `MIMIC_GPU` | **Runtime:** `0` (or `off`) never uses the GPU; `1` (or `on`) runs every map of 65,536 elements or more that the GPU can compute there; `always` every such map whatever its size (for testing); unset or `auto`: only maps with a lot of work (macOS). Any other value stops the program with a message. `MIMIC_GPU_DEBUG=1` reports each GPU kernel, `2` also prints its Metal source. |
 | `MIMIC_NET_NODES` | **Runtime:** the interaction-net capacity in nodes (default 16M). |

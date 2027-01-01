@@ -1139,8 +1139,10 @@ fn prelude_ast() -> mimic_syntax::ast::File {
     if let Ok(bytes) = fs::read(&path)
         && let Some(ast) = mimic_syntax::store::decode(&bytes)
     {
+        mimic_syntax::timings::note("prelude", "cached");
         return ast;
     }
+    mimic_syntax::timings::note("prelude", "parsed");
     let ast = parse();
     let dir = path.parent().unwrap_or(Path::new("."));
     if fs::create_dir_all(dir).is_ok() {
@@ -1535,7 +1537,7 @@ pub fn plan(input: &Input, program: &Program) -> Result<Vec<mimic_codegen::Decis
     )
 }
 
-/// `MIMIC_DEBUG_PHASES=1`: how long each step of loading a program takes.
+/// `MIMIC_DEBUG_PHASES=1`, `--timings`: how long each step of loading a program takes.
 struct Phases {
     on: bool,
     last: std::time::Instant,
@@ -1543,13 +1545,17 @@ struct Phases {
 
 impl Phases {
     fn new() -> Self {
-        Phases { on: std::env::var_os("MIMIC_DEBUG_PHASES").is_some(), last: std::time::Instant::now() }
+        Phases { on: std::env::var_os("MIMIC_DEBUG_PHASES").is_some() || mimic_syntax::timings::on(), last: std::time::Instant::now() }
     }
 
-    fn mark(&mut self, what: &str) {
+    fn mark(&mut self, what: &'static str) {
         if self.on {
             let now = std::time::Instant::now();
-            eprintln!("mimic: {what:<16} {:>8.2} ms", (now - self.last).as_secs_f64() * 1e3);
+            let ms = (now - self.last).as_secs_f64() * 1e3;
+            if std::env::var_os("MIMIC_DEBUG_PHASES").is_some() {
+                eprintln!("mimic: {what:<16} {ms:>8.2} ms");
+            }
+            mimic_syntax::timings::record(what, 0, ms);
             self.last = now;
         }
     }
@@ -1692,9 +1698,15 @@ fn runtime_compile(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&
     let dir = packages::cache_dir().join("runtime");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let obj = dir.join(format!("mimic_rt-{}-{key}.{}", target.name(), if bitcode { "bc" } else { "o" }));
-    if obj.is_file() || archive && shipped.as_deref().is_some_and(|n| crate::rtpack::take(n, &obj)) {
+    if obj.is_file() {
+        mimic_syntax::timings::note("runtime", "cached");
         return Ok((obj, shipped));
     }
+    if archive && shipped.as_deref().is_some_and(|n| crate::rtpack::take(n, &obj)) {
+        mimic_syntax::timings::note("runtime", "prebuilt");
+        return Ok((obj, shipped));
+    }
+    mimic_syntax::timings::note("runtime", "compiled");
     // each runtime version gets its own directory: mimic_rt.c #includes mimic_net.c
     let src_dir = runtime_sources(&dir, &key)?;
     let src = src_dir.join("mimic_rt.c");
@@ -2343,6 +2355,7 @@ fn codegen_and_link(
         if let Some((f, _)) = &pgo_use {
             crate::pgo::warn_stale(f, fs::read_to_string(dir.join(format!("{name}.stale"))).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0));
         }
+        mimic_syntax::timings::note("build", "reused");
         return Ok(Artifact { path: out, kind, note: None });
     }
     let _ = fs::remove_file(&stamp);
@@ -2809,6 +2822,74 @@ mod std_tests {
     }
 
     use super::*;
+
+    /// Type inference with its walks tried on all threads (`MIMIC_PAR_INFER`)
+    /// gives what it gives on one: every specialisation, type id, message
+    /// and conversion, for the corpus's programs checked as one program.
+    /// Each way in a process of its own (this test run again), so each
+    /// gives out the type ids from empty tables; on four threads.
+    #[test]
+    fn inference_on_threads_is_inference_on_one() {
+        const CHILD: &str = "MIMIC_TEST_INFER_CHILD";
+        let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench");
+        let dir = std::env::temp_dir().join(format!("mimic-par-infer-{}", std::process::id()));
+        if let Some(way) = std::env::var_os(CHILD) {
+            // (the child: MIMIC_PAR_INFER and MIMIC_THREADS as the parent set them)
+            assert!(mimic_syntax::par::threads() >= 2 || way == "0");
+            let p = load(&Input::File(Path::new(&std::env::var("MIMIC_TEST_INFER_FILE").unwrap()).to_path_buf())).unwrap_or_else(|r| panic!("{}", r.human()));
+            let roots = mimic_check::types::default_roots(&p, false);
+            let info = mimic_check::types::infer(&p, &roots);
+            let out = mimic_check::types::describe(&p, &info);
+            fs::write(std::env::var("MIMIC_TEST_INFER_OUT").unwrap(), out).unwrap();
+            return;
+        }
+        let mut dirs: Vec<PathBuf> = fs::read_dir(&bench).unwrap().map(|e| e.unwrap().path()).collect();
+        dirs.sort();
+        let mut text = String::from("module main\n\n");
+        let mut mains = Vec::new();
+        for d in dirs {
+            let name = d.file_name().unwrap().to_string_lossy().to_string();
+            let Ok(src) = fs::read_to_string(d.join("main.mim")) else { continue };
+            // (the held-out programs are never used; programs naming other modules or C cannot be moved)
+            if name == "heldout" || src.lines().any(|l| l.starts_with("use ") || l.starts_with("extern ") || l.starts_with("trusted ")) {
+                continue;
+            }
+            let body = src.split_once('\n').map_or("", |(_, b)| b).replace("\nfn main()", "\npub fn main()");
+            // (named as `corpus_program` in tests/golden.rs names them: a
+            // module may not be named as a primitive, `matmul`)
+            text.push_str(&format!("module {name}_0 {{\n{body}\n}}\n"));
+            mains.push(format!("{name}_0"));
+        }
+        text.push_str("fn main() {\n");
+        for m in mains {
+            text.push_str(&format!("    {m}::main()\n"));
+        }
+        text.push_str("}\n");
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("corpus.mim");
+        fs::write(&f, text).unwrap();
+        let run = |way: &str| {
+            let out = dir.join(format!("types-{way}.txt"));
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "driver::std_tests::inference_on_threads_is_inference_on_one", "--test-threads=1"])
+                .env(CHILD, way)
+                .env("MIMIC_PAR_INFER", way)
+                .env("MIMIC_THREADS", if way == "1" { "4" } else { "1" })
+                .env("MIMIC_TEST_INFER_FILE", &f)
+                .env("MIMIC_TEST_INFER_OUT", &out)
+                .status()
+                .unwrap();
+            assert!(status.success(), "the run with MIMIC_PAR_INFER={way} failed");
+            fs::read_to_string(out).unwrap()
+        };
+        let (one, many) = (run("0"), run("1"));
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(one.contains("tuples [") && one.len() > 10_000, "{}", &one[..one.len().min(500)]);
+        if one != many {
+            let (a, b) = one.lines().zip(many.lines()).find(|(a, b)| a != b).unwrap_or(("(lengths differ)", ""));
+            panic!("inference on threads differs from one thread:\n  one:  {a:.400}\n  many: {b:.400}");
+        }
+    }
 
     /// The prelude's parse kept on disk reads back as the parse itself.
     #[test]
