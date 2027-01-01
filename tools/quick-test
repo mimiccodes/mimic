@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# The checks most likely to catch a mistake in what you changed, in a minute
+# or two on a laptop (CI runs everything; this is what to run before you
+# push). From the repository's root:
+#
+#   tools/quick-test            # against origin/dev
+#   tools/quick-test main       # against another base
+#
+# What it runs, each only when the change touches what it checks:
+#   - the changelog fragments (tools/changelog.py --check) and the tool's own
+#     tests when the tool changed;
+#   - clippy (warnings are errors, as in CI) and the unit tests of each crate
+#     changed;
+#   - a handful of golden fixtures through the golden tests themselves (each
+#     fixture debug, release, on 8 threads and natively, as CI does): the
+#     fixtures changed, those named like the source files changed, and when
+#     the compiler or the runtime changed a few that cover the basics;
+#   - actionlint on the workflows changed (without shellcheck), when installed.
+#
+# Light on memory: cargo builds on QUICK_TEST_JOBS cores (default 4), two
+# fixtures run at a time, all with the quick profile (`cargo build --profile
+# quick`, the one for trying changes: a build you already have is reused).
+# QUICK_TEST_FIXTURES=a,b adds fixtures by name; CARGO sets the cargo command.
+set -u
+cd "$(git rev-parse --show-toplevel)" || exit 2
+base=${1:-origin/dev}
+cargo=${CARGO:-cargo}
+jobs=${QUICK_TEST_JOBS:-4}
+py=python3
+"$py" -c '' 2>/dev/null || py=python
+
+from=$(git merge-base HEAD "$base" 2>/dev/null) || { echo "quick-test: no base $base (git fetch first?)" >&2; exit 2; }
+changed=$({ git diff --name-only "$from"; git ls-files --others --exclude-standard; } | sort -u)
+if [ -z "$changed" ]; then
+    echo "quick-test: nothing changed against $base"
+    exit 0
+fi
+
+failed=()
+step() { # name command...
+    local name=$1
+    shift
+    echo "== $name"
+    local t=$SECONDS
+    if "$@"; then
+        echo "   ok ($((SECONDS - t)) s)"
+    else
+        echo "   FAILED: $name"
+        failed+=("$name")
+    fi
+}
+has() { grep -qE "$1" <<< "$changed"; }
+
+# ---- changelog fragments -------------------------------------------------
+step "changelog fragments" "$py" tools/changelog.py --check
+if has '^tools/(changelog|test_changelog)\.py$'; then
+    step "changelog tool's tests" "$py" tools/test_changelog.py
+fi
+
+# ---- the crates changed: clippy and their unit tests ---------------------
+crates=()
+for c in $(grep -oE '^crates/[^/]+/' <<< "$changed" | cut -d/ -f2 | sort -u); do
+    [ -f "crates/$c/Cargo.toml" ] && crates+=("$c")
+done
+pkgs=()
+for c in ${crates[@]+"${crates[@]}"}; do pkgs+=(-p "$c"); done
+if [ "${#pkgs[@]}" -gt 0 ]; then
+    step "clippy (${crates[*]})" $cargo clippy --profile quick -j "$jobs" "${pkgs[@]}" --all-targets -- -D warnings
+    step "unit tests (${crates[*]})" $cargo test --profile quick -j "$jobs" "${pkgs[@]}" --lib --bins
+fi
+
+# ---- golden fixtures -----------------------------------------------------
+names=()
+add() { # a fixture's name, once, if it exists
+    local n
+    for n in "$@"; do
+        [ -f "tests/fixtures/run/$n.mim" ] || [ -f "tests/fixtures/fail/$n.mim" ] || continue
+        case " ${names[*]-} " in *" $n "*) ;; *) names+=("$n") ;; esac
+    done
+}
+# the fixtures changed (a program or its expected output)
+add $(grep -E '^tests/fixtures/(run|fail)/' <<< "$changed" | sed -E 's#.*/##; s#\..*##')
+if has '^(crates|runtime)/'; then
+    # those named like a source file changed (fuse.rs: the *fuse* fixtures), a few each
+    for stem in $(grep -E '^(crates/[^/]+/src|runtime)/' <<< "$changed" | sed -E 's#.*/##; s#\..*##' | sort -u); do
+        case "$stem" in lib | main | mod | mimic_rt) continue ;; esac
+        add $(ls tests/fixtures/run tests/fixtures/fail 2>/dev/null | grep -F "$stem" | grep '\.mim$' | sed 's/\.mim$//' | head -3)
+    done
+    # and the basics
+    add basics collections strings records_match
+fi
+add $(tr ',' ' ' <<< "${QUICK_TEST_FIXTURES:-}")
+if [ "${#names[@]}" -gt 0 ]; then
+    list=$(IFS=,; echo "${names[*]}")
+    golden() {
+        local exe
+        # the golden tests' executable (its name has a hash in it), and with it target/quick/mimic
+        exe=$($cargo test --profile quick -j "$jobs" -p mimic-cli --test golden --no-run --message-format=json 2>/dev/null \
+            | "$py" -c 'import json,sys
+for l in sys.stdin:
+    try: m = json.loads(l)
+    except ValueError: continue
+    if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "golden": print(m["executable"])' | tail -1)
+        [ -n "$exe" ] || { echo "   the golden tests did not build: $cargo test --profile quick -p mimic-cli --test golden --no-run"; return 1; }
+        (cd crates/mimic-cli && MIMIC_FIXTURES="$list" MIMIC_FIXTURE_JOBS=2 "$exe" run_fixtures fail_fixtures --exact)
+    }
+    step "golden fixtures (${names[*]})" golden
+fi
+
+# ---- workflows -------------------------------------------------------------
+wf=$(grep -E '^\.github/(workflows|actions)/.*\.ya?ml$' <<< "$changed" | grep workflows || true)
+if [ -n "$wf" ] && command -v actionlint > /dev/null; then
+    # (without shellcheck: CI does not hold workflows to it)
+    step "actionlint" actionlint -shellcheck= $wf
+fi
+
+echo
+if [ "${#failed[@]}" -gt 0 ]; then
+    echo "quick-test: ${#failed[@]} failed: ${failed[*]}"
+    exit 1
+fi
+echo "quick-test: all passed in $SECONDS s (CI runs the rest)"

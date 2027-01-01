@@ -18,6 +18,8 @@ cargo clippy --workspace --all-targets -- -D warnings   # lints; CI fails on any
 tools/gaps.sh                  # the known gaps (docs/gaps.md), each checked against the compiler
 ```
 
+Before you push, `tools/quick-test` runs in a minute or two (with a quick build already there) the checks most likely to catch a mistake in what you changed against `origin/dev` (`tools/quick-test main` for another base): the changelog fragments, clippy and the unit tests of each crate you touched, a handful of golden fixtures (those you changed, those named like the source files you changed, and when the compiler or the runtime changed a few covering the basics, each run as CI runs it), and actionlint on changed workflows. It builds with the quick profile on 4 cores (`QUICK_TEST_JOBS`), two fixtures at a time, so it stays light on memory; `QUICK_TEST_FIXTURES=a,b` adds fixtures by name. CI runs everything else.
+
 ## Making a change
 
 Work happens on `dev`; `main` holds releases only, and CI changes between releases (see [docs/versions.md](docs/versions.md#how-a-version-is-made)). Pull requests merge once their required checks pass; a release reaches users only when the owner approves its tag.

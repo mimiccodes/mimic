@@ -10,8 +10,8 @@
 # * every night, on dev: the whole suite, and the gate against main;
 # * by hand: the suite and the gate against main, or `noise`.
 #
-# For speed, each system's gate is split across three machines (each
-# compares old and new on its own third of the benchmarks, so every
+# For speed, each system's gate is split across four machines (each
+# compares old and new on its own quarter of the benchmarks, so every
 # comparison stays on one machine), and the compiler before the change is
 # built once per system while they build the new one. `bench (<system>)`,
 # the required check, collects their verdicts.
@@ -131,12 +131,12 @@ jobs:
       fail-fast: false
       matrix:
         platform: [linux-x86_64, macos-arm64, windows-x86_64]
-        shard: [0, 1, 2]
+        shard: [0, 1, 2, 3]
         include:
           - { platform: linux-x86_64, os: ubuntu-24.04 }
           - { platform: macos-arm64, os: macos-15 }
           - { platform: windows-x86_64, os: windows-2025 }
-    name: gate (${{ matrix.platform }}, ${{ matrix.shard }}/3)
+    name: gate (${{ matrix.platform }}, ${{ matrix.shard }}/4)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     defaults:
@@ -263,7 +263,7 @@ jobs:
         run: |
           before="$BEFORE"
           [ "$RUNNER_OS" = Windows ] && before=$(cygpath -w "$BEFORE")
-          "$(command -v python3 || command -v python)" bench/run.py --runs 3 --shard ${{ matrix.shard }}/3 --gate "$before"
+          "$(command -v python3 || command -v python)" bench/run.py --runs 3 --shard ${{ matrix.shard }}/4 --gate "$before"
 
       # the gate must catch a real slowdown: the new compiler without
       # LLVM's optimizer, against itself (pull requests into main, nightly)
@@ -292,12 +292,12 @@ jobs:
           echo "- the gate failed a build without the optimizer, as it should" >> "$GITHUB_STEP_SUMMARY"
 
       # the noise of this runner, for the speed gate's tolerances: each
-      # machine measures its third, as in the gate (the whole corpus on one
+      # machine measures its quarter, as in the gate (the whole corpus on one
       # machine no longer fits in the job's time)
       - name: Noise
         if: ${{ inputs.noise > 0 }}
         run: |
-          "$(command -v python3 || command -v python)" bench/run.py --runs 3 --noise ${{ inputs.noise }} --shard ${{ matrix.shard }}/3 | tee noise.txt
+          "$(command -v python3 || command -v python)" bench/run.py --runs 3 --noise ${{ inputs.noise }} --shard ${{ matrix.shard }}/4 | tee noise.txt
           { echo '```'; sed -n '/^benchmark /,$p' noise.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Results
@@ -399,16 +399,16 @@ jobs:
         with:
           pattern: verdict-${{ matrix.platform }}-*
           path: verdicts
-      - name: All three machines
+      - name: All four machines
         run: |
           ls verdicts 2>/dev/null || true
           bad=0
-          for i in 0 1 2; do
+          for i in 0 1 2 3; do
             # the latest attempt of machine i
             last=$(ls -d verdicts/verdict-${{ matrix.platform }}-$i-a* 2>/dev/null | sed 's/.*-a//' | sort -n | tail -1)
             d="verdicts/verdict-${{ matrix.platform }}-$i-a$last"
             v=$( [ -n "$last" ] && cat "$d/$i" 2>/dev/null || echo missing)
-            echo "machine $i/3: $v (attempt ${last:-none})"
+            echo "machine $i/4: $v (attempt ${last:-none})"
             cat "$d/gate-$i.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
             [ "$v" = pass ] || bad=1
           done

@@ -198,7 +198,7 @@ fn prim_expr(prim: Prim, mut args: Vec<Expr>, span: Span) -> Expr {
 pub fn parse_file(src: &str) -> Result<File, Diag> {
     let toks = lex(src)?;
     let records = bits::scan_records(&toks);
-    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), records, dims_ok: false };
+    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), records, dims_ok: false, ahead: Vec::new() };
     p.file()
 }
 
@@ -366,7 +366,7 @@ fn place(target: Expr, value: Expr, span: Span) -> PResult<Stmt> {
 
 pub fn parse_expr(src: &str) -> Result<Expr, Diag> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), records: Vec::new(), dims_ok: false };
+    let mut p = Parser { toks, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), records: Vec::new(), dims_ok: false, ahead: Vec::new() };
     p.skip_newlines();
     let e = p.expr()?;
     p.skip_newlines();
@@ -399,6 +399,9 @@ pub(crate) struct Parser<'a> {
     records: Vec<(String, Vec<(String, String)>)>,
     /// The type being read may name its dimensions (`[f64 × n × k]`)
     dims_ok: bool,
+    /// Module blocks parsed ahead on other threads: (first token, token
+    /// after the block, the item), in order (see [`Parser::modules_at_once`])
+    ahead: Vec<(usize, usize, Item)>,
 }
 
 type PResult<T> = Result<T, Diag>;
@@ -515,6 +518,16 @@ impl<'a> Parser<'a> {
         let mut aliases = Vec::new();
         loop {
             self.skip_newlines();
+            if top {
+                bits::fresh_restart();
+            }
+            if top
+                && matches!(self.peek(), Tok::Module | Tok::Pub)
+                && let Some(mods) = self.modules_at_once()
+            {
+                items.extend(mods);
+                continue;
+            }
             let alias = self.tuple_alias_ahead();
             match self.peek() {
                 Tok::Eof if top => break,
@@ -570,6 +583,97 @@ impl<'a> Parser<'a> {
         self.expect(&Tok::Assign)?;
         let ty = self.ty()?;
         Ok(crate::alias::Alias { name, params, ty, span: nspan })
+    }
+
+    /// The `module name { … }` items from here (two or more, one after
+    /// another at the file's top level), each parsed on its own, on all
+    /// threads (a program of many modules in one file; with
+    /// `MIMIC_PAR_INFER`). Those before the first that does not parse on its
+    /// own; `None` when that is the first (it is parsed in its turn, which
+    /// says what is wrong; the ones after it are kept for when the parse
+    /// reaches them).
+    fn modules_at_once(&mut self) -> Option<Vec<Item>> {
+        // (blocks parsed ahead before: while the parse is where they start)
+        self.ahead.retain(|(a, ..)| *a >= self.pos);
+        if self.ahead.first().is_some_and(|(a, ..)| *a == self.pos) {
+            let mut out = Vec::new();
+            while self.ahead.first().is_some_and(|(a, ..)| *a == self.pos) {
+                let (_, b, item) = self.ahead.remove(0);
+                self.pos = b;
+                out.push(item);
+            }
+            return Some(out);
+        }
+        if crate::par::threads() == 1 || !crate::par::parallel_infer() {
+            return None;
+        }
+        let toks = &self.toks;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut at = self.pos;
+        loop {
+            while matches!(toks.get(at).map(|t| &t.tok), Some(Tok::Newline)) {
+                at += 1;
+            }
+            let head = if matches!(toks.get(at).map(|t| &t.tok), Some(Tok::Pub)) { at + 1 } else { at };
+            if !matches!(toks.get(head).map(|t| &t.tok), Some(Tok::Module))
+                || !matches!(toks.get(head + 1).map(|t| &t.tok), Some(Tok::Ident(_)))
+                || !matches!(toks.get(head + 2).map(|t| &t.tok), Some(Tok::LBrace))
+            {
+                break;
+            }
+            // its closing brace
+            let mut depth = 0usize;
+            let mut end = None;
+            for (k, t) in toks.iter().enumerate().skip(head + 2) {
+                match t.tok {
+                    Tok::LBrace => depth += 1,
+                    Tok::RBrace => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(k);
+                            break;
+                        }
+                    }
+                    Tok::Eof => break,
+                    _ => {}
+                }
+            }
+            let Some(end) = end else { break };
+            // (the item ends its line)
+            if !matches!(toks.get(end + 1).map(|t| &t.tok), Some(Tok::Newline | Tok::Eof)) {
+                break;
+            }
+            runs.push((at, end + 1));
+            at = end + 1;
+        }
+        if runs.len() < 2 {
+            return None;
+        }
+        let eof = toks.last()?.clone();
+        let records = &self.records;
+        let parsed = crate::par::map(&runs, |_, &(a, b)| {
+            let mut t = toks[a..b].to_vec();
+            t.push(eof.clone());
+            let mut p = Parser { toks: t, pos: 0, nl_ignore: 0, no_lambda: false, bit_pats: Vec::new(), extra: Vec::new(), records: records.clone(), dims_ok: false, ahead: Vec::new() };
+            // (names numbered as the whole file's parse numbers them)
+            bits::fresh_restart();
+            let item = p.item().ok()?;
+            p.skip_newlines();
+            p.at(&Tok::Eof).then_some(item)
+        });
+        let mut out = Vec::new();
+        let mut failed = false;
+        for (&(a, b), item) in runs.iter().zip(parsed) {
+            match item {
+                Some(item) if failed => self.ahead.push((a, b, item)),
+                Some(item) => {
+                    out.push(item);
+                    self.pos = b;
+                }
+                None => failed = true,
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     fn item(&mut self) -> PResult<Item> {
@@ -3157,4 +3261,39 @@ fn check_format_spec(spec: &str) -> Result<(), String> {
         return Err(format!("`{rest}` is not part of a format (as in `>8`, `05`, `.2`, `x`, `+,.3f`)"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod par_tests {
+    /// Parsed on one thread and on four, with module blocks parsed each on
+    /// its own (`MIMIC_PAR_INFER`).
+    fn both(src: &str) -> (String, String) {
+        let show = || format!("{:?}", super::parse_file(src).map_err(|d| (d.msg, d.span)));
+        let one = crate::par::with_threads(1, || crate::par::with_parallel_infer(false, show));
+        let many = crate::par::with_threads(4, || crate::par::with_parallel_infer(true, show));
+        (one, many)
+    }
+
+    /// A file of many `module … { }` blocks parses to the same tree on one
+    /// thread and on several, the names bit patterns make included (several
+    /// in each module), and an error in one of them is the same error.
+    #[test]
+    fn modules_parse_alike_on_any_number_of_threads() {
+        let mut src = String::from("module main\n\n");
+        for i in 0..40 {
+            src.push_str(&format!(
+                "module m{i} {{\n    type P = {{ x: i64, y: i64 }}\n    pub fn f(a: i64) -> i64 {{\n        let p = P {{ x: a, y: {i} }}\n        p.x + p.y\n    }}\n    pub fn g(d: [u8]) -> i64 {{\n        let ⟪a: 8, b: 16⟫ = d\n        match d {{\n            ⟪1, c: u8, _: bytes⟫ => a + b + c\n            ⟪x: u16, _: bytes⟫ => x\n            _ => 0\n        }}\n    }}\n}}\n"
+            ));
+        }
+        src.push_str("fn main() {\n    print(m3::f(1))\n}\n");
+        let (one, many) = both(&src);
+        assert!(one.starts_with("Ok") && one.contains("__bits"), "{}", &one[..one.len().min(300)]);
+        assert_eq!(one, many);
+        // a block that does not parse: the same error; one that parses only
+        // in its turn is not asked for here
+        let bad = src.replace("let p = P { x: a, y: 7 }", "let p = P { x: a, y: 7 )");
+        let (one, many) = both(&bad);
+        assert!(one.starts_with("Err"), "{one}");
+        assert_eq!(one, many);
+    }
 }
