@@ -38,6 +38,19 @@ static void *memmem(const void *h, size_t hn, const void *n, size_t nn) {
     return NULL;
 }
 #include <pthread.h> /* winpthreads (mingw-w64): futures, the net reducer */
+/* the monotonic clock from Windows itself: MinGW's clock_gettime lives in
+ * winpthreads, and the thread pool's timing brought that whole library
+ * (15 KB) into every executable; the wall clock (CLOCK_REALTIME) as before */
+static int mim_clock_mono(struct timespec *ts) {
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    ts->tv_sec = (time_t)(c.QuadPart / f.QuadPart);
+    ts->tv_nsec = (long)((c.QuadPart % f.QuadPart) * 1000000000LL / f.QuadPart);
+    return 0;
+}
+#define clock_gettime(c, ts) ((c) == CLOCK_MONOTONIC ? mim_clock_mono(ts) : (clock_gettime)((c), (ts)))
 #include <unistd.h>
 #else
 #define MIM_THREADS 1
@@ -2342,8 +2355,14 @@ void mim_rt_init(int32_t argc, char **argv) {
     ((uint8_t *)g_false->data)[0] = 0;
     const char *t = getenv("MIMIC_THREADS");
     const char *g = getenv("MIMIC_PAR_GRAIN");
+#ifdef MIM_PROFILER
+    /* (only in the runtime `mimic profile` builds: the sampler, its thread
+     * and its file writing are in no other executable) */
     const char *prof = getenv("MIMIC_PROFILE");
     if (prof && *prof) prof_start(prof);
+#else
+    (void)prof_start;
+#endif
     if (g && atoll(g) > 0) {
         g_grain = atoll(g);
         mim_grain = g_grain;
@@ -3343,6 +3362,13 @@ static void fmt_val(sbuf *b, const mim_val *v, int quoted) {
 }
 
 static void print_val(const mim_val *v) {
+    /* a text written as it is: a program printing only texts (or one whose
+     * print the compiler sees is of a text) needs no formatter, and with it
+     * none of the C library's number formatting and parsing */
+    if (v && v->dtype == MIM_CHAR && v->rank == 1) {
+        if (v->len) fwrite(v->data, 1, (size_t)v->len, stdout);
+        return;
+    }
     sbuf b = {0};
     fmt_val(&b, v, 0);
     if (b.n) fwrite(b.p, 1, b.n, stdout);

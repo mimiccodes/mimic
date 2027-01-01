@@ -613,6 +613,8 @@ pub struct LinkJob<'a> {
     /// Link with a faster linker where the system's is slow (debug builds
     /// on Linux: mold when installed, else the embedded LLD).
     pub fast_linker: bool,
+    /// `--size`: the symbol table and debug sections left out.
+    pub strip: bool,
 }
 
 /// The flags that make the system's compiler driver link with a faster
@@ -699,6 +701,10 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
                 .arg("-dead_strip")
                 .arg("-o")
                 .arg(job.output);
+            // (`--size`: no local symbols, no debug notes)
+            if job.strip {
+                c.args(["-x", "-S"]);
+            }
             objects_into(&mut c, job);
             // arm64 Apple code must be signed to run; LLD signs only macOS by default
             if arch != "x86_64" {
@@ -720,6 +726,9 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
             let lib = root.join("usr/lib");
             let mut c = Command::new(self_exe());
             c.arg("ld.lld").arg("-static").arg("--gc-sections").arg("-o").arg(job.output);
+            if job.strip {
+                c.arg("--strip-all");
+            }
             c.arg(lib.join("crt1.o")).arg(lib.join("crti.o")).args(job.objects);
             c.arg(format!("-L{}", lib.display()));
             for s in &job.search {
@@ -763,7 +772,9 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
             // 236 KB of a 372 KB hello world; Linux and macOS release
             // binaries never had it). The symbols stay: `mimic profile`
             // names the program's functions by them
-            if !job.debug {
+            if job.strip {
+                c.arg("--strip-all");
+            } else if !job.debug {
                 c.arg("--strip-debug");
             }
             c.arg("-o").arg(job.output);
@@ -810,6 +821,9 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
             }
             if job.debug {
                 c.arg("-g");
+            }
+            if job.strip {
+                c.arg(if target.is_apple() { "-Wl,-x,-S" } else { "-s" });
             }
             c
         }

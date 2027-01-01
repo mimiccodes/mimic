@@ -131,6 +131,10 @@ pub struct Settings {
     /// the optimisation passes (rtlink.rs); `None`: the runtime is linked
     /// as an object file afterwards.
     pub runtime_bc: Option<std::path::PathBuf>,
+    /// `--size`: the program optimised for size (every function `minsize`,
+    /// the runtime's with it, and the O2 pipeline: LLVM's `Oz`; functions
+    /// not aligned to 64 bytes) instead of speed.
+    pub size: bool,
     /// Profile-guided optimisation (`mimic build --profile`): the module
     /// instrumented to count what runs, or optimised with those counts.
     pub pgo: Option<Pgo>,
@@ -862,11 +866,23 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     if settings.opt_level > 0 {
         // functions that run once (cold.rs) kept out of the full pipeline,
         // a light one of their own after it
-        if settings.opt_level >= 2 && std::env::var("MIMIC_COLD_LIGHT").map_or(true, |v| v != "0") {
+        // (not with `--size`: `optnone`, which holding needs, and `minsize`
+        // go on no function together)
+        if settings.opt_level >= 2 && !settings.size && std::env::var("MIMIC_COLD_LIGHT").map_or(true, |v| v != "0") {
             let cold = cold::cold(cg.module.as_mut_ptr(), &runtime_fns);
             cold::hold(cg.module.as_mut_ptr(), &cold);
         }
-        let pipeline = format!("default<O{}>", settings.opt_level.min(3));
+        // (`--size`: every function, the runtime's too, optimised for size:
+        // `minsize` with the O2 pipeline, which is what LLVM's `Oz` now is)
+        if settings.size {
+            let min = inkwell::attributes::Attribute::get_named_enum_kind_id("minsize");
+            let opt = inkwell::attributes::Attribute::get_named_enum_kind_id("optsize");
+            for f in cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0) {
+                f.add_attribute(inkwell::attributes::AttributeLoc::Function, cg.ctx.create_enum_attribute(min, 0));
+                f.add_attribute(inkwell::attributes::AttributeLoc::Function, cg.ctx.create_enum_attribute(opt, 0));
+            }
+        }
+        let pipeline = if settings.size { "default<O2>".to_string() } else { format!("default<O{}>", settings.opt_level.min(3)) };
         match &settings.pgo {
             // the same pipeline, instrumented or with the profile's counts
             // (the runtime's bitcode, linked in above, with them)
@@ -989,12 +1005,33 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         cg.module.run_passes("function(mem2reg,instsimplify,simplifycfg,jump-threading,simplifycfg,tailcallelim)", &tm, PassBuilderOptions::create()).s()?;
     }
     clock.mark("llvm late passes");
+    // constants passed to the runtime's generic entries (`mim_prim1`'s
+    // primitive, a binop's operator) carried into them once more, now
+    // that the cold functions calling them are optimised, and what no
+    // call reaches then dropped: LLVM's own propagation runs early,
+    // while calls since folded away still pass other values, so a
+    // one-line `print(fib(38))` kept every kernel `mim_prim1` dispatches
+    // to (fib's code 105 → 26 KB). Function specialisation off: no
+    // function is copied, the hot code already optimised is as it was
+    // (a phase of its own in `--timings`: it costs the passes some time and
+    // saves the machine code more, `regex` +45 M and −149 M instructions)
+    if settings.opt_level >= 2 && std::env::var("MIMIC_LATE_SCCP").map_or(true, |v| v != "0") {
+        // (what nothing calls dropped first: less for the propagation to walk)
+        cg.module.run_passes("globaldce,ipsccp<no-func-spec>,globaldce", &tm, PassBuilderOptions::create()).s()?;
+        clock.mark("unreached code dropped");
+    }
     // every function of the program at a 64-byte boundary too, as the
     // runtime's (driver.rs): where the runtime's code falls no longer moves
     // a program's own hot functions within a cache line (fib's recursion,
     // which calls nothing of the runtime on one core, moved 12% with it)
     let tstr = triple.as_str().to_string_lossy().to_string();
-    if !(tstr.starts_with("wasm") || tstr.starts_with("nvptx") || tstr.starts_with("amdgcn") || tstr.starts_with("spirv") || tstr.starts_with("bpf")) {
+    // (`--size`: no padding between functions, the runtime's included,
+    // compiled at 64 bytes: the target's own alignment only)
+    if settings.size {
+        for f in cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0) {
+            f.as_global_value().set_alignment(0);
+        }
+    } else if !(tstr.starts_with("wasm") || tstr.starts_with("nvptx") || tstr.starts_with("amdgcn") || tstr.starts_with("spirv") || tstr.starts_with("bpf")) {
         for f in cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0) {
             f.as_global_value().set_alignment(64);
         }
