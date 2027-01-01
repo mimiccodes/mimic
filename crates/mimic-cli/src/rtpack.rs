@@ -74,15 +74,42 @@ pub fn take(name: &str, to: &Path) -> bool {
     }
 }
 
-/// The CPU levels the release runtime is shipped for on this system, from
-/// the least to the most capable: each a CPU name Clang knows. None: the
+/// The CPU levels the release runtime is shipped for on a system, from the
+/// least to the most capable: each a CPU name Clang knows, with the
+/// features (LLVM's names) the machine must have for it. Empty: the
 /// runtime is compiled for the machine's own CPU.
-pub fn levels() -> &'static [&'static str] {
-    match (std::env::consts::ARCH, std::env::consts::OS) {
-        ("x86_64", _) => &["x86-64-v2", "x86-64-v3", "x86-64-v4"],
-        ("aarch64", "macos") => &["apple-m1"],
+///
+/// A level's bitcode may hold instructions only it has (the runtime's CRC-32
+/// uses arm64's when Clang says the CPU has them), and once linked into the
+/// program its functions take the program's CPU (rtlink.rs): a level the
+/// machine lacks a feature of fails to compile (`Cannot select: intrinsic
+/// %llvm.aarch64.crc32x`, on a macOS virtual machine that reports no CRC).
+fn levels_of(arch: &str, os: &str) -> &'static [(&'static str, &'static [&'static str])] {
+    // the x86-64 micro-architecture levels (psABI), each with the one below
+    const V2: &[&str] = &["cx16", "popcnt", "sse3", "sse4.1", "sse4.2", "ssse3", "sahf"];
+    const V3: &[&str] = &["cx16", "popcnt", "sse3", "sse4.1", "sse4.2", "ssse3", "sahf", "avx", "avx2", "bmi", "bmi2", "f16c", "fma", "lzcnt", "movbe", "xsave"];
+    const V4: &[&str] = &[
+        "cx16", "popcnt", "sse3", "sse4.1", "sse4.2", "ssse3", "sahf", "avx", "avx2", "bmi", "bmi2", "f16c", "fma", "lzcnt", "movbe", "xsave", "avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl",
+    ];
+    // Apple silicon: the baseline every arm64 Mac has, and the M1's features
+    const M1: &[&str] = &["neon", "fp-armv8", "crc", "lse", "rdm", "rcpc", "dotprod", "fullfp16", "aes", "sha2"];
+    match (arch, os) {
+        ("x86_64", _) => &[("x86-64-v2", V2), ("x86-64-v3", V3), ("x86-64-v4", V4)],
+        ("aarch64", "macos") => &[("generic", &[]), ("apple-m1", M1)],
         _ => &[],
     }
+}
+
+/// This system's levels (the archive holds one bitcode for each).
+pub fn levels() -> Vec<&'static str> {
+    levels_of(std::env::consts::ARCH, std::env::consts::OS).iter().map(|(l, _)| *l).collect()
+}
+
+/// The most capable level whose every feature the machine has (`has`: does
+/// the target machine the program's code is made for have all of these?),
+/// or none.
+fn pick(arch: &str, os: &str, has: impl Fn(&[&str]) -> bool) -> Option<&'static str> {
+    levels_of(arch, os).iter().rev().find(|(_, needs)| has(needs)).map(|(l, _)| *l)
 }
 
 /// The level the release runtime is compiled for on this machine: the most
@@ -95,23 +122,10 @@ pub fn cpu_level() -> Option<&'static str> {
     if std::env::var("MIMIC_RT_NATIVE").is_ok_and(|v| v == "1") {
         return None;
     }
-    let levels = levels();
-    if std::env::consts::ARCH != "x86_64" {
-        return levels.last().copied();
-    }
-    let have = mimic_codegen::host_cpu_features();
-    let has = |fs: &[&str]| fs.iter().all(|f| have.split(',').any(|h| h.strip_prefix('+') == Some(f)));
-    // the x86-64 micro-architecture levels (psABI)
-    let v2 = ["cx16", "popcnt", "sse3", "sse4.1", "sse4.2", "ssse3", "sahf"];
-    let v3 = ["avx", "avx2", "bmi", "bmi2", "f16c", "fma", "lzcnt", "movbe", "xsave"];
-    let v4 = ["avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"];
-    if !has(&v2) {
-        return None;
-    }
-    if !has(&v3) {
-        return Some(levels[0]);
-    }
-    Some(if has(&v4) { levels[2] } else { levels[1] })
+    let (triple, cpu, features) = mimic_codegen::host_target();
+    pick(std::env::consts::ARCH, std::env::consts::OS, |needs| {
+        needs.is_empty() || mimic_toolchain::cpu_has(&triple, &cpu, &features, &needs.iter().map(|f| format!("+{f}")).collect::<Vec<_>>().join(",")) == Some(true)
+    })
 }
 
 /// Write the archive for this system to `out`: the runtime compiled by this
@@ -144,4 +158,49 @@ pub fn write(out: &Path, compile: impl Fn(Option<&str>) -> Result<(PathBuf, Stri
         println!("{name:<24} {:>9} bytes", bytes.len());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick;
+
+    /// A machine with exactly the features of `have` (`+crc,+lse`).
+    fn machine(have: &str) -> impl Fn(&[&str]) -> bool + '_ {
+        move |needs: &[&str]| needs.iter().all(|f| have.split(',').any(|h| h.strip_prefix('+') == Some(f)))
+    }
+
+    // a machine is never given a level it lacks a feature of: the macOS
+    // virtual machines of CI have no CRC for LLVM, and an apple-m1 runtime
+    // then failed to compile in every release build there (`Cannot select:
+    // intrinsic %llvm.aarch64.crc32x`)
+    #[test]
+    fn a_level_needs_every_feature() {
+        let m1 = "+neon,+fp-armv8,+crc,+lse,+rdm,+rcpc,+dotprod,+fullfp16,+aes,+sha2,+sve";
+        assert_eq!(pick("aarch64", "macos", machine(m1)), Some("apple-m1"));
+        assert_eq!(pick("aarch64", "macos", machine(&m1.replace("+crc", "-crc"))), Some("generic"));
+        assert_eq!(pick("aarch64", "macos", machine("")), Some("generic"));
+        let v3 = "+cx16,+popcnt,+sse3,+sse4.1,+sse4.2,+ssse3,+sahf,+avx,+avx2,+bmi,+bmi2,+f16c,+fma,+lzcnt,+movbe,+xsave";
+        assert_eq!(pick("x86_64", "linux", machine(v3)), Some("x86-64-v3"));
+        let v4 = format!("{v3},+avx512f,+avx512bw,+avx512cd,+avx512dq,+avx512vl");
+        assert_eq!(pick("x86_64", "linux", machine(&v4)), Some("x86-64-v4"));
+        assert_eq!(pick("x86_64", "windows", machine(&format!("{v3},+avx512f,-avx512bw"))), Some("x86-64-v3"));
+        assert_eq!(pick("x86_64", "linux", machine(&v3.replace("+avx2", "-avx2"))), Some("x86-64-v2"));
+        assert_eq!(pick("x86_64", "linux", machine("+sse2")), None);
+        assert_eq!(pick("aarch64", "linux", machine(m1)), None);
+    }
+
+    // this machine: the level chosen is one LLVM's model of its CPU has
+    // (asked of LLVM, as for a build)
+    #[test]
+    fn this_machine_has_its_level() {
+        let (triple, cpu, features) = mimic_codegen::host_target();
+        if let Some(l) = super::cpu_level()
+            && let Some((_, needs)) = super::levels_of(std::env::consts::ARCH, std::env::consts::OS).iter().find(|(n, _)| *n == l)
+            && !needs.is_empty()
+        {
+            let want: Vec<String> = needs.iter().map(|f| format!("+{f}")).collect();
+            assert_eq!(mimic_toolchain::cpu_has(&triple, &cpu, &features, &want.join(",")), Some(true), "{cpu} {features}");
+        }
+        eprintln!("rtpack: {cpu} [{features}] → {:?}", super::cpu_level());
+    }
 }

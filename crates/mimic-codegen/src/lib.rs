@@ -270,9 +270,11 @@ impl Drop for ByteFieldsOff<'_> {
     }
 }
 
-/// This machine's CPU features, as LLVM names them (`+avx2,-avx512f,…`).
-pub fn host_cpu_features() -> String {
-    TargetMachine::get_host_cpu_features().to_string()
+/// The target machine a native build's code is made for: LLVM's default
+/// triple, this machine's CPU and its features (`+avx2,-avx512f,…`; empty
+/// on some systems, where the CPU's name says them).
+pub fn host_target() -> (String, String, String) {
+    (TargetMachine::get_default_triple().as_str().to_string_lossy().into_owned(), TargetMachine::get_host_cpu_name().to_string(), TargetMachine::get_host_cpu_features().to_string())
 }
 
 pub fn compile(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>, net_out: Option<&Path>) -> R<Vec<std::path::PathBuf>> {
