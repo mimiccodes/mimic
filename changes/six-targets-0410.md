@@ -5,6 +5,7 @@ Added
 
 Fixed
 - A native release build on an Intel Mac no longer fails with "unsupported relocation with subtraction expression" (or undefined `….mim.<hash>` symbols) when its code generation is split into parts: a table of relative pointers LLVM makes from a switch is kept in one part with the strings it points at (each gets its own private copy).
+- The runtime compiles against an older glibc again (2.28, which the Linux release is built against, and others that declare `memmem` only with `_GNU_SOURCE`): `memmem` is declared for it.
 
 Gaps
 - set gaps | Releases ship the toolchain for Linux x86-64, macOS arm64 and Windows x86-64 only | ✅ 0.4.10: releases for Linux, macOS and Windows, each x86-64 and arm64, the golden suite passing natively on all six before a release is published (hosts.yml)
