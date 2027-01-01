@@ -226,6 +226,27 @@ extern "C" int mimic_cpu_valid(const char *triple, const char *cpu) {
     return sti && sti->isCPUStringValid(cpu) ? 1 : 0;
 }
 
+// Does LLVM's model of `cpu` with `features` (a target machine's CPU and
+// feature list) have every feature `want` names ("+crc,+lse")? The host's
+// features list can be empty (macOS on arm64), so a CPU's features come
+// from its name. -1 = no backend. Registers only this machine's own
+// target, as the code generator does (all of them cost every build time).
+extern "C" int mimic_cpu_has(const char *triple, const char *cpu, const char *features, const char *want) {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        llvm::InitializeNativeTarget();
+    });
+    std::string err;
+    llvm::Triple tt(triple);
+    const llvm::Target *t = llvm::TargetRegistry::lookupTarget(tt, err);
+    if (!t)
+        return -1;
+    std::unique_ptr<llvm::MCSubtargetInfo> sti(t->createMCSubtargetInfo(tt, cpu, features));
+    if (!sti)
+        return -1;
+    return sti->checkFeatures(want) ? 1 : 0;
+}
+
 // How much machine code a module needs, in instructions: a function left
 // unoptimised (`optnone`, debug builds) counts a quarter, as LLVM's fast
 // instruction selection compiles it.

@@ -106,7 +106,11 @@ jobs:
 
       - name: Build
         if: runner.os != 'Linux'
-        run: cargo build --release
+        run: |
+          cargo build --release
+          # the runtime prebuilt for this system, shipped beside mimic
+          ext=""; [ "$RUNNER_OS" = Windows ] && ext=.exe
+          "target/release/mimic$ext" runtime-archive target/release/mimic-runtime.tar.gz
 
       # Linux: built inside manylinux_2_28 (glibc 2.28, like the LLVM it
       # links), so it runs on Linux systems from 2018 on
@@ -122,7 +126,10 @@ jobs:
               curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null
               . "$HOME/.cargo/env"
               LLVM_PREFIX=$LLVM_SYS_231_PREFIX MIMIC_DEPS=/root/.mimic/deps tools/deps.sh
-              cargo build --release'
+              cargo build --release
+              # the runtime prebuilt for this system (against glibc 2.28),
+              # shipped beside mimic
+              target/release/mimic runtime-archive target/release/mimic-runtime.tar.gz'
           sudo chown -R "$(id -u):$(id -g)" target "$HOME/.mimic"
           # the shared libraries it needs: only the C library's own
           objdump -p target/release/mimic | grep NEEDED
@@ -159,7 +166,7 @@ jobs:
           fi
           # (the changelog fragments not yet gathered, gathered first)
           "$(command -v python3 || command -v python)" tools/changelog.py
-          cp LICENSE NOTICE README.md CHANGELOG.md "dist/$name/"
+          cp LICENSE NOTICE README.md CHANGELOG.md target/release/mimic-runtime.tar.gz "dist/$name/"
           cd dist
           if [ "$RUNNER_OS" = Windows ]; then
             7z a -tzip "$name.zip" "$name" > /dev/null

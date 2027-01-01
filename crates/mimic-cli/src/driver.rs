@@ -1583,6 +1583,38 @@ pub fn runtime_bitcode_on() -> bool {
 /// Compile (and cache) the C runtime for a target, as an object file or
 /// (`bitcode`) as LLVM bitcode to link into the program's module.
 fn runtime_build(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&str>, frame_pointers: bool, bitcode: bool) -> Result<PathBuf, String> {
+    // (a native release build's bitcode: made for a CPU level, rtpack.rs)
+    let level = if bitcode && release && target.name.is_none() && matches!(cpu, None | Some("native")) { crate::rtpack::cpu_level() } else { None };
+    runtime_compile(tc, target, release, cpu, frame_pointers, bitcode, level, true).map(|(p, _)| p)
+}
+
+/// `mimic runtime-archive <file>`: the runtime archive of this system
+/// (rtpack.rs), made by this compiler.
+pub fn runtime_archive(out: &Path) -> Result<(), String> {
+    let target = Target::host();
+    let mut tc = toolchain::select(&target)?;
+    // macOS: made for the oldest system this mimic runs on, so it links into
+    // programs made for any later one without a warning
+    if let Toolchain::Embedded(toolchain::Sysroot::Darwin { min_os, .. }) = &mut tc {
+        *min_os = "11.0".into();
+    }
+    crate::rtpack::write(out, |level| runtime_for_archive(&tc, &target, level))
+}
+
+/// The runtime compiled for `mimic runtime-archive`: the debug object
+/// (`level` None) or the release bitcode for a CPU level, never taken from
+/// an archive; with its name in the archive.
+fn runtime_for_archive(tc: &Toolchain, target: &Target, level: Option<&str>) -> Result<(PathBuf, String), String> {
+    let (path, name) = runtime_compile(tc, target, level.is_some(), None, false, level.is_some(), level, false)?;
+    Ok((path, name.ok_or("this runtime is not one the archive holds")?))
+}
+
+/// Compile (and cache) the runtime. `level`: the CPU level a native build's
+/// runtime is made for instead of this machine's CPU. `archive`: a variant
+/// the runtime archive holds is taken from it (rtpack.rs) rather than
+/// compiled. Also says the variant's name in the archive, when it is one.
+#[allow(clippy::too_many_arguments)]
+fn runtime_compile(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&str>, frame_pointers: bool, bitcode: bool, level: Option<&str>, archive: bool) -> Result<(PathBuf, Option<String>), String> {
     let portable = cpu == Some("portable");
     let resolved = if portable { portable_cpu(target) } else { cpu.map(String::from) };
     let cpu = resolved.as_deref().or(if portable { Some("") } else { None });
@@ -1613,8 +1645,13 @@ fn runtime_build(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&st
     }
     match cpu {
         Some("native") | None if release && target.name.is_none() => {
-            // native builds use every feature of this CPU (x86 names it with -march)
-            flags.push(if cfg!(target_arch = "x86_64") { "-march=native" } else { "-mcpu=native" }.into());
+            // native builds use every feature of this CPU (x86 names it with
+            // -march), or of the level chosen for it
+            let x86 = cfg!(target_arch = "x86_64");
+            flags.push(match level {
+                Some(l) => format!("{}={l}", if x86 { "-march" } else { "-mcpu" }),
+                None => if x86 { "-march=native" } else { "-mcpu=native" }.into(),
+            });
         }
         Some("") => {} // portable without a family baseline: the target default
         Some(cpu) if cpu != "native" => {
@@ -1635,20 +1672,28 @@ fn runtime_build(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&st
         flags.push("-DMIM_COUNT_RC=1".into());
     }
     // static Linux: TLS from the bundled Mbed TLS (OpenSSL cannot be loaded)
-    if let Some(tls) = toolchain::static_tls(tc) {
+    let tls = toolchain::static_tls(tc).map(|tls| {
         flags.push("-DMIM_MBEDTLS=1".into());
         flags.extend(tls.cflags);
-    }
-    let base = toolchain::cc(tc, target);
-    let base_args: Vec<String> = base.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    });
+    // what the runtime archive holds: this system's debug object, and its
+    // release bitcode for each CPU level
+    let tls = tls.is_some();
+    let plain = target.name.is_none() && !frame_pointers && !counting_rc() && !tls;
+    let shipped = match (release, bitcode, level) {
+        (false, false, None) if plain && cpu.is_none() => Some("debug.o".to_string()),
+        (true, true, Some(l)) if plain => Some(format!("release-{l}.bc")),
+        _ => None,
+    };
+    let base_args = toolchain::cc_key_args(tc, target);
     // (the sources' own hash made when the compiler was built: build.rs);
     // BLAKE3, as a runtime made on one machine may one day serve another
     let key = blake3_key(format!("{}{}{base_args:?}{flags:?}", env!("MIMIC_RUNTIME_HASH"), target.name()).as_bytes());
     let dir = packages::cache_dir().join("runtime");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let obj = dir.join(format!("mimic_rt-{}-{key}.{}", target.name(), if bitcode { "bc" } else { "o" }));
-    if obj.is_file() {
-        return Ok(obj);
+    if obj.is_file() || archive && shipped.as_deref().is_some_and(|n| crate::rtpack::take(n, &obj)) {
+        return Ok((obj, shipped));
     }
     // each runtime version gets its own directory: mimic_rt.c #includes mimic_net.c
     let src_dir = runtime_sources(&dir, &key)?;
@@ -1658,7 +1703,7 @@ fn runtime_build(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&st
     c.args(&flags).arg(&src).arg("-o").arg(&tmp);
     run_tool(c, "compiling the mimic runtime")?;
     fs::rename(&tmp, &obj).map_err(|e| e.to_string())?;
-    Ok(obj)
+    Ok((obj, shipped))
 }
 
 /// The runtime's sources for one version, written once. A finished

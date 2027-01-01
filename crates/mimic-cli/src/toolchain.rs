@@ -330,8 +330,29 @@ fn resource_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(mimic_toolchain::LLVM_PREFIX).join("lib/clang").join(mimic_toolchain::LLVM_MAJOR))
 }
 
+/// Where [`resource_dir`] puts Clang's headers, without unpacking them: a
+/// cache key made from a C compiler command (the runtime's) needs only the
+/// path, and the runtime taken from its archive needs no headers at all
+/// (unpacking them was 0.35 s of a first build).
+fn resource_dir_path() -> PathBuf {
+    if let Some(d) = std::env::var_os("MIMIC_CLANG_RESOURCE_DIR") {
+        return PathBuf::from(d);
+    }
+    libc_cache().join(format!("clang-{}", mimic_toolchain::LLVM_MAJOR))
+}
+
 /// A C compiler command for `target`, ready for `-c src -o obj` and flags.
 pub fn cc(tc: &Toolchain, target: &Target) -> Command {
+    cc_with(tc, target, resource_dir)
+}
+
+/// The arguments of [`cc`]'s command, for a cache key: the same, but for
+/// Clang's headers, which are not unpacked for it.
+pub fn cc_key_args(tc: &Toolchain, target: &Target) -> Vec<String> {
+    cc_with(tc, target, resource_dir_path).get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+}
+
+fn cc_with(tc: &Toolchain, target: &Target, resource_dir: fn() -> PathBuf) -> Command {
     match tc {
         Toolchain::Embedded(sys) => {
             let mut c = Command::new(self_exe());

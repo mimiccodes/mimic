@@ -4173,8 +4173,9 @@ impl Walk<'_, '_> {
             if r == Ty::Never || !all_typed || self.lambda(step, vec![j]) != j {
                 continue;
             }
+            // (each `[]` itself, by its node: `x` is a reference to one)
             for x in &empties {
-                self.out.exprs.insert(id(x), Ty::Arr(el, 0));
+                self.out.exprs.insert(id(*x), Ty::Arr(el, 0));
             }
             self.out.exprs.insert(id(init), j);
             return j;
@@ -5049,6 +5050,32 @@ mod tests {
         let t = infer(&p, &default_roots(&p, false));
         // ⍳ 5: five numbers, a length the compiler knows
         assert_eq!(t.spec(&(fid(&p, "f"), vec![Ty::Arr(El::I64, 5)])).ret, Ty::I64);
+    }
+
+    /// `(0, [], xs) ▷ settle(step, done)`: the `[]` of the start takes the
+    /// list type the step gives it, recorded for that node (it was recorded
+    /// for a reference to it on the stack, a new key at every walk, so
+    /// inference never settled and ran all its passes).
+    #[test]
+    fn empty_list_in_a_loop_start_is_typed() {
+        let p = prog("module main\nfn main() { print(f(3)) }\nfn add(xs: [i64], x: i64) -> [i64] { xs }\nfn f(n: i64) -> [i64] {\n  let (_, open) = (0, []) ▷ settle(s => (s.0 + 1, add(s.1, s.0)), s => s.0 == n)\n  open\n}\n");
+        let t = infer(&p, &default_roots(&p, false));
+        assert!(t.errors.is_empty());
+        let spec = t.spec(&(fid(&p, "f"), vec![Ty::I64]));
+        let FnKind::User(d) = &p.fns[fid(&p, "f")].kind else { unreachable!() };
+        let mut empty = None;
+        d.body.walk(&mut |e: &Expr| {
+            if is_empty_list(e) {
+                empty = Some(id(e));
+            }
+        });
+        assert_eq!(spec.exprs.get(&empty.unwrap()), Some(&Ty::Arr(El::I64, 0)));
+        // every key is a node of the body (or a lambda's parameter)
+        let mut nodes = HashSet::new();
+        d.body.walk(&mut |e: &Expr| {
+            nodes.insert(id(e));
+        });
+        assert!(spec.exprs.keys().all(|k| nodes.contains(k)), "an expression type recorded for no node of the body");
     }
 
     #[test]
