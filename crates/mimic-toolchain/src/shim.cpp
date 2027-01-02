@@ -578,6 +578,39 @@ static std::unique_ptr<llvm::Module> clone_part(const llvm::Module &M, int k, co
     return P;
 }
 
+// Every value's uses in the order of the module's code (the user's function,
+// then its place in it): an order that depends on the code alone, never on
+// the history of the optimisation, and that a module written in parts
+// keeps (keep_use_order). Loop strength reduction follows this order.
+static void canonical_uses(llvm::Module &M) {
+    std::unordered_map<const llvm::User *, uint64_t> at;
+    uint64_t n = 0;
+    for (llvm::Function &F : M)
+        for (llvm::BasicBlock &B : F)
+            for (llvm::Instruction &I : B) at[&I] = ++n;
+    std::unordered_set<llvm::Value *> seen;
+    auto key = [&](const llvm::Use &U) -> uint64_t {
+        auto it = at.find(U.getUser());
+        return it == at.end() ? 0 : it->second * 64 + U.getOperandNo();
+    };
+    auto fix = [&](llvm::Value *V) {
+        if (V->hasUseList() && V->hasNUsesOrMore(2) && seen.insert(V).second)
+            V->sortUseList([&](const llvm::Use &a, const llvm::Use &b) { return key(a) < key(b); });
+    };
+    for (llvm::GlobalValue &G : M.global_values()) fix(&G);
+    for (llvm::Function &F : M) {
+        for (llvm::Argument &A : F.args()) fix(&A);
+        for (llvm::BasicBlock &B : F) {
+            fix(&B);
+            for (llvm::Instruction &I : B) {
+                fix(&I);
+                for (llvm::Value *Op : I.operand_values())
+                    if (llvm::isa<llvm::Constant>(Op)) fix(Op);
+            }
+        }
+    }
+}
+
 // Machine code for an optimised module in parts at once (one object file per
 // part, in `paths`, at most `n`): each part (place_parts) is cloned from the
 // module (clone_part), written as bitcode, then read into a context of its
@@ -607,6 +640,7 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
         PM.run(P);
         return "";
     };
+    canonical_uses(M);
     uint64_t want = (codegen_weight(M) + PART_WEIGHT - 1) / PART_WEIGHT;
     int count = (int)std::min<uint64_t>(std::max<uint64_t>(want, 1), (uint64_t)std::max(n, 1));
     std::unordered_set<llvm::GlobalValue *> keep;

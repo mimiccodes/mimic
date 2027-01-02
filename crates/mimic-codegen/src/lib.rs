@@ -1090,15 +1090,17 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         }
     }
     let _ = std::fs::remove_file(&listed);
+    // (below the size, optimised: one object, its uses in the same order)
+    let whole = defined < std::env::var("MIMIC_SPLIT_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
     if let Some(split) = settings.split
-        && defined >= std::env::var("MIMIC_SPLIT_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64)
+        && (!whole || settings.opt_level >= 1)
         && !instrumented
     {
         let stem = obj.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let paths: Vec<std::path::PathBuf> = (0..MAX_PARTS).map(|k| if k == 0 { obj.to_path_buf() } else { obj.with_file_name(format!("{stem}.part{k}.o")) }).collect();
         // SAFETY: the module and target machine are live LLVM objects owned
         // by this function for the whole call
-        let n = unsafe { split(cg.module.as_mut_ptr() as *mut std::ffi::c_void, tm.as_mut_ptr() as *mut std::ffi::c_void, &paths)? };
+        let n = unsafe { split(cg.module.as_mut_ptr() as *mut std::ffi::c_void, tm.as_mut_ptr() as *mut std::ffi::c_void, if whole { &paths[..1] } else { &paths })? };
         clock.mark("machine code");
         return Ok(paths[..n.max(1)].to_vec());
     }
