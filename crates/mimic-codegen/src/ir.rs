@@ -443,6 +443,16 @@ enum Ch<'ctx> {
     AppendU8(Vec<IntValue<'ctx>>, Option<IntValue<'ctx>>),
 }
 
+/// What two ranges of the same number say together: both hold, so their
+/// overlap does. (None left, in code that cannot run: the first.)
+fn meet(a: Option<crate::range::Range>, b: Option<crate::range::Range>) -> Option<crate::range::Range> {
+    match (a, b) {
+        (Some(x), Some(y)) if x.0.max(y.0) <= x.1.min(y.1) => Some((x.0.max(y.0), x.1.min(y.1))),
+        (Some(x), _) => Some(x),
+        (None, y) => y,
+    }
+}
+
 impl<'ctx> Cg<'ctx, '_> {
     /// The body of the function being defined, from its IR: the value it
     /// gives (its parameters are in their slots already).
@@ -648,6 +658,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let saved_unmade = (std::mem::take(&mut self.ir_seeds), std::mem::take(&mut self.ir_unmade));
         let saved_inl = std::mem::replace(&mut self.ir_inlined, f.inlined.clone());
         let saved_loops = std::mem::take(&mut self.ir_loops);
+        let saved_facts = std::mem::replace(&mut self.ir_facts, mimic_ir::facts::on().then(|| mimic_ir::facts::Ranges::new(f)));
         // a list parameter kept in registers through calls of itself (regs.rs)
         let r = (|| {
             self.regs_param = self.cur_key.clone().filter(|_| self.bview_mode.is_none()).and_then(|k| self.regs_choose(f, &k));
@@ -668,6 +679,7 @@ impl<'ctx> Cg<'ctx, '_> {
         (self.ir_seeds, self.ir_unmade) = saved_unmade;
         self.ir_inlined = saved_inl;
         self.ir_loops = saved_loops;
+        self.ir_facts = saved_facts;
         (self.ir_ranges, self.ir_tuples, self.ir_elems, self.ir_ranges0, self.ir_chars) = saved;
         self.ir_tuple_elems = saved_tuple_elems;
         self.ir_recs = saved_recs;
@@ -827,10 +839,13 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
             }
             if i.ty == mimic_ir::Ty::I64 {
-                if let Some(rg) = self.ir_range(&i.op, true) {
+                // (what the fixed point knows of it too: an `if`'s value, a
+                // loop's, which the pass here does not follow)
+                let fact = self.ir_facts.as_ref().and_then(|x| x.of(i.dst));
+                if let Some(rg) = meet(self.ir_range(&i.op, true), fact) {
                     self.ir_ranges.insert(i.dst.0, rg);
                 }
-                if let Some(rg) = self.ir_range(&i.op, false) {
+                if let Some(rg) = meet(self.ir_range(&i.op, false), fact) {
                     self.ir_ranges0.insert(i.dst.0, rg);
                 }
             }

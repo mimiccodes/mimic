@@ -527,6 +527,9 @@ impl<'ctx> Cg<'ctx, '_> {
             self.ir_tuples.clone(),
         );
         let saved_index = self.ir_index.take();
+        // (the fixed point's ranges (mimic_ir::facts) hold for the state
+        // from its start too: none of them here)
+        let saved_facts = self.ir_facts.take();
         let saved_mode = std::mem::replace(&mut self.fj.mode, crate::forkjoin::Mode::Seq);
         self.in_assoc = true;
         // (the state's ranges come from its start; a chunk starts elsewhere)
@@ -686,6 +689,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.in_assoc = false;
         self.fj.mode = saved_mode;
         self.ir_index = saved_index;
+        self.ir_facts = saved_facts;
         (self.reg_lists, self.reg_recs, self.regs_vals, self.ir_rows, self.ir_loops, self.ir_ranges, self.ir_ranges0, self.ir_tuples) = saved;
         r
     }
