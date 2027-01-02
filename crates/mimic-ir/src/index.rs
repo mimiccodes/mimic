@@ -180,11 +180,47 @@ impl<'f> Index<'f> {
     }
 }
 
-/// A set of small numbers (values, instructions), one bit each.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// How many places read each value of `0 .. values` in `body` (an
+/// operand read twice counts twice; what a region yields counts), without
+/// an index built: [`Index::uses`] for a pass that needs only the counts.
+pub fn use_counts(body: &Region, values: u32) -> Vec<u32> {
+    fn bump(uses: &mut [u32], v: Val) {
+        if let Some(n) = uses.get_mut(v.0 as usize) {
+            *n += 1;
+        }
+    }
+    fn walk(r: &Region, uses: &mut [u32]) {
+        if let Some(v) = r.result {
+            bump(uses, v);
+        }
+        for i in &r.insts {
+            i.op.each_operand(&mut |v| bump(uses, v));
+            i.op.any_region(&mut |g| {
+                walk(g, uses);
+                false
+            });
+        }
+    }
+    let mut uses = vec![0; values as usize];
+    walk(body, &mut uses);
+    uses
+}
+
+/// A set of small numbers (values, instructions), one bit each. Two sets
+/// are equal when they hold the same numbers, whatever room each has.
+#[derive(Clone, Debug, Default)]
 pub struct BitSet {
     words: Vec<u64>,
 }
+
+impl PartialEq for BitSet {
+    fn eq(&self, other: &BitSet) -> bool {
+        let (short, long) = if self.words.len() <= other.words.len() { (&self.words, &other.words) } else { (&other.words, &self.words) };
+        short.iter().zip(long.iter()).all(|(a, b)| a == b) && long[short.len()..].iter().all(|w| *w == 0)
+    }
+}
+
+impl Eq for BitSet {}
 
 impl BitSet {
     /// An empty set with room for `0 .. n` (it grows past that when asked).
@@ -336,6 +372,17 @@ mod tests {
         t.insert(5);
         assert!(s.union(&t) && !s.union(&t));
         assert!(s.remove(3) && !s.remove(3));
+        // (equal by what they hold, not by their room)
+        let (mut a, mut b) = (BitSet::new(0), BitSet::new(640));
+        assert_eq!(a, b);
+        a.insert(7);
+        b.insert(7);
+        assert_eq!(a, b);
+        b.insert(600);
+        b.remove(600);
+        assert_eq!(b, a);
+        b.insert(9);
+        assert_ne!(a, b);
         let mut w = Worklist::new(8);
         w.push(Val(1));
         w.push(Val(1));

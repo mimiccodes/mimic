@@ -25,8 +25,7 @@ pub fn function(f: &mut Function) {
     for _ in 0..4 {
         let before = next;
         split(&mut f.body, &mut next);
-        let mut uses = vec![0u32; next as usize];
-        count(&f.body, &mut uses);
+        let uses = crate::index::use_counts(&f.body, next);
         region(&mut f.body, &uses, &mut next);
         if next == before {
             break;
@@ -268,25 +267,6 @@ fn one(r: &mut Region, k: usize, uses: &[u32], next: &mut u32) -> usize {
     r.insts.remove(j);
     // (j < k: the join is now at k + added - 1)
     k + added
-}
-
-/// How many times each value is read (a region's result counts as a read).
-fn count(r: &Region, uses: &mut [u32]) {
-    for i in &r.insts {
-        for a in i.op.operands() {
-            if let Some(n) = uses.get_mut(a.0 as usize) {
-                *n += 1;
-            }
-        }
-        for g in i.op.regions() {
-            count(g, uses);
-        }
-    }
-    if let Some(v) = r.result
-        && let Some(n) = uses.get_mut(v.0 as usize)
-    {
-        *n += 1;
-    }
 }
 
 #[cfg(test)]

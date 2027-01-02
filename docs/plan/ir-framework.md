@@ -116,14 +116,20 @@ One arena per function, every part of it an array indexed by a number:
    the IR and the code generator). `escape` moved onto it: a value's
    readers are looked at, not the whole function for each value it flows
    to. Nothing else changes: the same decisions, the same reasons printed
-   (in the compiler's debug builds each answer is checked against the old
-   walk). The IR's form does not change.
-2. **Every pass reads the index.** `reuse` and `fold` drop their cloned
-   `HashMap<Val, Op>` and use counts; `own` finds last uses from the
-   readers (one walk per region instead of one per owned value); the ~40
-   `find(|i| i.dst == v)` become `ix.def(v)`. An index is built after each
-   pass that changes the function (one walk, no maps); a pass that only
-   marks flags keeps it.
+   (with `MIMIC_IR_VERIFY=1`, as the golden suite runs, each answer is
+   checked against the old walk). The IR's form does not change.
+2. **Every pass reads the index** (done after slice 1). `fold` reads
+   definitions and use counts from the index instead of a `HashMap<Val, Op>`
+   of every operation cloned; `reuse` keeps, per value, only what it looks
+   through (a constant, a `with`'s fields, a record's, an `if`'s two
+   results, the list a push grows, a field read) in an array, where it
+   cloned every operation, an `if` with its regions whole; the five walks
+   counting uses (`fuse`, `join`, `append`, `reuse`, `fold`) are one,
+   `index::use_counts`. The scans for a definition (`find(|i| i.dst ==
+   v)`, about 40) stay: nearly all look in the region a pass is changing,
+   before a place in it, where an index of the function goes stale with
+   each change; they move with the storage (slice 4), where a region's
+   instructions are a run of numbers.
 3. **The framework's core: facts to a fixed point.** One lattice per fact,
    solved together by one worklist over def–use edges (a value's facts
    change → its readers are queued; a loop's variable joins its init and

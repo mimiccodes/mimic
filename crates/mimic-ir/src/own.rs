@@ -84,8 +84,10 @@ fn region(r: &mut Region, next: &mut u32, given: &[Val], outer: &[Val]) {
         // (its fields borrowed: their uses are its uses)
         let mine: Vec<Val> = alias.iter().filter(|a| a.1 == v).map(|a| a.0).collect();
         let last = std::iter::once(reads.deep(v)).chain(mine.iter().map(|a| reads.own(*a))).flatten().filter(|&j| j >= from).max();
-        // (checked against a walk where the IR is verified)
-        if crate::verify_each().0 {
+        // (checked against a walk with MIMIC_IR_VERIFY=1, the golden tests:
+        // a difference stops the build; not in every debug build of the
+        // compiler, which the walk would slow)
+        if crate::verify_each().1 {
             let walked = (from..r.insts.len()).rev().find(|&j| {
                 let op = &r.insts[j].op;
                 op.mentions(v) || mine.iter().any(|a| op.reads(*a))
