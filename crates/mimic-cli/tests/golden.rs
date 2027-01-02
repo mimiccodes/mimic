@@ -310,6 +310,51 @@ fn llvm_fixtures() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A release build's LLVM code is the same byte for byte on one thread
+/// and on many: the compiler's own threads (checking, inference, the
+/// rewrites of each function) change how fast it is, never what it makes.
+/// (Each program copied to a folder of its own first, so that no other test
+/// builds into the same place meanwhile; `swizzle_moves` built more often,
+/// as its swizzles once came out unrewritten on some builds in Windows.)
+#[test]
+fn builds_the_same_on_any_number_of_threads() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("mimic-golden-same-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut failures = Vec::new();
+    for (name, src, threads) in [
+        ("swizzle_moves", "tests/fixtures/llvm/swizzle_moves.mim", &[1, 16, 4, 16, 16, 8, 16][..]),
+        ("lu", "bench/lu/main.mim", &[1, 16, 4][..]),
+        ("json", "bench/json/main.mim", &[1, 16, 4][..]),
+        ("huffman", "bench/huffman/main.mim", &[1, 16, 4][..]),
+    ] {
+        // (named apart from the standard modules: a `json.mim` hides `json`)
+        let f = dir.join(format!("same_{name}.mim"));
+        std::fs::copy(root.join(src), &f).unwrap();
+        let mut first: Option<(usize, String)> = None;
+        for &t in threads {
+            let out = mimic().args(["build", "--release", "--emit-ir"]).arg(&f).env("MIMIC_THREADS", t.to_string()).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+            let Some(exe) = text.lines().find_map(|l| l.split_once("Finished executable → ").map(|(_, p)| PathBuf::from(p.trim()))) else {
+                failures.push(format!("{name} on {t} threads: no executable\n{text}"));
+                break;
+            };
+            let ll = std::fs::read_to_string(exe.with_extension("ll")).unwrap();
+            match &first {
+                None => first = Some((t, ll)),
+                Some((t0, ll0)) if *ll0 != ll => {
+                    let (k, (a, b)) = ll0.lines().zip(ll.lines()).enumerate().find(|(_, (a, b))| a != b).unwrap_or((0, ("(a line less)", "")));
+                    failures.push(format!("{name}: the LLVM code on {t} threads is not the one on {t0}: line {}\n  {a}\n  {b}", k + 1));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn fail_fixtures() {
     let mut failures = Vec::new();
@@ -3357,6 +3402,58 @@ fn profile_names_functions() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(v["wall_seconds"].as_f64().unwrap() >= 0.9, "{v}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("started"), "the program's output is kept");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `mimic profile` of code that uses the frame pointer register for
+/// something else (C built without frame pointers, a system library): the
+/// walk up the frames stays inside the thread's stack. C code here holds
+/// -8 in it while it loops; the walk took -8 + 16 for 8, inside the stack,
+/// and read address 0xfffffffffffffff8 (an access violation in the sampler
+/// on Windows, a crash in its signal handler elsewhere; `lu` met it once).
+#[test]
+fn profile_walks_no_frame_outside_the_stack() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-profwalk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(mimic().current_dir(&dir).args(["create", "walk"]).status().unwrap().success());
+    let proj = dir.join("walk");
+    std::fs::create_dir_all(proj.join("c")).unwrap();
+    std::fs::write(proj.join("c/spin.h"), "long long spin(long long n);\n").unwrap();
+    std::fs::write(
+        proj.join("c/spin.c"),
+        r#"#include "spin.h"
+/* n steps of a loop with -8 in the frame pointer register */
+long long spin(long long n) {
+#if defined(__x86_64__)
+    long long left = n;
+    __asm__ volatile("movq %%rbp, %%r11\n\tmovq $-8, %%rbp\n1:\n\tdecq %%rcx\n\tjnz 1b\n\tmovq %%r11, %%rbp" : "+c"(left) : : "r11", "cc", "memory");
+    return n - left;
+#elif defined(__aarch64__)
+    register long long left __asm__("x10") = n;
+    __asm__ volatile("mov x9, x29\n\tmov x29, #-8\n1:\n\tsubs %0, %0, #1\n\tb.ne 1b\n\tmov x29, x9" : "+r"(left) : : "x9", "cc", "memory");
+    return n - left;
+#else
+    long long left = n;
+    while (left > 0) {
+        __asm__ volatile("" : "+r"(left));
+        left--;
+    }
+    return n - left;
+#endif
+}
+"#,
+    )
+    .unwrap();
+    let manifest = std::fs::read_to_string(proj.join("mim.mim")).unwrap();
+    std::fs::write(proj.join("mim.mim"), manifest.replace("link = []", "sources = [\"c/spin.c\"]\n    include = [\"c\"]")).unwrap();
+    std::fs::write(proj.join("src/main.mim"), "module main\n\ntrusted extern \"C\" include \"spin.h\"\n\nfn main() {\n    let n = parse_int(\"1500000000\") else { 0 }\n    print(c::spin(n))\n}\n").unwrap();
+    // (at 5000 samples a second, some thousands of them in the loop)
+    let out = mimic().current_dir(&proj).args(["profile", "--json", "--hz", "5000"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v["samples"].as_u64().unwrap() > 0, "{v}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("1500000000"), "{}", String::from_utf8_lossy(&out.stderr));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

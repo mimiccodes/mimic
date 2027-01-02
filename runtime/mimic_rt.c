@@ -1051,6 +1051,16 @@ void mim_cov_register(int64_t *const *table, int64_t n) {
 }
 
 #if MIM_PROF
+/* Whether the frame at `fp` (its caller's frame pointer, then the return
+ * address: 16 bytes) lies inside [lo, hi), aligned. Written so that it
+ * cannot wrap: code that keeps no frame pointer (a system library's, or
+ * C's) uses the register for anything, and a value near the top of the
+ * address space (-8) passed `fp + 16 <= hi` as 8 <= hi, and the walk read
+ * 0xfffffffffffffff8 (an access violation in the sampler on Windows). */
+static inline int prof_frame_in(uintptr_t fp, uintptr_t lo, uintptr_t hi) {
+    return (fp & 7) == 0 && fp >= lo && fp < hi && hi - fp >= 16;
+}
+
 /* One sample: pc, then the return addresses up the frame-pointer chain
  * (each frame: the caller's frame pointer, then the return address),
  * never outside [sp, hi). */
@@ -1069,7 +1079,7 @@ static void prof_record(int id, uint64_t pc, uint64_t lr, uintptr_t fp, uintptr_
      * the link register (elsewhere it names this function again: harmless) */
     if (lr) s->pc[d++] = lr - 1;
     uintptr_t hi = t->co_hi ? t->co_hi : t->hi;
-    while (d < PROF_DEPTH && fp >= sp && fp + 16 <= hi && (fp & 7) == 0) {
+    while (d < PROF_DEPTH && prof_frame_in(fp, sp, hi)) {
         uintptr_t next = ((uintptr_t *)fp)[0];
         uintptr_t ret = ((uintptr_t *)fp)[1];
         if (!ret) break;
@@ -1154,7 +1164,7 @@ static void prof_job(void) {
     uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
     uintptr_t hi = t_prof_id >= 0 && t_prof_id < PROF_THREADS ? g_prof_threads[t_prof_id].hi : fp + ((uintptr_t)1 << 20);
     int d = 0;
-    while (d < PROF_JOB_DEPTH && fp && fp + 16 <= hi && (fp & 7) == 0) {
+    while (d < PROF_JOB_DEPTH && fp && prof_frame_in(fp, 0, hi)) {
         uintptr_t next = ((uintptr_t *)fp)[0];
         uintptr_t ret = ((uintptr_t *)fp)[1];
         if (!ret) break;
