@@ -4565,6 +4565,8 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_map_typed" => ptr.fn_type(&[p, i64t], false),
             "mim_std_io_flush" => ptr.fn_type(&[], false),
             "mim_thread_count" => self.ctx.i64_type().fn_type(&[], false),
+            "mim_join_share" => self.ctx.i32_type().fn_type(&[p, i64t, i64t], false),
+            "mim_text_join_rest" => ptr.fn_type(&[p, p, p, i64t, i64t], false),
             "mim_set_in_v" => ptr.fn_type(&[p, i64t, p, p], false),
             "mim_shrink_own" | "mim_take_drop_i" => ptr.fn_type(&[p, i64t, i32t], false),
             "mim_truthy" | "mim_as_i64" | "mim_text_ascii" => self.ctx.i64_type().fn_type(&[p], false),
@@ -11881,9 +11883,15 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 // join(⍳ n ¨ (k => …text…), sep): the texts appended as they
                 // are made, no list of them (translit's input: 8 million).
-                // With a pure function and several workers, the parallel map
-                // and a join after can be faster (aho's pieces: 0.21 s on all
-                // cores against 0.32 s in one loop): chosen when running
+                // With a pure function that may be much work per element
+                // (mimic_ir::heavy_body: it loops or recurses, the shared
+                // light/heavy test) and several workers, the parallel map
+                // and a join after: chosen when running. Pieces made by a
+                // few operations are faster in the one loop on any number
+                // of cores, as making, keeping and freeing the list of them
+                // costs more than making them (aho's and kmp's 2 million
+                // pieces, each a call of a short function, on GitHub's Linux
+                // runner: 27 ms in one loop, 47 ms mapped on 4 threads)
                 if !self.no_iota_join
                     && let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
                     && decl.intrinsic
@@ -11893,11 +11901,12 @@ impl<'ctx> Cg<'ctx, '_> {
                     && self.iota_join_shape(&args[0], &args[1])
                 {
                     let pure = matches!(&args[0].kind, ExprKind::Prim { args: ea, .. } if self.purity.operand_is_pure(self.p, self.cur_mod, self.cur_fid, &ea[1]));
-                    // (light work per element, as reading a list, is fastest
-                    // in the one loop on any number of cores, as translit's;
-                    // a call of the program's own functions may be heavy
-                    // enough to share out, as aho's pieces)
-                    let heavy = matches!(&args[0].kind, ExprKind::Prim { args: ea, .. } if {
+                    let heavy = matches!(&args[0].kind, ExprKind::Prim { args: ea, .. }
+                        if matches!(&ea[1].kind, ExprKind::Lambda { body, .. } if mimic_ir::heavy_body(self.p, self.cur_mod, body)));
+                    // (a call of the program's own functions may make a
+                    // costly piece: timed as the loop goes, the rest shared
+                    // out when worth it, wordfreq's words)
+                    let calls = matches!(&args[0].kind, ExprKind::Prim { args: ea, .. } if {
                         let mut calls = false;
                         ea[1].walk(&mut |y| {
                             if let ExprKind::Call { callee, .. } = &y.kind
@@ -11912,7 +11921,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     });
                     let fun = self.cur_fn.unwrap();
                     if !pure || !heavy {
-                        let v = self.iota_map_join(&args[0], &args[1])?.ok_or("internal compiler error: join shape")?;
+                        let v = self.iota_map_join(&args[0], &args[1], pure && calls)?.ok_or("internal compiler error: join shape")?;
                         return self.as_ty(v, ty, "result of `join`");
                     }
                     let th = self.call_rt("mim_thread_count", &[])?.unwrap().into_int_value();
@@ -11920,7 +11929,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let (seq_bb, par_bb, done_bb) = (self.ctx.append_basic_block(fun, "join_seq"), self.ctx.append_basic_block(fun, "join_par"), self.ctx.append_basic_block(fun, "join_done"));
                     self.b.build_conditional_branch(one, seq_bb, par_bb).s()?;
                     self.b.position_at_end(seq_bb);
-                    let v1 = self.iota_map_join(&args[0], &args[1])?.ok_or("internal compiler error: join shape")?;
+                    let v1 = self.iota_map_join(&args[0], &args[1], false)?.ok_or("internal compiler error: join shape")?;
                     let v1 = self.boxed(self.as_ty(v1, ty, "result of `join`")?)?;
                     let seq_end = self.b.get_insert_block().unwrap();
                     self.b.build_unconditional_branch(done_bb).s()?;
@@ -14770,7 +14779,13 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(acc)
     }
 
-    fn iota_map_join(&mut self, xs: &Expr, sep: &Expr) -> R<Option<V<'ctx>>> {
+    /// `share`: a pure function of the program's own, maybe costly enough
+    /// per piece to share out: the loop is timed from element 16, checked
+    /// at elements 32, 64, …,
+    /// and once the pieces left would take long enough at the pace so far
+    /// (mim_join_share), they are made on the thread pool and appended in
+    /// order (mim_text_join_rest).
+    fn iota_map_join(&mut self, xs: &Expr, sep: &Expr, share: bool) -> R<Option<V<'ctx>>> {
         let text = Ty::Arr(El::Char, 0);
         let ExprKind::Prim { prim: Prim::Each, args } = &xs.kind else { return Ok(None) };
         if args.len() != 2 || self.ty_of(sep) != text || self.ty_of(xs) != Ty::Arr(El::Str, 0) {
@@ -14828,18 +14843,84 @@ impl<'ctx> Cg<'ctx, '_> {
         let acc0 = self.b.build_call(mk, &[empty.into(), i64t.const_zero().into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
         // (the inline body's parameter)
         let kslot = if inline.is_some() { Some(self.entry_alloca(Ty::I64, &params[0])?) } else { None };
+        // (shared out: the loop runs in stretches, to element 16, then 32,
+        // 64, … up to n, its only test per element the stretch's end; at
+        // each end mim_join_share reads the clock (at 16, where the timing
+        // starts) and says whether the rest goes to the pool. A short join
+        // reads no clock and makes nothing more.)
+        let shared = if share { Some(self.entry_alloca(Ty::I64, "join_clock")?) } else { None };
         let pre = self.b.get_insert_block().unwrap();
         let head = self.ctx.append_basic_block(fun, "iota_join");
         let body_bb = self.ctx.append_basic_block(fun, "iota_join_step");
         let done = self.ctx.append_basic_block(fun, "iota_join_done");
-        self.b.build_unconditional_branch(head).s()?;
+        let lim0 = if shared.is_some() {
+            let sixteen = i64t.const_int(16, false);
+            let lt = self.b.build_int_compare(IntPredicate::SLT, n, sixteen, "").s()?;
+            Some(self.b.build_select(lt, n, sixteen, "").s()?.into_int_value())
+        } else {
+            None
+        };
+        // (shared out: an outer loop over the stretches, its end fixed for
+        // the inner loop over the pieces, so the inner one is the plain loop)
+        let outer = if shared.is_some() {
+            let o = self.ctx.append_basic_block(fun, "iota_join_stretches");
+            self.b.build_unconditional_branch(o).s()?;
+            self.b.position_at_end(o);
+            let io = self.b.build_phi(i64t, "from").s()?;
+            let acco = self.b.build_phi(self.ptr, "acc_from").s()?;
+            let limp = self.b.build_phi(i64t, "stretch_end").s()?;
+            self.b.build_unconditional_branch(head).s()?;
+            Some((o, io, acco, limp))
+        } else {
+            self.b.build_unconditional_branch(head).s()?;
+            None
+        };
+        let limp = outer.map(|o| o.3);
         self.b.position_at_end(head);
         let ip = self.b.build_phi(i64t, "i").s()?;
         let accp = self.b.build_phi(self.ptr, "acc").s()?;
         let i = ip.as_basic_value().into_int_value();
         let acc = accp.as_basic_value().into_pointer_value();
-        let more = self.b.build_int_compare(IntPredicate::SLT, i, n, "").s()?;
-        self.b.build_conditional_branch(more, body_bb, done).s()?;
+        let end = limp.map(|l| l.as_basic_value().into_int_value()).unwrap_or(n);
+        let more = self.b.build_int_compare(IntPredicate::SLT, i, end, "").s()?;
+        // the blocks that reach `done`, with the text each gives
+        let mut exits: Vec<(PointerValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> = Vec::new();
+        // the stretch's end: (the block going on, the next end)
+        let mut cont: Option<(inkwell::basic_block::BasicBlock<'ctx>, IntValue<'ctx>)> = None;
+        if let Some(t0) = shared {
+            let (seg_bb, ask_bb, rest_bb, on_bb) = (
+                self.ctx.append_basic_block(fun, "iota_join_stretch"),
+                self.ctx.append_basic_block(fun, "iota_join_ask"),
+                self.ctx.append_basic_block(fun, "iota_join_rest"),
+                self.ctx.append_basic_block(fun, "iota_join_on"),
+            );
+            self.b.build_conditional_branch(more, body_bb, seg_bb).s()?;
+            self.b.position_at_end(seg_bb);
+            let fin = self.b.build_int_compare(IntPredicate::SGE, i, n, "").s()?;
+            self.b.build_conditional_branch(fin, done, ask_bb).s()?;
+            exits.push((acc, seg_bb));
+            self.b.position_at_end(ask_bb);
+            let go = self.call_rt("mim_join_share", &[t0.into(), i.into(), n.into()])?.ok_or("internal compiler error: no answer")?.into_int_value();
+            let go = self.b.build_int_compare(IntPredicate::NE, go, go.get_type().const_zero(), "").s()?;
+            self.b.build_conditional_branch(go, rest_bb, on_bb).s()?;
+            self.b.position_at_end(rest_bb);
+            // (the function as a value, for the pool's calls: made only here)
+            let fv = self.closure_value(&args[1])?;
+            let fv = self.boxed(fv)?;
+            let r = self.call_rt("mim_text_join_rest", &[acc.into(), self.basic(fv).into(), self.basic(s).into(), i.into(), n.into()])?.ok_or("internal compiler error: no text")?.into_pointer_value();
+            self.drop_tmp(fv)?;
+            exits.push((r, self.b.get_insert_block().unwrap()));
+            self.b.build_unconditional_branch(done).s()?;
+            self.b.position_at_end(on_bb);
+            let twice = self.b.build_int_add(i, i, "").s()?;
+            let lt = self.b.build_int_compare(IntPredicate::SLT, twice, n, "").s()?;
+            let lim1 = self.b.build_select(lt, twice, n, "").s()?.into_int_value();
+            self.b.build_unconditional_branch(outer.map(|o| o.0).unwrap_or(head)).s()?;
+            cont = Some((on_bb, lim1));
+        } else {
+            self.b.build_conditional_branch(more, body_bb, done).s()?;
+            exits.push((acc, head));
+        }
         self.b.position_at_end(body_bb);
         let first = self.b.build_int_compare(IntPredicate::EQ, i, i64t.const_zero(), "").s()?;
         let first = self.b.build_int_z_extend(first, i32t, "").s()?;
@@ -14861,9 +14942,29 @@ impl<'ctx> Cg<'ctx, '_> {
         let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
         let latch = self.b.get_insert_block().unwrap();
         self.b.build_unconditional_branch(head).s()?;
-        ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
-        accp.add_incoming(&[(&acc0, pre), (&a1, latch)]);
+        match (outer, lim0, cont) {
+            (Some((o, io, acco, limp)), Some(lim0), Some((on_bb, lim1))) => {
+                ip.add_incoming(&[(&io.as_basic_value(), o), (&i1, latch)]);
+                accp.add_incoming(&[(&acco.as_basic_value(), o), (&a1, latch)]);
+                io.add_incoming(&[(&i64t.const_zero(), pre), (&i, on_bb)]);
+                acco.add_incoming(&[(&acc0, pre), (&acc, on_bb)]);
+                limp.add_incoming(&[(&lim0, pre), (&lim1, on_bb)]);
+            }
+            _ => {
+                ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
+                accp.add_incoming(&[(&acc0, pre), (&a1, latch)]);
+            }
+        }
         self.b.position_at_end(done);
+        let acc = if exits.len() == 1 {
+            exits[0].0
+        } else {
+            let phi = self.b.build_phi(self.ptr, "joined").s()?;
+            for (v, bb) in &exits {
+                phi.add_incoming(&[(v, *bb)]);
+            }
+            phi.as_basic_value().into_pointer_value()
+        };
         self.drop_tmp(s)?;
         Ok(Some(V::P(acc, true)))
     }

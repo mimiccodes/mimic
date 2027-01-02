@@ -1,0 +1,41 @@
+module main
+
+// Compiled kernels over more than 16,384 elements run on the pool or on
+// the calling thread, whichever has been faster for each, trying the
+// other now and then: the results are the same whichever way each pass
+// ran, a float sum to the
+// last bit included on any number of threads (its chunks are the same
+// either way; only MIMIC_PAR_GRAIN changes them, so it is printed to six
+// digits here).
+
+type K = { i: i64, best: [i64] }
+
+fn row(s: K) -> K {
+    let (w, v) = (1 + (s.i * 7919) % 300, 1 + (s.i * 104729) % 1000)
+    let prev = s.best
+    { s with i: s.i + 1, best: ⍳ (≢ prev) ¨ (c => if c >= w { prev[c] ⌈ (prev[c - w] + v) } else { prev[c] }) }
+}
+
+type Cs = { cs: [i64] }
+
+fn next(s: Cs) -> Cs {
+    let (cs, n) = (s.cs, ≢ s.cs - 1)
+    let c = (⍳ (n + 1) ¨ (i => cs[i] * cs[n - i] % 1000000007) ▷ +/) % 1000000007
+    { s with cs: push(s.cs, c) }
+}
+
+fn main() {
+    // a cheap row of 40,001 cells, 60 rows
+    let k = K { i: 0, best: ⍳ 40001 ¨ (_ => 0) } ▷ evolve(60, row)
+    print("{k.best[40000]} {k.best[20000]}")
+    // sums growing past one chunk
+    let cs = (Cs { cs: [1] } ▷ evolve(17000, next)).cs
+    print("{cs[17000]}")
+    // a float sum over 100,000 elements, a few times
+    let xs = ⍳ 100000 ¨ (i => 1.0 / (i + 1.0))
+    let sums = ⍳ 5 ¨ (j => +/ (xs ¨ (x => x * (j + 1.0))))
+    print(sums ¨ (s => math::to_int(math::round(s * 1000000.0))))
+    // costly elements: on the pool
+    let ys = ⍳ 50000 ¨ (i => sqrt(sqrt(sqrt(sqrt(1.0 * i + 1.0) + 2.0) + 3.0) + 4.0) / (1.0 + sqrt(sqrt(sqrt(2.0 * i + 5.0) + 6.0) + 7.0)))
+    print(math::to_int(math::round((+/ ys) * 1000000.0)))
+}
