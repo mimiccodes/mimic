@@ -684,11 +684,11 @@ mim_val *mim_std_to_float(mim_val *s) {
  * its block moves it once to a malloc'd block with room to spare, then
  * realloc grows it (amortised O(1) per push, as a C vector). Anything else
  * takes the usual copying path; the result is the same either way. */
-#if defined(__APPLE__)
+#if defined(MIM_VM)
+static size_t block_usable(void *p) { return big_usable(p); }
+#elif defined(__APPLE__)
 #include <malloc/malloc.h>
 static size_t block_usable(void *p) { return malloc_size(p); }
-#elif defined(_WIN32)
-static size_t block_usable(void *p) { return big_usable(p); }
 #else
 #include <malloc.h>
 static size_t block_usable(void *p) { return malloc_usable_size(p); }

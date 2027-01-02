@@ -1567,16 +1567,68 @@ void mim_step_exit(int32_t old) {
 }
 #endif
 
-/* Blocks of values past the pools: malloc's, except on Windows, where a
- * block of a megabyte or more gets address space of its own, reserved four
- * times over (64 MB at least) and committed as it is used. Growing it
- * (push, concat onto it) then commits more pages in place: Windows' heap
- * moved such a block at every doubling, copying it and touching fresh
- * pages for it (a list of 10 million numbers built by push: twice its
- * size in page faults, and its size again in copies). The blocks are
- * listed, so that freeing or growing one can tell them from malloc's. */
+/* Blocks of values past the pools: malloc's, except for a block of a
+ * megabyte or more (on Windows, Linux and macOS), which gets address space
+ * of its own, reserved four times over (64 MB at least) and committed as it
+ * is used. Growing it (push, concat onto it) then commits more pages in
+ * place: Windows' heap moved such a block at every doubling, copying it and
+ * touching fresh pages for it (a list of 10 million numbers built by push:
+ * twice its size in page faults, and its size again in copies). The blocks
+ * are listed, so that freeing or growing one can tell them from malloc's.
+ * On Linux and macOS the whole reservation is mapped at once (the system
+ * gives a page only at its first touch), so committing is counting. */
+#if defined(_WIN32) || ((defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__))
+#define MIM_VM 1
 #ifdef _WIN32
 #include <malloc.h>
+#define vm_pause() YieldProcessor()
+/* the bytes of a block of malloc's */
+#define vm_msize(p) _msize(p)
+static char *vm_os_reserve(size_t res) { return (char *)VirtualAlloc(NULL, res, MEM_RESERVE, PAGE_READWRITE); }
+static int vm_os_commit(char *at, size_t n) { return VirtualAlloc(at, n, MEM_COMMIT, PAGE_READWRITE) != NULL; }
+static void vm_os_release(char *base, size_t res) {
+    (void)res;
+    VirtualFree(base, 0, MEM_RELEASE);
+}
+#else
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#define vm_msize(p) malloc_size(p)
+#else
+#include <malloc.h>
+#define vm_msize(p) malloc_usable_size(p)
+#endif
+#if defined(__x86_64__) || defined(__i386__)
+#define vm_pause() __builtin_ia32_pause()
+#elif defined(__aarch64__)
+#define vm_pause() __asm__ __volatile__("yield")
+#else
+#define vm_pause() ((void)0)
+#endif
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
+/* (on a 2 MB boundary, so that Linux can back it with 2 MB pages,
+ * mim_big_pages: mapped 2 MB longer, the ends past the boundary let go) */
+static char *vm_os_reserve(size_t res) {
+    const size_t huge = (size_t)2 << 20;
+    char *m = (char *)mmap(NULL, res + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (m == (char *)MAP_FAILED) return NULL;
+    char *base = (char *)(((uintptr_t)m + huge - 1) & ~(uintptr_t)(huge - 1));
+    if (base > m) munmap(m, (size_t)(base - m));
+    if (m + res + huge > base + res) munmap(base + res, (size_t)(m + res + huge - (base + res)));
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    madvise(base, res, MADV_HUGEPAGE);
+#endif
+    return base;
+}
+static int vm_os_commit(char *at, size_t n) {
+    (void)at;
+    (void)n;
+    return 1;
+}
+static void vm_os_release(char *base, size_t res) { munmap(base, res); }
+#endif
 #define VM_MIN ((size_t)1 << 20)
 #define VM_GRAIN ((size_t)64 << 10)
 typedef struct {
@@ -1588,7 +1640,7 @@ static int g_vm_n, g_vm_cap;
 static int32_t g_vm_lock;
 static void vm_lock(void) {
     while (__atomic_exchange_n(&g_vm_lock, 1, __ATOMIC_ACQUIRE))
-        while (__atomic_load_n(&g_vm_lock, __ATOMIC_RELAXED)) YieldProcessor();
+        while (__atomic_load_n(&g_vm_lock, __ATOMIC_RELAXED)) vm_pause();
 }
 static void vm_unlock(void) { __atomic_store_n(&g_vm_lock, 0, __ATOMIC_RELEASE); }
 static size_t vm_round(size_t n) { return (n + VM_GRAIN - 1) & ~(VM_GRAIN - 1); }
@@ -1603,7 +1655,9 @@ static int vm_find(const void *p) {
  * into a fresh 6 MB list five times) would otherwise have every page
  * committed and zeroed by the system anew, ~0.4 ms a megabyte on GitHub's
  * Windows machines, where reading them again costs a tenth of that. Two
- * at most, of VM_KEEP bytes committed or less; the larger kept. */
+ * at most, of VM_KEEP bytes committed or less; the larger kept. (Linux and
+ * macOS too: there a page let go and touched again is a fault and a page
+ * zeroed each time, a third of `qoi`'s time on Linux) */
 #define VM_KEEPS 2
 #define VM_KEEP ((size_t)64 << 20)
 static vm_block g_vm_keep[VM_KEEPS];
@@ -1628,9 +1682,9 @@ static void *vm_new(size_t n) {
         size_t com = vm_round(n);
         if (com > kept.reserved) com = kept.reserved;
         if (com > kept.committed) {
-            if (VirtualAlloc(kept.base + kept.committed, com - kept.committed, MEM_COMMIT, PAGE_READWRITE)) kept.committed = com;
+            if (vm_os_commit(kept.base + kept.committed, com - kept.committed)) kept.committed = com;
             else {
-                VirtualFree(kept.base, 0, MEM_RELEASE);
+                vm_os_release(kept.base, kept.reserved);
                 kept.base = NULL;
             }
         }
@@ -1643,15 +1697,15 @@ static void *vm_new(size_t n) {
             return kept.base;
         }
         vm_unlock();
-        VirtualFree(kept.base, 0, MEM_RELEASE);
+        vm_os_release(kept.base, kept.reserved);
     }
     size_t res = vm_round(n > (SIZE_MAX / 4) ? n : n * 4);
     if (res < ((size_t)64 << 20)) res = (size_t)64 << 20;
-    char *base = (char *)VirtualAlloc(NULL, res, MEM_RESERVE, PAGE_READWRITE);
+    char *base = vm_os_reserve(res);
     if (!base) return NULL;
     size_t com = vm_round(n);
-    if (!VirtualAlloc(base, com, MEM_COMMIT, PAGE_READWRITE)) {
-        VirtualFree(base, 0, MEM_RELEASE);
+    if (!vm_os_commit(base, com)) {
+        vm_os_release(base, res);
         return NULL;
     }
     vm_lock();
@@ -1660,7 +1714,7 @@ static void *vm_new(size_t n) {
         vm_block *nb = (vm_block *)realloc(g_vm, sizeof(vm_block) * (size_t)cap);
         if (!nb) {
             vm_unlock();
-            VirtualFree(base, 0, MEM_RELEASE);
+            vm_os_release(base, res);
             return NULL;
         }
         g_vm = nb;
@@ -1690,7 +1744,9 @@ static void big_free(void *p) {
     if (i >= 0) {
         vm_block b = g_vm[i];
         g_vm[i] = g_vm[--g_vm_n];
-        /* kept in an empty place, or in place of a smaller one */
+        /* kept in an empty place, or in place of a smaller one (not by the
+         * memory check, which wants every block freed) */
+#ifndef MIM_MEMCHECK
         if (b.committed <= VM_KEEP) {
             int at = -1;
             for (int k = 0; k < VM_KEEPS; k++)
@@ -1705,12 +1761,13 @@ static void big_free(void *p) {
                 vm_block out = g_vm_keep[at];
                 g_vm_keep[at] = b;
                 vm_unlock();
-                if (out.base) VirtualFree(out.base, 0, MEM_RELEASE);
+                if (out.base) vm_os_release(out.base, out.reserved);
                 return;
             }
         }
+#endif
         vm_unlock();
-        VirtualFree(p, 0, MEM_RELEASE);
+        vm_os_release(b.base, b.reserved);
         return;
     }
     vm_unlock();
@@ -1722,7 +1779,7 @@ static size_t big_usable(void *p) {
     int i = vm_find(p);
     size_t n = i >= 0 ? g_vm[i].committed : 0;
     vm_unlock();
-    return i >= 0 ? n : _msize(p);
+    return i >= 0 ? n : vm_msize(p);
 }
 static void *big_realloc(void *p, size_t n) {
     if (!p) return big_malloc(n);
@@ -1737,7 +1794,7 @@ static void *big_realloc(void *p, size_t n) {
         if (n <= b.reserved) {
             size_t com = vm_round(n);
             if (com > b.reserved) com = b.reserved;
-            if (VirtualAlloc(b.base + b.committed, com - b.committed, MEM_COMMIT, PAGE_READWRITE)) {
+            if (vm_os_commit(b.base + b.committed, com - b.committed)) {
                 g_vm[i].committed = com;
                 vm_unlock();
                 return p;
@@ -1754,7 +1811,7 @@ static void *big_realloc(void *p, size_t n) {
     }
     vm_unlock();
     if (n >= VM_MIN) {
-        size_t old = _msize(p);
+        size_t old = vm_msize(p);
         void *q = vm_new(n);
         if (q) {
             memcpy(q, p, old < n ? old : n);

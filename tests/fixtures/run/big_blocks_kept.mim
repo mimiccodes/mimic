@@ -1,0 +1,50 @@
+module main
+
+// Lists of megabytes made, let go and made again: past a megabyte a list
+// grown by `push` or `concat` gets address space of its own, and when it
+// is let go the runtime keeps it (two at most) for the next big list, whose
+// pages are then touched already (Windows, Linux and macOS). A kept block
+// still holds the last list's numbers: each new list must read as its own,
+// whether it is shorter or longer than the one before, of i64 or of bytes.
+
+type Acc = { i: i64, out: [i64] }
+type Bytes = { i: i64, out: [u8] }
+
+// n numbers pushed one at a time, each from its index and a seed
+fn grown(n: i64, seed: i64) -> [i64] {
+    let end = Acc { i: 0, out: [] } ▷ settle(s => { s with i: s.i + 1, out: push(s.out, (s.i * seed + 7) % 1009) }, s => s.i == n)
+    end.out
+}
+
+// n bytes appended a few at a time
+fn bytes_grown(n: i64, seed: i64) -> [u8] {
+    let end = Bytes { i: 0, out: [] } ▷ settle(s => {
+        let b = (s.i * seed) % 251
+        { s with i: s.i + 3, out: concat(s.out, [b, (b + 1) % 256, (b + 2) % 256]) }
+    }, s => s.i >= n)
+    end.out
+}
+
+fn check(xs: [i64], seed: i64) -> i64 {
+    +/ (⍳ ≢ xs ¨ (i => if xs[i] == (i * seed + 7) % 1009 { 0 } else { 1 }))
+}
+
+fn main() {
+    // longer, shorter, longer again: each list from a kept block or a new one
+    let sizes = [300000 900000 200000 1200000 400000]
+    for k in 0 ‥ ≢ sizes {
+        let xs = grown(sizes[k], k + 3)
+        print("{≢ xs} {+/ xs} {check(xs, k + 3)}")
+    }
+    // two big lists alive at once, then both let go, then two more
+    for k in 0 ‥ 2 {
+        let a = grown(500000, 11 + k)
+        let b = grown(700000, 13 + k)
+        print("{≢ a} {≢ b} {check(a, 11 + k) + check(b, 13 + k)} {(+/ a) - (+/ b)}")
+    }
+    // bytes after numbers, in the blocks numbers left
+    for k in 0 ‥ 3 {
+        let bs = bytes_grown(2000000 + k * 300000, 5 + k)
+        print("{≢ bs} {+/ bs} {bs[0]} {bs[≢ bs - 1]}")
+    }
+}
