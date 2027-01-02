@@ -8,7 +8,7 @@ use mimic_check::{Options, Program, SourceFile};
 use mimic_syntax::codes as C;
 use mimic_project::{MANIFEST, Project, packages};
 use mimic_syntax::parser::parse_file;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1124,31 +1124,349 @@ pub fn prelude_file() -> SourceFile {
     if let Some(sf) = sources::parsed(&key, PRELUDE, "std", "<prelude>") {
         return sf;
     }
-    let ast = prelude_ast();
+    let parts = std_parts();
+    let ast = parts.file(|_| true).unwrap_or_else(|| parse_file(PRELUDE).expect("the prelude parses"));
     let sf = SourceFile { path: key, display: "<prelude>".into(), src: PRELUDE.into(), ast, package: "std".into() };
     sources::remember(&sf);
     sf
 }
 
-/// The prelude's parse: read from the cache this compiler made at its first
-/// build (`MIMIC_PRELUDE_CACHE=0`: parsed every time). It depends on the
-/// compiler alone (the prelude is inside it), so it is made once per
+static TRIM_STD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Load only the standard modules a program names (`mimic check`, `build`,
+/// `run`, `test`). Off for the tools that show what the standard library
+/// has (the language server, `mimic doc`): they load all of it.
+pub fn trim_std(on: bool) {
+    TRIM_STD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn trimming_std() -> bool {
+    TRIM_STD.load(std::sync::atomic::Ordering::Relaxed)
+        && !std::env::var("MIMIC_STD_TRIM").is_ok_and(|v| v == "0")
+        && std::env::var_os("MIMIC_CHECK_STD").is_none()
+}
+
+/// Standard modules the compiler itself writes calls to, whatever the
+/// program names: bit patterns become `math::to_bits`, `bytes::from`
+/// (crates/mimic-syntax/src/bits.rs). A test (below) finds every such
+/// `"<module>::` in the compiler's sources and fails when one is missing.
+const STD_ALWAYS: &[&str] = &["math", "bytes"];
+
+/// The prelude with only the standard modules `files` use: a module is kept
+/// when its name is a word of a program's file (`math` in `math::sqrt`, in
+/// `use math`, even in a comment: a word too many only keeps a module), or
+/// of a module kept, or is in [`STD_ALWAYS`]. The prelude's own items (the
+/// names visible everywhere) are always all there. Only the parts kept are
+/// read from the cache.
+fn trimmed_prelude(files: &[SourceFile]) -> SourceFile {
+    let parts = std_parts();
+    let mut keep: HashSet<&str> = STD_ALWAYS.iter().copied().collect();
+    let mut modules: HashMap<&str, &[String]> = HashMap::new();
+    for p in &parts.parts {
+        match &p.module {
+            Some(m) => {
+                modules.insert(m.as_str(), &p.names);
+            }
+            None => keep.extend(p.names.iter().map(String::as_str)),
+        }
+    }
+    for f in files {
+        let mut words = Vec::new();
+        use_words(&f.ast.module.items, &mut words);
+        program_words(&f.src, |w| words.push(w));
+        for w in words {
+            if let Some((name, _)) = modules.get_key_value(w) {
+                keep.insert(name);
+            }
+        }
+    }
+    // (what the modules kept name, until nothing more is added)
+    let mut todo: Vec<&str> = keep.iter().copied().collect();
+    while let Some(m) = todo.pop() {
+        for n in modules.get(m).copied().unwrap_or_default() {
+            if keep.insert(n.as_str()) {
+                todo.push(n.as_str());
+            }
+        }
+    }
+    let kept = modules.keys().filter(|m| keep.contains(*m)).count();
+    mimic_syntax::timings::note("standard modules", format!("{kept} of {}", modules.len()));
+    // (a part that does not read back: the whole prelude, parsed)
+    let ast = parts.file(|m| keep.contains(m)).unwrap_or_else(|| parse_file(PRELUDE).expect("the prelude parses"));
+    SourceFile { path: PathBuf::from("<prelude>"), display: "<prelude>".into(), src: PRELUDE.into(), ast, package: "std".into() }
+}
+
+/// The prelude's parse in parts, as the cache keeps it: each run of the
+/// prelude's own items, and each standard module (its top-level modules)
+/// on its own, so a build reads only the modules it uses.
+struct StdParts {
+    bytes: Vec<u8>,
+    parts: Vec<StdPart>,
+    /// every standard function, in the order the whole library registers
+    /// them: what mod.mim lists and `mimic check` counts, the same whether
+    /// a program loads all of the library or part
+    rows: Vec<StdRow>,
+}
+
+/// A standard function as mod.mim shows it.
+pub struct StdRow {
+    pub path: String,
+    pub is_extern: bool,
+    pub is_pub: bool,
+    pub line: i64,
+    /// its signature in words (`Function::signature`)
+    pub sig: String,
+}
+
+struct StdPart {
+    /// `None`: items of the prelude's own (always read)
+    module: Option<String>,
+    /// the standard modules its text names (words of it, as
+    /// [`trimmed_prelude`] reads a program's)
+    names: Vec<String>,
+    /// its parse: `store::encode` of the prelude holding these items only
+    at: std::ops::Range<usize>,
+    /// a module's types alone (its nested modules' too), read when the
+    /// module is left out: the runtime knows the standard types by name
+    /// (`mim_desc_chan_Sender`), so every one of them is in every program
+    shell: std::ops::Range<usize>,
+}
+
+const STD_PARTS_MAGIC: &[u8] = b"mimic-std-parts\0";
+
+impl StdParts {
+    /// Parts of the prelude's parse, and what each names.
+    fn make(ast: &mimic_syntax::ast::File) -> StdParts {
+        use mimic_syntax::ast::{File, Item, ModuleDecl};
+        let names: HashSet<&str> = ast.module.items.iter().filter_map(|it| if let Item::Module(m) = it { Some(m.name.as_str()) } else { None }).collect();
+        let words_in = |text: &str, own: &str, out: &mut Vec<String>| {
+            module_words(text, true, |w| {
+                if w != own && names.contains(w) && !out.iter().any(|o| o == w) {
+                    out.push(w.to_string());
+                }
+            });
+        };
+        let m = &ast.module;
+        let holding = |items: Vec<Item>| File { module: ModuleDecl { name: m.name.clone(), is_pub: m.is_pub, items, span: m.span, full: m.full } };
+        let mut bytes = Vec::new();
+        let mut parts: Vec<StdPart> = Vec::new();
+        let mut run: Vec<Item> = Vec::new();
+        let mut run_names: Vec<String> = Vec::new();
+        fn types_only(m: &ModuleDecl) -> ModuleDecl {
+            let items = m
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    Item::Type(_) => Some(it.clone()),
+                    Item::Module(inner) => Some(Item::Module(types_only(inner))),
+                    _ => None,
+                })
+                .collect();
+            ModuleDecl { name: m.name.clone(), is_pub: m.is_pub, items, span: m.span, full: m.full }
+        }
+        let put = |module: Option<String>, names: Vec<String>, items: Vec<Item>, bytes: &mut Vec<u8>, parts: &mut Vec<StdPart>| {
+            let shell_items: Vec<Item> = items.iter().filter_map(|it| if let Item::Module(m) = it { Some(Item::Module(types_only(m))) } else { None }).collect();
+            let start = bytes.len();
+            bytes.extend_from_slice(&mimic_syntax::store::encode(&holding(items)));
+            let at = start..bytes.len();
+            let shell = if module.is_some() {
+                let start = bytes.len();
+                bytes.extend_from_slice(&mimic_syntax::store::encode(&holding(shell_items)));
+                start..bytes.len()
+            } else {
+                at.end..at.end
+            };
+            parts.push(StdPart { module, names, at, shell });
+        };
+        let text = |s: mimic_syntax::Span| PRELUDE.get(s.start..s.end).unwrap_or("");
+        let mut at = 0;
+        for it in &ast.module.items {
+            match it {
+                Item::Module(m) => {
+                    words_in(PRELUDE.get(at.min(m.full.start)..m.full.start).unwrap_or(""), "", &mut run_names);
+                    if !run.is_empty() {
+                        put(None, std::mem::take(&mut run_names), std::mem::take(&mut run), &mut bytes, &mut parts);
+                    }
+                    let mut own = Vec::new();
+                    words_in(text(m.full), &m.name, &mut own);
+                    let mut used = Vec::new();
+                    use_words(&m.items, &mut used);
+                    for w in used {
+                        if w != m.name && names.contains(w) && !own.iter().any(|o| o == w) {
+                            own.push(w.to_string());
+                        }
+                    }
+                    put(Some(m.name.clone()), own, vec![it.clone()], &mut bytes, &mut parts);
+                    at = at.max(m.full.end);
+                }
+                _ => {
+                    if let Item::Use(u) = it {
+                        for w in &u.path {
+                            if names.contains(w.as_str()) && !run_names.contains(w) {
+                                run_names.push(w.clone());
+                            }
+                        }
+                    }
+                    run.push(it.clone())
+                }
+            }
+        }
+        words_in(PRELUDE.get(at..).unwrap_or(""), "", &mut run_names);
+        put(None, run_names, run, &mut bytes, &mut parts);
+        // (the library on its own registers its functions as it does after
+        // a program's: nothing of a program's changes them)
+        let sf = SourceFile { path: PathBuf::from("<prelude>"), display: "<prelude>".into(), src: PRELUDE.into(), ast: ast.clone(), package: "std".into() };
+        let (lib, _) = Program::build(vec![sf], "std");
+        let rows = (0..lib.fns.len())
+            .map(|f| {
+                let func = &lib.fns[f];
+                StdRow {
+                    path: lib.fn_path(f).join("::"),
+                    is_extern: matches!(func.kind, mimic_check::FnKind::Extern { .. }),
+                    is_pub: func.is_pub,
+                    line: func.span.line.max(1) as i64,
+                    sig: func.signature(),
+                }
+            })
+            .collect();
+        StdParts { bytes, parts, rows }
+    }
+
+    /// The bytes the cache keeps: the parts' list, then their parses.
+    fn encode(&self) -> Vec<u8> {
+        let mut w = STD_PARTS_MAGIC.to_vec();
+        let num = |w: &mut Vec<u8>, n: usize| w.extend_from_slice(&(n as u64).to_le_bytes());
+        let text = |w: &mut Vec<u8>, s: &str| {
+            num(w, s.len());
+            w.extend_from_slice(s.as_bytes());
+        };
+        num(&mut w, self.parts.len());
+        for p in &self.parts {
+            match &p.module {
+                Some(m) => text(&mut w, m),
+                None => num(&mut w, usize::MAX),
+            }
+            num(&mut w, p.names.len());
+            for n in &p.names {
+                text(&mut w, n);
+            }
+            num(&mut w, p.at.start);
+            num(&mut w, p.at.end);
+            num(&mut w, p.shell.start);
+            num(&mut w, p.shell.end);
+        }
+        num(&mut w, self.rows.len());
+        for r in &self.rows {
+            text(&mut w, &r.path);
+            num(&mut w, r.is_extern as usize | (r.is_pub as usize) << 1);
+            num(&mut w, r.line as usize);
+            text(&mut w, &r.sig);
+        }
+        num(&mut w, self.bytes.len());
+        w.extend_from_slice(&self.bytes);
+        w
+    }
+
+    /// What [`StdParts::encode`] wrote, or `None` when it is not one whole.
+    fn decode(b: &[u8]) -> Option<StdParts> {
+        let mut pos = STD_PARTS_MAGIC.len();
+        if !b.starts_with(STD_PARTS_MAGIC) {
+            return None;
+        }
+        let num = |pos: &mut usize| -> Option<usize> {
+            let v = u64::from_le_bytes(b.get(*pos..*pos + 8)?.try_into().ok()?);
+            *pos += 8;
+            Some(v as usize)
+        };
+        let text = |pos: &mut usize, n: usize| -> Option<String> {
+            let s = std::str::from_utf8(b.get(*pos..pos.checked_add(n)?)?).ok()?.to_string();
+            *pos += n;
+            Some(s)
+        };
+        let count = num(&mut pos)?;
+        let mut parts = Vec::with_capacity(count.min(1024));
+        for _ in 0..count {
+            let n = num(&mut pos)?;
+            let module = if n == usize::MAX { None } else { Some(text(&mut pos, n)?) };
+            let k = num(&mut pos)?;
+            let mut names = Vec::with_capacity(k.min(1024));
+            for _ in 0..k {
+                let n = num(&mut pos)?;
+                names.push(text(&mut pos, n)?);
+            }
+            let (start, end) = (num(&mut pos)?, num(&mut pos)?);
+            let (s0, s1) = (num(&mut pos)?, num(&mut pos)?);
+            parts.push(StdPart { module, names, at: start..end, shell: s0..s1 });
+        }
+        let count = num(&mut pos)?;
+        let mut rows = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            let n = num(&mut pos)?;
+            let path = text(&mut pos, n)?;
+            let flags = num(&mut pos)?;
+            let line = num(&mut pos)? as i64;
+            let n = num(&mut pos)?;
+            let sig = text(&mut pos, n)?;
+            rows.push(StdRow { path, is_extern: flags & 1 != 0, is_pub: flags & 2 != 0, line, sig });
+        }
+        let len = num(&mut pos)?;
+        let bytes = b.get(pos..)?.to_vec();
+        (bytes.len() == len && parts.iter().all(|p| p.at.start <= p.at.end && p.at.end <= len && p.shell.start <= p.shell.end && p.shell.end <= len)).then_some(StdParts { bytes, parts, rows })
+    }
+
+    /// The prelude's parse with the modules `keep` says yes to (its own
+    /// items all there, in the order written; of the other modules, their
+    /// types), or `None` when a part does not read back.
+    fn file(&self, keep: impl Fn(&str) -> bool) -> Option<mimic_syntax::ast::File> {
+        let mut out: Option<mimic_syntax::ast::File> = None;
+        for p in &self.parts {
+            let range = if p.module.as_deref().is_some_and(|m| !keep(m)) { p.shell.clone() } else { p.at.clone() };
+            let f = mimic_syntax::store::decode(&self.bytes[range])?;
+            match &mut out {
+                None => out = Some(f),
+                Some(o) => o.module.items.extend(f.module.items),
+            }
+        }
+        out
+    }
+}
+
+/// The prelude's parse in parts: read from the cache this compiler made at
+/// its first build (`MIMIC_PRELUDE_CACHE=0`: parsed every time). It depends
+/// on the compiler alone (the prelude is inside it), so it is made once per
 /// compiler version; builds running at once each read a whole file or
 /// none, as the file is written under another name and renamed into place.
-fn prelude_ast() -> mimic_syntax::ast::File {
-    let parse = || parse_file(PRELUDE).expect("the prelude parses");
+fn std_parts() -> &'static StdParts {
+    static PARTS: std::sync::OnceLock<StdParts> = std::sync::OnceLock::new();
+    PARTS.get_or_init(read_std_parts)
+}
+
+/// Every standard function as mod.mim lists them (see [`StdParts::rows`]).
+pub fn std_rows() -> &'static [StdRow] {
+    &std_parts().rows
+}
+
+/// How many functions `mimic check` reports for `p`: the program's own and
+/// the whole standard library's, however much of it was loaded.
+pub fn function_count(p: &Program) -> usize {
+    p.fns.iter().filter(|f| p.mods[f.module].package != "std").count() + std_rows().len()
+}
+
+/// [`std_parts`], read or made (once a process).
+fn read_std_parts() -> StdParts {
+    let parse = || StdParts::make(&parse_file(PRELUDE).expect("the prelude parses"));
     if std::env::var("MIMIC_PRELUDE_CACHE").is_ok_and(|v| v == "0") {
         return parse();
     }
     let Some(path) = prelude_cache_path() else { return parse() };
     if let Ok(bytes) = fs::read(&path)
-        && let Some(ast) = mimic_syntax::store::decode(&bytes)
+        && let Some(parts) = StdParts::decode(&bytes)
     {
         mimic_syntax::timings::note("prelude", "cached");
-        return ast;
+        return parts;
     }
     mimic_syntax::timings::note("prelude", "parsed");
-    let ast = parse();
+    let parts = parse();
     let dir = path.parent().unwrap_or(Path::new("."));
     if fs::create_dir_all(dir).is_ok() {
         // the parses of other compilers (older builds of it) go
@@ -1160,9 +1478,97 @@ fn prelude_ast() -> mimic_syntax::ast::File {
                 }
             }
         }
-        let _ = mimic_toolchain::jobs::write_atomic(&path, &mimic_syntax::store::encode(&ast));
+        let _ = mimic_toolchain::jobs::write_atomic(&path, &parts.encode());
     }
-    ast
+    parts
+}
+
+/// Each word of `text` that may name a module: one followed by `::`
+/// (`math::sqrt`, `http::Response`, `super::json::encode`) and every word
+/// of a line that starts with `use` (`use math`). Strings are read too, and
+/// comments unless `code_only` (the standard library's own text, whose
+/// comments name modules in examples): a word too many only keeps a module.
+fn module_words<'a>(text: &'a str, code_only: bool, mut f: impl FnMut(&'a str)) {
+    let b = text.as_bytes();
+    let mut i = 0;
+    // (on this line: a `use` begun, the words before it, anything else)
+    let (mut use_line, mut words, mut pub_first, mut other) = (false, 0, false, false);
+    let mut in_string = false;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\n' {
+            i += 1;
+            (use_line, words, pub_first, other) = (false, 0, false, false);
+            continue;
+        }
+        if code_only {
+            if in_string && c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_string = !in_string;
+            }
+            // (`//` or `⍝`: a comment to the end of the line)
+            if !in_string && (b[i..].starts_with(b"//") || b[i..].starts_with("⍝".as_bytes())) {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let s = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &text[s..i];
+            if !other && (words == 0 || (words == 1 && pub_first)) && word == "use" {
+                use_line = true;
+            }
+            pub_first |= words == 0 && word == "pub";
+            words += 1;
+            if use_line || b[i..].starts_with(b"::") {
+                f(word);
+            }
+        } else {
+            other |= !c.is_ascii_whitespace();
+            i += 1;
+        }
+    }
+}
+
+/// [`module_words`] of a program's file (comments read too), quicker: the
+/// `::` found by a substring search, the lines by their ends, so a large
+/// program's text costs little more than reading it.
+fn program_words<'a>(text: &'a str, mut f: impl FnMut(&'a str)) {
+    let b = text.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    for (at, _) in text.match_indices("::") {
+        let start = b[..at].iter().rposition(|&c| !ident(c)).map_or(0, |p| p + 1);
+        if start < at && !b[start].is_ascii_digit() {
+            f(&text[start..at]);
+        }
+    }
+    for line in text.lines() {
+        let t = line.trim_start();
+        let t = t.strip_prefix("pub").filter(|r| r.starts_with(char::is_whitespace)).map_or(t, str::trim_start);
+        if t.strip_prefix("use").is_some_and(|r| !r.bytes().next().is_some_and(ident)) {
+            module_words(line, false, &mut f);
+        }
+    }
+}
+
+/// The paths of every `use` in `items` (nested modules' too): a `use`
+/// written over several lines, which [`module_words`] reads in part.
+fn use_words<'a>(items: &'a [mimic_syntax::ast::Item], out: &mut Vec<&'a str>) {
+    for it in items {
+        match it {
+            mimic_syntax::ast::Item::Use(u) => out.extend(u.path.iter().map(String::as_str)),
+            mimic_syntax::ast::Item::Module(m) => use_words(&m.items, out),
+            _ => {}
+        }
+    }
 }
 
 /// The prelude's parse for this compiler: named by its version, its own
@@ -1172,7 +1578,7 @@ fn prelude_cache_path() -> Option<PathBuf> {
     let id = format!("{}|{}|{}|{:?}|", env!("CARGO_PKG_VERSION"), env!("MIMIC_COMMIT"), exe.len(), exe.modified().ok());
     let mut bytes = id.into_bytes();
     bytes.extend_from_slice(PRELUDE.as_bytes());
-    Some(packages::cache_dir().join("prelude").join(format!("{}.ast", mimic_syntax::cache_key(&bytes))))
+    Some(packages::cache_dir().join("prelude").join(format!("{}.std", mimic_syntax::cache_key(&bytes))))
 }
 
 /// Where source text comes from, and parses worth keeping. A command run
@@ -1372,6 +1778,20 @@ pub fn load_for(input: &Input, target: &Target) -> Result<Program, Report> {
 
 /// `tests`: also src/test.mim (for `mimic test`).
 pub fn load_with(input: &Input, target: &Target, tests: bool) -> Result<Program, Report> {
+    if !trimming_std() {
+        return load_std(input, target, tests, false);
+    }
+    // (a program with errors is loaded again with every standard module,
+    // so its messages are the same as ever: a suggestion may name one the
+    // program does not, and a module left out by mistake shows as an error)
+    load_std(input, target, tests, true).or_else(|_| {
+        mimic_syntax::timings::note("standard modules", "all (the program has errors)");
+        load_std(input, target, tests, false)
+    })
+}
+
+/// [`load_with`]: `trim`, only the standard modules the program names.
+fn load_std(input: &Input, target: &Target, tests: bool, trim: bool) -> Result<Program, Report> {
     let mut clock = Phases::new();
     let mut report = Report::default();
     let mut files = Vec::new();
@@ -1459,7 +1879,8 @@ pub fn load_with(input: &Input, target: &Target, tests: bool) -> Result<Program,
         return Err(report);
     }
     clock.mark("C headers");
-    files.push(prelude_file());
+    let prelude = if trim { trimmed_prelude(&files) } else { prelude_file() };
+    files.push(prelude);
     clock.mark("prelude");
     let (mut program, diags) = Program::build(files, &pkg);
     if let Input::Project(p) = input
@@ -1698,7 +2119,9 @@ fn runtime_compile(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&
     // what the runtime archive holds: this system's debug object, and its
     // release bitcode for each CPU level
     let tls = tls.is_some();
-    let plain = target.name.is_none() && !frame_pointers && !counting_rc() && !tls;
+    // (a glibc system's archive never serves the bundled musl its host
+    // target is on a machine without C tools: targets.rs)
+    let plain = target.name.is_none() && !crate::targets::bundled_libc_host() && !frame_pointers && !counting_rc() && !tls;
     let shipped = match (release, bitcode, level) {
         (false, false, None) if plain && cpu.is_none() => Some("debug.o".to_string()),
         (true, true, Some(l)) if plain => Some(format!("release-{l}.bc")),
@@ -1726,7 +2149,14 @@ fn runtime_compile(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&
     let tmp = mimic_toolchain::jobs::temp_beside(&obj);
     let mut c = toolchain::cc(tc, target);
     c.args(&flags).arg(&src).arg("-o").arg(&tmp);
-    run_tool(c, "compiling the mimic runtime")?;
+    run_tool(c, "compiling the mimic runtime").map_err(|e| match tc {
+        // (a Mac without the SDK builds with the prebuilt runtime only)
+        Toolchain::Embedded(toolchain::Sysroot::Darwin { sdk, .. }) if !toolchain::has_sdk(sdk) => format!(
+            "{e}\nnote: this build compiles the runtime from source (not one of the prebuilt ones in {}), which needs the macOS SDK: install the Command Line Tools with `xcode-select --install`",
+            crate::rtpack::FILE
+        ),
+        _ => e,
+    })?;
     fs::rename(&tmp, &obj).map_err(|e| e.to_string())?;
     Ok((obj, shipped))
 }
@@ -2997,6 +3427,101 @@ pub fn build_net(file: &Path, release: bool) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod std_tests {
+    /// Every standard module the compiler writes a call to itself (a
+    /// string `"math::to_bits"` in its sources) is loaded whatever the
+    /// program names: it is in `STD_ALWAYS`.
+    #[test]
+    fn std_modules_the_compiler_calls_are_always_loaded() {
+        let parts = super::StdParts::make(&super::prelude_file().ast);
+        let modules: Vec<&str> = parts.parts.iter().filter_map(|p| p.module.as_deref()).collect();
+        assert!(modules.contains(&"math") && modules.contains(&"ui"), "{modules:?}");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut missing = Vec::new();
+        for krate in ["mimic-syntax", "mimic-check", "mimic-ir", "mimic-codegen"] {
+            for f in std::fs::read_dir(root.join(krate).join("src")).unwrap().flatten() {
+                let src = std::fs::read_to_string(f.path()).unwrap_or_default();
+                // `"module::name"`, the whole string
+                for (i, _) in src.match_indices("::") {
+                    let before = &src[..i];
+                    let Some(q) = before.rfind('"') else { continue };
+                    let module = &before[q + 1..];
+                    let after = &src[i + 2..];
+                    let name_len = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len());
+                    if name_len == 0 || !after[name_len..].starts_with('"') || !modules.contains(&module) {
+                        continue;
+                    }
+                    if !super::STD_ALWAYS.contains(&module) {
+                        missing.push(format!("{}: {module}::{}", f.path().display(), &after[..name_len]));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "standard modules the compiler calls, not in STD_ALWAYS: {missing:?}");
+    }
+
+    /// The prelude read back from its parts (as the cache keeps them) is
+    /// the prelude parsed, item for item in the same order.
+    #[test]
+    fn std_parts_read_back_whole() {
+        let parsed = mimic_syntax::parser::parse_file(super::PRELUDE).unwrap();
+        let made = super::StdParts::make(&parsed);
+        let parts = super::StdParts::decode(&made.encode()).unwrap();
+        assert!(made.rows.len() > 500 && parts.rows.len() == made.rows.len());
+        assert!(parts.rows.iter().zip(&made.rows).all(|(a, b)| a.path == b.path && a.sig == b.sig && a.line == b.line && a.is_pub == b.is_pub && a.is_extern == b.is_extern));
+        let back = parts.file(|_| true).unwrap();
+        assert_eq!(format!("{:?}", back.module), format!("{:?}", parsed.module));
+        // (every module left out: its types only)
+        let none = parts.file(|_| false).unwrap();
+        let shells: Vec<&mimic_syntax::ast::ModuleDecl> = none.module.items.iter().filter_map(|it| if let mimic_syntax::ast::Item::Module(m) = it { Some(m) } else { None }).collect();
+        assert!(shells.iter().any(|m| m.name == "chan" && !m.items.is_empty()));
+        assert!(shells.iter().all(|m| m.items.iter().all(|it| matches!(it, mimic_syntax::ast::Item::Type(_) | mimic_syntax::ast::Item::Module(_)))));
+        assert!(super::StdParts::decode(&super::StdParts::make(&parsed).encode()[..100]).is_none());
+    }
+
+    /// The quick reading of a program's words finds what the plain one does.
+    #[test]
+    fn program_words_as_module_words() {
+        let text = "module main\nuse http\npub use std::{json, fs}\n  use\tmath as m\nfn main() {\n    let x = text::split(\"a::b\", 1) // order::sort\n    users::x + _a1::b\n    5::x\n}\nfn useful() { set::new() }\n";
+        let mut quick: Vec<&str> = Vec::new();
+        super::program_words(text, |w| quick.push(w));
+        let mut plain: Vec<&str> = Vec::new();
+        super::module_words(text, false, |w| plain.push(w));
+        quick.sort();
+        quick.dedup();
+        plain.sort();
+        plain.dedup();
+        assert_eq!(quick, plain);
+        for w in ["http", "json", "fs", "math", "text", "order", "users", "_a1", "set", "a"] {
+            assert!(quick.contains(&w), "{w} in {quick:?}");
+        }
+        assert!(!quick.contains(&"useful") && !quick.contains(&"main"), "{quick:?}");
+    }
+
+    /// Only the standard modules a program names are loaded, with those
+    /// they name in turn.
+    #[test]
+    fn std_trimmed_to_what_is_named() {
+        let file = |src: &str| mimic_check::SourceFile {
+            path: "main.mim".into(),
+            display: "main.mim".into(),
+            src: src.into(),
+            ast: mimic_syntax::parser::parse_file(src).unwrap(),
+            package: "main".into(),
+        };
+        // (the modules loaded: those with their functions, not their types alone)
+        let mods = |sf: &mimic_check::SourceFile| -> Vec<String> {
+            use mimic_syntax::ast::Item;
+            sf.ast.module.items.iter().filter_map(|it| if let Item::Module(m) = it && m.items.iter().any(|i| matches!(i, Item::Fn(_) | Item::Extern(_))) { Some(m.name.clone()) } else { None }).collect()
+        };
+        let hello = super::trimmed_prelude(&[file("module main\nfn main() { print(1) }\n")]);
+        let kept = mods(&hello);
+        assert!(kept.iter().any(|m| m == "math") && !kept.iter().any(|m| m == "ui" || m == "http"), "{kept:?}");
+        let web = super::trimmed_prelude(&[file("module main\nfn main() { print(http::ok(\"x\").status) }\n")]);
+        let kept = mods(&web);
+        // (http names json)
+        assert!(kept.iter().any(|m| m == "http") && kept.iter().any(|m| m == "json"), "{kept:?}");
+    }
+
     /// No thread of the compiler has its handle dropped as it is started:
     /// that detaches it, and detaching threads as they ended crashed the
     /// compiler inside pthread_detach on Linux (SIGSEGV with no message,

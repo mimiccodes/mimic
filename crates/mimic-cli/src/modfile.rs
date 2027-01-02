@@ -55,18 +55,29 @@ pub fn render(project: &Project, p: &Program) -> String {
     }
     let glyphs = g > w;
     let mut functions = Table::default();
-    for (fid, f) in p.fns.iter().enumerate() {
-        let file = &p.files[f.file];
-        let sig = f.signature();
+    let mut row = |path: String, is_extern: bool, is_pub: bool, file: &str, line: i64, sig: &str| {
         let mut t = Table::default();
-        t.entries.push(entry("kind".into(), Value::Ident(if matches!(f.kind, FnKind::Extern { .. }) { "extern" } else { "fn" }.into())));
-        t.entries.push(entry("pub".into(), Value::Bool(f.is_pub)));
-        t.entries.push(entry("file".into(), Value::Str(file.display.clone())));
-        t.entries.push(entry("line".into(), Value::Int(line_of(&file.src, f.span))));
-        let shown = if glyphs { mimic_syntax::format::respell_code(&sig, true) } else { sig.clone() };
+        t.entries.push(entry("kind".into(), Value::Ident(if is_extern { "extern" } else { "fn" }.into())));
+        t.entries.push(entry("pub".into(), Value::Bool(is_pub)));
+        t.entries.push(entry("file".into(), Value::Str(file.into())));
+        t.entries.push(entry("line".into(), Value::Int(line)));
+        let shown = if glyphs { mimic_syntax::format::respell_code(sig, true) } else { sig.to_string() };
         t.entries.push(entry("sig".into(), Value::Str(shown)));
         t.entries.push(entry("hash".into(), Value::Str(format!("{:016x}", fnv1a(sig.as_bytes())))));
-        functions.entries.push(entry(p.fn_path(fid).join("::"), Value::Table(t)));
+        functions.entries.push(entry(path, Value::Table(t)));
+    };
+    // (the standard library's functions after the program's, all of them
+    // whether the program loaded all of the library or the modules it
+    // names: mod.mim is the same whichever command wrote it)
+    for (fid, f) in p.fns.iter().enumerate() {
+        if p.mods[f.module].package == "std" {
+            continue;
+        }
+        let file = &p.files[f.file];
+        row(p.fn_path(fid).join("::"), matches!(f.kind, FnKind::Extern { .. }), f.is_pub, &file.display, line_of(&file.src, f.span), &f.signature());
+    }
+    for r in crate::driver::std_rows() {
+        row(r.path.clone(), r.is_extern, r.is_pub, "<prelude>", r.line, &r.sig);
     }
     let mut lock = Table::default();
     for d in &project.manifest.dependencies {

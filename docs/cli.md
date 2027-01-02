@@ -96,11 +96,15 @@ The phases, in order: `read and parse` (the program's files), `C headers`
 given functions, copied for their callers), `toolchain`, `runtime` (the
 runtime's bitcode, a release build), `code generation` with its steps
 (`llvm set up`, `specialisations`, `analyses`, `lower to llvm ir`,
-`runtime linked`, `llvm passes`, `llvm late passes`, `unreached code dropped`
+`runtime linked`, `llvm passes`, `llvm late passes`, `light passes` (optimised builds: the functions that run once, optimised lightly), `unreached code dropped`
 (release builds), `machine code`),
 `runtime object`, `C sources` and `link`. A phase that did not run is not
 listed; `other` is what no phase covers. The caches: `prelude` (`cached`
-or `parsed`), `runtime` (`cached`, `prebuilt`: taken from the runtime
+or `parsed`: the standard library's parse, made once per compiler version),
+`standard modules` (`K of N`: `check`, `build`, `run` and `test` load only
+the standard modules the program names, by a path such as `math::sqrt` or
+a `use`, and those they name in turn; a program with an error is loaded
+again with all of them, so its messages can name any), `runtime` (`cached`, `prebuilt`: taken from the runtime
 shipped beside `mimic`, or `compiled`) and `build` (`reused`: nothing
 changed, the program built last time is kept), and `machine code` for an
 unoptimised native build (`N compiled (names), M reused`: the parts of
@@ -140,6 +144,7 @@ LLVM generates the code for that triple. If `mimic` has a C library for the targ
 | `MIMIC_HOME` | Overrides `~/.mimic`, which holds the libraries, the runtime cache and the build directories for single-file runs. |
 | `MIMIC_RT_BITCODE` | `0` links the runtime into an executable's release build as a separate object file, as before 0.4.9, instead of optimising it with the program (its LLVM bitcode, made once per runtime and target in `~/.mimic/cache/runtime`, linked into the program's code first). Debug builds and `mimic run` always link the object file, which is quicker to build. |
 | `MIMIC_RT_ARCHIVE` | `0` does not use the runtime prebuilt for this system (`mimic-runtime.tar.gz`, installed beside `mimic`), and compiles the runtime from source at the first build on a machine, as before 0.4.10. With the archive, a first build compiles no C and needs no C headers for the runtime: it takes the debug build's object file, or the release build's bitcode, into `~/.mimic/cache/runtime`. The archive serves only the `mimic` it came with. |
+| `MIMIC_SYSTEM_C` | `0` does not use the system's C compiler, C headers or SDK even when the machine has them, and builds as on a machine without: on Linux native programs are linked with the bundled musl (static), on macOS without the SDK. Such a machine needs none of them (see [targets.md](targets.md)). |
 | `MIMIC_RT_NATIVE` | `1` compiles a native release build's runtime for this machine's own CPU, from source, as before 0.4.10. By default it is made for the most capable CPU level the machine has (x86-64-v2, v3 or v4; apple-m1 on Apple silicon, or the arm64 baseline where LLVM does not see an M1's features, as on some virtual machines; neoverse-n1 or the arm64 baseline on arm64 Linux and Windows), as LLVM models the machine's CPU, the levels the archive ships; the program's code, and the runtime optimised with it, are still made for this very CPU. |
 | `MIMIC_THREADS` | **Runtime:** the number of worker threads (default: all CPUs; `1` runs sequentially). **Compiler:** the threads `mimic check` and `mimic build` split checking over, one function or module per task (default: all CPUs; `1`: one thread). What the compiler says and makes is the same whatever the number. |
 | `MIMIC_PAR_INFER` | **Compiler:** `0` infers types, and lexes and parses a long file, on one thread. By default (since 0.4.10) those run on the threads `MIMIC_THREADS` gives too: type inference tries each wave of walks at once and takes them in order, a file's top-level blocks are lexed each on its own, and its `module … { }` blocks parsed each on its own. The answers, messages and program are the same as on one thread. |

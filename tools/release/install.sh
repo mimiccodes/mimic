@@ -58,9 +58,8 @@ Darwin)
         [ "$machine" = arm64 ] || { echo "error: this mimic is for Apple silicon (arm64); use the macos-x86_64 package" >&2; exit 1; }
     fi
     if ! xcode-select -p >/dev/null 2>&1; then
-        echo "needed: the Xcode Command Line Tools (the macOS SDK). Install them with:"
-        echo "    xcode-select --install"
-        ok=0
+        echo "note: no Xcode Command Line Tools (the macOS SDK): Mimic programs build without them;"
+        echo "C code of your own, windows (ui) and the GPU need them: xcode-select --install"
     fi
     ;;
 Linux)
@@ -76,11 +75,10 @@ Linux)
         fi
     fi
     if ! command -v cc >/dev/null 2>&1; then
-        echo "needed for native Linux programs: a C compiler (cc) to link them. For example:"
+        echo "note: no C compiler (cc): programs are built static, with the C library inside mimic;"
+        echo "to link with this system's own (for C code of your own, windows), install one:"
         echo "    sudo apt install build-essential      # Ubuntu, Debian"
         echo "    sudo dnf install gcc                  # Fedora"
-        echo "(static programs, --target $want-linux, need nothing else)"
-        ok=0
     fi
     ;;
 *)

@@ -158,8 +158,14 @@ fn embedded_sysroot(target: &Target) -> Result<Option<Sysroot>, String> {
     if let Some((sdk_name, platform)) = apple_platform(target)
         && cfg!(target_os = "macos")
     {
-        let Some(sdk) = xcode_sdk(sdk_name) else { return Ok(None) };
-        let sdk_version = sdk_version(&sdk).or_else(|| tool_output("xcrun", &["--sdk", sdk_name, "--show-sdk-version"])).unwrap_or_else(|| "11.0".into());
+        let sdk = if crate::targets::system_c_off() { None } else { xcode_sdk(sdk_name) };
+        // a Mac without the Command Line Tools: macOS itself, no SDK (the
+        // link names libSystem through a stub made from the program's own
+        // symbols, system_stub); other Apple platforms need theirs
+        let Some(sdk) = sdk.or_else(|| (platform == "macos").then(no_sdk)) else { return Ok(None) };
+        let sdk_version = sdk_version(&sdk)
+            .or_else(|| if has_sdk(&sdk) { tool_output("xcrun", &["--sdk", sdk_name, "--show-sdk-version"]) } else { macos_version() })
+            .unwrap_or_else(|| "11.0".into());
         // native builds target this machine's OS; cross builds the triple's minimum
         let min_os = match &target.llvm {
             Some(t) => t
@@ -263,7 +269,22 @@ fn apple_platform(target: &Target) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// An Xcode SDK: `$SDKROOT` for macOS, else what `xcrun` reports.
+/// The stand-in for the SDK on a Mac without one: an empty folder, so the
+/// linker's system root holds nothing (and no header is found either).
+fn no_sdk() -> PathBuf {
+    let dir = libc_cache().join("no-sdk");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Whether `sdk` is a real SDK, not [`no_sdk`]'s stand-in.
+pub fn has_sdk(sdk: &Path) -> bool {
+    sdk.join("usr/lib/libSystem.tbd").is_file()
+}
+
+/// An Xcode SDK: `$SDKROOT` for macOS, else what `xcrun` reports. Without
+/// a developer folder (no Xcode, no Command Line Tools) none, and `xcrun`
+/// is not run: there it only offers to install them, in a dialog.
 pub(crate) fn xcode_sdk(name: &str) -> Option<PathBuf> {
     if name == "macosx"
         && let Some(s) = std::env::var_os("SDKROOT").map(PathBuf::from).filter(|p| p.is_dir())
@@ -273,6 +294,9 @@ pub(crate) fn xcode_sdk(name: &str) -> Option<PathBuf> {
     // what xcrun said last time, while the same developer tools are selected
     // and their SDKs folder is unchanged (each run of xcrun costs ~25 ms)
     let dev = std::env::var_os("DEVELOPER_DIR").map(PathBuf::from).or_else(|| std::fs::read_link("/var/db/xcode_select_link").ok());
+    if !dev.as_deref().unwrap_or(Path::new("/Library/Developer/CommandLineTools")).is_dir() {
+        return None;
+    }
     let memo = libc_cache().join(format!("sdk-{name}.txt"));
     if let Some(dev) = &dev
         && let Ok(text) = std::fs::read_to_string(&memo)
@@ -452,6 +476,15 @@ pub fn mac_main_stack(tc: &Toolchain, exe: &Path) -> Result<(), String> {
 /// may use anything), with libraries of the project's own to link, or with
 /// `MIMIC_LIBSYSTEM_STUB=0`; nor when anything fails: `-lSystem` then.
 fn system_stub(sdk: &Path, platform: &str, arch: &str, job: &LinkJob) -> Option<PathBuf> {
+    if platform == "macos" && !has_sdk(sdk) {
+        // no SDK: the stub is the only libSystem there is (objects that are
+        // not Mach-O object files, archives, add nothing to it)
+        let (mut undefined, mut defined) = (std::collections::BTreeSet::new(), std::collections::HashSet::new());
+        for o in job.objects {
+            let _ = macho_symbols(o, &mut undefined, &mut defined);
+        }
+        return Some(bare_system_stub(arch, job, &undefined, &defined));
+    }
     if platform != "macos" || !job.libs.is_empty() || !job.search.is_empty() || std::env::var("MIMIC_LIBSYSTEM_STUB").is_ok_and(|v| v == "0") {
         return None;
     }
@@ -514,6 +547,23 @@ fn system_stub(sdk: &Path, platform: &str, arch: &str, job: &LinkJob) -> Option<
     let path = job.output.with_file_name("libSystem.tbd");
     std::fs::write(&path, stub).ok()?;
     Some(path)
+}
+
+/// macOS without an SDK: a stub of libSystem naming every symbol the
+/// objects need and do not define, with no list of libSystem's own to
+/// check them against (a name it lacks is then reported when the program
+/// starts, not at the link). Every symbol a plain one: libSystem's weak
+/// and thread-local ones are not used by the runtime.
+fn bare_system_stub(arch: &str, job: &LinkJob, undefined: &std::collections::BTreeSet<String>, defined: &std::collections::HashSet<String>) -> PathBuf {
+    let names: Vec<String> = undefined.iter().filter(|n| !defined.contains(*n)).chain(std::iter::once(&"dyld_stub_binder".to_string())).map(|n| format!("'{}'", n.replace('\'', "''"))).collect();
+    let target = format!("{arch}-macos");
+    let stub = format!(
+        "--- !tapi-tbd\ntbd-version:     4\ntargets:         [ {target} ]\ninstall-name:    '/usr/lib/libSystem.B.dylib'\ncurrent-version: 1351\ncompatibility-version: 1\nexports:\n  - targets:         [ {target} ]\n    symbols: [ {} ]\n...\n",
+        names.join(", ")
+    );
+    let path = job.output.with_file_name("libSystem.tbd");
+    let _ = std::fs::write(&path, stub);
+    path
 }
 
 /// The external symbols a 64-bit Mach-O object file defines and those it
@@ -815,6 +865,18 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
                 // references to what only Mimic programs define)
                 c.arg("-Wl,--gc-sections").arg("-lm");
             }
+            if target.os == "linux" {
+                // no page of padding in the file between the headers, the
+                // code and the constants (GNU ld's default on x86-64 since
+                // 2.31; the pages are still mapped apart in memory)
+                c.arg("-Wl,-z,noseparate-code");
+                // the position-independent executable's relocations packed
+                // (DT_RELR: 12 KB of `.rela.dyn` in `bsearch` to a few
+                // hundred bytes), where the C library reads them (glibc 2.36)
+                if glibc_reads_relr() {
+                    c.arg("-Wl,-z,pack-relative-relocs");
+                }
+            }
             // a 512 MB main-thread stack on macOS (MAC_STACK)
             if matches!(target.os.as_str(), "macosx" | "darwin") && target.env != "macabi" {
                 c.arg(format!("-Wl,-stack_size,{MAC_STACK:#x}"));
@@ -828,6 +890,25 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
             c
         }
     }
+}
+
+/// Whether this system's C library applies packed relative relocations
+/// (DT_RELR): glibc 2.36 or later, the one this `mimic` runs on (a native
+/// build's program runs on it too).
+fn glibc_reads_relr() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn gnu_get_libc_version() -> *const std::ffi::c_char;
+        }
+        // SAFETY: glibc returns a static, NUL-terminated string
+        let v = unsafe { std::ffi::CStr::from_ptr(gnu_get_libc_version()) }.to_string_lossy().into_owned();
+        let mut p = v.split('.').map(|n| n.parse::<u32>().unwrap_or(0));
+        let (major, minor) = (p.next().unwrap_or(0), p.next().unwrap_or(0));
+        (major, minor) >= (2, 36)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    false
 }
 
 /// The file name of the shared library `name` for `target`.
