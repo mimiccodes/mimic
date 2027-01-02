@@ -376,12 +376,12 @@ static int each_worth_sharing(int64_t spent, int64_t done, int64_t left) {
 __attribute__((weak)) const char mim_fn_places[1] = {0};
 /* The length of a symbol's name without what the compiler added after it:
  * a part (`$lambda3.12`, `$typed`) or the suffix of a local symbol made
- * global when the module was written in parts (`.mim.` and 16 hex digits,
- * shim.cpp's mimic_split_codegen). */
+ * global when the module was written in parts (`.mim`, or `.mim.` and 16
+ * hex digits for a variable of the cache of machine code: shim.cpp) */
 MIM_CRASH_PART size_t crash_base_len(const char *sym) {
     size_t n = strcspn(sym, "$");
-    for (size_t k = 0; k + 5 <= n; k++)
-        if (memcmp(sym + k, ".mim.", 5) == 0) return k;
+    for (size_t k = 0; k + 4 <= n; k++)
+        if (memcmp(sym + k, ".mim", 4) == 0 && (k + 4 == n || sym[k + 4] == '.')) return k;
     return n;
 }
 /* A Mimic function's symbol as the source names it:
