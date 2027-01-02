@@ -226,7 +226,7 @@ fn why(f: &Function, r: &Region, j: usize, v: Val, step: Option<&BTreeSet<Val>>)
     let mut order = Vec::new();
     flat(&f.body, &mut order);
     let here = &r.insts[j] as *const crate::Inst;
-    let later = order.iter().skip_while(|i| !std::ptr::eq(**i, here)).skip(1).find(|i| !matches!(i.op, Op::Drop(_)) && i.op.operands().contains(&v));
+    let later = order.iter().skip_while(|i| !std::ptr::eq(**i, here)).skip(1).find(|i| !matches!(i.op, Op::Drop(_)) && i.op.reads(v));
     let name = match def(&f.body, v).map(|i| &i.op) {
         Some(Op::Param(n) | Op::Take(n)) => format!("`{}`", f.params[*n as usize].0),
         _ => "it".into(),

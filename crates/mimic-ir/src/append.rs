@@ -16,8 +16,7 @@ use crate::{Function, Op, Region, Val};
 
 /// Rewrites every such `concat` of the function.
 pub fn function(f: &mut Function) {
-    let mut uses = vec![0u32; f.values as usize];
-    count(&f.body, &mut uses);
+    let uses = crate::index::use_counts(&f.body, f.values);
     region(&mut f.body, &uses);
 }
 
@@ -92,32 +91,13 @@ fn appends_only(step: &Region, var: Val) -> bool {
         match &i.op {
             Op::Concat { list, value, .. } | Op::Push { list, value, .. } if *list == cur && *value != cur => cur = i.dst,
             op => {
-                if op.operands().contains(&cur) || op.regions().iter().any(|g| g.mentions(cur)) {
+                if op.mentions(cur) {
                     return false;
                 }
             }
         }
     }
     cur != var && step.result == Some(cur)
-}
-
-/// How many times each value is read (a region's result counts as a read).
-fn count(r: &Region, uses: &mut [u32]) {
-    for i in &r.insts {
-        for a in i.op.operands() {
-            if let Some(n) = uses.get_mut(a.0 as usize) {
-                *n += 1;
-            }
-        }
-        for g in i.op.regions() {
-            count(g, uses);
-        }
-    }
-    if let Some(v) = r.result
-        && let Some(n) = uses.get_mut(v.0 as usize)
-    {
-        *n += 1;
-    }
 }
 
 #[cfg(test)]

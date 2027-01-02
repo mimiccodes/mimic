@@ -25,8 +25,7 @@ pub fn function(f: &mut Function) {
     for _ in 0..4 {
         let before = next;
         split(&mut f.body, &mut next);
-        let mut uses = vec![0u32; next as usize];
-        count(&f.body, &mut uses);
+        let uses = crate::index::use_counts(&f.body, next);
         region(&mut f.body, &uses, &mut next);
         if next == before {
             break;
@@ -45,7 +44,9 @@ fn split(r: &mut Region, next: &mut u32) {
     while j < r.insts.len() {
         let x = r.insts[j].dst;
         let made = matches!(r.insts[j].op, Op::Join(ref ps) if !ps.is_empty()) && (r.insts[j].ty == i64_list() || r.insts[j].ty == f64_list());
-        let users: Vec<usize> = (0..r.insts.len()).filter(|&m| m != j && (r.insts[m].op.operands().contains(&x) || r.insts[m].op.regions().iter().any(|g| g.mentions(x)))).collect();
+        // (who reads it asked only of a list made whole: asked of every
+        // instruction, the walks made the pass quadratic)
+        let users: Vec<usize> = if made { (0..r.insts.len()).filter(|&m| m != j && r.insts[m].op.mentions(x)).collect() } else { Vec::new() };
         let to_if = match users.as_slice() {
             [m] => matches!(&r.insts[*m].op, Op::If { cond, .. } if *cond != x),
             _ => false,
@@ -266,25 +267,6 @@ fn one(r: &mut Region, k: usize, uses: &[u32], next: &mut u32) -> usize {
     r.insts.remove(j);
     // (j < k: the join is now at k + added - 1)
     k + added
-}
-
-/// How many times each value is read (a region's result counts as a read).
-fn count(r: &Region, uses: &mut [u32]) {
-    for i in &r.insts {
-        for a in i.op.operands() {
-            if let Some(n) = uses.get_mut(a.0 as usize) {
-                *n += 1;
-            }
-        }
-        for g in i.op.regions() {
-            count(g, uses);
-        }
-    }
-    if let Some(v) = r.result
-        && let Some(n) = uses.get_mut(v.0 as usize)
-    {
-        *n += 1;
-    }
 }
 
 #[cfg(test)]

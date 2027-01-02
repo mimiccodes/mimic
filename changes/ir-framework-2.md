@@ -1,0 +1,2 @@
+Changed
+- The IR's passes keep less to answer their questions: `reuse` keeps, for each value, only the parts of its definition it looks through, in an array, where it kept a copy of every operation of the function (an `if` with both its branches whole) in a map; `fold` reads definitions and use counts from the function's index; the five walks counting each value's uses are one. The code made is the same, byte for byte. `escape` and `own` check their answers against the old walk only with `MIMIC_IR_VERIFY=1` (the golden tests), no longer in every debug build of the compiler.
