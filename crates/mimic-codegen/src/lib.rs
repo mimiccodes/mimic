@@ -1043,10 +1043,12 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     // exit value computed once instead: bigfact −5.9%, rangemin −5.3% of
     // instructions); but what it computes for an exit's phi it puts at the
     // end of the loop's body, run every step (prefix_sum's `i % 1000` for
-    // after the loop: +5.3%). `instsimplify` folds those one-entry phis
-    // and `sink` moves such work to the exit, where its only uses are.
+    // after the loop: +5.3%). LICM then moves such work to the exit, where
+    // its only uses are (`sink` did too, but it also moved code that is in
+    // no loop, against the machine scheduler: `headers` +21%); EarlyCSE
+    // folds the copies strength reduction makes of what is computed already
     if settings.opt_level >= 1 && !late_lsr() {
-        cg.module.run_passes("function(loop-simplify,canon-freeze,loop(loop-reduce),instsimplify,sink)", &tm, PassBuilderOptions::create()).s()?;
+        cg.module.run_passes("function(loop-simplify,canon-freeze,loop(loop-reduce),early-cse,loop-mssa(licm<no-allowspeculation>))", &tm, PassBuilderOptions::create()).s()?;
         clock.mark("loop strength reduced");
     }
     // every function of the program at a 64-byte boundary too, as the
