@@ -249,6 +249,7 @@ impl Server {
             }));
         }
         let read = |r: Option<Box<dyn std::io::Read + Send>>| {
+            // (joined below, for what it read)
             std::thread::spawn(move || {
                 let mut s = String::new();
                 if let Some(mut r) = r {

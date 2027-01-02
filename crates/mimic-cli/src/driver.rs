@@ -2986,23 +2986,49 @@ pub fn build_net(file: &Path, release: bool) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod std_tests {
-    /// The compiler's threads, many more than cores, most ending at once
-    /// (no work left for them), over and over, with the compiler's own
-    /// allocator: their handles dropped as they ended crashed `mimic
-    /// check` inside pthread_detach on Linux now and then (SIGSEGV, no
-    /// message).
+    /// No thread of the compiler has its handle dropped as it is started:
+    /// that detaches it, and detaching threads as they ended crashed the
+    /// compiler inside pthread_detach on Linux (SIGSEGV with no message,
+    /// about one `mimic check` in a few thousand; too rare for a test to
+    /// meet it, so the pattern itself is refused). A handle is kept: bound
+    /// (`let t = …`, not `let _ = …`), pushed to be joined, or given to
+    /// `mimic_syntax::par::let_run`; values are freed with `par::free_later`.
     #[test]
-    fn threads_started_and_ended_over_and_over() {
-        let f = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run/field_types.mim");
-        let input = super::Input::File(f);
-        for _ in 0..40 {
-            let p = mimic_syntax::par::with_threads(32, || super::load(&input));
-            assert!(p.is_ok());
+    fn no_thread_detached_as_it_starts() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut bad = Vec::new();
+        for krate in std::fs::read_dir(&root).unwrap().flatten() {
+            let Ok(dir) = std::fs::read_dir(krate.path().join("src")) else { continue };
+            for f in dir.flatten() {
+                let path = f.path();
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&path).unwrap_or_default();
+                let lines: Vec<&str> = src.lines().collect();
+                for (n, line) in lines.iter().enumerate() {
+                    let code = line.split("//").next().unwrap_or("").trim();
+                    // a thread started: `thread::spawn(…)`, or a builder's
+                    // chain (its first line is the one judged); a process's
+                    // `.spawn()` takes nothing
+                    let spawns = code.contains("thread::spawn(") || code.contains(".spawn(|") || code.contains(".spawn(move") || code.contains(".spawn_scoped(") || code.contains("thread::Builder::new()");
+                    if !spawns || code.starts_with('.') {
+                        continue;
+                    }
+                    // (a chain ending on a later line: judged here, at its first)
+                    let kept = (code.starts_with("let ") && !code.starts_with("let _ =") && !code.starts_with("let _="))
+                        || code.starts_with("if let ")
+                        || code.contains("push(")
+                        || code.contains("let_run(")
+                        || code.contains("(joined");
+                    let marked = line.contains("(joined") || n > 0 && lines[n - 1].contains("(joined");
+                    if !kept && !marked {
+                        bad.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+                    }
+                }
+            }
         }
-        let xs: Vec<u64> = (0..64).collect();
-        for _ in 0..400 {
-            assert_eq!(mimic_syntax::par::with_threads(64, || mimic_syntax::par::map(&xs, |_, x| x + 1)).len(), 64);
-        }
+        assert!(bad.is_empty(), "thread handles dropped as the thread starts (keep and join them, or use mimic_syntax::par::let_run):\n{}", bad.join("\n"));
     }
 
     /// Every `MIMIC_…` variable the compiler's crates read is a part of the

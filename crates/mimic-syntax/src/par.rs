@@ -83,6 +83,7 @@ fn run<C: Send, R: Send>(chunks: Vec<C>, f: impl Fn(C) -> R + Sync) -> Vec<R> {
     std::thread::scope(|s| {
         let workers: Vec<_> = (0..n)
             .map(|_| {
+                // (joined below, by join_all)
                 std::thread::Builder::new()
                     .stack_size(STACK)
                     .spawn_scoped(s, || {
