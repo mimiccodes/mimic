@@ -456,75 +456,11 @@ static int place_parts(llvm::Module &M, int count, const std::unordered_set<llvm
     return used;
 }
 
-// Each value's uses in a part cloned from `M` put in the order they have in
-// `M`: a clone makes them in the order it copies, and that order steers
-// instruction selection and register allocation, so the same function was
-// compiled otherwise (see mimic_split_codegen). Uses from outside the part
-// keep their place, first. `at` (a use of `M`: its place among its value's
-// uses) is filled as needed, and kept for the next part.
-static void keep_use_order(const llvm::Module &P, const llvm::ValueToValueMapTy &VMap, std::unordered_map<const llvm::Use *, unsigned> &at, std::unordered_set<const llvm::Value *> &counted) {
-    std::unordered_map<const llvm::Value *, const llvm::Value *> from;
-    from.reserve(VMap.size());
-    for (auto KV : VMap)
-        if (const llvm::Value *C = KV.second)
-            from[C] = KV.first;
-    std::vector<std::pair<const llvm::Use *, uint64_t>> key;
-    auto fix = [&](llvm::Value *V) {
-        if (!V->hasUseList() || !V->hasNUsesOrMore(2))
-            return;
-        auto fo = from.find(V);
-        const llvm::Value *O = fo == from.end() ? V : fo->second;
-        if (counted.insert(O).second) {
-            unsigned i = 0;
-            for (const llvm::Use &U : O->uses()) at[&U] = i++;
-        }
-        key.clear();
-        bool sorted = true;
-        for (const llvm::Use &U : V->uses()) {
-            uint64_t k = 0;
-            auto *I = llvm::dyn_cast<llvm::Instruction>(U.getUser());
-            if (I && I->getModule() == &P) {
-                auto it = from.find(I);
-                if (it != from.end()) {
-                    auto p = at.find(&llvm::cast<llvm::Instruction>(it->second)->getOperandUse(U.getOperandNo()));
-                    if (p != at.end())
-                        k = 1 + (uint64_t)p->second;
-                }
-            }
-            sorted = sorted && (key.empty() || key.back().second <= k);
-            key.emplace_back(&U, k);
-        }
-        if (sorted)
-            return;
-        std::sort(key.begin(), key.end());
-        auto of = [&](const llvm::Use &U) { return std::lower_bound(key.begin(), key.end(), std::make_pair(&U, (uint64_t)0))->second; };
-        V->sortUseList([&](const llvm::Use &a, const llvm::Use &b) { return of(a) < of(b); });
-    };
-    std::unordered_set<llvm::Value *> constants;
-    for (const llvm::GlobalValue &G : P.global_values())
-        fix(const_cast<llvm::GlobalValue *>(&G));
-    for (const llvm::Function &CF : P) {
-        auto &F = const_cast<llvm::Function &>(CF);
-        for (llvm::Argument &A : F.args()) fix(&A);
-        for (llvm::BasicBlock &B : F) {
-            fix(&B);
-            for (llvm::Instruction &I : B) {
-                fix(&I);
-                for (llvm::Value *Op : I.operands())
-                    if (llvm::isa<llvm::Constant>(Op) && !llvm::isa<llvm::GlobalValue>(Op) && Op->hasUseList())
-                        constants.insert(Op);
-            }
-        }
-    }
-    for (llvm::Value *C : constants) fix(C);
-}
-
 // Part `k` of a module (see mimic_split_codegen), cloned from it: what other
-// parts define is a declaration in it, the lists every part would otherwise
-// repeat keep only what is defined here (constructors and the module's
-// assembly: part 0; `llvm.used`: what the part defines), and each value's
-// uses are in the order they have in the module (keep_use_order).
-static std::unique_ptr<llvm::Module> clone_part(const llvm::Module &M, int k, const std::unordered_map<std::string, int> &part, std::unordered_map<const llvm::Use *, unsigned> &at, std::unordered_set<const llvm::Value *> &counted) {
+// parts define is a declaration in it, and the lists every part would
+// otherwise repeat keep only what is defined here (constructors and the
+// module's assembly: part 0; `llvm.used`: what the part defines).
+static std::unique_ptr<llvm::Module> clone_part(const llvm::Module &M, int k, const std::unordered_map<std::string, int> &part) {
     auto mine = [&](const llvm::GlobalValue &G) {
         auto it = part.find(G.getName().str());
         return it == part.end() ? k == 0 : it->second == k;
@@ -565,7 +501,6 @@ static std::unique_ptr<llvm::Module> clone_part(const llvm::Module &M, int k, co
             G.eraseFromParent();
         }
     }
-    keep_use_order(*P, VMap, at, counted);
     // a part declares every variable of the module; one it does not use
     // goes, or an unused thread-local one made hidden (the runtime's, linked
     // in as bitcode) is written as a plain undefined symbol, which GNU ld
@@ -579,20 +514,25 @@ static std::unique_ptr<llvm::Module> clone_part(const llvm::Module &M, int k, co
 }
 
 // Machine code for an optimised module in parts at once (one object file per
-// part, in `paths`, at most `n`): each part (place_parts) is cloned from the
-// module (clone_part), written as bitcode, then read into a context of its
-// own and compiled with a copy of the target machine, on up to `threads`
-// threads (0: one per core). Each value's uses keep the order they have in
-// the module, through the clone and the bitcode: that order steers
-// instruction selection and register allocation, and parts without it
-// (llvm::SplitModule, bitcode written plainly) gave the same IR other code:
-// coins' hot loop one instruction more a step (+7.8%) on x86-64. So each
-// function is compiled as in the whole module. How many parts there are
-// depends on the module alone, never on the threads, and each part's object
-// on its part alone, so the same module gives the same objects on any
-// machine. A module too small to gain is written as one object, by the
-// target machine given. Returns minus the number of objects written, or 1
-// with a message in `err`.
+// part, in `paths`, at most `n`): each part (place_parts: by the code's
+// size, never by names) is cloned from the module (clone_part), written as
+// bitcode, then read into a context of its own and compiled with a copy of
+// the target machine, on up to `threads` threads (0: one per core). How
+// many parts there are depends on the module alone, never on the threads,
+// and each part's object on its part alone, so the same module gives the
+// same objects on any machine. A module too small to gain is written as one
+// object, by the target machine given. Returns minus the number of objects
+// written, or 1 with a message in `err`.
+//
+// A part read back has its values' uses in the reader's order, not the
+// order they had in the module, and loop strength reduction (in code
+// generation) follows that order: the same optimised IR can give other
+// machine code split than whole (coins' hot loop, one instruction a step,
+// +7.8% on x86-64). Keeping the module's order in the parts made each
+// function's code identical to the whole module's, but moved ten programs
+// already split by up to +1.6%: which order is better is chance, so the
+// parts keep the reader's order (docs/gaps: loop strength reduction
+// follows the order of uses).
 extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref, int n, int threads, const char **paths, char *err, size_t errlen) {
     llvm::Module &M = *llvm::unwrap(mod);
     llvm::TargetMachine *TM = reinterpret_cast<llvm::TargetMachine *>(tmref);
@@ -651,15 +591,14 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
     }
     std::unordered_map<std::string, int> part;
     int parts = place_parts(M, count, keep, part);
+    // (each part written without the order of its values' uses: read
+    // back, each comes in the order the reader makes, as it always has;
+    // see the doc comment)
     std::vector<llvm::SmallString<0>> bitcode((size_t)parts);
-    {
-        std::unordered_map<const llvm::Use *, unsigned> at;
-        std::unordered_set<const llvm::Value *> counted;
-        for (int k = 0; k < parts; k++) {
-            std::unique_ptr<llvm::Module> P = clone_part(M, k, part, at, counted);
-            llvm::raw_svector_ostream os(bitcode[(size_t)k]);
-            llvm::WriteBitcodeToFile(*P, os, /*ShouldPreserveUseListOrder=*/true);
-        }
+    for (int k = 0; k < parts; k++) {
+        std::unique_ptr<llvm::Module> P = clone_part(M, k, part);
+        llvm::raw_svector_ostream os(bitcode[(size_t)k]);
+        llvm::WriteBitcodeToFile(*P, os);
     }
     std::vector<std::string> errors((size_t)parts);
     std::atomic<int> next{0};
