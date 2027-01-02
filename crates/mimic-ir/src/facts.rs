@@ -107,6 +107,7 @@ pub fn binary(op: BinOp, a: Option<Range>, b: Option<Range>) -> Option<Range> {
             if bl < 1 || bh > 63 {
                 return None;
             }
+            // the top bits filled with zeros: at most u64::MAX >> k
             Some((0, (u64::MAX >> bl) as i64))
         }
         Shr | UShr => {
