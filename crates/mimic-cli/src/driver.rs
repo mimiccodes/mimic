@@ -1191,11 +1191,8 @@ fn trimmed_prelude(files: &[SourceFile]) -> SourceFile {
     }
     let kept = modules.keys().filter(|m| keep.contains(*m)).count();
     mimic_syntax::timings::note("standard modules", format!("{kept} of {}", modules.len()));
-    let ast = parts.file(|m| keep.contains(m)).unwrap_or_else(|| {
-        let mut ast = parse_file(PRELUDE).expect("the prelude parses");
-        ast.module.items.retain(|it| !matches!(it, mimic_syntax::ast::Item::Module(m) if !keep.contains(m.name.as_str())));
-        ast
-    });
+    // (a part that does not read back: the whole prelude, parsed)
+    let ast = parts.file(|m| keep.contains(m)).unwrap_or_else(|| parse_file(PRELUDE).expect("the prelude parses"));
     SourceFile { path: PathBuf::from("<prelude>"), display: "<prelude>".into(), src: PRELUDE.into(), ast, package: "std".into() }
 }
 
@@ -1229,6 +1226,10 @@ struct StdPart {
     names: Vec<String>,
     /// its parse: `store::encode` of the prelude holding these items only
     at: std::ops::Range<usize>,
+    /// a module's types alone (its nested modules' too), read when the
+    /// module is left out: the runtime knows the standard types by name
+    /// (`mim_desc_chan_Sender`), so every one of them is in every program
+    shell: std::ops::Range<usize>,
 }
 
 const STD_PARTS_MAGIC: &[u8] = b"mimic-std-parts\0";
@@ -1251,10 +1252,31 @@ impl StdParts {
         let mut parts: Vec<StdPart> = Vec::new();
         let mut run: Vec<Item> = Vec::new();
         let mut run_names: Vec<String> = Vec::new();
+        fn types_only(m: &ModuleDecl) -> ModuleDecl {
+            let items = m
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    Item::Type(_) => Some(it.clone()),
+                    Item::Module(inner) => Some(Item::Module(types_only(inner))),
+                    _ => None,
+                })
+                .collect();
+            ModuleDecl { name: m.name.clone(), is_pub: m.is_pub, items, span: m.span, full: m.full }
+        }
         let put = |module: Option<String>, names: Vec<String>, items: Vec<Item>, bytes: &mut Vec<u8>, parts: &mut Vec<StdPart>| {
+            let shell_items: Vec<Item> = items.iter().filter_map(|it| if let Item::Module(m) = it { Some(Item::Module(types_only(m))) } else { None }).collect();
             let start = bytes.len();
             bytes.extend_from_slice(&mimic_syntax::store::encode(&holding(items)));
-            parts.push(StdPart { module, names, at: start..bytes.len() });
+            let at = start..bytes.len();
+            let shell = if module.is_some() {
+                let start = bytes.len();
+                bytes.extend_from_slice(&mimic_syntax::store::encode(&holding(shell_items)));
+                start..bytes.len()
+            } else {
+                at.end..at.end
+            };
+            parts.push(StdPart { module, names, at, shell });
         };
         let text = |s: mimic_syntax::Span| PRELUDE.get(s.start..s.end).unwrap_or("");
         let mut at = 0;
@@ -1330,6 +1352,8 @@ impl StdParts {
             }
             num(&mut w, p.at.start);
             num(&mut w, p.at.end);
+            num(&mut w, p.shell.start);
+            num(&mut w, p.shell.end);
         }
         num(&mut w, self.rows.len());
         for r in &self.rows {
@@ -1371,7 +1395,8 @@ impl StdParts {
                 names.push(text(&mut pos, n)?);
             }
             let (start, end) = (num(&mut pos)?, num(&mut pos)?);
-            parts.push(StdPart { module, names, at: start..end });
+            let (s0, s1) = (num(&mut pos)?, num(&mut pos)?);
+            parts.push(StdPart { module, names, at: start..end, shell: s0..s1 });
         }
         let count = num(&mut pos)?;
         let mut rows = Vec::with_capacity(count.min(1 << 16));
@@ -1386,19 +1411,17 @@ impl StdParts {
         }
         let len = num(&mut pos)?;
         let bytes = b.get(pos..)?.to_vec();
-        (bytes.len() == len && parts.iter().all(|p| p.at.start <= p.at.end && p.at.end <= len)).then_some(StdParts { bytes, parts, rows })
+        (bytes.len() == len && parts.iter().all(|p| p.at.start <= p.at.end && p.at.end <= len && p.shell.start <= p.shell.end && p.shell.end <= len)).then_some(StdParts { bytes, parts, rows })
     }
 
     /// The prelude's parse with the modules `keep` says yes to (its own
-    /// items all there, in the order written), or `None` when a part does
-    /// not read back.
+    /// items all there, in the order written; of the other modules, their
+    /// types), or `None` when a part does not read back.
     fn file(&self, keep: impl Fn(&str) -> bool) -> Option<mimic_syntax::ast::File> {
         let mut out: Option<mimic_syntax::ast::File> = None;
         for p in &self.parts {
-            if p.module.as_deref().is_some_and(|m| !keep(m)) {
-                continue;
-            }
-            let f = mimic_syntax::store::decode(&self.bytes[p.at.clone()])?;
+            let range = if p.module.as_deref().is_some_and(|m| !keep(m)) { p.shell.clone() } else { p.at.clone() };
+            let f = mimic_syntax::store::decode(&self.bytes[range])?;
             match &mut out {
                 None => out = Some(f),
                 Some(o) => o.module.items.extend(f.module.items),
@@ -3447,8 +3470,11 @@ mod std_tests {
         assert!(parts.rows.iter().zip(&made.rows).all(|(a, b)| a.path == b.path && a.sig == b.sig && a.line == b.line && a.is_pub == b.is_pub && a.is_extern == b.is_extern));
         let back = parts.file(|_| true).unwrap();
         assert_eq!(format!("{:?}", back.module), format!("{:?}", parsed.module));
+        // (every module left out: its types only)
         let none = parts.file(|_| false).unwrap();
-        assert!(none.module.items.iter().all(|it| !matches!(it, mimic_syntax::ast::Item::Module(_))));
+        let shells: Vec<&mimic_syntax::ast::ModuleDecl> = none.module.items.iter().filter_map(|it| if let mimic_syntax::ast::Item::Module(m) = it { Some(m) } else { None }).collect();
+        assert!(shells.iter().any(|m| m.name == "chan" && !m.items.is_empty()));
+        assert!(shells.iter().all(|m| m.items.iter().all(|it| matches!(it, mimic_syntax::ast::Item::Type(_) | mimic_syntax::ast::Item::Module(_)))));
         assert!(super::StdParts::decode(&super::StdParts::make(&parsed).encode()[..100]).is_none());
     }
 
@@ -3482,8 +3508,10 @@ mod std_tests {
             ast: mimic_syntax::parser::parse_file(src).unwrap(),
             package: "main".into(),
         };
+        // (the modules loaded: those with their functions, not their types alone)
         let mods = |sf: &mimic_check::SourceFile| -> Vec<String> {
-            sf.ast.module.items.iter().filter_map(|it| if let mimic_syntax::ast::Item::Module(m) = it { Some(m.name.clone()) } else { None }).collect()
+            use mimic_syntax::ast::Item;
+            sf.ast.module.items.iter().filter_map(|it| if let Item::Module(m) = it && m.items.iter().any(|i| matches!(i, Item::Fn(_) | Item::Extern(_))) { Some(m.name.clone()) } else { None }).collect()
         };
         let hello = super::trimmed_prelude(&[file("module main\nfn main() { print(1) }\n")]);
         let kept = mods(&hello);
