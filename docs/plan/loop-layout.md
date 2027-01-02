@@ -26,14 +26,31 @@ Mac (instructions and cycles, `/usr/bin/time -l`), then `probe.yml` on
 Linux, Windows and macOS. A loop whose cycles move with its instructions
 flat is a layout case.
 
-**The change measured.** `MIMIC_LOOP_ALIGN` (crates/mimic-codegen/src/loops.rs):
-each innermost loop of at most 16 LLVM instructions after the optimiser is
-given `llvm.loop.align` 64. Block placement keeps its own test (a loop it
-takes for cold gets no padding; the padding of a hot one is run once per
-entry to the loop, not per turn), so only small hot loops move. Measured
-against the default; kept only if no benchmark's instructions rise over
-0.5% (the gate's limit) and the wall times on all three systems are no
-worse; otherwise closed with the numbers as the gap row's state.
+**Measured (2027-01-02).**
+
+* Each innermost loop of at most 16 LLVM instructions asked for 64 bytes
+  (`llvm.loop.align`): block placement's test did not keep the padding
+  off the way in, which then ran at each entry: `fib` +22% and `diff` +17%
+  instructions on an M3. Dropped.
+* Every block no block falls into at a 64-byte line
+  (`-align-all-nofallthru-blocks=6`): its padding is never run, so the
+  instructions stay the same. `probe.yml` against dev, one core, 24
+  benchmarks (run 53265683816): `regex` −2% Linux, −3% macOS, −3% Windows;
+  `sieve` −8% and `kmp` −6% on Linux only, `brainf` −6% and `levenshtein`
+  −7% on Windows only, `fib` +4% on Linux only; the rest within ±2%. At 32
+  bytes (run 53265713576) nothing held on two systems (`regex` −3% Linux
+  but +6% Windows). The price: machine code 27 to 49% larger (`fib`
+  23.5 → 29.9 KB, `json` 102 → 143 KB, `huffman` 176 → 262 KB on macOS),
+  undoing the smaller executables of 0.4.10 (the corpus's median 166.8 →
+  144.5 KB on Linux).
+
+**Outcome.** Not by default: a size cost of a quarter to a half for speed
+within noise on most programs. Kept as `MIMIC_LOOP_ALIGN=nofall:6`, off,
+for studies: with it on both sides of a comparison, a move that is only
+layout goes away. What would pay is the same alignment for the hot
+functions only (those cold.rs keeps on the full pipeline), which LLVM's
+option, one for the whole process, cannot do: it needs block placement
+told per function.
 
 ## 2. Wall time on AWS breaking the speed gate's ties
 
