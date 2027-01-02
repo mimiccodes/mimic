@@ -195,6 +195,12 @@ static inline void copy_short(char *to, const char *from, int64_t m) {
         memcpy(to, from, (size_t)m);
 }
 
+/* The text of a join grown for more (its appends' rare way, kept out of
+ * them: inlined, grow_owned's size-class work went into the appends' own
+ * path, and `kmp`'s 4 million appends ran 25% more instructions after an
+ * unrelated change to the function around its join) */
+static __attribute__((noinline)) mim_val *join_grow(mim_val *acc, int64_t total) { return grow_owned(acc, total); }
+
 /* the text acc (owned, held once, made by the loop) with sep (unless
  * first) and part (lent) appended, in place. (Both text: the compiler
  * checked their types) */
@@ -205,7 +211,7 @@ mim_val *mim_text_join_add(mim_val *acc, mim_val *part, mim_val *sep, int32_t fi
         acc->len = total;
         acc->data[total] = 0;
     } else {
-        acc = grow_owned(acc, total);
+        acc = join_grow(acc, total);
     }
     copy_short((char *)acc->data + n, (const char *)sep->data, k);
     copy_short((char *)acc->data + n + k, (const char *)part->data, m);
@@ -224,7 +230,7 @@ mim_val *mim_text_join_char(mim_val *acc, int64_t c, mim_val *sep, int32_t first
             acc->len = total;
             acc->data[total] = 0;
         } else {
-            acc = grow_owned(acc, total);
+            acc = join_grow(acc, total);
         }
         copy_short((char *)acc->data + n, (const char *)sep->data, k);
         acc->data[n + k] = (char)c;
@@ -246,7 +252,7 @@ mim_val *mim_text_join_i64(mim_val *acc, int64_t x, mim_val *sep, int32_t first)
         acc->len = total;
         acc->data[total] = 0;
     } else {
-        acc = grow_owned(acc, total);
+        acc = join_grow(acc, total);
     }
     copy_short((char *)acc->data + n, (const char *)sep->data, k);
     copy_short((char *)acc->data + n + k, buf, m);
