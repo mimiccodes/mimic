@@ -100,7 +100,11 @@ runtime's bitcode, a release build), `code generation` with its steps
 (release builds), `machine code`),
 `runtime object`, `C sources` and `link`. A phase that did not run is not
 listed; `other` is what no phase covers. The caches: `prelude` (`cached`
-or `parsed`), `runtime` (`cached`, `prebuilt`: taken from the runtime
+or `parsed`: the standard library's parse, made once per compiler version),
+`standard modules` (`K of N`: `check`, `build`, `run` and `test` load only
+the standard modules the program names, by a path such as `math::sqrt` or
+a `use`, and those they name in turn; a program with an error is loaded
+again with all of them, so its messages can name any), `runtime` (`cached`, `prebuilt`: taken from the runtime
 shipped beside `mimic`, or `compiled`) and `build` (`reused`: nothing
 changed, the program built last time is kept), and `machine code` for an
 unoptimised native build (`N compiled (names), M reused`: the parts of

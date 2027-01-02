@@ -681,6 +681,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     if let Cmd::Build { timings: Some(_), .. } | Cmd::Run { timings: Some(_), .. } | Cmd::Check { timings: Some(_), .. } = &cli.cmd {
         mimic_syntax::timings::enable();
     }
+    // (only the standard modules a program names: the commands that
+    // compile it, not the tools that show the standard library)
+    if matches!(&cli.cmd, Cmd::Build { .. } | Cmd::Run { .. } | Cmd::Check { .. } | Cmd::Test { .. }) {
+        driver::trim_std(true);
+    }
     match cli.cmd {
         Cmd::Create { name, kind } => {
             let (bin, lib) = kind.kinds();
