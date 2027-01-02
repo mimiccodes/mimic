@@ -2741,7 +2741,7 @@ impl Infer<'_> {
             tally.taking += clock.elapsed();
             if !old.is_empty() {
                 // (or here, if no thread can be had)
-                let _ = std::thread::Builder::new().spawn(move || drop(old));
+                mimic_syntax::par::free_later(old);
             }
             i = end;
         }

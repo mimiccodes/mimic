@@ -244,11 +244,12 @@ impl Server {
             .map_err(|e| e.to_string())?;
         if let (Some(text), Some(mut w)) = (stdin, child.stdin.take()) {
             let text = text.to_string();
-            std::thread::spawn(move || {
+            mimic_syntax::par::let_run(std::thread::spawn(move || {
                 let _ = w.write_all(text.as_bytes());
-            });
+            }));
         }
         let read = |r: Option<Box<dyn std::io::Read + Send>>| {
+            // (joined below, for what it read)
             std::thread::spawn(move || {
                 let mut s = String::new();
                 if let Some(mut r) = r {

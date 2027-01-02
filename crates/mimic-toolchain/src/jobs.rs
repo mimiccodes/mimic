@@ -22,8 +22,9 @@ pub fn run(jobs: &[Job], tolerate: bool) -> Result<Vec<(PathBuf, String)>, Strin
     let hard: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     std::thread::scope(|s| {
+        let mut workers = Vec::new();
         for _ in 0..threads {
-            s.spawn(|| {
+            workers.push(s.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(j) = jobs.get(i) else { break };
@@ -68,7 +69,14 @@ pub fn run(jobs: &[Job], tolerate: bool) -> Result<Vec<(PathBuf, String)>, Strin
                         break;
                     }
                 }
-            });
+            }));
+        }
+        // (each joined, never detached: detaching a thread as it ends
+        // crashed the compiler on Linux, inside pthread_detach)
+        for w in workers {
+            if let Err(e) = w.join() {
+                std::panic::resume_unwind(e);
+            }
         }
     });
     if let Some((src, err)) = hard.into_inner().unwrap().first() {

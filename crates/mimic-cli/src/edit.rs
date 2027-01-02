@@ -677,14 +677,14 @@ impl Editor {
         let (tx, rx) = mpsc::channel();
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mimic"));
         let root = self.root.clone();
-        std::thread::spawn(move || {
+        mimic_syntax::par::let_run(std::thread::spawn(move || {
             let out = std::process::Command::new(exe).args(&args).current_dir(&root).env("NO_COLOR", "1").stdin(std::process::Stdio::null()).output();
             let text = match out {
                 Ok(o) => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
                 Err(e) => format!("cannot run mimic: {e}"),
             };
             let _ = tx.send((pane, text));
-        });
+        }));
         self.jobs = Some(rx);
         self.set_pane(pane, vec![(format!("{what}…"), Style::default().fg(MUTED))]);
     }
@@ -1340,10 +1340,10 @@ impl Editor {
             self.repl_log.push((format!("{} {l}", if i == 0 { "›" } else { "…" }), Style::default().fg(ORANGE)));
         }
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        mimic_syntax::par::let_run(std::thread::spawn(move || {
             let r = session.eval(&code);
             let _ = tx.send((session, r));
-        });
+        }));
         self.repl_job = Some(rx);
         let mut lines = self.repl_log.clone();
         lines.push(("…".into(), Style::default().fg(MUTED)));

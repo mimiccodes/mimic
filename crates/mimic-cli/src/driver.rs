@@ -1507,7 +1507,7 @@ pub fn load_with(input: &Input, target: &Target, tests: bool) -> Result<Program,
     // their types choose
     mimic_check::glyphs::lower(&mut program, &tinfo);
     // (the types, freed on another thread: the program goes on meanwhile)
-    let _ = std::thread::Builder::new().spawn(move || drop(tinfo));
+    mimic_syntax::par::free_later(tinfo);
     clock.mark("lower glyphs");
     Ok(program)
 }
@@ -2298,7 +2298,7 @@ pub fn build(input: &Input, profile: &Profile, target: &Target, emit_ir: bool, e
     // the program's tree is let go of beside what comes next (a command
     // that ends here does not wait for it: freeing it took 10% of building
     // a one-line program)
-    let _ = std::thread::Builder::new().spawn(move || drop(program));
+    mimic_syntax::par::free_later(program);
     out
 }
 
@@ -2853,9 +2853,10 @@ fn compile_c_sources(
         .collect();
     let errors = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
+        let mut compiling = Vec::new();
         for (src, obj) in &jobs {
             let (flags, errors) = (&flags, &errors);
-            scope.spawn(move || {
+            compiling.push(scope.spawn(move || {
                 let fresh = match (fs::metadata(src).and_then(|m| m.modified()), fs::metadata(obj).and_then(|m| m.modified())) {
                     (Ok(s), Ok(o)) => o >= s,
                     (Err(e), _) => {
@@ -2872,8 +2873,10 @@ fn compile_c_sources(
                 if let Err(e) = run_tool(c, &format!("compiling {}", src.display())) {
                     errors.lock().unwrap().push(e);
                 }
-            });
+            }));
         }
+        // (joined, never detached: see mimic_syntax::par::join_all)
+        mimic_syntax::par::join_all(compiling);
     });
     let errors = errors.into_inner().unwrap();
     if !errors.is_empty() {
@@ -2994,6 +2997,51 @@ pub fn build_net(file: &Path, release: bool) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod std_tests {
+    /// No thread of the compiler has its handle dropped as it is started:
+    /// that detaches it, and detaching threads as they ended crashed the
+    /// compiler inside pthread_detach on Linux (SIGSEGV with no message,
+    /// about one `mimic check` in a few thousand; too rare for a test to
+    /// meet it, so the pattern itself is refused). A handle is kept: bound
+    /// (`let t = …`, not `let _ = …`), pushed to be joined, or given to
+    /// `mimic_syntax::par::let_run`; values are freed with `par::free_later`.
+    #[test]
+    fn no_thread_detached_as_it_starts() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut bad = Vec::new();
+        for krate in std::fs::read_dir(&root).unwrap().flatten() {
+            let Ok(dir) = std::fs::read_dir(krate.path().join("src")) else { continue };
+            for f in dir.flatten() {
+                let path = f.path();
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&path).unwrap_or_default();
+                let lines: Vec<&str> = src.lines().collect();
+                for (n, line) in lines.iter().enumerate() {
+                    let code = line.split("//").next().unwrap_or("").trim();
+                    // a thread started: `thread::spawn(…)`, or a builder's
+                    // chain (its first line is the one judged); a process's
+                    // `.spawn()` takes nothing
+                    let spawns = code.contains("thread::spawn(") || code.contains(".spawn(|") || code.contains(".spawn(move") || code.contains(".spawn_scoped(") || code.contains("thread::Builder::new()");
+                    if !spawns || code.starts_with('.') {
+                        continue;
+                    }
+                    // (a chain ending on a later line: judged here, at its first)
+                    let kept = (code.starts_with("let ") && !code.starts_with("let _ =") && !code.starts_with("let _="))
+                        || code.starts_with("if let ")
+                        || code.contains("push(")
+                        || code.contains("let_run(")
+                        || code.contains("(joined");
+                    let marked = line.contains("(joined") || n > 0 && lines[n - 1].contains("(joined");
+                    if !kept && !marked {
+                        bad.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "thread handles dropped as the thread starts (keep and join them, or use mimic_syntax::par::let_run):\n{}", bad.join("\n"));
+    }
+
     /// Every `MIMIC_…` variable the compiler's crates read is a part of the
     /// build's key ([`super::CODE_SWITCHES`]): a switch left out made a
     /// build with it on come from the cache of one with it off.

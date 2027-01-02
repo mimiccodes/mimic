@@ -24,7 +24,9 @@ use std::time::{Duration, Instant, SystemTime};
 pub fn warm(background: bool) {
     sources::keep_parses();
     if background {
-        let _ = std::thread::Builder::new().name("mimic-warm".into()).spawn(|| drop(driver::prelude_file()));
+        if let Ok(t) = std::thread::Builder::new().name("mimic-warm".into()).spawn(|| drop(driver::prelude_file())) {
+            mimic_syntax::par::let_run(t);
+        }
     } else {
         drop(driver::prelude_file());
     }
