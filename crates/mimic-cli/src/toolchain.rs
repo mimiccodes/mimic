@@ -815,6 +815,18 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
                 // references to what only Mimic programs define)
                 c.arg("-Wl,--gc-sections").arg("-lm");
             }
+            if target.os == "linux" {
+                // no page of padding in the file between the headers, the
+                // code and the constants (GNU ld's default on x86-64 since
+                // 2.31; the pages are still mapped apart in memory)
+                c.arg("-Wl,-z,noseparate-code");
+                // the position-independent executable's relocations packed
+                // (DT_RELR: 12 KB of `.rela.dyn` in `bsearch` to a few
+                // hundred bytes), where the C library reads them (glibc 2.36)
+                if glibc_reads_relr() {
+                    c.arg("-Wl,-z,pack-relative-relocs");
+                }
+            }
             // a 512 MB main-thread stack on macOS (MAC_STACK)
             if matches!(target.os.as_str(), "macosx" | "darwin") && target.env != "macabi" {
                 c.arg(format!("-Wl,-stack_size,{MAC_STACK:#x}"));
@@ -828,6 +840,25 @@ pub fn link(tc: &Toolchain, target: &Target, job: &LinkJob) -> Command {
             c
         }
     }
+}
+
+/// Whether this system's C library applies packed relative relocations
+/// (DT_RELR): glibc 2.36 or later, the one this `mimic` runs on (a native
+/// build's program runs on it too).
+fn glibc_reads_relr() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn gnu_get_libc_version() -> *const std::ffi::c_char;
+        }
+        // SAFETY: glibc returns a static, NUL-terminated string
+        let v = unsafe { std::ffi::CStr::from_ptr(gnu_get_libc_version()) }.to_string_lossy().into_owned();
+        let mut p = v.split('.').map(|n| n.parse::<u32>().unwrap_or(0));
+        let (major, minor) = (p.next().unwrap_or(0), p.next().unwrap_or(0));
+        (major, minor) >= (2, 36)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    false
 }
 
 /// The file name of the shared library `name` for `target`.

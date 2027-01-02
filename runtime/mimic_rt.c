@@ -3784,8 +3784,10 @@ typedef struct {
     int64_t *pi;
 } reduce_ctx;
 
-static void reduce_range(void *vc, int64_t lo, int64_t hi) {
-    reduce_ctx *c = (reduce_ctx *)vc;
+/* one chunk's reduction, for the operation `prim` (inlined into a kernel
+ * per operation, below, so a program that only sums carries no product,
+ * largest or least) */
+static inline __attribute__((always_inline)) void reduce_body(reduce_ctx *c, int prim, int64_t lo, int64_t hi) {
     int64_t slot = lo / g_grain;
     if (c->pf && c->a->dtype != MIM_F64) {
         /* f32: every step rounded to f32 (the result of f32 arithmetic) */
@@ -3793,7 +3795,7 @@ static void reduce_range(void *vc, int64_t lo, int64_t hi) {
         double acc = getf(c->a, lo);
         for (int64_t i = lo + 1; i < hi; i++) {
             double x = getf(c->a, i);
-            switch (c->prim) {
+            switch (prim) {
             case P_SUM: acc += x; break;
             case P_PRODUCT: acc *= x; break;
             case P_MAX: acc = x > acc ? x : acc; break;
@@ -3805,18 +3807,18 @@ static void reduce_range(void *vc, int64_t lo, int64_t hi) {
     } else if (c->pf) {
         const double *x = (const double *)c->a->data;
         double acc = x[lo];
-        switch (c->prim) {
+        switch (prim) {
         case P_SUM: for (int64_t i = lo + 1; i < hi; i++) acc += x[i]; break;
         case P_PRODUCT: for (int64_t i = lo + 1; i < hi; i++) acc *= x[i]; break;
         case P_MAX: for (int64_t i = lo + 1; i < hi; i++) acc = x[i] > acc ? x[i] : acc; break;
         case P_MIN: for (int64_t i = lo + 1; i < hi; i++) acc = x[i] < acc ? x[i] : acc; break;
         }
         c->pf[slot] = acc;
-    } else if (c->a->dtype == MIM_U64 && (c->prim == P_MAX || c->prim == P_MIN)) {
+    } else if (c->a->dtype == MIM_U64 && (prim == P_MAX || prim == P_MIN)) {
         /* (u64: ordered unsigned) */
         const uint64_t *x = (const uint64_t *)c->a->data;
         uint64_t m = x[lo];
-        if (c->prim == P_MAX)
+        if (prim == P_MAX)
             for (int64_t i = lo + 1; i < hi; i++) m = x[i] > m ? x[i] : m;
         else
             for (int64_t i = lo + 1; i < hi; i++) m = x[i] < m ? x[i] : m;
@@ -3828,7 +3830,7 @@ static void reduce_range(void *vc, int64_t lo, int64_t hi) {
 #define REDUCE_INT(T)                                                                                       \
     do {                                                                                                    \
         const T *x = (const T *)c->a->data;                                                                 \
-        switch (c->prim) {                                                                                  \
+        switch (prim) {                                                                                  \
         case P_SUM: {                                                                                       \
             uint64_t s = (uint64_t)acc;                                                                     \
             for (int64_t i = lo + 1; i < hi; i++) s += (uint64_t)(int64_t)x[i];                             \
@@ -3847,7 +3849,7 @@ static void reduce_range(void *vc, int64_t lo, int64_t hi) {
          * blocks of 2^24 (255 × 2^24 < 2^32), the largest and least in
          * bytes, so the vector loop takes 4 and 16 times the lanes */
         int byte = c->a->dtype == MIM_U8 || c->a->dtype == MIM_BOOL;
-        if (byte && c->prim == P_SUM) {
+        if (byte && prim == P_SUM) {
             const uint8_t *x = (const uint8_t *)c->a->data;
             uint64_t s = (uint64_t)acc;
             for (int64_t b = lo + 1; b < hi;) {
@@ -3858,10 +3860,10 @@ static void reduce_range(void *vc, int64_t lo, int64_t hi) {
                 b = e;
             }
             acc = (int64_t)s;
-        } else if (byte && (c->prim == P_MAX || c->prim == P_MIN)) {
+        } else if (byte && (prim == P_MAX || prim == P_MIN)) {
             const uint8_t *x = (const uint8_t *)c->a->data;
             uint8_t m = x[lo];
-            if (c->prim == P_MAX)
+            if (prim == P_MAX)
                 for (int64_t i = lo + 1; i < hi; i++) m = x[i] > m ? x[i] : m;
             else
                 for (int64_t i = lo + 1; i < hi; i++) m = x[i] < m ? x[i] : m;
@@ -3884,7 +3886,7 @@ static void reduce_range(void *vc, int64_t lo, int64_t hi) {
         int64_t acc = geti(c->a, lo);
         for (int64_t i = lo + 1; i < hi; i++) {
             int64_t x = geti(c->a, i);
-            switch (c->prim) {
+            switch (prim) {
             case P_SUM: acc = (int64_t)((uint64_t)acc + (uint64_t)x); break;
             case P_PRODUCT: acc = (int64_t)((uint64_t)acc * (uint64_t)x); break;
             case P_MAX: acc = x > acc ? x : acc; break;
@@ -3892,6 +3894,23 @@ static void reduce_range(void *vc, int64_t lo, int64_t hi) {
             }
         }
         c->pi[slot] = acc;
+    }
+}
+
+static void reduce_range_sum(void *vc, int64_t lo, int64_t hi) { reduce_body((reduce_ctx *)vc, P_SUM, lo, hi); }
+static void reduce_range_product(void *vc, int64_t lo, int64_t hi) { reduce_body((reduce_ctx *)vc, P_PRODUCT, lo, hi); }
+static void reduce_range_max(void *vc, int64_t lo, int64_t hi) { reduce_body((reduce_ctx *)vc, P_MAX, lo, hi); }
+static void reduce_range_min(void *vc, int64_t lo, int64_t hi) { reduce_body((reduce_ctx *)vc, P_MIN, lo, hi); }
+
+/* the kernel for `prim`: picked where the operation is a constant (the
+ * compiler's call `mim_reduce_i64(P_SUM, …)`, carried in), the others are
+ * then left out of the executable */
+static inline void (*reduce_kernel(int prim))(void *, int64_t, int64_t) {
+    switch (prim) {
+    case P_SUM: return reduce_range_sum;
+    case P_PRODUCT: return reduce_range_product;
+    case P_MAX: return reduce_range_max;
+    default: return reduce_range_min; /* (P_MIN: reduce's only four) */
     }
 }
 
@@ -3965,11 +3984,11 @@ static mim_val *reduce(int prim, mim_val *a) {
     if (nc == 1) {
         if (f) c.pf = &one_f;
         else c.pi = &one_i;
-        reduce_range(&c, 0, a->len);
+        reduce_kernel(prim)(&c, 0, a->len);
     } else {
         if (f) c.pf = (double *)malloc(sizeof(double) * (size_t)nc);
         else c.pi = (int64_t *)malloc(sizeof(int64_t) * (size_t)nc);
-        parallel_for(a->len, reduce_range, &c);
+        parallel_for(a->len, reduce_kernel(prim), &c);
     }
     mim_val *r;
     if (f) {
@@ -4468,7 +4487,7 @@ int64_t mim_reduce_i64(int32_t prim, mim_val *a) {
         if (a->len > 0 && nchunks_of(a->len) == 1) {
             int64_t acc;
             reduce_ctx c = {prim, a, NULL, &acc};
-            reduce_range(&c, 0, a->len);
+            reduce_kernel(prim)(&c, 0, a->len);
             return acc;
         }
     }
