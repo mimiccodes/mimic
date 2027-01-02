@@ -49,10 +49,28 @@ runtime that other programs gain from too, not by tuning `qoi`.
    header written as numbers in front of bytes is one join. Outside loops
    only (a join made at each step is short, and the code's own join of
    bytes is quicker there).
+3. *A kept block used by a join that stays lets the rest go.* The list a
+   round's output is built in may have taken the 8 MB block the last
+   round's pixels left; made in place there, the output held it, and the
+   next pixels had every page given anew (Windows +10%, measured). On
+   Linux and macOS the block's pages past the join (from a 2 MB boundary,
+   a megabyte or more) become a block of their own, kept for the next big
+   list; on Windows, whose reservations go back whole, such a block is not
+   used for the join (made apart, as before).
+
+**Measured (speed probe against `dev`, one core, best of ten in turns).**
+Linux (Zen 5): `qoi` 0.027 → 0.020 s, 1.33× C; 580 page faults (C 1,990).
+macOS (GitHub's M1, noisy): −13% to −37% over three runs, 1.0–1.5× C.
+Windows (Zen 4): unchanged, 1.56× C. What is left on Windows and in the
+program's own time everywhere (Linux: 20 ms against C's 12) is mostly the
+decoder storing each pixel as an i64 (14% of the time on that store; C
+stores 32 bits): narrow storage of lists proven below 2^32, a step of its
+own.
 
 **Other programs.** (1): any program that makes a big list, drops it and
-makes another: `lz77` −33%, `varint` −22%, `huffman` −19%, `rle` −11%,
-`radix` −9% on Linux (one core). (2) is narrow in the corpus: only `qoi`
+makes another: `lz77` −35%, `varint` −25%, `huffman` −22%, `rle` −12%,
+`radix` −10% on Linux (one core); on macOS `radix` −8%, `rle` −8%,
+`varint` −7%; Windows flat (it kept blocks already). (2) is narrow in the corpus: only `qoi`
 puts a header in front of a body built in a loop; the pattern is that of
 any encoder writing a container (a length or a checksum first).
 
