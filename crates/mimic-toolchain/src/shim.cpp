@@ -28,8 +28,11 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Target/TargetMachine.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/GlobalIFunc.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include <functional>
 #include <map>
 #include <unordered_map>
@@ -364,7 +367,8 @@ static const uint64_t PART_WEIGHT = 1500;
 // Which part each defined global of a module goes to, by name (see
 // mimic_split_codegen), in at most `count` parts: a function with those that
 // must share its object (a comdat's members, an alias and what it names, a
-// local in `keep` and everything using it), each such group whole, the
+// local in `keep` and everything using it, a function and whatever holds
+// the address of one of its blocks), each such group whole, the
 // heaviest first into the part with the least code so far (ties: the
 // module's order); a variable tied to no function goes into part 0. The
 // placement depends on the module's code alone, never on its names. Returns
@@ -412,6 +416,13 @@ static int place_parts(llvm::Module &M, int count, const std::unordered_set<llvm
             join(F, F->getResolverFunction());
         if (keep.count(G))
             for (llvm::User *U : G->users()) users(U, G);
+        // (a block's address, in a table of an interpreter's dispatch, is
+        // one only beside its function: elsewhere it is none)
+        if (auto *F = llvm::dyn_cast<llvm::Function>(G))
+            for (llvm::BasicBlock &B : *F)
+                if (B.hasAddressTaken())
+                    if (llvm::BlockAddress *A = llvm::BlockAddress::lookup(&B))
+                        for (llvm::User *W : A->users()) users(W, F);
     }
     std::vector<uint64_t> weight(defs.size(), 0);
     std::vector<bool> code(defs.size(), false);
@@ -445,108 +456,143 @@ static int place_parts(llvm::Module &M, int count, const std::unordered_set<llvm
     return used;
 }
 
-// Part `k` of a module parsed whole (see mimic_split_codegen): what other
-// parts define becomes a declaration of it, and the lists every part would
-// otherwise repeat (constructors, `llvm.used`, the module's assembly) keep
-// only what is defined here (constructors and assembly: part 0). Taking
-// code out keeps the order of the uses left, so each function is compiled
-// as in the whole module.
-static void cut_part(llvm::Module &P, int k, const std::unordered_map<std::string, int> &part) {
+// Each value's uses in a part cloned from `M` put in the order they have in
+// `M`: a clone makes them in the order it copies, and that order steers
+// instruction selection and register allocation, so the same function was
+// compiled otherwise (see mimic_split_codegen). Uses from outside the part
+// keep their place, first. `at` (a use of `M`: its place among its value's
+// uses) is filled as needed, and kept for the next part.
+static void keep_use_order(const llvm::Module &P, const llvm::ValueToValueMapTy &VMap, std::unordered_map<const llvm::Use *, unsigned> &at, std::unordered_set<const llvm::Value *> &counted) {
+    std::unordered_map<const llvm::Value *, const llvm::Value *> from;
+    from.reserve(VMap.size());
+    for (auto KV : VMap)
+        if (const llvm::Value *C = KV.second)
+            from[C] = KV.first;
+    std::vector<std::pair<const llvm::Use *, uint64_t>> key;
+    auto fix = [&](llvm::Value *V) {
+        if (!V->hasUseList() || !V->hasNUsesOrMore(2))
+            return;
+        auto fo = from.find(V);
+        const llvm::Value *O = fo == from.end() ? V : fo->second;
+        if (counted.insert(O).second) {
+            unsigned i = 0;
+            for (const llvm::Use &U : O->uses()) at[&U] = i++;
+        }
+        key.clear();
+        bool sorted = true;
+        for (const llvm::Use &U : V->uses()) {
+            uint64_t k = 0;
+            auto *I = llvm::dyn_cast<llvm::Instruction>(U.getUser());
+            if (I && I->getModule() == &P) {
+                auto it = from.find(I);
+                if (it != from.end()) {
+                    auto p = at.find(&llvm::cast<llvm::Instruction>(it->second)->getOperandUse(U.getOperandNo()));
+                    if (p != at.end())
+                        k = 1 + (uint64_t)p->second;
+                }
+            }
+            sorted = sorted && (key.empty() || key.back().second <= k);
+            key.emplace_back(&U, k);
+        }
+        if (sorted)
+            return;
+        std::sort(key.begin(), key.end());
+        auto of = [&](const llvm::Use &U) { return std::lower_bound(key.begin(), key.end(), std::make_pair(&U, (uint64_t)0))->second; };
+        V->sortUseList([&](const llvm::Use &a, const llvm::Use &b) { return of(a) < of(b); });
+    };
+    std::unordered_set<llvm::Value *> constants;
+    for (const llvm::GlobalValue &G : P.global_values())
+        fix(const_cast<llvm::GlobalValue *>(&G));
+    for (const llvm::Function &CF : P) {
+        auto &F = const_cast<llvm::Function &>(CF);
+        for (llvm::Argument &A : F.args()) fix(&A);
+        for (llvm::BasicBlock &B : F) {
+            fix(&B);
+            for (llvm::Instruction &I : B) {
+                fix(&I);
+                for (llvm::Value *Op : I.operands())
+                    if (llvm::isa<llvm::Constant>(Op) && !llvm::isa<llvm::GlobalValue>(Op) && Op->hasUseList())
+                        constants.insert(Op);
+            }
+        }
+    }
+    for (llvm::Value *C : constants) fix(C);
+}
+
+// Part `k` of a module (see mimic_split_codegen), cloned from it: what other
+// parts define is a declaration in it, the lists every part would otherwise
+// repeat keep only what is defined here (constructors and the module's
+// assembly: part 0; `llvm.used`: what the part defines), and each value's
+// uses are in the order they have in the module (keep_use_order).
+static std::unique_ptr<llvm::Module> clone_part(const llvm::Module &M, int k, const std::unordered_map<std::string, int> &part, std::unordered_map<const llvm::Use *, unsigned> &at, std::unordered_set<const llvm::Value *> &counted) {
     auto mine = [&](const llvm::GlobalValue &G) {
         auto it = part.find(G.getName().str());
         return it == part.end() ? k == 0 : it->second == k;
     };
-    for (auto it = P.global_begin(); it != P.global_end();) {
+    auto listed = [](const llvm::GlobalValue &G) { return G.getName() == "llvm.used" || G.getName() == "llvm.compiler.used"; };
+    llvm::ValueToValueMapTy VMap;
+    std::unique_ptr<llvm::Module> P = llvm::CloneModule(M, VMap, [&](const llvm::GlobalValue *G) {
+        if (G->hasAppendingLinkage())
+            return k == 0 || listed(*G);
+        return mine(*G);
+    });
+    if (k != 0)
+        P->removeModuleInlineAsm();
+    for (auto it = P->global_begin(); it != P->global_end();) {
         llvm::GlobalVariable &G = *it++;
-        if (!G.hasAppendingLinkage())
-            continue;
-        if (G.getName() != "llvm.used" && G.getName() != "llvm.compiler.used") {
-            if (k != 0)
-                G.eraseFromParent();
+        if (G.isDeclaration() && (G.getName().starts_with("llvm.global_") || listed(G))) {
+            G.eraseFromParent();
             continue;
         }
-        auto *A = llvm::dyn_cast_or_null<llvm::ConstantArray>(G.hasInitializer() ? G.getInitializer() : nullptr);
+        if (!listed(G) || !G.hasInitializer())
+            continue;
+        auto *A = llvm::dyn_cast<llvm::ConstantArray>(G.getInitializer());
         if (!A)
             continue;
         std::vector<llvm::Constant *> kept;
         for (llvm::Use &U : A->operands()) {
             auto *V = llvm::dyn_cast<llvm::GlobalValue>(U.get()->stripPointerCasts());
-            if (!V || V->isDeclaration() || mine(*V))
+            if (!V || !V->isDeclaration() || !part.count(V->getName().str()))
                 kept.push_back(llvm::cast<llvm::Constant>(U.get()));
         }
         if (kept.empty()) {
             G.eraseFromParent();
         } else if (kept.size() != A->getNumOperands()) {
             auto *T = llvm::ArrayType::get(A->getType()->getElementType(), kept.size());
-            auto *N = new llvm::GlobalVariable(P, T, G.isConstant(), G.getLinkage(), llvm::ConstantArray::get(T, kept), "", nullptr, G.getThreadLocalMode(), G.getAddressSpace());
+            auto *N = new llvm::GlobalVariable(*P, T, G.isConstant(), G.getLinkage(), llvm::ConstantArray::get(T, kept), "", nullptr, G.getThreadLocalMode(), G.getAddressSpace());
             N->copyAttributesFrom(&G);
             N->takeName(&G);
             G.eraseFromParent();
         }
     }
-    // (the module's own assembly, which defines symbols, in part 0 alone)
-    if (k != 0)
-        P.removeModuleInlineAsm();
-    for (llvm::Function &F : P)
-        if (!F.isDeclaration() && !mine(F)) {
-            F.deleteBody();
-            F.setComdat(nullptr);
-        }
-    for (llvm::GlobalVariable &G : P.globals())
-        if (G.hasInitializer() && !G.hasAppendingLinkage() && !G.getName().starts_with("llvm.") && !mine(G)) {
-            G.setInitializer(nullptr);
-            G.setLinkage(llvm::GlobalValue::ExternalLinkage);
-            G.setComdat(nullptr);
-        }
-    std::vector<llvm::GlobalValue *> gone;
-    for (llvm::GlobalAlias &A : P.aliases())
-        if (!mine(A)) gone.push_back(&A);
-    for (llvm::GlobalIFunc &I : P.ifuncs())
-        if (!mine(I)) gone.push_back(&I);
-    for (llvm::GlobalValue *A : gone) {
-        llvm::GlobalValue *D;
-        if (auto *FT = llvm::dyn_cast<llvm::FunctionType>(A->getValueType()))
-            D = llvm::Function::Create(FT, llvm::GlobalValue::ExternalLinkage, A->getAddressSpace(), "", &P);
-        else
-            D = new llvm::GlobalVariable(P, A->getValueType(), false, llvm::GlobalValue::ExternalLinkage, nullptr, "", nullptr, A->getThreadLocalMode(), A->getAddressSpace());
-        D->takeName(A);
-        D->setVisibility(A->getVisibility());
-        D->setDSOLocal(A->isDSOLocal());
-        A->replaceAllUsesWith(D);
-        A->eraseFromParent();
-    }
+    keep_use_order(*P, VMap, at, counted);
     // a part declares every variable of the module; one it does not use
     // goes, or an unused thread-local one made hidden (the runtime's, linked
     // in as bitcode) is written as a plain undefined symbol, which GNU ld
-    // refuses beside the part defining it as TLS; (a local another part
-    // keeps, used only there, goes too)
-    for (auto it = P.global_begin(); it != P.global_end();) {
+    // refuses beside the part defining it as TLS
+    for (auto it = P->global_begin(); it != P->global_end();) {
         llvm::GlobalVariable &G = *it++;
-        if ((G.isDeclaration() || (G.hasLocalLinkage() && !mine(G))) && G.use_empty())
+        if (G.isDeclaration() && G.use_empty())
             G.eraseFromParent();
     }
-    for (auto it = P.begin(); it != P.end();) {
-        llvm::Function &F = *it++;
-        if (F.hasLocalLinkage() && !mine(F) && F.use_empty())
-            F.eraseFromParent();
-    }
+    return P;
 }
 
 // Machine code for an optimised module in parts at once (one object file per
-// part, in `paths`, at most `n`): the module is written once as bitcode, its
-// uses' order kept, and each part read from it whole into a context of its
-// own, everything other parts define made a declaration (cut_part, placed
-// by place_parts), then compiled with a copy of the target machine, on up
-// to `threads` threads (0: one per core). Each function so reaches code
-// generation exactly as in the whole module: the order of a value's uses
-// steers instruction selection and register allocation, and a part cloned
-// and written without it (llvm::SplitModule) gave the same IR other code:
-// coins' hot loop one instruction more a step (+7.8%) on x86-64. How many
-// parts there are depends on the module alone, never on the threads, and
-// each part's object on its part alone, so the same module gives the same
-// objects on any machine. A module too small to gain is written as one
-// object, by the target machine given. Returns minus the number of objects
-// written, or 1 with a message in `err`.
+// part, in `paths`, at most `n`): each part (place_parts) is cloned from the
+// module (clone_part), written as bitcode, then read into a context of its
+// own and compiled with a copy of the target machine, on up to `threads`
+// threads (0: one per core). Each value's uses keep the order they have in
+// the module, through the clone and the bitcode: that order steers
+// instruction selection and register allocation, and parts without it
+// (llvm::SplitModule, bitcode written plainly) gave the same IR other code:
+// coins' hot loop one instruction more a step (+7.8%) on x86-64. So each
+// function is compiled as in the whole module. How many parts there are
+// depends on the module alone, never on the threads, and each part's object
+// on its part alone, so the same module gives the same objects on any
+// machine. A module too small to gain is written as one object, by the
+// target machine given. Returns minus the number of objects written, or 1
+// with a message in `err`.
 extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref, int n, int threads, const char **paths, char *err, size_t errlen) {
     llvm::Module &M = *llvm::unwrap(mod);
     llvm::TargetMachine *TM = reinterpret_cast<llvm::TargetMachine *>(tmref);
@@ -605,23 +651,27 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
     }
     std::unordered_map<std::string, int> part;
     int parts = place_parts(M, count, keep, part);
-    llvm::SmallString<0> whole;
+    std::vector<llvm::SmallString<0>> bitcode((size_t)parts);
     {
-        llvm::raw_svector_ostream os(whole);
-        llvm::WriteBitcodeToFile(M, os, /*ShouldPreserveUseListOrder=*/true);
+        std::unordered_map<const llvm::Use *, unsigned> at;
+        std::unordered_set<const llvm::Value *> counted;
+        for (int k = 0; k < parts; k++) {
+            std::unique_ptr<llvm::Module> P = clone_part(M, k, part, at, counted);
+            llvm::raw_svector_ostream os(bitcode[(size_t)k]);
+            llvm::WriteBitcodeToFile(*P, os, /*ShouldPreserveUseListOrder=*/true);
+        }
     }
     std::vector<std::string> errors((size_t)parts);
     std::atomic<int> next{0};
     auto work = [&]() {
         for (int k; (k = next.fetch_add(1)) < parts;) {
             llvm::LLVMContext C;
-            auto buf = llvm::MemoryBufferRef(llvm::StringRef(whole.data(), whole.size()), "module");
+            auto buf = llvm::MemoryBufferRef(llvm::StringRef(bitcode[(size_t)k].data(), bitcode[(size_t)k].size()), "part");
             auto MOrErr = llvm::parseBitcodeFile(buf, C);
             if (!MOrErr) {
                 errors[(size_t)k] = llvm::toString(MOrErr.takeError());
                 continue;
             }
-            cut_part(**MOrErr, k, part);
             std::unique_ptr<llvm::TargetMachine> T(TM->getTarget().createTargetMachine(
                 TM->getTargetTriple(), TM->getTargetCPU(), TM->getTargetFeatureString(), TM->Options,
                 TM->getRelocationModel(), TM->getCodeModel(), TM->getOptLevel()));
