@@ -63,6 +63,24 @@ Memory
 
 The report is also saved as JSON next to the program (`target/profiling/NAME.profile.json`) for editors and scripts; `--json` prints it instead.
 
+## The JSON report
+
+`--json` (and the saved `NAME.profile.json`) holds the report as one object. Shares are fractions of the samples (0 to 1); places are the source's, with `file` as shown to people and `path` absolute, for an editor to open.
+
+| Field | What it holds |
+|---|---|
+| `program`, `wall_seconds`, `cpu_seconds`, `rate_hz`, `samples`, `lost_samples` | The run: its executable, its time, the sampler's real rate, the samples taken and those dropped |
+| `outside_mimic` | The share of samples with no Mimic function on the stack |
+| `functions` | The top functions by self time (`--top`), each `{function, part, self, total, samples, location: {file, line}, where}`: `part` is `kernel@21`, `lambda@12`, `task` or null, `where` the compiler's decisions (`parallel`, `fused`, …) |
+| `frames` | Every Mimic function and part seen in any sample, none cut: `{function, part, location: {file, path, line}, self_samples, total_samples}`. Time beside each function in an editor comes from here |
+| `stacks` | Each distinct stack of Mimic frames, outermost first, as indices into `frames`, with its count: `{frames: [0, 3, 4], samples: 120}`, the most sampled first. A flame graph is drawn from these; a frame calling itself directly shows once |
+| `unnamed` | Any frame left without a name (none, in a profile of the corpus: CI checks it) |
+| `runtime` | The runtime's and the system's functions sampled innermost, `{function, self, samples}` |
+| `threads` | Each thread: `{name, working, seen, samples, waiting}` |
+| `gpu`, `memory` | `{seconds, kernels, bytes}`; `{allocated_bytes, allocations, copied_bytes, copies}` |
+
+A line's own time is not in the report yet: samples are named by function, lambda and kernel, each at its line.
+
 ## How it works
 
 The program is built for release, as `mimic build` would build it, with two differences (in `target/profiling/`): frame pointers are kept, so the stack can be read, and every allocation goes through the runtime's allocator, which counts them. The runtime then wakes about a thousand times a second and records where each of its threads is: the instruction and the calls that led there. A thread waiting for work, for the network or in `time::sleep` only counts as waiting. A server's event loop is sampled too: its threads, and the tasks running on them, each on its own stack. At exit, the samples are named with the program's symbol table and joined with the compiler's decisions. Nothing is added to the program's own code, so it runs at nearly full speed.

@@ -145,10 +145,10 @@ mimic panic: src/main.mim:12: index 5 out of bounds for length 3
 mimic panic: src/main.mim:20: too big: 7
 ```
 
-The second is `panic("too big: {n}")`, your own stop. A crash the program cannot report itself, such as a recursion too deep for the stack, is still named, with the function it happened in:
+The second is `panic("too big: {n}")`, your own stop. A crash the program cannot report itself, such as a recursion too deep for the stack, is still named, with the function it happened in and where that function is written:
 
 ```text
-mimic: the program crashed: a stack overflow (a recursion too deep?), in main::down
+mimic: the program crashed: a stack overflow (a recursion too deep?), in main::down (src/main.mim:3)
 ```
 
 Use `Option` and `Result` for things that can legitimately go wrong, like user input, files and the network. Leave panics for broken assumptions.
