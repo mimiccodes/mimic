@@ -1402,8 +1402,8 @@ impl Op {
             Op::Join(ps) => ps.iter().any(|x| x.any_val(p)),
             Op::Reduce(_, t, _) | Op::Map(t) => t.any_val(p),
             Op::Embed { uses, .. } => uses.iter().any(|(_, v, _)| p(*v)),
-            Op::MapCell { map, key, default, uses, .. } => p(*map) || p(*key) || default.is_some_and(|d| p(d)) || uses.iter().any(|(_, v, _)| p(*v)),
-            Op::Loop { init, count, extra, .. } => p(*init) || count.is_some_and(|c| p(c)) || extra.iter().any(|v| p(*v)),
+            Op::MapCell { map, key, default, uses, .. } => p(*map) || p(*key) || matches!(default, Some(d) if p(*d)) || uses.iter().any(|(_, v, _)| p(*v)),
+            Op::Loop { init, count, extra, .. } => p(*init) || matches!(count, Some(c) if p(*c)) || extra.iter().any(|v| p(*v)),
         }
     }
 
@@ -1422,7 +1422,7 @@ impl Op {
     pub fn any_region(&self, p: &mut dyn FnMut(&Region) -> bool) -> bool {
         match self {
             Op::If { then, els, .. } => p(then) || p(els),
-            Op::Loop { done, step, .. } => done.as_ref().is_some_and(|d| p(d)) || p(step),
+            Op::Loop { done, step, .. } => matches!(done, Some(d) if p(d)) || p(step),
             _ => false,
         }
     }
