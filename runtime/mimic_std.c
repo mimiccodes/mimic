@@ -1537,6 +1537,11 @@ static mim_val *join_own(mim_piece *ps, int64_t np, int dt) {
      * there with its room recorded; a pooled list would move) */
     size_t room = xs->desc ? ROOM_OF(xs) : class_of(dt, payload_bytes(dt, len)) >= SIZE_CLASSES ? block_usable(xs) - sizeof(mim_val) : 0;
     if (room < payload_bytes(dt, total)) return NULL;
+#if defined(MIM_VM) && defined(_WIN32)
+    /* (a block kept from a bigger list, which cannot be split: the join is
+     * made apart, so the block goes back to be kept, big_trim) */
+    if (big_oversized(xs, sizeof(mim_val) + payload_bytes(dt, total))) return NULL;
+#endif
     xs = grow_owned(xs, total);
     char *d = (char *)xs->data;
     if (before > 0 && len > 0) memmove(d + (size_t)before * es, d, (size_t)len * es);
@@ -1583,6 +1588,12 @@ static mim_val *join_own(mim_piece *ps, int64_t np, int dt) {
         at += m;
     }
     join_release(ps, np, best);
+#if defined(MIM_VM)
+    /* (its pages past the join, when it was a block kept from a bigger
+     * list: kept apart for the next one, big_trim) */
+    size_t kept = big_trim(xs, sizeof(mim_val) + payload_bytes(dt, total));
+    if (kept) xs->desc = (const mim_desc *)(uintptr_t)(kept - sizeof(mim_val));
+#endif
     return xs;
 }
 

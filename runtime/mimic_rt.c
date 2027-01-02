@@ -1737,6 +1737,34 @@ static void *big_malloc(size_t n) {
     }
     return malloc(n);
 }
+/* A reservation let go: kept in an empty place, or in place of a smaller
+ * one (not by the memory check, which wants every block freed), else given
+ * back to the system. */
+static void vm_let_go(vm_block b) {
+#ifndef MIM_MEMCHECK
+    if (b.committed <= VM_KEEP) {
+        vm_lock();
+        int at = -1;
+        for (int k = 0; k < VM_KEEPS; k++)
+            if (!g_vm_keep[k].base) {
+                at = k;
+                break;
+            }
+        if (at < 0)
+            for (int k = 0; k < VM_KEEPS; k++)
+                if (g_vm_keep[k].committed < b.committed && (at < 0 || g_vm_keep[k].committed < g_vm_keep[at].committed)) at = k;
+        if (at >= 0) {
+            vm_block out = g_vm_keep[at];
+            g_vm_keep[at] = b;
+            vm_unlock();
+            if (out.base) vm_os_release(out.base, out.reserved);
+            return;
+        }
+        vm_unlock();
+    }
+#endif
+    vm_os_release(b.base, b.reserved);
+}
 static void big_free(void *p) {
     if (!p) return;
     vm_lock();
@@ -1744,35 +1772,57 @@ static void big_free(void *p) {
     if (i >= 0) {
         vm_block b = g_vm[i];
         g_vm[i] = g_vm[--g_vm_n];
-        /* kept in an empty place, or in place of a smaller one (not by the
-         * memory check, which wants every block freed) */
-#ifndef MIM_MEMCHECK
-        if (b.committed <= VM_KEEP) {
-            int at = -1;
-            for (int k = 0; k < VM_KEEPS; k++)
-                if (!g_vm_keep[k].base) {
-                    at = k;
-                    break;
-                }
-            if (at < 0)
-                for (int k = 0; k < VM_KEEPS; k++)
-                    if (g_vm_keep[k].committed < b.committed && (at < 0 || g_vm_keep[k].committed < g_vm_keep[at].committed)) at = k;
-            if (at >= 0) {
-                vm_block out = g_vm_keep[at];
-                g_vm_keep[at] = b;
-                vm_unlock();
-                if (out.base) vm_os_release(out.base, out.reserved);
-                return;
-            }
-        }
-#endif
         vm_unlock();
-        vm_os_release(b.base, b.reserved);
+        vm_let_go(b);
         return;
     }
     vm_unlock();
     free(p);
 }
+/* A block of its own now holding `used` bytes for good (a list made in it
+ * in place, which lives on), with far more touched past them: a block kept
+ * from an earlier list of megabytes (a round's 6 MB of pixels), taken by a
+ * list that stayed small. Those pages would be held with it, and the next
+ * big list would have every page given and zeroed again. On Linux and
+ * macOS, where a mapping's pages can be let go apart, the part past `used`
+ * (from a 2 MB boundary, a megabyte touched or more) becomes a block of its
+ * own, let go at once (so kept); on Windows, whose reservations go back
+ * whole, that is not done. The bytes p has then; 0 when nothing was split. */
+static size_t big_trim(void *p, size_t used) {
+#ifdef _WIN32
+    (void)p;
+    (void)used;
+    return 0;
+#else
+    const size_t huge = (size_t)2 << 20;
+    size_t head = (used + huge - 1) & ~(huge - 1);
+    vm_lock();
+    int i = vm_find(p);
+    if (i < 0 || head >= g_vm[i].committed || g_vm[i].committed - head < VM_MIN) {
+        vm_unlock();
+        return 0;
+    }
+    vm_block b = g_vm[i];
+    vm_block tail = {b.base + head, b.reserved - head, b.committed - head};
+    g_vm[i].reserved = head;
+    g_vm[i].committed = head;
+    vm_unlock();
+    vm_let_go(tail);
+    return head;
+#endif
+}
+#ifdef _WIN32
+/* Whether p is a block of its own with far more committed than `used` (see
+ * big_trim): where it cannot be split, a list that stays should not be made
+ * in it. */
+static int big_oversized(void *p, size_t used) {
+    vm_lock();
+    int i = vm_find(p);
+    int r = i >= 0 && g_vm[i].committed > 2 * used + VM_MIN;
+    vm_unlock();
+    return r;
+}
+#endif
 /* the bytes p may use without growing */
 static size_t big_usable(void *p) {
     vm_lock();
