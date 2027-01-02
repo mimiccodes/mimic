@@ -1,0 +1,182 @@
+# A tie of the speed gate settled by wall time, on an AWS machine doing
+# nothing else (bench/run.py --settle): the gate compares instructions on
+# Linux, and when they are within COUNT_TOL while wall time moved on one
+# system (a "noise?" verdict, a macOS- or Windows-only move), nothing
+# settles which it is. Here the named benchmarks are built by the compiler
+# before and after, timed in turns on one core for many rounds, and each
+# one's median after/before is given with its 95% confidence interval:
+# slower, faster, or a tie.
+#
+# Cheap by design: both compilers are built on GitHub's runners first; the
+# machine (by default c7a.xlarge, 4 real AMD cores, about $0.21 an hour;
+# c8g.xlarge for arm64, Graviton4) only times, at most 45 minutes, and is
+# ended when the job ends, whatever happens (the `done` job, and
+# aws-sweeper behind it). About $0.10 a run.
+#
+# Never from a pull request's branch: AWS's role trusts only main and dev.
+# From dev by a push that changes .github/aws-settle.request (one line: the
+# commit after, the commit before, both as full 40-character ids, the
+# benchmarks comma-separated, then optionally the EC2 type, the arch and
+# VAR=value settings for the side after); by hand from main. The benchmark
+# programs and bench/run.py are this workflow's own checkout (dev as
+# pushed), so a commit from before --settle existed can still be measured.
+name: aws-settle
+
+on:
+  push:
+    branches: [dev]
+    paths: [".github/aws-settle.request"]
+  workflow_dispatch:
+    inputs:
+      new:
+        description: "the commit after (full 40-character id)"
+        required: true
+      base:
+        description: "the commit before (full 40-character id)"
+        required: true
+      benches:
+        description: "the benchmarks to settle, comma-separated (bench/<name>)"
+        required: true
+      instance_type:
+        description: "EC2 type (c7a.xlarge: 4 real AMD cores; c8g.xlarge: 4 Graviton4 cores, arch arm64)"
+        default: c7a.xlarge
+      arch:
+        description: "x86_64 or arm64"
+        default: x86_64
+      env:
+        description: "VAR=value settings for the side after (space-separated): the same commit on both sides then compares a switch"
+        default: ""
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  LLVM_VERSION: 23.1.4
+  TAG: deps-llvm-23.1.4
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # what to settle: the inputs by hand, the request file on a push
+  want:
+    runs-on: ubuntu-24.04
+    outputs:
+      new: ${{ steps.w.outputs.new }}
+      base: ${{ steps.w.outputs.base }}
+      benches: ${{ steps.w.outputs.benches }}
+      type: ${{ steps.w.outputs.type }}
+      arch: ${{ steps.w.outputs.arch }}
+      env: ${{ steps.w.outputs.env }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: w
+        env:
+          NEW: ${{ inputs.new }}
+          BASE: ${{ inputs.base }}
+          BENCHES: ${{ inputs.benches }}
+          TYPE: ${{ inputs.instance_type }}
+          ARCH: ${{ inputs.arch }}
+          SET: ${{ inputs.env }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            read -r NEW BASE BENCHES TYPE ARCH SET < .github/aws-settle.request || true
+          fi
+          ARCH=${ARCH:-x86_64}
+          case "$ARCH" in x86_64) TYPE=${TYPE:-c7a.xlarge} ;; arm64) TYPE=${TYPE:-c8g.xlarge} ;; *) echo "::error::not an arch: $ARCH"; exit 1 ;; esac
+          # (checkout needs the whole id to fetch a commit no branch names)
+          for r in "$NEW" "$BASE"; do
+            case "$r" in *[!0-9a-f]*|'') echo "::error::not a full commit id: $r"; exit 1 ;; esac
+            [ ${#r} = 40 ] || { echo "::error::not a full 40-character commit id: $r"; exit 1; }
+          done
+          case "$BENCHES" in ''|*[!a-z0-9_,]*) echo "::error::not a list of benchmarks: $BENCHES"; exit 1 ;; esac
+          for b in ${BENCHES//,/ }; do [ -f "bench/$b/main.mim" ] || { echo "::error::no benchmark bench/$b"; exit 1; }; done
+          case "$TYPE" in *[!a-z0-9.-]*) echo "::error::not an EC2 type: $TYPE"; exit 1 ;; esac
+          for s in $SET; do case "$s" in MIMIC_[A-Z0-9_]*=[A-Za-z0-9._:-]*) ;; *) echo "::error::not a setting: $s"; exit 1 ;; esac; done
+          { echo "new=$NEW"; echo "base=$BASE"; echo "benches=${BENCHES//,/ }"; echo "type=$TYPE"; echo "arch=$ARCH"; echo "env=$SET"; } >> "$GITHUB_OUTPUT"
+          echo "settle ${BENCHES//,/ }: $NEW ($SET) against $BASE on $TYPE ($ARCH)"
+
+  # both compilers, on GitHub's runners (the AWS machine only times)
+  build:
+    needs: want
+    strategy:
+      matrix:
+        side: [new, base]
+    runs-on: ${{ needs.want.outputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.side == 'new' && needs.want.outputs.new || needs.want.outputs.base }}
+
+      - uses: ./.github/actions/setup
+        with:
+          platform: linux-${{ needs.want.outputs.arch }}
+
+      - name: Build
+        run: cargo build --release && git rev-parse --short HEAD > target/release/commit
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mimic-${{ matrix.side }}
+          path: |
+            target/release/mimic
+            target/release/commit
+          retention-days: 1
+
+  machine:
+    needs: [want, build]
+    uses: ./.github/workflows/aws-runner.yml
+    with:
+      action: start
+      instance_type: ${{ needs.want.outputs.type }}
+      arch: ${{ needs.want.outputs.arch }}
+      # not spot: a measurement taken back halfway is lost
+      spot: false
+      max_minutes: 45
+      disk_gb: 30
+    secrets: inherit
+
+  settle:
+    needs: [want, machine]
+    runs-on: [self-hosted, "${{ needs.machine.outputs.label }}"]
+    timeout-minutes: 35
+    steps:
+      # (bench/run.py and the benchmarks: this workflow's own commit)
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: compilers
+
+      - name: The machine
+        run: |
+          {
+            echo "### AWS ${{ needs.want.outputs.type }} (dedicated to this run): $(nproc) CPUs, $(lscpu | sed -n 's/^Thread(s) per core: *//p') thread(s) per core"
+            lscpu | sed -n 's/^Model name: *//p'
+            echo "after: ${{ needs.want.outputs.new }} (built $(cat compilers/mimic-new/commit)) ${{ needs.want.outputs.env }}"
+            echo "before: ${{ needs.want.outputs.base }} (built $(cat compilers/mimic-base/commit))"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          chmod +x compilers/*/mimic
+          # (the runtime compiled by the first build: a C compiler and linker)
+          sudo apt-get update -qq && sudo apt-get install -y -qq build-essential clang > /dev/null
+
+      - name: Settle
+        env:
+          SET: ${{ needs.want.outputs.env }}
+          BENCHES: ${{ needs.want.outputs.benches }}
+        run: MIMIC_EXE="$PWD/compilers/mimic-new/mimic" python3 bench/run.py --settle "$PWD/compilers/mimic-base/mimic" --new-env "$SET" --runs 20 --span 10 --most-runs 300 $BENCHES
+
+      - name: Results
+        if: always()
+        run: cat bench/settle.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "(no results)" >> "$GITHUB_STEP_SUMMARY"
+
+  done:
+    needs: [machine, settle]
+    if: always()
+    uses: ./.github/workflows/aws-runner.yml
+    with:
+      action: stop
+      instance: ${{ needs.machine.outputs.instance }}
+      purpose: a speed gate tie settled by wall time
+    secrets: inherit
