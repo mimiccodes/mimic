@@ -1,0 +1,159 @@
+# BOLT on the compiler, measured (tools/bolt.py): the release compiler,
+# linked with its relocations kept, built on GitHub's runners; on an AWS
+# machine with the memory llvm-bolt needs (it ran out of a GitHub runner's
+# 16 GB: the compiler holds all of LLVM), instrumented, run on the fixed
+# training set, laid out again, and timed against itself before. The
+# machine is ended when the job ends, whatever happens. By hand from main;
+# from dev by a push that changes .github/aws-bolt.request (one line: the
+# commit to measure, then optionally the EC2 type): GitHub starts a
+# workflow by hand only from the default branch.
+name: aws-bolt
+
+on:
+  push:
+    branches: [dev]
+    paths: [".github/aws-bolt.request"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "the branch or commit to measure"
+        default: dev
+      instance_type:
+        description: "EC2 type (x86_64, 64 GB or more)"
+        default: r7a.2xlarge
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  LLVM_VERSION: 23.1.4
+  TAG: deps-llvm-23.1.4
+  CARGO_TERM_COLOR: always
+
+jobs:
+  want:
+    runs-on: ubuntu-24.04
+    outputs:
+      ref: ${{ steps.w.outputs.ref }}
+      type: ${{ steps.w.outputs.type }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: w
+        env:
+          REF: ${{ inputs.ref }}
+          TYPE: ${{ inputs.instance_type }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            read -r REF TYPE < .github/aws-bolt.request || true
+          fi
+          REF=${REF:-dev} TYPE=${TYPE:-r7a.2xlarge}
+          case "$REF" in ''|*[!A-Za-z0-9._/-]*) echo "::error::not a branch or commit: $REF"; exit 1 ;; esac
+          case "$TYPE" in *[!a-z0-9.-]*) echo "::error::not an EC2 type: $TYPE"; exit 1 ;; esac
+          { echo "ref=$REF"; echo "type=$TYPE"; } >> "$GITHUB_OUTPUT"
+          echo "BOLT on $REF, measured on $TYPE"
+
+  build:
+    needs: want
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.want.outputs.ref }}
+
+      - name: LLVM (from the llvm workflow)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deps="$HOME/.mimic/deps"
+          mkdir -p "$deps"
+          gh release download "$TAG" -p "llvm-$LLVM_VERSION-linux-x86_64.tar.xz" -D "$deps"
+          tar -xJf "$deps/llvm-$LLVM_VERSION-linux-x86_64.tar.xz" -C "$deps"
+          rm "$deps/llvm-$LLVM_VERSION-linux-x86_64.tar.xz"
+          ln -sfn "$deps/llvm-$LLVM_VERSION" .llvm
+
+      - name: Other dependencies (tools/deps.sh)
+        run: LLVM_PREFIX="$HOME/.mimic/deps/llvm-$LLVM_VERSION" MIMIC_DEPS="$HOME/.mimic/deps" tools/deps.sh
+
+      # (the same code as a release build; relocations and symbols kept for BOLT)
+      - name: Build
+        run: |
+          rustup update stable && rustup default stable
+          RUSTFLAGS="-Clink-arg=-Wl,--emit-relocs" CARGO_PROFILE_RELEASE_STRIP=none cargo build --release
+          git rev-parse --short HEAD > target/release/commit
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mimic-relocs
+          path: |
+            target/release/mimic
+            target/release/commit
+
+  machine:
+    needs: [want, build]
+    uses: ./.github/workflows/aws-runner.yml
+    with:
+      action: start
+      instance_type: ${{ needs.want.outputs.type }}
+      arch: x86_64
+      # not spot: a measurement taken back halfway is lost
+      spot: false
+      max_minutes: 90
+    secrets: inherit
+
+  bolt:
+    needs: [want, machine]
+    runs-on: [self-hosted, "${{ needs.machine.outputs.label }}"]
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.want.outputs.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: mimic-relocs
+          path: bins
+
+      - name: The machine, llvm-bolt
+        run: |
+          {
+            echo "### AWS ${{ needs.want.outputs.type }}: $(nproc) CPUs, $(free -g | awk '/^Mem:/ {print $2}') GB, $(lscpu | sed -n 's/^Model name: *//p')"
+            echo "mimic at $(cat bins/commit)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          sudo apt-get update -qq
+          # the C compiler and library the compiler links programs with
+          sudo apt-get install -y -qq build-essential wget lsb-release gnupg software-properties-common > /dev/null
+          wget -q https://apt.llvm.org/llvm.sh && sudo bash llvm.sh 20 > /dev/null && sudo apt-get install -y -qq bolt-20 > /dev/null
+          echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
+          chmod +x bins/mimic
+          strip -o bins/plain bins/mimic
+
+      - name: BOLT
+        run: |
+          s=$(date +%s)
+          /usr/bin/time -v python3 tools/bolt.py optimize bins/mimic bins/bolt 2>&1 | grep -vE "BOLT-WARNING" | grep -E "BOLT-INFO: (BOLT|basic block|.*functions)|training|instrumented|optimized|Maximum resident|Elapsed|error" | tail -30
+          echo "BOLT, everything: $(( ($(date +%s) - s) / 60 )) minutes" | tee -a "$GITHUB_STEP_SUMMARY"
+          ls -l bins | tee -a "$GITHUB_STEP_SUMMARY"
+          bins/bolt --version
+
+      - name: Wall times, before and after
+        run: python3 tools/bolt.py wall bins/plain bins/bolt --reps 11 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Instructions, before and after
+        run: |
+          sudo apt-get install -y -qq valgrind > /dev/null
+          python3 tools/compile-time.py --old bins/plain --new bins/bolt --out ct.md || true
+          cat ct.md >> "$GITHUB_STEP_SUMMARY" || true
+
+  done:
+    needs: [machine, bolt]
+    if: always()
+    uses: ./.github/workflows/aws-runner.yml
+    with:
+      action: stop
+      instance: ${{ needs.machine.outputs.instance }}
+      purpose: BOLT on the compiler, measured
+    secrets: inherit
