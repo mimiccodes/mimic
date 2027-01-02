@@ -26,6 +26,7 @@
 //! A function in a cycle of the call graph (`Hints::in_cycle`) keeps none:
 //! each of its frames would hold its blocks.
 
+use crate::index::{Index, Kind, User};
 use crate::{Function, Op, Piece, Region, Tree, Ty, Val};
 use mimic_check::types::{El, Ty as C};
 use mimic_syntax::ast::{Expr, ExprKind};
@@ -70,10 +71,11 @@ pub fn function(f: &mut Function, budget: u64, fx: &mut dyn Effects) {
     let mut consts: HashMap<Val, i64> = HashMap::new();
     let mut cands: Vec<(Val, u64)> = Vec::new();
     collect(&f.body, &mut consts, &mut cands, fx);
+    let ix = Index::new(&f.body, f.values);
     let mut used = 0u64;
     let mut stack = Vec::new();
     for &(v, n) in &cands {
-        let line = def_of(&f.body, v).map_or(0, |i| i.span.line);
+        let line = ix.insts.get(ix.def(v) as usize).map_or(0, |i| i.span.line);
         let bytes = HEADER + n * 8;
         if n == 0 || used + bytes > budget {
             continue;
@@ -83,7 +85,14 @@ pub fn function(f: &mut Function, budget: u64, fx: &mut dyn Effects) {
         let mut k = 0;
         let mut ok = Ok(());
         while k < flows.len() && ok.is_ok() {
-            ok = stays(&f.body, flows[k], fx, &mut flows, true);
+            // (checked against the walk of the whole function where the
+            // IR is verified: MIMIC_IR_VERIFY=1, the golden tests)
+            let walked = crate::verify_each().0.then(|| flows.clone());
+            ok = stays_at(&ix, flows[k], fx, &mut flows, true);
+            if let Some(mut walked) = walked {
+                let was = stays(&f.body, flows[k], fx, &mut walked, true);
+                assert_eq!((was, &walked), (ok, &flows), "internal compiler error: escape: the index and the walk disagree on {} in `{}`", flows[k], f.name);
+            }
             k += 1;
         }
         match ok {
@@ -103,16 +112,15 @@ pub fn function(f: &mut Function, budget: u64, fx: &mut dyn Effects) {
             }
         }
     }
-    f.stack = stack;
     // the list the function gives, read by nothing else: made in a block
     // its caller provides, when it does
-    f.ret_block = None;
+    let mut ret_block = None;
     let given = f.body.result.filter(|_| matches!(f.ret, Ty::List(C::Arr(El::I64 | El::F64, 0)))).and_then(|r| cands.iter().find(|c| c.0 == r).copied());
     if let Some((r, n)) = given {
-        let res = if n == 0 || HEADER + n * 8 > budget { Err("too long for a block") } else { stays(&f.body, r, fx, &mut Vec::new(), false) };
+        let res = if n == 0 || HEADER + n * 8 > budget { Err("too long for a block") } else { stays_at(&ix, r, fx, &mut Vec::new(), false) };
         match res {
             Ok(()) => {
-                f.ret_block = Some((r, n));
+                ret_block = Some((r, n));
                 if crate::why() {
                     eprintln!("mimic: IR: the list `{}` gives is made in its caller's block where the caller keeps it (room for {n}), else on the heap", f.name);
                 }
@@ -124,21 +132,9 @@ pub fn function(f: &mut Function, budget: u64, fx: &mut dyn Effects) {
             }
         }
     }
-}
-
-/// The instruction defining `v` in `r` (its regions included).
-fn def_of(r: &Region, v: Val) -> Option<&crate::Inst> {
-    for i in &r.insts {
-        if i.dst == v {
-            return Some(i);
-        }
-        for g in i.op.regions() {
-            if let Some(d) = def_of(g, v) {
-                return Some(d);
-            }
-        }
-    }
-    None
+    drop(ix);
+    f.stack = stack;
+    f.ret_block = ret_block;
 }
 
 /// The maps of numbers, in order, each with the elements its block would
@@ -275,6 +271,47 @@ fn plain(t: Ty) -> bool {
     matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::Cplx(_) | Ty::Unit | Ty::Agg(_))
 }
 
+/// [`stays`] over the function's [`Index`]: only the places reading `v`
+/// are looked at, in the order the walk meets them (so the reason given is
+/// the same), where the walk looked at every instruction for each value.
+/// What a region yields is read where the region starts: the function's
+/// body (an error when `given`) or a loop's region gives it back, an `if`'s
+/// branch hands it on to the `if`'s value.
+fn stays_at(ix: &Index, v: Val, fx: &mut dyn Effects, flows: &mut Vec<Val>, given: bool) -> Result<(), &'static str> {
+    let mut last = None;
+    for &u in ix.users(v) {
+        match u {
+            User::Result(g) => {
+                let info = &ix.regions[g as usize];
+                match info.kind {
+                    Kind::Body if !given => {}
+                    Kind::Body | Kind::Done | Kind::Step => return Err(GIVEN_BACK),
+                    Kind::Then | Kind::Else => {
+                        let d = ix.insts[info.owner as usize].dst;
+                        if !flows.contains(&d) {
+                            flows.push(d);
+                        }
+                    }
+                }
+            }
+            User::Inst(k) => {
+                // (an instruction reading it twice is looked at once)
+                if last.replace(k) == Some(k) {
+                    continue;
+                }
+                let r = ix.regions[ix.region_of[k as usize] as usize].region;
+                if let Some(why) = use_escapes(r, ix.insts[k as usize], v, fx, flows) {
+                    return Err(why);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Why a value given back by a region escapes.
+const GIVEN_BACK: &str = "it is given back (returned, chosen by an `if`, a loop's state)";
+
 /// Whether every use of `v` in `r` (its regions included) only reads it;
 /// else what may keep it.
 /// `flows`: where `v` goes on, each to be asked in turn: the loop it
@@ -282,49 +319,16 @@ fn plain(t: Ty) -> bool {
 /// grown from it in place), the `if` a branch of which gives it. `given`:
 /// whether `r` giving `v` lets it go (a function's body, a loop's step);
 /// not for a branch, whose `if` is asked instead.
+/// (The walk [`stays_at`] is checked against.)
 fn stays(r: &Region, v: Val, fx: &mut dyn Effects, flows: &mut Vec<Val>, given: bool) -> Result<(), &'static str> {
     if given && r.result == Some(v) {
-        return Err("it is given back (returned, chosen by an `if`, a loop's state)");
+        return Err(GIVEN_BACK);
     }
     for i in &r.insts {
-        if i.op.operands().contains(&v) {
-            let why = match &i.op {
-                Op::Len(_) | Op::Drop(_) | Op::Join(_) => None,
-                Op::Index(b, ..) => (*b != v).then_some("it is used as an index"),
-                Op::Concat { list, .. } => (*list == v).then_some("it is grown by `concat`"),
-                Op::Map(t) | Op::Reduce(_, t, _) => (!tree_pure(t, v, fx)).then_some("a map over it has effects"),
-                Op::Embed { expr, ctx, .. } => (!(plain(i.ty) && fx.pure_expr(*ctx, unsafe { &**expr }))).then_some("it is lent to an expression the old path compiles that may keep it"),
-                // (a pure callee giving a number keeps nothing; else each
-                // argument it is must be one the callee only borrows)
-                Op::Call { site, callee, args, takes, ctx, .. } => {
-                    let lent = (0..args.len()).filter(|&k| args[k] == v).all(|k| !takes.get(k).copied().unwrap_or(true) && fx.lends(*ctx, *site, k));
-                    (!(lent || plain(i.ty) && fx.pure_fn(*callee))).then_some(if plain(i.ty) { "it is lent to a call with effects that may keep it" } else { "it is lent to a call giving a list or a record that may keep it" })
-                }
-                Op::Push { .. } => Some("it is grown by `push`"),
-                Op::Put { .. } => Some("it is changed by `put`"),
-                Op::Loop { init, var, done, step, moved: true, extra, .. } if *init == v && extra.is_empty() && crate::list_in_registers(*var, i.ty, done.as_ref(), step) => {
-                    flows.push(i.dst);
-                    None
-                }
-                Op::Loop { .. } => Some("it starts a loop's state"),
-                // (a record only starting a loop keeping it in registers:
-                // the loop takes its lists out and copies them, `v` is read
-                // by nothing after)
-                Op::Record { .. } if seeds_loop(r, i.dst, fx) => None,
-                // (a field of a record that does not escape: what it gives
-                // asked in turn)
-                Op::Field { base, .. } if *base == v => {
-                    if !plain(i.ty) {
-                        flows.push(i.dst);
-                    }
-                    None
-                }
-                Op::Record { .. } | Op::With { .. } | Op::Pack { .. } | Op::Make(_) => Some("it is stored"),
-                _ => Some("it is used where it may be kept"),
-            };
-            if let Some(why) = why {
-                return Err(why);
-            }
+        if i.op.reads(v)
+            && let Some(why) = use_escapes(r, i, v, fx, flows)
+        {
+            return Err(why);
         }
         match &i.op {
             Op::If { then, els, .. } => {
@@ -343,6 +347,45 @@ fn stays(r: &Region, v: Val, fx: &mut dyn Effects, flows: &mut Vec<Val>, given: 
         }
     }
     Ok(())
+}
+
+/// Why `v`'s use by `i` (in region `r`) may keep it, if it may; the values
+/// it flows on to (to be asked in turn) added to `flows`.
+fn use_escapes(r: &Region, i: &crate::Inst, v: Val, fx: &mut dyn Effects, flows: &mut Vec<Val>) -> Option<&'static str> {
+    match &i.op {
+        Op::Len(_) | Op::Drop(_) | Op::Join(_) => None,
+        Op::Index(b, ..) => (*b != v).then_some("it is used as an index"),
+        Op::Concat { list, .. } => (*list == v).then_some("it is grown by `concat`"),
+        Op::Map(t) | Op::Reduce(_, t, _) => (!tree_pure(t, v, fx)).then_some("a map over it has effects"),
+        Op::Embed { expr, ctx, .. } => (!(plain(i.ty) && fx.pure_expr(*ctx, unsafe { &**expr }))).then_some("it is lent to an expression the old path compiles that may keep it"),
+        // (a pure callee giving a number keeps nothing; else each
+        // argument it is must be one the callee only borrows)
+        Op::Call { site, callee, args, takes, ctx, .. } => {
+            let lent = (0..args.len()).filter(|&k| args[k] == v).all(|k| !takes.get(k).copied().unwrap_or(true) && fx.lends(*ctx, *site, k));
+            (!(lent || plain(i.ty) && fx.pure_fn(*callee))).then_some(if plain(i.ty) { "it is lent to a call with effects that may keep it" } else { "it is lent to a call giving a list or a record that may keep it" })
+        }
+        Op::Push { .. } => Some("it is grown by `push`"),
+        Op::Put { .. } => Some("it is changed by `put`"),
+        Op::Loop { init, var, done, step, moved: true, extra, .. } if *init == v && extra.is_empty() && crate::list_in_registers(*var, i.ty, done.as_ref(), step) => {
+            flows.push(i.dst);
+            None
+        }
+        Op::Loop { .. } => Some("it starts a loop's state"),
+        // (a record only starting a loop keeping it in registers:
+        // the loop takes its lists out and copies them, `v` is read
+        // by nothing after)
+        Op::Record { .. } if seeds_loop(r, i.dst, fx) => None,
+        // (a field of a record that does not escape: what it gives
+        // asked in turn)
+        Op::Field { base, .. } if *base == v => {
+            if !plain(i.ty) {
+                flows.push(i.dst);
+            }
+            None
+        }
+        Op::Record { .. } | Op::With { .. } | Op::Pack { .. } | Op::Make(_) => Some("it is stored"),
+        _ => Some("it is used where it may be kept"),
+    }
 }
 
 /// The record type of a loop over a record (of type `ty`, its state
@@ -403,7 +446,7 @@ fn seeds_loop(r: &Region, rec: Val, fx: &mut dyn Effects) -> bool {
     }
     let mut seeds = false;
     for i in &r.insts {
-        let used = i.op.operands().contains(&rec) || i.op.regions().iter().any(|g| g.mentions(rec));
+        let used = i.op.mentions(rec);
         if !used {
             continue;
         }
@@ -520,6 +563,26 @@ mod tests {
         let mut f = func(vec![inst(2, list(), lp)], 2, list());
         function(&mut f, 64 << 10, &mut Pure);
         assert!(f.stack.is_empty());
+    }
+
+    #[test]
+    fn the_index_and_the_walk_agree_on_every_value() {
+        let then = Region { insts: vec![], result: Some(Val(1)) };
+        let els = Region { insts: vec![inst(3, list(), Op::Join(vec![Piece::Num(Val(0)), Piece::Whole(Val(1))]))], result: Some(Val(3)) };
+        let iff = Op::If { cond: Val(2), then, els };
+        let step = Region { insts: vec![inst(7, Ty::I64, Op::Len(Val(6))), inst(8, list(), Op::Push { list: Val(6), value: Val(7), moved: true })], result: Some(Val(8)) };
+        let lp = Op::Loop { init: Val(4), var: Val(6), count: Some(Val(0)), index: None, done: None, step, moved: true, extra: vec![] };
+        for result in [5, 4, 9] {
+            let f = func(vec![inst(2, Ty::Bool, Op::Bool(true)), inst(4, list(), iff.clone()), inst(5, Ty::I64, Op::Len(Val(4))), inst(9, list(), lp.clone())], result, list());
+            let ix = Index::new(&f.body, f.values);
+            for v in 0..f.values {
+                for given in [true, false] {
+                    let (mut a, mut b) = (vec![Val(v)], vec![Val(v)]);
+                    assert_eq!(stays_at(&ix, Val(v), &mut Pure, &mut a, given), stays(&f.body, Val(v), &mut Pure, &mut b, given), "%{v}");
+                    assert_eq!(a, b, "%{v}");
+                }
+            }
+        }
     }
 
     #[test]

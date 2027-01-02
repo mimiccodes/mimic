@@ -219,7 +219,7 @@ pub fn scan_of(i: &Inst, pure: &mut dyn FnMut(mimic_check::FnId) -> bool) -> Opt
         return None;
     }
     // the list read by the write alone, the write by the result alone
-    let readers = |v: Val| step.insts.iter().filter(|x| x.op.operands().contains(&v)).count() + step.insts.iter().map(|x| x.op.regions().iter().filter(|g| g.mentions(v)).count()).sum::<usize>();
+    let readers = |v: Val| step.insts.iter().filter(|x| x.op.reads(v)).count() + step.insts.iter().map(|x| x.op.regions().iter().filter(|g| g.mentions(v)).count()).sum::<usize>();
     if readers(list) != 1 || readers(w.dst) != 1 || ps.iter().filter(|x| **x == w.dst).count() != 1 || value == list || value == w.dst {
         return None;
     }
