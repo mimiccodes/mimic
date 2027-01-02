@@ -919,6 +919,75 @@ fn timings_table_and_json() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The standard library is read from the cache this compiler made, and
+/// only the modules a program names are loaded and checked: a second build
+/// of hello world reads the prelude's parse (`prelude cached`) and leaves
+/// most standard modules out; a program naming `http` has it (and `json`,
+/// which `http` names). A program with an error is loaded with every
+/// module, so a suggestion can still name one it does not use
+/// (docs/cli.md#timings).
+#[test]
+fn std_read_once_and_only_what_is_named() {
+    let dir = std::env::temp_dir().join(format!("mimic-std-trim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let caches = |src: &str| {
+        let f = dir.join("t.mim");
+        std::fs::write(&f, src).unwrap();
+        let out = mimic().arg("check").arg("--timings=json").arg(&f).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{err}");
+        let line = err.lines().find(|l| l.starts_with("{\"timings\"")).unwrap_or_else(|| panic!("no JSON line in:\n{err}"));
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        let c = &v["timings"]["caches"];
+        let kept = c["standard modules"].as_str().unwrap_or_else(|| panic!("no standard modules note in {v}")).to_string();
+        let (k, n) = kept.split_once(" of ").unwrap();
+        (c["prelude"].as_str().unwrap_or("").to_string(), k.parse::<usize>().unwrap(), n.parse::<usize>().unwrap())
+    };
+    let hello = "module main\n\nfn main() {\n    print(\"hi\")\n}\n";
+    caches(hello);
+    let (prelude, k, n) = caches(hello);
+    assert_eq!(prelude, "cached");
+    assert!(k * 2 < n, "hello world keeps {k} of {n} standard modules");
+    let (_, web, _) = caches("module main\n\nfn main() {\n    print(http::ok(\"hi\").status)\n}\n");
+    assert!(web > k, "a program naming http keeps {web}, hello world {k}");
+    // (an error: the whole library, for the suggestion)
+    let f = dir.join("e.mim");
+    std::fs::write(&f, "module main\n\nfn main() {\n    print(jsn::encode(1))\n}\n").unwrap();
+    let out = mimic().arg("check").arg(&f).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success() && text.contains("json::encode"), "{text}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// mod.mim lists every standard function whichever command wrote it: a
+/// build (which loads only the standard modules the program names) and
+/// `mimic mod update` (which loads them all) write the same file, and
+/// `mimic check` counts the same functions with and without the trimming.
+#[test]
+fn mod_file_same_after_a_trimmed_build() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-modtrim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(mimic().args(["create", "app"]).current_dir(&dir).status().unwrap().success());
+    let app = dir.join("app");
+    let created = std::fs::read_to_string(app.join("mod.mim")).unwrap();
+    let out = mimic().args(["build", "--debug"]).current_dir(&app).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let built = std::fs::read_to_string(app.join("mod.mim")).unwrap();
+    assert_eq!(built, created, "a build rewrote mod.mim");
+    let out = mimic().args(["mod", "update"]).current_dir(&app).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("Fresh"), "{text}");
+    assert_eq!(std::fs::read_to_string(app.join("mod.mim")).unwrap(), created);
+    let count = |trim: &str| {
+        let out = mimic().args(["check", "--emit-json"]).env("MIMIC_STD_TRIM", trim).current_dir(&app).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stdout)));
+        v["functions"].as_u64().unwrap()
+    };
+    assert_eq!(count("1"), count("0"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Machine code cached per function (docs/cli.md#profiles): a debug build
 /// after a change to one function compiles that function alone (each
 /// function a part of its own, `MIMIC_OBJECT_GROUP=1`), every other part
