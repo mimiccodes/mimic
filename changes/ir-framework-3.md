@@ -1,0 +1,2 @@
+Changed
+- The ranges of a function's numbers are also found to a fixed point over its IR (`mimic_ir::facts`): one range per number, a worklist revisiting only the instructions whose operands changed, a loop's state joined with what its step gives and widened after a few rounds. The code generator meets them with the ranges it finds as it emits the function, so a number an `if` or a loop gives, which it did not follow, has a range too (fewer bounds checks and plainer divisions where that range decides them). `MIMIC_IR_FACTS=0` leaves them out.

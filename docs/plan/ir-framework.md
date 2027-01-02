@@ -145,6 +145,22 @@ One arena per function, every part of it an array indexed by a number:
      as facts rather than rewrites; the rewrite then reads them).
    The code generator reads the tables (`ir_ranges` and the like become
    lookups), and `copies` and `MIMIC_IR=why` print from them.
+   In reviewable parts:
+   * **3a** (built): the engine (`facts.rs`: a fact per value, a worklist
+     of instructions revisited when an operand's fact changes, a loop's
+     state widened after 8 rounds) and the first lattice, ranges, for
+     constants, operators (the code generator's `range::binary`, moved
+     here and shared), negation, an `if`'s value, a loop's state, value and
+     index. The code generator meets them with its own ranges as it emits
+     (`MIMIC_IR_FACTS=0` leaves them out), so nothing it knew is lost.
+   * **3b**: the leaves the code generator knows (what callers give a
+     parameter, a list's elements, a call's result) given to the engine
+     as seeds, tuples' parts, and the conditions of branches; then
+     `ir_range`'s pass and `loop_ranges`' patterns go, the tables being
+     the engine's.
+   * **3c**: escape as a lattice over the same engine (slice 1's rules).
+   * **3d**: aliasing (a union–find) and mutability; **3e**: ownership as
+     facts, `own`'s rewrite reading them.
 4. **The storage itself flat.** `Function` holds the arenas; `Region`
    becomes a handle; the tree API stays as accessors over the arena while
    its users move, one module at a time (the passes first, then `ir.rs`).

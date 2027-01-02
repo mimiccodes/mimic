@@ -499,6 +499,7 @@ pub mod append;
 pub mod assoc;
 pub mod copies;
 pub mod escape;
+pub mod facts;
 pub mod fold;
 pub mod fuse;
 pub mod index;
