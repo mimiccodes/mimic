@@ -153,11 +153,13 @@ One arena per function, every part of it an array indexed by a number:
      here and shared), negation, an `if`'s value, a loop's state, value and
      index. The code generator meets them with its own ranges as it emits
      (`MIMIC_IR_FACTS=0` leaves them out), so nothing it knew is lost.
-   * **3b**: the leaves the code generator knows (what callers give a
-     parameter, a list's elements, a call's result) given to the engine
-     as seeds, tuples' parts, and the conditions of branches; then
-     `ir_range`'s pass and `loop_ranges`' patterns go, the tables being
-     the engine's.
+   * **3b**: the leaves the code generator knows whatever the path (what
+     a call gives, `call_range`; the numbers of a list a parameter, a
+     field, a call or a literal is, elems.rs) asked by the engine through
+     `facts::Leaves`, and a tuple's parts read where it is made.
+   * **3b'**: the conditions of branches (`if i < n` bounds `i` in its
+     branch) and tuples as loop states; then `ir_range`'s pass and
+     `loop_ranges`' patterns go, the tables being the engine's.
    * **3c**: escape as a lattice over the same engine (slice 1's rules).
    * **3d**: aliasing (a union–find) and mutability; **3e**: ownership as
      facts, `own`'s rewrite reading them.
