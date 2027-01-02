@@ -1628,10 +1628,10 @@ impl<'ctx> Cg<'ctx, '_> {
                     // before the loop only): huffman's decoder read two
                     // slots and two lengths a bit. (In a loop with no such
                     // call LLVM moves the read out itself; moved here too,
-                    // kmp's search ran 0.5% more instructions. Nor in a
-                    // loop inside another, whose block before it runs at
-                    // every step of the outer one: levenshtein's row of
-                    // cells, reading the grid's last row, ran 2.4% more
+                    // kmp's search ran 0.5% more instructions. Nor from a
+                    // record an outer loop makes, the block before the loop
+                    // running at every step of that loop: levenshtein's row
+                    // of cells, reading the grid's last row, ran 2.4% more
                     // instructions on x86.)
                     // (only a read that is loads and no branch, nothing
                     // converted: a number stored raw, a list of numbers, a
@@ -1647,8 +1647,8 @@ impl<'ctx> Cg<'ctx, '_> {
                         && var.is_none()
                         && !*take
                         && (raw.is_some() || *borrow || !matches!(base, V::P(_, true)))
-                        && self.ir_loops.open.len() == 1
-                        && self.ir_loops.open.last().is_some_and(|t| t.grows && !t.inside.contains(&b.0) && t.always.contains(&i.dst.0));
+                        && self.ir_loops.open.iter().all(|t| !t.inside.contains(&b.0))
+                        && self.ir_loops.open.last().is_some_and(|t| t.grows && t.always.contains(&i.dst.0));
                     let here = self.b.get_insert_block().ok_or("internal compiler error: no block")?;
                     if hoisted {
                         let pre = self.ir_loops.open.last().map(|t| t.pre).ok_or("internal compiler error: no loop")?;
