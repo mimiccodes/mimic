@@ -833,6 +833,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         }
         return Ok(Vec::new());
     }
+    cg.emit_fn_places();
     // pure functions of small arguments remembered (memo.rs)
     // (not when counting lines run: a remembered call counts nothing)
     if settings.opt_level >= 2 && cg.dbg.is_none() && !settings.coverage {
@@ -8572,6 +8573,43 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     // ---- records, variants, strings ---------------------------------------
+
+    /// Where each of the program's own functions is written, for the
+    /// runtime's crash report (`in main::down (src/main.mim:3)`): a table
+    /// of strings, `symbol\0file:line\0` for each, an empty name ending it,
+    /// `mim_fn_places` (mimic_own.c). Data only, read as the program dies:
+    /// no function's address is taken, so nothing is kept or changed that
+    /// would not be. (The standard library's functions are named without.)
+    fn emit_fn_places(&self) {
+        let root = &self.p.root_package;
+        let by_symbol: HashMap<&str, usize> = self.p.fns.iter().enumerate().filter(|(_, f)| !f.is_extern() && &self.p.mods[f.module].package == root).map(|(i, f)| (f.symbol.as_str(), i)).collect();
+        let mut seen = HashSet::new();
+        let mut blob = Vec::new();
+        for f in self.module.get_functions().filter(|f| f.count_basic_blocks() > 0) {
+            let name = f.get_name().to_string_lossy().into_owned();
+            let base = name.split('$').next().unwrap_or(&name);
+            // (the C `main`: `main::main` is compiled into it)
+            let fid = if base == "main" { self.p.entry() } else { by_symbol.get(base).copied() };
+            let Some(fid) = fid else { continue };
+            if !seen.insert(base.to_string()) {
+                continue;
+            }
+            let func = &self.p.fns[fid];
+            let file = &self.p.files[func.file];
+            let line = if func.span.line > 0 { func.span.line } else { mimic_syntax::line_col(&file.src, func.span.start).0 };
+            blob.extend_from_slice(base.as_bytes());
+            blob.push(0);
+            blob.extend_from_slice(format!("{}:{line}", file.display).as_bytes());
+            blob.push(0);
+        }
+        blob.push(0);
+        let bytes = self.ctx.const_string(&blob, false);
+        let g = self.module.add_global(bytes.get_type(), None, "mim_fn_places");
+        g.set_initializer(&bytes);
+        g.set_constant(true);
+        // (exported, as `mim_desc_tuple`: the runtime reads it by its name)
+        g.set_linkage(Linkage::WeakODR);
+    }
 
     /// A NUL-terminated string constant that needs no builder position.
     fn global_cstr(&self, s: &str) -> PointerValue<'ctx> {

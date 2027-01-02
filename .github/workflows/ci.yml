@@ -397,11 +397,14 @@ jobs:
 
       # no unnamed frame in a profile of the corpus: the compiler's lambdas
       # and kernels named after their function, the runtime's and the
-      # libraries' code said
+      # libraries' code said (on every OS: their system libraries, and how
+      # the runtime names their code, differ)
       - name: Profile names
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() }}
         timeout-minutes: 25
-        run: python3 tools/profile-names.py --mimic target/release/mimic
+        run: |
+          ext=""; py=python3; [ "$RUNNER_OS" = Windows ] && ext=.exe && py=python
+          $py tools/profile-names.py --mimic "target/release/mimic$ext"
 
       - name: Tutorial
         if: runner.os != 'Windows'
