@@ -11868,9 +11868,16 @@ impl<'ctx> Cg<'ctx, '_> {
                 }
                 // join(⍳ n ¨ (k => …text…), sep): the texts appended as they
                 // are made, no list of them (translit's input: 8 million).
-                // With a pure function and several workers, the parallel map
-                // and a join after can be faster (aho's pieces: 0.21 s on all
-                // cores against 0.32 s in one loop): chosen when running
+                // With a pure function that may be much work per piece (it
+                // loops over arrays or recurses, as a fused map's function is
+                // judged: heavy_text_each) and several workers, the parallel
+                // map and a join after can be faster: chosen when running.
+                // Pieces made by a few operations, even in a call of the
+                // program's own, are faster in the one loop on any number of
+                // cores: making, keeping and freeing the list of them cost
+                // more than making them (`aho`'s and `kmp`'s 2 million
+                // pieces, a word and a space each, on GitHub's Linux runner:
+                // 27 ms in one loop, 47 ms mapped on 4 threads)
                 if !self.no_iota_join
                     && let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind
                     && decl.intrinsic
@@ -11880,23 +11887,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     && self.iota_join_shape(&args[0], &args[1])
                 {
                     let pure = matches!(&args[0].kind, ExprKind::Prim { args: ea, .. } if self.purity.operand_is_pure(self.p, self.cur_mod, self.cur_fid, &ea[1]));
-                    // (light work per element, as reading a list, is fastest
-                    // in the one loop on any number of cores, as translit's;
-                    // a call of the program's own functions may be heavy
-                    // enough to share out, as aho's pieces)
-                    let heavy = matches!(&args[0].kind, ExprKind::Prim { args: ea, .. } if {
-                        let mut calls = false;
-                        ea[1].walk(&mut |y| {
-                            if let ExprKind::Call { callee, .. } = &y.kind
-                                && let ExprKind::Path(cp) = &callee.kind
-                                && let Some(Resolved::Fn(g)) = self.p.lookup(self.cur_mod, cp)
-                                && matches!(self.p.fns[g].kind, FnKind::User(_))
-                            {
-                                calls = true;
-                            }
-                        });
-                        calls
-                    });
+                    let heavy = self.heavy_text_each(&args[0]);
                     let fun = self.cur_fn.unwrap();
                     if !pure || !heavy {
                         let v = self.iota_map_join(&args[0], &args[1])?.ok_or("internal compiler error: join shape")?;
