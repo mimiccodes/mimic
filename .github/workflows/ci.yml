@@ -185,6 +185,19 @@ jobs:
           python3 tools/changelog.py --check $args
           python3 tools/test_changelog.py
 
+      # a user-visible change (the command line, a standard module, the
+      # syntax) without a change to docs/ is flagged as a warning on the pull
+      # request (`[no-docs]` in its title or body says none is needed)
+      - name: Docs for user-visible changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.base_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          git fetch -q --depth=1 origin "$BASE"
+          python3 tools/docs-lint.py --base=FETCH_HEAD
+
       # lints: a new clippy warning fails CI (clippy.toml has the settings)
       - name: Clippy
         run: cargo clippy --release --workspace --all-targets -- -D warnings

@@ -1,1 +1,1 @@
-| `←` binds only a plain name: `b: [i64] ← …` and `(q, r) ← …` need `let` | ✅ 0.4.5: `b: [i64] ← …`, `(q, r) ← …` and `mut n: f64 ← …` bind as `let` does (`tests/fixtures/run/bind_typed_tuple.mim`, `fail/bind_type_needs_arrow.mim`) | 0.4.5 |
+| `←` binds only a plain name: `b: [i64] ← …` and `(q, r) ← …` need `let` | ✅ 0.4.5: `b: [i64] ← …`, `(q, r) ← …` and `mut n: f64 ← …` bind as `let` does (`tests/fixtures/run/bind_typed_tuple.mim`, `fail/bind_type_needs_arrow.mim`) | **Now:** not marked closed, assigned to 0.4.5.<br>0.4.5 |

@@ -1,1 +1,1 @@
-| ✅ `build.mim` accepts any field: `zzz_not_a_field = 42` builds without a word, so a misspelt or guessed setting is silently ignored | none | 0.4.4: an unknown setting or a value of the wrong kind is an error, with the nearest known name |
+| ✅ `build.mim` accepts any field: `zzz_not_a_field = 42` builds without a word, so a misspelt or guessed setting is silently ignored | none | **Now:** not marked closed, assigned to 0.4.4.<br>0.4.4: an unknown setting or a value of the wrong kind is an error, with the nearest known name |

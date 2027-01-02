@@ -1,1 +1,1 @@
-| The tree-sitter grammar (editors/syntax) reports a parse error at a record field of a list of an odd-width integer, `{ h: [u4] }`, which the compiler accepts. Found writing 0.4.9's `run/json_sized`, 2026-12-31 | none needed (highlighting only) | open, 0.4.10 |
+| The tree-sitter grammar (editors/syntax) reports a parse error at a record field of a list of an odd-width integer, `{ h: [u4] }`, which the compiler accepts. Found writing 0.4.9's `run/json_sized`, 2026-12-31 | none needed (highlighting only) | **Now:** not marked closed, assigned to 0.4.10.<br>open, 0.4.10 |

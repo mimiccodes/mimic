@@ -1,1 +1,1 @@
-| No direct `bool` → number conversion (one-hot vectors, masks) | ✅ a truth value takes part in arithmetic as 0 or 1: `+/ mask` counts, `mask × 1.0` is `[1.0 0.0 …]`, `(⍳ n == i) × 1.0` a one-hot vector (`tests/fixtures/run/bool_as_number.mim`) | 0.4.5 |
+| No direct `bool` → number conversion (one-hot vectors, masks) | ✅ a truth value takes part in arithmetic as 0 or 1: `+/ mask` counts, `mask × 1.0` is `[1.0 0.0 …]`, `(⍳ n == i) × 1.0` a one-hot vector (`tests/fixtures/run/bool_as_number.mim`) | **Now:** not marked closed, assigned to 0.4.5.<br>0.4.5 |

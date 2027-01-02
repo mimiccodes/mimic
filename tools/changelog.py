@@ -47,6 +47,14 @@ where HEAD left origin/dev).
     tools/changelog.py           # gather: into CHANGELOG.md, fragments removed, pages written
     tools/changelog.py --check   # each fragment well formed, the pages (nothing changed)
 
+A release's section of CHANGELOG.md starts with a `### Summary` of exactly
+three bullets for users, one line each, and the details (`### Added`,
+`### Changed`, `### Fixed`) after it. The summary is written once, in the
+commit that gathers the fragments before a tag (fragments are gathered below
+it). `--check` refuses a summary of any other size, and a version after
+0.4.9 without one; `--strict` (a pull request into main) also asks it of
+Unreleased when Unreleased has entries.
+
 The release workflow gathers before it reads the notes; gathering in a
 commit of its own before a tag keeps CHANGELOG.md itself up to date.
 """
@@ -57,6 +65,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import docparts  # noqa: E402  (tools/docparts.py)
+import status  # noqa: E402  (tools/status.py)
 
 ROOT = Path(__file__).resolve().parent.parent
 CHANGES = ROOT / "changes"
@@ -64,6 +73,34 @@ CHANGELOG = ROOT / "CHANGELOG.md"
 SECTIONS = ("Added", "Changed", "Fixed")
 TABLE_HEADS = ("Gaps", "Audit")
 TABLE_FILES = ("gaps", "versions")
+SUMMARY_FROM = (0, 4, 9)  # versions after this one have a summary
+SUMMARY_BULLETS = 3
+SUMMARY_WIDTH = 200
+
+
+def check_summary(text, strict=False):
+    """Errors: each section's `### Summary` has exactly three one-line
+    bullets; a version after 0.4.9 has one (Unreleased too, if `strict` and
+    it has entries)."""
+    bad = []
+    heads = list(re.finditer(r"^## (Unreleased|(\d+)\.(\d+)\.(\d+))[^\n]*$", text, re.M))
+    for i, m in enumerate(heads):
+        body = text[m.end(): heads[i + 1].start() if i + 1 < len(heads) else len(text)]
+        name = m.group(1)
+        sm = re.search(r"^### Summary[^\n]*\n(.*?)(?=^### |\Z)", body, re.M | re.S)
+        if sm:
+            lines = [l for l in sm.group(1).splitlines() if l.strip()]
+            good = [l for l in lines if l.startswith("- ")]
+            if len(good) != SUMMARY_BULLETS or len(lines) != len(good):
+                bad.append(f"CHANGELOG.md: {name}'s Summary is exactly {SUMMARY_BULLETS} bullets of one line each (`- `), found {len(lines)} lines")
+            elif any(len(l) > SUMMARY_WIDTH for l in good):
+                bad.append(f"CHANGELOG.md: {name}'s Summary bullets are at most {SUMMARY_WIDTH} characters")
+        elif name == "Unreleased":
+            if strict and re.search(r"^- ", body, re.M):
+                bad.append("CHANGELOG.md: Unreleased has entries but no `### Summary` of three bullets for users (asked before a merge into main)")
+        elif tuple(int(x) for x in m.group(2, 3, 4)) > SUMMARY_FROM:
+            bad.append(f"CHANGELOG.md: {name} has no `### Summary` of three bullets for users")
+    return bad
 
 
 def split_tables(body):
@@ -220,6 +257,8 @@ def tables(frags):
             err = apply_edit(parts, e)
             if err:
                 bad.append(f"{rel}: {err}")
+    # a row a fragment sets or adds without its own `**Now:**` line gets one from what it says
+    docparts.fill_states(parts["gaps"], only_changed=True)
     return parts, bad
 
 
@@ -272,7 +311,12 @@ def main():
         sys.exit(1)
     if "--check" in args:
         base = next((a.split("=", 1)[1] for a in args if a.startswith("--base=")), None)
-        bad, notes = docparts.check_pages(base=docparts.base_ref(base), strict="--strict" in args)
+        base = docparts.base_ref(base)
+        strict = "--strict" in args
+        bad, notes = docparts.check_pages(base=base, strict=strict)
+        b2, n2 = status.check(base, strict)
+        bad += b2 + check_summary(CHANGELOG.read_text(encoding="utf-8"), strict)
+        notes += n2
         for n in notes:
             print(n)
         if bad:
@@ -282,12 +326,14 @@ def main():
         return
     write_docs(parts)
     if not frags:
-        print("no changelog fragments to gather (docs/gaps.md and docs/versions.md written)")
+        status.write()
+        print("no changelog fragments to gather (docs/gaps.md, docs/versions.md and docs/status/ written)")
         return
     text = CHANGELOG.read_text(encoding="utf-8")
     CHANGELOG.write_text(gather(text, frags), encoding="utf-8")
     for p, _, _ in frags:
         p.unlink()
+    status.write()
     print(f"gathered {len(frags)} changelog fragment(s) into CHANGELOG.md")
 
 

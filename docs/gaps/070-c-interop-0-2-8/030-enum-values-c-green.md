@@ -1,1 +1,1 @@
-| `enum` values: `c::GREEN` | ✅ |
+| `enum` values: `c::GREEN` | **Now:** closed.<br>✅ |

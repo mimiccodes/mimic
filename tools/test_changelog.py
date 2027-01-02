@@ -76,8 +76,8 @@ class Fragments(unittest.TestCase):
         self.fragment("b.md", ["set gaps | Big executables | part done (b)"])
         texts, bad = self.check()
         self.assertEqual(bad, [])
-        self.assertIn("| Slow maps | runtime | ✅ 0.4.9 (a) |", texts["gaps"])
-        self.assertIn("| Big executables | linker | part done (b) |", texts["gaps"])
+        self.assertIn("| Slow maps | runtime | **Now:** closed in 0.4.9.<br>✅ 0.4.9 (a) |", texts["gaps"])
+        self.assertIn("| Big executables | linker | **Now:** not marked closed: part done.<br>part done (b) |", texts["gaps"])
 
     def test_two_fragments_one_row(self):
         self.fragment("a.md", ["set gaps | Slow maps | ✅ 0.4.9 (a)"])
@@ -94,7 +94,7 @@ class Fragments(unittest.TestCase):
         self.fragment("a.md", ["set gaps | Slow maps | part done (a)", "set gaps | Slow maps | ✅ 0.4.9 (a)"])
         texts, bad = self.check()
         self.assertEqual(bad, [])
-        self.assertIn("| Slow maps | runtime | ✅ 0.4.9 (a) |", texts["gaps"])
+        self.assertIn("| Slow maps | runtime | **Now:** closed in 0.4.9.<br>✅ 0.4.9 (a) |", texts["gaps"])
 
     def test_versions_row(self):
         self.fragment("a.md", ["set versions | 0.4.9 | met (a)"])
@@ -107,7 +107,7 @@ class Fragments(unittest.TestCase):
         self.fragment("b.md", ["set gaps | Slow maps | ✅ 0.4.9 (b)"])
         texts, bad = self.check()
         self.assertEqual(bad, [])
-        self.assertIn("| New gap | cli | open, 0.4.9 |", texts["gaps"])
+        self.assertIn("| New gap | cli | **Now:** not marked closed, assigned to 0.4.9.<br>open, 0.4.9 |", texts["gaps"])
 
     def test_add_between_tables(self):
         # a row added to the first table goes after its last row, before the text after it
@@ -117,10 +117,61 @@ class Fragments(unittest.TestCase):
         self.assertEqual(bad, [])
         changelog.write_docs(parts)
         page = (self.root / "docs" / "gaps.md").read_text(encoding="utf-8")
-        self.assertIn("| Big executables | linker | open, 0.4.10 |\n| New gap | cli | open, 0.4.9 |\n\nText after it.", page)
+        self.assertIn("| Big executables | linker | open, 0.4.10 |\n| New gap | cli | **Now:** not marked closed, assigned to 0.4.9.<br>open, 0.4.9 |\n\nText after it.", page)
         loaded, bad = docparts.load("gaps", self.root)
         self.assertEqual(bad, [])
         self.assertEqual(docparts.render(loaded), page)
+
+
+class Summary(unittest.TestCase):
+    TEXT = "# Changelog\n\n## Unreleased\n\n### Added\n- a\n\n## 0.4.10 - x\n\n### Summary\n- a\n- b\n- c\n\n### Added\n- d\n\n## 0.4.9 - y\n\n### Added\n- e\n"
+
+    def test_good(self):
+        self.assertEqual(changelog.check_summary(self.TEXT), [])
+
+    def test_unreleased_strict(self):
+        self.assertEqual(len(changelog.check_summary(self.TEXT, strict=True)), 1)
+
+    def test_four_bullets(self):
+        bad = changelog.check_summary(self.TEXT.replace("- c\n", "- c\n- d\n"))
+        self.assertEqual(len(bad), 1)
+        self.assertIn("0.4.10", bad[0])
+
+    def test_version_without_summary(self):
+        bad = changelog.check_summary(self.TEXT.replace("### Summary\n- a\n- b\n- c\n\n", ""))
+        self.assertEqual(len(bad), 1)
+
+
+class DocsLint(unittest.TestCase):
+    def setUp(self):
+        sp = importlib.util.spec_from_file_location("docs_lint", HERE / "docs-lint.py")
+        self.lint = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(self.lint)
+
+    def test_flags(self):
+        self.assertIsNotNone(self.lint.verdict(["crates/mimic-cli/src/main.rs"]))
+        self.assertIsNotNone(self.lint.verdict(["runtime/math.mim", "docs/gaps/x/y.md"]))
+
+    def test_documented_or_opted_out(self):
+        self.assertIsNone(self.lint.verdict(["crates/mimic-cli/src/main.rs", "docs/tutorial/01-getting-started.md"]))
+        self.assertIsNone(self.lint.verdict(["crates/mimic-syntax/src/parser.rs"], "a refactor [no-docs]"))
+
+    def test_invisible(self):
+        self.assertIsNone(self.lint.verdict(["crates/mimic-codegen/src/lib.rs", "crates/mimic-cli/tests/a.rs"]))
+
+
+class States(unittest.TestCase):
+    def test_derive(self):
+        self.assertEqual(docparts.derive_state("✅ 0.4.8: done"), "closed in 0.4.8")
+        self.assertEqual(docparts.derive_state("0.4.10 (x)"), "not marked closed, assigned to 0.4.10")
+
+    def test_errors(self):
+        p = docparts.Part("s", "010-a.md", ["| a | b |"])
+        head = docparts.Part("s", "005-text.md", ["## H", "", "| Gap | Today |", "|---|---|"])
+        self.assertEqual(len(docparts.state_errors([head, p])), 1)
+        docparts.fill_states([head, p])
+        self.assertEqual(docparts.state_errors([head, p]), [])
+        self.assertTrue(p.lines[0].startswith("| a | **Now:** "))
 
 
 class Parts(unittest.TestCase):

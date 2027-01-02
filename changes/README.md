@@ -74,3 +74,28 @@ Gaps
 
 `tools/changelog.py --check` fails when a line does not parse or a text finds
 no row (or several), so a wrong line is found in the pull request.
+
+## Current state of a gap row, the release summary, the status pages
+
+* A gap row's last cell starts with a one-line state above its dated
+  history: `**Now:** closed in 0.4.8.<br>2026-12-30: ...`. `tools/docparts.py
+  check` asks it of each row a change adds or edits (of every row with
+  `--strict`); a row a fragment sets or adds without one is given a first
+  line from what the cell says, and `tools/docparts.py states` does it for
+  every row that lacks one.
+* A release's section of CHANGELOG.md starts with `### Summary`: exactly
+  three bullets for users, one line each, and the details after it.
+  `tools/changelog.py --check` refuses another size, and a version after
+  0.4.9 without one (`--strict`: Unreleased with entries too).
+* `docs/status/<step>.md`, one page for each step not yet released, is
+  written by `tools/status.py` (from the step's row, the gap rows that name
+  it and the entries that name it) when the changelog is gathered; do not
+  edit it.
+* `tools/docs-lint.py` warns on a pull request that changes the command
+  line, a standard module or the syntax without changing a page of `docs/`;
+  `[no-docs]` in the title or body says none is needed.
+* `tools/release.py X.Y.Z` checks a release is ready, and with `--go` tags it
+  and watches the release workflow to the published files; a fix merged
+  into `dev` is ported to the newest open `release/*` branch by a pull
+  request (`.github/workflows/port-fix.yml`; `[no-port]` in its title
+  keeps it out).

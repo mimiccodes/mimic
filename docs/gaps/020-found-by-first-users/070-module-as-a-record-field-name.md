@@ -1,1 +1,1 @@
-| `module` as a record field name | ✅ fixed |
+| `module` as a record field name | **Now:** closed.<br>✅ fixed |

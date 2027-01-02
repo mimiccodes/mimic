@@ -1,1 +1,1 @@
-| Quality, security and verification checks (`mimic audit`, contracts, property tests) | ✅ (`mimic audit`, `requires`/`ensures`, `test … for`) | 0.3.10, 0.3.11 |
+| Quality, security and verification checks (`mimic audit`, contracts, property tests) | ✅ (`mimic audit`, `requires`/`ensures`, `test … for`) | **Now:** not marked closed, assigned to 0.3.10.<br>0.3.10, 0.3.11 |
