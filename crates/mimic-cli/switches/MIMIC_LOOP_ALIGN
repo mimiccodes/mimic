@@ -1,0 +1,1 @@
+Read in: crates/mimic-codegen/src/loops.rs (nofall:6, for studies: every block no block falls into starts a 64-byte line; nofall:4 or nofall:5 for 16 or 32 bytes; unset: LLVM's own layout)
