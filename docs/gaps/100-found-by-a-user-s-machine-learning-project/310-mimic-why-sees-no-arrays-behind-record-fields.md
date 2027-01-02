@@ -1,1 +1,1 @@
-| ✅ `mimic why` sees no arrays behind record fields ("nothing to decide" for a function that is one matrix product of fields) | none | 0.4.4; ✅ 0.4.4: every `⊠` says how it runs (BLAS for large float products, else Mimic's kernel on all cores), of record fields too |
+| ✅ `mimic why` sees no arrays behind record fields ("nothing to decide" for a function that is one matrix product of fields) | none | **Now:** closed in 0.4.4.<br>0.4.4; ✅ 0.4.4: every `⊠` says how it runs (BLAS for large float products, else Mimic's kernel on all cores), of record fields too |

@@ -1,1 +1,1 @@
-| Global variables: `c::stdout`, `c::stderr`, `c::errno` | ✅ (read through getters) |
+| Global variables: `c::stdout`, `c::stderr`, `c::errno` | **Now:** closed.<br>✅ (read through getters) |

@@ -1,1 +1,1 @@
-| Reading memory C returns | ✅ (`memcpy` into a `[u8]` array, see ffi.md) |
+| Reading memory C returns | **Now:** closed.<br>✅ (`memcpy` into a `[u8]` array, see ffi.md) |

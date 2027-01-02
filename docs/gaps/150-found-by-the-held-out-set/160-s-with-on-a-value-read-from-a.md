@@ -1,1 +1,1 @@
-| ✅ `{ s with … }` on a value read from a map with no declared type needs `let s: T = …` first (E0408) | annotate the `let` | 0.4.4 (types everywhere); ✅ 0.4.4: a map written out, and `map_of(keys, values)` of typed lists, are typed maps |
+| ✅ `{ s with … }` on a value read from a map with no declared type needs `let s: T = …` first (E0408) | annotate the `let` | **Now:** closed in 0.4.4.<br>0.4.4 (types everywhere); ✅ 0.4.4: a map written out, and `map_of(keys, values)` of typed lists, are typed maps |

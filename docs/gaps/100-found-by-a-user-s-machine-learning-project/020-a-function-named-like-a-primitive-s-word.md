@@ -1,1 +1,1 @@
-| A function named like a primitive's word (`fn matmul`, `fn transpose`) compiled, and `⊠`/`⍉` or the word then meant different things | ✅ E0214 where the function is declared | 0.4.3 |
+| A function named like a primitive's word (`fn matmul`, `fn transpose`) compiled, and `⊠`/`⍉` or the word then meant different things | ✅ E0214 where the function is declared | **Now:** not marked closed, assigned to 0.4.3.<br>0.4.3 |

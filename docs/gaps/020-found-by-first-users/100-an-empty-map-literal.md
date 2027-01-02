@@ -1,1 +1,1 @@
-| An empty map literal | ✅ `[:]` |
+| An empty map literal | **Now:** closed.<br>✅ `[:]` |

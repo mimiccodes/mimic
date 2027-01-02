@@ -1,1 +1,1 @@
-| `mimic doc --json` printed errors on standard output | ✅ standard error, exit status 1 |
+| `mimic doc --json` printed errors on standard output | **Now:** closed.<br>✅ standard error, exit status 1 |

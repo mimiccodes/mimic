@@ -1,1 +1,1 @@
-| `let x = f() else { panic(…) }`: the `else` block must end with `return`, though `panic` never returns | ✅ the block may end with `panic` (`tests/fixtures/run/let_else_panic.mim`, `fail/panic_let_else.mim`) | 0.4.5 |
+| `let x = f() else { panic(…) }`: the `else` block must end with `return`, though `panic` never returns | ✅ the block may end with `panic` (`tests/fixtures/run/let_else_panic.mim`, `fail/panic_let_else.mim`) | **Now:** not marked closed, assigned to 0.4.5.<br>0.4.5 |

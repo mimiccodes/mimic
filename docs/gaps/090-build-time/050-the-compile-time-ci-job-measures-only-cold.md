@@ -1,0 +1,1 @@
+| The compile-time CI job (`tools/compile-time.py`) measures only cold builds: warm runs under valgrind always miss the object cache, so cached (warm) builds are not tracked | cold builds are tracked on every merge | **Now:** open, no version set.<br>2027-01-02: found with the job's first runs in 0.4.10 |
