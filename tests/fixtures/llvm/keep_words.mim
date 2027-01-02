@@ -1,0 +1,18 @@
+module main
+
+// A fused filter writes its mask out first, packs it 64 to a word and
+// finds the kept elements by their bits (counting trailing zeros), not
+// element by element.
+// llvm-has: starts | llvm.cttz
+// llvm-has: starts | llvm.ctpop
+
+fn starts(d: [i64]) -> [i64] {
+    ⍳ ≢ d ⌿ (⍳ ≢ d ¨ (i => i == 0 or d[i] != d[i - 1]))
+}
+
+fn main() {
+    let n = parse_int("1000") else { 0 }
+    let d = ⍳ n ¨ (i => i div 7 % 5)
+    let s = starts(d)
+    print("{≢ s} {+/ s}")
+}
