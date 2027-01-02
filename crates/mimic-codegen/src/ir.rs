@@ -2237,9 +2237,13 @@ impl<'ctx> Cg<'ctx, '_> {
                     let np = i64t.const_int(ps.len() as u64, false);
                     // (bytes: each number checked to be one, on the heap)
                     let bytes = matches!(ty, Ty::Arr(El::U8, _));
+                    // (a list handed over: the runtime's entries that make
+                    // the join in its block, Piece::Own)
+                    let own = ps.iter().any(|p| matches!(p, mimic_ir::Piece::Own(_)));
                     let r = match self.stack_of(f, i.dst) {
                         _ if bytes => {
-                            let jf = self.module.get_function("mim_join_u8").unwrap_or_else(|| self.module.add_function("mim_join_u8", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+                            let name = if own { "mim_join_u8_own" } else { "mim_join_u8" };
+                            let jf = self.module.get_function(name).unwrap_or_else(|| self.module.add_function(name, self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
                             self.b.build_call(jf, &[table.into(), np.into()], "").s()?
                         }
                         Some(cap) => {
@@ -2248,7 +2252,8 @@ impl<'ctx> Cg<'ctx, '_> {
                             self.b.build_call(jf, &[table.into(), np.into(), buf.into(), i64t.const_int(cap, false).into()], "").s()?
                         }
                         None => {
-                            let jf = self.module.get_function("mim_join_i64").unwrap_or_else(|| self.module.add_function("mim_join_i64", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+                            let name = if own { "mim_join_i64_own" } else { "mim_join_i64" };
+                            let jf = self.module.get_function(name).unwrap_or_else(|| self.module.add_function(name, self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
                             self.b.build_call(jf, &[table.into(), np.into()], "").s()?
                         }
                     };

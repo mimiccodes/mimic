@@ -1628,6 +1628,28 @@ static int vm_os_commit(char *at, size_t n) {
     return 1;
 }
 static void vm_os_release(char *base, size_t res) { munmap(base, res); }
+#ifdef __linux__
+/* (declared here: the runtime is built without _GNU_SOURCE, see memmem) */
+extern void *mremap(void *old, size_t old_size, size_t new_size, int flags, ...);
+#define VM_MREMAP_MAYMOVE 1
+#define VM_MREMAP_FIXED 2
+/* The reservation at base (res bytes) moved, pages and all, to a new one of
+ * to_res bytes (a multiple of 2 MB) on a 2 MB boundary; NULL when it could
+ * not be (left as it was). */
+static char *vm_os_move(char *base, size_t res, size_t to_res) {
+    char *to = vm_os_reserve(to_res);
+    if (!to) return NULL;
+    char *q = (char *)mremap(base, res, to_res, VM_MREMAP_MAYMOVE | VM_MREMAP_FIXED, to);
+    if (q != to) {
+        munmap(to, to_res);
+        return NULL;
+    }
+#if defined(MADV_HUGEPAGE)
+    madvise(q, to_res, MADV_HUGEPAGE);
+#endif
+    return q;
+}
+#endif
 #endif
 #define VM_MIN ((size_t)1 << 20)
 #define VM_GRAIN ((size_t)64 << 10)
@@ -1649,6 +1671,21 @@ static int vm_find(const void *p) {
     for (int i = 0; i < g_vm_n; i++)
         if (g_vm[i].base == (const char *)p) return i;
     return -1;
+}
+/* Whether p may be a block of its own, tested without the lock: there are
+ * some, and on Linux and macOS each starts on a 2 MB boundary (a split-off
+ * part too, big_trim), which malloc's blocks seldom do. Every block past
+ * the pools is freed through big_free: without this, a list of a few
+ * kilobytes made and freed each step took the lock and read the list of
+ * blocks (`levenshtein` +1.4% instructions, `chacha20` +4.5%). */
+static inline int vm_maybe(const void *p) {
+    if (__atomic_load_n(&g_vm_n, __ATOMIC_RELAXED) == 0) return 0;
+#ifdef _WIN32
+    (void)p;
+    return 1;
+#else
+    return ((uintptr_t)p & (((uintptr_t)2 << 20) - 1)) == 0;
+#endif
 }
 /* Reservations let go, kept (their pages committed) for the next block
  * that fits: a list of megabytes made again each round (`qoi` decodes
@@ -1699,8 +1736,17 @@ static void *vm_new(size_t n) {
         vm_unlock();
         vm_os_release(kept.base, kept.reserved);
     }
+#ifdef _WIN32
     size_t res = vm_round(n > (SIZE_MAX / 4) ? n : n * 4);
     if (res < ((size_t)64 << 20)) res = (size_t)64 << 20;
+#else
+    /* (Linux, macOS: address space costs nothing until touched, so 16
+     * times over, 256 MB at least: a list grown to hundreds of megabytes
+     * by concat stays in place, where past its reservation it was copied
+     * into the next, `rangemin`'s table +5% instructions) */
+    size_t res = vm_round(n > (SIZE_MAX / 16) ? n : n * 16);
+    if (res < ((size_t)256 << 20)) res = (size_t)256 << 20;
+#endif
     char *base = vm_os_reserve(res);
     if (!base) return NULL;
     size_t com = vm_round(n);
@@ -1767,6 +1813,10 @@ static void vm_let_go(vm_block b) {
 }
 static void big_free(void *p) {
     if (!p) return;
+    if (!vm_maybe(p)) {
+        free(p);
+        return;
+    }
     vm_lock();
     int i = vm_find(p);
     if (i >= 0) {
@@ -1825,6 +1875,7 @@ static int big_oversized(void *p, size_t used) {
 #endif
 /* the bytes p may use without growing */
 static size_t big_usable(void *p) {
+    if (!vm_maybe(p)) return vm_msize(p);
     vm_lock();
     int i = vm_find(p);
     size_t n = i >= 0 ? g_vm[i].committed : 0;
@@ -1834,7 +1885,7 @@ static size_t big_usable(void *p) {
 static void *big_realloc(void *p, size_t n) {
     if (!p) return big_malloc(n);
     vm_lock();
-    int i = vm_find(p);
+    int i = vm_maybe(p) ? vm_find(p) : -1;
     if (i >= 0) {
         vm_block b = g_vm[i];
         if (n <= b.committed) {
@@ -1850,6 +1901,22 @@ static void *big_realloc(void *p, size_t n) {
                 return p;
             }
         }
+#ifdef __linux__
+        /* past its reservation, on Linux: the mapping moved whole to a
+         * reservation four times the size, its pages not copied (a table
+         * grown by concat to 160 MB copied its first 64 MB into the next
+         * reservation, and so on: `rangemin`) */
+        if (n <= SIZE_MAX / 8) {
+            const size_t huge = (size_t)2 << 20;
+            size_t res = (vm_round(n * 4) + huge - 1) & ~(huge - 1);
+            char *q = vm_os_move(b.base, b.reserved, res);
+            if (q) {
+                g_vm[i] = (vm_block){q, res, vm_round(n)};
+                vm_unlock();
+                return q;
+            }
+        }
+#endif
         vm_unlock();
         /* past its reservation: a new block, the old one copied and freed */
         void *q = vm_new(n);

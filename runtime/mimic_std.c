@@ -1461,11 +1461,7 @@ static int64_t join_len(const mim_piece *ps, int64_t np) {
             continue;
         }
         mim_val *xs = ps[p].xs;
-        if (!xs || xs->rank == 0) mim_panic(ps[p].kind == 1 || ps[p].kind == 2 ? "take/drop expects a vector on the left" : "concat expects lists");
-        if (ps[p].kind == 5) {
-            total += dim_of(xs, 0);
-            continue;
-        }
+        if (!xs || xs->rank == 0) mim_panic(ps[p].kind ? "take/drop expects a vector on the left" : "concat expects lists");
         int64_t len = dim_of(xs, 0), n = ps[p].n, k = count_size(n);
         if (k > len) k = len;
         total += ps[p].kind == 0 ? len : ps[p].kind == 1 ? k : len - k;
@@ -1598,10 +1594,27 @@ static mim_val *join_own(mim_piece *ps, int64_t np, int dt) {
 }
 
 mim_val *mim_join_i64(mim_piece *ps, int64_t np) {
-    mim_val *o = join_own(ps, np, MIM_I64);
-    if (o) return o;
     mim_val *r = alloc(MIM_I64, 1, join_len(ps, np));
     join_fill(ps, np, r);
+    return r;
+}
+
+/* The same with a list handed over (kind 5): the compiled code calls these
+ * only for such a join, so a join made at each step of a loop pays nothing
+ * for them (`bwt`'s 1.2 million joins: +4.8% instructions when every join
+ * looked for one) */
+mim_val *mim_join_u8(mim_piece *ps, int64_t np);
+mim_val *mim_join_i64_own(mim_piece *ps, int64_t np) {
+    mim_val *o = join_own(ps, np, MIM_I64);
+    if (o) return o;
+    mim_val *r = mim_join_i64(ps, np);
+    join_release(ps, np, -1);
+    return r;
+}
+mim_val *mim_join_u8_own(mim_piece *ps, int64_t np) {
+    mim_val *o = join_own(ps, np, MIM_U8);
+    if (o) return o;
+    mim_val *r = mim_join_u8(ps, np);
     join_release(ps, np, -1);
     return r;
 }
@@ -1610,8 +1623,6 @@ mim_val *mim_join_i64(mim_piece *ps, int64_t np) {
  * a byte, else the program stops; each list's elements copied in */
 void mim_byte_fail(int64_t v, int64_t i, const char *at) __attribute__((noreturn));
 mim_val *mim_join_u8(mim_piece *ps, int64_t np) {
-    mim_val *o = join_own(ps, np, MIM_U8);
-    if (o) return o;
     mim_val *r = alloc(MIM_U8, 1, join_len(ps, np));
     uint8_t *out = (uint8_t *)r->data;
     int64_t at = 0;
@@ -1637,7 +1648,6 @@ mim_val *mim_join_u8(mim_piece *ps, int64_t np) {
             }
         at += len;
     }
-    join_release(ps, np, -1);
     return r;
 }
 
@@ -1675,7 +1685,6 @@ mim_val *mim_join_i64_into(mim_piece *ps, int64_t np, void *buf, int64_t cap) {
     r->len = total;
     r->desc = NULL;
     join_fill(ps, np, r);
-    join_release(ps, np, -1);
     return r;
 }
 
