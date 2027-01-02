@@ -204,6 +204,12 @@ pub type CachedFn = unsafe fn(*mut std::ffi::c_void, *mut std::ffi::c_void, &Pat
 /// the machine code, so a cached object's key holds them).
 const LLVM_ARGS: [&std::ffi::CStr; 4] = [c"mimic", c"-x86-cmov-converter=false", c"-disable-cgp-select2branch", c"-aarch64-enable-global-isel-at-O=-1"];
 
+/// Loop strength reduction in LLVM's code generation, as before
+/// (`MIMIC_LSR=late`), rather than in compile_inner's own passes.
+fn late_lsr() -> bool {
+    std::env::var("MIMIC_LSR").is_ok_and(|v| v == "late")
+}
+
 /// Compile the checked program to a native object file (and optionally
 /// textual LLVM IR and the generated interaction nets). Returns the file
 /// written: the object, or — for backends that only emit assembly, such as
@@ -323,7 +329,12 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // fact turning `(s - 1) ⌈ 0` into a saturating subtract made
         // traffic's select on a hash a branch mispredicted one time in
         // four (+30% on Zen 5)
-        let args = LLVM_ARGS.map(|a| a.as_ptr());
+        // loop strength reduction not in code generation: compile_inner
+        // runs it before the machine code (MIMIC_LSR=late: where it was)
+        let mut args: Vec<*const std::ffi::c_char> = LLVM_ARGS.map(|a| a.as_ptr()).to_vec();
+        if !late_lsr() {
+            args.push(c"-disable-lsr".as_ptr());
+        }
         unsafe { inkwell::llvm_sys::support::LLVMParseCommandLineOptions(args.len() as i32, args.as_ptr(), std::ptr::null()) };
     });
     let triple = match &settings.triple {
@@ -1021,6 +1032,22 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // (what nothing calls dropped first: less for the propagation to walk)
         cg.module.run_passes("globaldce,ipsccp<no-func-spec>,globaldce", &tm, PassBuilderOptions::create()).s()?;
         clock.mark("unreached code dropped");
+    }
+    // loop strength reduction here, on the whole module, not in code
+    // generation (LLVM's -disable-lsr, set above): it follows the order of
+    // each value's uses, which a module written in parts (64 functions or
+    // more) gets from the bitcode reader, so the same program compiled
+    // whole or in parts got other loops (coins +7.8% once it crossed 64
+    // functions). Here, as a loop pass, it sees the loops' exits in LCSSA
+    // form and drops a counter kept only for a value after the loop (its
+    // exit value computed once instead: bigfact −5.9%, rangemin −5.3% of
+    // instructions); but what it computes for an exit's phi it puts at the
+    // end of the loop's body, run every step (prefix_sum's `i % 1000` for
+    // after the loop: +5.3%). `instsimplify` folds those one-entry phis
+    // and `sink` moves such work to the exit, where its only uses are.
+    if settings.opt_level >= 1 && !late_lsr() {
+        cg.module.run_passes("function(loop-simplify,canon-freeze,loop(loop-reduce),instsimplify,sink)", &tm, PassBuilderOptions::create()).s()?;
+        clock.mark("loop strength reduced");
     }
     // every function of the program at a 64-byte boundary too, as the
     // runtime's (driver.rs): where the runtime's code falls no longer moves
