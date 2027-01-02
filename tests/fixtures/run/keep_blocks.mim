@@ -1,0 +1,36 @@
+module main
+
+// A fused `xs ⌿ mask` writes its kept elements 64 at a time, from a word
+// of mask bits: every length around a word's edge, masks none, all, one
+// in eight and random, numbers and floats, and an element that may stop
+// the program (a division) computed only where it is kept.
+
+fn starts(d: [i64]) -> [i64] {
+    ⍳ ≢ d ⌿ (⍳ ≢ d ¨ (i => i == 0 or d[i] != d[i - 1]))
+}
+
+fn main() {
+    for n in [0, 1, 2, 63, 64, 65, 127, 128, 129, 1000] {
+        let all = ⍳ n ⌿ (⍳ n ¨ (i => i >= 0))
+        let none = ⍳ n ⌿ (⍳ n ¨ (i => i < 0))
+        let eighth = ⍳ n ⌿ (⍳ n ¨ (i => i % 8 == 5))
+        let mixed = ⍳ n ⌿ (⍳ n ¨ (i => (i * 2654435761 >> 7) % 3 == 0))
+        let last = ⍳ n ⌿ (⍳ n ¨ (i => i == n - 1))
+        print("{n}: {≢ all} {+/ all} {≢ none} {≢ eighth} {+/ eighth} {≢ mixed} {+/ mixed} {last}")
+    }
+    let d = ⍳ 300 ¨ (i => (i div 7) * 3 % 11)
+    let s = starts(d)
+    print("{≢ s} {s ↑ 10} {+/ s}")
+    // floats kept
+    let xs = ⍳ 200 ¨ (i => i / 4.0)
+    let big = xs ⌿ (xs > 30.0)
+    print("{≢ big} {+/ big} {big[0]}")
+    // an element that divides, kept only where its divisor is not 0
+    let ks = ⍳ 150 ¨ (i => i % 5)
+    let q = (⍳ 150 ¨ (i => 100 div ks[i])) ⌿ (ks != 0)
+    print("{≢ q} {+/ q} {q ↑ 6}")
+    // a mask of a list read at its neighbour, random runs
+    let r = ⍳ 5000 ¨ (i => (i div 3 * 40503 >> 5) & 1)
+    let edges = ⍳ 4999 ⌿ (⍳ 4999 ¨ (i => r[i] != r[i + 1]))
+    print("{≢ edges} {+/ edges} {edges ↑ 5}")
+}
