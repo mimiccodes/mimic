@@ -239,7 +239,7 @@ void mim_par_for_timed(int64_t n, void (*f)(void *, int64_t, int64_t), void *ctx
 
 /* A compiled kernel (a fused map, reduction or scan) over n elements in
  * chunks of `grain`: shared out only when its work is worth waking the
- * pool for, as a short `¨` is (kernel_worth_sharing), by what it has cost
+ * pool for (kernel_worth_sharing), by what it has cost
  * per element before, the kernel the key. The chunks are the same either
  * way (a reduction's result never depends on where its chunks ran), so on
  * this thread they simply run in order. The cost is the time of the whole
@@ -255,6 +255,7 @@ typedef struct {
     void *key;
     int64_t per;   /* ns per 1,024 elements; 0: not known */
     int64_t skips; /* passes on the pool not timed since the last timed */
+    int32_t here;  /* the last pass ran on this thread */
 } kernel_slot;
 static kernel_slot *g_kernel_tab;
 
@@ -284,6 +285,7 @@ static kernel_slot *kernel_slot_of(void *key) {
         s->key = key;
         s->per = 0;
         s->skips = 0;
+        s->here = 0;
     }
     return s;
 }
@@ -302,12 +304,13 @@ static void kernel_timed(void *c, int64_t lo, int64_t hi) {
     __atomic_add_fetch(&k->spent, kernel_now() - a, __ATOMIC_RELAXED);
 }
 
-/* `ns` of work in `chunks` chunks: worth waking the pool for (as
- * each_worth_sharing: at least 50 us, and 20 us for each thread that gets
- * some)? */
+/* `ns` of work in `chunks` chunks: worth waking the pool for? At least
+ * 30 us, and 12 us for each thread that gets some: on GitHub's runners a
+ * `knapsack` row of 30 us ran slower on 4 threads of Linux than on one,
+ * one of 50 us faster on 3 of macOS. */
 static int kernel_worth_sharing(int64_t ns, int64_t chunks) {
     int64_t k = chunks < g_nthreads ? chunks : g_nthreads;
-    return ns > 50000 && ns > 20000 * k;
+    return ns > 30000 && ns > 12000 * k;
 }
 
 static void kernel_par(int64_t n, int64_t grain, mim_task f, void *ctx, int contig) {
@@ -332,7 +335,11 @@ static void kernel_par(int64_t n, int64_t grain, mim_task f, void *ctx, int cont
         return;
     }
     s->skips = 0;
-    if (!per || kernel_worth_sharing(est, nchunks)) {
+    /* (a quarter either way before the choice changes: a cost near the
+     * line does not switch it every pass) */
+    int pool = !per || kernel_worth_sharing(s->here ? est * 4 / 5 : est * 5 / 4, nchunks);
+    s->here = !pool;
+    if (pool) {
         kernel_timed_ctx k = {f, ctx, 0};
         if (contig) par_for_contig(n, grain, kernel_timed, &k);
         else parallel_for_grain(n, grain, kernel_timed, &k);
