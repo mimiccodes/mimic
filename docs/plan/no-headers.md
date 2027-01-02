@@ -46,7 +46,7 @@ no C. What is left:
 5. CI: a job on Linux, macOS and Windows builds and runs hello world and
    corpus programs with the headers out of reach: Linux in a plain
    `ubuntu:24.04` container (no compiler, no headers), macOS with the
-   Command Line Tools and Xcode moved away, Windows with only the system
+   Command Line Tools moved away and an empty developer folder, Windows with only the system
    folder on `PATH`. The release workflow does the same on all six
    targets.
 

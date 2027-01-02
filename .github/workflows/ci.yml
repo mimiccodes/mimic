@@ -517,8 +517,9 @@ jobs:
 
   # A program built and run on a machine with no C headers and no C
   # compiler (docs/plan/no-headers.md): Linux in a plain Ubuntu container,
-  # macOS with the Command Line Tools and Xcode moved away, Windows with
-  # only its own folders on PATH (tools/no-headers.sh).
+  # macOS with the Command Line Tools moved away and an empty developer
+  # folder (no SDK, no compiler), Windows with only its own folders on
+  # PATH (tools/no-headers.sh).
   no-headers-linux:
     needs: build-linux
     strategy:

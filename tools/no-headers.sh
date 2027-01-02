@@ -7,9 +7,10 @@
 #   tools/no-headers.sh <folder with mimic and mimic-runtime.tar.gz>
 #
 # Linux: in a plain ubuntu:24.04 container (no compiler, no C library
-# development files). macOS: with the Command Line Tools and every Xcode
-# moved away, for the rest of the job. Windows: with only Windows' own
-# folders on PATH (the MinGW-w64 mimic builds is bundled).
+# development files). macOS: with the Command Line Tools moved away and an
+# empty developer folder (no SDK, no compiler), for the rest of the job.
+# Windows: with only Windows' own folders on PATH (the MinGW-w64 mimic
+# builds is bundled).
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -23,7 +24,7 @@ checks() {
     work=$(mktemp -d)
     # a first build on this machine: nothing cached
     export MIMIC_HOME="$work/home"
-    unset CC CPATH C_INCLUDE_PATH INCLUDE LIB LIBRARY_PATH SDKROOT DEVELOPER_DIR
+    unset CC CPATH C_INCLUDE_PATH INCLUDE LIB LIBRARY_PATH SDKROOT
     mim() {
         if [ -n "$ext" ]; then
             PATH="/c/Windows/System32:/c/Windows" "$m" "$@"
@@ -54,7 +55,13 @@ checks() {
         diff "$root/bench/$p/expected.txt" "$work/$p.out"
         echo "$p (release): ok"
     done
-    ls "$MIMIC_HOME/cache/runtime" || true
+    ls "$MIMIC_HOME/cache/runtime"
+    # (Linux here builds with the bundled musl, its runtime compiled from
+    # the bundled sources; elsewhere the prebuilt runtime is used)
+    if [ "$(uname -s)" != Linux ] && ls "$MIMIC_HOME/cache/runtime" | grep -q '^sources-'; then
+        echo "error: the runtime was compiled from source" >&2
+        exit 1
+    fi
 }
 
 if [ "${1:-}" = --inside ]; then
@@ -73,14 +80,18 @@ case "$(uname -s)" in
         exec docker run --rm -v "$dist:/dist:ro" -v "$root:/src:ro" ubuntu:24.04 bash /src/tools/no-headers.sh --inside /dist
         ;;
     Darwin)
-        # the SDK (headers, libSystem's stubs) and the compilers out of reach
-        [ -d /Library/Developer/CommandLineTools ] && sudo mv /Library/Developer/CommandLineTools /Library/Developer/CommandLineTools.hidden
-        for x in /Applications/Xcode*.app; do
-            [ -e "$x" ] && sudo mv "$x" "${x%.app}.hidden"
-        done
+        # the Command Line Tools moved away and no Xcode selected; the
+        # Xcode apps themselves cannot be moved (macOS protects them), so
+        # the developer folder is an empty one: xcrun, cc and every other
+        # tool of theirs fail, and no SDK can be found
+        if [ -d /Library/Developer/CommandLineTools ]; then
+            sudo mv /Library/Developer/CommandLineTools /Library/Developer/CommandLineTools.hidden
+        fi
         sudo rm -f /var/db/xcode_select_link
-        if [ -e /Library/Developer/CommandLineTools ] || ls -d /Applications/Xcode*.app 2> /dev/null; then
-            echo "error: an SDK is still in place" >&2
+        DEVELOPER_DIR=$(mktemp -d)
+        export DEVELOPER_DIR
+        if xcrun --show-sdk-path 2> /dev/null || cc --version 2> /dev/null; then
+            echo "error: an SDK or a C compiler is still in reach" >&2
             exit 1
         fi
         ;;
