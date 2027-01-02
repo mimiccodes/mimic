@@ -224,12 +224,13 @@ fn collect(r: &Region, consts: &mut HashMap<Val, i64>, out: &mut Vec<(Val, u64)>
                     out.push((i.dst, n));
                 }
             }
-            Op::Join(ps) if !ps.is_empty() && matches!(i.ty, Ty::List(C::Arr(El::I64 | El::F64, 0))) => {
+            // (not one made in a list handed over to it, Piece::Own)
+            Op::Join(ps) if !ps.is_empty() && matches!(i.ty, Ty::List(C::Arr(El::I64 | El::F64, 0))) && !ps.iter().any(|p| matches!(p, Piece::Own(_))) => {
                 let known: HashMap<Val, u64> = out.iter().copied().collect();
                 let len = ps.iter().try_fold(0u64, |n, p| match p {
                     Piece::Num(_) => Some(n + 1),
                     Piece::Whole(v) => known.get(v).map(|k| n + k),
-                    Piece::Take(..) | Piece::Drop(..) | Piece::Map(_) | Piece::Part(..) => None,
+                    Piece::Take(..) | Piece::Drop(..) | Piece::Map(_) | Piece::Part(..) | Piece::Own(_) => None,
                 });
                 out.push((i.dst, len.unwrap_or(SHORT)));
             }

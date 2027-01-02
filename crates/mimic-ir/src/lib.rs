@@ -1344,13 +1344,19 @@ pub enum Piece {
     /// `n` bytes of a list of bytes from `at` (in it: checked before), a
     /// view of bytes made a list of its own ([`views`])
     Part(Val, Val, Val),
+    /// a whole list handed over at its last use ([`own`]): the join made
+    /// in that list's own block, its elements moved up into their place,
+    /// when nothing else holds it and the block has room (a header put in
+    /// front of a body of megabytes built in a loop, no second block made
+    /// and filled); else copied as a whole list is, and let go
+    Own(Val),
 }
 
 impl Piece {
     /// Whether `p` holds of a value it reads ([`Piece::vals`]' order).
     pub fn any_val(&self, p: &mut dyn FnMut(Val) -> bool) -> bool {
         match self {
-            Piece::Whole(v) | Piece::Num(v) => p(*v),
+            Piece::Whole(v) | Piece::Num(v) | Piece::Own(v) => p(*v),
             Piece::Take(l, n) | Piece::Drop(l, n) => p(*l) || p(*n),
             Piece::Part(l, at, n) => p(*l) || p(*at) || p(*n),
             Piece::Map(t) => t.any_val(p),
@@ -1359,7 +1365,7 @@ impl Piece {
 
     pub fn vals(&self) -> Vec<Val> {
         match self {
-            Piece::Whole(v) | Piece::Num(v) => vec![*v],
+            Piece::Whole(v) | Piece::Num(v) | Piece::Own(v) => vec![*v],
             Piece::Take(l, n) | Piece::Drop(l, n) => vec![*l, *n],
             Piece::Part(l, at, n) => vec![*l, *at, *n],
             Piece::Map(t) => {
@@ -1957,6 +1963,7 @@ fn region(out: &mut String, r: &Region, depth: usize) {
                     .iter()
                     .map(|p| match p {
                         Piece::Whole(v) => format!("{v}"),
+                        Piece::Own(v) => format!("move {v}"),
                         Piece::Take(l, n) => format!("{l} ↑ {n}"),
                         Piece::Drop(l, n) => format!("{l} ↓ {n}"),
                         Piece::Num(x) => format!("[{x}]"),
@@ -2286,12 +2293,12 @@ fn verify_region(f: &Function, r: &Region, types: &mut Vec<Option<Ty>>, scope: &
                 let bytes = Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0));
                 for p in ps {
                     let ok = match p {
-                        // (bytes: whole lists of bytes and numbers, each checked)
-                        Piece::Whole(l) if i.ty == bytes => ty(*l, types)? == bytes,
+                        // (bytes: whole lists of bytes or of i64 and numbers, each checked)
+                        Piece::Whole(l) | Piece::Own(l) if i.ty == bytes => ty(*l, types)? == bytes || ty(*l, types)? == list,
                         Piece::Num(x) if i.ty == bytes => ty(*x, types)? == Ty::I64,
                         // (a view's elements: alone, of its list's kind, or bytes among bytes)
                         Piece::Part(l, at, n) => matches!(i.ty, Ty::List(t) if views::viewable(t)) && ty(*l, types)? == i.ty && (i.ty == bytes || ps.len() == 1) && ty(*at, types)? == Ty::I64 && ty(*n, types)? == Ty::I64,
-                        Piece::Whole(l) => ty(*l, types)? == list && i.ty == list,
+                        Piece::Whole(l) | Piece::Own(l) => ty(*l, types)? == list && i.ty == list,
                         Piece::Take(l, n) | Piece::Drop(l, n) => ty(*l, types)? == list && ty(*n, types)? == Ty::I64 && i.ty == list,
                         Piece::Num(x) => (ty(*x, types)? == Ty::I64 && i.ty == list) || (ty(*x, types)? == Ty::F64 && i.ty == floats),
                         // (a map of the join's kind of numbers: i64 or bytes)

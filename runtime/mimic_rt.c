@@ -1577,43 +1577,155 @@ void mim_step_exit(int32_t old) {
 }
 #endif
 
-/* Blocks of values past the pools: malloc's, except on Windows, where a
- * block of a megabyte or more gets address space of its own, reserved four
- * times over (64 MB at least) and committed as it is used. Growing it
- * (push, concat onto it) then commits more pages in place: Windows' heap
- * moved such a block at every doubling, copying it and touching fresh
- * pages for it (a list of 10 million numbers built by push: twice its
- * size in page faults, and its size again in copies). The blocks are
- * listed, so that freeing or growing one can tell them from malloc's. */
+/* Blocks of values past the pools: malloc's, except for a block of a
+ * megabyte or more (on Windows, Linux and macOS), which gets address space
+ * of its own, reserved four times over (64 MB at least) and committed as it
+ * is used. Growing it (push, concat onto it) then commits more pages in
+ * place: Windows' heap moved such a block at every doubling, copying it and
+ * touching fresh pages for it (a list of 10 million numbers built by push:
+ * twice its size in page faults, and its size again in copies). The blocks
+ * are listed, so that freeing or growing one can tell them from malloc's.
+ * On Linux and macOS the whole reservation is mapped at once (the system
+ * gives a page only at its first touch), so committing is counting. */
+#if defined(_WIN32) || ((defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__))
+#define MIM_VM 1
 #ifdef _WIN32
 #include <malloc.h>
+#define vm_pause() YieldProcessor()
+/* the bytes of a block of malloc's */
+#define vm_msize(p) _msize(p)
+static char *vm_os_reserve(size_t res) { return (char *)VirtualAlloc(NULL, res, MEM_RESERVE, PAGE_READWRITE); }
+static int vm_os_commit(char *at, size_t n) { return VirtualAlloc(at, n, MEM_COMMIT, PAGE_READWRITE) != NULL; }
+static void vm_os_release(char *base, size_t res) {
+    (void)res;
+    VirtualFree(base, 0, MEM_RELEASE);
+}
+#else
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#define vm_msize(p) malloc_size(p)
+#else
+#include <malloc.h>
+#define vm_msize(p) malloc_usable_size(p)
+#endif
+#if defined(__x86_64__) || defined(__i386__)
+#define vm_pause() __builtin_ia32_pause()
+#elif defined(__aarch64__)
+#define vm_pause() __asm__ __volatile__("yield")
+#else
+#define vm_pause() ((void)0)
+#endif
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
+/* (on a 2 MB boundary, so that Linux can back it with 2 MB pages,
+ * mim_big_pages: mapped 2 MB longer, the ends past the boundary let go) */
+static char *vm_os_reserve(size_t res) {
+    const size_t huge = (size_t)2 << 20;
+    char *m = (char *)mmap(NULL, res + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (m == (char *)MAP_FAILED) return NULL;
+    char *base = (char *)(((uintptr_t)m + huge - 1) & ~(uintptr_t)(huge - 1));
+    if (base > m) munmap(m, (size_t)(base - m));
+    if (m + res + huge > base + res) munmap(base + res, (size_t)(m + res + huge - (base + res)));
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    madvise(base, res, MADV_HUGEPAGE);
+#endif
+    return base;
+}
+static int vm_os_commit(char *at, size_t n) {
+    (void)at;
+    (void)n;
+    return 1;
+}
+static void vm_os_release(char *base, size_t res) { munmap(base, res); }
+#ifdef __linux__
+/* (declared here: the runtime is built without _GNU_SOURCE, see memmem) */
+extern void *mremap(void *old, size_t old_size, size_t new_size, int flags, ...);
+#define VM_MREMAP_MAYMOVE 1
+#define VM_MREMAP_FIXED 2
+/* The reservation at base (res bytes) moved, pages and all, to a new one of
+ * to_res bytes (a multiple of 2 MB) on a 2 MB boundary; NULL when it could
+ * not be (left as it was). */
+static char *vm_os_move(char *base, size_t res, size_t to_res) {
+    char *to = vm_os_reserve(to_res);
+    if (!to) return NULL;
+    char *q = (char *)mremap(base, res, to_res, VM_MREMAP_MAYMOVE | VM_MREMAP_FIXED, to);
+    if (q != to) {
+        munmap(to, to_res);
+        return NULL;
+    }
+#if defined(MADV_HUGEPAGE)
+    madvise(q, to_res, MADV_HUGEPAGE);
+#endif
+    return q;
+}
+#endif
+#endif
 #define VM_MIN ((size_t)1 << 20)
 #define VM_GRAIN ((size_t)64 << 10)
+/* base: the block (its header); reserved, committed: bytes from base;
+ * map: where its mapping starts (base less its colour, vm_colour) */
 typedef struct {
     char *base;
     size_t reserved, committed;
+    char *map;
 } vm_block;
 static vm_block *g_vm;
 static int g_vm_n, g_vm_cap;
 static int32_t g_vm_lock;
 static void vm_lock(void) {
     while (__atomic_exchange_n(&g_vm_lock, 1, __ATOMIC_ACQUIRE))
-        while (__atomic_load_n(&g_vm_lock, __ATOMIC_RELAXED)) YieldProcessor();
+        while (__atomic_load_n(&g_vm_lock, __ATOMIC_RELAXED)) vm_pause();
 }
 static void vm_unlock(void) { __atomic_store_n(&g_vm_lock, 0, __ATOMIC_RELEASE); }
 static size_t vm_round(size_t n) { return (n + VM_GRAIN - 1) & ~(VM_GRAIN - 1); }
+/* Where in its first 4 KB a new block of its own starts (Linux, macOS): a
+ * multiple of 64 bytes, another for each block. On 2 MB boundaries all,
+ * two big lists read and written together (a parallel sort's chunks) used
+ * the same cache sets: `sort` on all cores +15%, its misses +20%. */
+static size_t vm_colour(void) {
+#ifdef _WIN32
+    return 0;
+#else
+    static uint32_t k;
+    uint32_t n = __atomic_fetch_add(&k, 1, __ATOMIC_RELAXED);
+    return (size_t)64 * (1 + (n * 29u) % 63u);
+#endif
+}
+/* a block's whole mapping given back */
+static void vm_drop(vm_block b) { vm_os_release(b.map, b.reserved + (size_t)(b.base - b.map)); }
 /* (under the lock) the index of p's block, or -1 */
 static int vm_find(const void *p) {
     for (int i = 0; i < g_vm_n; i++)
         if (g_vm[i].base == (const char *)p) return i;
     return -1;
 }
+/* Whether p may be a block of its own, tested without the lock: there are
+ * some, and on Linux and macOS each starts on a 2 MB boundary (a split-off
+ * part too, big_trim), which malloc's blocks seldom do. Every block past
+ * the pools is freed through big_free: without this, a list of a few
+ * kilobytes made and freed each step took the lock and read the list of
+ * blocks (`levenshtein` +1.4% instructions, `chacha20` +4.5%). */
+static inline int vm_maybe(const void *p) {
+    if (__atomic_load_n(&g_vm_n, __ATOMIC_RELAXED) == 0) return 0;
+#ifdef _WIN32
+    (void)p;
+    return 1;
+#else
+    /* (a block's colour: within the first 4 KB past a 2 MB boundary, a
+     * multiple of 64) */
+    uintptr_t a = (uintptr_t)p;
+    return (a & (((uintptr_t)2 << 20) - 1)) < 4096 && (a & 63) == 0;
+#endif
+}
 /* Reservations let go, kept (their pages committed) for the next block
  * that fits: a list of megabytes made again each round (`qoi` decodes
  * into a fresh 6 MB list five times) would otherwise have every page
  * committed and zeroed by the system anew, ~0.4 ms a megabyte on GitHub's
  * Windows machines, where reading them again costs a tenth of that. Two
- * at most, of VM_KEEP bytes committed or less; the larger kept. */
+ * at most, of VM_KEEP bytes committed or less; the larger kept. (Linux and
+ * macOS too: there a page let go and touched again is a fault and a page
+ * zeroed each time, a third of `qoi`'s time on Linux) */
 #define VM_KEEPS 2
 #define VM_KEEP ((size_t)64 << 20)
 static vm_block g_vm_keep[VM_KEEPS];
@@ -1623,7 +1735,7 @@ static vm_block vm_keep_take(size_t n) {
     int best = -1;
     for (int k = 0; k < VM_KEEPS; k++)
         if (g_vm_keep[k].base && g_vm_keep[k].reserved >= n && (best < 0 || g_vm_keep[k].committed > g_vm_keep[best].committed)) best = k;
-    vm_block b = {NULL, 0, 0};
+    vm_block b = {NULL, 0, 0, NULL};
     if (best >= 0) {
         b = g_vm_keep[best];
         g_vm_keep[best].base = NULL;
@@ -1638,9 +1750,9 @@ static void *vm_new(size_t n) {
         size_t com = vm_round(n);
         if (com > kept.reserved) com = kept.reserved;
         if (com > kept.committed) {
-            if (VirtualAlloc(kept.base + kept.committed, com - kept.committed, MEM_COMMIT, PAGE_READWRITE)) kept.committed = com;
+            if (vm_os_commit(kept.base + kept.committed, com - kept.committed)) kept.committed = com;
             else {
-                VirtualFree(kept.base, 0, MEM_RELEASE);
+                vm_drop(kept);
                 kept.base = NULL;
             }
         }
@@ -1653,15 +1765,26 @@ static void *vm_new(size_t n) {
             return kept.base;
         }
         vm_unlock();
-        VirtualFree(kept.base, 0, MEM_RELEASE);
+        vm_drop(kept);
     }
+#ifdef _WIN32
     size_t res = vm_round(n > (SIZE_MAX / 4) ? n : n * 4);
     if (res < ((size_t)64 << 20)) res = (size_t)64 << 20;
-    char *base = (char *)VirtualAlloc(NULL, res, MEM_RESERVE, PAGE_READWRITE);
-    if (!base) return NULL;
+#else
+    /* (Linux, macOS: address space costs nothing until touched, so 16
+     * times over, 256 MB at least: a list grown to hundreds of megabytes
+     * by concat stays in place, where past its reservation it was copied
+     * into the next, `rangemin`'s table +5% instructions) */
+    size_t res = vm_round(n > (SIZE_MAX / 16) ? n : n * 16);
+    if (res < ((size_t)256 << 20)) res = (size_t)256 << 20;
+#endif
+    char *map = vm_os_reserve(res);
+    if (!map) return NULL;
+    size_t off = vm_colour();
+    char *base = map + off;
     size_t com = vm_round(n);
-    if (!VirtualAlloc(base, com, MEM_COMMIT, PAGE_READWRITE)) {
-        VirtualFree(base, 0, MEM_RELEASE);
+    if (!vm_os_commit(map, com + off)) {
+        vm_os_release(map, res);
         return NULL;
     }
     vm_lock();
@@ -1670,13 +1793,13 @@ static void *vm_new(size_t n) {
         vm_block *nb = (vm_block *)realloc(g_vm, sizeof(vm_block) * (size_t)cap);
         if (!nb) {
             vm_unlock();
-            VirtualFree(base, 0, MEM_RELEASE);
+            vm_os_release(map, res);
             return NULL;
         }
         g_vm = nb;
         g_vm_cap = cap;
     }
-    g_vm[g_vm_n++] = (vm_block){base, res, com};
+    g_vm[g_vm_n++] = (vm_block){base, res - off, com, map};
     vm_unlock();
     return base;
 }
@@ -1686,58 +1809,145 @@ static void *vm_new(size_t n) {
  * anew each time. Past VM_FRESH the heap maps and unmaps the block itself
  * anyway, so it gets a reservation, with room to grow in place. */
 #define VM_FRESH ((size_t)16 << 20)
-static void *big_malloc(size_t n) {
-    if (n >= VM_FRESH) {
-        void *p = vm_new(n);
-        if (p) return p;
-    }
-    return malloc(n);
+#ifdef _WIN32
+static __attribute__((noinline)) void *big_malloc_vm(size_t n) {
+    void *p = vm_new(n);
+    return p ? p : malloc(n);
 }
-static void big_free(void *p) {
-    if (!p) return;
+#endif
+/* (vm_new kept out of line: big_malloc inlined into grow_owned made it too
+ * big to take spare_with_room in, a call more at each growth of a short
+ * list, `levenshtein` +1.4% instructions) */
+/* (on Linux and macOS a block made at its full size stays malloc's at any
+ * size, as before: a list of tens of megabytes filled at once by the
+ * cores, `sort`'s 80 MB, ran 20% slower on all cores in a reservation of
+ * its own; only a list grown past a megabyte gets one) */
+static __attribute__((noinline)) void *big_malloc(size_t n) {
+#ifdef _WIN32
+    return n >= VM_FRESH ? big_malloc_vm(n) : malloc(n);
+#else
+    return malloc(n);
+#endif
+}
+/* A reservation let go: kept in an empty place, or in place of a smaller
+ * one (not by the memory check, which wants every block freed), else given
+ * back to the system. */
+static void vm_let_go(vm_block b) {
+#ifndef MIM_MEMCHECK
+    if (b.committed <= VM_KEEP) {
+        vm_lock();
+        int at = -1;
+        for (int k = 0; k < VM_KEEPS; k++)
+            if (!g_vm_keep[k].base) {
+                at = k;
+                break;
+            }
+        if (at < 0)
+            for (int k = 0; k < VM_KEEPS; k++)
+                if (g_vm_keep[k].committed < b.committed && (at < 0 || g_vm_keep[k].committed < g_vm_keep[at].committed)) at = k;
+        if (at >= 0) {
+            vm_block out = g_vm_keep[at];
+            g_vm_keep[at] = b;
+            vm_unlock();
+            if (out.base) vm_drop(out);
+            return;
+        }
+        vm_unlock();
+    }
+#endif
+    vm_drop(b);
+}
+/* (big_malloc, big_free, big_usable and big_realloc are never inlined: the
+ * code calling them is as it was when they were malloc, free,
+ * malloc_usable_size and realloc on Linux and macOS, one call; inlined, the
+ * list code around them changed size and register use, and `expr`,
+ * `levenshtein` and `csv` ran 0.7–1.4% more instructions) */
+static __attribute__((noinline)) void big_free_vm(void *p) {
     vm_lock();
     int i = vm_find(p);
     if (i >= 0) {
         vm_block b = g_vm[i];
         g_vm[i] = g_vm[--g_vm_n];
-        /* kept in an empty place, or in place of a smaller one */
-        if (b.committed <= VM_KEEP) {
-            int at = -1;
-            for (int k = 0; k < VM_KEEPS; k++)
-                if (!g_vm_keep[k].base) {
-                    at = k;
-                    break;
-                }
-            if (at < 0)
-                for (int k = 0; k < VM_KEEPS; k++)
-                    if (g_vm_keep[k].committed < b.committed && (at < 0 || g_vm_keep[k].committed < g_vm_keep[at].committed)) at = k;
-            if (at >= 0) {
-                vm_block out = g_vm_keep[at];
-                g_vm_keep[at] = b;
-                vm_unlock();
-                if (out.base) VirtualFree(out.base, 0, MEM_RELEASE);
-                return;
-            }
-        }
         vm_unlock();
-        VirtualFree(p, 0, MEM_RELEASE);
+        vm_let_go(b);
         return;
     }
     vm_unlock();
     free(p);
 }
+static __attribute__((noinline)) void big_free(void *p) {
+    if (!p) return;
+    if (!vm_maybe(p)) {
+        free(p);
+        return;
+    }
+    big_free_vm(p);
+}
+/* A block of its own now holding `used` bytes for good (a list made in it
+ * in place, which lives on), with far more touched past them: a block kept
+ * from an earlier list of megabytes (a round's 6 MB of pixels), taken by a
+ * list that stayed small. Those pages would be held with it, and the next
+ * big list would have every page given and zeroed again. On Linux and
+ * macOS, where a mapping's pages can be let go apart, the part past `used`
+ * (from a 2 MB boundary, a megabyte touched or more) becomes a block of its
+ * own, let go at once (so kept); on Windows, whose reservations go back
+ * whole, that is not done. The bytes p has then; 0 when nothing was split. */
+static size_t big_trim(void *p, size_t used) {
+#ifdef _WIN32
+    (void)p;
+    (void)used;
+    return 0;
+#else
+    const uintptr_t huge = (uintptr_t)2 << 20;
+    size_t off = vm_colour();
+    vm_lock();
+    int i = vm_find(p);
+    if (i < 0) {
+        vm_unlock();
+        return 0;
+    }
+    vm_block b = g_vm[i];
+    /* (the tail's mapping from the 2 MB boundary past `used`, its block
+     * that far and its colour further) */
+    char *cut = (char *)(((uintptr_t)b.base + used + huge - 1) & ~(huge - 1));
+    char *tb = cut + off;
+    if (tb >= b.base + b.committed || (size_t)(b.base + b.committed - tb) < VM_MIN) {
+        vm_unlock();
+        return 0;
+    }
+    vm_block tail = {tb, (size_t)(b.base + b.reserved - tb), (size_t)(b.base + b.committed - tb), cut};
+    size_t head = (size_t)(cut - b.base);
+    g_vm[i].reserved = head;
+    g_vm[i].committed = head;
+    vm_unlock();
+    vm_let_go(tail);
+    return head;
+#endif
+}
+#ifdef _WIN32
+/* Whether p is a block of its own with far more committed than `used` (see
+ * big_trim): where it cannot be split, a list that stays should not be made
+ * in it. */
+static int big_oversized(void *p, size_t used) {
+    vm_lock();
+    int i = vm_find(p);
+    int r = i >= 0 && g_vm[i].committed > 2 * used + VM_MIN;
+    vm_unlock();
+    return r;
+}
+#endif
 /* the bytes p may use without growing */
-static size_t big_usable(void *p) {
+static __attribute__((noinline)) size_t big_usable_vm(void *p) {
     vm_lock();
     int i = vm_find(p);
     size_t n = i >= 0 ? g_vm[i].committed : 0;
     vm_unlock();
-    return i >= 0 ? n : _msize(p);
+    return i >= 0 ? n : vm_msize(p);
 }
-static void *big_realloc(void *p, size_t n) {
-    if (!p) return big_malloc(n);
+static __attribute__((noinline)) size_t big_usable(void *p) { return vm_maybe(p) ? big_usable_vm(p) : vm_msize(p); }
+static __attribute__((noinline)) void *big_realloc_vm(void *p, size_t n) {
     vm_lock();
-    int i = vm_find(p);
+    int i = vm_maybe(p) ? vm_find(p) : -1;
     if (i >= 0) {
         vm_block b = g_vm[i];
         if (n <= b.committed) {
@@ -1747,12 +1957,29 @@ static void *big_realloc(void *p, size_t n) {
         if (n <= b.reserved) {
             size_t com = vm_round(n);
             if (com > b.reserved) com = b.reserved;
-            if (VirtualAlloc(b.base + b.committed, com - b.committed, MEM_COMMIT, PAGE_READWRITE)) {
+            if (vm_os_commit(b.base + b.committed, com - b.committed)) {
                 g_vm[i].committed = com;
                 vm_unlock();
                 return p;
             }
         }
+#ifdef __linux__
+        /* past its reservation, on Linux: the mapping moved whole to a
+         * reservation four times the size, its pages not copied (a table
+         * grown by concat to 160 MB copied its first 64 MB into the next
+         * reservation, and so on: `rangemin`) */
+        if (n <= SIZE_MAX / 8) {
+            const size_t huge = (size_t)2 << 20;
+            size_t res = (vm_round(n * 4) + huge - 1) & ~(huge - 1);
+            size_t off = (size_t)(b.base - b.map);
+            char *q = vm_os_move(b.map, b.reserved + off, res);
+            if (q) {
+                g_vm[i] = (vm_block){q + off, res - off, vm_round(n), q};
+                vm_unlock();
+                return q + off;
+            }
+        }
+#endif
         vm_unlock();
         /* past its reservation: a new block, the old one copied and freed */
         void *q = vm_new(n);
@@ -1764,7 +1991,7 @@ static void *big_realloc(void *p, size_t n) {
     }
     vm_unlock();
     if (n >= VM_MIN) {
-        size_t old = _msize(p);
+        size_t old = vm_msize(p);
         void *q = vm_new(n);
         if (q) {
             memcpy(q, p, old < n ? old : n);
@@ -1773,6 +2000,11 @@ static void *big_realloc(void *p, size_t n) {
         }
     }
     return realloc(p, n);
+}
+static __attribute__((noinline)) void *big_realloc(void *p, size_t n) {
+    if (!p) return big_malloc(n);
+    if (n < VM_MIN && !vm_maybe(p)) return realloc(p, n);
+    return big_realloc_vm(p, n);
 }
 #else
 #define big_malloc malloc

@@ -18,11 +18,12 @@
 //! its own way (taken, released, yielded), or releases it first thing when
 //! it does not read it. The region's result is never released: it moves out.
 
-use crate::{Function, Inst, Op, Region, Ty, Val, owns};
+use crate::{Function, Inst, Op, Piece, Region, Ty, Val, owns};
 
 /// Places the drops and moves of the whole function.
 pub fn function(f: &mut Function) {
     SELF.with(|n| *n.borrow_mut() = f.name.rsplit("::").next().unwrap_or("").to_string());
+    LOOPS.with(|n| n.set(0));
     field_takes(&mut f.body);
     let mut next = f.values;
     // a parameter lent to the function lives through the whole call: its
@@ -148,10 +149,14 @@ fn region(r: &mut Region, next: &mut u32, given: &[Val], outer: &[Val]) {
                     if heap {
                         lent.push(*var);
                     }
+                    LOOPS.with(|n| n.set(n.get() + 1));
                     region(d, next, &[], &lent);
+                    LOOPS.with(|n| n.set(n.get() - 1));
                 }
                 let given: &[Val] = if heap { std::slice::from_ref(var) } else { &[] };
+                LOOPS.with(|n| n.set(n.get() + 1));
                 region(step, next, given, &roots);
+                LOOPS.with(|n| n.set(n.get() - 1));
             }
             _ => {}
         }
@@ -311,11 +316,18 @@ fn field_takes(body: &mut Region) {
     }
     let (mut owned, mut uses) = (Vec::new(), Vec::new());
     scan(body, &mut Vec::new(), &mut owned, &mut uses);
-    // the lists a put, push or concat changes
+    // the lists a put, push or concat changes (and the whole lists of a
+    // join, made in the block of one handed over to it: Piece::Own)
     fn changed_lists(r: &Region, out: &mut Vec<Val>) {
         for i in &r.insts {
             if let Op::Put { list, .. } | Op::Push { list, .. } | Op::Concat { list, .. } = &i.op {
                 out.push(*list);
+            }
+            if let Op::Join(ps) = &i.op {
+                out.extend(ps.iter().filter_map(|p| match p {
+                    Piece::Whole(v) => Some(*v),
+                    _ => None,
+                }));
             }
             for g in i.op.regions() {
                 changed_lists(g, out);
@@ -396,6 +408,8 @@ fn field_takes(body: &mut Region) {
 thread_local! {
     /// The name of the function being placed (its last segment)
     static SELF: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// How many loops the region being placed is inside
+    static LOOPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether the embedded expression `e` ends with a call to the function
@@ -450,6 +464,18 @@ fn take(op: &mut Op, v: Val) -> bool {
             *moved = true;
             true
         }
+        // a whole list of a join: handed over, the join made in its block
+        // where it can be (Piece::Own; not beside a view's bytes, which only
+        // the join of bytes made in the code reads). Not in a loop: a join
+        // made at each step is short, and the code's own join of bytes
+        // (no runtime call) is quicker there
+        Op::Join(ps) if LOOPS.with(|n| n.get()) == 0 && !ps.iter().any(|p| matches!(p, Piece::Part(..))) => match ps.iter().position(|p| matches!(p, Piece::Whole(w) if *w == v)) {
+            Some(k) => {
+                ps[k] = Piece::Own(v);
+                true
+            }
+            None => false,
+        },
         Op::Put { .. } | Op::Push { .. } | Op::Concat { .. } | Op::Join(_) | Op::MapCell { .. } => false,
         Op::With { fields, moves, .. } => match fields.iter().position(|f| f.1 == v) {
             Some(k) => {

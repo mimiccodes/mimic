@@ -2193,8 +2193,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     // it, which the runtime says where it is: kind 4)
                     let mut maps = Vec::new();
                     for (k, p) in ps.iter().enumerate() {
-                        let (list, n, kind) = match p {
+                        let (list, n, mut kind) = match p {
                             mimic_ir::Piece::Whole(l) => (Some(*l), None, 0),
+                            // (handed over: the runtime makes the join in its
+                            // block where it can, else lets it go after)
+                            mimic_ir::Piece::Own(l) => (Some(*l), None, 5),
                             mimic_ir::Piece::Take(l, n) => (Some(*l), Some(*n), 1),
                             mimic_ir::Piece::Drop(l, n) => (Some(*l), Some(*n), 2),
                             mimic_ir::Piece::Num(x) => (None, Some(*x), 3),
@@ -2211,12 +2214,20 @@ impl<'ctx> Cg<'ctx, '_> {
                         };
                         let xs = match list {
                             // (a list kept in registers: its length written
-                            // into its header first)
+                            // into its header first; the loop holds it, so
+                            // it is read, never handed over)
                             Some(l) if self.reg_lists.contains_key(&l.0) => {
                                 let (lp, ln, _) = self.reg_lists[&l.0];
                                 self.reg_sync(lp, ln)?;
+                                if kind == 5 {
+                                    kind = 0;
+                                }
                                 lp
                             }
+                            Some(l) if kind == 5 => match self.own(get(vals, l)?)? {
+                                V::P(p, _) => p,
+                                _ => return Err("internal compiler error: a list handed to a join not on the heap".into()),
+                            },
                             Some(l) => self.borrowed_list(get(vals, l)?)?,
                             None => self.ptr.const_null(),
                         };
@@ -2232,9 +2243,13 @@ impl<'ctx> Cg<'ctx, '_> {
                     let np = i64t.const_int(ps.len() as u64, false);
                     // (bytes: each number checked to be one, on the heap)
                     let bytes = matches!(ty, Ty::Arr(El::U8, _));
+                    // (a list handed over: the runtime's entries that make
+                    // the join in its block, Piece::Own)
+                    let own = ps.iter().any(|p| matches!(p, mimic_ir::Piece::Own(_)));
                     let r = match self.stack_of(f, i.dst) {
                         _ if bytes => {
-                            let jf = self.module.get_function("mim_join_u8").unwrap_or_else(|| self.module.add_function("mim_join_u8", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+                            let name = if own { "mim_join_u8_own" } else { "mim_join_u8" };
+                            let jf = self.module.get_function(name).unwrap_or_else(|| self.module.add_function(name, self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
                             self.b.build_call(jf, &[table.into(), np.into()], "").s()?
                         }
                         Some(cap) => {
@@ -2243,7 +2258,8 @@ impl<'ctx> Cg<'ctx, '_> {
                             self.b.build_call(jf, &[table.into(), np.into(), buf.into(), i64t.const_int(cap, false).into()], "").s()?
                         }
                         None => {
-                            let jf = self.module.get_function("mim_join_i64").unwrap_or_else(|| self.module.add_function("mim_join_i64", self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
+                            let name = if own { "mim_join_i64_own" } else { "mim_join_i64" };
+                            let jf = self.module.get_function(name).unwrap_or_else(|| self.module.add_function(name, self.ptr.fn_type(&[self.ptr.into(), i64t.into()], false), Some(inkwell::module::Linkage::External)));
                             self.b.build_call(jf, &[table.into(), np.into()], "").s()?
                         }
                     };

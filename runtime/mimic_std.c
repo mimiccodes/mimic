@@ -684,11 +684,11 @@ mim_val *mim_std_to_float(mim_val *s) {
  * its block moves it once to a malloc'd block with room to spare, then
  * realloc grows it (amortised O(1) per push, as a C vector). Anything else
  * takes the usual copying path; the result is the same either way. */
-#if defined(__APPLE__)
+#if defined(MIM_VM)
+static size_t block_usable(void *p) { return big_usable(p); }
+#elif defined(__APPLE__)
 #include <malloc/malloc.h>
 static size_t block_usable(void *p) { return malloc_size(p); }
-#elif defined(_WIN32)
-static size_t block_usable(void *p) { return big_usable(p); }
 #else
 #include <malloc.h>
 static size_t block_usable(void *p) { return malloc_usable_size(p); }
@@ -720,7 +720,9 @@ static int own_plain(const mim_val *xs) {
  * outgrew the pools at every row and took a fresh 4 KB block while the
  * last row's sat unused. (The spare's room: what growing it recorded in
  * desc, else what the allocator gave.) */
-static mim_val *spare_with_room(size_t need, size_t *room_out) {
+/* (always inlined into grow_owned, as it was before the runtime knew blocks
+ * of their own on Linux and macOS: a call at each growth of a short list) */
+static inline __attribute__((always_inline)) mim_val *spare_with_room(size_t need, size_t *room_out) {
     if (t_loop_depth <= 0) return NULL;
     for (int k = 0; k < SPARES; k++) {
         spare_t *s = &t_spare[k];
@@ -1438,9 +1440,11 @@ mim_val *mim_std_concat_plain(mim_val *xss) {
  * as one list at its whole length, each piece copied in (the IR's
  * Op::Join): `concat([x], concat(t ↑ r, t ↓ (r + 1)))` makes one list where
  * it made four. A piece: a list whole (kind 0), its take (1) or drop (2) of
- * `n` as `↑`/`↓` count it, the number `n` (3), or a place for `n` elements
+ * `n` as `↑`/`↓` count it, the number `n` (3), a place for `n` elements
  * left for a map the caller writes there (4: the place's address written
- * back into `xs`; the map's elements go straight into the list). */
+ * back into `xs`; the map's elements go straight into the list), or a list
+ * whole handed over (5: the join made in its block where it can be, see
+ * join_own; else read as a whole list and released after). */
 typedef struct {
     mim_val *xs;
     int64_t n;
@@ -1496,9 +1500,124 @@ static void join_fill(mim_piece *ps, int64_t np, mim_val *r) {
     }
 }
 
+void mim_byte_fail(int64_t v, int64_t i, const char *at) __attribute__((noreturn));
+
+/* The lists handed over to a join (kind 5) released, piece `keep` (the one
+ * the join was made in) excepted. */
+static void join_release(mim_piece *ps, int64_t np, int64_t keep) {
+    for (int64_t p = 0; p < np; p++)
+        if (ps[p].kind == 5 && p != keep) mim_release(ps[p].xs);
+}
+
+/* A join made in the block of a list handed over to it (kind 5), of the
+ * join's kind (MIM_I64 or MIM_U8), held once and the longest such, when
+ * its block has room for the whole join: its elements moved up to where
+ * they go and the other pieces written around them, no second block made.
+ * A header put in front of megabytes built in a loop (`concat(header,
+ * out)`) made a new block of that size and filled it: fresh memory, given
+ * and zeroed by the system again at each call. NULL when no piece can be
+ * (nothing released then). */
+static mim_val *join_own(mim_piece *ps, int64_t np, int dt) {
+    int64_t best = -1;
+    for (int64_t p = 0; p < np; p++) {
+        mim_val *xs = ps[p].xs;
+        if (ps[p].kind != 5 || !own_plain(xs) || xs->dtype != dt || xs->rank != 1) continue;
+        if (best < 0 || xs->len > ps[best].xs->len) best = p;
+    }
+    if (best < 0) return NULL;
+    mim_val *xs = ps[best].xs;
+    /* (no other piece reads it: it is held once, but a piece may lend it) */
+    for (int64_t p = 0; p < np; p++)
+        if (p != best && ps[p].kind != 3 && ps[p].kind != 4 && ps[p].xs == xs) return NULL;
+    int64_t total = join_len(ps, np), len = xs->len, before = join_len(ps, best);
+    size_t es = elsize(dt);
+    /* (room where it is: a block of its own past the pools, or grown
+     * there with its room recorded; a pooled list would move) */
+    size_t room = xs->desc ? ROOM_OF(xs) : class_of(dt, payload_bytes(dt, len)) >= SIZE_CLASSES ? block_usable(xs) - sizeof(mim_val) : 0;
+    if (room < payload_bytes(dt, total)) return NULL;
+#if defined(MIM_VM) && defined(_WIN32)
+    /* (a block kept from a bigger list, which cannot be split: the join is
+     * made apart, so the block goes back to be kept, big_trim) */
+    if (big_oversized(xs, sizeof(mim_val) + payload_bytes(dt, total))) return NULL;
+#endif
+    xs = grow_owned(xs, total);
+    char *d = (char *)xs->data;
+    if (before > 0 && len > 0) memmove(d + (size_t)before * es, d, (size_t)len * es);
+    int64_t at = 0;
+    for (int64_t p = 0; p < np; p++) {
+        if (p == best) {
+            at += len;
+            continue;
+        }
+        if (ps[p].kind == 3) {
+            if (dt == MIM_U8) {
+                if (ps[p].n < 0 || ps[p].n > 255) mim_byte_fail(ps[p].n, at, NULL);
+                ((uint8_t *)d)[at] = (uint8_t)ps[p].n;
+            } else
+                ((int64_t *)d)[at] = ps[p].n;
+            at++;
+            continue;
+        }
+        if (ps[p].kind == 4) {
+            ps[p].xs = (mim_val *)(void *)(d + (size_t)at * es);
+            at += ps[p].n;
+            continue;
+        }
+        mim_val *ys = ps[p].xs;
+        int64_t ylen = dim_of(ys, 0), n = ps[p].n, k = count_size(n), lo = 0, m = ylen;
+        if (k > ylen) k = ylen;
+        if (ps[p].kind == 1) {
+            lo = n >= 0 ? 0 : ylen - k;
+            m = k;
+        } else if (ps[p].kind == 2) {
+            lo = n >= 0 ? k : 0;
+            m = ylen - k;
+        }
+        if (ys->rank == 1 && ys->dtype == dt) memcpy(d + (size_t)at * es, (char *)ys->data + (size_t)lo * es, (size_t)m * es);
+        else
+            for (int64_t j = 0; j < m; j++) {
+                int64_t x = geti(ys, lo + j);
+                if (dt == MIM_U8) {
+                    if (x < 0 || x > 255) mim_byte_fail(x, at + j, NULL);
+                    ((uint8_t *)d)[at + j] = (uint8_t)x;
+                } else
+                    ((int64_t *)d)[at + j] = x;
+            }
+        at += m;
+    }
+    join_release(ps, np, best);
+#if defined(MIM_VM)
+    /* (its pages past the join, when it was a block kept from a bigger
+     * list: kept apart for the next one, big_trim) */
+    size_t kept = big_trim(xs, sizeof(mim_val) + payload_bytes(dt, total));
+    if (kept) xs->desc = (const mim_desc *)(uintptr_t)(kept - sizeof(mim_val));
+#endif
+    return xs;
+}
+
 mim_val *mim_join_i64(mim_piece *ps, int64_t np) {
     mim_val *r = alloc(MIM_I64, 1, join_len(ps, np));
     join_fill(ps, np, r);
+    return r;
+}
+
+/* The same with a list handed over (kind 5): the compiled code calls these
+ * only for such a join, so a join made at each step of a loop pays nothing
+ * for them (`bwt`'s 1.2 million joins: +4.8% instructions when every join
+ * looked for one) */
+mim_val *mim_join_u8(mim_piece *ps, int64_t np);
+mim_val *mim_join_i64_own(mim_piece *ps, int64_t np) {
+    mim_val *o = join_own(ps, np, MIM_I64);
+    if (o) return o;
+    mim_val *r = mim_join_i64(ps, np);
+    join_release(ps, np, -1);
+    return r;
+}
+mim_val *mim_join_u8_own(mim_piece *ps, int64_t np) {
+    mim_val *o = join_own(ps, np, MIM_U8);
+    if (o) return o;
+    mim_val *r = mim_join_u8(ps, np);
+    join_release(ps, np, -1);
     return r;
 }
 

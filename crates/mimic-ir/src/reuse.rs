@@ -403,7 +403,7 @@ pub(crate) fn rename(op: &mut Op, m: &HashMap<Val, Val>) {
         Op::Join(ps) => {
             for p in ps.iter_mut() {
                 match p {
-                    crate::Piece::Whole(v) | crate::Piece::Num(v) => g(v),
+                    crate::Piece::Whole(v) | crate::Piece::Num(v) | crate::Piece::Own(v) => g(v),
                     crate::Piece::Take(a, b) | crate::Piece::Drop(a, b) => {
                         g(a);
                         g(b);
