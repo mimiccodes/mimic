@@ -371,30 +371,33 @@ static int each_worth_sharing(int64_t spent, int64_t done, int64_t left) {
 }
 
 /* join(⍳ n ¨ f, sep) with f a pure function of the program's own: its
- * pieces are appended as they are made, the loop timed at elements 1, 2,
- * 4, … (the clock read at its start: mim_join_clock). Once the pieces left
- * would take long enough at the pace so far, they are made on the thread
- * pool and appended in order (mim_text_join_rest). Shared out, a piece
- * costs about 20 ns more than appended as it is made (kept in a list,
- * copied, freed after), so a piece made by a few operations stays in the
- * loop on any number of threads: `aho`'s and `kmp`'s 2 million pieces (a
- * word and a space each) took 27 ms in the loop and 47 ms mapped on 4
- * threads on GitHub's Linux runner, where `wordfreq`'s million words, each
- * joined from syllables, gain from the pool. With MIMIC_PAR_GRAIN set, the
- * rest is always shared out, as the tests of the parallel paths need. */
-int64_t mim_join_clock(void) { return kernel_now(); }
-
-int32_t mim_join_share(int64_t t0, int64_t done, int64_t n) {
-    if (g_nthreads <= 1 || t_in_parallel || done <= 0 || n - done < 2) return 0;
+ * pieces are appended as they are made, the loop timed from element 16
+ * (the clock read into *t0 there) and checked at elements 32, 64, … Once
+ * the pieces left would take long enough at the pace so far, they are made
+ * on the thread pool and appended in order (mim_text_join_rest). Shared
+ * out, a piece costs about 20 ns more than appended as it is made (kept in
+ * a list, copied, freed after), so a piece made by a few operations stays
+ * in the loop on any number of threads: `aho`'s and `kmp`'s 2 million
+ * pieces (a word and a space each) took 27 ms in the loop and 47 ms mapped
+ * on 4 threads on GitHub's Linux runner, where `wordfreq`'s million words,
+ * each joined from syllables, gain from the pool. The first 16 pieces and
+ * the first 50 us say little (a cold cache, the text's first growths) and
+ * are not judged by. With MIMIC_PAR_GRAIN set, the rest is always shared
+ * out, as the tests of the parallel paths need. */
+int32_t mim_join_share(int64_t *t0, int64_t done, int64_t n) {
+    if (g_nthreads <= 1 || t_in_parallel || n - done < 2) return 0;
     if (g_grain_forced) return 1;
-    int64_t spent = kernel_now() - t0;
-    /* (a few microseconds say little: a cold cache, the text's first
-     * growth) */
-    if (spent < 5000) return 0;
-    int64_t t = g_nthreads, pace = spent / done;
+    int64_t now = kernel_now();
+    if (done <= 16) {
+        *t0 = now;
+        return 0;
+    }
+    int64_t spent = now - *t0, timed = done - 16;
+    if (spent < 50000) return 0;
+    int64_t t = g_nthreads, pace = spent / timed;
     /* what the other threads save of each piece against its extra 20 ns */
     if (pace * (t - 1) < 20 * t) return 0;
-    return each_worth_sharing(spent, done, n - done);
+    return each_worth_sharing(spent, timed, n - done);
 }
 
 typedef struct {

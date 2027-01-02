@@ -4552,8 +4552,7 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_map_typed" => ptr.fn_type(&[p, i64t], false),
             "mim_std_io_flush" => ptr.fn_type(&[], false),
             "mim_thread_count" => self.ctx.i64_type().fn_type(&[], false),
-            "mim_join_clock" => self.ctx.i64_type().fn_type(&[], false),
-            "mim_join_share" => self.ctx.i32_type().fn_type(&[i64t, i64t, i64t], false),
+            "mim_join_share" => self.ctx.i32_type().fn_type(&[p, i64t, i64t], false),
             "mim_text_join_rest" => ptr.fn_type(&[p, p, p, i64t, i64t], false),
             "mim_set_in_v" => ptr.fn_type(&[p, i64t, p, p], false),
             "mim_shrink_own" | "mim_take_drop_i" => ptr.fn_type(&[p, i64t, i32t], false),
@@ -14768,7 +14767,8 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// `share`: a pure function of the program's own, maybe costly enough
-    /// per piece to share out: the loop is timed at elements 1, 2, 4, …,
+    /// per piece to share out: the loop is timed from element 16, checked
+    /// at elements 32, 64, …,
     /// and once the pieces left would take long enough at the pace so far
     /// (mim_join_share), they are made on the thread pool and appended in
     /// order (mim_text_join_rest).
@@ -14832,11 +14832,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let kslot = if inline.is_some() { Some(self.entry_alloca(Ty::I64, &params[0])?) } else { None };
         // (shared out: the function as a value for the pool's calls, and
         // the clock at the start)
+        // (shared out: the clock's reading at element 16, where the timing
+        // starts, so a short join reads no clock and makes nothing more)
         let shared = if share {
-            let fv = self.closure_value(&args[1])?;
-            let fv = self.boxed(fv)?;
-            let t0 = self.call_rt("mim_join_clock", &[])?.ok_or("internal compiler error: no clock")?.into_int_value();
-            Some((fv, t0))
+            let t0 = self.entry_alloca(Ty::I64, "join_clock")?;
+            Some(t0)
         } else {
             None
         };
@@ -14856,7 +14856,7 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(body_bb);
         let mut rest: Option<(PointerValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> = None;
         let mut check: Option<(IntValue<'ctx>, IntValue<'ctx>)> = None;
-        if let (Some((fv, t0)), Some(nextp)) = (shared, nextp) {
+        if let (Some(t0), Some(nextp)) = (shared, nextp) {
             let next = nextp.as_basic_value().into_int_value();
             let at = self.b.build_int_compare(IntPredicate::EQ, i, next, "").s()?;
             let (ask_bb, rest_bb, piece_bb) = (
@@ -14870,9 +14870,14 @@ impl<'ctx> Cg<'ctx, '_> {
             let go = self.b.build_int_compare(IntPredicate::NE, go, go.get_type().const_zero(), "").s()?;
             self.b.build_conditional_branch(go, rest_bb, piece_bb).s()?;
             self.b.position_at_end(rest_bb);
+            // (the function as a value, for the pool's calls: made only here)
+            let fv = self.closure_value(&args[1])?;
+            let fv = self.boxed(fv)?;
             let r = self.call_rt("mim_text_join_rest", &[acc.into(), self.basic(fv).into(), self.basic(s).into(), i.into(), n.into()])?.ok_or("internal compiler error: no text")?.into_pointer_value();
+            self.drop_tmp(fv)?;
+            let rest_end = self.b.get_insert_block().unwrap();
             self.b.build_unconditional_branch(done).s()?;
-            rest = Some((r, rest_bb));
+            rest = Some((r, rest_end));
             self.b.position_at_end(piece_bb);
             let twice = self.b.build_int_add(next, next, "").s()?;
             let next1 = self.b.build_select(at, twice, next, "").s()?.into_int_value();
@@ -14901,7 +14906,7 @@ impl<'ctx> Cg<'ctx, '_> {
         ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
         accp.add_incoming(&[(&acc0, pre), (&a1, latch)]);
         if let (Some(nextp), Some((_, next1))) = (nextp, check) {
-            nextp.add_incoming(&[(&i64t.const_int(1, false), pre), (&next1, latch)]);
+            nextp.add_incoming(&[(&i64t.const_int(16, false), pre), (&next1, latch)]);
         }
         self.b.position_at_end(done);
         let acc = match rest {
@@ -14912,9 +14917,6 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             None => acc,
         };
-        if let Some((fv, _)) = shared {
-            self.drop_tmp(fv)?;
-        }
         self.drop_tmp(s)?;
         Ok(Some(V::P(acc, true)))
     }
