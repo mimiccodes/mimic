@@ -153,11 +153,18 @@ fn part_of(symbol: &str) -> Option<Part> {
     })
 }
 
-/// A symbol the compiler made but could not name after its function (a
-/// profile of the corpus has none: tools/profile-names checks it).
+/// A symbol the compiler made but could not name after its function, or a
+/// label standing in for a name (an assembler's temporary, `ltmp3`; code
+/// LLVM outlined from several functions, `OUTLINED_FUNCTION_2`; an
+/// anonymous function, `__unnamed_1`): a profile of the corpus has none,
+/// tools/profile-names checks it.
 fn unnamed(name: &str) -> bool {
     let n = name.trim_start_matches('_');
-    n == "?" || n.starts_with("mimic_kernel_") || ["lambda_", "simd_lambda_", "each_", "into_", "chain_"].iter().any(|k| n.strip_prefix("mimic_").is_some_and(|r| r.starts_with(k)))
+    let label = |p: &str| n.strip_prefix(p).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()));
+    n == "?"
+        || n.starts_with("mimic_kernel_")
+        || ["lambda_", "simd_lambda_", "each_", "into_", "chain_"].iter().any(|k| n.strip_prefix("mimic_").is_some_and(|r| r.starts_with(k)))
+        || ["ltmp", "Ltmp", ".Ltmp", "OUTLINED_FUNCTION_", "unnamed_"].iter().any(|p| label(p))
 }
 
 struct Names<'a> {
@@ -293,11 +300,41 @@ fn analyse(input: &Input, program: &Program, exe: &Path, d: &Data, top: usize) -
     let mut other: HashMap<String, usize> = HashMap::new();
     let mut outside = 0usize; // samples with no Mimic frame at all
     let mut per_thread: Vec<usize> = vec![0; d.threads.len()];
+    // every Mimic frame seen (a function, or a part of one), for `frames`,
+    // and each sample's stack of them, outermost first, for `stacks`
+    let mut frame_ix: HashMap<(usize, Option<Part>), usize> = HashMap::new();
+    let mut frame_keys: Vec<(usize, Option<Part>)> = Vec::new();
+    let mut frame_total: Vec<usize> = Vec::new();
+    let mut stacks: HashMap<Vec<usize>, usize> = HashMap::new();
     for (t, stack) in &d.samples {
         if let Some(c) = per_thread.get_mut(*t) {
             *c += 1;
         }
         let places: Vec<Place> = stack.iter().map(|pc| names.place(*pc)).collect();
+        let mut chain: Vec<usize> = Vec::new();
+        for p in places.iter().rev() {
+            if let Place::Mimic { fid, part } = p {
+                let key = (*fid, part.clone());
+                let k = *frame_ix.entry(key.clone()).or_insert_with(|| {
+                    frame_keys.push(key);
+                    frame_total.push(0);
+                    frame_keys.len() - 1
+                });
+                // (a frame calling itself, or its kernel's inlined copy, once)
+                if chain.last() != Some(&k) {
+                    chain.push(k);
+                }
+            }
+        }
+        let mut counted = HashSet::new();
+        for k in &chain {
+            if counted.insert(*k) {
+                frame_total[*k] += 1;
+            }
+        }
+        if !chain.is_empty() {
+            *stacks.entry(chain).or_default() += 1;
+        }
         if let Some(Place::Other(n)) = places.first() {
             *other.entry(n.clone()).or_default() += 1;
         }
@@ -348,6 +385,29 @@ fn analyse(input: &Input, program: &Program, exe: &Path, d: &Data, top: usize) -
             })
         })
         .collect();
+    // every frame, with its place, for an editor's view of the source (time
+    // beside each function, lambda and kernel) and a flame graph's names
+    let frames: Vec<Value> = frame_keys
+        .iter()
+        .enumerate()
+        .map(|(k, (fid, part))| {
+            let f = &program.fns[*fid];
+            let file = &program.files[f.file];
+            let (line, _) = mimic_syntax::line_col(&file.src, f.span.start);
+            let line = part.as_ref().and_then(|p| p.line).unwrap_or(line);
+            let own_n = *own.get(&(*fid, part.clone())).unwrap_or(&0);
+            json!({
+                "function": fn_name(program, *fid),
+                "part": part.as_ref().map(Part::label),
+                "location": { "file": file.display, "path": std::fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone()).display().to_string(), "line": line },
+                "self_samples": own_n,
+                "total_samples": frame_total[k],
+            })
+        })
+        .collect();
+    let mut stacks: Vec<(Vec<usize>, usize)> = stacks.into_iter().collect();
+    stacks.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let stacks: Vec<Value> = stacks.into_iter().map(|(f, n)| json!({ "frames": f, "samples": n })).collect();
     let mut others: Vec<_> = other.into_iter().collect();
     others.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let runtime: Vec<Value> = others.iter().take(top).map(|(n, c)| json!({ "function": n, "self": *c as f64 / busy, "samples": c })).collect();
@@ -388,6 +448,8 @@ fn analyse(input: &Input, program: &Program, exe: &Path, d: &Data, top: usize) -
         "unnamed": nameless,
         "functions": functions,
         "runtime": runtime,
+        "frames": frames,
+        "stacks": stacks,
         "threads": threads,
         "gpu": { "seconds": gpu_s, "kernels": c("gpu_kernels"), "bytes": c("gpu_bytes") },
         "memory": { "allocated_bytes": c("alloc_bytes"), "allocations": c("allocs"), "copied_bytes": c("copy_bytes"), "copies": c("copies") },

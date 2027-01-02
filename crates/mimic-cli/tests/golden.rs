@@ -448,7 +448,7 @@ fn crash_messages() {
         (
             "deep.mim",
             "module main\n\nfn down(n: i64) -> i64 {\n    if n == 0 { 0 } else {\n        let r = down(n - 1)\n        r ^ (r >> 1) + n\n    }\n}\n\nfn main() {\n    let n = parse_int(\"1000000000\") else { 0 }\n    print(down(n))\n}\n",
-            &["stack overflow", "main::down"],
+            &["stack overflow", "main::down (deep.mim:3)"],
         ),
     ];
     let mut failures = Vec::new();
@@ -462,9 +462,9 @@ fn crash_messages() {
             }
             let out = c.output().unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
-            // (Windows: no function names for a crash yet, and a release
-            // build's stack overflow is only known to fail, not yet to say so)
-            let want: Vec<&&str> = want.iter().filter(|w| !(cfg!(windows) && (w.contains("::") || (release && *name == "deep.mim")))).collect();
+            // (Windows: a release build's stack overflow is only known to
+            // fail, not yet to say so)
+            let want: Vec<&&str> = want.iter().filter(|_| !(cfg!(windows) && release && *name == "deep.mim")).collect();
             if out.status.success() || !want.iter().all(|w| err.contains(**w)) {
                 failures.push(format!("{name} (release: {release}): want {want:?}, got status {:?}\n{err}", out.status.code()));
             }
@@ -916,6 +916,75 @@ fn timings_table_and_json() {
     assert_eq!(phases[at("link")].1, 0);
     assert!(v["timings"]["total_ms"].as_f64().unwrap() > 0.0);
     assert!(v["timings"]["caches"]["runtime"].is_string(), "{v}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The standard library is read from the cache this compiler made, and
+/// only the modules a program names are loaded and checked: a second build
+/// of hello world reads the prelude's parse (`prelude cached`) and leaves
+/// most standard modules out; a program naming `http` has it (and `json`,
+/// which `http` names). A program with an error is loaded with every
+/// module, so a suggestion can still name one it does not use
+/// (docs/cli.md#timings).
+#[test]
+fn std_read_once_and_only_what_is_named() {
+    let dir = std::env::temp_dir().join(format!("mimic-std-trim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let caches = |src: &str| {
+        let f = dir.join("t.mim");
+        std::fs::write(&f, src).unwrap();
+        let out = mimic().arg("check").arg("--timings=json").arg(&f).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{err}");
+        let line = err.lines().find(|l| l.starts_with("{\"timings\"")).unwrap_or_else(|| panic!("no JSON line in:\n{err}"));
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        let c = &v["timings"]["caches"];
+        let kept = c["standard modules"].as_str().unwrap_or_else(|| panic!("no standard modules note in {v}")).to_string();
+        let (k, n) = kept.split_once(" of ").unwrap();
+        (c["prelude"].as_str().unwrap_or("").to_string(), k.parse::<usize>().unwrap(), n.parse::<usize>().unwrap())
+    };
+    let hello = "module main\n\nfn main() {\n    print(\"hi\")\n}\n";
+    caches(hello);
+    let (prelude, k, n) = caches(hello);
+    assert_eq!(prelude, "cached");
+    assert!(k * 2 < n, "hello world keeps {k} of {n} standard modules");
+    let (_, web, _) = caches("module main\n\nfn main() {\n    print(http::ok(\"hi\").status)\n}\n");
+    assert!(web > k, "a program naming http keeps {web}, hello world {k}");
+    // (an error: the whole library, for the suggestion)
+    let f = dir.join("e.mim");
+    std::fs::write(&f, "module main\n\nfn main() {\n    print(jsn::encode(1))\n}\n").unwrap();
+    let out = mimic().arg("check").arg(&f).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success() && text.contains("json::encode"), "{text}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// mod.mim lists every standard function whichever command wrote it: a
+/// build (which loads only the standard modules the program names) and
+/// `mimic mod update` (which loads them all) write the same file, and
+/// `mimic check` counts the same functions with and without the trimming.
+#[test]
+fn mod_file_same_after_a_trimmed_build() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-modtrim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(mimic().args(["create", "app"]).current_dir(&dir).status().unwrap().success());
+    let app = dir.join("app");
+    let created = std::fs::read_to_string(app.join("mod.mim")).unwrap();
+    let out = mimic().args(["build", "--debug"]).current_dir(&app).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let built = std::fs::read_to_string(app.join("mod.mim")).unwrap();
+    assert_eq!(built, created, "a build rewrote mod.mim");
+    let out = mimic().args(["mod", "update"]).current_dir(&app).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("Fresh"), "{text}");
+    assert_eq!(std::fs::read_to_string(app.join("mod.mim")).unwrap(), created);
+    let count = |trim: &str| {
+        let out = mimic().args(["check", "--emit-json"]).env("MIMIC_STD_TRIM", trim).current_dir(&app).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stdout)));
+        v["functions"].as_u64().unwrap()
+    };
+    assert_eq!(count("1"), count("0"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -3259,6 +3328,23 @@ fn profile_names_functions() {
     assert!(top["self"].as_f64().unwrap() > 0.5, "{v}");
     assert!(!v["threads"].as_array().unwrap().is_empty());
     assert!(v["memory"]["allocations"].is_number() && v["gpu"]["kernels"].is_number());
+    // every frame with its place, and the stacks of them (an editor's
+    // inline view and a flame graph): a stack's indices are frames, each
+    // sample with a Mimic frame in one stack, a frame's total its stacks'
+    let frames = v["frames"].as_array().unwrap();
+    let spin = frames.iter().position(|x| x["function"].as_str().unwrap().ends_with("spin")).expect("spin is a frame");
+    assert_eq!(frames[spin]["location"]["line"], 3, "{v}");
+    assert_eq!(frames[spin]["location"]["file"].as_str().unwrap().rsplit(['/', '\\']).next(), Some("busy.mim"), "{v}");
+    assert!(Path::new(frames[spin]["location"]["path"].as_str().unwrap()).is_absolute(), "{v}");
+    let stacks = v["stacks"].as_array().unwrap();
+    let in_stacks: u64 = stacks.iter().map(|x| x["samples"].as_u64().unwrap()).sum();
+    let outside = (v["outside_mimic"].as_f64().unwrap() * v["samples"].as_f64().unwrap()).round() as u64;
+    assert_eq!(in_stacks + outside, v["samples"].as_u64().unwrap(), "{v}");
+    for st in stacks {
+        assert!(st["frames"].as_array().unwrap().iter().all(|k| (k.as_u64().unwrap() as usize) < frames.len()), "{v}");
+    }
+    let with_spin: u64 = stacks.iter().filter(|x| x["frames"].as_array().unwrap().iter().any(|k| k.as_u64() == Some(spin as u64))).map(|x| x["samples"].as_u64().unwrap()).sum();
+    assert_eq!(frames[spin]["total_samples"].as_u64().unwrap(), with_spin, "{v}");
     // the program's own output goes to stderr with --json
     assert!(String::from_utf8_lossy(&out.stderr).contains("true"));
     // a program that never ends (a server): `--for` stops it and still profiles it

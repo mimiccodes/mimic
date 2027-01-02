@@ -219,6 +219,11 @@ jobs:
             dist/*.zip
           retention-days: 3
 
+      # the package on a machine with no C headers and no C compiler:
+      # programs built and run (last: on macOS it moves the SDK away)
+      - name: No C headers
+        run: tools/no-headers.sh "dist/mimic-$VERSION-${{ matrix.platform }}"
+
   # the golden suite on all six systems, at the same commit (the nightly
   # only on the three ci.yml does not cover: it is built only from a commit
   # whose CI passed)
