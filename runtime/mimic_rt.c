@@ -1806,7 +1806,7 @@ static __attribute__((noinline)) void *big_malloc_vm(size_t n) {
 /* (vm_new kept out of line: big_malloc inlined into grow_owned made it too
  * big to take spare_with_room in, a call more at each growth of a short
  * list, `levenshtein` +1.4% instructions) */
-static inline void *big_malloc(size_t n) { return n >= VM_FRESH ? big_malloc_vm(n) : malloc(n); }
+static __attribute__((noinline)) void *big_malloc(size_t n) { return n >= VM_FRESH ? big_malloc_vm(n) : malloc(n); }
 /* A reservation let go: kept in an empty place, or in place of a smaller
  * one (not by the memory check, which wants every block freed), else given
  * back to the system. */
@@ -1835,9 +1835,11 @@ static void vm_let_go(vm_block b) {
 #endif
     vm_drop(b);
 }
-/* (the ways past vm_maybe kept out of line: big_free, big_usable and
- * big_realloc stay small where the runtime's list code inlines them, as
- * free, malloc_usable_size and realloc were on Linux and macOS) */
+/* (big_malloc, big_free, big_usable and big_realloc are never inlined: the
+ * code calling them is as it was when they were malloc, free,
+ * malloc_usable_size and realloc on Linux and macOS, one call; inlined, the
+ * list code around them changed size and register use, and `expr`,
+ * `levenshtein` and `csv` ran 0.7–1.4% more instructions) */
 static __attribute__((noinline)) void big_free_vm(void *p) {
     vm_lock();
     int i = vm_find(p);
@@ -1851,7 +1853,7 @@ static __attribute__((noinline)) void big_free_vm(void *p) {
     vm_unlock();
     free(p);
 }
-static inline void big_free(void *p) {
+static __attribute__((noinline)) void big_free(void *p) {
     if (!p) return;
     if (!vm_maybe(p)) {
         free(p);
@@ -1920,7 +1922,7 @@ static __attribute__((noinline)) size_t big_usable_vm(void *p) {
     vm_unlock();
     return i >= 0 ? n : vm_msize(p);
 }
-static inline size_t big_usable(void *p) { return vm_maybe(p) ? big_usable_vm(p) : vm_msize(p); }
+static __attribute__((noinline)) size_t big_usable(void *p) { return vm_maybe(p) ? big_usable_vm(p) : vm_msize(p); }
 static __attribute__((noinline)) void *big_realloc_vm(void *p, size_t n) {
     vm_lock();
     int i = vm_maybe(p) ? vm_find(p) : -1;
@@ -1977,7 +1979,7 @@ static __attribute__((noinline)) void *big_realloc_vm(void *p, size_t n) {
     }
     return realloc(p, n);
 }
-static inline void *big_realloc(void *p, size_t n) {
+static __attribute__((noinline)) void *big_realloc(void *p, size_t n) {
     if (!p) return big_malloc(n);
     if (n < VM_MIN && !vm_maybe(p)) return realloc(p, n);
     return big_realloc_vm(p, n);
