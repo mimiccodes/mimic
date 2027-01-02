@@ -207,7 +207,7 @@ impl Engine {
                 if let Some(a) = &self.good {
                     let p = &a.program;
                     v["files"] = p.files.iter().filter(|f| f.package == p.root_package).count().into();
-                    v["functions"] = p.fns.len().into();
+                    v["functions"] = driver::function_count(&p).into();
                     v["stale_index"] = self.errors.is_some().into();
                 }
                 Ok(v)

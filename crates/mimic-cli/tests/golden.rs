@@ -959,6 +959,35 @@ fn std_read_once_and_only_what_is_named() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// mod.mim lists every standard function whichever command wrote it: a
+/// build (which loads only the standard modules the program names) and
+/// `mimic mod update` (which loads them all) write the same file, and
+/// `mimic check` counts the same functions with and without the trimming.
+#[test]
+fn mod_file_same_after_a_trimmed_build() {
+    let dir = std::env::temp_dir().join(format!("mimic-golden-modtrim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(mimic().args(["create", "app"]).current_dir(&dir).status().unwrap().success());
+    let app = dir.join("app");
+    let created = std::fs::read_to_string(app.join("mod.mim")).unwrap();
+    let out = mimic().args(["build", "--debug"]).current_dir(&app).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let built = std::fs::read_to_string(app.join("mod.mim")).unwrap();
+    assert_eq!(built, created, "a build rewrote mod.mim");
+    let out = mimic().args(["mod", "update"]).current_dir(&app).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("Fresh"), "{text}");
+    assert_eq!(std::fs::read_to_string(app.join("mod.mim")).unwrap(), created);
+    let count = |trim: &str| {
+        let out = mimic().args(["check", "--emit-json"]).env("MIMIC_STD_TRIM", trim).current_dir(&app).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stdout)));
+        v["functions"].as_u64().unwrap()
+    };
+    assert_eq!(count("1"), count("0"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Machine code cached per function (docs/cli.md#profiles): a debug build
 /// after a change to one function compiles that function alone (each
 /// function a part of its own, `MIMIC_OBJECT_GROUP=1`), every other part

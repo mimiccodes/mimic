@@ -750,10 +750,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         v["fixed"] = fixed.into();
                         v["package"] = name.clone().into();
                         v["files"] = nfiles.into();
-                        v["functions"] = p.fns.len().into();
+                        v["functions"] = driver::function_count(&p).into();
                         println!("{v}");
                     } else {
-                        status("Checked", format!("`{name}`: no errors ({nfiles} file(s), {} function(s))", p.fns.len()));
+                        status("Checked", format!("`{name}`: no errors ({nfiles} file(s), {} function(s))", driver::function_count(&p)));
                     }
                     // (the process ends here: the program's tree is not
                     // freed, one node after another, first)
@@ -1902,7 +1902,7 @@ fn mod_cmd(cmd: ModCmd) -> Result<ExitCode, String> {
             let root = proj.root.clone();
             let p = driver::load(&Input::Project(Box::new(proj)))?;
             let changed = modfile::sync(&Project::load(&root)?, &p)?;
-            status(if changed { "Updated" } else { "Fresh" }, format!("{MOD_FILE} ({} modules, {} functions)", p.mods.iter().filter(|m| m.file.is_some()).count(), p.fns.len()));
+            status(if changed { "Updated" } else { "Fresh" }, format!("{MOD_FILE} ({} modules, {} functions)", p.mods.iter().filter(|m| m.file.is_some()).count(), driver::function_count(&p)));
         }
         ModCmd::List { all } => {
             let p = driver::load(&Input::Project(Box::new(proj)))?;

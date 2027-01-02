@@ -1205,6 +1205,20 @@ fn trimmed_prelude(files: &[SourceFile]) -> SourceFile {
 struct StdParts {
     bytes: Vec<u8>,
     parts: Vec<StdPart>,
+    /// every standard function, in the order the whole library registers
+    /// them: what mod.mim lists and `mimic check` counts, the same whether
+    /// a program loads all of the library or part
+    rows: Vec<StdRow>,
+}
+
+/// A standard function as mod.mim shows it.
+pub struct StdRow {
+    pub path: String,
+    pub is_extern: bool,
+    pub is_pub: bool,
+    pub line: i64,
+    /// its signature in words (`Function::signature`)
+    pub sig: String,
 }
 
 struct StdPart {
@@ -1277,7 +1291,23 @@ impl StdParts {
         }
         words_in(PRELUDE.get(at..).unwrap_or(""), "", &mut run_names);
         put(None, run_names, run, &mut bytes, &mut parts);
-        StdParts { bytes, parts }
+        // (the library on its own registers its functions as it does after
+        // a program's: nothing of a program's changes them)
+        let sf = SourceFile { path: PathBuf::from("<prelude>"), display: "<prelude>".into(), src: PRELUDE.into(), ast: ast.clone(), package: "std".into() };
+        let (lib, _) = Program::build(vec![sf], "std");
+        let rows = (0..lib.fns.len())
+            .map(|f| {
+                let func = &lib.fns[f];
+                StdRow {
+                    path: lib.fn_path(f).join("::"),
+                    is_extern: matches!(func.kind, mimic_check::FnKind::Extern { .. }),
+                    is_pub: func.is_pub,
+                    line: func.span.line.max(1) as i64,
+                    sig: func.signature(),
+                }
+            })
+            .collect();
+        StdParts { bytes, parts, rows }
     }
 
     /// The bytes the cache keeps: the parts' list, then their parses.
@@ -1300,6 +1330,13 @@ impl StdParts {
             }
             num(&mut w, p.at.start);
             num(&mut w, p.at.end);
+        }
+        num(&mut w, self.rows.len());
+        for r in &self.rows {
+            text(&mut w, &r.path);
+            num(&mut w, r.is_extern as usize | (r.is_pub as usize) << 1);
+            num(&mut w, r.line as usize);
+            text(&mut w, &r.sig);
         }
         num(&mut w, self.bytes.len());
         w.extend_from_slice(&self.bytes);
@@ -1336,9 +1373,20 @@ impl StdParts {
             let (start, end) = (num(&mut pos)?, num(&mut pos)?);
             parts.push(StdPart { module, names, at: start..end });
         }
+        let count = num(&mut pos)?;
+        let mut rows = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            let n = num(&mut pos)?;
+            let path = text(&mut pos, n)?;
+            let flags = num(&mut pos)?;
+            let line = num(&mut pos)? as i64;
+            let n = num(&mut pos)?;
+            let sig = text(&mut pos, n)?;
+            rows.push(StdRow { path, is_extern: flags & 1 != 0, is_pub: flags & 2 != 0, line, sig });
+        }
         let len = num(&mut pos)?;
         let bytes = b.get(pos..)?.to_vec();
-        (bytes.len() == len && parts.iter().all(|p| p.at.start <= p.at.end && p.at.end <= len)).then_some(StdParts { bytes, parts })
+        (bytes.len() == len && parts.iter().all(|p| p.at.start <= p.at.end && p.at.end <= len)).then_some(StdParts { bytes, parts, rows })
     }
 
     /// The prelude's parse with the modules `keep` says yes to (its own
@@ -1365,7 +1413,24 @@ impl StdParts {
 /// on the compiler alone (the prelude is inside it), so it is made once per
 /// compiler version; builds running at once each read a whole file or
 /// none, as the file is written under another name and renamed into place.
-fn std_parts() -> StdParts {
+fn std_parts() -> &'static StdParts {
+    static PARTS: std::sync::OnceLock<StdParts> = std::sync::OnceLock::new();
+    PARTS.get_or_init(read_std_parts)
+}
+
+/// Every standard function as mod.mim lists them (see [`StdParts::rows`]).
+pub fn std_rows() -> &'static [StdRow] {
+    &std_parts().rows
+}
+
+/// How many functions `mimic check` reports for `p`: the program's own and
+/// the whole standard library's, however much of it was loaded.
+pub fn function_count(p: &Program) -> usize {
+    p.fns.iter().filter(|f| p.mods[f.module].package != "std").count() + std_rows().len()
+}
+
+/// [`std_parts`], read or made (once a process).
+fn read_std_parts() -> StdParts {
     let parse = || StdParts::make(&parse_file(PRELUDE).expect("the prelude parses"));
     if std::env::var("MIMIC_PRELUDE_CACHE").is_ok_and(|v| v == "0") {
         return parse();
@@ -3376,7 +3441,10 @@ mod std_tests {
     #[test]
     fn std_parts_read_back_whole() {
         let parsed = mimic_syntax::parser::parse_file(super::PRELUDE).unwrap();
-        let parts = super::StdParts::decode(&super::StdParts::make(&parsed).encode()).unwrap();
+        let made = super::StdParts::make(&parsed);
+        let parts = super::StdParts::decode(&made.encode()).unwrap();
+        assert!(made.rows.len() > 500 && parts.rows.len() == made.rows.len());
+        assert!(parts.rows.iter().zip(&made.rows).all(|(a, b)| a.path == b.path && a.sig == b.sig && a.line == b.line && a.is_pub == b.is_pub && a.is_extern == b.is_extern));
         let back = parts.file(|_| true).unwrap();
         assert_eq!(format!("{:?}", back.module), format!("{:?}", parsed.module));
         let none = parts.file(|_| false).unwrap();
