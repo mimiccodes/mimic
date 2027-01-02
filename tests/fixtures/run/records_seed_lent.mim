@@ -1,0 +1,79 @@
+module main
+
+// A record that only starts a loop keeping it in registers (`evolve`,
+// `settle`) is not made: the loop starts from its fields' values. A list
+// it is given lent (a field of another record, a loop's own state) is
+// held from where the record is written, as a record made would hold it:
+// the list's owner may let it go before the loop starts. Each step below
+// builds a new record from a field of the loop's record, not `{ s with … }`.
+
+type W = { c: i64, x: i64, ways: [i64] }
+
+fn add(w: W) -> W {
+    { w with x: w.x + 1, ways: put(w.ways, w.x, w.ways[w.x] + w.ways[w.x - w.c]) }
+}
+
+type K = { k: i64, ways: [i64] }
+
+// the start list a field of the outer loop's record, let go before the
+// inner loop starts
+fn coin(s: K) -> K {
+    let w = W { c: s.k + 1, x: s.k + 1, ways: s.ways } ▷ evolve(≢ s.ways - s.k - 1, add)
+    K { k: s.k + 1, ways: w.ways }
+}
+
+// the start list the outer loop's own state
+fn prefix(v: [i64]) -> [i64] {
+    let w = W { c: 1, x: 1, ways: v } ▷ evolve(≢ v - 1, add)
+    w.ways
+}
+
+// the inner loop a `settle`
+fn coin_settle(s: K) -> K {
+    let n = ≢ s.ways
+    let w = W { c: s.k + 1, x: s.k + 1, ways: s.ways } ▷ settle(add, w => w.x ≥ n)
+    K { k: s.k + 1, ways: w.ways }
+}
+
+// two lists, both lent by the outer record
+type P = { a: [i64], b: [i64] }
+type Q = { i: i64, a: [i64], b: [i64] }
+
+fn swap_add(q: Q) -> Q {
+    { q with i: q.i + 1, a: put(q.a, q.i, q.a[q.i] + q.b[q.i]), b: put(q.b, q.i, q.b[q.i] * 2) }
+}
+
+fn pair(p: P) -> P {
+    let q = Q { i: 0, a: p.a, b: p.b } ▷ evolve(≢ p.a, swap_add)
+    P { a: q.a, b: q.b }
+}
+
+// lent by a record of the function's own, let go before the loop
+fn local(n: i64) -> [i64] {
+    let t = K { k: n, ways: ⍳ 10 ¨ (i => i + n) }
+    let w = W { c: 1, x: 1, ways: t.ways } ▷ evolve(9, add)
+    w.ways
+}
+
+// the start list read again after the inner loop (held until then)
+fn kept(s: K) -> K {
+    let w = W { c: 1, x: 1, ways: s.ways } ▷ evolve(≢ s.ways - 1, add)
+    K { k: s.k + s.ways[1], ways: w.ways }
+}
+
+fn main() {
+    let s = K { k: 0, ways: ⍳ 31 } ▷ evolve(2, coin)
+    print(s.ways[30])
+    let v = ⍳ 8 ▷ evolve(3, prefix)
+    print(v)
+    let s2 = K { k: 0, ways: ⍳ 31 } ▷ evolve(2, coin_settle)
+    print(s2.ways[30])
+    let p = P { a: ⍳ 5, b: ⍳ 5 ¨ (i => i + 1) } ▷ evolve(3, pair)
+    print("{p.a} {p.b}")
+    print("{local(1)} {local(2)}")
+    let s3 = K { k: 0, ways: ⍳ 6 } ▷ evolve(2, kept)
+    print("{s3.k} {s3.ways}")
+    // nested: a `settle` outside, one fresh list each step
+    let s4 = K { k: 0, ways: ⍳ 12 } ▷ settle(coin, s => s.k ≥ 3)
+    print(s4.ways)
+}
