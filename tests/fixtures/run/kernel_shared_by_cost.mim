@@ -1,9 +1,9 @@
 module main
 
-// Compiled kernels over a few chunks (more than 16,384 elements) run on
-// the calling thread when their work is too little to wake the pool, and
-// the rest of a costly one is shared out after its first chunk: the
-// results are the same whichever way each pass ran, a float sum to the
+// Compiled kernels over more than 16,384 elements run on the pool or on
+// the calling thread, whichever has been faster for each, trying the
+// other now and then: the results are the same whichever way each pass
+// ran, a float sum to the
 // last bit included on any number of threads (its chunks are the same
 // either way; only MIMIC_PAR_GRAIN changes them, so it is printed to six
 // digits here).
@@ -35,7 +35,7 @@ fn main() {
     let xs = ⍳ 100000 ¨ (i => 1.0 / (i + 1.0))
     let sums = ⍳ 5 ¨ (j => +/ (xs ¨ (x => x * (j + 1.0))))
     print(sums ¨ (s => math::to_int(math::round(s * 1000000.0))))
-    // costly elements: the first chunk timed, the rest shared out
+    // costly elements: on the pool
     let ys = ⍳ 50000 ¨ (i => sqrt(sqrt(sqrt(sqrt(1.0 * i + 1.0) + 2.0) + 3.0) + 4.0) / (1.0 + sqrt(sqrt(sqrt(2.0 * i + 5.0) + 6.0) + 7.0)))
     print(math::to_int(math::round((+/ ys) * 1000000.0)))
 }

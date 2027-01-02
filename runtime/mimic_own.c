@@ -238,27 +238,24 @@ void mim_par_for_timed(int64_t n, void (*f)(void *, int64_t, int64_t), void *ctx
 }
 
 /* A compiled kernel (a fused map, reduction or scan) over n elements in
- * chunks of `grain`: shared out only when its work is worth waking the
- * pool for (kernel_worth_sharing), by what it has cost
- * per element before, the kernel the key. The chunks are the same either
- * way (a reduction's result never depends on where its chunks ran), so on
- * this thread they simply run in order. The cost is the time of the whole
- * pass, on this thread, or summed over the chunks on the pool (a pass's
- * first chunk alone misjudged `gauss`, whose first rows are only copied);
- * the first pass goes to the pool, as always. (Sharing out every pass over
- * more than 16,384 elements made `knapsack`'s 2,000 rows of 100,001 cheap
- * cells, about 30 us of work each, 30% slower on 4 threads than on one,
- * and `catalan`'s sums 10%, on GitHub's Linux runner.) With
- * MIMIC_PAR_GRAIN set, every pass is shared out, as the tests of the
- * parallel paths need. */
+ * chunks of `grain`: on the pool or on this thread, whichever has been
+ * faster for it. The chunks are the same either way (a reduction's result
+ * never depends on where its chunks ran), so on this thread they simply
+ * run in order. Each way's wall time per element is kept for the kernel
+ * (the key). The first pass goes to the pool, as always; the next runs
+ * here, unless the pool's pass took a millisecond or more (waking it is
+ * then a small part); after that the faster way is taken, the other tried
+ * again after 8 passes, then 16, 32, … up to 1,024 while the choice
+ * stays. Where the line falls depends on the machine: a `knapsack` row of
+ * 100,001 cheap cells took 32 us on one thread and 43-50 us on the pool
+ * of GitHub's 4-thread Linux runner (two threads a core), the pool being
+ * faster on its Windows one; `catalan`'s sums of up to 20,000 products
+ * lost 18% on the pool. With MIMIC_PAR_GRAIN set, every pass is shared
+ * out, as the tests of the parallel paths need. */
 typedef struct {
     void *key;
-    int64_t per;   /* ns per 1,024 elements on one thread; 0: not known */
-    int64_t pool;  /* … summed over the chunks of the last pass on the pool */
-    int64_t infl;  /* how much more that sum is than one thread's time, x1024 */
-    int64_t skips; /* passes on the pool not timed since the last timed */
-    int32_t here;  /* the last pass ran on this thread */
-    int32_t tried; /* a pass has run on this thread */
+    int64_t ser, par; /* wall time per 1,024 elements, here and on the pool; 0: not known */
+    int32_t wait, gap; /* passes until the other way is tried again */
 } kernel_slot;
 static kernel_slot *g_kernel_tab;
 
@@ -268,7 +265,7 @@ static int64_t kernel_now(void) {
     return (int64_t)a.tv_sec * 1000000000 + a.tv_nsec;
 }
 
-/* The kernel's slot, taken over (its cost forgotten) when another kernel
+/* The kernel's slot, taken over (its times forgotten) when another kernel
  * held it; NULL without memory. (Written without locks: a torn entry only
  * costs one pass a wrong choice.) */
 static kernel_slot *kernel_slot_of(void *key) {
@@ -286,35 +283,10 @@ static kernel_slot *kernel_slot_of(void *key) {
     kernel_slot *s = &t[each_slot(key)];
     if (s->key != key) {
         s->key = key;
-        s->per = s->pool = 0;
-        s->infl = 1024;
-        s->skips = 0;
-        s->here = s->tried = 0;
+        s->ser = s->par = 0;
+        s->wait = s->gap = 8;
     }
     return s;
-}
-
-/* each chunk on the pool timed, the times summed */
-typedef struct {
-    mim_task f;
-    void *ctx;
-    int64_t spent; /* atomic */
-} kernel_timed_ctx;
-
-static void kernel_timed(void *c, int64_t lo, int64_t hi) {
-    kernel_timed_ctx *k = (kernel_timed_ctx *)c;
-    int64_t a = kernel_now();
-    k->f(k->ctx, lo, hi);
-    __atomic_add_fetch(&k->spent, kernel_now() - a, __ATOMIC_RELAXED);
-}
-
-/* `ns` of work in `chunks` chunks: worth waking the pool for? At least
- * 30 us, and 12 us for each thread that gets some: on GitHub's runners a
- * `knapsack` row of 30 us ran slower on 4 threads of Linux than on one,
- * one of 50 us faster on 3 of macOS. */
-static int kernel_worth_sharing(int64_t ns, int64_t chunks) {
-    int64_t k = chunks < g_nthreads ? chunks : g_nthreads;
-    return ns > 30000 && ns > 12000 * k;
 }
 
 static void kernel_par(int64_t n, int64_t grain, mim_task f, void *ctx, int contig) {
@@ -323,59 +295,42 @@ static void kernel_par(int64_t n, int64_t grain, mim_task f, void *ctx, int cont
     int64_t nchunks = (n + grain - 1) / grain;
     kernel_slot *s = NULL;
     if (nchunks > 1 && g_nthreads > 1 && !t_in_parallel && !g_grain_forced) s = kernel_slot_of((char *)(void *)f + 1);
-    if (!s) {
-        if (contig) par_for_contig(n, grain, f, ctx);
-        else parallel_for_grain(n, grain, f, ctx);
-        return;
+    int pool = 1, tried = 0;
+    if (s && s->par) {
+        /* (the pool's pass at this length, at its pace so far) */
+        int64_t par_ns = s->par * (n / 1024) + s->par * (n % 1024) / 1024;
+        if (!s->ser) pool = par_ns >= 1000000;
+        else {
+            pool = s->par < s->ser;
+            if (--s->wait <= 0) {
+                pool = !pool;
+                tried = 1;
+            }
+        }
     }
-    int64_t per = s->per, spent;
-    int64_t est = per * (n / 1024) + per * (n % 1024) / 1024;
-    if (per && kernel_worth_sharing(est / 2, nchunks) && ++s->skips < 16) {
-        /* (clearly worth it: its chunks timed only every 16th pass, the
-         * clock read twice a chunk costing `floyd`'s 40 chunks of 16,384
-         * cheap elements a pass a few percent) */
-        if (contig) par_for_contig(n, grain, f, ctx);
-        else parallel_for_grain(n, grain, f, ctx);
-        return;
-    }
-    s->skips = 0;
-    /* (a quarter either way before the choice changes: a cost near the
-     * line does not switch it every pass. The first pass that is not
-     * clearly worth sharing runs here once, whatever the sum on the pool
-     * said: two threads on one core, as on GitHub's x86 runners, each run
-     * slower, and the sum overstates the work, `knapsack`'s rows by half) */
-    int pool = !per || kernel_worth_sharing(est / 2, nchunks) || (s->tried && kernel_worth_sharing(s->here ? est * 4 / 5 : est * 5 / 4, nchunks));
-    s->here = !pool;
+    int64_t a = s ? kernel_now() : 0;
     if (pool) {
-        kernel_timed_ctx k = {f, ctx, 0};
-        if (contig) par_for_contig(n, grain, kernel_timed, &k);
-        else parallel_for_grain(n, grain, kernel_timed, &k);
-        spent = k.spent;
+        if (contig) par_for_contig(n, grain, f, ctx);
+        else parallel_for_grain(n, grain, f, ctx);
     } else {
         int saved = t_in_parallel;
         t_in_parallel = 1; /* as on the pool: nothing inside it shares out */
-        int64_t a = kernel_now();
         for (int64_t lo = 0; lo < n; lo += grain) f(ctx, lo, lo + grain < n ? lo + grain : n);
-        spent = kernel_now() - a;
         t_in_parallel = saved;
     }
+    if (!s) return;
+    int64_t spent = kernel_now() - a;
     int64_t now = spent / n * 1024 + spent % n * 1024 / n;
     if (now < 1) now = 1;
-    if (pool) {
-        s->pool = now;
-        now = now * 1024 / s->infl;
-    } else {
-        s->tried = 1;
-        /* (the pool's sum against this thread's time, when both are known) */
-        if (s->pool) {
-            int64_t r = s->pool * 1024 / now;
-            s->infl = r < 1024 ? 1024 : r > 4096 ? 4096 : r;
-        }
+    /* (a way's time kept as a running mean, half the last and half this
+     * pass's; a way tried again after a while taken as it is now) */
+    int64_t *slot = pool ? &s->par : &s->ser;
+    *slot = *slot && !tried ? (*slot + now) / 2 : now;
+    if (tried) {
+        int same = (s->par < s->ser) != pool; /* the choice stays */
+        s->gap = same ? (s->gap < 1024 ? s->gap * 2 : 1024) : 8;
+        s->wait = s->gap;
     }
-    if (now < 1) now = 1;
-    /* (half the last cost, half this pass's: one slow pass, an interrupt
-     * or a page faulted in, moves it only half way) */
-    s->per = per ? (per + now) / 2 : now;
 }
 
 /* After timing the first `done` elements (`spent` ns): is the rest, `left`
