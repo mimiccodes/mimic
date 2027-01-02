@@ -329,7 +329,8 @@ fn builds_the_same_on_any_number_of_threads() {
         ("json", "bench/json/main.mim", &[1, 16, 4][..]),
         ("huffman", "bench/huffman/main.mim", &[1, 16, 4][..]),
     ] {
-        let f = dir.join(format!("{name}.mim"));
+        // (named apart from the standard modules: a `json.mim` hides `json`)
+        let f = dir.join(format!("same_{name}.mim"));
         std::fs::copy(root.join(src), &f).unwrap();
         let mut first: Option<(usize, String)> = None;
         for &t in threads {
