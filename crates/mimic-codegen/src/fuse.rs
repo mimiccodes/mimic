@@ -328,6 +328,14 @@ enum Mode {
     Scan(Prim, El),
 }
 
+/// Whether a fused `xs ⌿ mask` writes its mask out first and its kept
+/// elements 64 at a time from it (`MIMIC_KEEP_BLOCKS=0`: counted, then
+/// filled one element at a time, to compare).
+fn keep_blocks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_KEEP_BLOCKS").as_deref() != Ok("0"))
+}
+
 impl<'ctx> Cg<'ctx, '_> {
     pub(crate) fn lazy_expr(&self, name: &str) -> Option<&Expr> {
         // SAFETY: lazy expressions point into the Program's AST, which outlives codegen
@@ -3364,6 +3372,11 @@ impl<'ctx> Cg<'ctx, '_> {
         let lm = self.common_len(&plan.lens[k..])?;
         let ne = self.b.build_int_compare(IntPredicate::NE, lx, lm, "").s()?;
         self.panic_if(ne, "⌿ (keep): length mismatch")?;
+        if keep_blocks() {
+            let out = self.keep_by_words(&m, &xs, &plan, lx, el)?;
+            self.release_plan(&plan)?;
+            return Ok(out);
+        }
         // 1. how many are kept
         let count_root = Node::Sel(Box::new(m.clone()), Box::new(Node::ConstI(1)), Box::new(Node::ConstI(0)));
         let unit = i64t.const_zero().into();
@@ -3436,6 +3449,140 @@ impl<'ctx> Cg<'ctx, '_> {
         kphi.add_incoming(&[(&i64t.const_zero(), pre), (&kn.as_basic_value(), latch)]);
         self.b.position_at_end(done);
         self.release_plan(&plan)?;
+        Ok(out)
+    }
+
+    /// A fused `xs ⌿ mask` from its mask written out first, then 64
+    /// elements at a time. The mask goes into a buffer of its own, a byte
+    /// (0 or 1) for each element, by one loop over the whole list (SIMD, as
+    /// the count was: the lists it reads are made before it or passed in).
+    /// Each 64 bytes are then packed into the bits of a word, eight bytes
+    /// at a time by a multiply (bit j of the top byte of `x ×
+    /// 0x0102040810204080` is byte j of `x`), written over the bytes already
+    /// read, and the kept counted by their bits. The result made, a word
+    /// of none is skipped and each bit set, lowest first, found by
+    /// counting trailing zeros, its element computed and written: one
+    /// branch guessed wrong for 64 elements, where filled one at a time
+    /// every element cost about ten instructions whether kept or not
+    /// (`rle`'s starts of runs, one kept in eight, `wordfreq`'s, `select`'s
+    /// partitions). An element is still computed only where it is kept,
+    /// and the first failing mask still stops the program first. The
+    /// buffer is on the stack for up to 256 elements.
+    fn keep_by_words(&mut self, m: &Node, xs: &Node, plan: &Plan<'ctx>, lx: IntValue<'ctx>, el: El) -> R<V<'ctx>> {
+        const STACK: u64 = 256;
+        let i64t = self.ctx.i64_type();
+        let i8t = self.ctx.i8_type();
+        let f = self.cur_fn.unwrap();
+        let zero = i64t.const_zero();
+        let one = i64t.const_int(1, false);
+        let c64 = i64t.const_int(64, false);
+        // the buffer: whole blocks of 64 bytes, the last one zeroed first
+        // (the mask writes the bytes below lx)
+        let len = self.b.build_select(self.b.build_int_compare(IntPredicate::SGT, lx, zero, "").s()?, lx, zero, "").s()?.into_int_value();
+        let nblk = self.b.build_right_shift(self.b.build_int_add(len, i64t.const_int(63, false), "").s()?, i64t.const_int(6, false), false, "kblocks").s()?;
+        let nb = self.b.build_left_shift(self.b.build_select(self.b.build_int_compare(IntPredicate::SGT, nblk, zero, "").s()?, nblk, one, "").s()?.into_int_value(), i64t.const_int(6, false), "").s()?;
+        let stack = self.entry_alloca_ty(i64t.array_type((STACK / 8) as u32).into(), "keep_mask")?;
+        let small = self.b.build_int_compare(IntPredicate::ULE, nb, i64t.const_int(STACK, false), "").s()?;
+        let pre = self.b.get_insert_block().unwrap();
+        let heap_bb = self.ctx.append_basic_block(f, "keep_heap");
+        let have = self.ctx.append_basic_block(f, "keep_buf");
+        self.b.build_conditional_branch(small, have, heap_bb).s()?;
+        self.b.position_at_end(heap_bb);
+        let hp = self.call_malloc(nb)?;
+        let heap_end = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(have).s()?;
+        self.b.position_at_end(have);
+        let bphi = self.b.build_phi(self.ptr, "kbuf").s()?;
+        bphi.add_incoming(&[(&stack, pre), (&hp, heap_end)]);
+        let buf = bphi.as_basic_value().into_pointer_value();
+        let tail = unsafe { self.b.build_in_bounds_gep(i8t, buf, &[self.b.build_int_sub(nb, c64, "").s()?], "").s()? };
+        self.b.build_memset(tail, 8, i8t.const_zero(), c64).s()?;
+        self.inline_loop(m, plan, lx, Mode::Map(El::Bool), buf.into())?;
+        // each block's bytes packed into a word (written at word k, over
+        // bytes of blocks already read), the kept counted
+        let magic = i64t.const_int(0x0102_0408_1020_4080, false);
+        let pre = self.b.get_insert_block().unwrap();
+        let pbody = self.ctx.append_basic_block(f, "keep_pack");
+        let pdone = self.ctx.append_basic_block(f, "keep_packed");
+        let none = self.b.build_int_compare(IntPredicate::EQ, nblk, zero, "").s()?;
+        self.b.build_conditional_branch(none, pdone, pbody).s()?;
+        self.b.position_at_end(pbody);
+        let tphi = self.b.build_phi(i64t, "kt").s()?;
+        let sphi = self.b.build_phi(i64t, "ks").s()?;
+        let t = tphi.as_basic_value().into_int_value();
+        let mut w = zero;
+        for q in 0..8u64 {
+            let at = self.b.build_int_add(self.b.build_left_shift(t, i64t.const_int(3, false), "").s()?, i64t.const_int(q, false), "").s()?;
+            let xp = unsafe { self.b.build_in_bounds_gep(i64t, buf, &[at], "").s()? };
+            let x = self.b.build_load(i64t, xp, "").s()?.into_int_value();
+            let bits = self.b.build_right_shift(self.b.build_int_mul(x, magic, "").s()?, i64t.const_int(56, false), false, "").s()?;
+            w = self.b.build_or(w, self.b.build_left_shift(bits, i64t.const_int(8 * q, false), "").s()?, "").s()?;
+        }
+        let wp = unsafe { self.b.build_in_bounds_gep(i64t, buf, &[t], "").s()? };
+        self.b.build_store(wp, w).s()?;
+        let ctpop = inkwell::intrinsics::Intrinsic::find("llvm.ctpop").and_then(|x| x.get_declaration(&self.module, &[i64t.into()])).ok_or("cannot declare llvm.ctpop")?;
+        let pc = self.b.build_call(ctpop, &[w.into()], "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: ctpop")?.into_int_value();
+        let s1 = self.b.build_int_add(sphi.as_basic_value().into_int_value(), pc, "").s()?;
+        let t1 = self.b.build_int_nuw_add(t, one, "").s()?;
+        let more = self.b.build_int_compare(IntPredicate::ULT, t1, nblk, "").s()?;
+        self.b.build_conditional_branch(more, pbody, pdone).s()?;
+        tphi.add_incoming(&[(&zero, pre), (&t1, pbody)]);
+        sphi.add_incoming(&[(&zero, pre), (&s1, pbody)]);
+        self.b.position_at_end(pdone);
+        let count = self.b.build_phi(i64t, "kcount").s()?;
+        count.add_incoming(&[(&zero, pre), (&s1, pbody)]);
+        let count = count.as_basic_value().into_int_value();
+        // the result, filled
+        let out = self.alloc_vec(dtype_of(el), count)?;
+        let data = self.data_of(out)?;
+        let slots = plan.slots.clone();
+        let pre = self.b.get_insert_block().unwrap();
+        let wbody = self.ctx.append_basic_block(f, "keep_word");
+        let bits_bb = self.ctx.append_basic_block(f, "keep_bit");
+        let wnext = self.ctx.append_basic_block(f, "keep_word_next");
+        let done = self.ctx.append_basic_block(f, "keep_done");
+        self.b.build_conditional_branch(none, done, wbody).s()?;
+        self.b.position_at_end(wbody);
+        let tphi = self.b.build_phi(i64t, "kt").s()?;
+        let kphi = self.b.build_phi(i64t, "kk").s()?;
+        let (t, kk) = (tphi.as_basic_value().into_int_value(), kphi.as_basic_value().into_int_value());
+        let wp = unsafe { self.b.build_in_bounds_gep(i64t, buf, &[t], "").s()? };
+        let word = self.b.build_load(i64t, wp, "kword").s()?.into_int_value();
+        let b0 = self.b.build_left_shift(t, i64t.const_int(6, false), "").s()?;
+        let any = self.b.build_int_compare(IntPredicate::NE, word, zero, "").s()?;
+        self.b.build_conditional_branch(any, bits_bb, wnext).s()?;
+        self.b.position_at_end(bits_bb);
+        let rphi = self.b.build_phi(i64t, "kr").s()?;
+        let qphi = self.b.build_phi(i64t, "kq").s()?;
+        let (r, q) = (rphi.as_basic_value().into_int_value(), qphi.as_basic_value().into_int_value());
+        let cttz = inkwell::intrinsics::Intrinsic::find("llvm.cttz").and_then(|x| x.get_declaration(&self.module, &[i64t.into()])).ok_or("cannot declare llvm.cttz")?;
+        let tz = self.b.build_call(cttz, &[r.into(), self.ctx.bool_type().const_int(1, false).into()], "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: cttz")?.into_int_value();
+        let i = self.b.build_int_nuw_add(b0, tz, "").s()?;
+        let v = self.eval_node(xs, i, &slots)?;
+        self.store_elem(data, el, q, v)?;
+        let q1 = self.b.build_int_nsw_add(q, one, "").s()?;
+        let r1 = self.b.build_and(r, self.b.build_int_sub(r, one, "").s()?, "").s()?;
+        let again = self.b.build_int_compare(IntPredicate::NE, r1, zero, "").s()?;
+        let blatch = self.b.get_insert_block().unwrap();
+        self.b.build_conditional_branch(again, bits_bb, wnext).s()?;
+        rphi.add_incoming(&[(&word, wbody), (&r1, blatch)]);
+        qphi.add_incoming(&[(&kk, wbody), (&q1, blatch)]);
+        self.b.position_at_end(wnext);
+        let kn = self.b.build_phi(i64t, "kkn").s()?;
+        kn.add_incoming(&[(&kk, wbody), (&q1, blatch)]);
+        let t1 = self.b.build_int_nuw_add(t, one, "").s()?;
+        let more = self.b.build_int_compare(IntPredicate::ULT, t1, nblk, "").s()?;
+        self.b.build_conditional_branch(more, wbody, done).s()?;
+        tphi.add_incoming(&[(&zero, pre), (&t1, wnext)]);
+        kphi.add_incoming(&[(&zero, pre), (&kn.as_basic_value(), wnext)]);
+        self.b.position_at_end(done);
+        let heap_free = self.ctx.append_basic_block(f, "keep_free");
+        let after = self.ctx.append_basic_block(f, "keep_after");
+        self.b.build_conditional_branch(small, after, heap_free).s()?;
+        self.b.position_at_end(heap_free);
+        self.call_free(buf)?;
+        self.b.build_unconditional_branch(after).s()?;
+        self.b.position_at_end(after);
         Ok(out)
     }
 
