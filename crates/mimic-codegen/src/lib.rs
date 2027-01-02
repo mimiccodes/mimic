@@ -68,6 +68,7 @@ mod tape;
 mod bases;
 mod memo;
 mod dispatch;
+mod loops;
 pub mod tonet;
 
 pub struct Settings {
@@ -333,11 +334,20 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // fact turning `(s - 1) ⌈ 0` into a saturating subtract made
         // traffic's select on a hash a branch mispredicted one time in
         // four (+30% on Zen 5)
+        let mut args: Vec<*const std::ffi::c_char> = LLVM_ARGS.map(|a| a.as_ptr()).to_vec();
         // loop strength reduction not in code generation: compile_inner
         // runs it before the machine code (MIMIC_LSR=late: where it was)
-        let mut args: Vec<*const std::ffi::c_char> = LLVM_ARGS.map(|a| a.as_ptr()).to_vec();
         if !late_lsr() {
             args.push(c"-disable-lsr".as_ptr());
+        }
+        // (loops.rs: blocks only jumped to start a 64-byte line; not on
+        // Windows on Arm, whose unwind tables need each function's length
+        // when assembling, which padding inside it is not)
+        let t = settings.triple.clone().unwrap_or_else(|| TargetMachine::get_default_triple().as_str().to_string_lossy().into_owned());
+        // (nor `--size` builds, which want no padding)
+        let extra = loops::llvm_arg().filter(|_| !settings.size && !(t.contains("windows") && !t.starts_with("x86_64")));
+        if let Some(e) = &extra {
+            args.push(e.as_ptr());
         }
         unsafe { inkwell::llvm_sys::support::LLVMParseCommandLineOptions(args.len() as i32, args.as_ptr(), std::ptr::null()) };
     });
