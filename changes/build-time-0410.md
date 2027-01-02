@@ -4,4 +4,3 @@ Changed
 
 Gaps
 - set gaps | The prelude is parsed, resolved and checked again for every build, and the runtime linked from its parts | part done: the prelude's parse cached once per compiler (0.4.9); the runtime shipped prebuilt (0.4.10, build-time-0410): a one-line program's first debug build 17 s → 0.28 s, its first release build 15 s → 1.1 s (M3 Pro). Left: resolving and checking the prelude, about 25 to 30 ms of a 0.5 s debug build, goes with the 0.4.10 item "every standard module shipped already checked, as IR, for each compiler version" (the same serialization work)
-- set gaps | On a machine without the system's C headers (a plain Ubuntu without build-essential) | part done in 0.4.10 (build-time-0410): with the runtime archive a Mimic program's build compiles no C and needs no headers for the runtime; a native Linux link still needs the C library's files (libc6-dev, part of build-essential), and `mimic cc` of C code its headers (static targets need neither)
