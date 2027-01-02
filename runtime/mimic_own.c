@@ -237,6 +237,106 @@ void mim_par_for_timed(int64_t n, void (*f)(void *, int64_t, int64_t), void *ctx
     each_par(n, f, ctx, (void *)f);
 }
 
+/* A compiled kernel (a fused map, reduction or scan) over n elements in
+ * chunks of `grain`: shared out only when the work is worth waking the
+ * pool, by what it has cost per element before, the kernel the key. The
+ * chunks are the same either way (a reduction's result never depends on
+ * where its chunks ran), so on one thread they simply run in order. Not
+ * seen yet, its first chunk runs here, timed, and the rest are shared out
+ * only if worth it. (A fixed count of elements made every pass over more
+ * than 16,384 cheap ones wake the pool: `knapsack`'s 2,000 rows of 100,001
+ * cells, about 30 us of work a row, ran 45% slower on 4 threads than on
+ * one, and `catalan`'s sums 18% slower.) With MIMIC_PAR_GRAIN set, every
+ * pass is shared out, as the tests of the parallel paths need. */
+typedef struct {
+    mim_task f;
+    void *ctx;
+    int64_t from; /* the first element the pool takes */
+} kernel_rest_ctx;
+
+static void kernel_rest(void *c, int64_t lo, int64_t hi) {
+    kernel_rest_ctx *k = (kernel_rest_ctx *)c;
+    k->f(k->ctx, lo + k->from, hi + k->from);
+}
+
+static int64_t kernel_now(void) {
+    struct timespec a;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    return (int64_t)a.tv_sec * 1000000000 + a.tv_nsec;
+}
+
+/* the pool's chunk from element 0, timed, whichever thread runs it */
+typedef struct {
+    mim_task f;
+    void *ctx;
+    int64_t ns; /* the chunk's time */
+} kernel_probe_ctx;
+
+static void kernel_probe(void *c, int64_t lo, int64_t hi) {
+    kernel_probe_ctx *k = (kernel_probe_ctx *)c;
+    if (lo != 0) {
+        k->f(k->ctx, lo, hi);
+        return;
+    }
+    int64_t a = kernel_now();
+    k->f(k->ctx, lo, hi);
+    k->ns = kernel_now() - a;
+}
+
+/* `left` elements in `chunks` chunks at `per` ns a 1,024 elements: worth
+ * waking the pool for, as a short `¨` is (each_worth_sharing)? */
+static int kernel_worth_sharing(int64_t per, int64_t left, int64_t chunks) {
+    int64_t rest = left / 1024 * per + left % 1024 * per / 1024;
+    int64_t k = chunks < g_nthreads ? chunks : g_nthreads;
+    return rest > 50000 && rest > 20000 * k;
+}
+
+static void kernel_par(int64_t n, int64_t grain, mim_task f, void *ctx, int contig) {
+    if (n <= 0) return;
+    if (grain < 1) grain = 1;
+    int64_t nchunks = (n + grain - 1) / grain;
+    if (nchunks <= 1 || g_nthreads <= 1 || t_in_parallel || g_grain_forced) {
+        if (contig) par_for_contig(n, grain, f, ctx);
+        else parallel_for_grain(n, grain, f, ctx);
+        return;
+    }
+    /* (a key of its own: the same kernel's cost per element, in other
+     * units, is never mistaken for a timed loop's) */
+    void *key = (char *)(void *)f + 1;
+    int64_t per = each_cost(key);
+    if (per > 0 && kernel_worth_sharing(per, n, nchunks)) {
+        /* (the first chunk timed again: a cost first seen with the
+         * output's pages faulted in is not kept for ever) */
+        kernel_probe_ctx p = {f, ctx, 0};
+        if (contig) par_for_contig(n, grain, kernel_probe, &p);
+        else parallel_for_grain(n, grain, kernel_probe, &p);
+        if (p.ns > 0) each_cost_put(key, p.ns * 1024 / grain);
+        return;
+    }
+    /* here, timed: all of it when known to be too little, else the first
+     * chunk and then the rest where worth it */
+    int saved = t_in_parallel;
+    t_in_parallel = 1; /* as on the pool: nothing inside it shares out */
+    int64_t a = kernel_now();
+    f(ctx, 0, grain);
+    int64_t spent = kernel_now() - a;
+    per = spent * 1024 / grain;
+    if (per < 1) per = 1;
+    int64_t done = grain;
+    if (kernel_worth_sharing(per, n - done, nchunks - 1)) {
+        t_in_parallel = saved;
+        each_cost_put(key, per);
+        kernel_rest_ctx r = {f, ctx, done};
+        parallel_for_grain(n - done, grain, kernel_rest, &r);
+        return;
+    }
+    for (; done < n; done += grain) f(ctx, done, done + grain < n ? done + grain : n);
+    t_in_parallel = saved;
+    spent = kernel_now() - a;
+    per = spent / n * 1024 + spent % n * 1024 / n;
+    each_cost_put(key, per < 1 ? 1 : per);
+}
+
 /* After timing the first `done` elements (`spent` ns): is the rest, `left`
  * elements at that pace, worth sharing out? Waking the pool costs tens of
  * microseconds, and more the more threads it wakes (each one it wakes takes

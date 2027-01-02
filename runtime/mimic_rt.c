@@ -633,8 +633,10 @@ static void parallel_for(int64_t n, mim_task fn, void *ctx);
  * The compiler fuses chains of elementwise array operations into one loop and
  * runs it with the same fixed-size chunks as the built-in kernels, so results
  * (including floating-point reductions) do not depend on the thread count. */
-void mim_par_for(int64_t n, void (*f)(void *, int64_t, int64_t), void *ctx) { parallel_for(n, f, ctx); }
-void mim_par_for_grain(int64_t n, int64_t grain, void (*f)(void *, int64_t, int64_t), void *ctx) { parallel_for_grain(n, grain, f, ctx); }
+/* (mimic_own.c: on this thread when the work is too little to share) */
+static void kernel_par(int64_t n, int64_t grain, mim_task f, void *ctx, int contig);
+void mim_par_for(int64_t n, void (*f)(void *, int64_t, int64_t), void *ctx) { kernel_par(n, g_grain, f, ctx, 0); }
+void mim_par_for_grain(int64_t n, int64_t grain, void (*f)(void *, int64_t, int64_t), void *ctx) { kernel_par(n, grain, f, ctx, 0); }
 
 /* Chunks of `grain` (their boundaries fixed, so results never depend on the
  * number of threads), each thread taking one contiguous run of them: a pass
@@ -652,7 +654,9 @@ static void contig_run(void *c, int64_t lo, int64_t hi) {
     for (int64_t a = lo; a < hi; a += k->grain) k->f(k->ctx, a, a + k->grain < hi ? a + k->grain : hi);
 }
 
-void mim_par_for_contig(int64_t n, int64_t grain, void (*f)(void *, int64_t, int64_t), void *ctx) {
+void mim_par_for_contig(int64_t n, int64_t grain, void (*f)(void *, int64_t, int64_t), void *ctx) { kernel_par(n, grain, f, ctx, 1); }
+
+static void par_for_contig(int64_t n, int64_t grain, void (*f)(void *, int64_t, int64_t), void *ctx) {
     if (grain < 1) grain = 1;
     int64_t nchunks = (n + grain - 1) / grain;
     int64_t t = g_nthreads > 0 ? g_nthreads : 1;
