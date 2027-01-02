@@ -14767,9 +14767,8 @@ impl<'ctx> Cg<'ctx, '_> {
     }
 
     /// `share`: a pure function of the program's own, maybe costly enough
-    /// per piece to share out: the loop is timed from element 16, checked
-    /// at elements 32, 64, …,
-    /// and once the pieces left would take long enough at the pace so far
+    /// per piece to share out: its first 2,048 pieces are timed, and when
+    /// the pieces left would take long enough at the pace so far
     /// (mim_join_share), they are made on the thread pool and appended in
     /// order (mim_text_join_rest).
     fn iota_map_join(&mut self, xs: &Expr, sep: &Expr, share: bool) -> R<Option<V<'ctx>>> {
@@ -14830,110 +14829,98 @@ impl<'ctx> Cg<'ctx, '_> {
         let acc0 = self.b.build_call(mk, &[empty.into(), i64t.const_zero().into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
         // (the inline body's parameter)
         let kslot = if inline.is_some() { Some(self.entry_alloca(Ty::I64, &params[0])?) } else { None };
-        // (shared out: the loop runs in stretches, to element 16, then 32,
-        // 64, … up to n, its only test per element the stretch's end; at
-        // each end mim_join_share reads the clock (at 16, where the timing
-        // starts) and says whether the rest goes to the pool. A short join
-        // reads no clock and makes nothing more.)
-        let shared = if share { Some(self.entry_alloca(Ty::I64, "join_clock")?) } else { None };
-        let pre = self.b.get_insert_block().unwrap();
-        let head = self.ctx.append_basic_block(fun, "iota_join");
-        let body_bb = self.ctx.append_basic_block(fun, "iota_join_step");
-        let done = self.ctx.append_basic_block(fun, "iota_join_done");
-        let lim0 = if shared.is_some() {
-            let sixteen = i64t.const_int(16, false);
-            let lt = self.b.build_int_compare(IntPredicate::SLT, n, sixteen, "").s()?;
-            Some(self.b.build_select(lt, n, sixteen, "").s()?.into_int_value())
-        } else {
-            None
+        // the loop over pieces `from` … `to` - 1, appended to `acc_in`: the
+        // text after it, and the block it ends in
+        type Bb<'c> = inkwell::basic_block::BasicBlock<'c>;
+        let run = |cg: &mut Self, from: IntValue<'ctx>, acc_in: PointerValue<'ctx>, to: IntValue<'ctx>| -> R<(PointerValue<'ctx>, Bb<'ctx>)> {
+            let pre = cg.b.get_insert_block().unwrap();
+            let head = cg.ctx.append_basic_block(fun, "iota_join");
+            let body_bb = cg.ctx.append_basic_block(fun, "iota_join_step");
+            let done = cg.ctx.append_basic_block(fun, "iota_join_done");
+            cg.b.build_unconditional_branch(head).s()?;
+            cg.b.position_at_end(head);
+            let ip = cg.b.build_phi(i64t, "i").s()?;
+            let accp = cg.b.build_phi(cg.ptr, "acc").s()?;
+            let i = ip.as_basic_value().into_int_value();
+            let acc = accp.as_basic_value().into_pointer_value();
+            let more = cg.b.build_int_compare(IntPredicate::SLT, i, to, "").s()?;
+            cg.b.build_conditional_branch(more, body_bb, done).s()?;
+            cg.b.position_at_end(body_bb);
+            let first = cg.b.build_int_compare(IntPredicate::EQ, i, i64t.const_zero(), "").s()?;
+            let first = cg.b.build_int_z_extend(first, i32t, "").s()?;
+            let a1 = if let (Some(lb), Some(kslot)) = (&inline, kslot) {
+                cg.b.build_store(kslot, i).s()?;
+                cg.scopes.push(vec![Local { name: params[0].clone(), slot: kslot, ty: Ty::I64, owned: false, mutable: false, moves: false, range: None }]);
+                let r = cg.join_pieces(lb, acc, first, s, add, add_char, add_int);
+                cg.scopes.pop();
+                r?
+            } else {
+                let f = f.ok_or("internal compiler error: no join function")?;
+                let mut fargs: Vec<BasicMetadataValueEnum<'ctx>> = vec![i.into()];
+                fargs.extend(capv.iter().copied());
+                let r = cg.b.build_call(f, &fargs, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the function gave nothing")?.into_pointer_value();
+                let a1 = cg.b.build_call(add, &[acc.into(), r.into(), cg.basic(s).into(), first.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
+                cg.release(r)?;
+                a1
+            };
+            let i1 = cg.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
+            let latch = cg.b.get_insert_block().unwrap();
+            cg.b.build_unconditional_branch(head).s()?;
+            ip.add_incoming(&[(&from, pre), (&i1, latch)]);
+            accp.add_incoming(&[(&acc_in, pre), (&a1, latch)]);
+            cg.b.position_at_end(done);
+            Ok((acc, done))
         };
-        self.b.build_unconditional_branch(head).s()?;
-        self.b.position_at_end(head);
-        let ip = self.b.build_phi(i64t, "i").s()?;
-        let accp = self.b.build_phi(self.ptr, "acc").s()?;
-        let limp = if shared.is_some() { Some(self.b.build_phi(i64t, "stretch_end").s()?) } else { None };
-        let i = ip.as_basic_value().into_int_value();
-        let acc = accp.as_basic_value().into_pointer_value();
-        let end = limp.map(|l| l.as_basic_value().into_int_value()).unwrap_or(n);
-        let more = self.b.build_int_compare(IntPredicate::SLT, i, end, "").s()?;
-        // the blocks that reach `done`, with the text each gives
-        let mut exits: Vec<(PointerValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> = Vec::new();
-        // the stretch's end: (the block going on, the next end)
-        let mut cont: Option<(inkwell::basic_block::BasicBlock<'ctx>, IntValue<'ctx>)> = None;
-        if let Some(t0) = shared {
-            let (seg_bb, ask_bb, rest_bb, on_bb) = (
-                self.ctx.append_basic_block(fun, "iota_join_stretch"),
-                self.ctx.append_basic_block(fun, "iota_join_ask"),
-                self.ctx.append_basic_block(fun, "iota_join_rest"),
-                self.ctx.append_basic_block(fun, "iota_join_on"),
-            );
-            self.b.build_conditional_branch(more, body_bb, seg_bb).s()?;
-            self.b.position_at_end(seg_bb);
-            let fin = self.b.build_int_compare(IntPredicate::SGE, i, n, "").s()?;
-            self.b.build_conditional_branch(fin, done, ask_bb).s()?;
-            exits.push((acc, seg_bb));
-            self.b.position_at_end(ask_bb);
-            let go = self.call_rt("mim_join_share", &[t0.into(), i.into(), n.into()])?.ok_or("internal compiler error: no answer")?.into_int_value();
-            let go = self.b.build_int_compare(IntPredicate::NE, go, go.get_type().const_zero(), "").s()?;
-            self.b.build_conditional_branch(go, rest_bb, on_bb).s()?;
-            self.b.position_at_end(rest_bb);
-            // (the function as a value, for the pool's calls: made only here)
-            let fv = self.closure_value(&args[1])?;
-            let fv = self.boxed(fv)?;
-            let r = self.call_rt("mim_text_join_rest", &[acc.into(), self.basic(fv).into(), self.basic(s).into(), i.into(), n.into()])?.ok_or("internal compiler error: no text")?.into_pointer_value();
-            self.drop_tmp(fv)?;
-            exits.push((r, self.b.get_insert_block().unwrap()));
-            self.b.build_unconditional_branch(done).s()?;
-            self.b.position_at_end(on_bb);
-            let twice = self.b.build_int_add(i, i, "").s()?;
-            let lt = self.b.build_int_compare(IntPredicate::SLT, twice, n, "").s()?;
-            let lim1 = self.b.build_select(lt, twice, n, "").s()?.into_int_value();
-            self.b.build_unconditional_branch(head).s()?;
-            cont = Some((on_bb, lim1));
-        } else {
-            self.b.build_conditional_branch(more, body_bb, done).s()?;
-            exits.push((acc, head));
+        let zero = i64t.const_zero();
+        if !share {
+            let (acc, _) = run(self, zero, acc0, n)?;
+            self.drop_tmp(s)?;
+            return Ok(Some(V::P(acc, true)));
         }
-        self.b.position_at_end(body_bb);
-        let first = self.b.build_int_compare(IntPredicate::EQ, i, i64t.const_zero(), "").s()?;
-        let first = self.b.build_int_z_extend(first, i32t, "").s()?;
-        let a1 = if let (Some(lb), Some(kslot)) = (&inline, kslot) {
-            self.b.build_store(kslot, i).s()?;
-            self.scopes.push(vec![Local { name: params[0].clone(), slot: kslot, ty: Ty::I64, owned: false, mutable: false, moves: false, range: None }]);
-            let r = self.join_pieces(lb, acc, first, s, add, add_char, add_int);
-            self.scopes.pop();
-            r?
-        } else {
-            let f = f.ok_or("internal compiler error: no join function")?;
-            let mut fargs: Vec<BasicMetadataValueEnum<'ctx>> = vec![i.into()];
-            fargs.extend(capv.iter().copied());
-            let r = self.b.build_call(f, &fargs, "").s()?.try_as_basic_value().basic().ok_or("internal compiler error: the function gave nothing")?.into_pointer_value();
-            let a1 = self.b.build_call(add, &[acc.into(), r.into(), self.basic(s).into(), first.into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
-            self.release(r)?;
-            a1
-        };
-        let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
-        let latch = self.b.get_insert_block().unwrap();
-        self.b.build_unconditional_branch(head).s()?;
-        ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
-        accp.add_incoming(&[(&acc0, pre), (&a1, latch)]);
-        if let (Some(limp), Some(lim0), Some((on_bb, lim1))) = (limp, lim0, cont) {
-            ip.add_incoming(&[(&i, on_bb)]);
-            accp.add_incoming(&[(&acc, on_bb)]);
-            limp.add_incoming(&[(&lim0, pre), (&end, latch), (&lim1, on_bb)]);
-        }
-        self.b.position_at_end(done);
-        let acc = if exits.len() == 1 {
-            exits[0].0
-        } else {
-            let phi = self.b.build_phi(self.ptr, "joined").s()?;
-            for (v, bb) in &exits {
-                phi.add_incoming(&[(v, *bb)]);
-            }
-            phi.as_basic_value().into_pointer_value()
-        };
+        // (shared out: the first 2,048 pieces in one loop, timed
+        // (mim_join_share reads the clock before and after), then the rest
+        // on the pool when that is worth it, else in a second loop; a join
+        // of fewer than 1,024 pieces, too few to gain, runs the plain loop
+        // beside them and pays one test, as soundex's words of 4 to 10
+        // letters. Neither loop tests anything more per piece.)
+        let clock = self.entry_alloca(Ty::I64, "join_clock")?;
+        let (long_bb, short_bb, end_bb, rest_bb, on_bb) = (
+            self.ctx.append_basic_block(fun, "iota_join_long"),
+            self.ctx.append_basic_block(fun, "iota_join_short"),
+            self.ctx.append_basic_block(fun, "iota_join_end"),
+            self.ctx.append_basic_block(fun, "iota_join_rest"),
+            self.ctx.append_basic_block(fun, "iota_join_on"),
+        );
+        let long = self.b.build_int_compare(IntPredicate::SGE, n, i64t.const_int(1024, false), "").s()?;
+        self.b.build_conditional_branch(long, long_bb, short_bb).s()?;
+        self.b.position_at_end(short_bb);
+        let (a_short, b_short) = run(self, zero, acc0, n)?;
+        self.b.build_unconditional_branch(end_bb).s()?;
+        self.b.position_at_end(long_bb);
+        self.call_rt("mim_join_share", &[clock.into(), zero.into(), n.into()])?;
+        let cap = i64t.const_int(2048, false);
+        let lt = self.b.build_int_compare(IntPredicate::SLT, n, cap, "").s()?;
+        let k = self.b.build_select(lt, n, cap, "").s()?.into_int_value();
+        let (a_first, _) = run(self, zero, acc0, k)?;
+        let go = self.call_rt("mim_join_share", &[clock.into(), k.into(), n.into()])?.ok_or("internal compiler error: no answer")?.into_int_value();
+        let go = self.b.build_int_compare(IntPredicate::NE, go, go.get_type().const_zero(), "").s()?;
+        self.b.build_conditional_branch(go, rest_bb, on_bb).s()?;
+        self.b.position_at_end(rest_bb);
+        // (the function as a value, for the pool's calls: made only here)
+        let fv = self.closure_value(&args[1])?;
+        let fv = self.boxed(fv)?;
+        let r = self.call_rt("mim_text_join_rest", &[a_first.into(), self.basic(fv).into(), self.basic(s).into(), k.into(), n.into()])?.ok_or("internal compiler error: no text")?.into_pointer_value();
+        self.drop_tmp(fv)?;
+        let b_rest = self.b.get_insert_block().unwrap();
+        self.b.build_unconditional_branch(end_bb).s()?;
+        self.b.position_at_end(on_bb);
+        let (a_on, b_on) = run(self, k, a_first, n)?;
+        self.b.build_unconditional_branch(end_bb).s()?;
+        self.b.position_at_end(end_bb);
+        let phi = self.b.build_phi(self.ptr, "joined").s()?;
+        phi.add_incoming(&[(&a_short, b_short), (&r, b_rest), (&a_on, b_on)]);
         self.drop_tmp(s)?;
-        Ok(Some(V::P(acc, true)))
+        Ok(Some(V::P(phi.as_basic_value().into_pointer_value(), true)))
     }
 
     /// `flatten(⍳ n ¨ (k => …))` with the prelude's `flatten` and a

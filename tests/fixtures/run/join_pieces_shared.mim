@@ -1,9 +1,9 @@
 module main
 
 // join(⍳ n ¨ f, sep) with f a function of the program's own: the pieces
-// are appended as they are made, timed, and the rest made on the thread
-// pool once that is worth it (with MIMIC_PAR_GRAIN set, at once), appended
-// in order: the same text either way.
+// are appended as they are made, the first 2,048 timed, and the rest made
+// on the thread pool when that is worth it (with MIMIC_PAR_GRAIN set,
+// always), copied in order: the same text either way.
 
 fn word(i: i64) -> str {
     let k = i * i % 97
@@ -11,9 +11,10 @@ fn word(i: i64) -> str {
 }
 
 fn main() {
-    let t = join(⍳ 300 ¨ (i => word(i)), ",")
-    print(≢ t)
-    print(t)
+    let t = join(⍳ 5000 ¨ (i => word(i)), ",")
+    let xs = bytes::of_text(t) ¨ (b => b + 0)
+    print("{≢ t} {+/ xs} {+/ (⍳ (≢ xs) ¨ (i => xs[i] * (i % 7 + 1)))}")
+    print(join(⍳ 12 ¨ (i => word(i)), ","))
     print(join(⍳ 1 ¨ (i => word(i + 5)), "-"))
     print(≢ join(⍳ 0 ¨ (i => word(i)), "-"))
 }
