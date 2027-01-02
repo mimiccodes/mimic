@@ -1054,6 +1054,8 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     // the module's own, so LLVM no longer merges them into one block, and
     // the runtime's thread pool, its variables laid out apart, ran
     // `prefix_sum` 1.5 times slower on three cores (the same instructions)
+    // (MIMIC_SPLIT_MIN: another number, to compare a program's code made
+    // whole and in parts)
     // (a failure's stub aside, fail_stub: a few instructions that never run)
     let defined = cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0 && !f.get_name().to_bytes().starts_with(b"_mimic_at")).count();
     // (not an instrumented one: the table of its functions' names, kept
@@ -1089,7 +1091,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     }
     let _ = std::fs::remove_file(&listed);
     if let Some(split) = settings.split
-        && defined >= 64
+        && defined >= std::env::var("MIMIC_SPLIT_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64)
         && !instrumented
     {
         let stem = obj.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();

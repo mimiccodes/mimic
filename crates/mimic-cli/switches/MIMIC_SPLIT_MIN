@@ -1,0 +1,1 @@
+Read in: crates/mimic-codegen/src/lib.rs (a number: the fewest defined functions a release build's module has for its machine code to be written in parts at once; smaller ones are one object; unset: 64. For comparing a program built whole and in parts)
