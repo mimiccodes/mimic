@@ -1,0 +1,63 @@
+name: port fix
+# A fix merged into dev is ported to the open release branch (the newest
+# release/X.Y.Z branch) by a pull request made here: the fix's commit
+# cherry-picked onto a branch of its own. A commit whose title starts with
+# `fix` is ported; a title with `[no-port]` is not. When the cherry-pick
+# conflicts, a comment on the fix's pull request says so and the port is
+# made by hand. (A pull request made with the workflow token starts no
+# checks by itself: close and reopen it, or push to its branch, to run them.)
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "A commit of dev to port (default: the newest)"
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  port:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Port
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.commit || github.sha }}
+        run: |
+          title=$(git log -1 --format=%s "$SHA")
+          case "$title" in
+            fix*) ;;
+            *) echo "not a fix: $title"; exit 0 ;;
+          esac
+          case "$title" in
+            *"[no-port]"*) echo "marked [no-port]"; exit 0 ;;
+          esac
+          target=$(git branch -r --list 'origin/release/*' | sed 's|.*origin/||' | sort -V | tail -1)
+          if [ -z "$target" ]; then echo "no open release branch"; exit 0; fi
+          # a release branch already carrying the fix, or already merged into main, is not open
+          if git merge-base --is-ancestor "$SHA" "origin/$target"; then echo "$target has it"; exit 0; fi
+          if git merge-base --is-ancestor "origin/$target" origin/main; then echo "$target is released: no open release branch"; exit 0; fi
+          pr=$(printf '%s' "$title" | sed -n 's/.*(#\([0-9][0-9]*\))$/\1/p')
+          branch="port/${SHA:0:8}-to-${target#release/}"
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git checkout -q -b "$branch" "origin/$target"
+          if ! git cherry-pick -x "$SHA"; then
+            git cherry-pick --abort || true
+            msg="The fix (\`${SHA:0:8}\`) does not apply to \`$target\` by itself: port it by hand."
+            if [ -n "$pr" ]; then gh pr comment "$pr" --body "$msg"; else echo "$msg"; fi
+            exit 0
+          fi
+          git push origin "$branch"
+          body="Ported from dev: $title (\`${SHA:0:8}\`), cherry-picked with \`-x\`."
+          url=$(gh pr create --base "$target" --head "$branch" --title "port to $target: $title" --body "$body")
+          if [ -n "$pr" ]; then gh pr comment "$pr" --body "Ported to \`$target\`: $url"; fi

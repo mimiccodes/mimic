@@ -196,8 +196,9 @@ Every frame has a name, the code the compiler makes too: a lambda or the
 body of an `¨` shows as `main::scale::lambda@12` (the function it is in and
 its line), a fused loop as `main::scale::kernel@14`, the runtime's functions
 under their own names, and code of a library with no symbol as that
-library's. `mimic profile --json` gives each function's file and line, for
-editors.
+library's. `mimic profile --json` gives each function's file and line, and
+every sampled stack, for editors and flame graphs (`mimic man profile`
+describes its fields).
 
 ### Builds guided by a profile
 
@@ -404,7 +405,8 @@ Functions appear under their Mimic names (`app::main::area`). Release
 builds have no debug information, but a panic still says where it happened
 (`mimic panic: src/main.mim:12: index 5 out of bounds for length 3`), and
 a crash (a bad memory access, a stack overflow) names the function it was
-in.
+in and where that function is written (`in main::down (src/main.mim:3)`),
+on Windows too.
 
 Debug builds also check memory. At exit, every value must have been freed
 (the leak check). While the program runs, a freed value is marked and its

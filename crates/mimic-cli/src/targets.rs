@@ -35,6 +35,15 @@ impl Target {
             t.name = None;
             return t;
         }
+        // Linux with no C toolchain of its own (no compiler driver, no C
+        // library's development files): the bundled musl, a static
+        // executable, as `--target <arch>-linux` makes on any machine
+        if bundled_libc_host()
+            && let Ok(mut t) = Target::parse(&format!("{}-linux-musl", std::env::consts::ARCH))
+        {
+            t.name = None;
+            return t;
+        }
         let os = match std::env::consts::OS {
             "macos" => "macosx",
             o => o,
@@ -192,6 +201,39 @@ impl Target {
             _ => "",
         }
     }
+}
+
+/// `MIMIC_SYSTEM_C=0`: the system's C compiler, headers and SDK are not
+/// used even when the machine has them (a build as on a machine without).
+pub fn system_c_off() -> bool {
+    std::env::var("MIMIC_SYSTEM_C").is_ok_and(|v| v == "0")
+}
+
+/// Whether this Linux machine's programs are built with the bundled musl:
+/// a `mimic` built for glibc on a machine with no C toolchain of its own.
+/// That is: no `cc` on `PATH`, or neither the C library's headers nor its
+/// start-up file `crt1.o` (the package that has one has the other; a system
+/// that keeps them elsewhere, as NixOS does, is asked through `cc`).
+/// Once per process.
+pub fn bundled_libc_host() -> bool {
+    if !cfg!(target_os = "linux") || cfg!(target_env = "musl") || !mimic_toolchain::EMBEDDED {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if system_c_off() {
+            return true;
+        }
+        let Some(cc) = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("cc")).find(|c| c.is_file())) else {
+            return true;
+        };
+        if std::path::Path::new("/usr/include/stdio.h").is_file() {
+            return false;
+        }
+        // `cc -print-file-name` answers the bare name when it has no such file
+        let crt1 = std::process::Command::new(cc).arg("-print-file-name=crt1.o").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        !crt1.is_some_and(|p| std::path::Path::new(&p).is_absolute() && std::path::Path::new(&p).is_file())
+    })
 }
 
 /// The architectures LLVM knows, each with the code generator this build has

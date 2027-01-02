@@ -185,6 +185,19 @@ jobs:
           python3 tools/changelog.py --check $args
           python3 tools/test_changelog.py
 
+      # a user-visible change (the command line, a standard module, the
+      # syntax) without a change to docs/ is flagged as a warning on the pull
+      # request (`[no-docs]` in its title or body says none is needed)
+      - name: Docs for user-visible changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.base_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          git fetch -q --depth=1 origin "$BASE"
+          python3 tools/docs-lint.py --base=FETCH_HEAD
+
       # lints: a new clippy warning fails CI (clippy.toml has the settings)
       - name: Clippy
         run: cargo clippy --release --workspace --all-targets -- -D warnings
@@ -397,11 +410,14 @@ jobs:
 
       # no unnamed frame in a profile of the corpus: the compiler's lambdas
       # and kernels named after their function, the runtime's and the
-      # libraries' code said
+      # libraries' code said (on every OS: their system libraries, and how
+      # the runtime names their code, differ)
       - name: Profile names
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() }}
         timeout-minutes: 25
-        run: python3 tools/profile-names.py --mimic target/release/mimic
+        run: |
+          ext=""; py=python3; [ "$RUNNER_OS" = Windows ] && ext=.exe && py=python
+          $py tools/profile-names.py --mimic "target/release/mimic$ext"
 
       - name: Tutorial
         if: runner.os != 'Windows'
@@ -515,12 +531,59 @@ jobs:
           MIMIC_SHARD=${{ matrix.shard }}/3 tools/build-fixtures.sh native natfix
           tools/run-fixtures.sh natfix
 
+  # A program built and run on a machine with no C headers and no C
+  # compiler (docs/plan/no-headers.md): Linux in a plain Ubuntu container,
+  # macOS with the Command Line Tools moved away and an empty developer
+  # folder (no SDK, no compiler), Windows with only its own folders on
+  # PATH (tools/no-headers.sh).
+  no-headers-linux:
+    needs: build-linux
+    strategy:
+      matrix: { os: [ubuntu-24.04], platform: [linux-x86_64] }
+    name: no C headers (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults: *bash
+    steps: &no-headers-steps
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-${{ matrix.platform }}
+          path: dist
+
+      - name: Build and run without C headers
+        run: |
+          chmod +x dist/* || true
+          rm -f dist/golden-test*
+          tools/no-headers.sh dist
+
+  no-headers-macos:
+    needs: build-macos
+    strategy:
+      matrix: { os: [macos-15], platform: [macos-arm64] }
+    name: no C headers (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults: *bash
+    steps: *no-headers-steps
+
+  no-headers-windows:
+    needs: build-windows
+    strategy:
+      matrix: { os: [windows-2025], platform: [windows-x86_64] }
+    name: no C headers (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults: *bash
+    steps: *no-headers-steps
+
   # What the jobs above say, a job a system, under the names the required
   # checks have always had: green when every job of that system is. (A job
   # list is read from the run, so a skipped job, one never started after the
   # build failed, counts against it.)
   test:
-    needs: [build-linux, build-macos, build-windows, unit, lint, golden-linux, golden-macos, golden-windows, checks-linux, checks-macos, checks-windows, native-fixtures, verify-opt-linux, verify-opt-macos, verify-opt-windows]
+    needs: [build-linux, build-macos, build-windows, unit, lint, golden-linux, golden-macos, golden-windows, checks-linux, checks-macos, checks-windows, no-headers-linux, no-headers-macos, no-headers-windows, native-fixtures, verify-opt-linux, verify-opt-macos, verify-opt-windows]
     if: ${{ always() }}
     strategy:
       matrix:
@@ -540,7 +603,7 @@ jobs:
           bad=0
           while IFS=$'\t' read -r name conclusion; do
             case "$name" in
-              "build ($PLATFORM)" | "unit ($PLATFORM)" | "golden ($PLATFORM, "* | "checks ($PLATFORM)" | "native fixtures ($PLATFORM, "* | "verify-opt ($PLATFORM, "*) ;;
+              "build ($PLATFORM)" | "unit ($PLATFORM)" | "golden ($PLATFORM, "* | "checks ($PLATFORM)" | "no C headers ($PLATFORM)" | "native fixtures ($PLATFORM, "* | "verify-opt ($PLATFORM, "*) ;;
               lint) [ "$PLATFORM" = linux-x86_64 ] || continue ;;
               *) continue ;;
             esac

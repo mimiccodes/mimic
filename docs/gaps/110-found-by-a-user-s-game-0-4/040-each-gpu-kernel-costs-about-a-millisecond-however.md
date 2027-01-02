@@ -1,1 +1,1 @@
-| Each GPU kernel costs about a millisecond however small: a light elementwise map was slower on the GPU at every size from 10,000 to 4,000,000 elements | leave `MIMIC_GPU` unset | 0.5.0 (launch cost measured per device and in the cost model; kernels batched) |
+| Each GPU kernel costs about a millisecond however small: a light elementwise map was slower on the GPU at every size from 10,000 to 4,000,000 elements | leave `MIMIC_GPU` unset | **Now:** not marked closed, assigned to 0.5.0.<br>0.5.0 (launch cost measured per device and in the cost model; kernels batched) |

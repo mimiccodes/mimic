@@ -1,1 +1,1 @@
-| `mimic create mimic-ls` refused the name | ✅ the project is `mimic_ls` in the folder `mimic-ls` |
+| `mimic create mimic-ls` refused the name | **Now:** closed.<br>✅ the project is `mimic_ls` in the folder `mimic-ls` |

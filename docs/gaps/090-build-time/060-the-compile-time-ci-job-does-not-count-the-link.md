@@ -1,0 +1,1 @@
+| The compile-time CI job (`tools/compile-time.py`) does not count the link step: only the compiler's own phases are measured, so a slower link does not fail the job | none | **Now:** open, no version set.<br>2027-01-02: found with the job's first runs in 0.4.10 |

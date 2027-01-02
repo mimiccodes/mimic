@@ -1,1 +1,1 @@
-| ✅ No way to read a key without waiting: `term::read_key` blocks, with no poll or timeout, so a real-time game cannot use it | C `poll` and `read` | 0.4.4: `term::poll_key(ms)`, `Some(key)` or `None` after the time |
+| ✅ No way to read a key without waiting: `term::read_key` blocks, with no poll or timeout, so a real-time game cannot use it | C `poll` and `read` | **Now:** not marked closed, assigned to 0.4.4.<br>0.4.4: `term::poll_key(ms)`, `Some(key)` or `None` after the time |

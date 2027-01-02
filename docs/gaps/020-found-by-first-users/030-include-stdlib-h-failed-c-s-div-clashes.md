@@ -1,1 +1,1 @@
-| `include "stdlib.h"` failed: C's `div` clashes with the `div` operator | ✅ fixed (names from C live under `c::`) |
+| `include "stdlib.h"` failed: C's `div` clashes with the `div` operator | **Now:** closed.<br>✅ fixed (names from C live under `c::`) |

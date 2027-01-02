@@ -25,6 +25,8 @@ Each release has `mimic` for six systems, and the golden suite passes natively o
 
 Each `mimic` builds for every target below, whichever system it runs on; the runtime comes precompiled for its own system (`mimic-runtime.tar.gz`, for each CPU level: x86-64-v2, v3 and v4; apple-m1 on Apple silicon; neoverse-n1 on arm64 Linux and Windows; and the baseline of each). Releases before 0.4.10 had only Linux x86-64, Apple silicon and Windows x86-64; on Windows on Arm, the install script then takes the x86-64 build, which runs under emulation.
 
+**No C headers, no C compiler.** Since 0.4.10 a program builds and runs on a machine with neither (a plain Ubuntu without `build-essential`, a Mac without the Command Line Tools, Windows without Visual Studio); CI checks it on each system (`tools/no-headers.sh`). On Linux, a machine with no `cc`, or without the C library's development files, builds native programs with the bundled musl, as `--target <arch>-linux` does: static executables, the C libraries compiled at the first build. On macOS without the SDK, the program links against libSystem through a stub naming the symbols it uses. Windows always uses the bundled MinGW-w64. What still needs the system's development files: C code of your own (`extern "C" include`), windows and the GPU on macOS, and the runtime variants not shipped prebuilt (`mimic profile`, `--cpu portable`). `MIMIC_SYSTEM_C=0` builds as on such a machine even when the tools are there.
+
 ## Compiling C: `mimic cc`
 
 `mimic cc` (and `mimic c++`) is Clang, with everything a target needs filled in. These are its flags as usual, plus:

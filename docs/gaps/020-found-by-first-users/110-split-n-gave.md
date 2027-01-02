@@ -1,1 +1,1 @@
-| `split("", "\n")` gave `[]` | ✅ `[""]` |
+| `split("", "\n")` gave `[]` | **Now:** closed.<br>✅ `[""]` |

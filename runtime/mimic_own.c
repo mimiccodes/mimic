@@ -254,14 +254,220 @@ static int each_worth_sharing(int64_t spent, int64_t done, int64_t left) {
  * came earlier than it did. The handler flushes, names the signal, and
  * raises it again (the exit status stays the signal's). An alarm first: a
  * crash inside printf holds stdout's lock, and the flush must not hang. */
+#if !defined(__wasi__)
+/* (compiled as they are, not optimised: they run once, as the program
+ * dies, and every release build compiles them; cold.rs leaves a function
+ * that asks for this alone) */
+#if defined(__clang__)
+#define MIM_CRASH_FN __attribute__((cold, noinline, optnone))
+#else
+#define MIM_CRASH_FN __attribute__((cold, noinline))
+#endif
+/* (its parts inside it: one function, as the report was before it named
+ * the function, so a program's count of functions stays, lib.rs's split) */
+#define MIM_CRASH_PART static inline __attribute__((always_inline))
+/* Where each of the program's own functions is written: `symbol\0file:
+ * line\0` for each, an empty name ending it (codegen's emit_fn_places,
+ * which takes the place of this empty one, weak, for what is linked without
+ * a program, such as a net) */
+__attribute__((weak)) const char mim_fn_places[1] = {0};
+/* The length of a symbol's name without what the compiler added after it:
+ * a part (`$lambda3.12`, `$typed`) or the suffix of a local symbol made
+ * global when the module was written in parts (`.mim.` and 16 hex digits,
+ * shim.cpp's mimic_split_codegen). */
+MIM_CRASH_PART size_t crash_base_len(const char *sym) {
+    size_t n = strcspn(sym, "$");
+    for (size_t k = 0; k + 5 <= n; k++)
+        if (memcmp(sym + k, ".mim.", 5) == 0) return k;
+    return n;
+}
+/* A Mimic function's symbol as the source names it:
+ * `_mimic_app__main__down` → `main::down`, `…$lambda3.12` →
+ * `main::down::lambda@12`, `…$kernel2.8` → `…::kernel@8`, and where it is
+ * written (`main.mim:3`; a lambda's or a kernel's own line) into `place`,
+ * when the program's table has it. Other symbols (the runtime's, C's) stay
+ * as they are. */
+MIM_CRASH_PART void crash_pretty(const char *sym, char *out, size_t cap, char *place, size_t pcap) {
+    /* (ELF and COFF keep the compiler's `_mimic_…`; Mach-O adds one `_`
+     * more, taken off already) */
+    place[0] = 0;
+    size_t base = crash_base_len(sym);
+    /* the table's name for it (`main` is the C `main`, main::main), the
+     * `_`s in front left out on both sides (dladdr takes Mach-O's off) */
+    const char *file = NULL;
+    const char *t = mim_fn_places, *bare = sym;
+    size_t bare_len = base;
+    while (bare_len && *bare == '_') bare++, bare_len--;
+    if (t)
+        while (*t) {
+            size_t n = strlen(t);
+            const char *at = t + n + 1, *k = t;
+            while (*k == '_') k++, n--;
+            if (n == bare_len && memcmp(k, bare, n) == 0) {
+                file = at;
+                break;
+            }
+            t = at + strlen(at) + 1;
+        }
+    const char *s = sym;
+    if (s[0] == '_') s++;
+    if (strncmp(s, "mimic_", 6) != 0 || cap < 8) {
+        snprintf(out, cap, "%s", sym);
+        if (file) snprintf(place, pcap, "%s", file);
+        return;
+    }
+    const char *p = s + 6, *end = sym + base;
+    /* (after the package's name) */
+    const char *first = strstr(p, "__");
+    if (first && first < end) p = first + 2;
+    size_t o = 0;
+    while (p < end && o + 3 < cap) {
+        if (p[0] == '_' && p + 1 < end && p[1] == '_') {
+            out[o++] = ':';
+            out[o++] = ':';
+            p += 2;
+        } else
+            out[o++] = *p++;
+    }
+    out[o] = 0;
+    /* the innermost part the compiler made (a lambda's `$box` is the lambda) */
+    static const char *kinds[] = {"kernel", "lambda", "each", "into", "chain", "task"};
+    const char *kind = NULL, *line = NULL;
+    for (const char *seg = strchr(sym, '$'); seg; seg = strchr(seg + 1, '$'))
+        for (int k = 0; k < 6; k++)
+            if (strncmp(seg + 1, kinds[k], strlen(kinds[k])) == 0) {
+                kind = kinds[k];
+                const char *dot = strchr(seg + 1, '.'), *next = strchr(seg + 1, '$');
+                line = dot && (!next || dot < next) ? dot + 1 : NULL;
+                break;
+            }
+    size_t ln = 0;
+    while (line && line[ln] >= '0' && line[ln] <= '9') ln++;
+    if (file) {
+        /* (a part: the file, at the part's own line) */
+        const char *colon = strrchr(file, ':');
+        if (ln && colon)
+            snprintf(place, pcap, "%.*s:%.*s", (int)(colon - file), file, (int)ln, line);
+        else
+            snprintf(place, pcap, "%s", file);
+    }
+    if (!kind) return;
+    if (ln)
+        snprintf(out + o, cap - o, "::%s@%.*s", kind, (int)ln, line);
+    else
+        snprintf(out + o, cap - o, "::%s", kind);
+}
+/* ", in main::down (main.mim:3)" for the function whose symbol is `sym`,
+ * into `out` */
+MIM_CRASH_PART void crash_where(const char *sym, char *out, size_t cap) {
+    char name[256], place[256];
+    crash_pretty(sym, name, sizeof name, place, sizeof place);
+    if (place[0])
+        snprintf(out, cap, ", in %s (%s)", name, place);
+    else
+        snprintf(out, cap, ", in %s", name);
+}
+#endif
 #if defined(_WIN32)
-static LONG WINAPI crash_filter(EXCEPTION_POINTERS *e) {
+/* The function at `pc` in this executable's COFF symbol table (kept in
+ * release builds; `--size` strips it): the nearest function symbol below it
+ * in the code section that holds it. */
+MIM_CRASH_PART const char *crash_coff_name(uintptr_t pc, char *out, size_t cap) {
+    const char *found = NULL;
+    HMODULE self = GetModuleHandleW(NULL);
+    wchar_t path[1024];
+    DWORD len = GetModuleFileNameW(NULL, path, 1024);
+    if (!self || len == 0 || len >= 1024) return NULL;
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    LARGE_INTEGER size;
+    HANDLE map = GetFileSizeEx(h, &size) ? CreateFileMappingW(h, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+    const uint8_t *m = map ? (const uint8_t *)MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : NULL;
+    uint64_t n = (uint64_t)size.QuadPart;
+    if (m && n > sizeof(IMAGE_DOS_HEADER)) {
+        const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)m;
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && (uint64_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS) <= n) {
+            const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(m + dos->e_lfanew);
+            const IMAGE_FILE_HEADER *fh = &nt->FileHeader;
+            const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+            uint64_t syms = fh->PointerToSymbolTable, count = fh->NumberOfSymbols;
+            uint64_t strs = syms + count * IMAGE_SIZEOF_SYMBOL;
+            if (nt->Signature == IMAGE_NT_SIGNATURE && syms && strs + 4 <= n && (uint64_t)((const uint8_t *)(sec + fh->NumberOfSections) - m) <= n) {
+                uint32_t rva = (uint32_t)(pc - (uintptr_t)self), best = 0;
+                const char *bn = NULL;
+                size_t bl = 0;
+                for (uint64_t i = 0; i < count; i++) {
+                    const IMAGE_SYMBOL *sy = (const IMAGE_SYMBOL *)(m + syms + i * IMAGE_SIZEOF_SYMBOL);
+                    int sn = sy->SectionNumber;
+                    if (sn > 0 && sn <= fh->NumberOfSections && (sec[sn - 1].Characteristics & IMAGE_SCN_CNT_CODE) &&
+                        (sy->StorageClass == IMAGE_SYM_CLASS_EXTERNAL || sy->StorageClass == IMAGE_SYM_CLASS_STATIC)) {
+                        uint32_t at = sec[sn - 1].VirtualAddress + sy->Value;
+                        if (at <= rva && at >= best && rva < sec[sn - 1].VirtualAddress + sec[sn - 1].Misc.VirtualSize) {
+                            /* its name: in the symbol (8 bytes at most) or the string table */
+                            const char *nm = NULL;
+                            size_t nl = 0;
+                            if (sy->N.Name.Short) {
+                                nm = (const char *)sy->N.ShortName;
+                                while (nl < 8 && nm[nl]) nl++;
+                            } else if (strs + sy->N.Name.Long < n) {
+                                nm = (const char *)(m + strs + sy->N.Name.Long);
+                                while (strs + sy->N.Name.Long + nl < n && nm[nl]) nl++;
+                            }
+                            /* (not a section's own symbol, `.text`) */
+                            if (nm && nl && nm[0] != '.') {
+                                best = at;
+                                bn = nm;
+                                bl = nl;
+                            }
+                        }
+                    }
+                    i += sy->NumberOfAuxSymbols;
+                }
+                if (bn) {
+                    snprintf(out, cap, "%.*s", (int)(bl < cap ? bl : cap - 1), bn);
+                    found = out;
+                }
+            }
+        }
+    }
+    if (m) UnmapViewOfFile(m);
+    if (map) CloseHandle(map);
+    CloseHandle(h);
+    return found;
+}
+MIM_CRASH_FN static LONG WINAPI crash_filter(EXCEPTION_POINTERS *e) {
+    /* once: a fault while reporting one (or a second thread's) ends the
+     * program with what was said so far */
+    static LONG reporting = 0;
+    if (InterlockedExchange(&reporting, 1)) return EXCEPTION_CONTINUE_SEARCH;
     DWORD c = e && e->ExceptionRecord ? e->ExceptionRecord->ExceptionCode : 0;
     fflush(stdout);
-    const char *what = c == EXCEPTION_ACCESS_VIOLATION ? "an access violation (a bad memory access)"
-                     : c == EXCEPTION_STACK_OVERFLOW   ? "a stack overflow"
-                                                       : "an exception";
-    fprintf(stderr, "mimic: the program crashed: %s (0x%08lX)\n", what, (unsigned long)c);
+    const char *what = c == EXCEPTION_ACCESS_VIOLATION        ? "a bad memory access (an access violation)"
+                     : c == EXCEPTION_STACK_OVERFLOW          ? "a stack overflow (a recursion too deep?)"
+                     : c == EXCEPTION_INT_DIVIDE_BY_ZERO      ? "an arithmetic fault (an integer division by zero)"
+                     : c == EXCEPTION_INT_OVERFLOW            ? "an arithmetic fault (an integer overflow)"
+                     : c == EXCEPTION_ILLEGAL_INSTRUCTION     ? "an illegal instruction"
+                     : c == EXCEPTION_PRIV_INSTRUCTION        ? "an illegal instruction (a privileged one)"
+                     : c == EXCEPTION_IN_PAGE_ERROR           ? "a bad memory access (a page that could not be read)"
+                     : c == EXCEPTION_ARRAY_BOUNDS_EXCEEDED   ? "a bad memory access (out of an array's bounds)"
+                     : c == EXCEPTION_DATATYPE_MISALIGNMENT   ? "a bad memory access (misaligned)"
+                                                              : "an exception";
+    char msg[512], where[512];
+    if (c == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2)
+        snprintf(msg, sizeof msg, "mimic: the program crashed: %s at address 0x%llx (0x%08lX)", what, (unsigned long long)e->ExceptionRecord->ExceptionInformation[1], (unsigned long)c);
+    else
+        snprintf(msg, sizeof msg, "mimic: the program crashed: %s (0x%08lX)", what, (unsigned long)c);
+    /* what happened first, then where, if it can be found: the report is
+     * never lost to a failure while looking */
+    fputs(msg, stderr);
+    fflush(stderr);
+    uintptr_t pc = e && e->ExceptionRecord ? (uintptr_t)e->ExceptionRecord->ExceptionAddress : 0;
+    char sym[256];
+    if (pc && crash_coff_name(pc, sym, sizeof sym)) {
+        crash_where(sym, where, sizeof where);
+        fputs(where, stderr);
+    }
+    fputs("\n", stderr);
     fflush(stderr);
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -286,17 +492,6 @@ static void mim_crash_handlers(void) {
 #define MIM_CRASH_NAMES 0
 #endif
 #if MIM_CRASH_NAMES
-/* (compiled as they are, not optimised: they run once, as the program
- * dies, and every release build compiles them; cold.rs leaves a function
- * that asks for this alone) */
-#if defined(__clang__)
-#define MIM_CRASH_FN __attribute__((cold, noinline, optnone))
-#else
-#define MIM_CRASH_FN __attribute__((cold, noinline))
-#endif
-/* (its parts inside it: one function, as the report was before it named
- * the function, so a program's count of functions stays, lib.rs's split) */
-#define MIM_CRASH_PART static inline __attribute__((always_inline))
 /* The crash named: the function it happened in (the nearest symbol below
  * the faulting instruction, from the executable's own symbol table) and,
  * for a fault near the stack pointer, a stack overflow. Only ever run once,
@@ -370,53 +565,6 @@ MIM_CRASH_PART const char *crash_fn_name(uintptr_t pc, char *out, size_t cap) {
 #endif
 }
 
-/* A Mimic function's symbol as the source names it:
- * `_mimic_app__main__down` → `main::down`, `…$lambda3.12` →
- * `main::down::lambda@12`, `…$kernel2.8` → `…::kernel@8`. Other symbols
- * (the runtime's, C's) stay as they are. */
-MIM_CRASH_PART void crash_pretty(const char *sym, char *out, size_t cap) {
-    /* (ELF keeps the compiler's `_mimic_…`; Mach-O adds one `_` more,
-     * taken off already) */
-    if (sym[0] == '_') sym++;
-    if (strncmp(sym, "mimic_", 6) != 0 || cap < 8) {
-        snprintf(out, cap, "%s", sym);
-        return;
-    }
-    const char *p = sym + 6, *end = strchr(p, '$');
-    if (!end) end = p + strlen(p);
-    /* (after the package's name) */
-    const char *first = strstr(p, "__");
-    if (first && first < end) p = first + 2;
-    size_t o = 0;
-    while (p < end && o + 3 < cap) {
-        if (p[0] == '_' && p + 1 < end && p[1] == '_') {
-            out[o++] = ':';
-            out[o++] = ':';
-            p += 2;
-        } else
-            out[o++] = *p++;
-    }
-    out[o] = 0;
-    /* the innermost part the compiler made (a lambda's `$box` is the lambda) */
-    static const char *kinds[] = {"kernel", "lambda", "each", "into", "chain", "task"};
-    const char *kind = NULL, *line = NULL;
-    for (const char *seg = strchr(sym, '$'); seg; seg = strchr(seg + 1, '$'))
-        for (int k = 0; k < 6; k++)
-            if (strncmp(seg + 1, kinds[k], strlen(kinds[k])) == 0) {
-                kind = kinds[k];
-                const char *dot = strchr(seg + 1, '.'), *next = strchr(seg + 1, '$');
-                line = dot && (!next || dot < next) ? dot + 1 : NULL;
-                break;
-            }
-    if (!kind) return;
-    size_t ln = 0;
-    while (line && line[ln] >= '0' && line[ln] <= '9') ln++;
-    if (ln)
-        snprintf(out + o, cap - o, "::%s@%.*s", kind, (int)ln, line);
-    else
-        snprintf(out + o, cap - o, "::%s", kind);
-}
-
 MIM_CRASH_FN static void crash_info(int sig, siginfo_t *si, void *ucv) {
     /* once: a fault while reporting one (or a second thread's) ends the
      * program as the signal would, with what was said so far */
@@ -463,11 +611,10 @@ MIM_CRASH_FN static void crash_info(int sig, siginfo_t *si, void *ucv) {
     else
         snprintf(msg, sizeof msg, "mimic: the program crashed: %s", what);
     ssize_t w = write(2, msg, strlen(msg));
-    char sym[256], name[256];
+    char sym[256], where[512];
     if (pc && crash_fn_name(pc, sym, sizeof sym)) {
-        crash_pretty(sym, name, sizeof name);
-        w = write(2, ", in ", 5);
-        w = write(2, name, strlen(name));
+        crash_where(sym, where, sizeof where);
+        w = write(2, where, strlen(where));
     }
     w = write(2, "\n", 1);
     (void)w;

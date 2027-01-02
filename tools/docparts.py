@@ -21,11 +21,17 @@ that change different rows or sections never touch the same file:
   compared part by part (`230` < `230.5` < `231` < `240`), so a row or a
   section fits between two others without renaming either; the rest of the
   name says what is in it and orders files of the same number.
+* A gap row (a table whose header starts with `Gap`) begins its last cell with
+  a one-line current state, `**Now:** closed in 0.4.8.<br>`, above the
+  dated history that follows; `check` asks it of every row a change adds or
+  edits (of every row with `--strict`); `states` writes a first line for the
+  rows that lack one.
 * The page is the files put together: nothing between rows, or between a
   table's header and its first row; one blank line before every other file.
 
     tools/docparts.py write         # docs/gaps.md and docs/versions.md from the folders
     tools/docparts.py check         # the folders well formed, the pages written from them
+    tools/docparts.py states        # a first `**Now:**` line on each gap row without one
     tools/docparts.py split         # the folders from the pages (made once; --force to redo)
 
 `tools/changelog.py` writes the pages when it gathers, and checks them with
@@ -155,6 +161,92 @@ def page(doc, root=None):
     return (root or ROOT) / "docs" / f"{doc}.md"
 
 
+# --- the one-line current state of a gap row ----------------------------------
+
+NOW = "**Now:** "
+NOW_MAX = 160
+VERSION = re.compile(r"\b(\d+\.\d+\.\d+)\b")
+
+
+def cells(row):
+    return [c.strip() for c in row.strip().strip("|").split(" | ")]
+
+
+def gap_rows(parts):
+    """The parts that are rows of a table of gaps (its header starts with `Gap`)."""
+    head, out = None, []
+    for p in parts:
+        if not p.row:
+            t = p.lines[-2] if len(p.lines) > 1 and SEPARATOR.match(p.lines[-1]) else None
+            head = t
+        elif head is not None and cells(head)[0] == "Gap":
+            out.append(p)
+    return out
+
+
+def state_of(cell):
+    """The one-line state at the start of a last cell, or None."""
+    if not cell.startswith(NOW):
+        return None
+    return cell[len(NOW):].split("<br>", 1)[0].strip()
+
+
+def state_errors(parts, only=None):
+    """Gap rows (those in `only`, file names, if given) whose last cell does not
+    start with a one-line state."""
+    bad = []
+    for p in gap_rows(parts):
+        if only is not None and (p.section, p.name) not in only:
+            continue
+        st = state_of(cells(p.lines[0])[-1])
+        where = f"docs/gaps/{p.section}/{p.name}"
+        if not st:
+            bad.append(f"{where}: the last cell starts with a one-line state, `{NOW}closed in 0.4.8.<br>`, above the dated history")
+        elif len(st) > NOW_MAX:
+            bad.append(f"{where}: the state is one short line (at most {NOW_MAX} characters)")
+    return bad
+
+
+def derive_state(last):
+    """A first state line from a last cell that has none: what it already says."""
+    m = re.search(r"✅\s*(?:found and fixed in |fixed in |fixed )?(?:in )?(\d+\.\d+\.\d+)?", last[:140])
+    if m and "✅" in last[:120]:
+        return "closed" + (f" in {m.group(1)}" if m.group(1) else "")
+    m = re.match(r"^(?:open, |later |a later )?(\d+\.\d+\.\d+)", last)
+    if m:
+        return f"not marked closed, assigned to {m.group(1)}"
+    c = re.split(r"[;(]|\.(?:\s|$)|:\s", last, 1)[0].strip()[:100].rstrip(" ,:")
+    c = c.rstrip(". ")
+    return "not marked closed" + (f": {c}" if c else "")
+
+
+def fill_states(parts, only_changed=False):
+    n = 0
+    for p in gap_rows(parts):
+        if only_changed and not getattr(p, "changed", False):
+            continue
+        cs = cells(p.lines[0])
+        if state_of(cs[-1]) is not None:
+            continue
+        cs[-1] = f"{NOW}{derive_state(cs[-1])}.<br>{cs[-1]}"
+        p.lines = ["| " + " | ".join(cs) + " |"]
+        p.changed = True
+        n += 1
+    return n
+
+
+def changed_files(base):
+    """(section, name) of the files of docs/gaps/ a change adds or edits."""
+    out = set()
+    lists = [git("diff", "--name-only", base, "--", "docs/gaps"), git("ls-files", "-o", "--exclude-standard", "docs/gaps")]
+    for txt in lists:
+        for l in (txt or "").split("\n"):
+            bits = l.split("/")
+            if len(bits) == 4:
+                out.add((bits[2], bits[3]))
+    return out
+
+
 # --- the files from the page (made once) -------------------------------------
 
 def split(text):
@@ -262,6 +354,10 @@ def check_pages(texts=None, base=None, strict=False, root=None):
     """Errors: each page is the one its files give, or (not `strict`) one the
     change does not touch. `texts` are the pages as the files give them."""
     bad, notes = [], []
+    parts, errs = load("gaps", root)
+    if not errs:
+        only = None if strict or not base else changed_files(base)
+        bad += state_errors(parts, only)
     for doc in DOCS:
         if texts and doc in texts:
             want = texts[doc]
@@ -293,6 +389,15 @@ def main():
     if cmd == "split":
         for doc in DOCS:
             print(f"docs/{doc}/: {write_split(doc, force='--force' in args)} files")
+    elif cmd == "states":
+        parts, bad = load("gaps")
+        if bad:
+            sys.exit("\n".join(bad))
+        n = fill_states(parts)
+        for p in parts:
+            if p.row:
+                (ROOT / "docs" / "gaps" / p.section / p.name).write_text(p.text(), encoding="utf-8")
+        print(f"{n} gap rows given a first state line")
     elif cmd == "write":
         for doc in DOCS:
             parts, bad = load(doc)
