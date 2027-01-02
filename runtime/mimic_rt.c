@@ -1799,14 +1799,26 @@ static void *vm_new(size_t n) {
  * anew each time. Past VM_FRESH the heap maps and unmaps the block itself
  * anyway, so it gets a reservation, with room to grow in place. */
 #define VM_FRESH ((size_t)16 << 20)
+#ifdef _WIN32
 static __attribute__((noinline)) void *big_malloc_vm(size_t n) {
     void *p = vm_new(n);
     return p ? p : malloc(n);
 }
+#endif
 /* (vm_new kept out of line: big_malloc inlined into grow_owned made it too
  * big to take spare_with_room in, a call more at each growth of a short
  * list, `levenshtein` +1.4% instructions) */
-static __attribute__((noinline)) void *big_malloc(size_t n) { return n >= VM_FRESH ? big_malloc_vm(n) : malloc(n); }
+/* (on Linux and macOS a block made at its full size stays malloc's at any
+ * size, as before: a list of tens of megabytes filled at once by the
+ * cores, `sort`'s 80 MB, ran 20% slower on all cores in a reservation of
+ * its own; only a list grown past a megabyte gets one) */
+static __attribute__((noinline)) void *big_malloc(size_t n) {
+#ifdef _WIN32
+    return n >= VM_FRESH ? big_malloc_vm(n) : malloc(n);
+#else
+    return malloc(n);
+#endif
+}
 /* A reservation let go: kept in an empty place, or in place of a smaller
  * one (not by the memory check, which wants every block freed), else given
  * back to the system. */

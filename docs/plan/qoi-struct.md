@@ -32,12 +32,18 @@ runtime that other programs gain from too, not by tuning `qoi`.
 **The changes.**
 
 1. *Big blocks kept on Linux and macOS, as on Windows.* A list grown past
-   a megabyte gets address space of its own (reserved four times over,
-   64 MB at least, on a 2 MB boundary for Linux's 2 MB pages), grows in
-   place there, and when let go is kept (two at most, 64 MB touched or
-   less) for the next big list, whose pages are then already given.
-   Runtime only; Windows runs the same code, its system calls behind three
-   small functions.
+   a megabyte gets address space of its own (reserved sixteen times over,
+   256 MB at least, from a 2 MB boundary for Linux's 2 MB pages, starting
+   at another 64-byte place of its first 4 KB each so that big lists read
+   together do not share cache sets), grows in place there (past it, on
+   Linux, the mapping moves whole with `mremap`), and when let go is kept
+   (two at most, 64 MB touched or less) for the next big list, whose pages
+   are then already given. Runtime only; Windows runs the same code (its
+   reservations as before), its system calls behind three small
+   functions. The four entry points stay out of line (never inlined), so
+   the list code calling them compiles as it did when they were malloc,
+   free, malloc_usable_size and realloc (inlined, `expr`, `levenshtein`
+   and `csv` ran 0.7–1.4% more instructions).
 2. *A join made in the block of a list handed over to it.* A `concat`
    chain the IR makes as one list (`Op::Join`) takes a whole list at its
    last use (`Piece::Own`, own.rs; a record's field taken out of it when
