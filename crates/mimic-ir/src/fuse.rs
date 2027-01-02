@@ -20,12 +20,10 @@ use mimic_syntax::ast::BinOp;
 
 /// Fuses what can be fused in the whole function.
 pub fn function(f: &mut Function) {
-    let mut uses = vec![0u32; f.values as usize];
-    count(&f.body, &mut uses);
+    let uses = crate::index::use_counts(&f.body, f.values);
     region(&mut f.body, &uses);
     // (counted again: a map moved into others reads its lists there)
-    let mut uses = vec![0u32; f.values as usize];
-    count(&f.body, &mut uses);
+    let uses = crate::index::use_counts(&f.body, f.values);
     joins(&mut f.body, &uses);
 }
 
@@ -289,26 +287,6 @@ fn replace_leaf(t: &mut Tree, v: Val, with: &Tree) {
         }
         Tree::Un(_, a) | Tree::Narrow(_, a) => replace_leaf(a, v, with),
         _ => {}
-    }
-}
-
-/// How many times each value is read (a region's result counts as a read).
-fn count(r: &Region, uses: &mut [u32]) {
-    let bump = |v: Val, uses: &mut [u32]| {
-        if let Some(n) = uses.get_mut(v.0 as usize) {
-            *n += 1;
-        }
-    };
-    for i in &r.insts {
-        for a in i.op.operands() {
-            bump(a, uses);
-        }
-        for g in i.op.regions() {
-            count(g, uses);
-        }
-    }
-    if let Some(v) = r.result {
-        bump(v, uses);
     }
 }
 

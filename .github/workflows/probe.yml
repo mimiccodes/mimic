@@ -21,6 +21,9 @@ on:
       pgo:
         description: build the benchmarks (the new side) with `mimic build --profile`, each run once on its own input first (true or false)
         default: 'false'
+      sizes:
+        description: also the size of every benchmark's release executable, and the base's when one is given (tools/sizes.py; true or false)
+        default: 'false'
       heldout:
         description: held-out programs (bench/heldout names) to time against C, with cycles and instructions on macOS and perf stat on Linux (and against the base, when one is given)
         default: ''
@@ -112,6 +115,21 @@ jobs:
           python tools/speed-probe.py ${{ inputs.benches }} $base $pgo | tee -a "$GITHUB_STEP_SUMMARY"
           target/release/mimic cc -O2 tools/probe-faults.c -o faults$([ "$RUNNER_OS" = Windows ] && echo .exe)
           ./faults | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # the size of each benchmark's executable and hello world's, with the
+      # sections and largest symbols of the median one (tools/sizes.py)
+      - name: Sizes
+        if: inputs.sizes == 'true'
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then export PATH="/c/Program Files/LLVM/bin:$PATH"; exe=.exe; else export PATH="$PWD/.llvm/bin:$PATH"; exe=""; fi
+          { echo "### Sizes ($(git rev-parse --short HEAD), ${{ matrix.platform }})"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          python tools/sizes.py --mimic "target/release/mimic$exe" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "${{ inputs.base }}" ]; then
+            { echo "### Sizes, base (${{ inputs.base }}, ${{ matrix.platform }})"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            (cd ../base && python tools/sizes.py --mimic "target/release/mimic$exe") | tee -a "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       # held-out programs against C (built as bench/run.py builds it), and
       # against the base: best of 5 user times, with the cycles and

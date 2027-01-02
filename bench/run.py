@@ -43,6 +43,13 @@ and writes results.md with each time as a ratio to C.
     bench/run.py --gate OLD      # the speed gate: Mimic as built here
                                  # against the mimic at OLD (the code it
                                  # changes), on this machine, in turns
+    bench/run.py --settle OLD fib vm   # a tie settled by wall time: the
+                                 # named benchmarks built by both
+                                 # compilers, timed in turns on one core
+                                 # for many rounds, each one's median
+                                 # new/old and its 95% confidence interval
+                                 # (aws-settle.yml, on a machine of its
+                                 # own), into bench/settle.md
 
 The gate: each benchmark is built with both compilers and timed with
 each in turn (old, new, old, new, …), on one core and on all, so both
@@ -413,6 +420,8 @@ def main() -> int:
     ap.add_argument("--noise", type=int, default=0, metavar="N", help="the gate's comparison with the same compiler on both sides, N times: the noise behind each tolerance (bench/noise/<platform>.json)")
     ap.add_argument("--machine", action="store_true", help="measure this machine's limits again (and only that, without benchmark names)")
     ap.add_argument("--gate", default="", metavar="OLD", help="the speed gate: compare Mimic as built here with the mimic at OLD, on this machine, in turns")
+    ap.add_argument("--settle", default="", metavar="OLD", help="settle a tie by wall time: the named benchmarks built with the mimic at OLD and as built here, timed in turns on one core, each one's median and 95%% confidence interval (a machine of its own: aws-settle.yml)")
+    ap.add_argument("--new-env", default="", metavar="SETTINGS", help="with --settle: VAR=value settings (space-separated) for building the side after: the same compiler on both sides then compares a switch")
     ap.add_argument("--inject", action="store_true", help="with --gate: build the new side without LLVM's optimizer (the gate must fail)")
     ap.add_argument("--shard", default="", metavar="I/N", help="only every N-th benchmark, starting with the I-th (from 0): CI splits the gate across machines")
     ap.add_argument("--heldout", action="store_true", help="the held-out set (bench/heldout/) instead of the corpus: never used for tuning, measured at every 0.4 release")
@@ -448,6 +457,11 @@ def main() -> int:
         return noise(benches, a.runs, a.noise)
     if a.gate:
         return gate(benches, Path(a.gate), a.runs, a.inject)
+    if a.settle:
+        if not a.names:
+            print("error: --settle needs the benchmarks to time", file=sys.stderr)
+            return 2
+        return settle(benches, Path(a.settle), a.runs, dict(kv.split("=", 1) for kv in a.new_env.split()))
     if a.heldout:
         failures: list = []
         rounds: dict = {}
@@ -1208,11 +1222,84 @@ def gate(benches, old: Path, runs: int, inject: bool) -> int:
         lines.append(f"Noise? (over the tolerance in wall time only, not failing): {', '.join(noisy)}.")
     if faster:
         lines.append(f"Faster: {', '.join(faster)}.")
+    # a wall-time move the counts do not confirm, or a system with no
+    # counts: settled, when it matters, on a machine of its own
+    moved = sorted({x.split(" (")[0] for x in noisy + ([] if USE_PERF else failed)})
+    if moved and not inject:
+        lines.append(f"To settle these by wall time on a machine of its own (aws-settle.yml): a line `<commit after> <commit before> {','.join(moved)}` (full ids) in .github/aws-settle.request, merged into dev.")
     if not failed and not faster and not noisy:
         lines.append("Every benchmark is within its tolerance.")
     (HERE / "gate.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n" + "\n".join(lines))
     return 1 if failed else 0
+
+
+# A settled move: the median new/old of a benchmark's rounds outside
+# 1 ± SETTLE_TIE, its whole 95% confidence interval on that side too.
+# Below that, on a machine of its own, the two are a tie.
+SETTLE_TIE = 0.01
+
+
+def settle(benches, old: Path, runs: int, new_env: dict | None = None) -> int:
+    """A tie of the gate (instructions within COUNT_TOL, wall time moved on
+    one system) settled by wall time: each benchmark built with the mimic
+    at `old` and as built here, both checked, then timed in turns on one
+    core (time_turns: the order turning each round) for at least `runs`
+    rounds and SPAN seconds a side; each one's median new/old over the
+    rounds with its 95% confidence interval (stats). Meant for a machine
+    doing nothing else (aws-settle.yml). `new_env`: settings for building
+    the side after (a switch compared with the same compiler on both
+    sides). Writes bench/settle.md; 1 when a
+    benchmark is slower beyond the interval, else 0."""
+    new = Path(mimic_exe())
+    if not old.exists():
+        print(f"error: no mimic at {old}", file=sys.stderr)
+        return 2
+    cpu, _ = machine()
+    what = f" (after: {' '.join(f'{k}={v}' for k, v in new_env.items())})" if new_env else ""
+    lines = [f"## Wall time settling ({platform_id()}, {cpu}, one core){what}", "", f"Each benchmark timed in turns with the compiler before and after, at least {runs} rounds and {SPAN:g} s a side; the median of after/before over the rounds and its 95% confidence interval. Slower or faster: the median beyond ±{SETTLE_TIE * 100:g}% and the whole interval on that side; otherwise a tie.", "", "| Benchmark | Rounds | Before (median) | After (median) | After/before | 95% interval | |", "|---|---|---|---|---|---|---|"]
+    rounds: dict = {}
+    slower, faster = [], []
+    for b in benches:
+        if not (b / "main.mim").exists() or (b / "load").is_dir():
+            lines.append(f"| {b.name} | | | | | | not settled here (no program, or a server) |")
+            continue
+        print(f"  {b.name}", flush=True)
+        expected = (b / "expected.txt").read_text(encoding="utf-8").strip()
+        src = b / "main.mim"
+        try:
+            exes = {"old": build_with(old, src, {}, "old"), "new": build_with(new, src, new_env or {}, "new")}
+            for exe in exes.values():
+                check_run(exe, ONE_CORE, expected)
+        except RuntimeError as e:
+            lines.append(f"| {b.name} | | | | | | {str(e).strip().splitlines()[0][:120]} |")
+            continue
+        got: list = []
+        time_turns({k: (exe, ONE_CORE) for k, exe in exes.items()}, runs, rounds=got)
+        rounds[b.name] = got
+        per, _ = stats({b.name: got}, "new", "old")
+        if b.name not in per:
+            lines.append(f"| {b.name} | | | | | | no times |")
+            continue
+        n, med, lo, hi = per[b.name]
+        t_old = median([r["old"] for r in got if "old" in r])
+        t_new = median([r["new"] for r in got if "new" in r])
+        if med > 1 + SETTLE_TIE and lo > 1:
+            verdict = "**slower**"
+            slower.append(b.name)
+        elif med < 1 - SETTLE_TIE and hi < 1:
+            verdict = "faster"
+            faster.append(b.name)
+        else:
+            verdict = "tie"
+        lines.append(f"| {b.name} | {n} | {t_old:.4f} s | {t_new:.4f} s | {(med - 1) * 100:+.2f}% | {(lo - 1) * 100:+.2f}% … {(hi - 1) * 100:+.2f}% | {verdict} |")
+    lines.append("")
+    lines.append(f"**Slower:** {', '.join(slower)}." if slower else "Nothing slower.")
+    if faster:
+        lines.append(f"Faster: {', '.join(faster)}.")
+    (HERE / "settle.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n" + "\n".join(lines))
+    return 1 if slower else 0
 
 
 def noise(benches, runs: int, times: int) -> int:

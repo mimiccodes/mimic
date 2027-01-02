@@ -16,7 +16,7 @@ use crate::{FnKind, Program};
 use mimic_syntax::ast::*;
 use mimic_syntax::glyphs::Prim;
 use mimic_syntax::Span;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 /// Glyphs that parse, format and have manual pages, but whose meaning is
 /// still to come in 0.4.5: `mimic check` refuses them (E0203).
@@ -32,13 +32,13 @@ fn core(p: Prim) -> bool {
 
 /// The expressions whose types decide a rewrite: a glyph's two first
 /// arguments, an index and what it indexes, an assignment's index and value.
-fn wanted(d: &FnDecl) -> IdSet<usize> {
-    fn assigns(b: &Block, want: &mut IdSet<usize>) {
+fn wanted(d: &FnDecl) -> IdMap<usize, Span> {
+    fn assigns(b: &Block, want: &mut IdMap<usize, Span>) {
         for s in &b.stmts {
             match s {
                 Stmt::Assign { index: Some(i), value, .. } => {
-                    want.insert(id(i));
-                    want.insert(id(value));
+                    want.insert(id(i), i.span);
+                    want.insert(id(value), value.span);
                 }
                 Stmt::While { body, .. } => assigns(body, want),
                 Stmt::LetElse { els, .. } => assigns(els, want),
@@ -46,17 +46,17 @@ fn wanted(d: &FnDecl) -> IdSet<usize> {
             }
         }
     }
-    let mut want = IdSet::default();
+    let mut want = IdMap::default();
     {
         assigns(&d.body, &mut want);
         let mut on_expr = |e: &Expr| match &e.kind {
-            ExprKind::Prim { prim, args } if core(*prim) || *prim == Prim::Transpose => want.extend(args.iter().map(id)),
+            ExprKind::Prim { prim, args } if core(*prim) || *prim == Prim::Transpose => want.extend(args.iter().map(|a| (id(a), a.span))),
             ExprKind::Index { base, index } => {
-                want.insert(id(&**base));
-                want.insert(id(&**index));
+                want.insert(id(&**base), base.span);
+                want.insert(id(&**index), index.span);
             }
             // concat(a, b, axis: k)
-            ExprKind::Call { callee, args } if is_concat_axis(callee) => want.extend(args.iter().map(id)),
+            ExprKind::Call { callee, args } if is_concat_axis(callee) => want.extend(args.iter().map(|a| (id(a), a.span))),
             ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Arms { body: b, .. } => assigns(b, &mut want),
             ExprKind::If { then, .. } => assigns(then, &mut want),
             _ => {}
@@ -104,6 +104,14 @@ fn index_parts(d: &FnDecl) -> (IdSet<usize>, IdSet<usize>) {
 /// found (every specialisation of a function: where they disagree, the
 /// generic form, which works for any).
 pub fn lower(p: &mut Program, info: &TypeInfo) {
+    // What the rewrites before the last one replace stays allocated until
+    // that one has read the types: `info` has them by address ([`id`]),
+    // and an expression made at the address of one freed took the freed
+    // one's type (a swizzle's new index typed as the list it indexed: a
+    // gather, and the function compiled the slow way, in some builds only,
+    // as the heap gave the freed block back or not: 4 builds in 30 on
+    // Windows)
+    let mut kept: Vec<ExprKind> = Vec::new();
     // color literals where four floats are declared: floats ÷ 255
     if !info.colors.is_empty() {
         for f in &mut p.fns {
@@ -112,19 +120,20 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
                 if let Some(&wide) = info.colors.get(&id(e))
                     && let Some(c) = color_of(e)
                 {
-                    *e = color_floats(c, if wide { "f64" } else { "f32" }, e.span);
+                    let floats = color_floats(c, if wide { "f64" } else { "f32" }, e.span);
+                    kept.push(std::mem::replace(e, floats).kind);
                 }
             });
         }
     }
     // first, as they move only expressions no later rewrite asks for
-    small_vectors(p, info);
+    small_vectors(p, info, &mut kept);
     // (each function's, on all threads)
-    let wants: Vec<IdSet<usize>> = mimic_syntax::par::map(&p.fns, |_, f| match &f.kind {
+    let wants: Vec<IdMap<usize, Span>> = mimic_syntax::par::map(&p.fns, |_, f| match &f.kind {
         FnKind::User(d) => wanted(d),
-        _ => IdSet::default(),
+        _ => IdMap::default(),
     });
-    if wants.iter().all(HashSet::is_empty) {
+    if wants.iter().all(HashMap::is_empty) {
         return;
     }
     // the specialisations of each function (a function's expressions are
@@ -163,13 +172,16 @@ pub fn lower(p: &mut Program, info: &TypeInfo) {
         let indexed = if want.is_empty() { Default::default() } else { index_parts(d) };
         let mut tys: IdMap<usize, Ty> = IdMap::default();
         for s in &specs[fi] {
-            for k in want {
+            for k in want.keys() {
                 if let Some(&t) = s.exprs.get(k) {
                     join(&indexed, &mut tys, *k, t);
                 }
             }
         }
-        let ty = |e: &Expr| tys.get(&id(e)).copied().unwrap_or(Ty::Dyn);
+        // (an expression the rewrites below make, at the address of one
+        // they freed, is not the one typed there: one of the same place
+        // in the source only, as an expression rewritten where it stands)
+        let ty = |e: &Expr| if want.get(&id(e)) == Some(&e.span) { tys.get(&id(e)).copied().unwrap_or(Ty::Dyn) } else { Ty::Dyn };
         for x in d.requires.iter_mut().chain(d.ensures.iter_mut()) {
             x.walk_mut(&mut |e| {
                 if !crate::glyph_runs::expr(e, &ty) {
@@ -365,7 +377,7 @@ fn concat_columns(e: &mut Expr, ty: &dyn Fn(&Expr) -> Ty) -> bool {
 /// Swizzles (`v.zyx`, `v.xy = w`) as indices, and the arguments of `ui::`
 /// functions given as before 0.4.7 (a color as text, a size as a number)
 /// converted (see [`crate::types::UiArg`]).
-fn small_vectors(p: &mut Program, info: &TypeInfo) {
+fn small_vectors(p: &mut Program, info: &TypeInfo, kept: &mut Vec<ExprKind>) {
     // (each function's, on all threads)
     let wants = mimic_syntax::par::map(&p.fns, |_, f| {
         let mut want = Vec::new();
@@ -402,7 +414,7 @@ fn small_vectors(p: &mut Program, info: &TypeInfo) {
     let mut fresh = 0usize;
     for f in p.fns.iter_mut().filter(|_| !lists.is_empty()) {
         let FnKind::User(d) = &mut f.kind else { continue };
-        d.body.walk_mut(&mut |e| swizzles(e, &lists, &mut fresh));
+        d.body.walk_mut(&mut |e| swizzles(e, &lists, &mut fresh, kept));
     }
     if !info.ui_args.is_empty() {
         for fid in 0..p.fns.len() {
@@ -458,8 +470,9 @@ fn small_vectors(p: &mut Program, info: &TypeInfo) {
 /// `v.zyx` as `[v[2] v[1] v[0]]` and `{ v with xy: w }` as
 /// `put(put(v, 0, w[0]), 1, w[1])`, on a list of numbers (`lists`: what a
 /// swizzle reads, its elements' type when known). Indices written as
-/// numbers: on a short list in registers, the elements themselves.
-fn swizzles(e: &mut Expr, lists: &IdMap<usize, Option<El>>, fresh: &mut usize) {
+/// numbers: on a short list in registers, the elements themselves. What
+/// it replaces goes to `kept` (see [`lower`]).
+fn swizzles(e: &mut Expr, lists: &IdMap<usize, Option<El>>, fresh: &mut usize, kept: &mut Vec<ExprKind>) {
     let span = e.span;
     let path = |n: &str| Expr { kind: ExprKind::Path(vec![n.to_string()]), span };
     let int = |i: usize| Expr { kind: ExprKind::Int(i as i64), span };
@@ -481,7 +494,7 @@ fn swizzles(e: &mut Expr, lists: &IdMap<usize, Option<El>>, fresh: &mut usize) {
             let el = *el;
             let base = std::mem::replace(&mut **base, int(0));
             if ix.len() == 1 {
-                e.kind = ExprKind::Index { base: Box::new(base), index: Box::new(int(ix[0])) };
+                kept.push(std::mem::replace(&mut e.kind, ExprKind::Index { base: Box::new(base), index: Box::new(int(ix[0])) }));
                 return;
             }
             let mut lets = Vec::new();
@@ -499,7 +512,7 @@ fn swizzles(e: &mut Expr, lists: &IdMap<usize, Option<El>>, fresh: &mut usize) {
                 }
                 _ => list,
             };
-            e.kind = if lets.is_empty() { tail.kind } else { ExprKind::Block(Block { stmts: lets, tail: Some(Box::new(tail)), span }) };
+            kept.push(std::mem::replace(&mut e.kind, if lets.is_empty() { tail.kind } else { ExprKind::Block(Block { stmts: lets, tail: Some(Box::new(tail)), span }) }));
         }
         ExprKind::With { base, fields } => {
             if !lists.contains_key(&id(&**base)) || !fields.iter().all(|(f, _, _)| swizzle(f).is_some()) {
@@ -508,16 +521,17 @@ fn swizzles(e: &mut Expr, lists: &IdMap<usize, Option<El>>, fresh: &mut usize) {
             let base = std::mem::replace(&mut **base, int(0));
             let mut lets = Vec::new();
             let mut out = name(base, "b", &mut lets, fresh);
-            for (f, v, _) in std::mem::take(fields) {
-                let ix = swizzle(&f).unwrap_or_default();
-                let v = if ix.len() == 1 { v } else { name(v, "v", &mut lets, fresh) };
+            // (copies: the fields stay where they were typed, in `kept`)
+            for (f, v, _) in fields.iter() {
+                let ix = swizzle(f).unwrap_or_default();
+                let v = if ix.len() == 1 { v.clone() } else { name(v.clone(), "v", &mut lets, fresh) };
                 for (k, &i) in ix.iter().enumerate() {
                     let x = if ix.len() == 1 { v.clone() } else { at(&v, k) };
                     let put = path("put");
                     out = Expr { kind: ExprKind::Call { callee: Box::new(put), args: vec![out, int(i), x] }, span };
                 }
             }
-            e.kind = if lets.is_empty() { out.kind } else { ExprKind::Block(Block { stmts: lets, tail: Some(Box::new(out)), span }) };
+            kept.push(std::mem::replace(&mut e.kind, if lets.is_empty() { out.kind } else { ExprKind::Block(Block { stmts: lets, tail: Some(Box::new(out)), span }) }));
         }
         _ => {}
     }

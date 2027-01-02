@@ -1153,7 +1153,8 @@ pub(crate) fn binary(op: BinOp, a: Option<Range>, b: Option<Range>) -> Option<Ra
             if bl < 1 || bh > 63 {
                 return None;
             }
-            Some((0, i64::MAX >> bl))
+            // the top bits filled with zeros: at most u64::MAX >> k
+            Some((0, (u64::MAX >> bl) as i64))
         }
         Shr | UShr => {
             let ((al, ah), (bl, bh)) = (a?, b?);
@@ -1203,7 +1204,8 @@ mod tests {
         assert_eq!(binary(Min, binary(Max, Some((0, 0)), None), Some((99, 99))), Some((0, 99)));
         assert_eq!(binary(Mul, binary(Max, Some((0, 0)), None), Some((2, 2))), None);
         assert_eq!(binary(Mul, Some((i64::MAX, i64::MAX)), Some((2, 2))), None);
-        assert_eq!(binary(UShr, None, Some((1, 1))), Some((0, i64::MAX >> 1)));
+        assert_eq!(binary(UShr, None, Some((1, 1))), Some((0, i64::MAX)));
+        assert_eq!(binary(UShr, Some((-1, -1)), Some((62, 62))), Some((0, 3)));
     }
 
     #[test]
