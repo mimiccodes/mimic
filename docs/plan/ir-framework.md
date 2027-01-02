@@ -156,10 +156,12 @@ One arena per function, every part of it an array indexed by a number:
    * **3b**: the leaves the code generator knows whatever the path (what
      a call gives, `call_range`; the numbers of a list a parameter, a
      field, a call or a literal is, elems.rs) asked by the engine through
-     `facts::Leaves`, and a tuple's parts read where it is made.
-   * **3b'**: the conditions of branches (`if i < n` bounds `i` in its
-     branch) and tuples as loop states; then `ir_range`'s pass and
-     `loop_ranges`' patterns go, the tables being the engine's.
+     `facts::Leaves`; a tuple's parts read where it is made; and the tests
+     of `if`s: a number read in a branch is narrowed by the comparisons
+     deciding it (`if i < n { … }`: `i` below `n`'s largest value there).
+   * **3b'**: tuples as loop states, a loop's `done` test bounding its
+     state in the step; then `ir_range`'s pass and `loop_ranges`' patterns
+     go, the tables being the engine's.
    * **3c**: escape as a lattice over the same engine (slice 1's rules).
    * **3d**: aliasing (a union–find) and mutability; **3e**: ownership as
      facts, `own`'s rewrite reading them.

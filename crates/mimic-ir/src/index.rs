@@ -70,6 +70,12 @@ pub struct Index<'f> {
     pub insts: Vec<&'f Inst>,
     /// The region each instruction is in.
     pub region_of: Vec<RegionId>,
+    /// The number after the last instruction inside each instruction's
+    /// regions: `k + 1 .. ends[k]` are the instructions inside `k`.
+    pub ends: Vec<InstId>,
+    /// The regions inside each instruction: an `if`'s branches (then,
+    /// else), a loop's `done` ([`NONE`] when it has none) and step.
+    pub inner: Vec<[RegionId; 2]>,
     /// Each region by its number.
     pub regions: Vec<RegionInfo<'f>>,
     /// The instruction defining each value ([`NONE`]: a value no instruction
@@ -85,7 +91,7 @@ impl<'f> Index<'f> {
     /// The index of the function whose body is `body` and which numbers
     /// `values` values.
     pub fn new(body: &'f Region, values: u32) -> Index<'f> {
-        let mut ix = Index { insts: Vec::new(), region_of: Vec::new(), regions: Vec::new(), def: vec![NONE; values as usize], at: Vec::new(), users: Vec::new() };
+        let mut ix = Index { insts: Vec::new(), region_of: Vec::new(), ends: Vec::new(), inner: Vec::new(), regions: Vec::new(), def: vec![NONE; values as usize], at: Vec::new(), users: Vec::new() };
         // (each read as (value, reader), in the walk's order: a region's
         // result at its start, before its first instruction; then placed
         // by value, keeping that order)
@@ -125,6 +131,8 @@ impl<'f> Index<'f> {
             let me = self.insts.len() as InstId;
             self.insts.push(i);
             self.region_of.push(id);
+            self.ends.push(me + 1);
+            self.inner.push([NONE, NONE]);
             self.define(i.dst, me);
             if let Op::Loop { var, index, .. } = &i.op {
                 self.define(*var, me);
@@ -135,17 +143,22 @@ impl<'f> Index<'f> {
             i.op.each_operand(&mut |v| reads.push((v.0, User::Inst(me))));
             match &i.op {
                 Op::If { then, els, .. } => {
+                    self.inner[me as usize][0] = self.regions.len() as RegionId;
                     self.walk(then, me, Kind::Then, reads);
+                    self.inner[me as usize][1] = self.regions.len() as RegionId;
                     self.walk(els, me, Kind::Else, reads);
                 }
                 Op::Loop { done, step, .. } => {
                     if let Some(d) = done {
+                        self.inner[me as usize][0] = self.regions.len() as RegionId;
                         self.walk(d, me, Kind::Done, reads);
                     }
+                    self.inner[me as usize][1] = self.regions.len() as RegionId;
                     self.walk(step, me, Kind::Step, reads);
                 }
                 _ => {}
             }
+            self.ends[me as usize] = self.insts.len() as InstId;
         }
     }
 
@@ -352,6 +365,8 @@ mod tests {
         assert_eq!(ix.regions.len(), 3);
         assert_eq!(ix.def(Val(3)), 3);
         assert_eq!(ix.region_of[3], 1);
+        assert_eq!((ix.ends[2], ix.ends[3]), (4, 4));
+        assert_eq!(ix.inner[2], [1, 2]);
         assert_eq!(ix.regions[1].kind, Kind::Then);
         assert_eq!(ix.regions[2].kind, Kind::Else);
         assert_eq!(ix.regions[2].owner, 2);

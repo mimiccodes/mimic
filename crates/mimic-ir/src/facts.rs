@@ -242,6 +242,91 @@ impl Solver<'_, '_> {
         self.facts.get(v.0 as usize).copied().unwrap_or(Fact::Top)
     }
 
+    /// `v`'s fact where region `g` reads it: narrowed by the tests of the
+    /// `if`s whose branches hold `g` (`if i < n { … }`: `i` below `n`'s
+    /// largest value there).
+    fn get_in(&self, v: Val, mut g: crate::index::RegionId) -> Fact {
+        let mut f = self.get(v);
+        loop {
+            let info = &self.ix.regions[g as usize];
+            if info.owner == NONE {
+                return f;
+            }
+            let owner = self.ix.insts[info.owner as usize];
+            if let (Op::If { cond, .. }, Kind::Then | Kind::Else) = (&owner.op, info.kind) {
+                f = self.narrow(f, v, *cond, info.kind == Kind::Then);
+            }
+            g = self.ix.region_of[info.owner as usize];
+        }
+    }
+
+    /// `f`, the fact of `v`, where the test `cond` is `holds`.
+    fn narrow(&self, f: Fact, v: Val, cond: Val, holds: bool) -> Fact {
+        let Some(d) = self.ix.insts.get(self.ix.def(cond) as usize) else { return f };
+        let Op::Bin(op, a, b) = d.op else { return f };
+        // (an i64: made so, or a counted loop's index)
+        let num = |x: Val| {
+            self.ix.insts.get(self.ix.def(x) as usize).is_some_and(|i| match &i.op {
+                Op::Loop { index: Some(n), .. } if *n == x => true,
+                Op::Loop { var, .. } if *var == x => i.ty == Ty::I64,
+                _ => i.dst == x && i.ty == Ty::I64,
+            })
+        };
+        if d.dst != cond || !num(a) || !num(b) {
+            return f;
+        }
+        use BinOp::*;
+        // (as `v op other`)
+        let (op, other) = match op {
+            _ if a == v && b != v => (op, b),
+            Lt | Le | Gt | Ge | Eq | Ne if b == v && a != v => (
+                match op {
+                    Lt => Gt,
+                    Le => Ge,
+                    Gt => Lt,
+                    Ge => Le,
+                    x => x,
+                },
+                a,
+            ),
+            _ => return f,
+        };
+        let op = match (op, holds) {
+            (_, true) => op,
+            (Lt, false) => Ge,
+            (Le, false) => Gt,
+            (Gt, false) => Le,
+            (Ge, false) => Lt,
+            (Eq, false) => Ne,
+            (Ne, false) => Eq,
+            _ => return f,
+        };
+        // (the other side not reached yet: nothing reaches here yet either)
+        let (clo, chi) = match self.get(other) {
+            Fact::Is(lo, hi) => (lo, hi),
+            Fact::Bot => return Fact::Bot,
+            Fact::Top => return f,
+        };
+        let (lo, hi) = match f {
+            Fact::Bot => return f,
+            Fact::Is(lo, hi) => (lo, hi),
+            Fact::Top => (i64::MIN, i64::MAX),
+        };
+        let (lo, hi) = match op {
+            Lt => (lo, hi.min(chi.saturating_sub(1))),
+            Le => (lo, hi.min(chi)),
+            Gt => (lo.max(clo.saturating_add(1)), hi),
+            Ge => (lo.max(clo), hi),
+            Eq => (lo.max(clo), hi.min(chi)),
+            _ => return f,
+        };
+        match (lo, hi) {
+            _ if lo > hi => Fact::Bot,
+            (i64::MIN, i64::MAX) => Fact::Top,
+            _ => Fact::Is(lo, hi),
+        }
+    }
+
     /// Sets `v`'s fact; its readers queued when it changed (an `if` or a
     /// loop whose region gives it, too).
     fn set(&mut self, v: Val, fact: Fact) {
@@ -262,6 +347,22 @@ impl Solver<'_, '_> {
                         }
                     }
                 }
+                // (a test of it: what the branches of the `if`s it decides
+                // read, narrowed by it)
+                User::Inst(k) if matches!(self.ix.insts[k as usize].op, Op::Bin(..)) && self.ix.insts[k as usize].ty == Ty::Bool => {
+                    self.push(k);
+                    let c = self.ix.insts[k as usize].dst;
+                    for &w in self.ix.users(c) {
+                        if let User::Inst(j) = w
+                            && matches!(self.ix.insts[j as usize].op, Op::If { .. })
+                        {
+                            self.push(j);
+                            for x in j + 1..self.ix.ends[j as usize] {
+                                self.push(x);
+                            }
+                        }
+                    }
+                }
                 User::Inst(k) => self.push(k),
                 User::Result(g) => {
                     let info = &self.ix.regions[g as usize];
@@ -275,6 +376,7 @@ impl Solver<'_, '_> {
 
     fn visit(&mut self, k: u32) {
         let i = self.ix.insts[k as usize];
+        let here = self.ix.region_of[k as usize];
         let num = i.ty == Ty::I64;
         let fact = match &i.op {
             Op::Loop { init, var, count, index, step, .. } => {
@@ -302,17 +404,18 @@ impl Solver<'_, '_> {
             }
             _ if !num => Fact::Top,
             Op::Int(n) => Fact::Is(*n, *n),
-            Op::Bin(o, a, b) => match (self.get(*a), self.get(*b)) {
+            Op::Bin(o, a, b) => match (self.get_in(*a, here), self.get_in(*b, here)) {
                 (Fact::Bot, _) | (_, Fact::Bot) => Fact::Bot,
                 (x, y) => Fact::of(binary(*o, x.range(), y.range())),
             },
-            Op::Un(UnOp::Neg, a) => match self.get(*a) {
+            Op::Un(UnOp::Neg, a) => match self.get_in(*a, here) {
                 Fact::Is(lo, hi) => Fact::of(hi.checked_neg().zip(lo.checked_neg())),
                 x => x,
             },
             Op::If { then, els, .. } => {
-                let side = |r: Option<Val>| r.map_or(Fact::Bot, |v| self.get(v));
-                side(then.result).join(side(els.result))
+                let [t, e] = self.ix.inner[k as usize];
+                let side = |r: Option<Val>, g| r.map_or(Fact::Bot, |v| self.get_in(v, g));
+                side(then.result, t).join(side(els.result, e))
             }
             // a part of a tuple made here
             Op::Get(t, p) => match self.ix.insts.get(self.ix.def(*t) as usize).map(|d| &d.op) {
@@ -320,7 +423,7 @@ impl Solver<'_, '_> {
                 _ => Fact::Top,
             },
             Op::Call { callee, args, .. } => {
-                let rs: Vec<Fact> = args.iter().map(|a| self.get(*a)).collect();
+                let rs: Vec<Fact> = args.iter().map(|a| self.get_in(*a, here)).collect();
                 if rs.contains(&Fact::Bot) {
                     Fact::Bot
                 } else {
@@ -374,6 +477,22 @@ mod tests {
         assert_eq!(r.of(Val(3)), Some((7, 8)));
         assert_eq!(r.of(Val(5)), Some((7, 8)));
         assert_eq!(Ranges::new(&f, &mut NoLeaves).of(Val(5)), None);
+    }
+
+    #[test]
+    fn a_test_narrows_its_branches() {
+        // %5 = if %2 < %3 { %2 } else { %3 - 1 } with %2 anything, %3 = 10:
+        // below 10 either way; %6 = %2 + 0 in the branch: up to 9 there
+        let zero = inst(7, Ty::I64, Op::Int(0));
+        let add = inst(6, Ty::I64, Op::Bin(BinOp::Add, Val(2), Val(7)));
+        let then = Region { insts: vec![zero, add], result: Some(Val(2)) };
+        let els = Region { insts: vec![inst(8, Ty::I64, Op::Int(1)), inst(9, Ty::I64, Op::Bin(BinOp::Sub, Val(3), Val(8)))], result: Some(Val(9)) };
+        let call = Op::Call { site: 0, callee: 0, args: vec![], takes: vec![], moves: vec![], ctx: 0, views: Vec::new() };
+        let f = func(vec![inst(2, Ty::I64, call), inst(4, Ty::Bool, Op::Bin(BinOp::Lt, Val(2), Val(3))), inst(5, Ty::I64, Op::If { cond: Val(4), then, els }), inst(3, Ty::I64, Op::Int(10))], 5);
+        let r = Ranges::new(&f, &mut NoLeaves);
+        assert_eq!(r.of(Val(2)), None);
+        assert_eq!(r.of(Val(6)), Some((i64::MIN, 9)));
+        assert_eq!(r.of(Val(5)), Some((i64::MIN, 9)));
     }
 
     #[test]
