@@ -443,6 +443,28 @@ enum Ch<'ctx> {
     AppendU8(Vec<IntValue<'ctx>>, Option<IntValue<'ctx>>),
 }
 
+/// The leaves of the IR's facts (mimic_ir::facts) the code generator
+/// knows whatever the path: what a call gives (range.rs `call_range`), and
+/// the numbers of a list of i64 a parameter, a field, a call or a literal
+/// is (elems.rs, as `ir_elems_of`).
+struct Leaves<'a, 'ctx, 'b>(&'a Cg<'ctx, 'b>);
+
+impl mimic_ir::facts::Leaves for Leaves<'_, '_, '_> {
+    fn call(&mut self, callee: mimic_check::FnId, args: &[Option<crate::range::Range>]) -> Option<crate::range::Range> {
+        self.0.call_range(callee, args, crate::range::DEPTH)
+    }
+
+    fn elems(&mut self, def: &mimic_ir::Inst) -> Option<crate::range::Range> {
+        if !matches!(def.ty, mimic_ir::Ty::List(mimic_check::types::Ty::Arr(El::I64, _))) {
+            return None;
+        }
+        match &def.op {
+            Op::Param(_) | Op::Take(_) | Op::Field { .. } | Op::Call { .. } | Op::Embed { .. } => self.0.ir_elems_of(&def.op),
+            _ => None,
+        }
+    }
+}
+
 /// What two ranges of the same number say together: both hold, so their
 /// overlap does. (None left, in code that cannot run: the first.)
 fn meet(a: Option<crate::range::Range>, b: Option<crate::range::Range>) -> Option<crate::range::Range> {
@@ -658,7 +680,8 @@ impl<'ctx> Cg<'ctx, '_> {
         let saved_unmade = (std::mem::take(&mut self.ir_seeds), std::mem::take(&mut self.ir_unmade));
         let saved_inl = std::mem::replace(&mut self.ir_inlined, f.inlined.clone());
         let saved_loops = std::mem::take(&mut self.ir_loops);
-        let saved_facts = std::mem::replace(&mut self.ir_facts, mimic_ir::facts::on().then(|| mimic_ir::facts::Ranges::new(f)));
+        let facts = mimic_ir::facts::on().then(|| mimic_ir::facts::Ranges::new(f, &mut Leaves(self)));
+        let saved_facts = std::mem::replace(&mut self.ir_facts, facts);
         // a list parameter kept in registers through calls of itself (regs.rs)
         let r = (|| {
             self.regs_param = self.cur_key.clone().filter(|_| self.bview_mode.is_none()).and_then(|k| self.regs_choose(f, &k));

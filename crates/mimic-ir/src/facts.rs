@@ -169,6 +169,25 @@ pub fn on() -> bool {
 /// Rounds a loop's state may change before it is widened.
 const ROUNDS: u8 = 8;
 
+/// What the engine asks of the code generator about the leaves it cannot
+/// see into: each a question only (asked again, the same answer).
+pub trait Leaves {
+    /// The range of what a call of `callee` gives, its arguments' ranges
+    /// these (`None`: not a number, or nothing known).
+    fn call(&mut self, _callee: mimic_check::FnId, _args: &[Option<Range>]) -> Option<Range> {
+        None
+    }
+    /// The range of the numbers the list `def` makes holds, where known
+    /// whatever the path (a parameter's, a field's, a call's).
+    fn elems(&mut self, _def: &crate::Inst) -> Option<Range> {
+        None
+    }
+}
+
+/// Nothing known of any leaf.
+pub struct NoLeaves;
+impl Leaves for NoLeaves {}
+
 /// The ranges of a function's numbers (see the module's text).
 pub struct Ranges {
     facts: Vec<Fact>,
@@ -182,10 +201,10 @@ impl Ranges {
 
     /// The ranges of `f`'s numbers. (Nothing known of any, where the
     /// worklist would run too long: a bound, never reached in practice.)
-    pub fn new(f: &Function) -> Ranges {
+    pub fn new(f: &Function, leaves: &mut dyn Leaves) -> Ranges {
         let ix = Index::new(&f.body, f.values);
         let n = f.values as usize;
-        let mut s = Solver { ix: &ix, facts: vec![Fact::Bot; n], rounds: vec![0; n], queue: std::collections::VecDeque::new(), waiting: crate::index::BitSet::new(ix.insts.len()) };
+        let mut s = Solver { ix: &ix, leaves, facts: vec![Fact::Bot; n], rounds: vec![0; n], queue: std::collections::VecDeque::new(), waiting: crate::index::BitSet::new(ix.insts.len()) };
         for k in 0..ix.insts.len() as u32 {
             s.push(k);
         }
@@ -204,6 +223,7 @@ impl Ranges {
 
 struct Solver<'a, 'f> {
     ix: &'a Index<'f>,
+    leaves: &'a mut dyn Leaves,
     facts: Vec<Fact>,
     /// how many times each loop's state changed
     rounds: Vec<u8>,
@@ -232,6 +252,16 @@ impl Solver<'_, '_> {
         *old = fact;
         for &u in self.ix.users(v) {
             match u {
+                // (a tuple made of it: what reads the tuple's parts too)
+                User::Inst(k) if matches!(self.ix.insts[k as usize].op, Op::Make(_)) => {
+                    self.push(k);
+                    let t = self.ix.insts[k as usize].dst;
+                    for &w in self.ix.users(t) {
+                        if let User::Inst(j) = w {
+                            self.push(j);
+                        }
+                    }
+                }
                 User::Inst(k) => self.push(k),
                 User::Result(g) => {
                     let info = &self.ix.regions[g as usize];
@@ -284,6 +314,25 @@ impl Solver<'_, '_> {
                 let side = |r: Option<Val>| r.map_or(Fact::Bot, |v| self.get(v));
                 side(then.result).join(side(els.result))
             }
+            // a part of a tuple made here
+            Op::Get(t, p) => match self.ix.insts.get(self.ix.def(*t) as usize).map(|d| &d.op) {
+                Some(Op::Make(xs)) if self.ix.insts[self.ix.def(*t) as usize].dst == *t => xs.get(*p as usize).map_or(Fact::Top, |x| self.get(*x)),
+                _ => Fact::Top,
+            },
+            Op::Call { callee, args, .. } => {
+                let rs: Vec<Fact> = args.iter().map(|a| self.get(*a)).collect();
+                if rs.contains(&Fact::Bot) {
+                    Fact::Bot
+                } else {
+                    let rs: Vec<Option<Range>> = rs.iter().map(|r| r.range()).collect();
+                    Fact::of(self.leaves.call(*callee, &rs))
+                }
+            }
+            // an element of a list whose numbers' range is known
+            Op::Index(l, ..) => match self.ix.insts.get(self.ix.def(*l) as usize) {
+                Some(d) if d.dst == *l => Fact::of(self.leaves.elems(d)),
+                _ => Fact::Top,
+            },
             _ => Fact::Top,
         };
         self.set(i.dst, fact);
@@ -311,12 +360,29 @@ mod tests {
     }
 
     #[test]
+    fn leaves_and_tuples_parts() {
+        struct Calls;
+        impl Leaves for Calls {
+            fn call(&mut self, _: mimic_check::FnId, args: &[Option<Range>]) -> Option<Range> {
+                args.first().copied().flatten().map(|(a, b)| (a, b + 1))
+            }
+        }
+        // %3 = f(%2); %4 = (%1, %3); %5 = %4.1; %2 = 7 (made after: queued again)
+        let call = Op::Call { site: 0, callee: 0, args: vec![Val(2)], takes: vec![false], moves: vec![false], ctx: 0, views: Vec::new() };
+        let f = func(vec![inst(1, Ty::I64, Op::Int(1)), inst(3, Ty::I64, call), inst(4, Ty::Agg(0), Op::Make(vec![Val(1), Val(3)])), inst(5, Ty::I64, Op::Get(Val(4), 1)), inst(2, Ty::I64, Op::Int(7))], 5);
+        let r = Ranges::new(&f, &mut Calls);
+        assert_eq!(r.of(Val(3)), Some((7, 8)));
+        assert_eq!(r.of(Val(5)), Some((7, 8)));
+        assert_eq!(Ranges::new(&f, &mut NoLeaves).of(Val(5)), None);
+    }
+
+    #[test]
     fn an_if_gives_either_branch() {
         // %2 = if %0 { %3 = 1 } else { %4 = 5; %5 = %4 * 2 }; %6 = %2 + 1
         let then = Region { insts: vec![inst(3, Ty::I64, Op::Int(1))], result: Some(Val(3)) };
         let els = Region { insts: vec![inst(4, Ty::I64, Op::Int(5)), inst(5, Ty::I64, Op::Bin(BinOp::Mul, Val(4), Val(4)))], result: Some(Val(5)) };
         let f = func(vec![inst(0, Ty::Bool, Op::Bool(true)), inst(2, Ty::I64, Op::If { cond: Val(0), then, els }), inst(6, Ty::I64, Op::Bin(BinOp::Add, Val(2), Val(7))), inst(7, Ty::I64, Op::Int(1))], 6);
-        let r = Ranges::new(&f);
+        let r = Ranges::new(&f, &mut NoLeaves);
         assert_eq!(r.of(Val(2)), Some((1, 25)));
         assert_eq!(r.of(Val(6)), Some((2, 26)));
         assert_eq!(r.of(Val(0)), None);
@@ -328,7 +394,7 @@ mod tests {
         let step = Region { insts: vec![inst(5, Ty::I64, Op::Int(1)), inst(6, Ty::I64, Op::Bin(BinOp::Add, Val(3), Val(5))), inst(7, Ty::I64, Op::Bin(BinOp::Mod, Val(3), Val(8))), inst(8, Ty::I64, Op::Int(8))], result: Some(Val(6)) };
         let lp = Op::Loop { init: Val(1), var: Val(3), count: Some(Val(9)), index: Some(Val(4)), done: None, step, moved: false, extra: vec![] };
         let f = func(vec![inst(1, Ty::I64, Op::Int(0)), inst(9, Ty::I64, Op::Int(10)), inst(2, Ty::I64, lp)], 2);
-        let r = Ranges::new(&f);
+        let r = Ranges::new(&f, &mut NoLeaves);
         // (widened to the limit, where `%3 + 1` wraps: nothing known of the
         // counter itself; its index and a remainder of it are known)
         assert_eq!(r.of(Val(3)), None);
@@ -344,7 +410,7 @@ mod tests {
         let step = Region { insts: vec![inst(5, Ty::I64, Op::Int(1)), inst(4, Ty::I64, Op::Bin(BinOp::Add, Val(3), Val(5))), inst(8, Ty::I64, Op::Int(4)), inst(6, Ty::I64, Op::Bin(BinOp::Mod, Val(4), Val(8)))], result: Some(Val(6)) };
         let lp = Op::Loop { init: Val(1), var: Val(3), count: Some(Val(9)), index: None, done: None, step, moved: false, extra: vec![] };
         let f = func(vec![inst(1, Ty::I64, Op::Int(0)), inst(9, Ty::I64, Op::Int(100)), inst(2, Ty::I64, lp)], 2);
-        let r = Ranges::new(&f);
+        let r = Ranges::new(&f, &mut NoLeaves);
         assert_eq!(r.of(Val(3)), Some((0, 3)));
         assert_eq!(r.of(Val(2)), Some((0, 3)));
     }
