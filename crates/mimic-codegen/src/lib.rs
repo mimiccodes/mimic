@@ -192,7 +192,7 @@ impl Kind {
 
 /// Write machine code for an optimised module (as `LLVMModuleRef`, with an
 /// `LLVMTargetMachineRef`) in parts, one object per path; how many it wrote.
-pub type SplitFn = unsafe fn(*mut std::ffi::c_void, *mut std::ffi::c_void, &[std::path::PathBuf]) -> Result<usize, String>;
+pub type SplitFn = unsafe fn(*mut std::ffi::c_void, *mut std::ffi::c_void, &[std::path::PathBuf], &str) -> Result<usize, String>;
 
 /// Machine code per function, cached (as `LLVMModuleRef`,
 /// `LLVMTargetMachineRef`, the cache's directory, the build's own for when
@@ -204,6 +204,10 @@ pub type CachedFn = unsafe fn(*mut std::ffi::c_void, *mut std::ffi::c_void, &Pat
 /// The options given to LLVM's command line, once per process (they change
 /// the machine code, so a cached object's key holds them).
 const LLVM_ARGS: [&std::ffi::CStr; 4] = [c"mimic", c"-x86-cmov-converter=false", c"-disable-cgp-select2branch", c"-aarch64-enable-global-isel-at-O=-1"];
+
+/// Loop strength reduction and the LICM that moves what it computes only
+/// for after a loop out to the loop's exit (see compile_inner).
+const LSR_PASSES: &str = "function(loop-simplify,canon-freeze,loop(loop-reduce),loop-mssa(licm<no-allowspeculation>))";
 
 /// Loop strength reduction in LLVM's code generation, as before
 /// (`MIMIC_LSR=late`), rather than in compile_inner's own passes.
@@ -1050,23 +1054,34 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         cg.module.run_passes("globaldce,ipsccp<no-func-spec>,globaldce", &tm, PassBuilderOptions::create()).s()?;
         clock.mark("unreached code dropped");
     }
-    // loop strength reduction here, on the whole module, not in code
-    // generation (LLVM's -disable-lsr, set above): it follows the order of
-    // each value's uses, which a module written in parts (64 functions or
-    // more) gets from the bitcode reader, so the same program compiled
-    // whole or in parts got other loops (coins +7.8% once it crossed 64
-    // functions). Here, as a loop pass, it sees the loops' exits in LCSSA
-    // form and drops a counter kept only for a value after the loop (its
-    // exit value computed once instead: bigfact −5.9%, rangemin −5.3% of
-    // instructions); but what it computes for an exit's phi it puts at the
-    // end of the loop's body, run every step (prefix_sum's `i % 1000` for
-    // after the loop: +5.3%). LICM then moves such work to the exit, where
-    // its only uses are (`sink` did too, but it also moved code that is in
-    // no loop, against the machine scheduler: `headers` +21%; EarlyCSE
-    // after it merged values the register allocator then kept live across
-    // prefix_sum's scan, a constant reloaded in it: +2.6%)
-    if settings.opt_level >= 1 && !late_lsr() {
-        cg.module.run_passes("function(loop-simplify,canon-freeze,loop(loop-reduce),loop-mssa(licm<no-allowspeculation>))", &tm, PassBuilderOptions::create()).s()?;
+    // loop strength reduction in the compiler's own passes, not in code
+    // generation (LLVM's -disable-lsr, set above). As a loop pass it sees
+    // the loops' exits in LCSSA form and drops a counter kept only for a
+    // value after the loop (its exit value computed once instead: bigfact
+    // −5.9%, rangemin −5.3% of instructions); but what it computes for an
+    // exit's phi it puts at the end of the loop's body, run every step
+    // (prefix_sum's `i % 1000` for after the loop: +5.3%). LICM then moves
+    // such work to the exit, where its only uses are (`sink` did too, but
+    // it also moved code that is in no loop, against the machine
+    // scheduler: `headers` +21%; EarlyCSE after it merged values the
+    // register allocator then kept live across prefix_sum's scan, a
+    // constant reloaded in it: +2.6%). A module written in parts runs it in
+    // each part, on the part's own thread (mimic_split_codegen), so a
+    // release build's time stays spread over the cores; one written whole
+    // (or `MIMIC_LSR=whole`, to compare) runs it here
+    let lsr_passes = if settings.opt_level >= 1 && !late_lsr() { LSR_PASSES } else { "" };
+    // (a failure's stub aside, fail_stub: a few instructions that never run)
+    let defined = cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0 && !f.get_name().to_bytes().starts_with(b"_mimic_at")).count();
+    // (not an instrumented one: the table of its functions' names, kept
+    // only by `llvm.used`, lost that mark in the part it went to, and the
+    // linker dropped it: a profile of nameless counts)
+    let instrumented = settings.pgo.as_ref().is_some_and(|p| p.profile.is_none());
+    // (MIMIC_SPLIT_MIN: another number, to compare a program's code made
+    // whole and in parts)
+    let in_parts = settings.split.is_some() && defined >= std::env::var("MIMIC_SPLIT_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64) && !instrumented;
+    let per_part = in_parts && !std::env::var("MIMIC_LSR").is_ok_and(|v| v == "whole");
+    if !lsr_passes.is_empty() && !per_part {
+        cg.module.run_passes(lsr_passes, &tm, PassBuilderOptions::create()).s()?;
         clock.mark("loop strength reduced");
     }
     // every function of the program at a 64-byte boundary too, as the
@@ -1102,14 +1117,6 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     // the module's own, so LLVM no longer merges them into one block, and
     // the runtime's thread pool, its variables laid out apart, ran
     // `prefix_sum` 1.5 times slower on three cores (the same instructions)
-    // (MIMIC_SPLIT_MIN: another number, to compare a program's code made
-    // whole and in parts)
-    // (a failure's stub aside, fail_stub: a few instructions that never run)
-    let defined = cg.module.get_functions().filter(|f| f.count_basic_blocks() > 0 && !f.get_name().to_bytes().starts_with(b"_mimic_at")).count();
-    // (not an instrumented one: the table of its functions' names, kept
-    // only by `llvm.used`, lost that mark in the part it went to, and the
-    // linker dropped it: a profile of nameless counts)
-    let instrumented = settings.pgo.as_ref().is_some_and(|p| p.profile.is_none());
     // (the list of objects a build linked, when they came from the cache:
     // a build reused needs them all, as the one file below)
     let listed = obj.with_extension("objs");
@@ -1139,14 +1146,13 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     }
     let _ = std::fs::remove_file(&listed);
     if let Some(split) = settings.split
-        && defined >= std::env::var("MIMIC_SPLIT_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64)
-        && !instrumented
+        && in_parts
     {
         let stem = obj.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let paths: Vec<std::path::PathBuf> = (0..MAX_PARTS).map(|k| if k == 0 { obj.to_path_buf() } else { obj.with_file_name(format!("{stem}.part{k}.o")) }).collect();
         // SAFETY: the module and target machine are live LLVM objects owned
         // by this function for the whole call
-        let n = unsafe { split(cg.module.as_mut_ptr() as *mut std::ffi::c_void, tm.as_mut_ptr() as *mut std::ffi::c_void, &paths)? };
+        let n = unsafe { split(cg.module.as_mut_ptr() as *mut std::ffi::c_void, tm.as_mut_ptr() as *mut std::ffi::c_void, &paths, if per_part { lsr_passes } else { "" })? };
         clock.mark("machine code");
         return Ok(paths[..n.max(1)].to_vec());
     }

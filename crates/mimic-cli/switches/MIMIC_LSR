@@ -1,1 +1,1 @@
-Read in: crates/mimic-codegen/src/lib.rs (late: loop strength reduction in LLVM's code generation, as before 0.4.11, rather than in the compiler's own passes before the machine code is written; for comparing the two)
+Read in: crates/mimic-codegen/src/lib.rs (late: loop strength reduction in LLVM's code generation, as before 0.4.11, rather than in the compiler's own passes; whole: those passes on the whole module before it is split into parts, rather than in each part on its own thread; for comparing them)

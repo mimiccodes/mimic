@@ -15,7 +15,7 @@ pub mod wasi;
 use std::ffi::{CString, c_char, c_int};
 
 unsafe extern "C" {
-    fn mimic_split_codegen(module: *mut std::ffi::c_void, tm: *mut std::ffi::c_void, n: c_int, threads: c_int, paths: *const *const c_char, err: *mut c_char, errlen: usize) -> c_int;
+    fn mimic_split_codegen(module: *mut std::ffi::c_void, tm: *mut std::ffi::c_void, n: c_int, threads: c_int, paths: *const *const c_char, passes: *const c_char, err: *mut c_char, errlen: usize) -> c_int;
     fn mimic_use_init_array(tm: *mut std::ffi::c_void);
     fn mimic_cached_codegen(
         module: *mut std::ffi::c_void,
@@ -374,17 +374,19 @@ pub unsafe fn cached_codegen(module: *mut std::ffi::c_void, tm: *mut std::ffi::c
 /// the paths were written (a module may split into fewer parts; a small one
 /// is one object). The parts depend on the module alone: the threads that
 /// compile them (one per core, or `MIMIC_CODEGEN_THREADS`) change nothing
-/// in the objects.
+/// in the objects. `passes` (a pass pipeline, or empty) runs on each part,
+/// on the part's thread, before its machine code.
 ///
 /// # Safety
 /// `module` must be a live LLVMModuleRef and `tm` a live
 /// LLVMTargetMachineRef, neither used elsewhere during the call.
-pub unsafe fn split_codegen(module: *mut std::ffi::c_void, tm: *mut std::ffi::c_void, paths: &[std::path::PathBuf]) -> Result<usize, String> {
+pub unsafe fn split_codegen(module: *mut std::ffi::c_void, tm: *mut std::ffi::c_void, paths: &[std::path::PathBuf], passes: &str) -> Result<usize, String> {
+    let passes = std::ffi::CString::new(passes).map_err(|e| e.to_string())?;
     let cs: Vec<std::ffi::CString> = paths.iter().map(|p| std::ffi::CString::new(p.to_string_lossy().as_bytes()).unwrap()).collect();
     let ptrs: Vec<*const c_char> = cs.iter().map(|c| c.as_ptr()).collect();
     let mut err = vec![0 as c_char; 1024];
     let threads = std::env::var("MIMIC_CODEGEN_THREADS").ok().and_then(|v| v.parse::<c_int>().ok()).unwrap_or(0);
-    let r = unsafe { mimic_split_codegen(module, tm, paths.len() as c_int, threads, ptrs.as_ptr(), err.as_mut_ptr(), err.len()) };
+    let r = unsafe { mimic_split_codegen(module, tm, paths.len() as c_int, threads, ptrs.as_ptr(), passes.as_ptr(), err.as_mut_ptr(), err.len()) };
     if r > 0 {
         let msg = unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
         return Err(format!("parallel code generation: {msg}"));

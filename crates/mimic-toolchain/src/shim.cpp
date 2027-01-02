@@ -533,7 +533,30 @@ static std::unique_ptr<llvm::Module> clone_part(const llvm::Module &M, int k, co
 // already split by up to +1.6%: which order is better is chance, so the
 // parts keep the reader's order (docs/gaps: loop strength reduction
 // follows the order of uses).
-extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref, int n, int threads, const char **paths, char *err, size_t errlen) {
+// The pipeline `passes` (the compiler's loop strength reduction) on one
+// module with its own target machine: each part's, on the part's thread.
+static std::string run_part_passes(llvm::Module &P, llvm::TargetMachine &T, const char *passes) {
+    if (!passes || !*passes)
+        return "";
+    llvm::PipelineTuningOptions PTO;
+    llvm::PassBuilder PB(&T, PTO);
+    llvm::LoopAnalysisManager LAM;
+    llvm::FunctionAnalysisManager FAM;
+    llvm::CGSCCAnalysisManager CGAM;
+    llvm::ModuleAnalysisManager MAM;
+    PB.registerModuleAnalyses(MAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerLoopAnalyses(LAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+    llvm::ModulePassManager MPM;
+    if (auto E = PB.parsePassPipeline(MPM, passes))
+        return llvm::toString(std::move(E));
+    MPM.run(P, MAM);
+    return "";
+}
+
+extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref, int n, int threads, const char **paths, const char *passes, char *err, size_t errlen) {
     llvm::Module &M = *llvm::unwrap(mod);
     llvm::TargetMachine *TM = reinterpret_cast<llvm::TargetMachine *>(tmref);
     auto emit = [](llvm::TargetMachine &T, llvm::Module &P, const char *path) -> std::string {
@@ -553,7 +576,9 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
     if (count > 1 && !tie_relative_tables(M, keep))
         count = 1;
     if (count == 1) {
-        std::string e = emit(*TM, M, paths[0]);
+        std::string e = run_part_passes(M, *TM, passes);
+        if (e.empty())
+            e = emit(*TM, M, paths[0]);
         if (!e.empty()) {
             std::snprintf(err, errlen, "%s", e.c_str());
             return 1;
@@ -618,7 +643,9 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
             std::unique_ptr<llvm::TargetMachine> T(TM->getTarget().createTargetMachine(
                 TM->getTargetTriple(), TM->getTargetCPU(), TM->getTargetFeatureString(), TM->Options,
                 TM->getRelocationModel(), TM->getCodeModel(), TM->getOptLevel()));
-            errors[(size_t)k] = emit(*T, **MOrErr, paths[k]);
+            errors[(size_t)k] = run_part_passes(**MOrErr, *T, passes);
+            if (errors[(size_t)k].empty())
+                errors[(size_t)k] = emit(*T, **MOrErr, paths[k]);
         }
     };
     unsigned cores = std::max(1u, std::thread::hardware_concurrency());
