@@ -1,1 +1,1 @@
-| Names and types interned; short names stored inline | Not done | Moved to 0.4.10 (the owner's decision of 2026-12-31); #595 left inline names to interning |
+| Names and types interned; short names stored inline | Not done | Moved to 0.4.12 (2027-01-02): measured at about 5% of checking, a rework of the syntax tree's names; the hashing the study found instead (a tenth of checking) fixed in 0.4.10 (#659) |

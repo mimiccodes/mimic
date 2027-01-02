@@ -1,0 +1,1 @@
+| `mimic profile` crashed the profiled program when the frame pointer register held -8 (the walk's bound wrapped round): once on Windows profiling `lu` (job 165051553890), every time with C code that holds it. Found by the 0.4.10 audit, 2027-01-02 | ✅ the walk's bounds cannot wrap; `profile_walks_no_frame_outside_the_stack` | **Now:** closed in 0.4.10.<br>0.4.10 |

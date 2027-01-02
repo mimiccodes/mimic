@@ -1,0 +1,1 @@
+| `coins` copies its 3-million-entry list once per coin: 744 MB allocated in 36 values, `copy_i64` 25% of its one-thread time on the Mac and 35% on Linux (the inner `evolve` starts from `s.ways` while `s` still holds it); `mimic check --copies` reports no copy, the code being on the old path | none | **Now:** open, 0.4.12.<br>2027-01-02: found by the 0.4.11 chains study |
