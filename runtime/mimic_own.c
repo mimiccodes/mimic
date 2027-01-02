@@ -253,7 +253,8 @@ void mim_par_for_timed(int64_t n, void (*f)(void *, int64_t, int64_t), void *ctx
  * parallel paths need. */
 typedef struct {
     void *key;
-    int64_t per; /* ns per 1,024 elements; 0: not known */
+    int64_t per;   /* ns per 1,024 elements; 0: not known */
+    int64_t skips; /* passes on the pool not timed since the last timed */
 } kernel_slot;
 static kernel_slot *g_kernel_tab;
 
@@ -282,6 +283,7 @@ static kernel_slot *kernel_slot_of(void *key) {
     if (s->key != key) {
         s->key = key;
         s->per = 0;
+        s->skips = 0;
     }
     return s;
 }
@@ -320,7 +322,17 @@ static void kernel_par(int64_t n, int64_t grain, mim_task f, void *ctx, int cont
         return;
     }
     int64_t per = s->per, spent;
-    if (!per || kernel_worth_sharing(per * (n / 1024) + per * (n % 1024) / 1024, nchunks)) {
+    int64_t est = per * (n / 1024) + per * (n % 1024) / 1024;
+    if (per && kernel_worth_sharing(est / 2, nchunks) && ++s->skips < 16) {
+        /* (clearly worth it: its chunks timed only every 16th pass, the
+         * clock read twice a chunk costing `floyd`'s 40 chunks of 16,384
+         * cheap elements a pass a few percent) */
+        if (contig) par_for_contig(n, grain, f, ctx);
+        else parallel_for_grain(n, grain, f, ctx);
+        return;
+    }
+    s->skips = 0;
+    if (!per || kernel_worth_sharing(est, nchunks)) {
         kernel_timed_ctx k = {f, ctx, 0};
         if (contig) par_for_contig(n, grain, kernel_timed, &k);
         else parallel_for_grain(n, grain, kernel_timed, &k);
@@ -373,9 +385,8 @@ int32_t mim_join_share(int64_t t0, int64_t done, int64_t n) {
      * growth) */
     if (spent < 5000) return 0;
     int64_t t = g_nthreads, pace = spent / done;
-    /* what the other threads save of each piece against its extra 20 ns,
-     * with a margin of two */
-    if (pace * (t - 1) < 40 * t) return 0;
+    /* what the other threads save of each piece against its extra 20 ns */
+    if (pace * (t - 1) < 20 * t) return 0;
     return each_worth_sharing(spent, done, n - done);
 }
 
