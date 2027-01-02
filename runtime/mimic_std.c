@@ -720,7 +720,9 @@ static int own_plain(const mim_val *xs) {
  * outgrew the pools at every row and took a fresh 4 KB block while the
  * last row's sat unused. (The spare's room: what growing it recorded in
  * desc, else what the allocator gave.) */
-static mim_val *spare_with_room(size_t need, size_t *room_out) {
+/* (always inlined into grow_owned, as it was before the runtime knew blocks
+ * of their own on Linux and macOS: a call at each growth of a short list) */
+static inline __attribute__((always_inline)) mim_val *spare_with_room(size_t need, size_t *room_out) {
     if (t_loop_depth <= 0) return NULL;
     for (int k = 0; k < SPARES; k++) {
         spare_t *s = &t_spare[k];

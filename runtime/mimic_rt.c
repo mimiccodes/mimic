@@ -1776,13 +1776,14 @@ static void *vm_new(size_t n) {
  * anew each time. Past VM_FRESH the heap maps and unmaps the block itself
  * anyway, so it gets a reservation, with room to grow in place. */
 #define VM_FRESH ((size_t)16 << 20)
-static void *big_malloc(size_t n) {
-    if (n >= VM_FRESH) {
-        void *p = vm_new(n);
-        if (p) return p;
-    }
-    return malloc(n);
+static __attribute__((noinline)) void *big_malloc_vm(size_t n) {
+    void *p = vm_new(n);
+    return p ? p : malloc(n);
 }
+/* (vm_new kept out of line: big_malloc inlined into grow_owned made it too
+ * big to take spare_with_room in, a call more at each growth of a short
+ * list, `levenshtein` +1.4% instructions) */
+static inline void *big_malloc(size_t n) { return n >= VM_FRESH ? big_malloc_vm(n) : malloc(n); }
 /* A reservation let go: kept in an empty place, or in place of a smaller
  * one (not by the memory check, which wants every block freed), else given
  * back to the system. */
