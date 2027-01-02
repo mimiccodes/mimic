@@ -68,3 +68,39 @@ runs (the code is made for the runner's own CPU), which hides a few KB.
 - Splitting `binop_range` by operator makes programs with a dynamic
   operator larger (22 copies of the loop), as step 1 showed for
   reductions.
+
+**Next step taken: the symbols of the parts (size-symbols).** A release
+build compiled in parts (shim.cpp, `mimic_split_codegen`) made every local
+variable a hidden global so any part could reach it. Now a variable only
+one part uses moves into that part and stays local (`one_part_locals`;
+the functions stay where `place_parts` put them), and a constant of at most
+16 bytes or a C string that several parts use, naming no other global, is
+copied into each part using it (`copied_constants`; the linker keeps one of
+equal C strings). Function symbols are all kept: crash reports and
+profiles name functions by them. `lru` on macOS: 368 → 215 symbols,
+125.2 → 124.4 KB after the first half.
+
+Measured by the probe workflow (`sizes=true`, base dev, both compilers on
+the same runner, 140 programs):
+
+| | median before | median after | programs smaller / larger |
+|---|---|---|---|
+| Linux x86-64 | 127.0 KB | 118.1 KB | 73 / 11 (at most +40 B) |
+| Windows x86-64 | 149.0 KB | 135.7 KB | 79 / 1 (+512 B) |
+| macOS arm64 | 132.5 KB | 133.2 KB | 78 / 14 (corpus −1.8%) |
+
+Hello world is one part: unchanged. On macOS a file grows by whole 16 KB
+pages: a few programs' `__TEXT` crossed a page edge (`xxhash32` +16.6 KB,
+its code the same), which moves the median there. Speed unchanged (`lru`,
+`bsearch`, `fib`, `json` on the three systems, within 2%).
+
+Left, with the evidence:
+
+- macOS segments: in `lru`, `__DATA_CONST` is a 16 KB page of the file
+  for 832 bytes (the GOT and a few constants), `__DATA` another for 376
+  bytes. Moving `__DATA_CONST` into `__DATA` saves a page in every
+  program, but the GOT then stays writable after loading. Not taken.
+- Linux: the runtime's tables of pointers, `.data.rel.ro`, 7 KB even in
+  hello world.
+- The function symbols (needed) and the runtime's generic kernels, as
+  above.
