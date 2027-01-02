@@ -14832,7 +14832,7 @@ impl<'ctx> Cg<'ctx, '_> {
         let kslot = if inline.is_some() { Some(self.entry_alloca(Ty::I64, &params[0])?) } else { None };
         // (shared out: the function as a value for the pool's calls, and
         // the clock at the start)
-        let shared = if share && f.is_some() {
+        let shared = if share {
             let fv = self.closure_value(&args[1])?;
             let fv = self.boxed(fv)?;
             let t0 = self.call_rt("mim_join_clock", &[])?.ok_or("internal compiler error: no clock")?.into_int_value();
