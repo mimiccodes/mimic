@@ -4552,6 +4552,9 @@ impl<'ctx> Cg<'ctx, '_> {
             "mim_map_typed" => ptr.fn_type(&[p, i64t], false),
             "mim_std_io_flush" => ptr.fn_type(&[], false),
             "mim_thread_count" => self.ctx.i64_type().fn_type(&[], false),
+            "mim_join_clock" => self.ctx.i64_type().fn_type(&[], false),
+            "mim_join_share" => self.ctx.i32_type().fn_type(&[i64t, i64t, i64t], false),
+            "mim_text_join_rest" => ptr.fn_type(&[p, p, p, i64t, i64t], false),
             "mim_set_in_v" => ptr.fn_type(&[p, i64t, p, p], false),
             "mim_shrink_own" | "mim_take_drop_i" => ptr.fn_type(&[p, i64t, i32t], false),
             "mim_truthy" | "mim_as_i64" | "mim_text_ascii" => self.ctx.i64_type().fn_type(&[p], false),
@@ -11888,9 +11891,25 @@ impl<'ctx> Cg<'ctx, '_> {
                     let pure = matches!(&args[0].kind, ExprKind::Prim { args: ea, .. } if self.purity.operand_is_pure(self.p, self.cur_mod, self.cur_fid, &ea[1]));
                     let heavy = matches!(&args[0].kind, ExprKind::Prim { args: ea, .. }
                         if matches!(&ea[1].kind, ExprKind::Lambda { body, .. } if mimic_ir::heavy_body(self.p, self.cur_mod, body)));
+                    // (a call of the program's own functions may make a
+                    // costly piece: timed as the loop goes, the rest shared
+                    // out when worth it, wordfreq's words)
+                    let calls = matches!(&args[0].kind, ExprKind::Prim { args: ea, .. } if {
+                        let mut calls = false;
+                        ea[1].walk(&mut |y| {
+                            if let ExprKind::Call { callee, .. } = &y.kind
+                                && let ExprKind::Path(cp) = &callee.kind
+                                && let Some(Resolved::Fn(g)) = self.p.lookup(self.cur_mod, cp)
+                                && matches!(self.p.fns[g].kind, FnKind::User(_))
+                            {
+                                calls = true;
+                            }
+                        });
+                        calls
+                    });
                     let fun = self.cur_fn.unwrap();
                     if !pure || !heavy {
-                        let v = self.iota_map_join(&args[0], &args[1])?.ok_or("internal compiler error: join shape")?;
+                        let v = self.iota_map_join(&args[0], &args[1], pure && calls)?.ok_or("internal compiler error: join shape")?;
                         return self.as_ty(v, ty, "result of `join`");
                     }
                     let th = self.call_rt("mim_thread_count", &[])?.unwrap().into_int_value();
@@ -11898,7 +11917,7 @@ impl<'ctx> Cg<'ctx, '_> {
                     let (seq_bb, par_bb, done_bb) = (self.ctx.append_basic_block(fun, "join_seq"), self.ctx.append_basic_block(fun, "join_par"), self.ctx.append_basic_block(fun, "join_done"));
                     self.b.build_conditional_branch(one, seq_bb, par_bb).s()?;
                     self.b.position_at_end(seq_bb);
-                    let v1 = self.iota_map_join(&args[0], &args[1])?.ok_or("internal compiler error: join shape")?;
+                    let v1 = self.iota_map_join(&args[0], &args[1], false)?.ok_or("internal compiler error: join shape")?;
                     let v1 = self.boxed(self.as_ty(v1, ty, "result of `join`")?)?;
                     let seq_end = self.b.get_insert_block().unwrap();
                     self.b.build_unconditional_branch(done_bb).s()?;
@@ -14748,7 +14767,12 @@ impl<'ctx> Cg<'ctx, '_> {
         Ok(acc)
     }
 
-    fn iota_map_join(&mut self, xs: &Expr, sep: &Expr) -> R<Option<V<'ctx>>> {
+    /// `share`: a pure function of the program's own, maybe costly enough
+    /// per piece to share out: the loop is timed at elements 1, 2, 4, …,
+    /// and once the pieces left would take long enough at the pace so far
+    /// (mim_join_share), they are made on the thread pool and appended in
+    /// order (mim_text_join_rest).
+    fn iota_map_join(&mut self, xs: &Expr, sep: &Expr, share: bool) -> R<Option<V<'ctx>>> {
         let text = Ty::Arr(El::Char, 0);
         let ExprKind::Prim { prim: Prim::Each, args } = &xs.kind else { return Ok(None) };
         if args.len() != 2 || self.ty_of(sep) != text || self.ty_of(xs) != Ty::Arr(El::Str, 0) {
@@ -14806,6 +14830,16 @@ impl<'ctx> Cg<'ctx, '_> {
         let acc0 = self.b.build_call(mk, &[empty.into(), i64t.const_zero().into()], "").s()?.try_as_basic_value().basic().unwrap().into_pointer_value();
         // (the inline body's parameter)
         let kslot = if inline.is_some() { Some(self.entry_alloca(Ty::I64, &params[0])?) } else { None };
+        // (shared out: the function as a value for the pool's calls, and
+        // the clock at the start)
+        let shared = if share && f.is_some() {
+            let fv = self.closure_value(&args[1])?;
+            let fv = self.boxed(fv)?;
+            let t0 = self.call_rt("mim_join_clock", &[])?.ok_or("internal compiler error: no clock")?.into_int_value();
+            Some((fv, t0))
+        } else {
+            None
+        };
         let pre = self.b.get_insert_block().unwrap();
         let head = self.ctx.append_basic_block(fun, "iota_join");
         let body_bb = self.ctx.append_basic_block(fun, "iota_join_step");
@@ -14814,11 +14848,36 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.position_at_end(head);
         let ip = self.b.build_phi(i64t, "i").s()?;
         let accp = self.b.build_phi(self.ptr, "acc").s()?;
+        let nextp = if shared.is_some() { Some(self.b.build_phi(i64t, "check_at").s()?) } else { None };
         let i = ip.as_basic_value().into_int_value();
         let acc = accp.as_basic_value().into_pointer_value();
         let more = self.b.build_int_compare(IntPredicate::SLT, i, n, "").s()?;
         self.b.build_conditional_branch(more, body_bb, done).s()?;
         self.b.position_at_end(body_bb);
+        let mut rest: Option<(PointerValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> = None;
+        let mut check: Option<(IntValue<'ctx>, IntValue<'ctx>)> = None;
+        if let (Some((fv, t0)), Some(nextp)) = (shared, nextp) {
+            let next = nextp.as_basic_value().into_int_value();
+            let at = self.b.build_int_compare(IntPredicate::EQ, i, next, "").s()?;
+            let (ask_bb, rest_bb, piece_bb) = (
+                self.ctx.append_basic_block(fun, "iota_join_ask"),
+                self.ctx.append_basic_block(fun, "iota_join_rest"),
+                self.ctx.append_basic_block(fun, "iota_join_piece"),
+            );
+            self.b.build_conditional_branch(at, ask_bb, piece_bb).s()?;
+            self.b.position_at_end(ask_bb);
+            let go = self.call_rt("mim_join_share", &[t0.into(), i.into(), n.into()])?.ok_or("internal compiler error: no answer")?.into_int_value();
+            let go = self.b.build_int_compare(IntPredicate::NE, go, go.get_type().const_zero(), "").s()?;
+            self.b.build_conditional_branch(go, rest_bb, piece_bb).s()?;
+            self.b.position_at_end(rest_bb);
+            let r = self.call_rt("mim_text_join_rest", &[acc.into(), self.basic(fv).into(), self.basic(s).into(), i.into(), n.into()])?.ok_or("internal compiler error: no text")?.into_pointer_value();
+            self.b.build_unconditional_branch(done).s()?;
+            rest = Some((r, rest_bb));
+            self.b.position_at_end(piece_bb);
+            let twice = self.b.build_int_add(next, next, "").s()?;
+            let next1 = self.b.build_select(at, twice, next, "").s()?.into_int_value();
+            check = Some((next, next1));
+        }
         let first = self.b.build_int_compare(IntPredicate::EQ, i, i64t.const_zero(), "").s()?;
         let first = self.b.build_int_z_extend(first, i32t, "").s()?;
         let a1 = if let (Some(lb), Some(kslot)) = (&inline, kslot) {
@@ -14841,7 +14900,21 @@ impl<'ctx> Cg<'ctx, '_> {
         self.b.build_unconditional_branch(head).s()?;
         ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
         accp.add_incoming(&[(&acc0, pre), (&a1, latch)]);
+        if let (Some(nextp), Some((_, next1))) = (nextp, check) {
+            nextp.add_incoming(&[(&i64t.const_int(1, false), pre), (&next1, latch)]);
+        }
         self.b.position_at_end(done);
+        let acc = match rest {
+            Some((r, rest_bb)) => {
+                let phi = self.b.build_phi(self.ptr, "joined").s()?;
+                phi.add_incoming(&[(&acc, head), (&r, rest_bb)]);
+                phi.as_basic_value().into_pointer_value()
+            }
+            None => acc,
+        };
+        if let Some((fv, _)) = shared {
+            self.drop_tmp(fv)?;
+        }
         self.drop_tmp(s)?;
         Ok(Some(V::P(acc, true)))
     }

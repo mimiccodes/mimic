@@ -238,25 +238,22 @@ void mim_par_for_timed(int64_t n, void (*f)(void *, int64_t, int64_t), void *ctx
 }
 
 /* A compiled kernel (a fused map, reduction or scan) over n elements in
- * chunks of `grain`: on the pool or on this thread, whichever has been
- * faster for it. The chunks are the same either way (a reduction's result
- * never depends on where its chunks ran), so on this thread they simply run
- * in order. Each way's wall time per element is kept for the kernel (the
- * key); the first pass goes to the pool, as always. A pass that took less
- * than half a millisecond there, where waking the pool is a real part of
- * it, is run here once to compare; after that the faster way is taken, the
- * other tried again now and then while the two are within 1.5x of each
- * other (every 16 passes, then 32, … up to 1,024 while the choice stays).
- * (Sharing out every pass over more than 16,384 elements made `knapsack`'s
- * 2,000 rows of 100,001 cheap cells 30% slower on 4 threads than on one,
- * and `catalan`'s sums 10%, on GitHub's Linux runner; timing only a pass's
- * first chunk misjudged `gauss`, whose first rows are only copied.) With
+ * chunks of `grain`: shared out only when its work is worth waking the
+ * pool for, as a short `¨` is (kernel_worth_sharing), by what it has cost
+ * per element before, the kernel the key. The chunks are the same either
+ * way (a reduction's result never depends on where its chunks ran), so on
+ * this thread they simply run in order. The cost is the time of the whole
+ * pass, on this thread, or summed over the chunks on the pool (a pass's
+ * first chunk alone misjudged `gauss`, whose first rows are only copied);
+ * the first pass goes to the pool, as always. (Sharing out every pass over
+ * more than 16,384 elements made `knapsack`'s 2,000 rows of 100,001 cheap
+ * cells, about 30 us of work each, 30% slower on 4 threads than on one,
+ * and `catalan`'s sums 10%, on GitHub's Linux runner.) With
  * MIMIC_PAR_GRAIN set, every pass is shared out, as the tests of the
  * parallel paths need. */
 typedef struct {
     void *key;
-    int64_t ser, par; /* wall time per 1,024 elements; 0: not known */
-    int32_t wait, gap; /* passes until the other way is tried again */
+    int64_t per; /* ns per 1,024 elements; 0: not known */
 } kernel_slot;
 static kernel_slot *g_kernel_tab;
 
@@ -266,10 +263,9 @@ static int64_t kernel_now(void) {
     return (int64_t)a.tv_sec * 1000000000 + a.tv_nsec;
 }
 
-/* The kernel's slot, taken over (its times forgotten) when another kernel
- * held it; NULL without memory. (Written without locks: kernels are run
- * from outside parallel work, and a torn entry only costs a wrong choice
- * for a pass.) */
+/* The kernel's slot, taken over (its cost forgotten) when another kernel
+ * held it; NULL without memory. (Written without locks: a torn entry only
+ * costs one pass a wrong choice.) */
 static kernel_slot *kernel_slot_of(void *key) {
     kernel_slot *t = __atomic_load_n(&g_kernel_tab, __ATOMIC_ACQUIRE);
     if (!t) {
@@ -285,22 +281,31 @@ static kernel_slot *kernel_slot_of(void *key) {
     kernel_slot *s = &t[each_slot(key)];
     if (s->key != key) {
         s->key = key;
-        s->ser = s->par = 0;
-        s->wait = s->gap = 16;
+        s->per = 0;
     }
     return s;
 }
 
-static void kernel_run(int64_t n, int64_t grain, mim_task f, void *ctx, int contig, int pool) {
-    if (pool) {
-        if (contig) par_for_contig(n, grain, f, ctx);
-        else parallel_for_grain(n, grain, f, ctx);
-        return;
-    }
-    int saved = t_in_parallel;
-    t_in_parallel = 1; /* as on the pool: nothing inside it shares out */
-    for (int64_t lo = 0; lo < n; lo += grain) f(ctx, lo, lo + grain < n ? lo + grain : n);
-    t_in_parallel = saved;
+/* each chunk on the pool timed, the times summed */
+typedef struct {
+    mim_task f;
+    void *ctx;
+    int64_t spent; /* atomic */
+} kernel_timed_ctx;
+
+static void kernel_timed(void *c, int64_t lo, int64_t hi) {
+    kernel_timed_ctx *k = (kernel_timed_ctx *)c;
+    int64_t a = kernel_now();
+    k->f(k->ctx, lo, hi);
+    __atomic_add_fetch(&k->spent, kernel_now() - a, __ATOMIC_RELAXED);
+}
+
+/* `ns` of work in `chunks` chunks: worth waking the pool for (as
+ * each_worth_sharing: at least 50 us, and 20 us for each thread that gets
+ * some)? */
+static int kernel_worth_sharing(int64_t ns, int64_t chunks) {
+    int64_t k = chunks < g_nthreads ? chunks : g_nthreads;
+    return ns > 50000 && ns > 20000 * k;
 }
 
 static void kernel_par(int64_t n, int64_t grain, mim_task f, void *ctx, int contig) {
@@ -310,34 +315,29 @@ static void kernel_par(int64_t n, int64_t grain, mim_task f, void *ctx, int cont
     kernel_slot *s = NULL;
     if (nchunks > 1 && g_nthreads > 1 && !t_in_parallel && !g_grain_forced) s = kernel_slot_of((char *)(void *)f + 1);
     if (!s) {
-        kernel_run(n, grain, f, ctx, contig, 1);
+        if (contig) par_for_contig(n, grain, f, ctx);
+        else parallel_for_grain(n, grain, f, ctx);
         return;
     }
-    int64_t ser = s->ser, par = s->par;
-    int pool, tried = 0;
-    if (!par) pool = 1;
-    else if (!ser) pool = par * (n / 1024 + 1) >= 500000; /* (long passes: not tried here) */
-    else {
-        pool = par < ser;
-        int64_t hi = pool ? ser : par, lo = pool ? par : ser;
-        if (2 * hi < 3 * lo && --s->wait <= 0) {
-            pool = !pool;
-            tried = 1;
-        }
+    int64_t per = s->per, spent;
+    if (!per || kernel_worth_sharing(per * (n / 1024) + per * (n % 1024) / 1024, nchunks)) {
+        kernel_timed_ctx k = {f, ctx, 0};
+        if (contig) par_for_contig(n, grain, kernel_timed, &k);
+        else parallel_for_grain(n, grain, kernel_timed, &k);
+        spent = k.spent;
+    } else {
+        int saved = t_in_parallel;
+        t_in_parallel = 1; /* as on the pool: nothing inside it shares out */
+        int64_t a = kernel_now();
+        for (int64_t lo = 0; lo < n; lo += grain) f(ctx, lo, lo + grain < n ? lo + grain : n);
+        spent = kernel_now() - a;
+        t_in_parallel = saved;
     }
-    int64_t a = kernel_now();
-    kernel_run(n, grain, f, ctx, contig, pool);
-    int64_t spent = kernel_now() - a;
-    int64_t per = spent / n * 1024 + spent % n * 1024 / n;
-    if (per < 1) per = 1;
-    /* (a way's time kept as a running mean, a fresh one as it is) */
-    int64_t *slot = pool ? &s->par : &s->ser;
-    *slot = *slot && !tried ? (*slot * 3 + per) / 4 : per;
-    if (tried) {
-        int again = (s->par < s->ser) != pool; /* the same choice as before */
-        s->gap = again ? (s->gap < 1024 ? s->gap * 2 : 1024) : 16;
-        s->wait = s->gap;
-    }
+    int64_t now = spent / n * 1024 + spent % n * 1024 / n;
+    if (now < 1) now = 1;
+    /* (half the last cost, half this pass's: one slow pass, an interrupt
+     * or a page faulted in, moves it only half way) */
+    s->per = per ? (per + now) / 2 : now;
 }
 
 /* After timing the first `done` elements (`spent` ns): is the rest, `left`
@@ -349,6 +349,64 @@ static int each_worth_sharing(int64_t spent, int64_t done, int64_t left) {
     int64_t rest = spent / done * left;
     int64_t k = left < g_nthreads ? left : g_nthreads;
     return rest > 50000 && rest > 20000 * k;
+}
+
+/* join(⍳ n ¨ f, sep) with f a pure function of the program's own: its
+ * pieces are appended as they are made, the loop timed at elements 1, 2,
+ * 4, … (the clock read at its start: mim_join_clock). Once the pieces left
+ * would take long enough at the pace so far, they are made on the thread
+ * pool and appended in order (mim_text_join_rest). Shared out, a piece
+ * costs about 20 ns more than appended as it is made (kept in a list,
+ * copied, freed after), so a piece made by a few operations stays in the
+ * loop on any number of threads: `aho`'s and `kmp`'s 2 million pieces (a
+ * word and a space each) took 27 ms in the loop and 47 ms mapped on 4
+ * threads on GitHub's Linux runner, where `wordfreq`'s million words, each
+ * joined from syllables, gain from the pool. With MIMIC_PAR_GRAIN set, the
+ * rest is always shared out, as the tests of the parallel paths need. */
+int64_t mim_join_clock(void) { return kernel_now(); }
+
+int32_t mim_join_share(int64_t t0, int64_t done, int64_t n) {
+    if (g_nthreads <= 1 || t_in_parallel || done <= 0 || n - done < 2) return 0;
+    if (g_grain_forced) return 1;
+    int64_t spent = kernel_now() - t0;
+    /* (a few microseconds say little: a cold cache, the text's first
+     * growth) */
+    if (spent < 5000) return 0;
+    int64_t t = g_nthreads, pace = spent / done;
+    /* what the other threads save of each piece against its extra 20 ns,
+     * with a margin of two */
+    if (pace * (t - 1) < 40 * t) return 0;
+    return each_worth_sharing(spent, done, n - done);
+}
+
+typedef struct {
+    mim_val *f;
+    mim_val **out;
+    int64_t from;
+} join_rest_ctx;
+
+static void join_rest_range(void *c, int64_t lo, int64_t hi) {
+    join_rest_ctx *k = (join_rest_ctx *)c;
+    for (int64_t i = lo; i < hi; i++) {
+        mim_val *e = mim_int(i + k->from);
+        k->out[i] = mim_call(k->f, 1, &e);
+        mim_release(e);
+    }
+}
+
+mim_val *mim_text_join_rest(mim_val *acc, mim_val *f, mim_val *sep, int64_t from, int64_t n) {
+    int64_t m = n - from;
+    if (m <= 0) return acc;
+    mim_val **out = (mim_val **)malloc(sizeof(mim_val *) * (size_t)m);
+    if (!out) mim_panic("out of memory");
+    join_rest_ctx c = {f, out, from};
+    parallel_for_grain(m, fine_grain(m), join_rest_range, &c);
+    for (int64_t k = 0; k < m; k++) {
+        acc = mim_text_join_add(acc, out[k], sep, from + k == 0);
+        mim_release(out[k]);
+    }
+    free(out);
+    return acc;
 }
 
 /* ==== a crash said, and the output so far kept ===========================
