@@ -14847,11 +14847,25 @@ impl<'ctx> Cg<'ctx, '_> {
         } else {
             None
         };
-        self.b.build_unconditional_branch(head).s()?;
+        // (shared out: an outer loop over the stretches, its end fixed for
+        // the inner loop over the pieces, so the inner one is the plain loop)
+        let outer = if shared.is_some() {
+            let o = self.ctx.append_basic_block(fun, "iota_join_stretches");
+            self.b.build_unconditional_branch(o).s()?;
+            self.b.position_at_end(o);
+            let io = self.b.build_phi(i64t, "from").s()?;
+            let acco = self.b.build_phi(self.ptr, "acc_from").s()?;
+            let limp = self.b.build_phi(i64t, "stretch_end").s()?;
+            self.b.build_unconditional_branch(head).s()?;
+            Some((o, io, acco, limp))
+        } else {
+            self.b.build_unconditional_branch(head).s()?;
+            None
+        };
+        let limp = outer.map(|o| o.3);
         self.b.position_at_end(head);
         let ip = self.b.build_phi(i64t, "i").s()?;
         let accp = self.b.build_phi(self.ptr, "acc").s()?;
-        let limp = if shared.is_some() { Some(self.b.build_phi(i64t, "stretch_end").s()?) } else { None };
         let i = ip.as_basic_value().into_int_value();
         let acc = accp.as_basic_value().into_pointer_value();
         let end = limp.map(|l| l.as_basic_value().into_int_value()).unwrap_or(n);
@@ -14888,7 +14902,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let twice = self.b.build_int_add(i, i, "").s()?;
             let lt = self.b.build_int_compare(IntPredicate::SLT, twice, n, "").s()?;
             let lim1 = self.b.build_select(lt, twice, n, "").s()?.into_int_value();
-            self.b.build_unconditional_branch(head).s()?;
+            self.b.build_unconditional_branch(outer.map(|o| o.0).unwrap_or(head)).s()?;
             cont = Some((on_bb, lim1));
         } else {
             self.b.build_conditional_branch(more, body_bb, done).s()?;
@@ -14915,12 +14929,18 @@ impl<'ctx> Cg<'ctx, '_> {
         let i1 = self.b.build_int_add(i, i64t.const_int(1, false), "").s()?;
         let latch = self.b.get_insert_block().unwrap();
         self.b.build_unconditional_branch(head).s()?;
-        ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
-        accp.add_incoming(&[(&acc0, pre), (&a1, latch)]);
-        if let (Some(limp), Some(lim0), Some((on_bb, lim1))) = (limp, lim0, cont) {
-            ip.add_incoming(&[(&i, on_bb)]);
-            accp.add_incoming(&[(&acc, on_bb)]);
-            limp.add_incoming(&[(&lim0, pre), (&end, latch), (&lim1, on_bb)]);
+        match (outer, lim0, cont) {
+            (Some((o, io, acco, limp)), Some(lim0), Some((on_bb, lim1))) => {
+                ip.add_incoming(&[(&io.as_basic_value(), o), (&i1, latch)]);
+                accp.add_incoming(&[(&acco.as_basic_value(), o), (&a1, latch)]);
+                io.add_incoming(&[(&i64t.const_zero(), pre), (&i, on_bb)]);
+                acco.add_incoming(&[(&acc0, pre), (&acc, on_bb)]);
+                limp.add_incoming(&[(&lim0, pre), (&lim1, on_bb)]);
+            }
+            _ => {
+                ip.add_incoming(&[(&i64t.const_zero(), pre), (&i1, latch)]);
+                accp.add_incoming(&[(&acc0, pre), (&a1, latch)]);
+            }
         }
         self.b.position_at_end(done);
         let acc = if exits.len() == 1 {
