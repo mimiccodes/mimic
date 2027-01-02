@@ -1015,8 +1015,10 @@ fn tuple_updates(items: &mut [Item]) {
             if !defines_concat {
                 regroup_concats(b);
             }
-            let mut c = b.clone();
-            if inline_tuple_call(&mut c, &helpers, &mut n) && sink_tuple(&mut c) {
+            // (copied only when there is a call to inline: a copy of every
+            // block, the body's too, was a twentieth of a debug build)
+            let mut c = if tuple_call(b, &helpers).is_some() { Some(b.clone()) } else { None };
+            if let Some(mut c) = c.take_if(|c| inline_tuple_call(c, &helpers, &mut n) && sink_tuple(c)) {
                 if !defines_concat {
                     regroup_concats_in_tail(&mut c);
                 }
@@ -1117,23 +1119,30 @@ fn in_place_update(e: &Expr) -> Option<&str> {
 /// `let (a, b) = helper(x, y)` as the last statement before an in-place
 /// update: the helper's body in its place, its parameters and locals renamed
 /// (hidden names), the arguments bound first.
-fn inline_tuple_call(b: &mut Block, helpers: &[FnDecl], n: &mut usize) -> bool {
-    if b.tail.as_deref().and_then(in_place_update).is_none() {
-        return false;
+/// The helper whose call [`inline_tuple_call`] would inline in `b`, if any
+/// (nothing changed: the block is copied only when there is one).
+fn tuple_call<'a>(b: &Block, helpers: &'a [FnDecl]) -> Option<&'a FnDecl> {
+    if helpers.is_empty() || b.tail.as_deref().and_then(in_place_update).is_none() {
+        return None;
     }
-    let Some(Stmt::LetTuple { names, value, .. }) = b.stmts.last() else { return false };
-    let ExprKind::Call { callee, args } = &value.kind else { return false };
-    let ExprKind::Path(p) = &callee.kind else { return false };
+    let Some(Stmt::LetTuple { names, value, .. }) = b.stmts.last() else { return None };
+    let ExprKind::Call { callee, args } = &value.kind else { return None };
+    let ExprKind::Path(p) = &callee.kind else { return None };
     if p.len() != 1 {
-        return false;
+        return None;
     }
-    let Some(h) = helpers.iter().find(|h| h.name == p[0]) else { return false };
+    let h = helpers.iter().find(|h| h.name == p[0])?;
     if h.params.len() != args.len() || args.iter().any(|a| matches!(a.kind, ExprKind::Named { .. })) {
-        return false;
+        return None;
     }
     if tuple_arity(h.body.tail.as_deref().unwrap()) != Some(names.len()) || tuple_leaves(h.body.tail.as_deref().unwrap()) > 6 {
-        return false;
+        return None;
     }
+    Some(h)
+}
+
+fn inline_tuple_call(b: &mut Block, helpers: &[FnDecl], n: &mut usize) -> bool {
+    let Some(h) = tuple_call(b, helpers) else { return false };
     *n += 1;
     let k = *n;
     let mut bound: Vec<String> = h.params.iter().map(|p| p.name.clone()).collect();

@@ -6450,7 +6450,7 @@ impl<'ctx> Cg<'ctx, '_> {
     /// not computed when not needed, the "lazy `let`" of design.md.
     fn sink_candidate(&self, name: &str, value: &Expr, rest: &[Stmt], tail: Option<&Expr>) -> bool {
         let Some(tail) = tail else { return false };
-        if self.lookup(name).is_some() || self.p.resolve(self.cur_mod, &[name.to_string()]).is_ok() {
+        if self.lookup(name).is_some() || self.p.lookup(self.cur_mod, &[name.to_string()]).is_some() {
             return false;
         }
         let mut reads: Vec<String> = Vec::new();
@@ -7387,7 +7387,7 @@ impl<'ctx> Cg<'ctx, '_> {
     pub(crate) fn lambda_into(&mut self, e: &Expr, caps: &[(String, Ty)], tid: usize) -> R<Option<FunctionValue<'ctx>>> {
         let ExprKind::Lambda { params, body } = &e.kind else { return Ok(None) };
         let ExprKind::Record { path, .. } = &body.kind else { return Ok(None) };
-        if !matches!(self.p.resolve(self.cur_mod, path), Ok(Resolved::Type(t)) if t == tid) || self.flat(self.ty_of(body)).is_some() {
+        if !matches!(self.p.lookup(self.cur_mod, path), Some(Resolved::Type(t)) if t == tid) || self.flat(self.ty_of(body)).is_some() {
             return Ok(None);
         }
         let Some((pts, _)) = self.cur_spec.as_ref().and_then(|s| s.lambdas.get(&id(e)).cloned()) else { return Ok(None) };
@@ -8292,7 +8292,7 @@ impl<'ctx> Cg<'ctx, '_> {
     fn match_parse_int(&mut self, scrut: &Expr, arms: &[Arm], ty: Ty) -> R<Option<V<'ctx>>> {
         let ExprKind::Call { callee, args } = &scrut.kind else { return Ok(None) };
         let ExprKind::Path(path) = &callee.kind else { return Ok(None) };
-        let Ok(Resolved::Fn(fid)) = self.p.resolve(self.cur_mod, path) else { return Ok(None) };
+        let Some(Resolved::Fn(fid)) = self.p.lookup(self.cur_mod, path) else { return Ok(None) };
         let m = &self.p.mods[self.p.fns[fid].module];
         if self.p.fns[fid].name != "parse_int" || m.name != "prelude" || m.package != "std" || !matches!(self.p.fns[fid].kind, FnKind::User(_)) {
             return Ok(None);
@@ -8308,7 +8308,7 @@ impl<'ctx> Cg<'ctx, '_> {
         // which arm is `Some(…)` and which `None` (or `_`)
         let variant = |cg: &Self, pat: &Pattern| -> Option<&'static str> {
             let Pattern::Variant { path, .. } = pat else { return None };
-            let Ok(Resolved::Variant(t, v)) = cg.p.resolve(cg.cur_mod, path) else { return None };
+            let Some(Resolved::Variant(t, v)) = cg.p.lookup(cg.cur_mod, path) else { return None };
             let td = &cg.p.types[t];
             if td.decl.name != "Option" || cg.p.mods[td.module].name != "prelude" {
                 return None;
@@ -8376,7 +8376,7 @@ impl<'ctx> Cg<'ctx, '_> {
     fn prelude_call<'e>(&self, e: &'e Expr, name: &str) -> Option<&'e Expr> {
         let ExprKind::Call { callee, args } = &e.kind else { return None };
         let ExprKind::Path(path) = &callee.kind else { return None };
-        let Ok(Resolved::Fn(fid)) = self.p.resolve(self.cur_mod, path) else { return None };
+        let Some(Resolved::Fn(fid)) = self.p.lookup(self.cur_mod, path) else { return None };
         let FnKind::Extern { decl, .. } = &self.p.fns[fid].kind else { return None };
         (decl.intrinsic && decl.name == name && self.p.mods[self.p.fns[fid].module].name == "prelude" && args.len() == 1).then(|| &args[0])
     }
@@ -9015,7 +9015,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             Pattern::As(inner, _, _) => self.pattern_test(inner, val, fail),
             Pattern::Record { path, fields, .. } => {
-                let Ok(Resolved::Type(t)) = self.p.resolve(self.cur_mod, path) else { return Err("not a record type".into()) };
+                let Some(Resolved::Type(t)) = self.p.lookup(self.cur_mod, path) else { return Err("not a record type".into()) };
                 let b = self.boxed(val)?;
                 let d = self.desc(t, None);
                 let is = self.call_rt("mim_pat_is", &[self.basic(b).into(), d.into()])?.unwrap().into_int_value();
@@ -9089,7 +9089,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 Ok(())
             }
             Pattern::Variant { path, args, .. } => {
-                let Ok(Resolved::Variant(t, v)) = self.p.resolve(self.cur_mod, path) else { return Err("not a variant".into()) };
+                let Some(Resolved::Variant(t, v)) = self.p.lookup(self.cur_mod, path) else { return Err("not a variant".into()) };
                 let b = self.boxed(val)?;
                 let tag = self.obj_tag(b)?;
                 let eq = self.b.build_int_compare(IntPredicate::EQ, tag, self.ctx.i64_type().const_int(v as u64, false), "").s()?;
@@ -9327,7 +9327,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.bind_local(n, id(pat), val)
             }
             Pattern::Record { path, fields, .. } => {
-                let Ok(Resolved::Type(t)) = self.p.resolve(self.cur_mod, path) else { return Ok(()) };
+                let Some(Resolved::Type(t)) = self.p.lookup(self.cur_mod, path) else { return Ok(()) };
                 let b = self.boxed(val)?;
                 for (name, a) in fields {
                     if matches!(a, Pattern::Wild(_) | Pattern::Lit(_) | Pattern::Range { .. }) {
@@ -9395,7 +9395,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 Ok(())
             }
             Pattern::Variant { path, args, .. } => {
-                let Ok(Resolved::Variant(t, v)) = self.p.resolve(self.cur_mod, path) else { return Ok(()) };
+                let Some(Resolved::Variant(t, v)) = self.p.lookup(self.cur_mod, path) else { return Ok(()) };
                 let ftys = self.field_tys(t, v);
                 let b = self.boxed(val)?;
                 for (i, a) in args.iter().enumerate() {
@@ -13271,7 +13271,7 @@ impl<'ctx> Cg<'ctx, '_> {
                 self.construct(usize::MAX, None, vals)
             }
             ExprKind::Record { path, fields } => {
-                let Ok(Resolved::Type(t)) = self.p.resolve(self.cur_mod, path) else { return Err("not a record type".into()) };
+                let Some(Resolved::Type(t)) = self.p.lookup(self.cur_mod, path) else { return Err("not a record type".into()) };
                 let order: Vec<String> = match &self.p.types[t].decl.kind {
                     mimic_syntax::ast::TypeKind::Record(fs) => fs.iter().map(|(n, _, _)| n.clone()).collect(),
                     _ => vec![],

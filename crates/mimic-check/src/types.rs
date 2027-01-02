@@ -65,6 +65,41 @@ impl std::hash::Hasher for Quick {
 /// A map hashed with [`Quick`].
 pub(crate) type QuickMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<Quick>>;
 
+/// [`Quick`] for the compiler's maps keyed by addresses ([`id`]) and names:
+/// its word folded as [`Quick`] folds it, then turned so the bits the
+/// multiply mixed best pick the bucket (an address's low bits are zero, and
+/// a product keeps them zero). The standard hash, which resists chosen keys
+/// these are not, was an eighth of checking's instructions (a 100k-line
+/// program: 0.86 of 6.9 G, 2027-01-02).
+#[derive(Default, Clone, Copy)]
+pub struct IdHash(Quick);
+
+impl std::hash::Hasher for IdHash {
+    fn finish(&self) -> u64 {
+        self.0 .0.rotate_left(26)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        std::hash::Hasher::write(&mut self.0, bytes)
+    }
+    fn write_u8(&mut self, x: u8) {
+        std::hash::Hasher::write_u8(&mut self.0, x)
+    }
+    fn write_u32(&mut self, x: u32) {
+        std::hash::Hasher::write_u32(&mut self.0, x)
+    }
+    fn write_u64(&mut self, x: u64) {
+        std::hash::Hasher::write_u64(&mut self.0, x)
+    }
+    fn write_usize(&mut self, x: usize) {
+        std::hash::Hasher::write_usize(&mut self.0, x)
+    }
+}
+
+/// A map hashed with [`IdHash`]: expressions' types by [`id`], names in scope.
+pub type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdHash>>;
+/// A set hashed with [`IdHash`].
+pub type IdSet<K> = HashSet<K, std::hash::BuildHasherDefault<IdHash>>;
+
 /// Values interned as small ids (tuples, shapes, …), each id the index of
 /// its value, given out in the order the values are first asked for.
 #[derive(Clone)]
@@ -1440,7 +1475,7 @@ fn results(e: &Expr, out: &mut Vec<(usize, Span)>) {
 /// (itself, the result of a block, `if` or `match`) where `ann` is declared:
 /// where it declares four floats (`[f32 × 4]`, `[f64 × 4]`), each is noted
 /// in `out` (true: f64), to be four floats ÷ 255 there.
-fn colors_meeting(e: &Expr, ann: &Type, out: &mut HashMap<usize, bool>) {
+fn colors_meeting(e: &Expr, ann: &Type, out: &mut IdMap<usize, bool>) {
     if let Some(el) = float4(ann) {
         color_results(e, el == "f64", out);
     }
@@ -1471,7 +1506,7 @@ fn result_exprs<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
     }
 }
 
-fn color_results(e: &Expr, wide: bool, out: &mut HashMap<usize, bool>) {
+fn color_results(e: &Expr, wide: bool, out: &mut IdMap<usize, bool>) {
     let mut rs = Vec::new();
     result_exprs(e, &mut rs);
     for r in rs {
@@ -1483,7 +1518,7 @@ fn color_results(e: &Expr, wide: bool, out: &mut HashMap<usize, bool>) {
 
 /// [`colors_meeting`] for a function's result declared `ann`: its body's
 /// value and every `return`'s (not a lambda's).
-fn colors_returned(body: &Block, ann: &Type, out: &mut HashMap<usize, bool>) {
+fn colors_returned(body: &Block, ann: &Type, out: &mut IdMap<usize, bool>) {
     if float4(ann).is_none() {
         return;
     }
@@ -1500,7 +1535,7 @@ fn colors_returned(body: &Block, ann: &Type, out: &mut HashMap<usize, bool>) {
         }),
         _ => {}
     });
-    fn scan(b: &Block, ann: &Type, out: &mut HashMap<usize, bool>) {
+    fn scan(b: &Block, ann: &Type, out: &mut IdMap<usize, bool>) {
         for st in &b.stmts {
             match st {
                 Stmt::Return(Some(e), _) => colors_meeting(e, ann, out),
@@ -1567,23 +1602,23 @@ pub struct Spec {
     pub params: Vec<Ty>,
     pub ret: Ty,
     /// Type of every expression (by [`id`]).
-    pub exprs: HashMap<usize, Ty>,
+    pub exprs: IdMap<usize, Ty>,
     /// Type of every `let` binding (by statement [`id`]); joins over assignments.
-    pub lets: HashMap<usize, Ty>,
+    pub lets: IdMap<usize, Ty>,
     /// Callee specialisation of every user-function call (by call/each expression id).
-    pub calls: HashMap<usize, Key>,
+    pub calls: IdMap<usize, Key>,
     /// Lambdas: (parameter type, result type) by lambda expression id.
-    pub lambdas: HashMap<usize, (Vec<Ty>, Ty)>,
+    pub lambdas: IdMap<usize, (Vec<Ty>, Ty)>,
     /// Types of `match` pattern bindings (by pattern id).
-    pub binds: HashMap<usize, Ty>,
+    pub binds: IdMap<usize, Ty>,
     /// `let (a, b) = …` element types, by (statement id, position).
-    pub tuple_lets: HashMap<(usize, usize), Ty>,
+    pub tuple_lets: IdMap<(usize, usize), Ty>,
     /// Route-pattern capture types, by (pattern id, capture index).
-    pub route_binds: HashMap<(usize, usize), Ty>,
+    pub route_binds: IdMap<(usize, usize), Ty>,
     /// Arguments converted to their parameter's declared list type, by (call
     /// id, argument index): a list of unknown type passed for `xs: [i64]`
     /// (the callee is compiled for `[i64]`, the call converts it).
-    pub converts: std::collections::HashSet<(usize, usize)>,
+    pub converts: IdSet<(usize, usize)>,
 }
 
 pub struct TypeInfo {
@@ -1594,11 +1629,11 @@ pub struct TypeInfo {
     /// Arguments of `ui::` functions taken as what the parameter declares
     /// (see [`UiArg`]), by expression: `mimic_check::glyphs::lower`
     /// writes the conversion.
-    pub ui_args: HashMap<usize, UiArg>,
+    pub ui_args: IdMap<usize, UiArg>,
     /// Color literals (`#ff8800`) whose value meets four floats declared
     /// (`[f32 × 4]`, `[f64 × 4]`), by expression (true: f64):
     /// `mimic_check::glyphs::lower` writes them as floats ÷ 255.
-    pub colors: HashMap<usize, bool>,
+    pub colors: IdMap<usize, bool>,
 }
 
 /// An argument of a `ui::` function given as the parameter did before 0.4.7.
@@ -2158,10 +2193,10 @@ fn infer_long(p: &Program, roots: &[Key], threads: bool) -> (TypeInfo, Vec<Key>)
         order: Vec::new(),
         errors: Vec::new(),
         report: false,
-        ui_args: HashMap::new(),
+        ui_args: IdMap::default(),
         ui_warnings: Vec::new(),
-        colors: HashMap::new(),
-        float4_lets: HashMap::new(),
+        colors: IdMap::default(),
+        float4_lets: IdMap::default(),
         seen: Seen::default(),
         tally: Tally::default(),
     };
@@ -2396,13 +2431,13 @@ struct Infer<'p> {
     order: Vec<Key>,
     errors: Vec<FileDiag>,
     report: bool,
-    ui_args: HashMap<usize, UiArg>,
+    ui_args: IdMap<usize, UiArg>,
     ui_warnings: Vec<FileDiag>,
     /// see [`TypeInfo::colors`]
-    colors: HashMap<usize, bool>,
+    colors: IdMap<usize, bool>,
     /// `let`s declared as four floats (by statement: true for f64), for a
     /// color assigned to one later
-    float4_lets: HashMap<usize, bool>,
+    float4_lets: IdMap<usize, bool>,
     /// What [`Infer::pass`] needs to leave out a specialisation whose walk
     /// would give what it gave last time (by its index in `order`)
     seen: Seen,
@@ -2795,9 +2830,9 @@ impl Infer<'_> {
                 module,
                 file,
                 out: Spec { params: Vec::new(), ret: Ty::Never, lets: prev.lets.clone(), ..Default::default() },
-                scopes: vec![HashMap::new()],
+                scopes: vec![IdMap::default()],
                 ret: Ty::Never,
-                fn_vals: HashMap::new(),
+                fn_vals: IdMap::default(),
                 fn_rets: d
                     .params
                     .iter()
@@ -2951,9 +2986,9 @@ struct Acc {
     /// the results it read
     reading: Vec<Read>,
     errors: Vec<FileDiag>,
-    ui_args: HashMap<usize, UiArg>,
-    colors: HashMap<usize, bool>,
-    float4_lets: HashMap<usize, bool>,
+    ui_args: IdMap<usize, UiArg>,
+    colors: IdMap<usize, bool>,
+    float4_lets: IdMap<usize, bool>,
 }
 
 /// A result a walk read: of a specialisation known (its index), or of one
@@ -2974,15 +3009,15 @@ struct Walk<'a, 'p> {
     file: usize,
     out: Spec,
     /// name → (declaration id, type)
-    scopes: Vec<HashMap<String, (usize, Ty)>>,
+    scopes: Vec<IdMap<String, (usize, Ty)>>,
     /// join of `return` statements
     ret: Ty,
     /// expressions that name a function as a value (`run`, not `run(x)`):
     /// expression id → the function
-    fn_vals: HashMap<usize, FnId>,
+    fn_vals: IdMap<usize, FnId>,
     /// parameters declared as functions with a number or truth value as
     /// their result (`more: fn(i64) -> bool`): a call of one has that type
-    fn_rets: HashMap<String, Ty>,
+    fn_rets: IdMap<String, Ty>,
 }
 
 impl Walk<'_, '_> {
@@ -3053,7 +3088,7 @@ impl Walk<'_, '_> {
     }
 
     fn block(&mut self, b: &Block) -> Ty {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(IdMap::default());
         let mut diverged = false;
         for s in &b.stmts {
             match s {
@@ -3589,7 +3624,7 @@ impl Walk<'_, '_> {
     /// the same types inside the closure).
     fn lambda(&mut self, e: &Expr, args: Vec<Ty>) -> Ty {
         let ExprKind::Lambda { params, body } = &e.kind else { return Ty::Dyn };
-        let mut scope = HashMap::new();
+        let mut scope = IdMap::default();
         for (i, p) in params.iter().enumerate() {
             scope.insert(p.clone(), (id(e) + i, args.get(i).copied().unwrap_or(Ty::Dyn)));
         }
@@ -3767,8 +3802,8 @@ impl Walk<'_, '_> {
                     // a function value in a variable: its result is dynamic
                     // (a parameter declared `fn(…) -> bool`: its result's type)
                     ExprKind::Path(path) if path.len() == 1 && self.lookup(&path[0]).is_some() => self.fn_rets.get(&path[0]).copied().unwrap_or(Ty::Dyn),
-                    ExprKind::Path(path) => match self.inf.p.resolve(self.module, path) {
-                        Ok(Resolved::Fn(f)) => {
+                    ExprKind::Path(path) => match self.inf.p.lookup(self.module, path) {
+                        Some(Resolved::Fn(f)) => {
                             // an intrinsic with type parameters: `json::decode[User](…)`
                             if let FnKind::Extern { decl, .. } = &self.inf.p.fns[f].kind
                                 && !decl.type_params.is_empty()
@@ -3915,7 +3950,7 @@ impl Walk<'_, '_> {
                             }
                             r
                         }
-                        Ok(Resolved::Variant(t, v)) => {
+                        Some(Resolved::Variant(t, v)) => {
                             let p = self.inf.p;
                             let td = &p.types[t];
                             let (fields, tm, vname) = (&td.variants()[v].fields, td.module, &td.variants()[v].name);
@@ -4351,7 +4386,7 @@ impl Walk<'_, '_> {
                 let st = self.expr(scrut);
                 let mut out = Ty::Never;
                 for arm in arms {
-                    self.scopes.push(HashMap::new());
+                    self.scopes.push(IdMap::default());
                     self.bind_pattern(&arm.pat, st);
                     if let Some(g) = &arm.guard {
                         self.expr(g);
