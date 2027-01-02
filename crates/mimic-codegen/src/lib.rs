@@ -8607,8 +8607,10 @@ impl<'ctx> Cg<'ctx, '_> {
         let g = self.module.add_global(bytes.get_type(), None, "mim_fn_places");
         g.set_initializer(&bytes);
         g.set_constant(true);
-        // (exported, as `mim_desc_tuple`: the runtime reads it by its name)
-        g.set_linkage(Linkage::WeakODR);
+        // (exported and strong: the runtime reads it by its name, and its
+        // own empty table, weak, is for what links it without a program,
+        // such as a net)
+        g.set_linkage(Linkage::External);
     }
 
     /// A NUL-terminated string constant that needs no builder position.

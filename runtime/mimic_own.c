@@ -267,9 +267,10 @@ static int each_worth_sharing(int64_t spent, int64_t done, int64_t left) {
  * the function, so a program's count of functions stays, lib.rs's split) */
 #define MIM_CRASH_PART static inline __attribute__((always_inline))
 /* Where each of the program's own functions is written: `symbol\0file:
- * line\0` for each, an empty name ending it (codegen's emit_fn_places;
- * absent, and null, where no Mimic program was compiled in) */
-extern const char mim_fn_places[] __attribute__((weak));
+ * line\0` for each, an empty name ending it (codegen's emit_fn_places,
+ * which takes the place of this empty one, weak, for what is linked without
+ * a program, such as a net) */
+__attribute__((weak)) const char mim_fn_places[1] = {0};
 /* The length of a symbol's name without what the compiler added after it:
  * a part (`$lambda3.12`, `$typed`) or the suffix of a local symbol made
  * global when the module was written in parts (`.mim.` and 16 hex digits,
@@ -295,13 +296,14 @@ MIM_CRASH_PART void crash_pretty(const char *sym, char *out, size_t cap, char *p
      * `_`s in front left out on both sides (dladdr takes Mach-O's off) */
     const char *file = NULL;
     const char *t = mim_fn_places, *bare = sym;
-    while (*bare == '_') bare++, base--;
+    size_t bare_len = base;
+    while (bare_len && *bare == '_') bare++, bare_len--;
     if (t)
         while (*t) {
             size_t n = strlen(t);
             const char *at = t + n + 1, *k = t;
             while (*k == '_') k++, n--;
-            if (n == base && memcmp(k, bare, n) == 0) {
+            if (n == bare_len && memcmp(k, bare, n) == 0) {
                 file = at;
                 break;
             }
