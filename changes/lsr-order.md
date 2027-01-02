@@ -1,0 +1,2 @@
+Changed
+- Release builds run loop strength reduction in the compiler's own passes instead of in LLVM's code generation, followed by a pass that moves what it computes only for after a loop out to the loop's exit: a counter kept in a loop only for a value after it is dropped (`bigfact`, `rangemin` about 5% fewer instructions on x86-64, `rule110` 4%). A build written in parts runs them in each part on its own thread, so release builds take no longer. `MIMIC_LSR=late` runs strength reduction where it was, `MIMIC_LSR=whole` on the whole module before the split, to compare.
