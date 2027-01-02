@@ -1,0 +1,22 @@
+module main
+
+// `x >>> k` of a value that may be negative reaches u64::MAX >> k, one bit
+// past i64::MAX >> k: ¯1 >>> 62 is 3, and an index made that way is checked.
+
+fn top(h: i64) -> i64 { h >>> 62 }
+
+fn over_one(h: i64) -> bool { (h >>> 62) > 1 }
+
+fn pick(xs: [i64], h: i64) -> i64 {
+    if ≢ xs >= 2 { xs[h >>> 62] } else { 0 }
+}
+
+fn main() {
+    let hs = [¯1 ¯4611686018427387904 7]
+    print(top(hs[0]))
+    print(over_one(hs[0]))
+    print(over_one(hs[1]))
+    print(over_one(hs[2]))
+    print(pick([10 20 30 40], hs[0]))
+    print(¯1 >>> 1)
+}
