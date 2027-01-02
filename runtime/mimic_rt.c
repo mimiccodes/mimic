@@ -1811,12 +1811,10 @@ static void vm_let_go(vm_block b) {
 #endif
     vm_os_release(b.base, b.reserved);
 }
-static void big_free(void *p) {
-    if (!p) return;
-    if (!vm_maybe(p)) {
-        free(p);
-        return;
-    }
+/* (the ways past vm_maybe kept out of line: big_free, big_usable and
+ * big_realloc stay small where the runtime's list code inlines them, as
+ * free, malloc_usable_size and realloc were on Linux and macOS) */
+static __attribute__((noinline)) void big_free_vm(void *p) {
     vm_lock();
     int i = vm_find(p);
     if (i >= 0) {
@@ -1828,6 +1826,14 @@ static void big_free(void *p) {
     }
     vm_unlock();
     free(p);
+}
+static inline void big_free(void *p) {
+    if (!p) return;
+    if (!vm_maybe(p)) {
+        free(p);
+        return;
+    }
+    big_free_vm(p);
 }
 /* A block of its own now holding `used` bytes for good (a list made in it
  * in place, which lives on), with far more touched past them: a block kept
@@ -1874,16 +1880,15 @@ static int big_oversized(void *p, size_t used) {
 }
 #endif
 /* the bytes p may use without growing */
-static size_t big_usable(void *p) {
-    if (!vm_maybe(p)) return vm_msize(p);
+static __attribute__((noinline)) size_t big_usable_vm(void *p) {
     vm_lock();
     int i = vm_find(p);
     size_t n = i >= 0 ? g_vm[i].committed : 0;
     vm_unlock();
     return i >= 0 ? n : vm_msize(p);
 }
-static void *big_realloc(void *p, size_t n) {
-    if (!p) return big_malloc(n);
+static inline size_t big_usable(void *p) { return vm_maybe(p) ? big_usable_vm(p) : vm_msize(p); }
+static __attribute__((noinline)) void *big_realloc_vm(void *p, size_t n) {
     vm_lock();
     int i = vm_maybe(p) ? vm_find(p) : -1;
     if (i >= 0) {
@@ -1937,6 +1942,11 @@ static void *big_realloc(void *p, size_t n) {
         }
     }
     return realloc(p, n);
+}
+static inline void *big_realloc(void *p, size_t n) {
+    if (!p) return big_malloc(n);
+    if (n < VM_MIN && !vm_maybe(p)) return realloc(p, n);
+    return big_realloc_vm(p, n);
 }
 #else
 #define big_malloc malloc
