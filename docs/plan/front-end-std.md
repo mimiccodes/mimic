@@ -32,7 +32,9 @@ lowering's walk, all of them over 27 standard modules a program seldom uses.
    module when a file of the program names it (a word before `::`, or in a
    `use`), or a module kept names it, and decodes only those parts. The
    modules the compiler itself writes calls to (`math`, `bytes`, from bit
-   patterns) are always kept; a unit test scans the compiler's sources for
+   patterns) are always kept, and a module left out keeps its types (the
+   runtime knows the standard types by name, `mim_desc_chan_Sender`, and a
+   library's archive holds the whole runtime); a unit test scans the compiler's sources for
    `"<module>::name"` strings and fails when one is not in that list.
    Only `mimic check`, `build`, `run` and `test` trim: the language server,
    `mimic doc` and the other tools load the whole library.
