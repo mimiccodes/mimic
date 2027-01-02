@@ -384,6 +384,9 @@ pub(crate) struct OpenLoop<'ctx> {
     /// the state keeps a list in registers as an array (vm's stack): no
     /// header read before the loop (see [`Cg::loop_hdr`])
     arrays: bool,
+    /// the step (or `done`) grows a list, `push` or `concat`: a call when
+    /// the list has no room left, which LLVM must assume writes any memory
+    grows: bool,
 }
 
 /// A record a loop keeps as loop variables (see
@@ -1614,20 +1617,23 @@ impl<'ctx> Cg<'ctx, '_> {
                     let base = get(vals, *b)?;
                     let tid = *tid;
                     let raw = self.raw_field(tid, var.map(|v| v as usize), *k as usize);
-                    // a field read at every step of a loop from a record
-                    // made before it, borrowed (no reference of its own
-                    // taken): read once, in the block before the loop. The
-                    // record cannot change while the loop borrows it, but a
-                    // call in the step (a `push` past its list's room) kept
-                    // LLVM from moving the read out, and a list read from
-                    // the field had its header read again at every step
-                    // (loop_hdr takes lists made before the loop only):
-                    // huffman's decoder read two slots and two lengths a bit
+                    // a field read at every step of a loop that grows a
+                    // list, from a record made before the loop, borrowed
+                    // (no reference of its own taken): read once, in the
+                    // block before the loop. The record cannot change while
+                    // the loop borrows it, but the call growing the list
+                    // when it has no room kept LLVM from moving the read
+                    // out, and a list read from the field had its header
+                    // read again at every step (loop_hdr takes lists made
+                    // before the loop only): huffman's decoder read two
+                    // slots and two lengths a bit. (In a loop with no such
+                    // call LLVM moves the read out itself; moved here too,
+                    // kmp's search ran 0.5% more instructions.)
                     let hoisted = loop_fields()
                         && var.is_none()
                         && !*take
                         && (raw.is_some() || *borrow || !matches!(base, V::P(_, true)) || matches!(i.ty, mimic_ir::Ty::I64 | mimic_ir::Ty::F64 | mimic_ir::Ty::Bool))
-                        && self.ir_loops.open.last().is_some_and(|t| !t.inside.contains(&b.0) && t.always.contains(&i.dst.0));
+                        && self.ir_loops.open.last().is_some_and(|t| t.grows && !t.inside.contains(&b.0) && t.always.contains(&i.dst.0));
                     let here = self.b.get_insert_block().ok_or("internal compiler error: no block")?;
                     if hoisted {
                         let pre = self.ir_loops.open.last().map(|t| t.pre).ok_or("internal compiler error: no loop")?;
@@ -5337,6 +5343,14 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         defs(step, &mut inside);
         let always: std::collections::HashSet<u32> = done.iter().flat_map(|d| d.insts.iter()).chain(step.insts.iter()).map(|i| i.dst.0).collect();
+        fn grows(r: &Region) -> bool {
+            r.insts.iter().any(|i| {
+                matches!(&i.op, Op::Push { .. } | Op::Concat { .. } | Op::Join(_))
+                    || matches!(&i.op, Op::With { changes, .. } if changes.iter().any(|(_, cs)| cs.iter().any(|c| !matches!(c, mimic_ir::Change::Put(..)))))
+                    || i.op.regions().into_iter().any(grows)
+            })
+        }
+        let grows = done.is_some_and(grows) || grows(step);
         let f = self.cur_fn.ok_or("internal compiler error: a loop outside a function")?;
         let pre = self.ctx.append_basic_block(f, "loop_pre");
         self.b.build_unconditional_branch(pre).s()?;
@@ -5360,7 +5374,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             _ => None,
         };
-        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), counted, count_checks: std::collections::HashMap::new(), reg: Vec::new(), hdrs: std::collections::HashMap::new(), always, arrays: false });
+        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), counted, count_checks: std::collections::HashMap::new(), reg: Vec::new(), hdrs: std::collections::HashMap::new(), always, arrays: false, grows });
         Ok(())
     }
 
