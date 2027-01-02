@@ -1,0 +1,56 @@
+module main
+
+// A list built in a loop, then put between a header and a trailer at its
+// last use (`concat(concat(header, end.out), trailer)`): the whole is made
+// in the list's own block when nothing else holds it and it has room, its
+// elements moved up behind the header, no second block made and filled.
+// Held elsewhere too, or read again later, it is copied as before. Bytes
+// (a header of numbers, each checked a byte) and lists of i64.
+
+type Enc = { i: i64, out: [i64], n: i64 }
+
+fn build(n: i64, seed: i64) -> Enc {
+    Enc { i: 0, out: [], n: 0 } ▷ settle(s => {
+        let b = (s.i * seed + 11) % 256
+        { s with i: s.i + 1, out: if b % 3 == 0 { concat(s.out, [b, 255 - b]) } else { push(s.out, b) }, n: s.n + 1 }
+    }, s => s.i == n)
+}
+
+fn be32(n: i64) -> [i64] { [n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255] }
+
+// a header of numbers in front, a trailer behind (all bytes: stored as
+// bytes, as the compiler proves them)
+fn framed(n: i64, seed: i64) -> ([i64], i64) {
+    let end = build(n, seed)
+    let header = concat([113 111 105 102], be32(≢ end.out))
+    (concat(concat(header, end.out), [0 0 0 1]), end.n)
+}
+
+// the same of numbers that are not bytes
+fn framed_wide(n: i64, seed: i64) -> [i64] {
+    let end = build(n, seed)
+    concat(concat([1000 ¯5], end.out), [70000])
+}
+
+fn sum_weighted(xs: [i64]) -> i64 {
+    +/ (⍳ ≢ xs ¨ (i => xs[i] * (i % 251 + 1)))
+}
+
+fn main() {
+    // long enough to have a block of its own, and short
+    for n in [5 1000 300000] {
+        let (data, steps) = framed(n, 7)
+        print("{≢ data} {steps} {data[0]} {data[3]} {data[8]} {data[≢ data - 1]} {sum_weighted(data)}")
+    }
+    let w = framed_wide(200000, 13)
+    print("{≢ w} {w[0]} {w[1]} {w[2]} {w[≢ w - 1]} {sum_weighted(w)}")
+    // the list read again after the join: copied, both as they were
+    let end = build(100000, 3)
+    let joined = concat([9 9], end.out)
+    print("{≢ joined} {joined[0]} {joined[2]} {≢ end.out} {end.out[0]} {sum_weighted(end.out)}")
+    // the list held by another value too: copied
+    let e2 = build(150000, 5)
+    let held = [e2.out]
+    let j2 = concat(concat([1], e2.out), [2])
+    print("{≢ j2} {j2[0]} {j2[1]} {j2[≢ j2 - 1]} {≢ held[0]} {held[0][0]}")
+}

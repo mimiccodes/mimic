@@ -3862,6 +3862,10 @@ impl Lower<'_> {
                     out.push(if *p == Prim::Take { JoinPiece::Take(&args[0], &args[1]) } else { JoinPiece::Drop(&args[0], &args[1]) });
                 }
                 _ if lw.ty(e)? == list => out.push(JoinPiece::Whole(e)),
+                // (a list of i64 in a join of bytes: each number checked a
+                // byte as it is copied, `concat(header, out)` of a header
+                // written as numbers and bytes built in a loop)
+                _ if list == Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::U8, 0)) && lw.ty(e)? == Ty::List(mimic_check::types::Ty::Arr(mimic_check::types::El::I64, 0)) => out.push(JoinPiece::Whole(e)),
                 _ => {
                     let Ty::Agg(t) = lw.ty(e)? else { return None };
                     let (mimic_check::types::El::I64, n) = crate::short_list(t)? else { return None };
@@ -3873,8 +3877,9 @@ impl Lower<'_> {
         let mut out = Vec::new();
         walk(self, e, list, true, &mut out)?;
         if list == bytes {
-            // (bytes: whole lists and bytes written out)
-            return out.iter().all(|p| matches!(p, JoinPiece::Whole(_) | JoinPiece::Nums(_))).then_some(out);
+            // (bytes: whole lists, bytes written out and short lists of
+            // numbers, `concat(…, [0 0 1])`, each number checked a byte)
+            return out.iter().all(|p| matches!(p, JoinPiece::Whole(_) | JoinPiece::Nums(_) | JoinPiece::Short(..))).then_some(out);
         }
         // (or a map among three pieces or more, `concat(concat(a, xs ¨ f),
         // b)`: its elements written into their place, fuse::into_joins; of

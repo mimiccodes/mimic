@@ -2187,8 +2187,11 @@ impl<'ctx> Cg<'ctx, '_> {
                     // it, which the runtime says where it is: kind 4)
                     let mut maps = Vec::new();
                     for (k, p) in ps.iter().enumerate() {
-                        let (list, n, kind) = match p {
+                        let (list, n, mut kind) = match p {
                             mimic_ir::Piece::Whole(l) => (Some(*l), None, 0),
+                            // (handed over: the runtime makes the join in its
+                            // block where it can, else lets it go after)
+                            mimic_ir::Piece::Own(l) => (Some(*l), None, 5),
                             mimic_ir::Piece::Take(l, n) => (Some(*l), Some(*n), 1),
                             mimic_ir::Piece::Drop(l, n) => (Some(*l), Some(*n), 2),
                             mimic_ir::Piece::Num(x) => (None, Some(*x), 3),
@@ -2205,12 +2208,20 @@ impl<'ctx> Cg<'ctx, '_> {
                         };
                         let xs = match list {
                             // (a list kept in registers: its length written
-                            // into its header first)
+                            // into its header first; the loop holds it, so
+                            // it is read, never handed over)
                             Some(l) if self.reg_lists.contains_key(&l.0) => {
                                 let (lp, ln, _) = self.reg_lists[&l.0];
                                 self.reg_sync(lp, ln)?;
+                                if kind == 5 {
+                                    kind = 0;
+                                }
                                 lp
                             }
+                            Some(l) if kind == 5 => match self.own(get(vals, l)?)? {
+                                V::P(p, _) => p,
+                                _ => return Err("internal compiler error: a list handed to a join not on the heap".into()),
+                            },
                             Some(l) => self.borrowed_list(get(vals, l)?)?,
                             None => self.ptr.const_null(),
                         };
