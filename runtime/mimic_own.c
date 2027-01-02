@@ -379,7 +379,9 @@ MIM_CRASH_PART void crash_pretty(const char *sym, char *out, size_t cap) {
      * taken off already) */
     if (sym[0] == '_') sym++;
     if (strncmp(sym, "mimic_", 6) != 0 || cap < 8) {
-        snprintf(out, cap, "%s", sym);
+        /* (a runtime helper the split made global: `alloc_slow.mim`) */
+        const char *suffix = strstr(sym, ".mim");
+        snprintf(out, cap, "%.*s", suffix ? (int)(suffix - sym) : (int)strlen(sym), sym);
         return;
     }
     const char *p = sym + 6, *end = strchr(p, '$');
