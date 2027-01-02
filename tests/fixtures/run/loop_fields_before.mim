@@ -1,0 +1,39 @@
+module main
+
+// A loop's step reading fields of a record made before the loop (a list
+// to index, a number, a tuple's part), its state growing a list by `push`:
+// each field is read once, before the loop, and a list read from one has
+// its length read there too. The values are the same as read at every
+// step, whatever the branches or the lists' kinds.
+
+type Src = { words: [i64], shift: i64, name: str }
+type Out = { p: i64, acc: i64, out: [i64] }
+type Pick = { p: i64, out: [i64] }
+
+fn step(s: Out, src: Src, table: [i64]) -> Out {
+    let w = src.words[s.p % ≢ src.words] >>> src.shift
+    let hit = table[w & 7]
+    if hit >= 0 { { s with p: s.p + 1, acc: s.acc + hit, out: push(s.out, hit) } }
+    else { { s with p: s.p + 1, acc: s.acc - 1 } }
+}
+
+// the field read only on some steps (a branch): read where it is
+fn sometimes(s: Pick, src: Src) -> Pick {
+    if s.p % 3 == 0 { { s with p: s.p + 1, out: push(s.out, src.words[s.p % ≢ src.words]) } }
+    else { { s with p: s.p + 1 } }
+}
+
+fn main() {
+    let src = Src { words: ⍳ 50 ¨ (i => i * 2654435761 % 1000003), shift: 2, name: "src" }
+    let t = (7, [3, -1, 4, 1, -5, 9, 2, 6])
+    let e = Out { p: 0, acc: 0, out: [] } ▷ settle(s => step(s, src, t.1), s => s.p == 1000)
+    print("{e.acc} {≢ e.out} {+/ e.out} {e.out[0 ‥ 5]} {src.name}")
+    let bs = Src { words: [200, 17, 3, 255], shift: 0, name: "bytes" }
+    let b = Out { p: 0, acc: 0, out: [] } ▷ settle(s => step(s, bs, t.1), s => s.p == 10)
+    print("{b.acc} {b.out}")
+    let k = Pick { p: 0, out: [] } ▷ settle(s => sometimes(s, src), s => s.p == 100)
+    print("{≢ k.out} {+/ k.out}")
+    // a lambda step, the record's fields read in it
+    let l = (0, 0) ▷ settle(s => (s.0 + 1, s.1 + src.words[s.0 % 50] % 97 + src.shift), s => s.0 == 500)
+    print(l.1)
+}

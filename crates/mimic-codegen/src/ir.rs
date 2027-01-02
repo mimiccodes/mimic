@@ -17,6 +17,14 @@ use mimic_syntax::ast::RoutePart;
 /// A list of i64 kept in registers: its data's pointer, length and room.
 type RegList<'ctx> = (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>);
 
+/// Whether a field read at every step of a loop from a record made before
+/// it is read once before the loop (`MIMIC_LOOP_FIELDS=0`: at each step,
+/// to compare).
+fn loop_fields() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_LOOP_FIELDS").as_deref() != Ok("0"))
+}
+
 /// Whether `MIMIC_IR` asks for the IR (read once).
 pub(crate) fn wanted() -> (bool, bool) {
     static MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
@@ -1605,9 +1613,35 @@ impl<'ctx> Cg<'ctx, '_> {
                 Op::Field { base: b, tid, var, k, borrow, take } => {
                     let base = get(vals, *b)?;
                     let tid = *tid;
+                    let raw = self.raw_field(tid, var.map(|v| v as usize), *k as usize);
+                    // a field read at every step of a loop from a record
+                    // made before it, borrowed (no reference of its own
+                    // taken): read once, in the block before the loop. The
+                    // record cannot change while the loop borrows it, but a
+                    // call in the step (a `push` past its list's room) kept
+                    // LLVM from moving the read out, and a list read from
+                    // the field had its header read again at every step
+                    // (loop_hdr takes lists made before the loop only):
+                    // huffman's decoder read two slots and two lengths a bit
+                    let hoisted = loop_fields()
+                        && var.is_none()
+                        && !*take
+                        && (raw.is_some() || *borrow || !matches!(base, V::P(_, true)) || matches!(i.ty, mimic_ir::Ty::I64 | mimic_ir::Ty::F64 | mimic_ir::Ty::Bool))
+                        && self.ir_loops.open.last().is_some_and(|t| !t.inside.contains(&b.0) && t.always.contains(&i.dst.0));
+                    let here = self.b.get_insert_block().ok_or("internal compiler error: no block")?;
+                    if hoisted {
+                        let pre = self.ir_loops.open.last().map(|t| t.pre).ok_or("internal compiler error: no loop")?;
+                        match pre.get_terminator() {
+                            Some(t) => self.b.position_before(&t),
+                            None => self.b.position_at_end(pre),
+                        }
+                        if let Some(top) = self.ir_loops.open.last_mut() {
+                            top.inside.remove(&i.dst.0);
+                        }
+                    }
                     let p = self.basic(base).into_pointer_value();
                     let fp = self.slot_ptr(p, *k as usize)?;
-                    if let Some(el) = self.raw_field(tid, var.map(|v| v as usize), *k as usize) {
+                    let out = if let Some(el) = raw {
                         let x = self.load_raw(fp, el)?;
                         self.as_ty(x, ty, "field")?
                     } else {
@@ -1643,7 +1677,11 @@ impl<'ctx> Cg<'ctx, '_> {
                             V::P(x, false)
                         };
                         self.as_ty(v, ty, "field")?
+                    };
+                    if hoisted {
+                        self.b.position_at_end(here);
                     }
+                    out
                 }
                 // `{ r with … }` (in place when the record is held once, else
                 // on a copy): the base handed over when the IR moves it there,
