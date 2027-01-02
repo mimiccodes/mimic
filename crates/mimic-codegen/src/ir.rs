@@ -1573,6 +1573,12 @@ impl<'ctx> Cg<'ctx, '_> {
                     // (only starting a loop that keeps it in registers: not
                     // made, the loop starts from these values)
                     if var.is_none() && self.seed_unmade(r, i) && vs.iter().zip(fields).all(|(x, v)| !matches!(def_in(&f.body, *v).map(|d| d.ty), Some(mimic_ir::Ty::List(_))) || matches!(x, V::P(..))) {
+                        // (each list lent held here and now, as a record
+                        // made would hold it: its owner may let it go
+                        // before the loop starts, as in `{ … ways: s.ways }`
+                        // with `s` dropped in between)
+                        let kinds = self.reg_fields(*tid).ok_or("internal compiler error: a seed record not kept in registers")?;
+                        let vs = vs.into_iter().zip(kinds).map(|(x, k)| if matches!(k, RegKind::List) { self.own(x) } else { Ok(x) }).collect::<R<Vec<_>>>()?;
                         self.ir_seeds.insert(i.dst.0, vs);
                         self.null()
                     } else {
