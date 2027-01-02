@@ -1698,7 +1698,9 @@ fn runtime_compile(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&
     // what the runtime archive holds: this system's debug object, and its
     // release bitcode for each CPU level
     let tls = tls.is_some();
-    let plain = target.name.is_none() && !frame_pointers && !counting_rc() && !tls;
+    // (a glibc system's archive never serves the bundled musl its host
+    // target is on a machine without C tools: targets.rs)
+    let plain = target.name.is_none() && !crate::targets::bundled_libc_host() && !frame_pointers && !counting_rc() && !tls;
     let shipped = match (release, bitcode, level) {
         (false, false, None) if plain && cpu.is_none() => Some("debug.o".to_string()),
         (true, true, Some(l)) if plain => Some(format!("release-{l}.bc")),
@@ -1726,7 +1728,14 @@ fn runtime_compile(tc: &Toolchain, target: &Target, release: bool, cpu: Option<&
     let tmp = mimic_toolchain::jobs::temp_beside(&obj);
     let mut c = toolchain::cc(tc, target);
     c.args(&flags).arg(&src).arg("-o").arg(&tmp);
-    run_tool(c, "compiling the mimic runtime")?;
+    run_tool(c, "compiling the mimic runtime").map_err(|e| match tc {
+        // (a Mac without the SDK builds with the prebuilt runtime only)
+        Toolchain::Embedded(toolchain::Sysroot::Darwin { sdk, .. }) if !toolchain::has_sdk(sdk) => format!(
+            "{e}\nnote: this build compiles the runtime from source (not one of the prebuilt ones in {}), which needs the macOS SDK: install the Command Line Tools with `xcode-select --install`",
+            crate::rtpack::FILE
+        ),
+        _ => e,
+    })?;
     fs::rename(&tmp, &obj).map_err(|e| e.to_string())?;
     Ok((obj, shipped))
 }
