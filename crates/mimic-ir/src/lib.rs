@@ -1356,7 +1356,7 @@ impl Piece {
     /// Whether `p` holds of a value it reads ([`Piece::vals`]' order).
     pub fn any_val(&self, p: &mut dyn FnMut(Val) -> bool) -> bool {
         match self {
-            Piece::Whole(v) | Piece::Num(v) => p(*v),
+            Piece::Whole(v) | Piece::Num(v) | Piece::Own(v) => p(*v),
             Piece::Take(l, n) | Piece::Drop(l, n) => p(*l) || p(*n),
             Piece::Part(l, at, n) => p(*l) || p(*at) || p(*n),
             Piece::Map(t) => t.any_val(p),
