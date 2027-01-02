@@ -131,7 +131,7 @@ fn sole_branch(r: &Region, from: usize, v: Val) -> Option<(usize, bool)> {
 
 /// Whether the operation reads `v` itself (not inside its regions).
 fn reads(op: &Op, v: Val) -> bool {
-    op.operands().contains(&v)
+    op.reads(v)
 }
 
 /// Whether anything in `r` (nested regions included) reads `v`.

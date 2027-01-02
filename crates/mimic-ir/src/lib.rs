@@ -501,6 +501,7 @@ pub mod copies;
 pub mod escape;
 pub mod fold;
 pub mod fuse;
+pub mod index;
 pub mod join;
 pub mod own;
 pub mod reuse;
@@ -1190,6 +1191,13 @@ pub enum Change {
 }
 
 impl Change {
+    fn any_val(&self, p: &mut dyn FnMut(Val) -> bool) -> bool {
+        match self {
+            Change::Put(i, x) | Change::Fill(i, x) => p(*i) || p(*x),
+            Change::Push(x) | Change::Concat(x) | Change::Short(x) => p(*x),
+        }
+    }
+
     fn vals(&self) -> Vec<Val> {
         match self {
             Change::Put(i, x) | Change::Fill(i, x) => vec![*i, *x],
@@ -1229,6 +1237,17 @@ pub enum Tree {
 }
 
 impl Tree {
+    /// Whether `p` holds of a value it reads ([`Tree::vals`]' order).
+    pub fn any_val(&self, p: &mut dyn FnMut(Val) -> bool) -> bool {
+        match self {
+            Tree::Leaf(v, _) | Tree::Scalar(v) | Tree::Iota(v) => p(*v),
+            Tree::Int(_) | Tree::Float(_) => false,
+            Tree::Bin(_, a, b) => a.any_val(p) || b.any_val(p),
+            Tree::Un(_, a) | Tree::Narrow(_, a) => a.any_val(p),
+            Tree::Ast { uses, .. } => uses.iter().any(|(_, v, _)| p(*v)),
+        }
+    }
+
     /// The IR values it reads.
     pub fn vals(&self, out: &mut Vec<Val>) {
         match self {
@@ -1244,9 +1263,7 @@ impl Tree {
     }
 
     pub fn reads(&self, v: Val) -> bool {
-        let mut out = Vec::new();
-        self.vals(&mut out);
-        out.contains(&v)
+        self.any_val(&mut |x| x == v)
     }
 
     fn show(&self) -> String {
@@ -1330,6 +1347,16 @@ pub enum Piece {
 }
 
 impl Piece {
+    /// Whether `p` holds of a value it reads ([`Piece::vals`]' order).
+    pub fn any_val(&self, p: &mut dyn FnMut(Val) -> bool) -> bool {
+        match self {
+            Piece::Whole(v) | Piece::Num(v) => p(*v),
+            Piece::Take(l, n) | Piece::Drop(l, n) => p(*l) || p(*n),
+            Piece::Part(l, at, n) => p(*l) || p(*at) || p(*n),
+            Piece::Map(t) => t.any_val(p),
+        }
+    }
+
     pub fn vals(&self) -> Vec<Val> {
         match self {
             Piece::Whole(v) | Piece::Num(v) => vec![*v],
@@ -1347,28 +1374,56 @@ impl Piece {
 impl Op {
     /// The values the operation reads itself (not inside its regions).
     pub fn operands(&self) -> Vec<Val> {
+        let mut out = Vec::new();
+        self.each_operand(&mut |v| out.push(v));
+        out
+    }
+
+    /// [`Op::operands`] one at a time, in the same order, no list made.
+    pub fn each_operand(&self, f: &mut dyn FnMut(Val)) {
+        self.any_operand(&mut |v| {
+            f(v);
+            false
+        });
+    }
+
+    /// Whether `p` holds of an operand ([`Op::operands`]' order), stopping
+    /// at the first that does; no list made.
+    pub fn any_operand(&self, p: &mut dyn FnMut(Val) -> bool) -> bool {
         match self {
-            Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Null | Op::Param(_) | Op::Take(_) => vec![],
-            Op::Bin(_, a, b) | Op::Index(a, b, _, _) | Op::Set(a, _, b) | Op::GetAt(a, b) | Op::MapFind { map: a, key: b, .. } | Op::MapAt { map: a, entry: b, .. } => vec![*a, *b],
-            Op::SetAt(a, b, c) => vec![*a, *b, *c],
-            Op::Un(_, a) | Op::Convert(a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::TextIs(a, _) | Op::Route(a, _) | Op::RouteSpans(a, _) | Op::Payload(a) | Op::Check(a, _) => vec![*a],
-            Op::RouteCap(a, b, _) => vec![*a, *b],
-            Op::Record { fields, .. } => fields.clone(),
-            Op::With { base, fields, changes, .. } => std::iter::once(*base).chain(fields.iter().map(|f| f.1)).chain(changes.iter().flat_map(|(_, cs)| cs.iter().flat_map(|c| c.vals()))).collect(),
-            Op::Put { list, index, value, .. } => vec![*list, *index, *value],
-            Op::Push { list, value, .. } | Op::Concat { list, value, .. } => vec![*list, *value],
-            Op::Join(ps) => ps.iter().flat_map(|p| p.vals()).collect(),
-            Op::Reduce(_, t, _) | Op::Map(t) => {
-                let mut v = Vec::new();
-                t.vals(&mut v);
-                v
-            }
-            Op::Call { args, .. } => args.clone(),
-            Op::Make(xs) | Op::Pack { parts: xs, .. } => xs.clone(),
-            Op::Embed { uses, .. } => uses.iter().map(|(_, v, _)| *v).collect(),
-            Op::MapCell { map, key, default, uses, .. } => [*map, *key].into_iter().chain(*default).chain(uses.iter().map(|(_, v, _)| *v)).collect(),
-            Op::If { cond, .. } => vec![*cond],
-            Op::Loop { init, count, extra, .. } => std::iter::once(*init).chain(*count).chain(extra.iter().copied()).collect(),
+            Op::Int(_) | Op::Float(_) | Op::Bool(_) | Op::Unit | Op::Null | Op::Param(_) | Op::Take(_) => false,
+            Op::Bin(_, a, b) | Op::Index(a, b, _, _) | Op::Set(a, _, b) | Op::GetAt(a, b) | Op::MapFind { map: a, key: b, .. } | Op::MapAt { map: a, entry: b, .. } | Op::RouteCap(a, b, _) => p(*a) || p(*b),
+            Op::SetAt(a, b, c) => p(*a) || p(*b) || p(*c),
+            Op::Un(_, a) | Op::Convert(a) | Op::Get(a, _) | Op::Part(a, _) | Op::Share(a) | Op::Len(a) | Op::Drop(a) | Op::Field { base: a, .. } | Op::Tag(a) | Op::IsOk(a) | Op::TextIs(a, _) | Op::Route(a, _) | Op::RouteSpans(a, _) | Op::Payload(a) | Op::Check(a, _) | Op::If { cond: a, .. } => p(*a),
+            Op::Record { fields: xs, .. } | Op::Call { args: xs, .. } | Op::Make(xs) | Op::Pack { parts: xs, .. } => xs.iter().any(|v| p(*v)),
+            Op::With { base, fields, changes, .. } => p(*base) || fields.iter().any(|f| p(f.1)) || changes.iter().any(|(_, cs)| cs.iter().any(|c| c.any_val(p))),
+            Op::Put { list, index, value, .. } => p(*list) || p(*index) || p(*value),
+            Op::Push { list, value, .. } | Op::Concat { list, value, .. } => p(*list) || p(*value),
+            Op::Join(ps) => ps.iter().any(|x| x.any_val(p)),
+            Op::Reduce(_, t, _) | Op::Map(t) => t.any_val(p),
+            Op::Embed { uses, .. } => uses.iter().any(|(_, v, _)| p(*v)),
+            Op::MapCell { map, key, default, uses, .. } => p(*map) || p(*key) || default.is_some_and(|d| p(d)) || uses.iter().any(|(_, v, _)| p(*v)),
+            Op::Loop { init, count, extra, .. } => p(*init) || count.is_some_and(|c| p(c)) || extra.iter().any(|v| p(*v)),
+        }
+    }
+
+    /// Whether the operation reads `v` itself (not inside its regions).
+    pub fn reads(&self, v: Val) -> bool {
+        self.any_operand(&mut |x| x == v)
+    }
+
+    /// Whether the operation reads `v`, itself or anywhere in its regions.
+    pub fn mentions(&self, v: Val) -> bool {
+        self.reads(v) || self.any_region(&mut |g| g.mentions(v))
+    }
+
+    /// Whether `p` holds of a region inside the operation ([`Op::regions`]'
+    /// order), no list made.
+    pub fn any_region(&self, p: &mut dyn FnMut(&Region) -> bool) -> bool {
+        match self {
+            Op::If { then, els, .. } => p(then) || p(els),
+            Op::Loop { done, step, .. } => done.as_ref().is_some_and(|d| p(d)) || p(step),
+            _ => false,
         }
     }
 
@@ -1385,7 +1440,7 @@ impl Op {
 impl Region {
     /// Whether anything in the region (its regions included) reads `v`.
     pub fn mentions(&self, v: Val) -> bool {
-        self.result == Some(v) || self.insts.iter().any(|i| i.op.operands().contains(&v) || i.op.regions().iter().any(|r| r.mentions(v)))
+        self.result == Some(v) || self.insts.iter().any(|i| i.op.mentions(v))
     }
 }
 
@@ -1457,7 +1512,7 @@ pub fn list_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Reg
             && r.insts.iter().all(|i| match &i.op {
                 Op::Len(_) => true,
                 Op::Index(_, k, _, _) => *k != cur,
-                op => !op.operands().contains(&cur) && op.regions().iter().all(|r| !r.mentions(cur)),
+                op => !op.mentions(cur),
             })
     };
     if let Some(d) = done
@@ -1478,7 +1533,7 @@ pub fn list_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &Reg
             // registers, it gives them back
             Op::Loop { init, var: v2, count: Some(c), done: None, step: s2, moved: true, extra, .. } if *init == cur && *c != cur && extra.is_empty() && !s2.mentions(cur) && list_in_registers(*v2, i.ty, None, s2) => cur = i.dst,
             op => {
-                if op.operands().contains(&cur) || op.regions().iter().any(|r| r.mentions(cur)) {
+                if op.mentions(cur) {
                     return false;
                 }
             }
@@ -1517,7 +1572,7 @@ pub fn list_held_chain(var: Val, done: Option<&Region>, step: &Region) -> Option
             && r.insts.iter().all(|i| match &i.op {
                 Op::Len(_) => true,
                 Op::Index(_, k, _, _) => *k != cur,
-                op => !op.operands().contains(&cur) && op.regions().iter().all(|r| !r.mentions(cur)),
+                op => !op.mentions(cur),
             })
     };
     if done.is_some_and(|d| !reads_only(d, var)) {
@@ -1560,7 +1615,7 @@ pub fn parts_held_lists(var: Val, parts: &[mimic_check::types::Ty], done: Option
             && r.insts.iter().all(|i| match &i.op {
                 Op::Len(_) => true,
                 Op::Index(_, k, _, _) => *k != v,
-                op => !op.operands().contains(&v) && op.regions().iter().all(|g| !g.mentions(v)),
+                op => !op.mentions(v),
             })
     }
     let Some(Inst { op: Op::Pack { .. }, .. }) = step.result.and_then(|r| step.insts.last().filter(|i| i.dst == r)) else { return Vec::new() };
@@ -1608,7 +1663,7 @@ pub fn parts_held_lists(var: Val, parts: &[mimic_check::types::Ty], done: Option
                 op => {
                     // (the state itself, read anew; or a value of the chain
                     // used another way)
-                    let used = |x: Val| op.operands().contains(&x) || op.regions().iter().any(|g| g.mentions(x));
+                    let used = |x: Val| op.mentions(x);
                     if used(var) || chain.iter().any(|c| used(*c)) {
                         ok = false;
                     }
@@ -1645,7 +1700,7 @@ pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &R
             && r.insts.iter().all(|i| match &i.op {
                 Op::Len(_) | Op::Drop(_) => true,
                 Op::Index(_, k, _, _) => *k != l,
-                op => !op.operands().contains(&l) && op.regions().iter().all(|r| reads_only(r, l)),
+                op => !op.reads(l) && op.regions().iter().all(|r| reads_only(r, l)),
             })
     }
     // `r` given the record as `cur`: what it yields, the record made from
@@ -1712,7 +1767,7 @@ pub fn record_in_registers(var: Val, var_ty: Ty, done: Option<&Region>, step: &R
                     cur = i.dst;
                 }
                 op => {
-                    if op.operands().contains(&cur) || op.regions().iter().any(|r| r.mentions(cur)) {
+                    if op.mentions(cur) {
                         return None;
                     }
                 }
