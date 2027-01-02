@@ -1,2 +1,0 @@
-Fixed
-- Type inference settles on programs with a loop whose start has an empty list in it, `(0, [], xs) ▷ settle(step, done)`: the type of that `[]` was recorded for a reference to it, a new one each time, so inference never settled and ran all 64 of its rounds (a 100k-line program 8 rounds now, 3–4% fewer instructions to check), and the `[]` stayed a list of unknown type where the step makes it one of numbers.

@@ -1,2 +1,0 @@
-Fixed
-- The compiler no longer dies without a word on Linux now and then (SIGSEGV, no output: `mimic run`, `build`, `check` and `why` alike, about once in a few thousand runs, more often with more threads than cores). Its threads were let go of as they ended, which crashed it inside `pthread_detach`; each thread is now joined, and values freed in the background go to one thread that lives as long as the compiler.

@@ -1,1 +1,1 @@
-| The compiler built with profile-guided optimization and BOLT | Not done | Moved to 0.4.10 (the owner's decision of 2026-12-31); the release workflow builds it as before |
+| The compiler built with profile-guided optimization and BOLT | Not done | Profile-guided optimization measured in 0.4.10 (#659) and closed: no gain over fat LTO and one code generation unit; BOLT out of memory on GitHub's runners and without a profile on AWS (run 53220154358): deferred to 0.4.13 |

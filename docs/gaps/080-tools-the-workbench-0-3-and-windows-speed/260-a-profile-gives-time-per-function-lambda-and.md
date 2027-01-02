@@ -1,0 +1,1 @@
+| A profile gives time per function, lambda and kernel, not per line | `mimic profile --json` with each one's file and line | **Now:** open, later.<br>later (profiling builds with line tables, samples mapped to lines) |
