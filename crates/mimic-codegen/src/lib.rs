@@ -202,7 +202,7 @@ pub type CachedFn = unsafe fn(*mut std::ffi::c_void, *mut std::ffi::c_void, &Pat
 
 /// The options given to LLVM's command line, once per process (they change
 /// the machine code, so a cached object's key holds them).
-const LLVM_ARGS: [&std::ffi::CStr; 4] = [c"mimic", c"-x86-cmov-converter=false", c"-disable-cgp-select2branch", c"-aarch64-enable-global-isel-at-O=-1"];
+const LLVM_ARGS: [&std::ffi::CStr; 5] = [c"mimic", c"-x86-cmov-converter=false", c"-disable-cgp-select2branch", c"-aarch64-enable-global-isel-at-O=-1", c"-disable-lsr"];
 
 /// Compile the checked program to a native object file (and optionally
 /// textual LLVM IR and the generated interaction nets). Returns the file
@@ -1020,6 +1020,14 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // (what nothing calls dropped first: less for the propagation to walk)
         cg.module.run_passes("globaldce,ipsccp<no-func-spec>,globaldce", &tm, PassBuilderOptions::create()).s()?;
         clock.mark("unreached code dropped");
+    }
+    // loop strength reduction here, on the whole module, not in code
+    // generation (-disable-lsr): it follows the order of each value's uses,
+    // which a module written in parts once changed (EarlyCSE folds the
+    // copies it makes of what it already computed)
+    if settings.opt_level >= 1 {
+        cg.module.run_passes("function(loop-simplify,canon-freeze,loop(loop-reduce),early-cse)", &tm, PassBuilderOptions::create()).s()?;
+        clock.mark("loop strength reduced");
     }
     // every function of the program at a 64-byte boundary too, as the
     // runtime's (driver.rs): where the runtime's code falls no longer moves
