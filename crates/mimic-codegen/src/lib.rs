@@ -247,10 +247,14 @@ pub fn nets(p: &Program) -> (mimic_net::Book, mimic_net::Book, Vec<(mimic_check:
 /// The function symbols of a built program (Mach-O, ELF or COFF), with
 /// their addresses, sorted: `mimic profile` names sampled addresses by them.
 /// (A local symbol made global when the module was written in parts
-/// carries the suffix the split gave it, `.mim.<16 hex digits>`, see
-/// shim.cpp's mimic_split_codegen: left out, so it is named as written.)
+/// carries the suffix the split gave it, `.mim`, or `.mim.<16 hex digits>`
+/// for a variable of the cache of machine code, see shim.cpp: left out, so
+/// it is named as written.)
 pub fn symbols(path: &Path) -> R<Vec<(u64, String)>> {
     fn unsplit(n: String) -> String {
+        if let Some(base) = n.strip_suffix(".mim") {
+            return base.to_string();
+        }
         match n.len().checked_sub(21) {
             Some(at) if n.is_char_boundary(at) && n[at..].starts_with(".mim.") && n[at + 5..].bytes().all(|c| c.is_ascii_hexdigit()) => n[..at].to_string(),
             _ => n,
@@ -956,6 +960,7 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // reads and writes of lists in registers at running indices
         // (tape.rs): their lists in a stack slot where they can be
         cg.lower_tapes(true, "function(instcombine<no-verify-fixpoint>,simplifycfg)", &tm)?;
+        clock.mark("llvm late passes");
         for f in cold::release(cg.module.as_mut_ptr()) {
             // SAFETY: a live function of the module
             if let Some(f) = unsafe { FunctionValue::new(f) } {
@@ -1006,7 +1011,9 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
         // release of a value moved before the call folds away)
         cg.module.run_passes("function(mem2reg,instsimplify,simplifycfg,jump-threading,simplifycfg,tailcallelim)", &tm, PassBuilderOptions::create()).s()?;
     }
-    clock.mark("llvm late passes");
+    // (optimised builds: the light pipeline of the functions that run once,
+    // cold.rs, and an interpreter's threaded dispatch, after the late passes)
+    clock.mark(if settings.opt_level > 0 { "light passes" } else { "llvm late passes" });
     // constants passed to the runtime's generic entries (`mim_prim1`'s
     // primitive, a binop's operator) carried into them once more, now
     // that the cold functions calling them are optimised, and what no
@@ -1117,14 +1124,14 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
 }
 
 /// A part of machine code as `--timings` names it: its first function by
-/// its Mimic name (`_mimic_app__main__scale$.mim.0…` → `main::scale`), and
+/// its Mimic name (`_mimic_app__main__scale$.mim` → `main::scale`), and
 /// how many more it holds.
 fn part_name(part: &str) -> String {
     let (first, more) = match part.split_once(" and ") {
         Some((f, m)) => (f, format!(" and {m}")),
         None => (part, String::new()),
     };
-    let first = first.split(".mim.").next().unwrap_or(first);
+    let first = first.split(".mim").next().unwrap_or(first);
     let name = match first.strip_prefix("_mimic_") {
         Some(rest) => {
             let base = rest.split('$').next().unwrap_or(rest);

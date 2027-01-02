@@ -50,6 +50,24 @@ def sections(exe: str) -> list[tuple[str, int]]:
     return rows
 
 
+def symbols(exe: str) -> list[tuple[str, str, int]]:
+    """The executable's symbols with a size (name, kind, bytes), largest
+    first (`nm -S`, ELF only); none when nm is not on the PATH."""
+    try:
+        out = subprocess.run(["nm", "-S", "--size-sort", "-r", exe], capture_output=True, text=True).stdout
+    except OSError:
+        return []
+    rows = []
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) == 4:
+            try:
+                rows.append((f[3], f[2], int(f[1], 16)))
+            except ValueError:
+                pass
+    return rows
+
+
 def code(exe: str | None) -> int | None:
     if not exe:
         return None
@@ -85,6 +103,11 @@ def main() -> int:
                 print(f"\nsections of {n}:")
                 for sec, b in sections(PATHS[n]):
                     print(f"  {sec}\t{b}")
+                big = symbols(PATHS[n])[:25]
+                if big:
+                    print(f"largest symbols of {n}:")
+                    for sym, kind, b in big:
+                        print(f"  {sym}\t{kind}\t{b}")
     if a.out:
         Path(a.out).write_text("name\tbytes\tcode\n" + "\n".join(lines + [summary]) + "\n")
     return 0

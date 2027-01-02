@@ -135,7 +135,7 @@ impl<'ctx> Cg<'ctx, '_> {
         fn collect<'a>(r: &'a Region, v: Val, uses: &mut Vec<&'a Inst>, res: &mut bool) {
             *res |= r.result == Some(v);
             for x in &r.insts {
-                if x.op.operands().contains(&v) {
+                if x.op.reads(v) {
                     uses.push(x);
                 }
                 for sub in x.op.regions() {
@@ -587,7 +587,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             let (mut ok, mut fine, mut others) = (true, 0usize, 0usize);
             for (x, in_loop) in &xs {
-                if !x.op.operands().contains(&v) {
+                if !x.op.reads(v) {
                     continue;
                 }
                 match &x.op {

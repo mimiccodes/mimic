@@ -884,7 +884,7 @@ impl Lower<'_> {
         // (the pattern's fields the guard does not read: not read here, so
         // the arm's body may take them out of the node it writes again,
         // `Bin(a, v, b) if k < v => Bin(add(a, k), v, b)`)
-        let read = |x: Val, r: &Region| r.result == Some(x) || r.insts.iter().any(|j| j.op.operands().contains(&x) || j.op.regions().iter().any(|g| g.mentions(x)));
+        let read = |x: Val, r: &Region| r.result == Some(x) || r.insts.iter().any(|j| j.op.mentions(x));
         let unread: Vec<Val> = gr.insts.iter().filter(|i| matches!(i.op, Op::Field { .. }) && !read(i.dst, &gr)).map(|i| i.dst).collect();
         gr.insts.retain(|i| !unread.contains(&i.dst));
         Some(Some(match t {
@@ -1327,7 +1327,7 @@ impl Lower<'_> {
     /// part by part.
     fn as_parts(&mut self, r: &mut Region, v: Val, tt: mimic_check::types::Ty, tys: &[Ty], span: mimic_syntax::Span) -> Option<Val> {
         let pt = Ty::Parts(tt);
-        let used = r.insts.iter().any(|i| i.op.operands().contains(&v) || i.op.regions().iter().any(|g| g.mentions(v)));
+        let used = r.insts.iter().any(|i| i.op.mentions(v));
         if !used && let Some(j) = r.insts.iter().rposition(|i| i.dst == v) {
             match &mut r.insts[j].op {
                 Op::Record { tid: usize::MAX, var: None, fields, moves } if fields.len() == tys.len() => {

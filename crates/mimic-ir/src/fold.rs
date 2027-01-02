@@ -129,7 +129,7 @@ fn check(r: &Region, t: Val, base: Val, k: u32, seen: bool, looped: bool, ok: &m
         if i.dst == t {
             seen = true;
         }
-        if i.op.operands().contains(&t) {
+        if i.op.reads(t) {
             match &i.op {
                 Op::With { base: b, fields, .. } if *b == base && fields.iter().filter(|f| f.1 == t).count() == 1 && fields.iter().any(|f| f.1 == t && f.0 == k) && !looped && seen => *withs += 1,
                 _ => *ok = false,

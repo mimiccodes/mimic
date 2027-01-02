@@ -92,7 +92,7 @@ fn appends_only(step: &Region, var: Val) -> bool {
         match &i.op {
             Op::Concat { list, value, .. } | Op::Push { list, value, .. } if *list == cur && *value != cur => cur = i.dst,
             op => {
-                if op.operands().contains(&cur) || op.regions().iter().any(|g| g.mentions(cur)) {
+                if op.mentions(cur) {
                     return false;
                 }
             }

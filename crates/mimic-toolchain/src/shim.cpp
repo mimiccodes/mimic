@@ -568,6 +568,10 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
     // does (`.llvm.<hash>`): a name with a dot is none C can define, and
     // the hash, of the module's names alone, keeps the parts the same on any
     // number of threads. (Unnamed ones are named, to be found in each part.)
+    // A named one's suffix is `.mim` alone: its name is already the only
+    // one in the module, and the executable's symbol table holds each name
+    // (16 hex digits on each of a few hundred runtime helpers and string
+    // constants were about 10 KB of a corpus program's file).
     uint64_t h = 1469598103934665603ULL;
     for (llvm::GlobalValue &G : M.global_values()) {
         for (char ch : G.getName()) h = (h ^ (unsigned char)ch) * 1099511628211ULL;
@@ -583,7 +587,7 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
         if (!G.hasName())
             G.setName(llvm::Twine("__llvmsplit_unnamed") + suffix);
         else if (G.hasLocalLinkage())
-            G.setName(G.getName() + suffix);
+            G.setName(G.getName() + ".mim");
         if (G.hasLocalLinkage()) {
             G.setLinkage(llvm::GlobalValue::ExternalLinkage);
             G.setVisibility(llvm::GlobalValue::HiddenVisibility);
@@ -1003,7 +1007,7 @@ extern "C" int mimic_cached_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmre
     // the local functions and variables made hidden globals, named to last
     for (llvm::Function &F : M)
         if (F.hasLocalLinkage()) {
-            F.setName((F.hasName() ? F.getName().str() : std::string("mim.fn")) + ".mim.0000000000000000");
+            F.setName((F.hasName() ? F.getName().str() : std::string("mim.fn")) + ".mim");
             F.setLinkage(llvm::GlobalValue::ExternalLinkage);
             F.setVisibility(llvm::GlobalValue::HiddenVisibility);
             F.setDSOLocal(true);
