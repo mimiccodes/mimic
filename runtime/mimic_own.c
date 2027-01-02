@@ -253,9 +253,12 @@ void mim_par_for_timed(int64_t n, void (*f)(void *, int64_t, int64_t), void *ctx
  * parallel paths need. */
 typedef struct {
     void *key;
-    int64_t per;   /* ns per 1,024 elements; 0: not known */
+    int64_t per;   /* ns per 1,024 elements on one thread; 0: not known */
+    int64_t pool;  /* … summed over the chunks of the last pass on the pool */
+    int64_t infl;  /* how much more that sum is than one thread's time, x1024 */
     int64_t skips; /* passes on the pool not timed since the last timed */
     int32_t here;  /* the last pass ran on this thread */
+    int32_t tried; /* a pass has run on this thread */
 } kernel_slot;
 static kernel_slot *g_kernel_tab;
 
@@ -283,9 +286,10 @@ static kernel_slot *kernel_slot_of(void *key) {
     kernel_slot *s = &t[each_slot(key)];
     if (s->key != key) {
         s->key = key;
-        s->per = 0;
+        s->per = s->pool = 0;
+        s->infl = 1024;
         s->skips = 0;
-        s->here = 0;
+        s->here = s->tried = 0;
     }
     return s;
 }
@@ -336,8 +340,11 @@ static void kernel_par(int64_t n, int64_t grain, mim_task f, void *ctx, int cont
     }
     s->skips = 0;
     /* (a quarter either way before the choice changes: a cost near the
-     * line does not switch it every pass) */
-    int pool = !per || kernel_worth_sharing(s->here ? est * 4 / 5 : est * 5 / 4, nchunks);
+     * line does not switch it every pass. The first pass that is not
+     * clearly worth sharing runs here once, whatever the sum on the pool
+     * said: two threads on one core, as on GitHub's x86 runners, each run
+     * slower, and the sum overstates the work, `knapsack`'s rows by half) */
+    int pool = !per || kernel_worth_sharing(est / 2, nchunks) || (s->tried && kernel_worth_sharing(s->here ? est * 4 / 5 : est * 5 / 4, nchunks));
     s->here = !pool;
     if (pool) {
         kernel_timed_ctx k = {f, ctx, 0};
@@ -353,6 +360,18 @@ static void kernel_par(int64_t n, int64_t grain, mim_task f, void *ctx, int cont
         t_in_parallel = saved;
     }
     int64_t now = spent / n * 1024 + spent % n * 1024 / n;
+    if (now < 1) now = 1;
+    if (pool) {
+        s->pool = now;
+        now = now * 1024 / s->infl;
+    } else {
+        s->tried = 1;
+        /* (the pool's sum against this thread's time, when both are known) */
+        if (s->pool) {
+            int64_t r = s->pool * 1024 / now;
+            s->infl = r < 1024 ? 1024 : r > 4096 ? 4096 : r;
+        }
+    }
     if (now < 1) now = 1;
     /* (half the last cost, half this pass's: one slow pass, an interrupt
      * or a page faulted in, moves it only half way) */
@@ -404,6 +423,9 @@ typedef struct {
     mim_val *f;
     mim_val **out;
     int64_t from;
+    int64_t *at;     /* where each piece's separator starts in the text */
+    char *to;        /* the text's bytes */
+    const mim_val *sep;
 } join_rest_ctx;
 
 static void join_rest_range(void *c, int64_t lo, int64_t hi) {
@@ -415,17 +437,45 @@ static void join_rest_range(void *c, int64_t lo, int64_t hi) {
     }
 }
 
+/* each piece (and the separator before it) copied to its place, then let
+ * go, on the thread that copies it */
+static void join_copy_range(void *c, int64_t lo, int64_t hi) {
+    join_rest_ctx *k = (join_rest_ctx *)c;
+    int64_t s = k->sep->len;
+    for (int64_t i = lo; i < hi; i++) {
+        char *to = k->to + k->at[i];
+        if (i + k->from > 0) {
+            memcpy(to, k->sep->data, (size_t)s);
+            to += s;
+        }
+        memcpy(to, k->out[i]->data, (size_t)k->out[i]->len);
+        mim_release(k->out[i]);
+    }
+}
+
+/* The pieces from `from` on, made on the pool, appended to acc (owned,
+ * held once, the loop's text) in order: their places worked out first, the
+ * text grown once, then the copies and the frees on the pool as well, so
+ * only the sum of their lengths is done here, one piece at a time. */
 mim_val *mim_text_join_rest(mim_val *acc, mim_val *f, mim_val *sep, int64_t from, int64_t n) {
     int64_t m = n - from;
     if (m <= 0) return acc;
     mim_val **out = (mim_val **)malloc(sizeof(mim_val *) * (size_t)m);
-    if (!out) mim_panic("out of memory");
-    join_rest_ctx c = {f, out, from};
+    int64_t *at = (int64_t *)malloc(sizeof(int64_t) * (size_t)m);
+    if (!out || !at) mim_panic("out of memory");
+    join_rest_ctx c = {f, out, from, at, NULL, sep};
     parallel_for_grain(m, fine_grain(m), join_rest_range, &c);
+    int64_t total = acc->len;
     for (int64_t k = 0; k < m; k++) {
-        acc = mim_text_join_add(acc, out[k], sep, from + k == 0);
-        mim_release(out[k]);
+        at[k] = total;
+        total += (from + k > 0 ? sep->len : 0) + out[k]->len;
     }
+    if (payload_bytes(MIM_CHAR, total) <= text_room(acc)) acc->len = total;
+    else acc = grow_owned(acc, total);
+    acc->data[total] = 0;
+    c.to = (char *)acc->data;
+    parallel_for_grain(m, fine_grain(m), join_copy_range, &c);
+    free(at);
     free(out);
     return acc;
 }
