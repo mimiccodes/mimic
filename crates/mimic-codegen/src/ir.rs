@@ -1628,11 +1628,26 @@ impl<'ctx> Cg<'ctx, '_> {
                     // before the loop only): huffman's decoder read two
                     // slots and two lengths a bit. (In a loop with no such
                     // call LLVM moves the read out itself; moved here too,
-                    // kmp's search ran 0.5% more instructions.)
+                    // kmp's search ran 0.5% more instructions. Nor in a
+                    // loop inside another, whose block before it runs at
+                    // every step of the outer one: levenshtein's row of
+                    // cells, reading the grid's last row, ran 2.4% more
+                    // instructions on x86.)
+                    // (only a read that is loads and no branch, nothing
+                    // converted: a number stored raw, a list of numbers, a
+                    // text; a boxed number was unboxed by a branch, which
+                    // cannot go before the block's end; wasm32 keeps
+                    // numbers boxed)
+                    let plain = match raw {
+                        Some(el) => matches!(el, El::I64 | El::F64 | El::Bool) && matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool),
+                        None => !matches!(i.ty, mimic_ir::Ty::I64 | mimic_ir::Ty::F64 | mimic_ir::Ty::Bool) && matches!(ty, Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool | El::Char, 0)),
+                    };
                     let hoisted = loop_fields()
+                        && plain
                         && var.is_none()
                         && !*take
-                        && (raw.is_some() || *borrow || !matches!(base, V::P(_, true)) || matches!(i.ty, mimic_ir::Ty::I64 | mimic_ir::Ty::F64 | mimic_ir::Ty::Bool))
+                        && (raw.is_some() || *borrow || !matches!(base, V::P(_, true)))
+                        && self.ir_loops.open.len() == 1
                         && self.ir_loops.open.last().is_some_and(|t| t.grows && !t.inside.contains(&b.0) && t.always.contains(&i.dst.0));
                     let here = self.b.get_insert_block().ok_or("internal compiler error: no block")?;
                     if hoisted {
