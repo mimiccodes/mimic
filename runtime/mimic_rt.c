@@ -1653,9 +1653,12 @@ static char *vm_os_move(char *base, size_t res, size_t to_res) {
 #endif
 #define VM_MIN ((size_t)1 << 20)
 #define VM_GRAIN ((size_t)64 << 10)
+/* base: the block (its header); reserved, committed: bytes from base;
+ * map: where its mapping starts (base less its colour, vm_colour) */
 typedef struct {
     char *base;
     size_t reserved, committed;
+    char *map;
 } vm_block;
 static vm_block *g_vm;
 static int g_vm_n, g_vm_cap;
@@ -1666,6 +1669,21 @@ static void vm_lock(void) {
 }
 static void vm_unlock(void) { __atomic_store_n(&g_vm_lock, 0, __ATOMIC_RELEASE); }
 static size_t vm_round(size_t n) { return (n + VM_GRAIN - 1) & ~(VM_GRAIN - 1); }
+/* Where in its first 4 KB a new block of its own starts (Linux, macOS): a
+ * multiple of 64 bytes, another for each block. On 2 MB boundaries all,
+ * two big lists read and written together (a parallel sort's chunks) used
+ * the same cache sets: `sort` on all cores +15%, its misses +20%. */
+static size_t vm_colour(void) {
+#ifdef _WIN32
+    return 0;
+#else
+    static uint32_t k;
+    uint32_t n = __atomic_fetch_add(&k, 1, __ATOMIC_RELAXED);
+    return (size_t)64 * (1 + (n * 29u) % 63u);
+#endif
+}
+/* a block's whole mapping given back */
+static void vm_drop(vm_block b) { vm_os_release(b.map, b.reserved + (size_t)(b.base - b.map)); }
 /* (under the lock) the index of p's block, or -1 */
 static int vm_find(const void *p) {
     for (int i = 0; i < g_vm_n; i++)
@@ -1684,7 +1702,10 @@ static inline int vm_maybe(const void *p) {
     (void)p;
     return 1;
 #else
-    return ((uintptr_t)p & (((uintptr_t)2 << 20) - 1)) == 0;
+    /* (a block's colour: within the first 4 KB past a 2 MB boundary, a
+     * multiple of 64) */
+    uintptr_t a = (uintptr_t)p;
+    return (a & (((uintptr_t)2 << 20) - 1)) < 4096 && (a & 63) == 0;
 #endif
 }
 /* Reservations let go, kept (their pages committed) for the next block
@@ -1704,7 +1725,7 @@ static vm_block vm_keep_take(size_t n) {
     int best = -1;
     for (int k = 0; k < VM_KEEPS; k++)
         if (g_vm_keep[k].base && g_vm_keep[k].reserved >= n && (best < 0 || g_vm_keep[k].committed > g_vm_keep[best].committed)) best = k;
-    vm_block b = {NULL, 0, 0};
+    vm_block b = {NULL, 0, 0, NULL};
     if (best >= 0) {
         b = g_vm_keep[best];
         g_vm_keep[best].base = NULL;
@@ -1721,7 +1742,7 @@ static void *vm_new(size_t n) {
         if (com > kept.committed) {
             if (vm_os_commit(kept.base + kept.committed, com - kept.committed)) kept.committed = com;
             else {
-                vm_os_release(kept.base, kept.reserved);
+                vm_drop(kept);
                 kept.base = NULL;
             }
         }
@@ -1734,7 +1755,7 @@ static void *vm_new(size_t n) {
             return kept.base;
         }
         vm_unlock();
-        vm_os_release(kept.base, kept.reserved);
+        vm_drop(kept);
     }
 #ifdef _WIN32
     size_t res = vm_round(n > (SIZE_MAX / 4) ? n : n * 4);
@@ -1747,11 +1768,13 @@ static void *vm_new(size_t n) {
     size_t res = vm_round(n > (SIZE_MAX / 16) ? n : n * 16);
     if (res < ((size_t)256 << 20)) res = (size_t)256 << 20;
 #endif
-    char *base = vm_os_reserve(res);
-    if (!base) return NULL;
+    char *map = vm_os_reserve(res);
+    if (!map) return NULL;
+    size_t off = vm_colour();
+    char *base = map + off;
     size_t com = vm_round(n);
-    if (!vm_os_commit(base, com)) {
-        vm_os_release(base, res);
+    if (!vm_os_commit(map, com + off)) {
+        vm_os_release(map, res);
         return NULL;
     }
     vm_lock();
@@ -1760,13 +1783,13 @@ static void *vm_new(size_t n) {
         vm_block *nb = (vm_block *)realloc(g_vm, sizeof(vm_block) * (size_t)cap);
         if (!nb) {
             vm_unlock();
-            vm_os_release(base, res);
+            vm_os_release(map, res);
             return NULL;
         }
         g_vm = nb;
         g_vm_cap = cap;
     }
-    g_vm[g_vm_n++] = (vm_block){base, res, com};
+    g_vm[g_vm_n++] = (vm_block){base, res - off, com, map};
     vm_unlock();
     return base;
 }
@@ -1804,13 +1827,13 @@ static void vm_let_go(vm_block b) {
             vm_block out = g_vm_keep[at];
             g_vm_keep[at] = b;
             vm_unlock();
-            if (out.base) vm_os_release(out.base, out.reserved);
+            if (out.base) vm_drop(out);
             return;
         }
         vm_unlock();
     }
 #endif
-    vm_os_release(b.base, b.reserved);
+    vm_drop(b);
 }
 /* (the ways past vm_maybe kept out of line: big_free, big_usable and
  * big_realloc stay small where the runtime's list code inlines them, as
@@ -1851,16 +1874,25 @@ static size_t big_trim(void *p, size_t used) {
     (void)used;
     return 0;
 #else
-    const size_t huge = (size_t)2 << 20;
-    size_t head = (used + huge - 1) & ~(huge - 1);
+    const uintptr_t huge = (uintptr_t)2 << 20;
+    size_t off = vm_colour();
     vm_lock();
     int i = vm_find(p);
-    if (i < 0 || head >= g_vm[i].committed || g_vm[i].committed - head < VM_MIN) {
+    if (i < 0) {
         vm_unlock();
         return 0;
     }
     vm_block b = g_vm[i];
-    vm_block tail = {b.base + head, b.reserved - head, b.committed - head};
+    /* (the tail's mapping from the 2 MB boundary past `used`, its block
+     * that far and its colour further) */
+    char *cut = (char *)(((uintptr_t)b.base + used + huge - 1) & ~(huge - 1));
+    char *tb = cut + off;
+    if (tb >= b.base + b.committed || (size_t)(b.base + b.committed - tb) < VM_MIN) {
+        vm_unlock();
+        return 0;
+    }
+    vm_block tail = {tb, (size_t)(b.base + b.reserved - tb), (size_t)(b.base + b.committed - tb), cut};
+    size_t head = (size_t)(cut - b.base);
     g_vm[i].reserved = head;
     g_vm[i].committed = head;
     vm_unlock();
@@ -1915,11 +1947,12 @@ static __attribute__((noinline)) void *big_realloc_vm(void *p, size_t n) {
         if (n <= SIZE_MAX / 8) {
             const size_t huge = (size_t)2 << 20;
             size_t res = (vm_round(n * 4) + huge - 1) & ~(huge - 1);
-            char *q = vm_os_move(b.base, b.reserved, res);
+            size_t off = (size_t)(b.base - b.map);
+            char *q = vm_os_move(b.map, b.reserved + off, res);
             if (q) {
-                g_vm[i] = (vm_block){q, res, vm_round(n)};
+                g_vm[i] = (vm_block){q + off, res - off, vm_round(n), q};
                 vm_unlock();
-                return q;
+                return q + off;
             }
         }
 #endif
