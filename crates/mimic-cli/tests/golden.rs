@@ -310,6 +310,50 @@ fn llvm_fixtures() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A release build's LLVM code is the same byte for byte on one thread
+/// and on many: the compiler's own threads (checking, inference, the
+/// rewrites of each function) change how fast it is, never what it makes.
+/// (Each program copied to a folder of its own first, so that no other test
+/// builds into the same place meanwhile; `swizzle_moves` built more often,
+/// as its swizzles once came out unrewritten on some builds in Windows.)
+#[test]
+fn builds_the_same_on_any_number_of_threads() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("mimic-golden-same-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut failures = Vec::new();
+    for (name, src, threads) in [
+        ("swizzle_moves", "tests/fixtures/llvm/swizzle_moves.mim", &[1, 16, 4, 16, 16, 8, 16][..]),
+        ("lu", "bench/lu/main.mim", &[1, 16, 4][..]),
+        ("json", "bench/json/main.mim", &[1, 16, 4][..]),
+        ("huffman", "bench/huffman/main.mim", &[1, 16, 4][..]),
+    ] {
+        let f = dir.join(format!("{name}.mim"));
+        std::fs::copy(root.join(src), &f).unwrap();
+        let mut first: Option<(usize, String)> = None;
+        for &t in threads {
+            let out = mimic().args(["build", "--release", "--emit-ir"]).arg(&f).env("MIMIC_THREADS", t.to_string()).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+            let Some(exe) = text.lines().find_map(|l| l.split_once("Finished executable → ").map(|(_, p)| PathBuf::from(p.trim()))) else {
+                failures.push(format!("{name} on {t} threads: no executable\n{text}"));
+                break;
+            };
+            let ll = std::fs::read_to_string(exe.with_extension("ll")).unwrap();
+            match &first {
+                None => first = Some((t, ll)),
+                Some((t0, ll0)) if *ll0 != ll => {
+                    let (k, (a, b)) = ll0.lines().zip(ll.lines()).enumerate().find(|(_, (a, b))| a != b).unwrap_or((0, ("(a line less)", "")));
+                    failures.push(format!("{name}: the LLVM code on {t} threads is not the one on {t0}: line {}\n  {a}\n  {b}", k + 1));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn fail_fixtures() {
     let mut failures = Vec::new();
