@@ -35,6 +35,7 @@
 #include "llvm/Transforms/Utils/ValueMapper.h"
 #include <functional>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
@@ -373,7 +374,7 @@ static const uint64_t PART_WEIGHT = 1500;
 // module's order); a variable tied to no function goes into part 0. The
 // placement depends on the module's code alone, never on its names. Returns
 // how many parts have anything.
-static int place_parts(llvm::Module &M, int count, const std::unordered_set<llvm::GlobalValue *> &keep, std::unordered_map<std::string, int> &part) {
+static int place_parts(llvm::Module &M, int count, const std::unordered_set<llvm::GlobalValue *> &keep, std::unordered_map<llvm::GlobalValue *, int> &part) {
     std::vector<llvm::GlobalValue *> defs;
     std::unordered_map<llvm::GlobalValue *, size_t> index;
     for (llvm::GlobalValue &G : M.global_values()) {
@@ -452,16 +453,137 @@ static int place_parts(llvm::Module &M, int count, const std::unordered_set<llvm
         if (renumber[(size_t)of[g]] < 0)
             renumber[(size_t)of[g]] = used++;
     for (size_t i = 0; i < defs.size(); i++)
-        part[defs[i]->getName().str()] = renumber[(size_t)of[root(i)]];
+        part[defs[i]] = renumber[(size_t)of[root(i)]];
     return used;
+}
+
+// The module's local variables that can stay local when it is split
+// (mimic_split_codegen): each used from one part alone (by that part's
+// functions, or from the initializer of a variable there), moved into that
+// part (`part`); one used by nobody stays where it is. The rest are made
+// global for the parts to reach them. A local variable left local is no
+// symbol of the executable (a private one, such as a string constant) or a
+// local one under its own name: of the symbols of a program split in parts
+// about 40% were such variables made global, each a name in the symbol
+// table. The functions stay where place_parts put them.
+static std::unordered_set<llvm::GlobalValue *> one_part_locals(llvm::Module &M, const std::unordered_set<llvm::GlobalValue *> &keep, std::unordered_map<llvm::GlobalValue *, int> &part) {
+    std::unordered_set<llvm::GlobalValue *> local;
+    std::unordered_map<llvm::GlobalValue *, int> state; // 1: being looked at; 2: done
+    std::function<int(llvm::GlobalVariable *)> place;
+    // the parts the use `U` of a variable is in, into `in`; false when one
+    // cannot be known
+    std::function<bool(llvm::User *, std::set<int> &)> uses = [&](llvm::User *U, std::set<int> &in) -> bool {
+        if (auto *I = llvm::dyn_cast<llvm::Instruction>(U)) {
+            auto it = part.find(I->getFunction());
+            if (it == part.end())
+                return false;
+            in.insert(it->second);
+            return true;
+        }
+        if (auto *W = llvm::dyn_cast<llvm::GlobalVariable>(U)) {
+            // (`llvm.used` keeps in each part what the part defines)
+            if (W->getName() == "llvm.used" || W->getName() == "llvm.compiler.used")
+                return true;
+            if (W->hasAppendingLinkage()) {
+                in.insert(0);
+                return true;
+            }
+            int k = place(W);
+            if (k < 0)
+                return false;
+            in.insert(k);
+            return true;
+        }
+        if (llvm::isa<llvm::GlobalValue>(U) || !llvm::isa<llvm::Constant>(U))
+            return false;
+        for (llvm::User *X : U->users())
+            if (!uses(X, in))
+                return false;
+        return true;
+    };
+    // the part of the variable `G` once placed; -1 while it is being placed
+    // (a variable reached again through its own initializer)
+    place = [&](llvm::GlobalVariable *G) -> int {
+        auto at = part.find(G);
+        if (at == part.end())
+            return -1;
+        int &s = state[G];
+        if (s == 1)
+            return -1;
+        if (s == 2)
+            return at->second;
+        s = 1;
+        bool candidate = G->hasLocalLinkage() && G->hasInitializer() && !keep.count(G) && !G->hasComdat();
+        std::set<int> in;
+        bool known = true;
+        if (candidate)
+            for (llvm::User *U : G->users())
+                if (!uses(U, in)) {
+                    known = false;
+                    break;
+                }
+        if (candidate && known && in.size() <= 1) {
+            if (in.size() == 1)
+                at->second = *in.begin();
+            local.insert(G);
+        }
+        state[G] = 2;
+        return at->second;
+    };
+    for (llvm::GlobalVariable &G : M.globals())
+        place(&G);
+    return local;
+}
+
+// The module's local constants used from several parts that each part
+// using one gets a copy of instead (clone_part), still local: a C string
+// (the linker keeps one of equal strings) or one of at most 16 bytes (less
+// than its symbol, name and entry). Each is used by code alone, names no
+// other global, and its address is not significant (unnamed_addr).
+static std::unordered_set<std::string> copied_constants(llvm::Module &M, const std::unordered_set<llvm::GlobalValue *> &keep, const std::unordered_set<llvm::GlobalValue *> &local) {
+    std::unordered_set<std::string> out;
+    std::function<bool(const llvm::User *)> by_code = [&](const llvm::User *U) {
+        if (llvm::isa<llvm::Instruction>(U))
+            return true;
+        if (!llvm::isa<llvm::ConstantExpr>(U))
+            return false;
+        for (const llvm::User *W : U->users())
+            if (!by_code(W))
+                return false;
+        return true;
+    };
+    // (and names no other global: a copy refers to nothing)
+    std::function<bool(const llvm::Constant *)> plain = [&](const llvm::Constant *C) {
+        if (llvm::isa<llvm::GlobalValue>(C) || llvm::isa<llvm::BlockAddress>(C) || llvm::isa<llvm::ConstantExpr>(C))
+            return false;
+        for (const llvm::Use &U : C->operands())
+            if (!plain(llvm::cast<llvm::Constant>(U.get())))
+                return false;
+        return true;
+    };
+    for (llvm::GlobalVariable &G : M.globals()) {
+        if (!G.hasLocalLinkage() || !G.isConstant() || !G.hasInitializer() || G.isThreadLocal() || G.hasComdat() || !G.hasGlobalUnnamedAddr() || keep.count(&G) || local.count(&G) || !plain(G.getInitializer()))
+            continue;
+        auto *S = llvm::dyn_cast<llvm::ConstantDataSequential>(G.getInitializer());
+        bool small = (S && S->isCString()) || M.getDataLayout().getTypeAllocSize(G.getValueType()) <= 16;
+        G.removeDeadConstantUsers();
+        bool code = small;
+        for (const llvm::User *U : G.users())
+            code = code && by_code(U);
+        if (code)
+            out.insert(G.getName().str());
+    }
+    return out;
 }
 
 // Part `k` of a module (see mimic_split_codegen), cloned from it: what other
 // parts define is a declaration in it, and the lists every part would
 // otherwise repeat keep only what is defined here (constructors and the
 // module's assembly: part 0; `llvm.used`: what the part defines).
-static std::unique_ptr<llvm::Module> clone_part(const llvm::Module &M, int k, const std::unordered_map<std::string, int> &part) {
+static std::unique_ptr<llvm::Module> clone_part(const llvm::Module &M, int k, const std::unordered_map<std::string, int> &part, const std::unordered_set<std::string> &copied) {
     auto mine = [&](const llvm::GlobalValue &G) {
+        if (copied.count(G.getName().str()))
+            return true;
         auto it = part.find(G.getName().str());
         return it == part.end() ? k == 0 : it->second == k;
     };
@@ -504,10 +626,14 @@ static std::unique_ptr<llvm::Module> clone_part(const llvm::Module &M, int k, co
     // a part declares every variable of the module; one it does not use
     // goes, or an unused thread-local one made hidden (the runtime's, linked
     // in as bitcode) is written as a plain undefined symbol, which GNU ld
-    // refuses beside the part defining it as TLS
+    // refuses beside the part defining it as TLS (and a constant copied
+    // into every part, copied_constants, where it is not used)
     for (auto it = P->global_begin(); it != P->global_end();) {
         llvm::GlobalVariable &G = *it++;
-        if (G.isDeclaration() && G.use_empty())
+        bool copy = copied.count(G.getName().str()) > 0;
+        if (copy)
+            G.removeDeadConstantUsers();
+        if ((G.isDeclaration() || copy) && G.use_empty())
             G.eraseFromParent();
     }
     return P;
@@ -561,8 +687,9 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
         return -1;
     }
     // Every local symbol (the runtime's ~1000 static helpers, linked in as
-    // bitcode, among them: `expand`, `fresh`, `geti`) becomes a hidden
-    // global, for the parts to reach each other's; a C source of the
+    // bitcode, among them: `expand`, `fresh`, `geti`) but the variables one
+    // part alone uses (one_part_locals) becomes a hidden global, for the
+    // parts to reach each other's; a C source of the
     // project defining the same name then clashed with it, in release
     // builds only. Each gets a suffix of its own, as LLVM's own promotion
     // does (`.llvm.<hash>`): a name with a dot is none C can define, and
@@ -579,28 +706,32 @@ extern "C" int mimic_split_codegen(LLVMModuleRef mod, LLVMTargetMachineRef tmref
     }
     char suffix[32];
     std::snprintf(suffix, sizeof suffix, ".mim.%016llx", (unsigned long long)h);
-    // (but those tie_relative_tables keeps local: each goes into the part
-    // of what uses it)
-    for (llvm::GlobalValue &G : M.global_values()) {
-        if (G.getName().starts_with("llvm.") || keep.count(&G))
-            continue;
-        if (!G.hasName())
+    for (llvm::GlobalValue &G : M.global_values())
+        if (!G.hasName() && !keep.count(&G))
             G.setName(llvm::Twine("__llvmsplit_unnamed") + suffix);
-        else if (G.hasLocalLinkage())
+    std::unordered_map<llvm::GlobalValue *, int> at;
+    int parts = place_parts(M, count, keep, at);
+    // (but those tie_relative_tables keeps local, each in the part of what
+    // uses it, and the variables one part alone uses: one_part_locals)
+    std::unordered_set<llvm::GlobalValue *> local = one_part_locals(M, keep, at);
+    std::unordered_set<std::string> copied = copied_constants(M, keep, local);
+    for (llvm::GlobalValue &G : M.global_values()) {
+        if (G.getName().starts_with("llvm.") || keep.count(&G) || local.count(&G) || copied.count(G.getName().str()) || !G.hasLocalLinkage())
+            continue;
+        if (!G.getName().starts_with("__llvmsplit_unnamed"))
             G.setName(G.getName() + ".mim");
-        if (G.hasLocalLinkage()) {
-            G.setLinkage(llvm::GlobalValue::ExternalLinkage);
-            G.setVisibility(llvm::GlobalValue::HiddenVisibility);
-        }
+        G.setLinkage(llvm::GlobalValue::ExternalLinkage);
+        G.setVisibility(llvm::GlobalValue::HiddenVisibility);
     }
     std::unordered_map<std::string, int> part;
-    int parts = place_parts(M, count, keep, part);
+    for (auto &[G, k] : at)
+        part[G->getName().str()] = k;
     // (each part written without the order of its values' uses: read
     // back, each comes in the order the reader makes, as it always has;
     // see the doc comment)
     std::vector<llvm::SmallString<0>> bitcode((size_t)parts);
     for (int k = 0; k < parts; k++) {
-        std::unique_ptr<llvm::Module> P = clone_part(M, k, part);
+        std::unique_ptr<llvm::Module> P = clone_part(M, k, part, copied);
         llvm::raw_svector_ostream os(bitcode[(size_t)k]);
         llvm::WriteBitcodeToFile(*P, os);
     }
