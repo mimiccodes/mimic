@@ -41,7 +41,7 @@ fn region(r: &mut Region, next: &mut u32, given: &[Val], outer: &[Val]) {
     let mut roots: Vec<Val> = given.to_vec();
     roots.extend(r.insts.iter().filter(|i| owns(i)).map(|i| i.dst));
     roots.extend_from_slice(outer);
-    let in_regions = |r: &Region, v: Val| r.insts.iter().any(|i| i.op.regions().iter().any(|g| g.mentions(v)));
+    let in_regions = |r: &Region, v: Val| r.insts.iter().any(|i| i.op.any_region(&mut |g| g.mentions(v)));
     let mut alias: Vec<(Val, Val)> = Vec::new();
     // (an element of a list of records or rows too: `words[t.w]` read each
     // step of a loop took a reference of its own and dropped it)
@@ -71,22 +71,32 @@ fn region(r: &mut Region, next: &mut u32, given: &[Val], outer: &[Val]) {
     // (where a drop goes, before which instruction; values handed down to an `if`)
     let mut drops: Vec<(usize, Val)> = Vec::new();
     let mut down: Vec<(usize, Val)> = Vec::new();
+    // (the last instruction reading each value, itself or in its regions;
+    // and itself: one walk of the region, not one per owned value)
+    let mut reads = LAST.take();
+    if owned.iter().any(|&(_, v)| r.result != Some(v)) {
+        reads.fill(r);
+    }
     for (from, v) in owned {
         if r.result == Some(v) {
             continue;
         }
         // (its fields borrowed: their uses are its uses)
         let mine: Vec<Val> = alias.iter().filter(|a| a.1 == v).map(|a| a.0).collect();
-        let last = (from..r.insts.len()).rev().find(|&j| {
-            let op = &r.insts[j].op;
-            let ops = op.operands();
-            ops.contains(&v) || mine.iter().any(|a| ops.contains(a)) || op.regions().iter().any(|g| g.mentions(v))
-        });
+        let last = std::iter::once(reads.deep(v)).chain(mine.iter().map(|a| reads.own(*a))).flatten().filter(|&j| j >= from).max();
+        // (checked against a walk where the IR is verified)
+        if crate::verify_each().0 {
+            let walked = (from..r.insts.len()).rev().find(|&j| {
+                let op = &r.insts[j].op;
+                op.mentions(v) || mine.iter().any(|a| op.reads(*a))
+            });
+            assert_eq!(last, walked, "internal compiler error: own: the last use of {v} found two ways");
+        }
         let Some(j) = last else {
             drops.push((from, v));
             continue;
         };
-        let reads_field = r.insts[j].op.operands().iter().any(|o| mine.contains(o));
+        let reads_field = r.insts[j].op.any_operand(&mut |o| mine.contains(&o));
         if !reads_field && take(&mut r.insts[j].op, v) {
             continue;
         }
@@ -98,6 +108,8 @@ fn region(r: &mut Region, next: &mut u32, given: &[Val], outer: &[Val]) {
         }
         drops.push((j + 1, v));
     }
+    reads.clear();
+    LAST.set(reads);
     for (j, inst) in r.insts.iter_mut().enumerate() {
         match &mut inst.op {
             // (what lives on past the instruction: all but what it is handed)
@@ -149,6 +161,79 @@ fn region(r: &mut Region, next: &mut u32, given: &[Val], outer: &[Val]) {
         let dst = Val(*next);
         *next += 1;
         r.insts.insert(j, Inst { dst, ty: Ty::Unit, op: Op::Drop(v), span });
+    }
+}
+
+thread_local! {
+    /// [`LastReads`]' tables, kept from one region to the next.
+    static LAST: std::cell::Cell<LastReads> = std::cell::Cell::new(LastReads::default());
+}
+
+/// For each value a region's instructions read, the last instruction that
+/// reads it itself or in its regions (`deep`), and the last that reads it
+/// itself (`own`): one walk of the region, where a backward scan for each
+/// owned value walked it again each time. Indexed by value (the
+/// instruction's place plus one; 0: none), the entries set listed in
+/// `touched` to be cleared after.
+#[derive(Default)]
+struct LastReads {
+    deep: Vec<u32>,
+    own: Vec<u32>,
+    touched: Vec<Val>,
+}
+
+impl LastReads {
+    fn fill(&mut self, r: &Region) {
+        for (j, i) in r.insts.iter().enumerate() {
+            i.op.each_operand(&mut |v| self.set(v, j, true));
+            i.op.any_region(&mut |g| {
+                self.inner(g, j);
+                false
+            });
+        }
+    }
+
+    fn inner(&mut self, g: &Region, j: usize) {
+        if let Some(v) = g.result {
+            self.set(v, j, false);
+        }
+        for i in &g.insts {
+            i.op.each_operand(&mut |v| self.set(v, j, false));
+            i.op.any_region(&mut |h| {
+                self.inner(h, j);
+                false
+            });
+        }
+    }
+
+    fn set(&mut self, v: Val, j: usize, own: bool) {
+        let k = v.0 as usize;
+        if k >= self.deep.len() {
+            self.deep.resize(k + 1, 0);
+            self.own.resize(k + 1, 0);
+        }
+        if self.deep[k] == 0 && self.own[k] == 0 {
+            self.touched.push(v);
+        }
+        self.deep[k] = j as u32 + 1;
+        if own {
+            self.own[k] = j as u32 + 1;
+        }
+    }
+
+    fn deep(&self, v: Val) -> Option<usize> {
+        self.deep.get(v.0 as usize).filter(|&&j| j > 0).map(|&j| j as usize - 1)
+    }
+
+    fn own(&self, v: Val) -> Option<usize> {
+        self.own.get(v.0 as usize).filter(|&&j| j > 0).map(|&j| j as usize - 1)
+    }
+
+    fn clear(&mut self) {
+        for v in self.touched.drain(..) {
+            self.deep[v.0 as usize] = 0;
+            self.own[v.0 as usize] = 0;
+        }
     }
 }
 
@@ -342,11 +427,13 @@ fn appends_to(e: &mimic_syntax::ast::Expr, name: &str) -> bool {
 /// a call's argument its callee takes over, the base of a `with`; read
 /// there once, not inside a region.
 fn take(op: &mut Op, v: Val) -> bool {
-    if op.regions().iter().any(|g| g.mentions(v)) {
+    if op.any_region(&mut |g| g.mentions(v)) {
         return false;
     }
     // (read there once)
-    if op.operands().iter().filter(|o| **o == v).count() != 1 {
+    let mut n = 0;
+    op.each_operand(&mut |o| n += (o == v) as usize);
+    if n != 1 {
         return false;
     }
     match op {

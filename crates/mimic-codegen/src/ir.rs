@@ -54,7 +54,7 @@ fn only_embedded(r: &Region, v: mimic_ir::Val) -> bool {
                 all == each
             }),
             Op::Drop(_) => true,
-            op => !op.operands().contains(&v) && op.regions().iter().all(|g| only_embedded(g, v)),
+            op => !op.reads(v) && op.regions().iter().all(|g| only_embedded(g, v)),
         })
 }
 
@@ -2577,7 +2577,7 @@ impl<'ctx> Cg<'ctx, '_> {
             let Some(Some(V::P(p, true))) = vals.get(v.0 as usize) else { return None };
             let made_here = r.insts[..pos].iter().any(|x| x.dst == v);
             let unread_after = r.result != Some(v)
-                && r.insts[pos + 1..].iter().all(|x| matches!(x.op, Op::Drop(d) if d == v) || (!x.op.operands().contains(&v) && !x.op.regions().iter().any(|g| g.mentions(v))));
+                && r.insts[pos + 1..].iter().all(|x| matches!(x.op, Op::Drop(d) if d == v) || !x.op.mentions(v));
             (made_here && unread_after && !self.reg_lists.contains_key(&v.0)).then_some(*p)
         })
     }
@@ -4678,7 +4678,7 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         let mut lp = None;
         for x in &r.insts {
-            if !(x.op.operands().contains(&d) || x.op.regions().iter().any(|g| g.mentions(d))) {
+            if !x.op.mentions(d) {
                 continue;
             }
             match &x.op {
@@ -4713,7 +4713,7 @@ impl<'ctx> Cg<'ctx, '_> {
         r.result != Some(e)
             && r.insts.iter().all(|x| match &x.op {
                 Op::Field { base, .. } | Op::Drop(base) if *base == e => true,
-                op => !op.operands().contains(&e) && !op.regions().iter().any(|g| g.mentions(e)),
+                op => !op.mentions(e),
             })
     }
 
