@@ -17,6 +17,14 @@ use mimic_syntax::ast::RoutePart;
 /// A list of i64 kept in registers: its data's pointer, length and room.
 type RegList<'ctx> = (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>);
 
+/// Whether a field read at every step of a loop from a record made before
+/// it is read once before the loop (`MIMIC_LOOP_FIELDS=0`: at each step,
+/// to compare).
+fn loop_fields() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMIC_LOOP_FIELDS").as_deref() != Ok("0"))
+}
+
 /// Whether `MIMIC_IR` asks for the IR (read once).
 pub(crate) fn wanted() -> (bool, bool) {
     static MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
@@ -376,6 +384,9 @@ pub(crate) struct OpenLoop<'ctx> {
     /// the state keeps a list in registers as an array (vm's stack): no
     /// header read before the loop (see [`Cg::loop_hdr`])
     arrays: bool,
+    /// the step (or `done`) grows a list, `push` or `concat`: a call when
+    /// the list has no room left, which LLVM must assume writes any memory
+    grows: bool,
 }
 
 /// A record a loop keeps as loop variables (see
@@ -1605,9 +1616,53 @@ impl<'ctx> Cg<'ctx, '_> {
                 Op::Field { base: b, tid, var, k, borrow, take } => {
                     let base = get(vals, *b)?;
                     let tid = *tid;
+                    let raw = self.raw_field(tid, var.map(|v| v as usize), *k as usize);
+                    // a field read at every step of a loop that grows a
+                    // list, from a record made before the loop, borrowed
+                    // (no reference of its own taken): read once, in the
+                    // block before the loop. The record cannot change while
+                    // the loop borrows it, but the call growing the list
+                    // when it has no room kept LLVM from moving the read
+                    // out, and a list read from the field had its header
+                    // read again at every step (loop_hdr takes lists made
+                    // before the loop only): huffman's decoder read two
+                    // slots and two lengths a bit. (In a loop with no such
+                    // call LLVM moves the read out itself; moved here too,
+                    // kmp's search ran 0.5% more instructions. Nor from a
+                    // record an outer loop makes, the block before the loop
+                    // running at every step of that loop: levenshtein's row
+                    // of cells, reading the grid's last row, ran 2.4% more
+                    // instructions on x86.)
+                    // (only a read that is loads and no branch, nothing
+                    // converted: a number stored raw, a list of numbers, a
+                    // text; a boxed number was unboxed by a branch, which
+                    // cannot go before the block's end; wasm32 keeps
+                    // numbers boxed)
+                    let plain = match raw {
+                        Some(el) => matches!(el, El::I64 | El::F64 | El::Bool) && matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool),
+                        None => !matches!(i.ty, mimic_ir::Ty::I64 | mimic_ir::Ty::F64 | mimic_ir::Ty::Bool) && matches!(ty, Ty::Arr(El::I64 | El::F64 | El::U8 | El::Bool | El::Char, 0)),
+                    };
+                    let hoisted = loop_fields()
+                        && plain
+                        && var.is_none()
+                        && !*take
+                        && (raw.is_some() || *borrow || !matches!(base, V::P(_, true)))
+                        && self.ir_loops.open.iter().all(|t| !t.inside.contains(&b.0))
+                        && self.ir_loops.open.last().is_some_and(|t| t.grows && t.always.contains(&i.dst.0));
+                    let here = self.b.get_insert_block().ok_or("internal compiler error: no block")?;
+                    if hoisted {
+                        let pre = self.ir_loops.open.last().map(|t| t.pre).ok_or("internal compiler error: no loop")?;
+                        match pre.get_terminator() {
+                            Some(t) => self.b.position_before(&t),
+                            None => self.b.position_at_end(pre),
+                        }
+                        if let Some(top) = self.ir_loops.open.last_mut() {
+                            top.inside.remove(&i.dst.0);
+                        }
+                    }
                     let p = self.basic(base).into_pointer_value();
                     let fp = self.slot_ptr(p, *k as usize)?;
-                    if let Some(el) = self.raw_field(tid, var.map(|v| v as usize), *k as usize) {
+                    let out = if let Some(el) = raw {
                         let x = self.load_raw(fp, el)?;
                         self.as_ty(x, ty, "field")?
                     } else {
@@ -1643,7 +1698,11 @@ impl<'ctx> Cg<'ctx, '_> {
                             V::P(x, false)
                         };
                         self.as_ty(v, ty, "field")?
+                    };
+                    if hoisted {
+                        self.b.position_at_end(here);
                     }
+                    out
                 }
                 // `{ r with … }` (in place when the record is held once, else
                 // on a copy): the base handed over when the IR moves it there,
@@ -5299,6 +5358,14 @@ impl<'ctx> Cg<'ctx, '_> {
         }
         defs(step, &mut inside);
         let always: std::collections::HashSet<u32> = done.iter().flat_map(|d| d.insts.iter()).chain(step.insts.iter()).map(|i| i.dst.0).collect();
+        fn grows(r: &Region) -> bool {
+            r.insts.iter().any(|i| {
+                matches!(&i.op, Op::Push { .. } | Op::Concat { .. } | Op::Join(_))
+                    || matches!(&i.op, Op::With { changes, .. } if changes.iter().any(|(_, cs)| cs.iter().any(|c| !matches!(c, mimic_ir::Change::Put(..)))))
+                    || i.op.regions().into_iter().any(grows)
+            })
+        }
+        let grows = done.is_some_and(grows) || grows(step);
         let f = self.cur_fn.ok_or("internal compiler error: a loop outside a function")?;
         let pre = self.ctx.append_basic_block(f, "loop_pre");
         self.b.build_unconditional_branch(pre).s()?;
@@ -5322,7 +5389,7 @@ impl<'ctx> Cg<'ctx, '_> {
             }
             _ => None,
         };
-        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), counted, count_checks: std::collections::HashMap::new(), reg: Vec::new(), hdrs: std::collections::HashMap::new(), always, arrays: false });
+        self.ir_loops.open.push(OpenLoop { pre, inside, checks: std::collections::HashMap::new(), counted, count_checks: std::collections::HashMap::new(), reg: Vec::new(), hdrs: std::collections::HashMap::new(), always, arrays: false, grows });
         Ok(())
     }
 
