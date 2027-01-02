@@ -1104,7 +1104,7 @@ mod tests {
         assert_eq!(binary(Min, binary(Max, Some((0, 0)), None), Some((99, 99))), Some((0, 99)));
         assert_eq!(binary(Mul, binary(Max, Some((0, 0)), None), Some((2, 2))), None);
         assert_eq!(binary(Mul, Some((i64::MAX, i64::MAX)), Some((2, 2))), None);
-        assert_eq!(binary(UShr, None, Some((1, 1))), Some((0, i64::MAX >> 1)));
+        assert_eq!(binary(UShr, None, Some((1, 1))), Some((0, i64::MAX)));
     }
 
     #[test]
