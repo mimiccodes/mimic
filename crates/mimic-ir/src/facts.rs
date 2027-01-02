@@ -107,7 +107,7 @@ pub fn binary(op: BinOp, a: Option<Range>, b: Option<Range>) -> Option<Range> {
             if bl < 1 || bh > 63 {
                 return None;
             }
-            Some((0, i64::MAX >> bl))
+            Some((0, (u64::MAX >> bl) as i64))
         }
         Shr | UShr => {
             let ((al, ah), (bl, bh)) = (a?, b?);
@@ -301,6 +301,13 @@ mod tests {
 
     fn func(insts: Vec<Inst>, result: u32) -> Function {
         Function { name: "t".into(), params: vec![], ret: Ty::I64, body: Region { insts, result: Some(Val(result)) }, values: 16, inlined: Vec::new(), stack: Vec::new(), ret_block: None }
+    }
+
+    #[test]
+    fn an_unsigned_shift_of_any_number() {
+        // (¯1 >>> 62 is 3, ¯1 >>> 1 is i64::MAX)
+        assert_eq!(binary(BinOp::UShr, None, Some((62, 62))), Some((0, 3)));
+        assert_eq!(binary(BinOp::UShr, Some((-1, -1)), Some((1, 1))), Some((0, i64::MAX)));
     }
 
     #[test]
