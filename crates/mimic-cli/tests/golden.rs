@@ -448,7 +448,7 @@ fn crash_messages() {
         (
             "deep.mim",
             "module main\n\nfn down(n: i64) -> i64 {\n    if n == 0 { 0 } else {\n        let r = down(n - 1)\n        r ^ (r >> 1) + n\n    }\n}\n\nfn main() {\n    let n = parse_int(\"1000000000\") else { 0 }\n    print(down(n))\n}\n",
-            &["stack overflow", "main::down"],
+            &["stack overflow", "main::down (deep.mim:3)"],
         ),
     ];
     let mut failures = Vec::new();
@@ -462,9 +462,9 @@ fn crash_messages() {
             }
             let out = c.output().unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
-            // (Windows: no function names for a crash yet, and a release
-            // build's stack overflow is only known to fail, not yet to say so)
-            let want: Vec<&&str> = want.iter().filter(|w| !(cfg!(windows) && (w.contains("::") || (release && *name == "deep.mim")))).collect();
+            // (Windows: a release build's stack overflow is only known to
+            // fail, not yet to say so)
+            let want: Vec<&&str> = want.iter().filter(|_| !(cfg!(windows) && release && *name == "deep.mim")).collect();
             if out.status.success() || !want.iter().all(|w| err.contains(**w)) {
                 failures.push(format!("{name} (release: {release}): want {want:?}, got status {:?}\n{err}", out.status.code()));
             }
@@ -3259,6 +3259,23 @@ fn profile_names_functions() {
     assert!(top["self"].as_f64().unwrap() > 0.5, "{v}");
     assert!(!v["threads"].as_array().unwrap().is_empty());
     assert!(v["memory"]["allocations"].is_number() && v["gpu"]["kernels"].is_number());
+    // every frame with its place, and the stacks of them (an editor's
+    // inline view and a flame graph): a stack's indices are frames, each
+    // sample with a Mimic frame in one stack, a frame's total its stacks'
+    let frames = v["frames"].as_array().unwrap();
+    let spin = frames.iter().position(|x| x["function"].as_str().unwrap().ends_with("spin")).expect("spin is a frame");
+    assert_eq!(frames[spin]["location"]["line"], 3, "{v}");
+    assert_eq!(frames[spin]["location"]["file"].as_str().unwrap().rsplit(['/', '\\']).next(), Some("busy.mim"), "{v}");
+    assert!(Path::new(frames[spin]["location"]["path"].as_str().unwrap()).is_absolute(), "{v}");
+    let stacks = v["stacks"].as_array().unwrap();
+    let in_stacks: u64 = stacks.iter().map(|x| x["samples"].as_u64().unwrap()).sum();
+    let outside = (v["outside_mimic"].as_f64().unwrap() * v["samples"].as_f64().unwrap()).round() as u64;
+    assert_eq!(in_stacks + outside, v["samples"].as_u64().unwrap(), "{v}");
+    for st in stacks {
+        assert!(st["frames"].as_array().unwrap().iter().all(|k| (k.as_u64().unwrap() as usize) < frames.len()), "{v}");
+    }
+    let with_spin: u64 = stacks.iter().filter(|x| x["frames"].as_array().unwrap().iter().any(|k| k.as_u64() == Some(spin as u64))).map(|x| x["samples"].as_u64().unwrap()).sum();
+    assert_eq!(frames[spin]["total_samples"].as_u64().unwrap(), with_spin, "{v}");
     // the program's own output goes to stderr with --json
     assert!(String::from_utf8_lossy(&out.stderr).contains("true"));
     // a program that never ends (a server): `--for` stops it and still profiles it

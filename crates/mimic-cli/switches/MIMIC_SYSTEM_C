@@ -1,0 +1,1 @@
+Read in: crates/mimic-cli/src/targets.rs and crates/mimic-cli/src/toolchain.rs (0: the system C compiler, headers and SDK are not used even when the machine has them; Linux builds with the bundled musl and macOS links without the SDK, as on a machine without them)

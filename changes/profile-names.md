@@ -1,0 +1,5 @@
+Added
+- A crash from a signal says where the function it happened in is written, in release builds too: `mimic: the program crashed: a stack overflow (a recursion too deep?), in main::down (src/main.mim:3)`; for a lambda or a fused loop, its own line. The compiler writes a table of the program's functions and their places, read only as the program dies: no code changes.
+- On Windows a crash is named as on macOS and Linux: what happened (a bad memory access with its address, a stack overflow, an integer division by zero, an illegal instruction) and the function it happened in, with its place, read from the executable's symbols.
+- `mimic profile --json` gives `frames`, every Mimic function, lambda and kernel sampled with its file, absolute path, line and self and total samples (none cut by `--top`), and `stacks`, each sampled stack of them with its count, for an editor's view beside the source and a flame graph. The format is in `mimic man profile`.
+- CI profiles the corpus for unnamed frames on macOS and Windows too, not only Linux.

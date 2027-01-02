@@ -29,7 +29,7 @@ def main() -> int:
     for n in names:
         f = ROOT / "bench" / n / "main.mim"
         # (a program still running after a minute is profiled up to there)
-        r = subprocess.run([a.mimic, "profile", "--json", "--for", "60", str(f)], capture_output=True, text=True, stdin=subprocess.DEVNULL, env=dict(os.environ, MIMIC_THREADS="2"))
+        r = subprocess.run([a.mimic, "profile", "--json", "--for", "60", str(f)], capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, env=dict(os.environ, MIMIC_THREADS="2"))
         try:
             v = json.loads(r.stdout)
         except json.JSONDecodeError:
