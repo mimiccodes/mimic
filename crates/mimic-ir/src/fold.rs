@@ -10,21 +10,24 @@
 //! as it would. The `with` must not be inside a loop the change is outside
 //! of (the change would run again with every step).
 
+use crate::index::Index;
 use crate::{Change, Function, Inst, Op, Region, Val};
 use std::collections::HashMap;
 
 pub fn function(f: &mut Function) {
-    let mut uses: HashMap<Val, usize> = HashMap::new();
-    count(&f.body, &mut uses);
-    let mut defs: HashMap<Val, Op> = HashMap::new();
-    collect(&f.body, &mut defs);
+    // (the function's index: each value's definition and readers, no op
+    // copied; read only until the plans are made)
+    let ix = Index::new(&f.body, f.values);
+    let uses = |v: Val| ix.uses(v);
+    let def = |v: Val| ix.insts.get(ix.def(v) as usize).map(|i| &i.op);
     // (the last value of a chain → (record, field, changes innermost first, the chain's values))
     let mut plans: HashMap<Val, (Val, u32, Vec<Change>, Vec<Val>)> = HashMap::new();
     // (a change of a list of numbers: one of records or lists keeps
     // references, which a record's change does not make)
     let mut handles: Vec<Val> = Vec::new();
     holds_handles(&f.body, &mut handles);
-    for (&t, op) in &defs {
+    for i in &ix.insts {
+        let (t, op) = (i.dst, &i.op);
         if !matches!(op, Op::Put { .. } | Op::Push { .. }) || handles.contains(&t) {
             continue;
         }
@@ -32,7 +35,7 @@ pub fn function(f: &mut Function) {
         let mut vals = vec![t];
         let mut cur = t;
         let start = loop {
-            match defs.get(&cur) {
+            match def(cur) {
                 Some(Op::Put { list, index, value, .. }) => {
                     chain.push(Change::Put(*index, *value));
                     cur = *list;
@@ -43,7 +46,7 @@ pub fn function(f: &mut Function) {
                 }
                 Some(Op::Field { base, k, .. }) => {
                     // (the field read, gone too when the chain is its one use)
-                    if cur != t && uses.get(&cur) == Some(&1) {
+                    if cur != t && uses(cur) == 1 {
                         vals.push(cur);
                     }
                     break Some((*base, *k));
@@ -51,7 +54,7 @@ pub fn function(f: &mut Function) {
                 _ => break None,
             }
             // (each link used once: by the next change)
-            if uses.get(&cur) != Some(&1) {
+            if uses(cur) != 1 {
                 break None;
             }
             vals.push(cur);
@@ -66,7 +69,7 @@ pub fn function(f: &mut Function) {
         let mut ok = true;
         let mut withs = 0;
         check(&f.body, *t, *base, *k, false, false, &mut ok, &mut withs);
-        ok && withs == uses.get(t).copied().unwrap_or(0) && withs > 0
+        ok && withs == uses(*t) && withs > 0
     });
     // (a chain whose start is another plan's: only the longest)
     let inner: Vec<Val> = plans.values().flat_map(|p| p.3[1..].to_vec()).collect();
@@ -75,21 +78,8 @@ pub fn function(f: &mut Function) {
         return;
     }
     let gone: Vec<Val> = plans.values().flat_map(|p| p.3.clone()).collect();
+    drop(ix);
     apply(&mut f.body, &plans, &gone);
-}
-
-fn count(r: &Region, uses: &mut HashMap<Val, usize>) {
-    for i in &r.insts {
-        for v in i.op.operands() {
-            *uses.entry(v).or_default() += 1;
-        }
-        for g in i.op.regions() {
-            count(g, uses);
-        }
-    }
-    if let Some(v) = r.result {
-        *uses.entry(v).or_default() += 1;
-    }
 }
 
 /// The puts and pushes on lists of records, texts or lists (and the puts
@@ -103,15 +93,6 @@ fn holds_handles(r: &Region, out: &mut Vec<Val>) {
         }
         for g in i.op.regions() {
             holds_handles(g, out);
-        }
-    }
-}
-
-fn collect(r: &Region, defs: &mut HashMap<Val, Op>) {
-    for i in &r.insts {
-        defs.insert(i.dst, i.op.clone());
-        for g in i.op.regions() {
-            collect(g, defs);
         }
     }
 }

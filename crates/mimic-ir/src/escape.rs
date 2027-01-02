@@ -41,7 +41,9 @@ pub const HEADER: u64 = 32;
 /// heap.
 pub const SHORT: u64 = 256;
 
-/// What [`function`] asks of the code generator.
+/// What [`function`] asks of the code generator. Each is a question only:
+/// asked again, it gives the same answer and changes nothing (with
+/// MIMIC_IR_VERIFY=1 each is asked twice, the old walk checking the index).
 pub trait Effects {
     /// A user function free of effects.
     fn pure_fn(&mut self, f: mimic_check::FnId) -> bool;
@@ -85,9 +87,13 @@ pub fn function(f: &mut Function, budget: u64, fx: &mut dyn Effects) {
         let mut k = 0;
         let mut ok = Ok(());
         while k < flows.len() && ok.is_ok() {
-            // (checked against the walk of the whole function where the
-            // IR is verified: MIMIC_IR_VERIFY=1, the golden tests)
-            let walked = crate::verify_each().0.then(|| flows.clone());
+            // (checked against the walk of the whole function with
+            // MIMIC_IR_VERIFY=1, the golden tests: a difference stops the
+            // build, as a failed check of the IR does with the switch; not
+            // in every debug build of the compiler, which the walk would
+            // slow. The walk asks `fx` the same questions again: they are
+            // questions only, see `Effects`)
+            let walked = crate::verify_each().1.then(|| flows.clone());
             ok = stays_at(&ix, flows[k], fx, &mut flows, true);
             if let Some(mut walked) = walked {
                 let was = stays(&f.body, flows[k], fx, &mut walked, true);
