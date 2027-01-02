@@ -1045,10 +1045,11 @@ fn compile_inner(p: &Program, settings: &Settings, obj: &Path, ir: Option<&Path>
     // end of the loop's body, run every step (prefix_sum's `i % 1000` for
     // after the loop: +5.3%). LICM then moves such work to the exit, where
     // its only uses are (`sink` did too, but it also moved code that is in
-    // no loop, against the machine scheduler: `headers` +21%); EarlyCSE
-    // folds the copies strength reduction makes of what is computed already
+    // no loop, against the machine scheduler: `headers` +21%; EarlyCSE
+    // after it merged values the register allocator then kept live across
+    // prefix_sum's scan, a constant reloaded in it: +2.6%)
     if settings.opt_level >= 1 && !late_lsr() {
-        cg.module.run_passes("function(loop-simplify,canon-freeze,loop(loop-reduce),early-cse,loop-mssa(licm<no-allowspeculation>))", &tm, PassBuilderOptions::create()).s()?;
+        cg.module.run_passes("function(loop-simplify,canon-freeze,loop(loop-reduce),loop-mssa(licm<no-allowspeculation>))", &tm, PassBuilderOptions::create()).s()?;
         clock.mark("loop strength reduced");
     }
     // every function of the program at a 64-byte boundary too, as the
