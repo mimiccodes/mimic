@@ -56,7 +56,7 @@ fn aligned() -> bool {
 
 /// A loop's identity asking its first block to start at a boundary of
 /// `bytes` (`!{!self, !{!"llvm.loop.align", i32 bytes}}`).
-unsafe fn loop_align(ctx: inkwell::llvm_sys::prelude::LLVMContextRef, bytes: u64) -> inkwell::llvm_sys::prelude::LLVMMetadataRef {
+pub(crate) unsafe fn loop_align(ctx: inkwell::llvm_sys::prelude::LLVMContextRef, bytes: u64) -> inkwell::llvm_sys::prelude::LLVMMetadataRef {
     unsafe {
         let name = llc::LLVMMDStringInContext2(ctx, c"llvm.loop.align".as_ptr(), 15);
         let n = llc::LLVMValueAsMetadata(llc::LLVMConstInt(llc::LLVMInt32TypeInContext(ctx), bytes, 0));
@@ -75,7 +75,7 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("MIMIC_DISPATCH").as_deref() != Ok("0"))
 }
 
-unsafe fn blocks(f: V) -> Vec<B> {
+pub(crate) unsafe fn blocks(f: V) -> Vec<B> {
     let mut out = Vec::new();
     let mut b = unsafe { llc::LLVMGetFirstBasicBlock(f) };
     while !b.is_null() {
@@ -85,7 +85,7 @@ unsafe fn blocks(f: V) -> Vec<B> {
     out
 }
 
-unsafe fn insts(b: B) -> Vec<V> {
+pub(crate) unsafe fn insts(b: B) -> Vec<V> {
     let mut out = Vec::new();
     let mut i = unsafe { llc::LLVMGetFirstInstruction(b) };
     while !i.is_null() {
@@ -95,7 +95,7 @@ unsafe fn insts(b: B) -> Vec<V> {
     out
 }
 
-unsafe fn succs(b: B) -> Vec<B> {
+pub(crate) unsafe fn succs(b: B) -> Vec<B> {
     unsafe {
         let t = llc::LLVMGetBasicBlockTerminator(b);
         if t.is_null() {
@@ -109,12 +109,12 @@ unsafe fn op(i: V) -> LLVMOpcode {
     unsafe { llc::LLVMGetInstructionOpcode(i) }
 }
 
-unsafe fn is_phi(i: V) -> bool {
+pub(crate) unsafe fn is_phi(i: V) -> bool {
     unsafe { op(i) == LLVMOpcode::LLVMPHI }
 }
 
 /// Each block's predecessors, once for each edge.
-unsafe fn preds(f: V) -> HashMap<B, Vec<B>> {
+pub(crate) unsafe fn preds(f: V) -> HashMap<B, Vec<B>> {
     let mut out: HashMap<B, Vec<B>> = HashMap::new();
     for b in unsafe { blocks(f) } {
         out.entry(b).or_default();
@@ -317,7 +317,7 @@ fn arm_of(b: B, d: B, arms: &HashSet<B>, idom: &HashMap<B, B>) -> Option<B> {
 
 /// Each reachable block's immediate dominator (the entry its own), as
 /// Cooper, Harvey and Kennedy compute it.
-unsafe fn idoms(f: V, pr: &HashMap<B, Vec<B>>) -> HashMap<B, B> {
+pub(crate) unsafe fn idoms(f: V, pr: &HashMap<B, Vec<B>>) -> HashMap<B, B> {
     unsafe {
         let Some(&entry) = blocks(f).first() else { return HashMap::new() };
         // reverse post-order

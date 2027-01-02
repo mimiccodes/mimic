@@ -12,7 +12,7 @@ on:
   # all (the 03:00 nightly started at 10:55), so the sweep also follows
   # the runs that happen many times a day
   workflow_run:
-    workflows: [ci, bench, nightly, aws-bench, aws-smoke]
+    workflows: [ci, bench, nightly, aws-bench, aws-smoke, aws-settle]
     types: [completed]
   schedule:
     # off the hour and quarter-hours: GitHub drops scheduled runs at the
